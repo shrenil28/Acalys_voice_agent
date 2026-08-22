@@ -1,4 +1,4 @@
-import { CanActivate, ExecutionContext, Injectable } from "@nestjs/common";
+import { CanActivate, ExecutionContext, Inject, Injectable } from "@nestjs/common";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { AuthenticatedRequest, Principal } from "../../common/http/request-context.js";
 import { env } from "../../config/env.js";
@@ -12,7 +12,7 @@ export function shouldClearSessionCookieOnAuthError(error: unknown): boolean {
 
 @Injectable()
 export class SessionAuthGuard implements CanActivate {
-  constructor(private readonly auth: AuthService) {}
+  constructor(@Inject(AuthService) private readonly auth: AuthService) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const config = env();

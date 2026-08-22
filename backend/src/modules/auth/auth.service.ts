@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { Inject, Injectable } from "@nestjs/common";
 import argon2 from "argon2";
 import { and, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
