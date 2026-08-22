@@ -6,7 +6,7 @@
  * Number" entry points open the same six-provider dialog.
  */
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PhoneNumbersIcon, SidebarCollapseIcon } from "@/components/dashboard/icons";
@@ -22,17 +22,16 @@ export function PhoneNumbersView() {
   const { numbers, hydrated, createNumber, updateNumber, deleteNumber } = usePhoneNumbers();
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [listCollapsed, setListCollapsed] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
-
-  useEffect(() => {
+  const [listCollapsed, setListCollapsed] = useState(() => {
+    if (typeof window === "undefined") return false;
     try {
       const saved = localStorage.getItem("acalys_phonenumbers_sidebar_collapsed");
-      if (saved !== null) {
-        setListCollapsed(saved === "true");
-      }
-    } catch {}
-  }, []);
+      return saved !== null ? saved === "true" : false;
+    } catch {
+      return false;
+    }
+  });
 
   const updateListCollapsed = (nextState: boolean | ((prev: boolean) => boolean)) => {
     setListCollapsed((prev) => {

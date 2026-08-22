@@ -34,7 +34,6 @@ import {
   ApiKeysIcon,
   IntegrationsIcon,
   SidebarCollapseIcon,
-  ChevronUpDownIcon,
   ChevronRightIcon,
   BuyCreditsIcon,
   SearchIcon,
@@ -136,14 +135,6 @@ export function Sidebar({ onOpenSearch }: SidebarProps) {
   const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
-    // Sync state if localStorage value exists
-    try {
-      const saved = localStorage.getItem("acalys_sidebar_collapsed");
-      if (saved !== null) {
-        setCollapsed(saved === "true");
-      }
-    } catch {}
-
     // Enable smooth width transition after initial render paint to prevent refresh jump
     const timer = setTimeout(() => {
       setMounted(true);

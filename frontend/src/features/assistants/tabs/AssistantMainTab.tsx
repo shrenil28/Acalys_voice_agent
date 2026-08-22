@@ -418,12 +418,14 @@ function SystemPromptPanel({
   onChange,
   expanded,
   onToggleExpand,
+  onOpenComposer,
   textareaClassName,
 }: {
   value: string;
   onChange: (v: string) => void;
   expanded: boolean;
   onToggleExpand: () => void;
+  onOpenComposer?: () => void;
   textareaClassName: string;
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
@@ -463,7 +465,10 @@ function SystemPromptPanel({
         <SystemPromptHeader
           expanded={expanded}
           onToggleExpand={onToggleExpand}
-          onOpenComposer={() => setGenerateOpen(true)}
+          onOpenComposer={() => {
+            setGenerateOpen(true);
+            onOpenComposer?.();
+          }}
           searchOpen={searchOpen}
           searchQuery={searchQuery}
           onSearchQueryChange={setSearchQuery}
@@ -866,6 +871,7 @@ export function AssistantMainTab({
           onChange={(v) => onUpdateModel({ systemPrompt: v })}
           expanded={false}
           onToggleExpand={() => setIsPromptExpanded(true)}
+          onOpenComposer={onOpenComposer}
           textareaClassName="relative flex h-[260px] w-full resize-none rounded-md border border-zinc-800 bg-black px-3 py-2 text-sm leading-5 text-white outline-none focus-visible:border-teal-500"
         />
       </div>

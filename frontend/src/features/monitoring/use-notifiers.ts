@@ -93,7 +93,7 @@ function subscribe(listener: () => void) {
 export function useNotifiers() {
   const [hydrated, setHydrated] = useState(false);
   useEffect(() => {
-    setHydrated(true);
+    queueMicrotask(() => setHydrated(true));
   }, []);
 
   const notifiers = useSyncExternalStore(subscribe, read, () => EMPTY);

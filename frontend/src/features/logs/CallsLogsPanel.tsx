@@ -271,9 +271,11 @@ export function CallsLogsPanel() {
 
   useEffect(() => {
     const controller = new AbortController();
-    setLoading(true);
-    setListError(null);
-    setNextCursor(undefined);
+    queueMicrotask(() => {
+      setLoading(true);
+      setListError(null);
+      setNextCursor(undefined);
+    });
     listDashboardCalls({ ...queryBase, limit: pageSize, cursor: currentPagination.cursor }, controller.signal)
       .then((result) => {
         // Concurrent deletion can invalidate the last cursor page. Walk back one page rather than
@@ -297,7 +299,7 @@ export function CallsLogsPanel() {
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [queryBase, pageSize, currentPagination.cursor, currentPagination.history.length, queryIdentity, retryNonce]);
+  }, [queryBase, pageSize, currentPagination.cursor, currentPagination.history, currentPagination.history.length, queryIdentity, retryNonce]);
 
   const rows = useMemo(() => rawRows.map(callToRow), [rawRows]);
   const openCallId = searchParams.get("call");
@@ -312,8 +314,10 @@ export function CallsLogsPanel() {
 
   useEffect(() => {
     if (!openCallId) {
-      setDetail(null);
-      setDetailError(null);
+      queueMicrotask(() => {
+        setDetail(null);
+        setDetailError(null);
+      });
       return;
     }
     let disposed = false;

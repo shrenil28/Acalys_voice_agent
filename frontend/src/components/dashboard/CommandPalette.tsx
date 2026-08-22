@@ -4,13 +4,9 @@ import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   AudioWaveform,
-  Bell,
   Building2,
-  CornerDownLeft,
-  DollarSign,
   FlaskConical,
   Folder,
-  Gauge,
   Play,
   Search,
   TriangleAlert,
@@ -23,13 +19,10 @@ import {
   ToolsIcon,
   PhoneNumbersIcon,
   OutboundIcon,
-  ResourcesIcon,
   EvalsIcon,
-  SimulationsIcon,
   LogsIcon,
   BoardsIcon,
   StructuredOutputsIcon,
-  MonitoringIcon,
   MetricsIcon,
   ApiKeysIcon,
   IntegrationsIcon,
@@ -242,11 +235,14 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
 
   // Reset active index when query or open status changes
   useEffect(() => {
-    setActiveIndex(0);
+    queueMicrotask(() => {
+      setActiveIndex(0);
+      if (!open) {
+        setQuery("");
+      }
+    });
     if (open) {
       setTimeout(() => inputRef.current?.focus(), 50);
-    } else {
-      setQuery("");
     }
   }, [query, open]);
 

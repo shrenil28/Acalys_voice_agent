@@ -333,7 +333,8 @@ export function ToolbarMenu({
 }
 
 /** Placeholder rows shown while a log query is in flight. */
-export function TableSkeleton({ template, count }: { template: string; count: number }) {
+export function TableSkeleton(props?: { template?: string; count?: number }) {
+  void props;
   return (
     <div className="flex h-64 w-full items-center justify-center py-16">
       <SineWaveLoader fullScreen={false} />

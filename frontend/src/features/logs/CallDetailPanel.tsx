@@ -465,8 +465,6 @@ export function CallDetailPanel({
 
   const derived = useMemo(() => (effectiveRow ? buildCallDetail(effectiveRow) : null), [effectiveRow]);
   const detail = providedDetail ?? derived;
-  if (!detail || !effectiveRow) return null;
-  const activeRow = effectiveRow;
 
   const [tab, setTab] = useState<Tab>("Transcripts");
   const [logQuery, setLogQuery] = useState("");
@@ -490,6 +488,7 @@ export function CallDetailPanel({
   }, [onClose]);
 
   const events = useMemo(() => {
+    if (!detail) return [];
     const needle = logQuery.trim().toLowerCase();
     return detail.events.filter(
       (event) =>
@@ -499,13 +498,17 @@ export function CallDetailPanel({
         (levels.length === 0 || levels.includes(event.level)) &&
         (categories.length === 0 || categories.includes(event.category)),
     );
-  }, [detail.events, logQuery, levels, categories]);
+  }, [detail, logQuery, levels, categories]);
 
   const messages = useMemo(() => {
+    if (!detail) return [];
     const needle = messageQuery.trim().toLowerCase();
     if (needle === "") return detail.messages;
     return detail.messages.filter((message) => message.message.toLowerCase().includes(needle));
-  }, [detail.messages, messageQuery]);
+  }, [detail, messageQuery]);
+
+  if (!detail || !effectiveRow) return null;
+  const activeRow = effectiveRow;
 
   const visibleCosts = detail.costs.filter((slice) => !hiddenCosts.has(slice.key));
   const hoveredSlice = visibleCosts.find((slice) => slice.key === hoveredCost) ?? null;

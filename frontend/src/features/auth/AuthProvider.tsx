@@ -44,7 +44,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
-    setStatus((current) => (current === "authenticated" ? current : "loading"));
     try {
       const next = await authApi.session();
       setSession(next);
@@ -59,8 +58,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    let active = true;
+    authApi.session()
+      .then((next) => {
+        if (!active) return;
+        setSession(next);
+        setError(null);
+        setStatus("authenticated");
+      })
+      .catch((cause) => {
+        if (!active) return;
+        const next = classify(cause);
+        setSession(null);
+        setError(next.message);
+        setStatus(next.status);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     const invalidate = () => {

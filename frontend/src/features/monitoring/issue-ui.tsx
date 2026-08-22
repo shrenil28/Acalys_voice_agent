@@ -96,7 +96,6 @@ export function useToast() {
 export function Toast({
   toast,
   onDismiss,
-  tone,
 }: {
   toast: ToastMessage | null;
   onDismiss: () => void;
