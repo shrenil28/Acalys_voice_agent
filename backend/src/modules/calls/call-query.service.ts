@@ -16,11 +16,13 @@ import {
   sql,
   type SQL,
 } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { Database } from "../../common/db/database.js";
 import { assistants, calls, phoneNumbers } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import type { Principal } from "../../common/http/request-context.js";
 import { requestHash } from "../idempotency/idempotency.js";
+import { callSquadTargets, squads } from "../squads/squad.schema.js";
 import { serializeCall, serializeDashboardCall } from "./call.presenter.js";
 import type {
   DashboardCallFilterOptionsQuery,
@@ -39,6 +41,8 @@ type DashboardCursor = {
 };
 
 type OptionCursor = { v: 1; fingerprint: string; label: string; id: string };
+
+const callTarget = alias(callSquadTargets, "call_target");
 
 function encodeOpaque(value: object): string {
   return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
@@ -59,6 +63,7 @@ function decodeOpaque<T>(value: string | undefined, code: string): T | undefined
 
 function allowedAssistantCondition(principal?: Principal): SQL<unknown> | undefined {
   if (principal?.authType !== "apiKey" || !principal.allowedAssistants?.length) return undefined;
+  // Squad Calls deliberately participate using their authoritative materialized entry Assistant.
   return inArray(calls.assistantId, [...principal.allowedAssistants]);
 }
 
@@ -73,10 +78,15 @@ function dateRangeConditions(column: any, values: {
   return conditions;
 }
 
-function normalizeDashboardFingerprint(query: DashboardCallListQuery): string {
+function normalizedIds(values: readonly string[] | undefined): string[] {
+  return [...new Set(values ?? [])].sort();
+}
+
+export function normalizeDashboardFingerprint(query: DashboardCallListQuery): string {
   return requestHash({
     id: query.id ?? null,
     assistantIds: [...(query.assistantIds ?? [])].sort(),
+    squadIds: normalizedIds(query.squadIds),
     phoneNumberIds: [...(query.phoneNumberIds ?? [])].sort(),
     statuses: [...(query.statuses ?? [])].sort(),
     types: [...(query.types ?? [])].sort(),
@@ -154,6 +164,10 @@ function cursorValue(row: typeof calls.$inferSelect, sortBy: DashboardCallListQu
   }
 }
 
+function targetJoin() {
+  return and(eq(callTarget.id, calls.id), eq(callTarget.orgId, calls.orgId));
+}
+
 @Injectable()
 export class CallQueryService {
   constructor(@Inject(Database) private readonly database: Database) {}
@@ -162,34 +176,43 @@ export class CallQueryService {
     if (query.limit === 0) return [];
     const conditions: SQL<unknown>[] = [eq(calls.orgId, orgId)];
     if (query.id) conditions.push(eq(calls.id, query.id));
-    if (query.assistantId) conditions.push(eq(calls.assistantId, query.assistantId));
+    if (query.assistantId) conditions.push(and(eq(callTarget.targetKind, "assistant"), eq(calls.assistantId, query.assistantId))!);
     if (query.phoneNumberId) conditions.push(eq(calls.phoneNumberId, query.phoneNumberId));
     conditions.push(...dateRangeConditions(calls.createdAt, { gt: query.createdAtGt, ge: query.createdAtGe, lt: query.createdAtLt, le: query.createdAtLe }));
     conditions.push(...dateRangeConditions(calls.updatedAt, { gt: query.updatedAtGt, ge: query.updatedAtGe, lt: query.updatedAtLt, le: query.updatedAtLe }));
     const allowlist = allowedAssistantCondition(principal);
     if (allowlist) conditions.push(allowlist);
 
-    const rows = await this.database.db.select().from(calls).where(and(...conditions))
-      .orderBy(desc(calls.createdAt), desc(calls.id)).limit(query.limit);
-    return rows.map((row) => serializeCall(row));
+    const rows = await this.database.db.select({ call: calls, squadId: callTarget.squadId }).from(calls)
+      .innerJoin(callTarget, targetJoin())
+      .where(and(...conditions)).orderBy(desc(calls.createdAt), desc(calls.id)).limit(query.limit);
+    return rows.map((row) => serializeCall(row.call, undefined, { squadId: row.squadId }));
   }
 
   async getDashboard(orgId: string, id: string): Promise<DashboardCallEntity> {
     const [row] = await this.database.db.select({
       call: calls,
+      squadId: callTarget.squadId,
       assistantName: assistants.name,
       assistantDeletedAt: assistants.deletedAt,
+      squadName: squads.name,
+      squadDeletedAt: squads.deletedAt,
       phoneNumber: phoneNumbers.number,
       phoneNumberName: phoneNumbers.name,
       phoneNumberDeletedAt: phoneNumbers.deletedAt,
     }).from(calls)
+      .innerJoin(callTarget, targetJoin())
       .innerJoin(assistants, and(eq(assistants.id, calls.assistantId), eq(assistants.orgId, calls.orgId)))
+      .leftJoin(squads, and(eq(squads.id, callTarget.squadId), eq(squads.orgId, calls.orgId)))
       .leftJoin(phoneNumbers, and(eq(phoneNumbers.id, calls.phoneNumberId), eq(phoneNumbers.orgId, calls.orgId)))
       .where(and(eq(calls.orgId, orgId), eq(calls.id, id))).limit(1);
     if (!row) throw Errors.notFound("call");
     return serializeDashboardCall(row.call, {
       assistantName: row.assistantName,
       assistantDeletedAt: row.assistantDeletedAt,
+      squadId: row.squadId,
+      squadName: row.squadName,
+      squadDeletedAt: row.squadDeletedAt,
       phoneNumber: row.phoneNumber,
       phoneNumberName: row.phoneNumberName,
       phoneNumberDeletedAt: row.phoneNumberDeletedAt,
@@ -203,7 +226,8 @@ export class CallQueryService {
   }> {
     const base: SQL<unknown>[] = [eq(calls.orgId, orgId)];
     if (query.id) base.push(eq(calls.id, query.id));
-    if (query.assistantIds?.length) base.push(inArray(calls.assistantId, query.assistantIds));
+    if (query.assistantIds?.length) base.push(and(eq(callTarget.targetKind, "assistant"), inArray(calls.assistantId, query.assistantIds))!);
+    if (query.squadIds?.length) base.push(and(eq(callTarget.targetKind, "squad"), inArray(callTarget.squadId, normalizedIds(query.squadIds)))!);
     if (query.phoneNumberIds?.length) base.push(inArray(calls.phoneNumberId, query.phoneNumberIds));
     if (query.statuses?.length) base.push(inArray(calls.status, query.statuses));
     if (query.types?.length) base.push(inArray(calls.type, query.types));
@@ -223,18 +247,24 @@ export class CallQueryService {
     const [rows, counts] = await Promise.all([
       this.database.db.select({
         call: calls,
+        squadId: callTarget.squadId,
         assistantName: assistants.name,
         assistantDeletedAt: assistants.deletedAt,
+        squadName: squads.name,
+        squadDeletedAt: squads.deletedAt,
         phoneNumber: phoneNumbers.number,
         phoneNumberName: phoneNumbers.name,
         phoneNumberDeletedAt: phoneNumbers.deletedAt,
       }).from(calls)
+        .innerJoin(callTarget, targetJoin())
         .innerJoin(assistants, and(eq(assistants.id, calls.assistantId), eq(assistants.orgId, calls.orgId)))
+        .leftJoin(squads, and(eq(squads.id, callTarget.squadId), eq(squads.orgId, calls.orgId)))
         .leftJoin(phoneNumbers, and(eq(phoneNumbers.id, calls.phoneNumberId), eq(phoneNumbers.orgId, calls.orgId)))
         .where(and(...pageConditions))
         .orderBy(...dashboardOrder(query))
         .limit(query.limit + 1),
-      this.database.db.select({ totalCount: sql<number>`count(*)::int` }).from(calls).where(and(...base)),
+      this.database.db.select({ totalCount: sql<number>`count(*)::int` }).from(calls)
+        .innerJoin(callTarget, targetJoin()).where(and(...base)),
     ]);
 
     const hasMore = rows.length > query.limit;
@@ -245,6 +275,9 @@ export class CallQueryService {
       items: page.map((row) => serializeDashboardCall(row.call, {
         assistantName: row.assistantName,
         assistantDeletedAt: row.assistantDeletedAt,
+        squadId: row.squadId,
+        squadName: row.squadName,
+        squadDeletedAt: row.squadDeletedAt,
         phoneNumber: row.phoneNumber,
         phoneNumberName: row.phoneNumberName,
         phoneNumberDeletedAt: row.phoneNumberDeletedAt,
@@ -275,21 +308,40 @@ export class CallQueryService {
 
     if (query.kind === "endedReason") return this.endedReasonOptions(orgId, query, fingerprint, cursor);
     if (query.kind === "assistant") return this.assistantOptions(orgId, query, fingerprint, cursor);
+    if (query.kind === "squad") return this.squadOptions(orgId, query, fingerprint, cursor);
     return this.phoneNumberOptions(orgId, query, fingerprint, cursor);
   }
 
   private async assistantOptions(orgId: string, query: DashboardCallFilterOptionsQuery, fingerprint: string, cursor?: OptionCursor) {
     const label = sql<string>`coalesce(nullif(${assistants.name}, ''), ${calls.assistantId})`;
     const lowerLabel = sql<string>`lower(${label})`;
-    const conditions: SQL<unknown>[] = [eq(calls.orgId, orgId)];
+    const conditions: SQL<unknown>[] = [eq(calls.orgId, orgId), eq(callTarget.targetKind, "assistant")];
     if (query.q) conditions.push(or(ilike(assistants.name, `%${query.q}%`), ilike(calls.assistantId, `%${query.q}%`))!);
     if (cursor) conditions.push(or(gt(lowerLabel, cursor.label.toLowerCase()), and(eq(lowerLabel, cursor.label.toLowerCase()), or(gt(label, cursor.label), and(eq(label, cursor.label), gt(calls.assistantId, cursor.id)))))!);
 
     const rows = await this.database.db.select({ id: calls.assistantId, label, deletedAt: assistants.deletedAt })
-      .from(calls).innerJoin(assistants, and(eq(assistants.id, calls.assistantId), eq(assistants.orgId, calls.orgId)))
+      .from(calls).innerJoin(callTarget, targetJoin())
+      .innerJoin(assistants, and(eq(assistants.id, calls.assistantId), eq(assistants.orgId, calls.orgId)))
       .where(and(...conditions)).groupBy(calls.assistantId, assistants.name, assistants.deletedAt)
       .orderBy(lowerLabel, label, calls.assistantId).limit(query.limit + 1);
     return this.optionPage(rows.map((row) => ({ id: row.id, label: row.label, deleted: row.deletedAt !== null })), query.limit, fingerprint);
+  }
+
+  private async squadOptions(orgId: string, query: DashboardCallFilterOptionsQuery, fingerprint: string, cursor?: OptionCursor) {
+    const label = sql<string>`coalesce(nullif(${squads.name}, ''), ${callTarget.squadId})`;
+    const lowerLabel = sql<string>`lower(${label})`;
+    const conditions: SQL<unknown>[] = [eq(calls.orgId, orgId), eq(callTarget.targetKind, "squad"), isNotNull(callTarget.squadId)];
+    if (query.q) conditions.push(or(ilike(squads.name, `%${query.q}%`), ilike(callTarget.squadId, `%${query.q}%`))!);
+    if (cursor) conditions.push(or(gt(lowerLabel, cursor.label.toLowerCase()), and(eq(lowerLabel, cursor.label.toLowerCase()), or(gt(label, cursor.label), and(eq(label, cursor.label), gt(callTarget.squadId, cursor.id)))))!);
+
+    const rows = await this.database.db.select({ id: callTarget.squadId, label, deletedAt: squads.deletedAt })
+      .from(calls).innerJoin(callTarget, targetJoin())
+      .innerJoin(squads, and(eq(squads.id, callTarget.squadId), eq(squads.orgId, calls.orgId)))
+      .where(and(...conditions)).groupBy(callTarget.squadId, squads.name, squads.deletedAt)
+      .orderBy(lowerLabel, label, callTarget.squadId).limit(query.limit + 1);
+    const options = rows.filter((row): row is typeof row & { id: string } => row.id !== null)
+      .map((row) => ({ id: row.id, label: row.label, deleted: row.deletedAt !== null }));
+    return this.optionPage(options, query.limit, fingerprint);
   }
 
   private async phoneNumberOptions(orgId: string, query: DashboardCallFilterOptionsQuery, fingerprint: string, cursor?: OptionCursor) {
