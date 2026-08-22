@@ -25,11 +25,11 @@ export PORT=4100
 export DASHBOARD_ORIGIN="${DASHBOARD_ORIGIN:-https://localhost:3443}"
 export DASHBOARD_GATEWAY_SHARED_SECRET="$SHARED_SECRET"
 export AUTH_LOGIN_THROTTLE_KEY_SECRET
-# The serial browser suite intentionally drives many independent acceptance scenarios through one
-# loopback source address. Keep production's default at 300/minute, but give this synthetic single-IP
-# harness enough capacity to finish. Real Redis TTL/exhaustion semantics are tested separately by the
-# backend integration suite, so this does not remove rate-limit acceptance coverage.
-export EDGE_RATE_LIMIT_MAX="${EDGE_RATE_LIMIT_MAX:-600}"
+# The browser acceptance suite intentionally creates more than ten independent accounts through
+# one localhost source. Production remains 10 signup attempts/hour/IP by default; only this
+# synthetic harness raises that route-specific cap. The normal 300/minute global edge limiter is
+# left untouched and still runs with its production default throughout the E2E suite.
+export AUTH_SIGNUP_RATE_LIMIT_MAX="${AUTH_SIGNUP_RATE_LIMIT_MAX:-100}"
 export SESSION_COOKIE_NAME="${SESSION_COOKIE_NAME:-__Host-acalys_session}"
 export PLAYWRIGHT_BASE_URL="$FRONTEND_URL"
 export ACALYS_E2E_BACKEND_URL="$BACKEND_URL"
