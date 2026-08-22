@@ -292,7 +292,7 @@ test.describe.serial("production auth/session stack", () => {
   });
 
   test("real frontend gateway accepts a same-origin authenticated mutation and rejects forged cross-origin unsafe requests", async ({ page, context }) => {
-    const account = await signup(page, "gateway-origin");
+    await signup(page, "gateway-origin");
     const sameOriginName = `Gateway ${Date.now()}`;
     const accepted = await apiPost(page, "/auth/create-organization", { name: sameOriginName });
     expect(accepted.status).toBe(200);
