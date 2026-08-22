@@ -70,7 +70,15 @@ async function createOrganizationUi(page: Page, currentName: string, newName: st
 async function switchOrganizationUi(page: Page, currentName: string, targetName: string) {
   await page.getByRole("button", { name: currentName }).first().click();
   await page.getByRole("button", { name: "Switch organization" }).click();
+
+  const switchResponsePromise = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return response.request().method() === "POST" && url.pathname === "/api/acalys/auth/switch-organization";
+  });
   await page.getByRole("button", { name: new RegExp(targetName) }).click();
+  const switchResponse = await switchResponsePromise;
+  expect(switchResponse.status()).toBe(200);
+
   await expect
     .poll(async () => {
       const current = await sessionInfo(page);
