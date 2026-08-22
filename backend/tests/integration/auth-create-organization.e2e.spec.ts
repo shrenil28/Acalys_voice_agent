@@ -261,7 +261,7 @@ describe.sequential("organization creation session rotation", () => {
       payload: { name: "Token Hygiene Workspace" },
     });
     expect(response.statusCode).toBe(200);
-    expect(response.body).not.toContain(created.rawToken);
+    expect(response.body.includes(created.rawToken)).toBe(false);
 
     const persisted = await database.db.execute(sql`
       SELECT
@@ -277,6 +277,6 @@ describe.sequential("organization creation session rotation", () => {
       payload: { name: "Second Attempt With Old Cookie" },
     });
     expect(invalid.statusCode).toBe(401);
-    expect(invalid.body).not.toContain(created.rawToken);
+    expect(invalid.body.includes(created.rawToken)).toBe(false);
   });
 });
