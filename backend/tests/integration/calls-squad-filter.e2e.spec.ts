@@ -260,23 +260,28 @@ describe.sequential("Phase 1B.1 saved Squad Call ownership and filtering", () =>
     expect(foreignFilter.statusCode).toBe(200);
     expect(json<any[]>(foreignFilter)).toEqual([]);
 
-    await expectPgFailure(
-      db.client`UPDATE calls SET target_kind = 'squad', squad_id = ${otherSquad} WHERE id = ${directAssistantCall}`,
-      "23503",
-      "calls_squad_entry_identity_fk",
-    );
+    const directSql = await db.client.reserve();
+    try {
+      await expectPgFailure(
+        directSql`UPDATE calls SET target_kind = 'squad', squad_id = ${otherSquad} WHERE id = ${directAssistantCall}`,
+        "23503",
+        "calls_squad_entry_identity_fk",
+      );
 
-    await expectPgFailure(
-      db.client`UPDATE calls SET target_kind = 'assistant', squad_id = ${squadB} WHERE id = ${directAssistantCall}`,
-      "23514",
-      "calls_target_identity_chk",
-    );
+      await expectPgFailure(
+        directSql`UPDATE calls SET target_kind = 'assistant', squad_id = ${squadB} WHERE id = ${directAssistantCall}`,
+        "23514",
+        "calls_target_identity_chk",
+      );
 
-    await expectPgFailure(
-      db.client`UPDATE calls SET assistant_id = ${assistantA} WHERE id = ${squadBCall}`,
-      "23503",
-      "calls_squad_entry_identity_fk",
-    );
+      await expectPgFailure(
+        directSql`UPDATE calls SET assistant_id = ${assistantA} WHERE id = ${squadBCall}`,
+        "23503",
+        "calls_squad_entry_identity_fk",
+      );
+    } finally {
+      await directSql.release();
+    }
   });
 
   it("applies API-key allowedAssistants to Squad Calls through the authoritative entry Assistant", async () => {
