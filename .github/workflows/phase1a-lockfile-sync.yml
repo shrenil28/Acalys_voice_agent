@@ -1,0 +1,39 @@
+name: Phase 1A Lockfile Sync
+
+on:
+  push:
+    branches: [phase/1A-auth-session]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: phase1a-lockfile-sync
+  cancel-in-progress: true
+
+jobs:
+  sync-frontend-lockfile:
+    if: ${{ !startsWith(github.event.head_commit.message, 'chore(lock):') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: phase/1A-auth-session
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.19.0
+      - name: Recompute package lock deterministically
+        working-directory: frontend
+        run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+      - name: Commit lockfile when changed
+        run: |
+          if git diff --quiet -- frontend/package-lock.json; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add frontend/package-lock.json
+          git commit -m "chore(lock): sync frontend acceptance dependencies"
+          git push origin HEAD:phase/1A-auth-session
