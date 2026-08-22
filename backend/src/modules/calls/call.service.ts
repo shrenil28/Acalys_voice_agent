@@ -19,6 +19,7 @@ import { newId } from "../../common/security/ids.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
 import type { AssistantRuntimeConfiguration } from "../assistants/assistant-runtime.types.js";
+import { callSquadTargets, squads } from "../squads/squad.schema.js";
 import { assertCallTransition } from "./call-state-machine.js";
 import { serializeCall } from "./call.presenter.js";
 import type { CreateCallInput } from "./call.schemas.js";
@@ -31,6 +32,11 @@ class IdempotencyRaceError extends Error {}
 
 type CreateContext = { principal: Principal; requestId?: string };
 type CallRow = typeof calls.$inferSelect;
+type ResolvedCallTarget = {
+  targetKind: "assistant" | "squad";
+  assistantId: string;
+  squadId?: string;
+};
 
 function actor(context: CreateContext) {
   return { actorType: context.principal.authType === "session" ? "user" : "api_key", actorId: context.principal.actorId };
@@ -51,8 +57,6 @@ export class CallService {
     idempotencyRoute = "POST /call",
   ): Promise<CallEntity | CallEntity[]> {
     this.assertSupportedTarget(input);
-    const assistantId = input.assistantId!;
-    this.assertAssistantAllowlist(context.principal, assistantId);
 
     const idempotencyKey = rawIdempotencyKey ? this.parseIdempotencyKey(rawIdempotencyKey) : undefined;
     const hash = requestHash(input);
@@ -89,6 +93,8 @@ export class CallService {
         }
 
         if (!isWeb) await this.assertPhoneNumberTx(tx, orgId, input.phoneNumberId!);
+        const target = await this.resolveTargetTx(tx, orgId, input, context.principal);
+        const assistantId = target.assistantId;
 
         let runtime: AssistantRuntimeConfiguration | undefined;
         if (!input.schedulePlan) {
@@ -128,6 +134,16 @@ export class CallService {
         }))).returning();
         if (insertedRows.length !== plans.length) throw new Error("Call batch insert returned an unexpected row count.");
 
+        if (target.targetKind === "squad") {
+          const callIds = plans.map(({ callId }) => callId);
+          const bound = await tx.update(callSquadTargets).set({
+            targetKind: "squad",
+            squadId: target.squadId!,
+          }).where(and(eq(callSquadTargets.orgId, orgId), inArray(callSquadTargets.id, callIds)))
+            .returning({ id: callSquadTargets.id });
+          if (bound.length !== plans.length) throw new Error("Call Squad target binding returned an unexpected row count.");
+        }
+
         if (runtime) {
           await tx.insert(callRuntimeResolutions).values(plans.map(({ callId }) => this.runtimeResolutionValues(callId, runtime!, now)));
         }
@@ -154,7 +170,13 @@ export class CallService {
         await tx.insert(outboxEvents).values(plans.map(({ callId }) => ({
           id: newId("event"), orgId, eventType: input.schedulePlan ? "call.scheduled" : "call.queued",
           aggregateType: "call", aggregateId: callId,
-          payload: { callId, assistantId, status: initialStatus },
+          payload: {
+            callId,
+            targetKind: target.targetKind,
+            assistantId,
+            ...(target.squadId ? { squadId: target.squadId } : {}),
+            status: initialStatus,
+          },
           createdAt: now,
         })));
         await tx.insert(auditEvents).values(plans.map(({ callId }) => ({
@@ -162,7 +184,9 @@ export class CallService {
           action: "call.created", resourceType: "call", resourceId: callId, requestId: context.requestId,
           metadata: {
             type: isWeb ? "webCall" : "outboundPhoneCall",
+            targetKind: target.targetKind,
             assistantId,
+            ...(target.squadId ? { squadId: target.squadId } : {}),
             ...(input.assistantVersion ? { assistantVersion: input.assistantVersion } : {}),
             scheduled: Boolean(input.schedulePlan),
             batch: customers.length > 1,
@@ -177,7 +201,7 @@ export class CallService {
           if (!row) throw new Error(`Call insert result is missing ${callId}.`);
           return row;
         });
-        const response = created.map((row) => serializeCall(row, subscriptionLimits));
+        const response = created.map((row) => serializeCall(row, subscriptionLimits, { squadId: target.squadId }));
         const result: CallEntity | CallEntity[] = response.length === 1 ? response[0]! : response;
         if (idempotencyKey) {
           await tx.update(idempotencyKeys).set({
@@ -202,7 +226,9 @@ export class CallService {
     if (principal?.authType === "apiKey" && principal.allowedAssistants?.length) conditions.push(inArray(calls.assistantId, [...principal.allowedAssistants]));
     const [row] = await this.database.db.select().from(calls).where(and(...conditions)).limit(1);
     if (!row) throw Errors.notFound("call");
-    return serializeCall(row);
+    const [target] = await this.database.db.select({ squadId: callSquadTargets.squadId })
+      .from(callSquadTargets).where(and(eq(callSquadTargets.id, id), eq(callSquadTargets.orgId, orgId))).limit(1);
+    return serializeCall(row, undefined, { squadId: target?.squadId });
   }
 
   async transition(orgId: string, id: string, toStatus: CallStatus, options: {
@@ -230,7 +256,9 @@ export class CallService {
   }): Promise<CallEntity> {
     const [row] = await tx.select().from(calls).where(and(eq(calls.orgId, orgId), eq(calls.id, id))).limit(1).for("update");
     if (!row) throw Errors.notFound("call");
-    if (row.status === toStatus) return serializeCall(row);
+    const [target] = await tx.select({ squadId: callSquadTargets.squadId }).from(callSquadTargets)
+      .where(and(eq(callSquadTargets.orgId, orgId), eq(callSquadTargets.id, id))).limit(1);
+    if (row.status === toStatus) return serializeCall(row, undefined, { squadId: target?.squadId });
     assertCallTransition(row.status, toStatus);
 
     if ((options.resolvedAssistantVersionId === undefined) !== (options.resolvedAssistantVersionLabel === undefined)) {
@@ -272,7 +300,7 @@ export class CallService {
       id: newId("event"), orgId, eventType: "call.status.updated", aggregateType: "call", aggregateId: id,
       payload: { callId: id, fromStatus: row.status, toStatus }, createdAt: now,
     });
-    return serializeCall(updated);
+    return serializeCall(updated, undefined, { squadId: target?.squadId });
   }
 
   runtimeResolutionValues(callId: string, runtime: AssistantRuntimeConfiguration, now = new Date()) {
@@ -296,14 +324,41 @@ export class CallService {
   }
 
   private assertSupportedTarget(input: CreateCallInput): void {
-    if (!input.assistantId) throw new ApiError(422, "CALL_TARGET_MODE_UNAVAILABLE", "This phase supports saved assistantId call targets. Transient assistants and Squads will be enabled with their runtime resolvers.", {});
+    if (input.assistant || input.squad) {
+      throw new ApiError(422, "CALL_TARGET_MODE_UNAVAILABLE", "This phase supports saved assistantId and saved squadId Call targets. Transient Assistant and Squad configurations require their future runtime resolvers.", {});
+    }
+    if (!input.assistantId && !input.squadId) {
+      throw new ApiError(422, "CALL_TARGET_MODE_UNAVAILABLE", "A saved assistantId or saved squadId Call target is required.", {});
+    }
     if (input.phoneNumber) throw new ApiError(422, "TRANSIENT_PHONE_NUMBER_UNAVAILABLE", "This phase requires a saved organization phoneNumberId for outbound phone calls.", {});
   }
 
-  private assertAssistantAllowlist(principal: Principal, assistantId: string): void {
+  private async resolveTargetTx(tx: any, orgId: string, input: CreateCallInput, principal: Principal): Promise<ResolvedCallTarget> {
+    if (input.assistantId) {
+      this.assertAssistantAllowlist(principal, input.assistantId, "assistant");
+      return { targetKind: "assistant", assistantId: input.assistantId };
+    }
+
+    const [squad] = await tx.select({
+      id: squads.id,
+      entryAssistantId: squads.entryAssistantId,
+    }).from(squads).where(and(
+      eq(squads.orgId, orgId),
+      eq(squads.id, input.squadId!),
+      isNull(squads.deletedAt),
+    )).limit(1).for("update");
+    if (!squad) throw Errors.notFound("squad");
+
+    // API-key Assistant allowlists remain authoritative for Squad-backed Calls. The allowed
+    // Assistant is derived from the locked Squad record, never from caller-supplied metadata.
+    this.assertAssistantAllowlist(principal, squad.entryAssistantId, "squad");
+    return { targetKind: "squad", assistantId: squad.entryAssistantId, squadId: squad.id };
+  }
+
+  private assertAssistantAllowlist(principal: Principal, assistantId: string, hiddenResource: "assistant" | "squad"): void {
     if (principal.authType !== "apiKey") return;
     const allowed = principal.allowedAssistants ?? [];
-    if (allowed.length > 0 && !allowed.includes(assistantId)) throw Errors.notFound("assistant");
+    if (allowed.length > 0 && !allowed.includes(assistantId)) throw Errors.notFound(hiddenResource);
   }
 
   private async assertPhoneNumberTx(tx: any, orgId: string, phoneNumberId: string): Promise<void> {
