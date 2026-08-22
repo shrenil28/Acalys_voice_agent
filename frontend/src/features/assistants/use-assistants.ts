@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useState, useSyncExternalStore } from "react";
 import type { AcalysAssistant, AssistantCallLog, ConfigCardSection } from "@/types/acalys-assistant";
 import {
   createAssistantFromTemplate as buildAssistantFromTemplate,
@@ -235,15 +235,19 @@ export const MOCK_CALL_LOGS: AssistantCallLog[] = [
 ];
 
 const STORAGE_KEY = "acalys.assistants.v1";
+const EMPTY_ASSISTANTS: AcalysAssistant[] = [];
+const assistantListeners = new Set<() => void>();
+let cachedStorageValue: string | null | undefined;
+let cachedAssistants: AcalysAssistant[] = EMPTY_ASSISTANTS;
+let storageWriteUnavailable = false;
 
 type StoredAssistant = Partial<AcalysAssistant> & { id?: unknown; name?: unknown };
 
-function readStoredAssistants(): AcalysAssistant[] {
+function parseStoredAssistants(raw: string | null): AcalysAssistant[] {
+  if (!raw) return EMPTY_ASSISTANTS;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) return EMPTY_ASSISTANTS;
     return parsed.filter((item): item is AcalysAssistant => {
       if (!item || typeof item !== "object") return false;
       const candidate = item as StoredAssistant;
@@ -256,77 +260,100 @@ function readStoredAssistants(): AcalysAssistant[] {
         && typeof candidate.voice === "object";
     });
   } catch {
-    return [];
+    return EMPTY_ASSISTANTS;
   }
 }
 
-function writeStoredAssistants(assistants: AcalysAssistant[]) {
+function readStoredAssistants(): AcalysAssistant[] {
+  if (typeof window === "undefined") return EMPTY_ASSISTANTS;
+  if (storageWriteUnavailable) return cachedAssistants;
+
+  let raw: string | null = null;
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(assistants));
+    raw = window.localStorage.getItem(STORAGE_KEY);
   } catch {
-    // Storage can be unavailable in private/quota-constrained contexts. The live
-    // in-memory editor remains usable rather than turning persistence into a crash.
+    storageWriteUnavailable = true;
+    return cachedAssistants;
   }
+
+  if (cachedStorageValue === raw) return cachedAssistants;
+  cachedStorageValue = raw;
+  cachedAssistants = parseStoredAssistants(raw);
+  return cachedAssistants;
 }
+
+function publishAssistants(next: AcalysAssistant[]) {
+  cachedAssistants = next;
+  const raw = JSON.stringify(next);
+  cachedStorageValue = raw;
+  try {
+    window.localStorage.setItem(STORAGE_KEY, raw);
+    storageWriteUnavailable = false;
+  } catch {
+    storageWriteUnavailable = true;
+  }
+  for (const listener of assistantListeners) listener();
+}
+
+function subscribeAssistants(listener: () => void) {
+  assistantListeners.add(listener);
+  return () => assistantListeners.delete(listener);
+}
+
+function serverAssistantsSnapshot() {
+  return EMPTY_ASSISTANTS;
+}
+
+const noopSubscribe = () => () => {};
+const hydratedClientSnapshot = () => true;
+const hydratedServerSnapshot = () => false;
+
+type SelectionState = {
+  observedInitialId: string | undefined;
+  requestedId: string | null;
+};
 
 /**
- * Runtime Assistant editor store. It starts empty for a new browser/workspace and
- * persists user-created Assistants instead of silently injecting demo fixtures.
+ * Runtime Assistant editor store. A new workspace has zero Assistants. User-created
+ * Assistants are persisted and shared by every mounted consumer without effect-based
+ * hydration, so the server/hydration pass stays deterministic.
  */
 export function useAssistants(initialSelectedId?: string) {
-  const initialSelectedIdRef = useRef(initialSelectedId);
-  const [assistants, setAssistants] = useState<AcalysAssistant[]>([]);
-  const [hydrated, setHydrated] = useState(false);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const assistants = useSyncExternalStore(
+    subscribeAssistants,
+    readStoredAssistants,
+    serverAssistantsSnapshot,
+  );
+  const hydrated = useSyncExternalStore(
+    noopSubscribe,
+    hydratedClientSnapshot,
+    hydratedServerSnapshot,
+  );
+  const [selection, setSelection] = useState<SelectionState>(() => ({
+    observedInitialId: initialSelectedId,
+    requestedId: initialSelectedId ?? null,
+  }));
   const [activeTab, setActiveTab] = useState<"assistant" | "logs" | "tools" | "analysis" | "advanced">("assistant");
   const [activeConfigDrawerSection, setActiveConfigDrawerSection] = useState<ConfigCardSection | null>(null);
-
   const [isCallActive, setIsCallActive] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [callDurationSeconds, setCallDurationSeconds] = useState(0);
   const [isComposerOpen, setIsComposerOpen] = useState(false);
 
-  useEffect(() => {
-    const stored = readStoredAssistants();
-    setAssistants(stored);
-    const requested = initialSelectedIdRef.current;
-    setSelectedId(
-      requested && stored.some((assistant) => assistant.id === requested)
-        ? requested
-        : stored[0]?.id ?? null,
-    );
-    setHydrated(true);
-  }, []);
+  const requestedId = selection.observedInitialId === initialSelectedId
+    ? selection.requestedId
+    : initialSelectedId ?? null;
+  const selectedAssistant = (requestedId
+    ? assistants.find((assistant) => assistant.id === requestedId)
+    : undefined) ?? assistants[0];
+  const selectedId = selectedAssistant?.id ?? null;
 
-  useEffect(() => {
-    if (!hydrated) return;
-    writeStoredAssistants(assistants);
-  }, [assistants, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated || !initialSelectedId) return;
-    if (assistants.some((assistant) => assistant.id === initialSelectedId)) {
-      setSelectedId(initialSelectedId);
-    }
-  }, [assistants, hydrated, initialSelectedId]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    if (assistants.length === 0) {
-      if (selectedId !== null) setSelectedId(null);
-      return;
-    }
-    if (!selectedId || !assistants.some((assistant) => assistant.id === selectedId)) {
-      setSelectedId(assistants[0]!.id);
-    }
-  }, [assistants, hydrated, selectedId]);
-
-  const selectedAssistant = selectedId
-    ? assistants.find((assistant) => assistant.id === selectedId) ?? assistants[0]
-    : assistants[0];
+  const setSelectedId = useCallback((id: string | null) => {
+    setSelection({ observedInitialId: initialSelectedId, requestedId: id });
+  }, [initialSelectedId]);
 
   const updateAssistant = useCallback((id: string, updates: Partial<AcalysAssistant>) => {
-    setAssistants((prev) => prev.map((item) => (
+    publishAssistants(readStoredAssistants().map((item) => (
       item.id === id
         ? { ...item, ...updates, updatedAt: new Date().toISOString() }
         : item
@@ -334,7 +361,7 @@ export function useAssistants(initialSelectedId?: string) {
   }, []);
 
   const updateModelConfig = useCallback((id: string, updates: Partial<AcalysAssistant["model"]>) => {
-    setAssistants((prev) => prev.map((item) => (
+    publishAssistants(readStoredAssistants().map((item) => (
       item.id === id
         ? { ...item, model: { ...item.model, ...updates }, updatedAt: new Date().toISOString() }
         : item
@@ -342,7 +369,7 @@ export function useAssistants(initialSelectedId?: string) {
   }, []);
 
   const updateVoiceConfig = useCallback((id: string, updates: Partial<AcalysAssistant["voice"]>) => {
-    setAssistants((prev) => prev.map((item) => (
+    publishAssistants(readStoredAssistants().map((item) => (
       item.id === id
         ? { ...item, voice: { ...item.voice, ...updates }, updatedAt: new Date().toISOString() }
         : item
@@ -350,7 +377,7 @@ export function useAssistants(initialSelectedId?: string) {
   }, []);
 
   const updateTranscriberConfig = useCallback((id: string, updates: Partial<AcalysAssistant["transcriber"]>) => {
-    setAssistants((prev) => prev.map((item) => (
+    publishAssistants(readStoredAssistants().map((item) => (
       item.id === id
         ? { ...item, transcriber: { ...item.transcriber, ...updates }, updatedAt: new Date().toISOString() }
         : item
@@ -358,7 +385,7 @@ export function useAssistants(initialSelectedId?: string) {
   }, []);
 
   const updateAnalysisConfig = useCallback((id: string, updates: Partial<AcalysAssistant["analysis"]>) => {
-    setAssistants((prev) => prev.map((item) => (
+    publishAssistants(readStoredAssistants().map((item) => (
       item.id === id
         ? { ...item, analysis: { ...item.analysis, ...updates }, updatedAt: new Date().toISOString() }
         : item
@@ -366,7 +393,7 @@ export function useAssistants(initialSelectedId?: string) {
   }, []);
 
   const updateAdvancedConfig = useCallback((id: string, updates: Partial<AcalysAssistant["advanced"]>) => {
-    setAssistants((prev) => prev.map((item) => (
+    publishAssistants(readStoredAssistants().map((item) => (
       item.id === id
         ? { ...item, advanced: { ...item.advanced, ...updates }, updatedAt: new Date().toISOString() }
         : item
@@ -374,21 +401,23 @@ export function useAssistants(initialSelectedId?: string) {
   }, []);
 
   const createAssistant = useCallback(() => {
-    const assistant = createScratchAssistant(assistants.length + 1);
-    setAssistants((prev) => [assistant, ...prev]);
-    setSelectedId(assistant.id);
+    const current = readStoredAssistants();
+    const assistant = createScratchAssistant(current.length + 1);
+    publishAssistants([assistant, ...current]);
+    setSelection({ observedInitialId: initialSelectedId, requestedId: assistant.id });
     return assistant;
-  }, [assistants.length]);
+  }, [initialSelectedId]);
 
   const createAssistantFromTemplate = useCallback((templateId: AssistantTemplateId) => {
     const assistant = buildAssistantFromTemplate(templateId);
-    setAssistants((prev) => [assistant, ...prev]);
-    setSelectedId(assistant.id);
+    publishAssistants([assistant, ...readStoredAssistants()]);
+    setSelection({ observedInitialId: initialSelectedId, requestedId: assistant.id });
     return assistant;
-  }, []);
+  }, [initialSelectedId]);
 
   const duplicateAssistant = useCallback((id: string) => {
-    const target = assistants.find((assistant) => assistant.id === id);
+    const current = readStoredAssistants();
+    const target = current.find((assistant) => assistant.id === id);
     if (!target) return undefined;
     const now = new Date().toISOString();
     const duplicated: AcalysAssistant = {
@@ -399,26 +428,25 @@ export function useAssistants(initialSelectedId?: string) {
       createdAt: now,
       updatedAt: now,
     };
-    setAssistants((prev) => [duplicated, ...prev]);
-    setSelectedId(duplicated.id);
+    publishAssistants([duplicated, ...current]);
+    setSelection({ observedInitialId: initialSelectedId, requestedId: duplicated.id });
     return duplicated;
-  }, [assistants]);
+  }, [initialSelectedId]);
 
   const deleteAssistant = useCallback((id: string) => {
-    setAssistants((prev) => prev.filter((assistant) => assistant.id !== id));
+    publishAssistants(readStoredAssistants().filter((assistant) => assistant.id !== id));
   }, []);
 
   const reorderAssistants = useCallback((orderedIds: string[]) => {
-    setAssistants((prev) => {
-      const byId = new Map(prev.map((assistant) => [assistant.id, assistant]));
-      const ordered = orderedIds.flatMap((id) => {
-        const assistant = byId.get(id);
-        if (!assistant) return [];
-        byId.delete(id);
-        return [assistant];
-      });
-      return [...ordered, ...byId.values()];
+    const current = readStoredAssistants();
+    const byId = new Map(current.map((assistant) => [assistant.id, assistant]));
+    const ordered = orderedIds.flatMap((id) => {
+      const assistant = byId.get(id);
+      if (!assistant) return [];
+      byId.delete(id);
+      return [assistant];
     });
+    publishAssistants([...ordered, ...byId.values()]);
   }, []);
 
   return {
