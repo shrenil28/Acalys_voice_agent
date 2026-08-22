@@ -51,6 +51,7 @@ const ICONS_BASE = "/assets/assistants/icons";
 const FOLDER_STORAGE_KEY = "acalys.assistant-folders.v1";
 
 function readFolders(): AssistantFolder[] {
+  if (typeof window === "undefined") return [];
   try {
     const raw = window.localStorage.getItem(FOLDER_STORAGE_KEY);
     if (!raw) return [];
@@ -60,11 +61,21 @@ function readFolders(): AssistantFolder[] {
       if (!item || typeof item !== "object") return false;
       const value = item as Partial<AssistantFolder>;
       return typeof value.id === "string"
+        && value.id.length > 0
         && typeof value.name === "string"
+        && value.name.trim().length > 0
         && typeof value.isExpanded === "boolean";
     });
   } catch {
     return [];
+  }
+}
+
+function persistFolders(folders: AssistantFolder[]) {
+  try {
+    window.localStorage.setItem(FOLDER_STORAGE_KEY, JSON.stringify(folders));
+  } catch {
+    // Folder persistence is a convenience layer; keep the live panel usable.
   }
 }
 
@@ -77,8 +88,9 @@ export function AssistantsListPanel({
   onMoveAssistant,
   onReorderAssistants,
 }: AssistantsListPanelProps) {
-  const [folders, setFolders] = useState<AssistantFolder[]>([]);
-  const [foldersHydrated, setFoldersHydrated] = useState(false);
+  // This panel only mounts after the parent Assistant store reports client hydration,
+  // so a lazy read avoids both a server mismatch and React 19 set-state-in-effect.
+  const [folders, setFolders] = useState<AssistantFolder[]>(readFolders);
   const [searchQuery, setSearchQuery] = useState("");
   const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH);
   const [isResizing, setIsResizing] = useState(false);
@@ -98,19 +110,13 @@ export function AssistantsListPanel({
   const pickedUpOriginalOrderRef = useRef<string[] | null>(null);
   const activeResizeCleanupRef = useRef<(() => void) | null>(null);
 
-  useEffect(() => {
-    setFolders(readFolders());
-    setFoldersHydrated(true);
-  }, []);
-
-  useEffect(() => {
-    if (!foldersHydrated) return;
-    try {
-      window.localStorage.setItem(FOLDER_STORAGE_KEY, JSON.stringify(folders));
-    } catch {
-      // Folder persistence is a convenience layer; the live panel remains usable.
-    }
-  }, [folders, foldersHydrated]);
+  const commitFolders = (change: (current: AssistantFolder[]) => AssistantFolder[]) => {
+    setFolders((current) => {
+      const next = change(current);
+      persistFolders(next);
+      return next;
+    });
+  };
 
   useEffect(() => {
     if (!openAssistantMenuId && !openFolderMenuId && !isTemplatesMenuOpen) return;
@@ -135,7 +141,10 @@ export function AssistantsListPanel({
     document.body.style.userSelect = "none";
 
     const handleMove = (moveEvent: MouseEvent) => {
-      setPanelWidth(Math.min(MAX_PANEL_WIDTH, Math.max(MIN_PANEL_WIDTH, startWidth + moveEvent.clientX - startX)));
+      setPanelWidth(Math.min(
+        MAX_PANEL_WIDTH,
+        Math.max(MIN_PANEL_WIDTH, startWidth + moveEvent.clientX - startX),
+      ));
     };
     const handleUp = () => {
       window.removeEventListener("mousemove", handleMove);
@@ -164,7 +173,7 @@ export function AssistantsListPanel({
   const createFolder = () => {
     const name = newFolderName.trim();
     if (!name) return;
-    setFolders((current) => [
+    commitFolders((current) => [
       ...current,
       { id: `folder-${crypto.randomUUID()}`, name, isExpanded: true },
     ]);
@@ -176,17 +185,23 @@ export function AssistantsListPanel({
     for (const assistant of assistants) {
       if (assistant.folderId === folderId) onMoveAssistant(assistant.id, null);
     }
-    setFolders((current) => current.filter((folder) => folder.id !== folderId));
+    commitFolders((current) => current.filter((folder) => folder.id !== folderId));
   };
 
   const saveFolderRename = (folderId: string) => {
     const name = editingFolderName.trim();
     if (name) {
-      setFolders((current) => current.map((folder) => (
+      commitFolders((current) => current.map((folder) => (
         folder.id === folderId ? { ...folder, name } : folder
       )));
     }
     setEditingFolderId(null);
+  };
+
+  const toggleFolder = (folderId: string) => {
+    commitFolders((current) => current.map((folder) => (
+      folder.id === folderId ? { ...folder, isExpanded: !folder.isExpanded } : folder
+    )));
   };
 
   const moveAssistantToFolder = (assistantId: string, folderId: string | null) => {
@@ -240,7 +255,9 @@ export function AssistantsListPanel({
       const visibleIds = filteredAssistants.map((item) => item.id);
       const currentIndex = visibleIds.indexOf(assistant.id);
       const targetIndex = event.key === "ArrowDown" ? currentIndex + 1 : currentIndex - 1;
-      if (targetIndex >= 0 && targetIndex < visibleIds.length) reorder(assistant.id, visibleIds[targetIndex]!);
+      if (targetIndex >= 0 && targetIndex < visibleIds.length) {
+        reorder(assistant.id, visibleIds[targetIndex]!);
+      }
       return;
     }
     if (event.key === "Escape") {
@@ -274,7 +291,9 @@ export function AssistantsListPanel({
         onDragOver={(event) => {
           event.preventDefault();
           event.dataTransfer.dropEffect = "move";
-          if (draggedIdRef.current && draggedIdRef.current !== assistant.id) setDragOverId(assistant.id);
+          if (draggedIdRef.current && draggedIdRef.current !== assistant.id) {
+            setDragOverId(assistant.id);
+          }
         }}
         onDrop={(event) => {
           event.preventDefault();
@@ -307,7 +326,9 @@ export function AssistantsListPanel({
             inFolder && "py-1.5",
           )}
         >
-          {isSelected ? <div className="absolute left-0 top-1/2 h-[calc(100%_-_16px)] min-h-8 w-0.5 -translate-y-1/2 rounded-full bg-teal-500" /> : null}
+          {isSelected ? (
+            <div className="absolute left-0 top-1/2 h-[calc(100%_-_16px)] min-h-8 w-0.5 -translate-y-1/2 rounded-full bg-teal-500" />
+          ) : null}
           <div className="min-w-0 flex-1 pr-1">
             <span className="block overflow-hidden text-ellipsis whitespace-nowrap text-[13px] font-medium leading-[16.25px] text-zinc-200">
               {assistant.name}
@@ -350,11 +371,16 @@ export function AssistantsListPanel({
                       <FolderInput className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
                       <span className="truncate">Move to folder</span>
                     </span>
-                    <ChevronRight className={cn("h-3.5 w-3.5 shrink-0 text-zinc-500 transition-transform", showSubmenuId === assistant.id && "rotate-90 text-zinc-300")} />
+                    <ChevronRight className={cn(
+                      "h-3.5 w-3.5 shrink-0 text-zinc-500 transition-transform",
+                      showSubmenuId === assistant.id && "rotate-90 text-zinc-300",
+                    )} />
                   </button>
                   {showSubmenuId === assistant.id ? (
                     <div className="mt-0.5 border-t border-zinc-800/80 bg-zinc-950/60 py-1">
-                      <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">Select Folder</div>
+                      <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                        Select Folder
+                      </div>
                       {folders.length === 0 ? (
                         <div className="px-3 py-1.5 text-[11px] italic text-zinc-500">No folders created</div>
                       ) : folders.map((folder) => (
@@ -400,7 +426,10 @@ export function AssistantsListPanel({
         onMouseDown={handleResizeMouseDown}
         className="group absolute inset-y-0 right-0 z-20 w-3 cursor-ew-resize touch-none"
       >
-        <div className={cn("ml-auto h-full w-px transition-colors", isResizing ? "w-0.5 bg-teal-500" : "bg-zinc-800 group-hover:bg-zinc-600")} />
+        <div className={cn(
+          "ml-auto h-full w-px transition-colors",
+          isResizing ? "w-0.5 bg-teal-500" : "bg-zinc-800 group-hover:bg-zinc-600",
+        )} />
       </div>
 
       <div className="shrink-0 border-b border-zinc-800">
@@ -438,7 +467,10 @@ export function AssistantsListPanel({
                       isTemplatesMenuOpen && "bg-zinc-800",
                     )}
                   >
-                    <ChevronDown className={cn("h-3.5 w-3.5 shrink-0 transition-transform", isTemplatesMenuOpen && "rotate-180")} />
+                    <ChevronDown className={cn(
+                      "h-3.5 w-3.5 shrink-0 transition-transform",
+                      isTemplatesMenuOpen && "rotate-180",
+                    )} />
                   </button>
                 </div>
               </div>
@@ -478,7 +510,13 @@ export function AssistantsListPanel({
           </div>
 
           <div className="relative flex-1">
-            <Image src={`${ICONS_BASE}/icon-28.svg`} alt="" width={16} height={16} className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
+            <Image
+              src={`${ICONS_BASE}/icon-28.svg`}
+              alt=""
+              width={16}
+              height={16}
+              className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400"
+            />
             <input
               type="text"
               placeholder="Search Assistants"
@@ -535,13 +573,18 @@ export function AssistantsListPanel({
                         <div
                           className="flex min-w-0 flex-1 items-center gap-1.5"
                           onClick={() => {
-                            if (editingFolderId !== folder.id) {
-                              setFolders((current) => current.map((item) => item.id === folder.id ? { ...item, isExpanded: !item.isExpanded } : item));
-                            }
+                            if (editingFolderId !== folder.id) toggleFolder(folder.id);
                           }}
                         >
-                          <ChevronRight className={cn("h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform", folder.isExpanded && "rotate-90")} />
-                          {folder.isExpanded ? <FolderOpen className="h-3.5 w-3.5 shrink-0 text-zinc-400" /> : <Folder className="h-3.5 w-3.5 shrink-0 text-zinc-400" />}
+                          <ChevronRight className={cn(
+                            "h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform",
+                            folder.isExpanded && "rotate-90",
+                          )} />
+                          {folder.isExpanded ? (
+                            <FolderOpen className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                          ) : (
+                            <Folder className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                          )}
                           {editingFolderId === folder.id ? (
                             <input
                               autoFocus
@@ -572,7 +615,10 @@ export function AssistantsListPanel({
                             <MoreVertical className="h-3.5 w-3.5" />
                           </button>
                           {openFolderMenuId === folder.id ? (
-                            <div onClick={(event) => event.stopPropagation()} className="absolute right-0 top-6 z-30 w-36 rounded-lg border border-zinc-800 bg-zinc-900 py-1 text-xs text-white shadow-xl">
+                            <div
+                              onClick={(event) => event.stopPropagation()}
+                              className="absolute right-0 top-6 z-30 w-36 rounded-lg border border-zinc-800 bg-zinc-900 py-1 text-xs text-white shadow-xl"
+                            >
                               <button
                                 type="button"
                                 onClick={() => {
@@ -602,7 +648,9 @@ export function AssistantsListPanel({
                       {folder.isExpanded ? (
                         <div className="mt-0.5 flex flex-col gap-0.5 pl-1.5">
                           {folderAssistants.length === 0 ? (
-                            <div className="select-none py-0.5 pl-6 text-[11px] italic text-zinc-500">No items in this section</div>
+                            <div className="select-none py-0.5 pl-6 text-[11px] italic text-zinc-500">
+                              No items in this section
+                            </div>
                           ) : folderAssistants.map((assistant) => renderAssistantRow(assistant, true))}
                         </div>
                       ) : null}
@@ -624,7 +672,11 @@ export function AssistantsListPanel({
                 <h3 className="text-base font-semibold text-white">Create Folder</h3>
                 <p className="mt-1 text-xs text-zinc-400">Create a new folder to organize your assistants.</p>
               </div>
-              <button type="button" onClick={() => setIsCreateFolderOpen(false)} className="rounded-md p-1 text-zinc-400 transition-colors hover:text-white">
+              <button
+                type="button"
+                onClick={() => setIsCreateFolderOpen(false)}
+                className="rounded-md p-1 text-zinc-400 transition-colors hover:text-white"
+              >
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -640,8 +692,21 @@ export function AssistantsListPanel({
               className="w-full rounded-lg border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 transition-colors focus:border-zinc-700 focus:outline-none focus:ring-1 focus:ring-zinc-700"
             />
             <div className="flex items-center justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setIsCreateFolderOpen(false)} className="cursor-pointer rounded-lg bg-zinc-800 px-4 py-2 text-xs font-medium text-zinc-300 transition-colors hover:bg-zinc-700">Cancel</button>
-              <button type="button" onClick={createFolder} disabled={!newFolderName.trim()} className="cursor-pointer rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black shadow-sm transition-colors hover:bg-zinc-200 disabled:cursor-not-allowed disabled:opacity-50">Create Folder</button>
+              <button
+                type="button"
+                onClick={() => setIsCreateFolderOpen(false)}
+                className="cursor-pointer rounded-lg bg-zinc-800 px-4 py-2 text-xs font-medium text-zinc-300 transition-colors hover:bg-zinc-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={createFolder}
+                disabled={!newFolderName.trim()}
+                className="cursor-pointer rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black shadow-sm transition-colors hover:bg-zinc-200 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Create Folder
+              </button>
             </div>
           </div>
         </div>
