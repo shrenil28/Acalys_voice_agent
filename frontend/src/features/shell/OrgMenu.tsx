@@ -313,10 +313,11 @@ export function OrgMenu({ collapsed = false }: OrgMenuProps) {
             </div>
             <form onSubmit={(e) => void handleCreateOrg(e)} className="mt-4 flex flex-col gap-4">
               <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                <label htmlFor="create-organization-name" className="block text-xs font-medium text-zinc-300 mb-1.5">
                   Organization Name
                 </label>
                 <input
+                  id="create-organization-name"
                   type="text"
                   required
                   maxLength={120}
@@ -361,8 +362,8 @@ function ThemeButton({ active, title, onClick, children }: { active: boolean; ti
       onClick={onClick}
       title={title}
       className={cn(
-        "flex flex-1 items-center justify-center rounded-md py-1.5 text-zinc-400 transition-colors hover:text-white",
-        active && "border border-zinc-700 bg-zinc-800 text-teal-400 shadow-sm",
+        "flex h-7 w-16 items-center justify-center rounded-md transition-all",
+        active ? "bg-zinc-700 text-white shadow-sm" : "text-zinc-500 hover:bg-zinc-800/80 hover:text-zinc-300",
       )}
     >
       {children}
