@@ -1,0 +1,102 @@
+import { z } from "zod";
+
+export const TranscriberConfigSchema = z.object({
+  provider: z.enum(["deepgram", "assembly-ai", "whisper", "gladia", "speechmatics"]),
+  model: z.string().trim().min(1).max(120),
+  language: z.string().trim().min(2).max(35),
+}).strict();
+
+export const ModelConfigSchema = z.object({
+  provider: z.enum(["openai", "anthropic", "groq", "together", "anyscale", "custom-llm"]),
+  model: z.string().trim().min(1).max(160),
+  temperature: z.number().finite().min(0).max(2),
+  maxTokens: z.number().int().min(1).max(1_000_000).optional(),
+  systemPrompt: z.string().max(250_000),
+  firstMessage: z.string().max(20_000),
+  firstMessageMode: z.enum([
+    "assistant-speaks-first",
+    "user-speaks-first",
+    "assistant-speaks-first-with-model-generated-message",
+  ]),
+}).strict();
+
+export const VoiceConfigSchema = z.object({
+  provider: z.enum(["acalys", "vapi", "elevenlabs", "playht", "azure", "cartesia", "deepgram", "openai", "rime", "lmnt"]),
+  voiceId: z.string().trim().min(1).max(240),
+  name: z.string().trim().min(1).max(160),
+  model: z.string().trim().min(1).max(160).optional(),
+  speed: z.number().finite().min(0.25).max(4).optional(),
+  stability: z.number().finite().min(0).max(1).optional(),
+  similarityBoost: z.number().finite().min(0).max(1).optional(),
+}).strict();
+
+export const ToolConfigSchema = z.object({
+  id: z.string().trim().min(1).max(100).optional(),
+  type: z.enum(["endCall", "transferCall", "dtmf", "function", "ghl", "make"]),
+  name: z.string().trim().min(1).max(120),
+  description: z.string().max(4_000),
+  enabled: z.boolean(),
+  functionName: z.string().trim().min(1).max(160).optional(),
+  destNumber: z.string().trim().min(1).max(80).optional(),
+  parameters: z.record(z.string(), z.unknown()).optional(),
+}).strict();
+
+export const AnalysisConfigSchema = z.object({
+  structuredDataSchema: z.string().max(250_000),
+  summaryPrompt: z.string().max(100_000),
+  successEvaluationPrompt: z.string().max(100_000),
+  successEvaluationRubric: z.enum(["NumericScore", "Checklist", "Descriptive"]),
+}).strict();
+
+export const AdvancedConfigSchema = z.object({
+  silenceTimeoutSeconds: z.number().int().min(1).max(3_600),
+  maxDurationSeconds: z.number().int().min(1).max(86_400),
+  backgroundSound: z.enum(["off", "office", "cafe", "rain"]),
+  recordingEnabled: z.boolean(),
+  privacyMode: z.boolean(),
+  serverUrl: z.union([z.literal(""), z.string().url().max(2_048)]),
+  serverUrlSecret: z.string().max(8_192),
+}).strict();
+
+export const FileBindingSchema = z.object({
+  id: z.string().trim().min(1).max(100),
+  name: z.string().trim().min(1).max(512),
+  size: z.string().trim().min(1).max(80),
+}).strict();
+
+export const CreateAssistantSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  version: z.string().trim().min(1).max(32).optional(),
+  folderId: z.string().trim().min(1).max(100).nullable().optional(),
+  transcriber: TranscriberConfigSchema.partial().optional(),
+  model: ModelConfigSchema.partial().optional(),
+  voice: VoiceConfigSchema.partial().optional(),
+  tools: z.array(ToolConfigSchema).max(100).optional(),
+  analysis: AnalysisConfigSchema.partial().optional(),
+  advanced: AdvancedConfigSchema.partial().optional(),
+  files: z.array(FileBindingSchema).max(500).optional(),
+}).strict();
+
+export const PatchAssistantSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  version: z.string().trim().min(1).max(32).optional(),
+  folderId: z.string().trim().min(1).max(100).nullable().optional(),
+  transcriber: TranscriberConfigSchema.partial().optional(),
+  model: ModelConfigSchema.partial().optional(),
+  voice: VoiceConfigSchema.partial().optional(),
+  tools: z.array(ToolConfigSchema).max(100).optional(),
+  analysis: AnalysisConfigSchema.partial().optional(),
+  advanced: AdvancedConfigSchema.partial().optional(),
+  files: z.array(FileBindingSchema).max(500).optional(),
+}).strict().refine((value) => Object.keys(value).length > 0, { message: "At least one field must be provided." });
+
+export const AssistantListQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+  cursor: z.string().max(2_048).optional(),
+  search: z.string().trim().max(200).optional(),
+  folderId: z.string().trim().max(100).optional(),
+}).strict();
+
+export type CreateAssistantInput = z.infer<typeof CreateAssistantSchema>;
+export type PatchAssistantInput = z.infer<typeof PatchAssistantSchema>;
+export type AssistantListQuery = z.infer<typeof AssistantListQuerySchema>;

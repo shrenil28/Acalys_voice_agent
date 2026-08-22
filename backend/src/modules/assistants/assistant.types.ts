@@ -1,0 +1,40 @@
+import type {
+  AdvancedConfigStored,
+  AnalysisConfig,
+  ModelConfig,
+  TranscriberConfig,
+  VoiceConfig,
+} from "../../common/db/schema.js";
+
+export type AssistantTool = {
+  id: string;
+  type: "endCall" | "transferCall" | "dtmf" | "function" | "ghl" | "make";
+  name: string;
+  description: string;
+  enabled: boolean;
+  functionName?: string;
+  destNumber?: string;
+  parameters?: Record<string, unknown>;
+};
+
+export type AssistantEntity = {
+  id: string;
+  name: string;
+  version: string;
+  orgId: string;
+  folderId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  transcriber: TranscriberConfig;
+  model: ModelConfig;
+  voice: VoiceConfig;
+  tools: AssistantTool[];
+  analysis: AnalysisConfig;
+  advanced: AdvancedConfigStored & { serverUrlSecret: string };
+  files: { id: string; name: string; size: string }[];
+};
+
+export type AssistantWithRevision = {
+  entity: AssistantEntity;
+  revision: number;
+};

@@ -1,0 +1,303 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  repository-hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify repository structure
+        run: bash scripts/verify-repository.sh
+      - name: Verify authentication artifact policy
+        run: |
+          test ! -e .github/workflows/phase1a-backend-lock-sync.yml
+          if grep -R -nE 'actions/upload[-]artifact' .github/workflows; then
+            echo 'Authentication acceptance must not upload CI artifacts.' >&2
+            exit 1
+          fi
+          grep -F 'trace: "off"' frontend/playwright.config.ts
+          grep -F 'screenshot: "off"' frontend/playwright.config.ts
+          grep -F 'video: "off"' frontend/playwright.config.ts
+          if grep -R -nE 'phase1a-ci-(gateway|login-throttle).*secret' .github scripts; then
+            echo 'Static acceptance secrets are forbidden.' >&2
+            exit 1
+          fi
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.19.0
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Repository structure tests
+        run: npm run test:structure
+      - name: Vitest and React Testing Library
+        run: npm run test:behavior
+      - name: Lint
+        run: npm run lint
+      - name: Type check
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: acalys_test
+          POSTGRES_USER: acalys
+          POSTGRES_PASSWORD: acalys
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U acalys -d acalys_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://acalys:acalys@127.0.0.1:5432/acalys_test
+      REDIS_URL: redis://127.0.0.1:6379
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.19.0
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Generate masked test encryption key
+        working-directory: .
+        run: |
+          key="$(openssl rand -base64 32 | tr -d '\n')"
+          echo "::add-mask::$key"
+          echo "CREDENTIAL_MASTER_KEY_BASE64=$key" >> "$GITHUB_ENV"
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Lint
+        run: npm run lint
+      - name: Type check
+        run: npm run typecheck
+      - name: Unit tests
+        run: npm run test:unit
+      - name: Contract tests
+        run: npm run test:contract
+      - name: Organization creation security, race, invariant and rollback tests
+        run: npx vitest run tests/integration/auth-create-organization.e2e.spec.ts --no-file-parallelism --reporter=verbose
+      - name: PostgreSQL integration tests
+        run: npm run test:integration
+      - name: Build
+        run: npm run build
+
+  playwright-auth-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: acalys_e2e
+          POSTGRES_USER: acalys
+          POSTGRES_PASSWORD: acalys
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U acalys -d acalys_e2e"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://acalys:acalys@127.0.0.1:5432/acalys_e2e
+      DATABASE_URL: postgres://acalys:acalys@127.0.0.1:5432/acalys_e2e
+      REDIS_URL: redis://127.0.0.1:6379
+      DASHBOARD_ORIGIN: https://localhost:3443
+      SESSION_TTL_SECONDS: 3600
+      SESSION_IDLE_TTL_SECONDS: 900
+      SESSION_TOUCH_INTERVAL_SECONDS: 60
+      SESSION_COOKIE_NAME: __Host-acalys_session
+      LOG_LEVEL: info
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.19.0
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+      - name: Generate masked authentication secrets
+        run: |
+          master="$(openssl rand -base64 32 | tr -d '\n')"
+          gateway="$(openssl rand -hex 32)"
+          throttle="$(openssl rand -hex 32)"
+          echo "::add-mask::$master"
+          echo "::add-mask::$gateway"
+          echo "::add-mask::$throttle"
+          {
+            echo "CREDENTIAL_MASTER_KEY_BASE64=$master"
+            echo "DASHBOARD_GATEWAY_SHARED_SECRET=$gateway"
+            echo "AUTH_LOGIN_THROTTLE_KEY_SECRET=$throttle"
+          } >> "$GITHUB_ENV"
+      - name: Install PostgreSQL client
+        run: sudo apt-get update -qq && sudo apt-get install -y postgresql-client
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci --no-audit --no-fund
+      - name: Apply database migrations
+        working-directory: backend
+        run: ./node_modules/.bin/tsx src/bin/migrate.ts
+      - name: Build backend
+        working-directory: backend
+        run: npm run build
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+      - name: Install Chromium
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      - name: Real auth/session Playwright E2E
+        run: bash scripts/run-auth-e2e.sh
+      - name: Verify Playwright emitted no credential-bearing media
+        if: always()
+        run: |
+          if find frontend -type f \( -name '*.zip' -o -name '*.webm' -o -name '*.png' \) \
+            \( -path '*/playwright-report/*' -o -path '*/test-results/*' \) -print -quit | grep -q .; then
+            echo 'Playwright emitted a trace, video, or screenshot artifact.' >&2
+            exit 1
+          fi
+
+  production-boot-gateway-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: acalys_smoke
+          POSTGRES_USER: acalys
+          POSTGRES_PASSWORD: acalys
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U acalys -d acalys_smoke"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      DATABASE_URL: postgres://acalys:acalys@127.0.0.1:5432/acalys_smoke
+      REDIS_URL: redis://127.0.0.1:6379
+      DASHBOARD_ORIGIN: https://localhost:3443
+      SESSION_TTL_SECONDS: 3600
+      SESSION_IDLE_TTL_SECONDS: 900
+      SESSION_TOUCH_INTERVAL_SECONDS: 60
+      SESSION_COOKIE_NAME: __Host-acalys_session
+      LOG_LEVEL: info
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.19.0
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+      - name: Generate masked authentication secrets
+        run: |
+          master="$(openssl rand -base64 32 | tr -d '\n')"
+          gateway="$(openssl rand -hex 32)"
+          throttle="$(openssl rand -hex 32)"
+          echo "::add-mask::$master"
+          echo "::add-mask::$gateway"
+          echo "::add-mask::$throttle"
+          {
+            echo "CREDENTIAL_MASTER_KEY_BASE64=$master"
+            echo "DASHBOARD_GATEWAY_SHARED_SECRET=$gateway"
+            echo "AUTH_LOGIN_THROTTLE_KEY_SECRET=$throttle"
+          } >> "$GITHUB_ENV"
+      - name: Clean install backend
+        working-directory: backend
+        run: npm ci --no-audit --no-fund
+      - name: Clean install frontend
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      - name: Apply migrations to disposable PostgreSQL
+        working-directory: backend
+        run: ./node_modules/.bin/tsx src/bin/migrate.ts
+      - name: Reapply migrations to prove idempotent deployment path
+        working-directory: backend
+        run: ./node_modules/.bin/tsx src/bin/migrate.ts
+      - name: Build backend
+        working-directory: backend
+        run: npm run build
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+      - name: Built production boot and gateway smoke
+        run: bash scripts/production-auth-smoke.sh
+
+  containers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [repository-hygiene, frontend, backend, playwright-auth-e2e, production-boot-gateway-smoke]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build backend image
+        run: docker build --pull -t acalys/backend:ci backend
+      - name: Build frontend image
+        run: docker build --pull -t acalys/web:ci frontend

@@ -1,0 +1,859 @@
+import { sql } from "drizzle-orm";
+import {
+  bigint,
+  boolean,
+  check,
+  foreignKey,
+  index,
+  integer,
+  jsonb,
+  pgEnum,
+  pgTable,
+  primaryKey,
+  text,
+  timestamp,
+  uniqueIndex,
+} from "drizzle-orm/pg-core";
+
+const timestamps = {
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+};
+
+export const orgRoleEnum = pgEnum("org_role", ["owner", "admin", "editor", "viewer", "billing"]);
+export const sessionStateEnum = pgEnum("session_state", ["active", "revoked"]);
+export const outboxStateEnum = pgEnum("outbox_state", ["pending", "processing", "published", "failed"]);
+export const callTypeEnum = pgEnum("call_type", ["webCall", "outboundPhoneCall", "inboundPhoneCall"]);
+export const callStatusEnum = pgEnum("call_status", ["scheduled", "queued", "ringing", "in-progress", "forwarding", "ended"]);
+export const callDispatchJobStateEnum = pgEnum("call_dispatch_job_state", ["pending", "leased", "dispatched", "retry_wait", "completed", "dead_letter", "cancelled"]);
+export const callDispatchAttemptStateEnum = pgEnum("call_dispatch_attempt_state", ["leased", "dispatched", "retry_wait", "expired", "completed", "dead_letter", "cancelled"]);
+
+export const users = pgTable(
+  "users",
+  {
+    id: text("id").primaryKey(),
+    email: text("email").notNull(),
+    emailNormalized: text("email_normalized").notNull(),
+    passwordHash: text("password_hash").notNull(),
+    firstName: text("first_name").notNull().default(""),
+    lastName: text("last_name").notNull().default(""),
+    emailVerifiedAt: timestamp("email_verified_at", { withTimezone: true, mode: "date" }),
+    disabledAt: timestamp("disabled_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [uniqueIndex("users_email_normalized_uidx").on(table.emailNormalized)],
+);
+
+export const organizations = pgTable(
+  "organizations",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    slug: text("slug").notNull(),
+    billingCustomerId: text("billing_customer_id"),
+    defaultServerUrl: text("default_server_url").notNull().default(""),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [uniqueIndex("organizations_slug_uidx").on(table.slug)],
+);
+
+export const organizationMemberships = pgTable(
+  "organization_memberships",
+  {
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    userId: text("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    role: orgRoleEnum("role").notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.orgId, table.userId], name: "organization_memberships_pk" }),
+    index("organization_memberships_user_idx").on(table.userId),
+  ],
+);
+
+export const sessions = pgTable(
+  "auth_sessions",
+  {
+    id: text("id").primaryKey(),
+    tokenHash: text("token_hash").notNull(),
+    userId: text("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    state: sessionStateEnum("state").notNull().default("active"),
+    ipHash: text("ip_hash"),
+    userAgent: text("user_agent"),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true, mode: "date" }),
+    revokedReason: text("revoked_reason"),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("auth_sessions_token_hash_uidx").on(table.tokenHash),
+    index("auth_sessions_user_idx").on(table.userId),
+    index("auth_sessions_org_idx").on(table.orgId),
+    index("auth_sessions_expiry_idx").on(table.expiresAt),
+    index("auth_sessions_user_active_created_idx").on(table.userId, table.createdAt).where(sql`${table.state} = 'active'`),
+    index("auth_sessions_active_last_seen_idx").on(table.lastSeenAt).where(sql`${table.state} = 'active'`),
+    index("auth_sessions_revoked_at_idx").on(table.revokedAt).where(sql`${table.state} = 'revoked'`),
+    foreignKey({
+      columns: [table.orgId, table.userId],
+      foreignColumns: [organizationMemberships.orgId, organizationMemberships.userId],
+      name: "auth_sessions_membership_fk",
+    }).onDelete("cascade"),
+    check("auth_sessions_token_hash_shape_chk", sql`${table.tokenHash} ~ '^[A-Za-z0-9_-]{43}$'`),
+    check("auth_sessions_ip_hash_shape_chk", sql`${table.ipHash} IS NULL OR ${table.ipHash} ~ '^[A-Za-z0-9_-]{43}$'`),
+    check("auth_sessions_user_agent_length_chk", sql`${table.userAgent} IS NULL OR char_length(${table.userAgent}) <= 1024`),
+    check("auth_sessions_revocation_state_chk", sql`(${table.state} = 'active' AND ${table.revokedAt} IS NULL AND ${table.revokedReason} IS NULL) OR (${table.state} = 'revoked' AND ${table.revokedAt} IS NOT NULL AND ${table.revokedReason} IN ('logout', 'logout_all', 'user_session_management', 'organization_switch', 'active_session_limit', 'idle_expired', 'absolute_expired', 'legacy'))`),
+    check("auth_sessions_expiry_after_creation_chk", sql`${table.expiresAt} > ${table.createdAt}`),
+    check("auth_sessions_last_seen_window_chk", sql`${table.lastSeenAt} >= ${table.createdAt} AND ${table.lastSeenAt} <= ${table.expiresAt}`),
+    check("auth_sessions_revoked_at_window_chk", sql`${table.revokedAt} IS NULL OR ${table.revokedAt} >= ${table.createdAt}`),
+  ],
+);
+
+export const apiKeys = pgTable(
+  "api_keys",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    name: text("name").notNull(),
+    prefix: text("prefix").notNull(),
+    secretHash: text("secret_hash").notNull(),
+    scopes: jsonb("scopes").$type<string[]>().notNull().default([]),
+    allowedOrigins: jsonb("allowed_origins").$type<string[]>().notNull().default([]),
+    allowedAssistants: jsonb("allowed_assistants").$type<string[]>().notNull().default([]),
+    lastUsedAt: timestamp("last_used_at", { withTimezone: true, mode: "date" }),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("api_keys_prefix_uidx").on(table.prefix),
+    index("api_keys_org_idx").on(table.orgId),
+  ],
+);
+
+export const organizationCredentials = pgTable(
+  "organization_credentials",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    deletedByUserId: text("deleted_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    name: text("name").notNull(),
+    normalizedName: text("normalized_name").notNull(),
+    tokenUrl: text("token_url").notNull(),
+    clientId: text("client_id").notNull(),
+    scope: text("scope").notNull().default(""),
+    clientSecretCiphertext: text("client_secret_ciphertext").notNull(),
+    clientSecretIv: text("client_secret_iv").notNull(),
+    clientSecretTag: text("client_secret_tag").notNull(),
+    keyVersion: integer("key_version").notNull().default(1),
+    secretRotatedAt: timestamp("secret_rotated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("organization_credentials_org_name_uidx").on(table.orgId, table.normalizedName).where(sql`${table.deletedAt} is null`),
+    index("organization_credentials_org_created_idx").on(table.orgId, table.createdAt),
+  ],
+);
+
+export const providerCatalogEntries = pgTable(
+  "provider_catalog_entries",
+  {
+    id: text("id").primaryKey(),
+    kind: text("kind").notNull(),
+    providerKey: text("provider_key").notNull(),
+    displayName: text("display_name").notNull(),
+    enabled: boolean("enabled").notNull().default(true),
+    sortOrder: integer("sort_order").notNull().default(0),
+    capabilities: jsonb("capabilities").$type<Record<string, unknown>>().notNull().default({}),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("provider_catalog_kind_key_uidx").on(table.kind, table.providerKey),
+    index("provider_catalog_kind_order_idx").on(table.kind, table.enabled, table.sortOrder),
+  ],
+);
+
+export type TranscriberConfig = {
+  provider: "deepgram" | "assembly-ai" | "whisper" | "gladia" | "speechmatics";
+  model: string;
+  language: string;
+};
+
+export type ModelConfig = {
+  provider: "openai" | "anthropic" | "groq" | "together" | "anyscale" | "custom-llm";
+  model: string;
+  temperature: number;
+  maxTokens?: number;
+  systemPrompt: string;
+  firstMessage: string;
+  firstMessageMode: "assistant-speaks-first" | "user-speaks-first" | "assistant-speaks-first-with-model-generated-message";
+};
+
+export type VoiceConfig = {
+  provider: "acalys" | "vapi" | "elevenlabs" | "playht" | "azure" | "cartesia" | "deepgram" | "openai" | "rime" | "lmnt";
+  voiceId: string;
+  name: string;
+  model?: string;
+  speed?: number;
+  stability?: number;
+  similarityBoost?: number;
+};
+
+export type AnalysisConfig = {
+  structuredDataSchema: string;
+  summaryPrompt: string;
+  successEvaluationPrompt: string;
+  successEvaluationRubric: "NumericScore" | "Checklist" | "Descriptive";
+};
+
+export type AdvancedConfigStored = {
+  silenceTimeoutSeconds: number;
+  maxDurationSeconds: number;
+  backgroundSound: "off" | "office" | "cafe" | "rain";
+  recordingEnabled: boolean;
+  privacyMode: boolean;
+  serverUrl: string;
+};
+
+export const tools = pgTable(
+  "tools",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    deletedByUserId: text("deleted_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    name: text("name").notNull(),
+    apiType: text("api_type").notNull(),
+    version: text("version").notNull().default("v1"),
+    draft: boolean("draft").notNull().default(false),
+    description: text("description").notNull().default(""),
+    async: boolean("async").notNull().default(false),
+    strict: boolean("strict").notNull().default(false),
+    revision: integer("revision").notNull().default(1),
+    credentialId: text("credential_id").references(() => organizationCredentials.id, { onDelete: "restrict" }),
+    configuration: jsonb("configuration").$type<Record<string, unknown>>().notNull(),
+    publishedVersionId: text("published_version_id"),
+    publishedAt: timestamp("published_at", { withTimezone: true, mode: "date" }),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    index("tools_org_created_idx").on(table.orgId, table.createdAt),
+    index("tools_org_api_type_idx").on(table.orgId, table.apiType, table.createdAt),
+    index("tools_org_credential_idx").on(table.orgId, table.credentialId),
+  ],
+);
+
+export const toolHttpHeaders = pgTable(
+  "tool_http_headers",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    toolId: text("tool_id").notNull().references(() => tools.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    valueCiphertext: text("value_ciphertext").notNull(),
+    valueIv: text("value_iv").notNull(),
+    valueTag: text("value_tag").notNull(),
+    keyVersion: integer("key_version").notNull().default(1),
+    position: integer("position").notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("tool_http_headers_tool_position_uidx").on(table.toolId, table.position),
+    index("tool_http_headers_org_tool_idx").on(table.orgId, table.toolId, table.position),
+  ],
+);
+
+export const toolVersions = pgTable(
+  "tool_versions",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    toolId: text("tool_id").notNull().references(() => tools.id, { onDelete: "cascade" }),
+    versionNumber: integer("version_number").notNull(),
+    label: text("label").notNull(),
+    name: text("name").notNull().default("Untitled version"),
+    description: text("description").notNull().default(""),
+    sourceRevision: integer("source_revision").notNull(),
+    snapshotSchemaVersion: integer("snapshot_schema_version").notNull().default(1),
+    snapshot: jsonb("snapshot").$type<Record<string, unknown>>().notNull(),
+    snapshotHash: text("snapshot_hash").notNull(),
+    createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    publishedByActorType: text("published_by_actor_type").notNull(),
+    publishedByActorId: text("published_by_actor_id").notNull(),
+    publishedAt: timestamp("published_at", { withTimezone: true, mode: "date" }).notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("tool_versions_tool_number_uidx").on(table.toolId, table.versionNumber),
+    uniqueIndex("tool_versions_tool_label_uidx").on(table.toolId, table.label),
+    index("tool_versions_org_tool_number_idx").on(table.orgId, table.toolId, table.versionNumber),
+    index("tool_versions_org_published_idx").on(table.orgId, table.publishedAt),
+  ],
+);
+
+export const toolDrafts = pgTable(
+  "tool_drafts",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    toolId: text("tool_id").notNull().references(() => tools.id, { onDelete: "cascade" }),
+    userId: text("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    basedOnVersionId: text("based_on_version_id").references(() => toolVersions.id, { onDelete: "set null" }),
+    revision: integer("revision").notNull(),
+    name: text("name").notNull(),
+    description: text("description").notNull().default(""),
+    async: boolean("async").notNull().default(false),
+    strict: boolean("strict").notNull().default(false),
+    credentialId: text("credential_id").references(() => organizationCredentials.id, { onDelete: "restrict" }),
+    configuration: jsonb("configuration").$type<Record<string, unknown>>().notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("tool_drafts_tool_user_uidx").on(table.toolId, table.userId),
+    index("tool_drafts_org_user_updated_idx").on(table.orgId, table.userId, table.updatedAt),
+    index("tool_drafts_org_tool_idx").on(table.orgId, table.toolId),
+    index("tool_drafts_org_credential_idx").on(table.orgId, table.credentialId),
+  ],
+);
+
+export const toolDraftHttpHeaders = pgTable(
+  "tool_draft_http_headers",
+  {
+    id: text("id").notNull(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    toolId: text("tool_id").notNull().references(() => tools.id, { onDelete: "cascade" }),
+    draftId: text("draft_id").notNull().references(() => toolDrafts.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    valueCiphertext: text("value_ciphertext").notNull(),
+    valueIv: text("value_iv").notNull(),
+    valueTag: text("value_tag").notNull(),
+    keyVersion: integer("key_version").notNull().default(1),
+    position: integer("position").notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.draftId, table.id], name: "tool_draft_http_headers_pkey" }),
+    uniqueIndex("tool_draft_http_headers_draft_position_uidx").on(table.draftId, table.position),
+    index("tool_draft_http_headers_org_tool_draft_idx").on(table.orgId, table.toolId, table.draftId, table.position),
+  ],
+);
+
+export const toolVersionHttpHeaders = pgTable(
+  "tool_version_http_headers",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    toolId: text("tool_id").notNull().references(() => tools.id, { onDelete: "cascade" }),
+    versionId: text("version_id").notNull().references(() => toolVersions.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    valueCiphertext: text("value_ciphertext").notNull(),
+    valueIv: text("value_iv").notNull(),
+    valueTag: text("value_tag").notNull(),
+    keyVersion: integer("key_version").notNull().default(1),
+    encryptedValueHash: text("encrypted_value_hash").notNull(),
+    position: integer("position").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("tool_version_http_headers_version_position_uidx").on(table.versionId, table.position),
+    index("tool_version_http_headers_org_tool_version_idx").on(table.orgId, table.toolId, table.versionId, table.position),
+  ],
+);
+
+export const assistantFolders = pgTable(
+  "assistant_folders",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    normalizedName: text("normalized_name").notNull(),
+    position: integer("position").notNull().default(0),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("assistant_folders_org_name_uidx").on(table.orgId, table.normalizedName).where(sql`${table.deletedAt} is null`),
+    index("assistant_folders_org_position_idx").on(table.orgId, table.position),
+  ],
+);
+
+export const assistants = pgTable(
+  "assistants",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    folderId: text("folder_id").references(() => assistantFolders.id, { onDelete: "set null" }),
+    name: text("name").notNull(),
+    version: text("version").notNull().default("v1"),
+    revision: integer("revision").notNull().default(1),
+    position: integer("position").notNull().default(0),
+    transcriber: jsonb("transcriber").$type<TranscriberConfig>().notNull(),
+    model: jsonb("model").$type<ModelConfig>().notNull(),
+    voice: jsonb("voice").$type<VoiceConfig>().notNull(),
+    analysis: jsonb("analysis").$type<AnalysisConfig>().notNull(),
+    advanced: jsonb("advanced").$type<AdvancedConfigStored>().notNull(),
+    publishedVersionId: text("published_version_id"),
+    publishedAt: timestamp("published_at", { withTimezone: true, mode: "date" }),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    deletedByUserId: text("deleted_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    ...timestamps,
+  },
+  (table) => [
+    index("assistants_org_created_idx").on(table.orgId, table.createdAt),
+    index("assistants_org_folder_position_idx").on(table.orgId, table.folderId, table.position),
+    index("assistants_org_name_idx").on(table.orgId, table.name),
+  ],
+);
+
+export const assistantDrafts = pgTable(
+  "assistant_drafts",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "cascade" }),
+    // Dashboard/JWT drafts have a user; API-authored drafts intentionally do not. actorKey is
+    // the stable ownership slot used for uniqueness and is immutable at the database layer.
+    userId: text("user_id").references(() => users.id, { onDelete: "cascade" }),
+    actorKey: text("actor_key").notNull(),
+    createdBy: text("created_by"),
+    basedOnVersionId: text("based_on_version_id"),
+    baseVersionLabel: text("base_version_label"),
+    revision: integer("revision").notNull(),
+    name: text("name").notNull(),
+    transcriber: jsonb("transcriber").$type<TranscriberConfig>().notNull(),
+    model: jsonb("model").$type<ModelConfig>().notNull(),
+    voice: jsonb("voice").$type<VoiceConfig>().notNull(),
+    analysis: jsonb("analysis").$type<AnalysisConfig>().notNull(),
+    advanced: jsonb("advanced").$type<AdvancedConfigStored>().notNull(),
+    serverUrlSecretMode: text("server_url_secret_mode").$type<"inherit" | "replace" | "clear">().notNull().default("inherit"),
+    toolBindingsInitialized: boolean("tool_bindings_initialized").notNull().default(false),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("assistant_drafts_assistant_actor_uidx").on(table.assistantId, table.actorKey),
+    index("assistant_drafts_org_user_updated_idx").on(table.orgId, table.userId, table.updatedAt),
+    index("assistant_drafts_org_actor_updated_idx").on(table.orgId, table.actorKey, table.updatedAt),
+    index("assistant_drafts_org_assistant_idx").on(table.orgId, table.assistantId),
+  ],
+);
+
+export const assistantToolBindings = pgTable(
+  "assistant_tool_bindings",
+  {
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "cascade" }),
+    toolId: text("tool_id").notNull().references(() => tools.id, { onDelete: "restrict" }),
+    versionMode: text("version_mode").$type<"latest" | "pinned">().notNull(),
+    toolVersionId: text("tool_version_id").references(() => toolVersions.id, { onDelete: "restrict" }),
+    position: integer("position").notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.assistantId, table.toolId], name: "assistant_tool_bindings_pk" }),
+    uniqueIndex("assistant_tool_bindings_assistant_position_uidx").on(table.assistantId, table.position),
+    index("assistant_tool_bindings_org_tool_idx").on(table.orgId, table.toolId, table.assistantId),
+  ],
+);
+
+export const assistantDraftToolBindings = pgTable(
+  "assistant_draft_tool_bindings",
+  {
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "cascade" }),
+    draftId: text("draft_id").notNull().references(() => assistantDrafts.id, { onDelete: "cascade" }),
+    toolId: text("tool_id").notNull().references(() => tools.id, { onDelete: "restrict" }),
+    versionMode: text("version_mode").$type<"latest" | "pinned">().notNull(),
+    toolVersionId: text("tool_version_id").references(() => toolVersions.id, { onDelete: "restrict" }),
+    position: integer("position").notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.draftId, table.toolId], name: "assistant_draft_tool_bindings_pk" }),
+    uniqueIndex("assistant_draft_tool_bindings_draft_position_uidx").on(table.draftId, table.position),
+    index("assistant_draft_tool_bindings_org_tool_idx").on(table.orgId, table.toolId, table.assistantId, table.draftId),
+  ],
+);
+
+export const assistantDraftInlineTools = pgTable(
+  "assistant_draft_inline_tools",
+  {
+    id: text("id").notNull(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "cascade" }),
+    draftId: text("draft_id").notNull().references(() => assistantDrafts.id, { onDelete: "cascade" }),
+    type: text("type").notNull(),
+    name: text("name").notNull(),
+    description: text("description").notNull().default(""),
+    enabled: boolean("enabled").notNull().default(true),
+    functionName: text("function_name"),
+    destNumber: text("dest_number"),
+    parameters: jsonb("parameters").$type<Record<string, unknown> | null>(),
+    position: integer("position").notNull().default(0),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.draftId, table.id], name: "assistant_draft_inline_tools_pkey" }),
+    uniqueIndex("assistant_draft_inline_tools_draft_position_uidx").on(table.draftId, table.position),
+    index("assistant_draft_inline_tools_org_assistant_draft_idx").on(table.orgId, table.assistantId, table.draftId, table.position),
+  ],
+);
+
+export const assistantDraftFiles = pgTable(
+  "assistant_draft_file_bindings",
+  {
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "cascade" }),
+    draftId: text("draft_id").notNull().references(() => assistantDrafts.id, { onDelete: "cascade" }),
+    fileId: text("file_id").notNull(),
+    nameSnapshot: text("name_snapshot").notNull(),
+    sizeSnapshot: text("size_snapshot").notNull(),
+    position: integer("position").notNull().default(0),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.draftId, table.fileId], name: "assistant_draft_file_bindings_pk" }),
+    uniqueIndex("assistant_draft_file_bindings_draft_position_uidx").on(table.draftId, table.position),
+    index("assistant_draft_file_bindings_org_assistant_draft_idx").on(table.orgId, table.assistantId, table.draftId, table.position),
+  ],
+);
+
+export const assistantDraftSecrets = pgTable(
+  "assistant_draft_secrets",
+  {
+    draftId: text("draft_id").primaryKey().references(() => assistantDrafts.id, { onDelete: "cascade" }),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "cascade" }),
+    serverUrlSecretCiphertext: text("server_url_secret_ciphertext").notNull(),
+    serverUrlSecretIv: text("server_url_secret_iv").notNull(),
+    serverUrlSecretTag: text("server_url_secret_tag").notNull(),
+    keyVersion: integer("key_version").notNull().default(1),
+    ...timestamps,
+  },
+  (table) => [index("assistant_draft_secrets_org_assistant_idx").on(table.orgId, table.assistantId)],
+);
+
+export const assistantInlineTools = pgTable(
+  "assistant_inline_tools",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "cascade" }),
+    type: text("type").notNull(),
+    name: text("name").notNull(),
+    description: text("description").notNull().default(""),
+    enabled: boolean("enabled").notNull().default(true),
+    functionName: text("function_name"),
+    destNumber: text("dest_number"),
+    parameters: jsonb("parameters").$type<Record<string, unknown> | null>(),
+    position: integer("position").notNull().default(0),
+    ...timestamps,
+  },
+  (table) => [index("assistant_inline_tools_assistant_idx").on(table.orgId, table.assistantId, table.position)],
+);
+
+export const assistantSecrets = pgTable(
+  "assistant_secrets",
+  {
+    assistantId: text("assistant_id").primaryKey().references(() => assistants.id, { onDelete: "cascade" }),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    serverUrlSecretCiphertext: text("server_url_secret_ciphertext"),
+    serverUrlSecretIv: text("server_url_secret_iv"),
+    serverUrlSecretTag: text("server_url_secret_tag"),
+    keyVersion: integer("key_version").notNull().default(1),
+    ...timestamps,
+  },
+  (table) => [index("assistant_secrets_org_idx").on(table.orgId)],
+);
+
+export const assistantFiles = pgTable(
+  "assistant_file_bindings",
+  {
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "cascade" }),
+    fileId: text("file_id").notNull(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    nameSnapshot: text("name_snapshot").notNull(),
+    sizeSnapshot: text("size_snapshot").notNull(),
+    position: integer("position").notNull().default(0),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.assistantId, table.fileId], name: "assistant_file_bindings_pk" }),
+    index("assistant_file_bindings_org_idx").on(table.orgId),
+  ],
+);
+
+export const assistantVersions = pgTable(
+  "assistant_versions",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "cascade" }),
+    versionNumber: integer("version_number").notNull(),
+    label: text("label").notNull(),
+    name: text("name").notNull().default("Untitled version"),
+    description: text("description").notNull().default(""),
+    sourceRevision: integer("source_revision").notNull(),
+    snapshotSchemaVersion: integer("snapshot_schema_version").notNull().default(1),
+    snapshot: jsonb("snapshot").$type<Record<string, unknown>>().notNull(),
+    snapshotHash: text("snapshot_hash").notNull(),
+    createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    publishedAt: timestamp("published_at", { withTimezone: true, mode: "date" }),
+    publishedByUserId: text("published_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("assistant_versions_assistant_number_uidx").on(table.assistantId, table.versionNumber),
+    uniqueIndex("assistant_versions_assistant_label_uidx").on(table.assistantId, table.label),
+    index("assistant_versions_org_assistant_number_idx").on(table.orgId, table.assistantId, table.versionNumber),
+    index("assistant_versions_org_published_idx").on(table.orgId, table.publishedAt),
+  ],
+);
+
+export const phoneNumbers = pgTable(
+  "phone_numbers",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    number: text("number"),
+    sipUri: text("sip_uri"),
+    name: text("name").notNull().default(""),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    index("phone_numbers_org_created_idx").on(table.orgId, table.createdAt),
+  ],
+);
+
+export const calls = pgTable(
+  "calls",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    batchId: text("batch_id"),
+    createdByActorType: text("created_by_actor_type").notNull(),
+    createdByActorId: text("created_by_actor_id"),
+    type: callTypeEnum("type").notNull(),
+    status: callStatusEnum("status").notNull(),
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "restrict" }),
+    assistantVersionRequested: text("assistant_version_requested"),
+    resolvedAssistantVersionId: text("resolved_assistant_version_id").references(() => assistantVersions.id, { onDelete: "restrict" }),
+    resolvedAssistantVersionLabel: text("resolved_assistant_version_label"),
+    phoneNumberId: text("phone_number_id").references(() => phoneNumbers.id, { onDelete: "restrict" }),
+    customer: jsonb("customer").$type<Record<string, unknown> | null>(),
+    assistantOverrides: jsonb("assistant_overrides").$type<Record<string, unknown>>().notNull().default({}),
+    scheduleEarliestAt: timestamp("schedule_earliest_at", { withTimezone: true, mode: "date" }),
+    scheduleLatestAt: timestamp("schedule_latest_at", { withTimezone: true, mode: "date" }),
+    costMicros: bigint("cost_micros", { mode: "number" }).notNull().default(0),
+    customerPhone: text("customer_phone"),
+    durationMs: bigint("duration_ms", { mode: "number" }),
+    endedReason: text("ended_reason"),
+    startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }),
+    endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    index("calls_org_created_idx").on(table.orgId, table.createdAt),
+    index("calls_org_assistant_created_idx").on(table.orgId, table.assistantId, table.createdAt),
+    index("calls_org_status_created_idx").on(table.orgId, table.status, table.createdAt),
+  ],
+);
+
+export const organizationConcurrencyLimits = pgTable(
+  "organization_concurrency_limits",
+  {
+    orgId: text("org_id").primaryKey().references(() => organizations.id, { onDelete: "cascade" }),
+    concurrencyLimit: integer("concurrency_limit").notNull().default(10),
+    lastDispatchTurnAt: timestamp("last_dispatch_turn_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+);
+
+export const callRuntimeResolutions = pgTable(
+  "call_runtime_resolutions",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull().references(() => calls.id, { onDelete: "cascade" }),
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "restrict" }),
+    assistantVersionId: text("assistant_version_id").notNull().references(() => assistantVersions.id, { onDelete: "restrict" }),
+    assistantVersionLabel: text("assistant_version_label").notNull(),
+    selectedBy: text("selected_by").notNull(),
+    toolVersions: jsonb("tool_versions").$type<Array<{ toolId: string; toolVersionId: string; toolVersion: string }>>().notNull().default([]),
+    warnings: jsonb("warnings").$type<Array<{ code: string; message: string }>>().notNull().default([]),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("call_runtime_resolutions_call_uidx").on(table.callId),
+    index("call_runtime_resolutions_org_call_idx").on(table.orgId, table.callId),
+    index("call_runtime_resolutions_assistant_version_idx").on(table.orgId, table.assistantVersionId),
+  ],
+);
+
+export const callDispatchJobs = pgTable(
+  "call_dispatch_jobs",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull().references(() => calls.id, { onDelete: "cascade" }),
+    state: callDispatchJobStateEnum("state").notNull().default("pending"),
+    nextEligibleAt: timestamp("next_eligible_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    attemptCount: integer("attempt_count").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(8),
+    activeAttemptId: text("active_attempt_id"),
+    providerIdempotencyKey: text("provider_idempotency_key").notNull(),
+    lastFailureCode: text("last_failure_code"),
+    lastFailureMessage: text("last_failure_message"),
+    leasedAt: timestamp("leased_at", { withTimezone: true, mode: "date" }),
+    dispatchedAt: timestamp("dispatched_at", { withTimezone: true, mode: "date" }),
+    completedAt: timestamp("completed_at", { withTimezone: true, mode: "date" }),
+    cancelledAt: timestamp("cancelled_at", { withTimezone: true, mode: "date" }),
+    deadLetteredAt: timestamp("dead_lettered_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("call_dispatch_jobs_call_uidx").on(table.callId),
+    uniqueIndex("call_dispatch_jobs_provider_idem_uidx").on(table.providerIdempotencyKey),
+    index("call_dispatch_jobs_org_state_eligible_idx").on(table.orgId, table.state, table.nextEligibleAt, table.createdAt),
+  ],
+);
+
+export const callDispatchAttempts = pgTable(
+  "call_dispatch_attempts",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    jobId: text("job_id").notNull().references(() => callDispatchJobs.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull().references(() => calls.id, { onDelete: "cascade" }),
+    sequence: integer("sequence").notNull(),
+    state: callDispatchAttemptStateEnum("state").notNull(),
+    workerId: text("worker_id").notNull(),
+    leaseTokenHash: text("lease_token_hash"),
+    leaseStartedAt: timestamp("lease_started_at", { withTimezone: true, mode: "date" }),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, mode: "date" }),
+    providerDispatchId: text("provider_dispatch_id"),
+    failureCode: text("failure_code"),
+    failureMessage: text("failure_message"),
+    dispatchedAt: timestamp("dispatched_at", { withTimezone: true, mode: "date" }),
+    completedAt: timestamp("completed_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("call_dispatch_attempts_job_sequence_uidx").on(table.jobId, table.sequence),
+    index("call_dispatch_attempts_org_call_idx").on(table.orgId, table.callId, table.sequence),
+    index("call_dispatch_attempts_job_state_idx").on(table.jobId, table.state),
+  ],
+);
+
+export const callConcurrencyLeases = pgTable(
+  "call_concurrency_leases",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    jobId: text("job_id").notNull().references(() => callDispatchJobs.id, { onDelete: "cascade" }),
+    attemptId: text("attempt_id").notNull().references(() => callDispatchAttempts.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull().references(() => calls.id, { onDelete: "cascade" }),
+    workerId: text("worker_id").notNull(),
+    leaseTokenHash: text("lease_token_hash").notNull(),
+    acquiredAt: timestamp("acquired_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
+    lastHeartbeatAt: timestamp("last_heartbeat_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    releasedAt: timestamp("released_at", { withTimezone: true, mode: "date" }),
+    releaseReason: text("release_reason"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("call_concurrency_leases_attempt_uidx").on(table.attemptId),
+    index("call_concurrency_leases_org_active_idx").on(table.orgId, table.releasedAt),
+    index("call_concurrency_leases_expiry_idx").on(table.releasedAt, table.expiresAt),
+  ],
+);
+
+export const callStateTransitions = pgTable(
+  "call_state_transitions",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull().references(() => calls.id, { onDelete: "cascade" }),
+    sequence: integer("sequence").notNull(),
+    fromStatus: callStatusEnum("from_status"),
+    toStatus: callStatusEnum("to_status").notNull(),
+    reason: text("reason"),
+    actorType: text("actor_type").notNull(),
+    actorId: text("actor_id"),
+    metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("call_state_transitions_call_sequence_uidx").on(table.callId, table.sequence),
+    index("call_state_transitions_org_call_idx").on(table.orgId, table.callId, table.sequence),
+  ],
+);
+
+export const auditEvents = pgTable(
+  "audit_events",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    actorType: text("actor_type").notNull(),
+    actorId: text("actor_id"),
+    action: text("action").notNull(),
+    resourceType: text("resource_type").notNull(),
+    resourceId: text("resource_id"),
+    requestId: text("request_id"),
+    metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [index("audit_events_org_created_idx").on(table.orgId, table.createdAt)],
+);
+
+export const outboxEvents = pgTable(
+  "outbox_events",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    eventType: text("event_type").notNull(),
+    aggregateType: text("aggregate_type").notNull(),
+    aggregateId: text("aggregate_id").notNull(),
+    payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+    state: outboxStateEnum("state").notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    availableAt: timestamp("available_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    publishedAt: timestamp("published_at", { withTimezone: true, mode: "date" }),
+    lastError: text("last_error"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [index("outbox_events_pending_idx").on(table.state, table.availableAt)],
+);
+
+export const idempotencyKeys = pgTable(
+  "idempotency_keys",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    key: text("key").notNull(),
+    route: text("route").notNull(),
+    requestHash: text("request_hash").notNull(),
+    resourceType: text("resource_type"),
+    resourceId: text("resource_id"),
+    responseStatus: integer("response_status"),
+    responseBody: jsonb("response_body").$type<unknown>(),
+    lockedUntil: timestamp("locked_until", { withTimezone: true, mode: "date" }),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("idempotency_keys_scope_uidx").on(table.orgId, table.route, table.key),
+    index("idempotency_keys_expiry_idx").on(table.expiresAt),
+  ],
+);

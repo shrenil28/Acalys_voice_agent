@@ -1,0 +1,32 @@
+# Dependencies and build output
+node_modules/
+.next/
+dist/
+build/
+out/
+coverage/
+*.tsbuildinfo
+next-env.d.ts
+
+# Runtime secrets
+.env
+.env.*
+!.env.example
+
+# Logs/cache
+*.log
+.npm/
+.cache/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Local artifacts/checkpoints
+*.zip
+.tmp/
+tmp/

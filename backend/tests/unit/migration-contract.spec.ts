@@ -1,0 +1,328 @@
+import { readFile } from "node:fs/promises";
+import { describe, expect, it } from "vitest";
+
+const sql = await readFile(new URL("../../migrations/0001_foundation.sql", import.meta.url), "utf8");
+const versionsSql = await readFile(new URL("../../migrations/0002_assistant_versions.sql", import.meta.url), "utf8");
+const credentialsSql = await readFile(new URL("../../migrations/0003_credentials_and_provider_catalog.sql", import.meta.url), "utf8");
+const toolsSql = await readFile(new URL("../../migrations/0004_tools.sql", import.meta.url), "utf8");
+const toolVersionsSql = await readFile(new URL("../../migrations/0005_tool_versions.sql", import.meta.url), "utf8");
+const toolDraftsSql = await readFile(new URL("../../migrations/0006_tool_user_drafts.sql", import.meta.url), "utf8");
+const assistantDraftsSql = await readFile(new URL("../../migrations/0007_assistant_user_drafts.sql", import.meta.url), "utf8");
+const draftChildIdentitySql = await readFile(new URL("../../migrations/0008_scope_draft_child_identity.sql", import.meta.url), "utf8");
+const assistantDraftContractSql = await readFile(new URL("../../migrations/0010_assistant_draft_contract.sql", import.meta.url), "utf8");
+const callsSql = await readFile(new URL("../../migrations/0011_calls_core.sql", import.meta.url), "utf8");
+const authSessionsSql = await readFile(new URL("../../migrations/0014_auth_sessions_hardening.sql", import.meta.url), "utf8");
+
+describe("foundation migration invariants", () => {
+  it.each([
+    "organizations",
+    "organization_memberships",
+    "auth_sessions",
+    "api_keys",
+    "assistant_folders",
+    "assistants",
+    "assistant_inline_tools",
+    "assistant_secrets",
+    "assistant_file_bindings",
+    "audit_events",
+    "outbox_events",
+    "idempotency_keys",
+  ])("creates %s", (table) => expect(sql).toMatch(new RegExp(`CREATE TABLE\\s+${table}\\b`, "i")));
+
+  it("leaves transaction ownership to the migration runner", () => {
+    expect(sql).not.toMatch(/^\s*BEGIN\s*;/i);
+    expect(sql).not.toMatch(/COMMIT\s*;\s*$/i);
+  });
+
+  it("enforces same-org assistant/folder and dependent-row ownership in the database", () => {
+    expect(sql).toContain("enforce_assistant_folder_org");
+    expect(sql).toContain("assistant_inline_tools_org_trigger");
+    expect(sql).toContain("assistant_secrets_org_trigger");
+    expect(sql).toContain("assistant_file_bindings_org_trigger");
+  });
+
+  it("uses a partial active-folder name uniqueness constraint", () => {
+    expect(sql).toMatch(/UNIQUE INDEX assistant_folders_org_name_uidx[\s\S]*WHERE deleted_at IS NULL/i);
+  });
+
+  it("stores API-key hashes and encrypted assistant secrets without plaintext-secret columns", () => {
+    expect(sql).toContain("secret_hash text NOT NULL");
+    expect(sql).toContain("server_url_secret_ciphertext text");
+    expect(sql).not.toMatch(/server_url_secret\s+text/i);
+  });
+});
+
+
+describe("assistant version migration invariants", () => {
+  it("stores immutable, tenant-bound snapshots and a guarded published pointer", () => {
+    expect(versionsSql).toMatch(/CREATE TABLE\s+assistant_versions\b/i);
+    expect(versionsSql).toContain("assistant_versions_immutable_trigger");
+    expect(versionsSql).toContain("assistant_versions_org_trigger");
+    expect(versionsSql).toContain("assistants_published_version_guard");
+    expect(versionsSql).toContain("snapshot_hash text NOT NULL");
+  });
+
+  it("makes first-publication metadata write-once", () => {
+    expect(versionsSql).toContain("publication metadata is immutable after first publish");
+    expect(versionsSql).toContain("publication timestamp and actor must be set together");
+    expect(versionsSql).toContain("assistant_versions_publication_pair_chk");
+  });
+});
+
+
+describe("credential and provider catalogue migration invariants", () => {
+  it("stores only encrypted client-secret material and keeps active names unique per tenant", () => {
+    expect(credentialsSql).toMatch(/CREATE TABLE\s+organization_credentials\b/i);
+    expect(credentialsSql).toContain("client_secret_ciphertext text NOT NULL");
+    expect(credentialsSql).toContain("client_secret_iv text NOT NULL");
+    expect(credentialsSql).toContain("client_secret_tag text NOT NULL");
+    expect(credentialsSql).not.toMatch(/client_secret\s+text/i);
+    expect(credentialsSql).toMatch(/UNIQUE INDEX organization_credentials_org_name_uidx[\s\S]*WHERE deleted_at IS NULL/i);
+    expect(credentialsSql).toContain("organization_credentials_identity_trigger");
+  });
+
+  it("seeds stable provider families but does not freeze volatile model or voice inventories", () => {
+    expect(credentialsSql).toMatch(/CREATE TABLE\s+provider_catalog_entries\b/i);
+    for (const provider of ["deepgram", "openai", "anthropic", "elevenlabs", "twilio", "byo-sip"]) {
+      expect(credentialsSql).toContain(`'${provider}'`);
+    }
+    expect(credentialsSql).not.toContain("gpt-4o");
+    expect(credentialsSql).not.toContain("claude-3");
+  });
+});
+
+
+describe("tool migration invariants", () => {
+  it("normalizes credential references and encrypted HTTP headers", () => {
+    expect(toolsSql).toMatch(/CREATE TABLE\s+tools\b/i);
+    expect(toolsSql).toContain("credential_id text REFERENCES organization_credentials(id) ON DELETE RESTRICT");
+    expect(toolsSql).toContain("tools_credential_org_trigger");
+    expect(toolsSql).toMatch(/CREATE TABLE\s+tool_http_headers\b/i);
+    expect(toolsSql).toContain("value_ciphertext text NOT NULL");
+    expect(toolsSql).not.toMatch(/\bvalue\s+text\b/i);
+    expect(toolsSql).toContain("tool_http_headers_org_trigger");
+  });
+});
+
+
+describe("tool version migration invariants", () => {
+  it("stores immutable version snapshots and encrypted historical headers", () => {
+    expect(toolVersionsSql).toMatch(/CREATE TABLE\s+tool_versions\b/i);
+    expect(toolVersionsSql).toMatch(/CREATE TABLE\s+tool_version_http_headers\b/i);
+    expect(toolVersionsSql).toContain("tool_versions_immutable_trigger");
+    expect(toolVersionsSql).toContain("tool_version_http_headers_immutable_update_trigger");
+    expect(toolVersionsSql).toContain("tools_published_version_guard");
+    expect(toolVersionsSql).toContain("encrypted_value_hash text NOT NULL");
+  });
+});
+
+describe("per-user tool draft migration invariants", () => {
+  it("isolates drafts by tool and user and encrypts draft HTTP headers", () => {
+    expect(toolDraftsSql).toMatch(/CREATE TABLE\s+tool_drafts\b/i);
+    expect(toolDraftsSql).toContain("CONSTRAINT tool_drafts_tool_user_uidx UNIQUE (tool_id, user_id)");
+    expect(toolDraftsSql).toMatch(/CREATE TABLE\s+tool_draft_http_headers\b/i);
+    expect(toolDraftsSql).toContain("value_ciphertext text NOT NULL");
+    expect(toolDraftsSql).not.toMatch(/\bvalue\s+text\b/i);
+  });
+
+  it("enforces tenant, membership, base-version, credential, and header identity in SQL", () => {
+    expect(toolDraftsSql).toContain("tool_drafts_identity_trigger");
+    expect(toolDraftsSql).toContain("tool draft user must be an organization member");
+    expect(toolDraftsSql).toContain("tool draft base version must belong to the same tool and organization");
+    expect(toolDraftsSql).toContain("tool draft credential must be active and belong to the same organization");
+    expect(toolDraftsSql).toContain("tool_draft_http_headers_identity_trigger");
+  });
+});
+
+
+describe("per-user Assistant draft migration invariants", () => {
+  it("isolates drafts by Assistant/user and stores pending secret replacement only as ciphertext", () => {
+    expect(assistantDraftsSql).toMatch(/CREATE TABLE\s+assistant_drafts\b/i);
+    expect(assistantDraftsSql).toContain("CONSTRAINT assistant_drafts_assistant_user_uidx UNIQUE (assistant_id, user_id)");
+    expect(assistantDraftsSql).toMatch(/CREATE TABLE\s+assistant_draft_secrets\b/i);
+    expect(assistantDraftsSql).toContain("server_url_secret_ciphertext text NOT NULL");
+    expect(assistantDraftsSql).not.toMatch(/server_url_secret\s+text/i);
+    expect(assistantDraftsSql).toContain("server_url_secret_mode IN ('inherit', 'replace', 'clear')");
+    expect(assistantDraftsSql).toContain("assistant_drafts_identity_trigger");
+    expect(assistantDraftsSql).toContain("assistant_draft_secrets_mode_complete_trigger");
+  });
+
+  it("forbids plaintext serverUrlSecret keys inside current, draft, and immutable JSON snapshots", () => {
+    expect(assistantDraftsSql).toContain("assistants_advanced_no_server_secret_chk");
+    expect(assistantDraftsSql).toContain("assistant_drafts_advanced_no_server_secret_chk");
+    expect(assistantDraftsSql).toContain("assistant_versions_snapshot_no_server_secret_chk");
+  });
+});
+
+describe("per-user draft child identity scope", () => {
+  it("allows two editors to inherit the same child id in different drafts without PK collisions", () => {
+    expect(draftChildIdentitySql).toContain("PRIMARY KEY (draft_id, id)");
+    expect(draftChildIdentitySql).toContain("tool_draft_http_headers_pkey");
+    expect(draftChildIdentitySql).toContain("assistant_draft_inline_tools_pkey");
+  });
+});
+
+
+describe("Assistant draft external-contract migration invariants", () => {
+  it("supports API-authored drafts while preserving one stable actor slot per Assistant", () => {
+    expect(assistantDraftContractSql).toContain("ALTER COLUMN user_id DROP NOT NULL");
+    expect(assistantDraftContractSql).toContain("ADD COLUMN actor_key text");
+    expect(assistantDraftContractSql).toContain("assistant_drafts_assistant_actor_uidx");
+    expect(assistantDraftContractSql).toContain("actor_key ~ '^api:.+'");
+    expect(assistantDraftContractSql).toContain("assistant API draft createdBy must be null");
+  });
+
+  it("snapshots createdBy and makes baseVersion a durable write-once published-version fact", () => {
+    expect(assistantDraftContractSql).toContain("ADD COLUMN created_by text");
+    expect(assistantDraftContractSql).toContain("ADD COLUMN base_version_label text");
+    expect(assistantDraftContractSql).toContain("assistant draft identity and creator metadata are immutable");
+    expect(assistantDraftContractSql).toContain("assistant draft baseVersion is immutable");
+    expect(assistantDraftContractSql).toContain("assistant draft baseVersion must reference a published assistant version");
+    expect(assistantDraftContractSql).toContain("ON DELETE RESTRICT");
+  });
+
+  it("allows API-authored published versions without weakening publication immutability", () => {
+    expect(assistantDraftContractSql).toContain("DROP CONSTRAINT assistant_versions_publication_pair_chk");
+    expect(assistantDraftContractSql).toContain("assistant_versions_publication_actor_chk");
+    expect(assistantDraftContractSql).toContain("published_by_user_id IS NULL OR published_at IS NOT NULL");
+    expect(assistantDraftContractSql).toContain("publication metadata is immutable after first publish");
+  });
+});
+
+
+describe("browser-session hardening migration invariants", () => {
+  it("binds every session to an exact organization membership", () => {
+    expect(authSessionsSql).toContain("FOREIGN KEY (org_id, user_id)");
+    expect(authSessionsSql).toContain("REFERENCES organization_memberships(org_id, user_id)");
+    expect(authSessionsSql).toContain("ON DELETE CASCADE");
+  });
+
+  it("makes revocation explainable and rejects impossible timestamp/security states", () => {
+    expect(authSessionsSql).toContain("revoked_reason text");
+    for (const reason of ["logout", "logout_all", "user_session_management", "organization_switch", "active_session_limit", "idle_expired", "absolute_expired"]) {
+      expect(authSessionsSql).toContain(`'${reason}'`);
+    }
+    expect(authSessionsSql).toContain("auth_sessions_last_seen_window_chk");
+    expect(authSessionsSql).toContain("auth_sessions_expiry_after_creation_chk");
+    expect(authSessionsSql).toContain("auth_sessions_token_hash_shape_chk");
+  });
+
+  it("indexes both active expiry maintenance and bounded revoked-session retention", () => {
+    expect(authSessionsSql).toContain("auth_sessions_user_active_created_idx");
+    expect(authSessionsSql).toContain("auth_sessions_active_last_seen_idx");
+    expect(authSessionsSql).toContain("auth_sessions_revoked_at_idx");
+  });
+});
+
+describe("Call core migration invariants", () => {
+  it("enforces tenant ownership for Assistants, phone numbers, and resolved published versions in SQL", () => {
+    expect(callsSql).toMatch(/CREATE TABLE\s+calls\b/i);
+    expect(callsSql).toContain("call assistant must be active and belong to the call organization");
+    expect(callsSql).toContain("call phone number must be active and belong to the call organization");
+    expect(callsSql).toContain("resolved assistant version must be a published version of the call assistant and organization");
+    expect(callsSql).toContain("calls_requested_version_resolution_chk");
+    expect(callsSql).toContain("calls_executable_resolution_chk");
+  });
+
+  it("keeps lifecycle history append-only, contiguous, and consistent with current state at commit", () => {
+    expect(callsSql).toContain("call state transitions are append-only");
+    expect(callsSql).toContain("call transition history must be contiguous");
+    expect(callsSql).toContain("calls_transition_history_consistency_trigger");
+    expect(callsSql).toContain("DEFERRABLE INITIALLY DEFERRED");
+    expect(callsSql).toContain("call current status must match append-only transition history");
+  });
+
+  it("makes lifecycle timestamps state-bound/write-once and uses bigint micro-cost accounting", () => {
+    expect(callsSql).toContain("cost_micros bigint NOT NULL DEFAULT 0");
+    expect(callsSql).toContain("calls_ended_reason_pair_chk");
+    expect(callsSql).toContain("calls_active_started_chk");
+    expect(callsSql).toContain("call started_at is immutable once set");
+    expect(callsSql).toContain("call ended_at is immutable once set");
+    expect(callsSql).toContain("call ended_reason is immutable after termination");
+  });
+});
+
+const callInboundTypeSql = await readFile(new URL("../../migrations/0012_call_type_inbound.sql", import.meta.url), "utf8");
+const callDispatcherSql = await readFile(new URL("../../migrations/0013_call_query_dispatcher.sql", import.meta.url), "utf8");
+
+describe("Call query/dispatcher migration invariants", () => {
+  it("commits the inbound enum value in its own migration before later DDL uses it", () => {
+    expect(callInboundTypeSql).toMatch(/ALTER TYPE\s+call_type\s+ADD VALUE IF NOT EXISTS\s+'inboundPhoneCall'/i);
+    expect(callInboundTypeSql).not.toMatch(/CREATE TABLE|ALTER TABLE\s+calls/i);
+    expect(callDispatcherSql).not.toMatch(/ALTER TYPE\s+call_type\s+ADD VALUE/i);
+  });
+
+  it("persists durable dispatcher state and concurrency leases rather than an in-memory authoritative queue", () => {
+    for (const table of [
+      "organization_concurrency_limits",
+      "call_runtime_resolutions",
+      "call_dispatch_jobs",
+      "call_dispatch_attempts",
+      "call_concurrency_leases",
+    ]) expect(callDispatcherSql).toMatch(new RegExp(`CREATE TABLE\\s+${table}\\b`, "i"));
+    expect(callDispatcherSql).toContain("concurrency_limit integer NOT NULL DEFAULT 10");
+    expect(callDispatcherSql).toContain("lease_token_hash text NOT NULL");
+    expect(callDispatcherSql).not.toMatch(/lease_token\s+text/i);
+  });
+
+  it("upgrades Call-Core scheduled/queued work instead of orphaning it", () => {
+    expect(callDispatcherSql).toContain("ALTER TABLE calls DISABLE TRIGGER calls_identity_and_status_trigger");
+    expect(callDispatcherSql).toMatch(/UPDATE calls[\s\S]*resolved_assistant_version_id = NULL[\s\S]*WHERE status = 'scheduled'/i);
+    expect(callDispatcherSql).toMatch(/INSERT INTO call_dispatch_jobs[\s\S]*calldj_migrated_[\s\S]*status IN \('scheduled', 'queued'\)/i);
+    expect(callDispatcherSql).toContain("'acalys-call-' || c.id");
+  });
+
+  it("enforces exact tenant/job/attempt/lease/runtime ownership and capacity in PostgreSQL", () => {
+    expect(callDispatcherSql).toContain("validate_call_runtime_resolution");
+    expect(callDispatcherSql).toContain("runtime resolution tool version must be an exact published version in the call organization");
+    expect(callDispatcherSql).toContain("enforce_call_dispatch_job_identity");
+    expect(callDispatcherSql).toContain("inbound call dispatch is not implemented in this phase");
+    expect(callDispatcherSql).toContain("enforce_call_dispatch_attempt_identity");
+    expect(callDispatcherSql).toContain("dispatch attempt sequence must be contiguous");
+    expect(callDispatcherSql).toContain("enforce_call_concurrency_lease");
+    expect(callDispatcherSql).toContain("organization concurrency limit reached");
+    expect(callDispatcherSql).toContain("enforce_dispatch_job_commit_consistency");
+    expect(callDispatcherSql).toContain("enforce_call_dispatch_presence_consistency");
+    expect(callDispatcherSql).toContain("enforce_call_runtime_commit_consistency");
+    expect(callDispatcherSql).toContain("reject_call_dispatch_history_delete");
+    for (const trigger of [
+      "call_runtime_resolutions_no_delete_trigger",
+      "call_dispatch_jobs_no_delete_trigger",
+      "call_dispatch_attempts_no_delete_trigger",
+      "call_concurrency_leases_no_delete_trigger",
+    ]) expect(callDispatcherSql).toContain(trigger);
+  });
+
+  it("requires job state and Call state to agree at commit and fails closed on missing dispatcher work", () => {
+    expect(callDispatcherSql).toContain("pending/retry dispatch job requires a scheduled or queued call");
+    expect(callDispatcherSql).toContain("leased/dispatched job requires an executable non-terminal call");
+    expect(callDispatcherSql).toContain("terminal dispatch job requires an ended call");
+    expect(callDispatcherSql).toContain("non-terminal web/outbound call must own exactly one durable dispatcher job");
+    expect(callDispatcherSql).toContain("inbound call cannot own an outbound dispatcher job");
+  });
+
+  it("fails closed on expired-but-unrecovered capacity and cleans dispatcher ownership when a Call ends", () => {
+    expect(callDispatcherSql).toMatch(/released_at IS NULL[\s\S]*organization concurrency limit reached/i);
+    expect(callDispatcherSql).toContain("cleanup_dispatch_on_call_end");
+    expect(callDispatcherSql).toContain("completed dispatch job requires a completed latest attempt and no active capacity lease");
+    expect(callDispatcherSql).toContain("cancelled dispatch job requires no active capacity lease and a cancellation-compatible latest attempt");
+  });
+
+  it("allows active heartbeat expiry extension but prevents shortening/rewriting attempt ownership", () => {
+    expect(callDispatcherSql).toContain("heartbeat cannot clear or shorten a dispatch attempt lease");
+    expect(callDispatcherSql).toContain("only an active dispatch attempt heartbeat may extend lease expiry");
+    expect(callDispatcherSql).toContain("heartbeat cannot shorten a concurrency lease");
+  });
+
+  it("allows scheduled pinned Calls to stay unresolved while executable Calls require an exact immutable resolution", () => {
+    expect(callDispatcherSql).toContain("calls_requested_version_resolution_v2_chk");
+    expect(callDispatcherSql).toMatch(/assistant_version_requested IS NULL[\s\S]*resolved_assistant_version_label IS NULL[\s\S]*resolved_assistant_version_label = assistant_version_requested/i);
+    expect(callDispatcherSql).toContain("executable call must have one exact durable runtime resolution");
+  });
+
+  it("derives queryable customer phone and terminal duration from persisted truth", () => {
+    expect(callDispatcherSql).toMatch(/customer_phone text GENERATED ALWAYS AS/i);
+    expect(callDispatcherSql).toMatch(/duration_ms bigint GENERATED ALWAYS AS/i);
+    expect(callDispatcherSql).toContain("started_at IS NULL OR ended_at IS NULL");
+  });
+});
