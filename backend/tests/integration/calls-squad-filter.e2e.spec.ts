@@ -8,7 +8,16 @@ import { callSquadTargets, squads } from "../../src/modules/squads/squad.schema.
 import { createIntegrationApp, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
 
 function json<T>(response: { body: string }): T { return JSON.parse(response.body) as T; }
-function pgCode(error: any, code: string): boolean { return error?.code === code || error?.cause?.code === code; }
+function pgCode(error: unknown, code: string): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    if ("code" in current && (current as { code?: unknown }).code === code) return true;
+    current = "cause" in current ? (current as { cause?: unknown }).cause : undefined;
+  }
+  return false;
+}
 
 async function signup(app: NestFastifyApplication, email: string, organizationName: string) {
   const response = await app.getHttpAdapter().getInstance().inject({
