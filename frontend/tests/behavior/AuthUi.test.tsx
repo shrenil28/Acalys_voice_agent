@@ -2,8 +2,20 @@ import type { ReactNode } from "react";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AuthContextValue } from "@/features/auth/AuthProvider";
 import type { SessionInfo } from "@/lib/api/auth";
+
+type AuthState = {
+  status: "loading" | "authenticated" | "unauthenticated" | "unavailable";
+  session: SessionInfo | null;
+  error: string | null;
+  refresh: () => Promise<void>;
+  login: (input: { email: string; password: string }) => Promise<SessionInfo>;
+  signup: (input: { email: string; password: string; firstName: string; lastName: string; organizationName: string }) => Promise<SessionInfo>;
+  logout: () => Promise<void>;
+  logoutAll: () => Promise<number>;
+  switchOrganization: (organizationId: string) => Promise<SessionInfo>;
+  createOrganization: (name: string) => Promise<SessionInfo>;
+};
 
 const navigation = vi.hoisted(() => ({
   replace: vi.fn(),
@@ -12,7 +24,7 @@ const navigation = vi.hoisted(() => ({
   pathname: "/login",
   search: new URLSearchParams(),
 }));
-const authState = vi.hoisted(() => ({ current: null as AuthContextValue | null }));
+const authState = vi.hoisted(() => ({ current: null as AuthState | null }));
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ replace: navigation.replace, push: navigation.push, refresh: navigation.refresh }),
@@ -41,7 +53,7 @@ const session: SessionInfo = {
   session: { id: "sess_01abcdefghijklmnopqrstuvwx", expiresAt: "2030-01-01T00:00:00.000Z", idleExpiresAt: "2030-01-01T00:00:00.000Z" },
 };
 
-function makeAuth(overrides: Partial<AuthContextValue> = {}): AuthContextValue {
+function makeAuth(overrides: Partial<AuthState> = {}): AuthState {
   return {
     status: "unauthenticated",
     session: null,
@@ -100,7 +112,7 @@ describe("authentication UI behavior", () => {
     await user.type(screen.getByLabelText("Email"), "owner@example.com");
     await user.type(screen.getByLabelText("Password"), "wrong");
     await user.click(screen.getByRole("button", { name: "Sign in" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Email or password is incorrect.");
+    expect((await screen.findByRole("alert")).textContent).toContain("Email or password is incorrect.");
     expect(navigation.replace).not.toHaveBeenCalled();
   });
 
@@ -132,7 +144,7 @@ describe("authentication UI behavior", () => {
     await user.type(screen.getByLabelText("Work Email"), "existing@example.com");
     await user.type(screen.getByLabelText("Password"), "correct-horse-battery-staple");
     await user.click(screen.getByRole("button", { name: "Sign Up" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("already exists");
+    expect((await screen.findByRole("alert")).textContent).toContain("already exists");
     expect(screen.getByRole("heading", { name: "Create your account" })).toBeTruthy();
   });
 
