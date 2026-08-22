@@ -8,15 +8,55 @@ import { callSquadTargets, squads } from "../../src/modules/squads/squad.schema.
 import { createIntegrationApp, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
 
 function json<T>(response: { body: string }): T { return JSON.parse(response.body) as T; }
-function pgCode(error: unknown, code: string): boolean {
+
+type PgDiagnostic = {
+  code?: unknown;
+  constraintName?: unknown;
+  detail?: unknown;
+  message?: unknown;
+};
+
+function pgDiagnostics(error: unknown): PgDiagnostic[] {
   const seen = new Set<unknown>();
+  const diagnostics: PgDiagnostic[] = [];
   let current: unknown = error;
   while (current && typeof current === "object" && !seen.has(current)) {
     seen.add(current);
-    if ("code" in current && (current as { code?: unknown }).code === code) return true;
-    current = "cause" in current ? (current as { cause?: unknown }).cause : undefined;
+    const value = current as Record<string, unknown>;
+    diagnostics.push({
+      code: value.code,
+      constraintName: value.constraint_name ?? value.constraint,
+      detail: value.detail,
+      message: value.message,
+    });
+    current = value.cause;
   }
-  return false;
+  return diagnostics;
+}
+
+async function expectPgFailure(
+  operation: PromiseLike<unknown>,
+  code: string,
+  constraintName: string,
+): Promise<void> {
+  let received: unknown;
+  try {
+    await operation;
+  } catch (error) {
+    received = error;
+  }
+
+  expect(received, `Expected PostgreSQL ${code} from ${constraintName}, but the statement succeeded`).toBeDefined();
+  const diagnostics = pgDiagnostics(received);
+  const rendered = JSON.stringify(diagnostics, null, 2);
+  expect(
+    diagnostics.some((item) => item.code === code),
+    `Expected PostgreSQL ${code} from ${constraintName}; received ${rendered}`,
+  ).toBe(true);
+  expect(
+    diagnostics.some((item) => item.constraintName === constraintName),
+    `Expected constraint ${constraintName}; received ${rendered}`,
+  ).toBe(true);
 }
 
 async function signup(app: NestFastifyApplication, email: string, organizationName: string) {
@@ -220,14 +260,23 @@ describe.sequential("Phase 1B.1 saved Squad Call ownership and filtering", () =>
     expect(foreignFilter.statusCode).toBe(200);
     expect(json<any[]>(foreignFilter)).toEqual([]);
 
-    await expect(db.db.update(callSquadTargets).set({ targetKind: "squad", squadId: otherSquad })
-      .where(eq(callSquadTargets.id, directAssistantCall))).rejects.toSatisfy((error: any) => pgCode(error, "23503"));
+    await expectPgFailure(
+      db.client`UPDATE calls SET target_kind = 'squad', squad_id = ${otherSquad} WHERE id = ${directAssistantCall}`,
+      "23503",
+      "calls_squad_entry_identity_fk",
+    );
 
-    await expect(db.db.update(callSquadTargets).set({ targetKind: "assistant", squadId: squadB })
-      .where(eq(callSquadTargets.id, directAssistantCall))).rejects.toSatisfy((error: any) => pgCode(error, "23514"));
+    await expectPgFailure(
+      db.client`UPDATE calls SET target_kind = 'assistant', squad_id = ${squadB} WHERE id = ${directAssistantCall}`,
+      "23514",
+      "calls_target_identity_chk",
+    );
 
-    await expect(db.db.update(callSquadTargets).set({ assistantId: assistantA })
-      .where(eq(callSquadTargets.id, squadBCall))).rejects.toSatisfy((error: any) => pgCode(error, "23503"));
+    await expectPgFailure(
+      db.client`UPDATE calls SET assistant_id = ${assistantA} WHERE id = ${squadBCall}`,
+      "23503",
+      "calls_squad_entry_identity_fk",
+    );
   });
 
   it("applies API-key allowedAssistants to Squad Calls through the authoritative entry Assistant", async () => {
