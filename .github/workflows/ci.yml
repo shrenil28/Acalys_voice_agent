@@ -50,7 +50,7 @@ jobs:
 
   backend:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
     services:
       postgres:
         image: postgres:18-alpine
@@ -96,6 +96,8 @@ jobs:
         run: npm run test:unit
       - name: Contract tests
         run: npm run test:contract
+      - name: Organization creation security, race, invariant and rollback tests
+        run: npx vitest run tests/integration/auth-create-organization.e2e.spec.ts --no-file-parallelism --reporter=verbose
       - name: PostgreSQL integration tests
         run: npm run test:integration
       - name: Build
