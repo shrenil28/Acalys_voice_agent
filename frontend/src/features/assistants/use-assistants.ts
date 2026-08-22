@@ -1,8 +1,18 @@
 "use client";
 
-import { useState, useCallback } from "react";
-import { AcalysAssistant, AssistantCallLog, ConfigCardSection } from "@/types/acalys-assistant";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { AcalysAssistant, AssistantCallLog, ConfigCardSection } from "@/types/acalys-assistant";
+import {
+  createAssistantFromTemplate as buildAssistantFromTemplate,
+  createScratchAssistant,
+  type AssistantTemplateId,
+} from "./assistant-templates";
 
+/**
+ * Legacy fixture data used by still-fixture-backed surfaces such as eval previews.
+ * The Assistants product surface itself intentionally starts from an empty persisted
+ * collection and never inserts these records automatically.
+ */
 export const INITIAL_ASSISTANTS: AcalysAssistant[] = [
   {
     id: "144bbc98-3cc6-4da0-8900-e888071e2c51",
@@ -30,7 +40,7 @@ Identity & Purpose You are Riley, an appointment scheduling voice assistant for 
       provider: "acalys",
       voiceId: "elliot-acalys-001",
       name: "Elliot",
-      speed: 1.0,
+      speed: 1,
       stability: 0.75,
       similarityBoost: 0.85,
     },
@@ -70,7 +80,7 @@ Identity & Purpose You are Riley, an appointment scheduling voice assistant for 
           },
         },
         null,
-        2
+        2,
       ),
       summaryPrompt: "Summarize the key points of the appointment scheduling conversation including caller details and outcome.",
       successEvaluationPrompt: "Evaluate whether the assistant successfully gathered all required booking information without error.",
@@ -115,7 +125,7 @@ Identity & Purpose You are Riley, an appointment scheduling voice assistant for 
       provider: "elevenlabs",
       voiceId: "21m00Tcm4TlvDq8ikWAM",
       name: "Rachel",
-      speed: 1.0,
+      speed: 1,
     },
     tools: [
       {
@@ -224,178 +234,196 @@ export const MOCK_CALL_LOGS: AssistantCallLog[] = [
   },
 ];
 
+const STORAGE_KEY = "acalys.assistants.v1";
+
+type StoredAssistant = Partial<AcalysAssistant> & { id?: unknown; name?: unknown };
+
+function readStoredAssistants(): AcalysAssistant[] {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is AcalysAssistant => {
+      if (!item || typeof item !== "object") return false;
+      const candidate = item as StoredAssistant;
+      return typeof candidate.id === "string"
+        && candidate.id.length > 0
+        && typeof candidate.name === "string"
+        && candidate.name.trim().length > 0
+        && typeof candidate.model === "object"
+        && typeof candidate.transcriber === "object"
+        && typeof candidate.voice === "object";
+    });
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredAssistants(assistants: AcalysAssistant[]) {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(assistants));
+  } catch {
+    // Storage can be unavailable in private/quota-constrained contexts. The live
+    // in-memory editor remains usable rather than turning persistence into a crash.
+  }
+}
+
 /**
- * `initialSelectedId` lets a deep link (e.g. the Logs table's Assistant column,
- * `/assistants?assistant=<id>`) open straight onto that assistant. Unknown ids
- * fall back to the first assistant rather than leaving the editor empty.
+ * Runtime Assistant editor store. It starts empty for a new browser/workspace and
+ * persists user-created Assistants instead of silently injecting demo fixtures.
  */
 export function useAssistants(initialSelectedId?: string) {
-  const [assistants, setAssistants] = useState<AcalysAssistant[]>(INITIAL_ASSISTANTS);
-  const [selectedId, setSelectedId] = useState<string>(
-    initialSelectedId && INITIAL_ASSISTANTS.some((a) => a.id === initialSelectedId)
-      ? initialSelectedId
-      : INITIAL_ASSISTANTS[0].id,
-  );
+  const initialSelectedIdRef = useRef(initialSelectedId);
+  const [assistants, setAssistants] = useState<AcalysAssistant[]>([]);
+  const [hydrated, setHydrated] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"assistant" | "logs" | "tools" | "analysis" | "advanced">("assistant");
   const [activeConfigDrawerSection, setActiveConfigDrawerSection] = useState<ConfigCardSection | null>(null);
-  
-  // Call Simulator state
+
   const [isCallActive, setIsCallActive] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [callDurationSeconds, setCallDurationSeconds] = useState(0);
-
-  // Composer AI state
   const [isComposerOpen, setIsComposerOpen] = useState(false);
 
-  const selectedAssistant = assistants.find((a) => a.id === selectedId) || assistants[0];
+  useEffect(() => {
+    const stored = readStoredAssistants();
+    setAssistants(stored);
+    const requested = initialSelectedIdRef.current;
+    setSelectedId(
+      requested && stored.some((assistant) => assistant.id === requested)
+        ? requested
+        : stored[0]?.id ?? null,
+    );
+    setHydrated(true);
+  }, []);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    writeStoredAssistants(assistants);
+  }, [assistants, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated || !initialSelectedId) return;
+    if (assistants.some((assistant) => assistant.id === initialSelectedId)) {
+      setSelectedId(initialSelectedId);
+    }
+  }, [assistants, hydrated, initialSelectedId]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    if (assistants.length === 0) {
+      if (selectedId !== null) setSelectedId(null);
+      return;
+    }
+    if (!selectedId || !assistants.some((assistant) => assistant.id === selectedId)) {
+      setSelectedId(assistants[0]!.id);
+    }
+  }, [assistants, hydrated, selectedId]);
+
+  const selectedAssistant = selectedId
+    ? assistants.find((assistant) => assistant.id === selectedId) ?? assistants[0]
+    : assistants[0];
 
   const updateAssistant = useCallback((id: string, updates: Partial<AcalysAssistant>) => {
-    setAssistants((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, ...updates, updatedAt: new Date().toISOString() } : item))
-    );
+    setAssistants((prev) => prev.map((item) => (
+      item.id === id
+        ? { ...item, ...updates, updatedAt: new Date().toISOString() }
+        : item
+    )));
   }, []);
 
   const updateModelConfig = useCallback((id: string, updates: Partial<AcalysAssistant["model"]>) => {
-    setAssistants((prev) =>
-      prev.map((item) =>
-        item.id === id
-          ? {
-              ...item,
-              model: { ...item.model, ...updates },
-              updatedAt: new Date().toISOString(),
-            }
-          : item
-      )
-    );
+    setAssistants((prev) => prev.map((item) => (
+      item.id === id
+        ? { ...item, model: { ...item.model, ...updates }, updatedAt: new Date().toISOString() }
+        : item
+    )));
   }, []);
 
   const updateVoiceConfig = useCallback((id: string, updates: Partial<AcalysAssistant["voice"]>) => {
-    setAssistants((prev) =>
-      prev.map((item) =>
-        item.id === id
-          ? {
-              ...item,
-              voice: { ...item.voice, ...updates },
-              updatedAt: new Date().toISOString(),
-            }
-          : item
-      )
-    );
+    setAssistants((prev) => prev.map((item) => (
+      item.id === id
+        ? { ...item, voice: { ...item.voice, ...updates }, updatedAt: new Date().toISOString() }
+        : item
+    )));
   }, []);
 
   const updateTranscriberConfig = useCallback((id: string, updates: Partial<AcalysAssistant["transcriber"]>) => {
-    setAssistants((prev) =>
-      prev.map((item) =>
-        item.id === id
-          ? {
-              ...item,
-              transcriber: { ...item.transcriber, ...updates },
-              updatedAt: new Date().toISOString(),
-            }
-          : item
-      )
-    );
+    setAssistants((prev) => prev.map((item) => (
+      item.id === id
+        ? { ...item, transcriber: { ...item.transcriber, ...updates }, updatedAt: new Date().toISOString() }
+        : item
+    )));
   }, []);
 
   const updateAnalysisConfig = useCallback((id: string, updates: Partial<AcalysAssistant["analysis"]>) => {
-    setAssistants((prev) =>
-      prev.map((item) =>
-        item.id === id
-          ? {
-              ...item,
-              analysis: { ...item.analysis, ...updates },
-              updatedAt: new Date().toISOString(),
-            }
-          : item
-      )
-    );
+    setAssistants((prev) => prev.map((item) => (
+      item.id === id
+        ? { ...item, analysis: { ...item.analysis, ...updates }, updatedAt: new Date().toISOString() }
+        : item
+    )));
   }, []);
 
   const updateAdvancedConfig = useCallback((id: string, updates: Partial<AcalysAssistant["advanced"]>) => {
-    setAssistants((prev) =>
-      prev.map((item) =>
-        item.id === id
-          ? {
-              ...item,
-              advanced: { ...item.advanced, ...updates },
-              updatedAt: new Date().toISOString(),
-            }
-          : item
-      )
-    );
+    setAssistants((prev) => prev.map((item) => (
+      item.id === id
+        ? { ...item, advanced: { ...item.advanced, ...updates }, updatedAt: new Date().toISOString() }
+        : item
+    )));
   }, []);
 
   const createAssistant = useCallback(() => {
-    const newId = crypto.randomUUID();
-    const newAssistant: AcalysAssistant = {
-      id: newId,
-      name: `New Assistant ${assistants.length + 1}`,
-      version: "v1",
-      orgId: "org_default_acalys",
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      transcriber: { provider: "deepgram", model: "Nova 3", language: "en-US" },
-      model: {
-        provider: "openai",
-        model: "gpt-4o",
-        temperature: 0.7,
-        firstMessageMode: "assistant-speaks-first",
-        firstMessage: "Hello, how can I help you today?",
-        systemPrompt: "You are a helpful voice assistant built on Acalys AI.",
-      },
-      voice: { provider: "acalys", voiceId: "elliot-acalys-001", name: "Elliot" },
-      tools: [
-        { id: crypto.randomUUID(), type: "endCall", name: "End Call", description: "Ends the call", enabled: true }
-      ],
-      analysis: {
-        structuredDataSchema: "{}",
-        summaryPrompt: "Summarize call outcome.",
-        successEvaluationPrompt: "Did the call succeed?",
-        successEvaluationRubric: "Checklist",
-      },
-      advanced: {
-        silenceTimeoutSeconds: 30,
-        maxDurationSeconds: 600,
-        backgroundSound: "off",
-        recordingEnabled: true,
-        privacyMode: false,
-        serverUrl: "",
-        serverUrlSecret: "",
-      },
-      files: [],
-    };
-    setAssistants((prev) => [newAssistant, ...prev]);
-    setSelectedId(newId);
-    return newAssistant;
+    const assistant = createScratchAssistant(assistants.length + 1);
+    setAssistants((prev) => [assistant, ...prev]);
+    setSelectedId(assistant.id);
+    return assistant;
   }, [assistants.length]);
 
+  const createAssistantFromTemplate = useCallback((templateId: AssistantTemplateId) => {
+    const assistant = buildAssistantFromTemplate(templateId);
+    setAssistants((prev) => [assistant, ...prev]);
+    setSelectedId(assistant.id);
+    return assistant;
+  }, []);
+
   const duplicateAssistant = useCallback((id: string) => {
-    const target = assistants.find((a) => a.id === id);
-    if (!target) return;
+    const target = assistants.find((assistant) => assistant.id === id);
+    if (!target) return undefined;
+    const now = new Date().toISOString();
     const duplicated: AcalysAssistant = {
-      ...JSON.parse(JSON.stringify(target)),
+      ...structuredClone(target),
       id: crypto.randomUUID(),
       name: `${target.name} (Copy)`,
       version: "v1",
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: now,
+      updatedAt: now,
     };
     setAssistants((prev) => [duplicated, ...prev]);
     setSelectedId(duplicated.id);
+    return duplicated;
   }, [assistants]);
 
   const deleteAssistant = useCallback((id: string) => {
+    setAssistants((prev) => prev.filter((assistant) => assistant.id !== id));
+  }, []);
+
+  const reorderAssistants = useCallback((orderedIds: string[]) => {
     setAssistants((prev) => {
-      const next = prev.filter((a) => a.id !== id);
-      if (next.length > 0 && selectedId === id) {
-        setSelectedId(next[0].id);
-      }
-      return next;
+      const byId = new Map(prev.map((assistant) => [assistant.id, assistant]));
+      const ordered = orderedIds.flatMap((id) => {
+        const assistant = byId.get(id);
+        if (!assistant) return [];
+        byId.delete(id);
+        return [assistant];
+      });
+      return [...ordered, ...byId.values()];
     });
-  }, [selectedId]);
+  }, []);
 
   return {
     assistants,
+    hydrated,
     selectedId,
     setSelectedId,
     selectedAssistant,
@@ -410,16 +438,16 @@ export function useAssistants(initialSelectedId?: string) {
     updateAnalysisConfig,
     updateAdvancedConfig,
     createAssistant,
+    createAssistantFromTemplate,
     duplicateAssistant,
     deleteAssistant,
-    // Call controls
+    reorderAssistants,
     isCallActive,
     setIsCallActive,
     isMuted,
     setIsMuted,
     callDurationSeconds,
     setCallDurationSeconds,
-    // Composer modal
     isComposerOpen,
     setIsComposerOpen,
   };
