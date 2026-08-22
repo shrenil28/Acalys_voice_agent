@@ -12,6 +12,9 @@ import { CreateOrganizationSchema, LoginSchema, SessionIdSchema, SignupSchema, S
 import { AuthService } from "./auth.service.js";
 import { SessionAuthGuard } from "./session-auth.guard.js";
 
+const SIGNUP_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1_000;
+const LOGIN_ROUTE_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1_000;
+
 @ApiTags("Dashboard Auth")
 @Controller("dashboard/v1/auth")
 @UseGuards(DashboardOriginGuard)
@@ -19,7 +22,13 @@ export class AuthController {
   constructor(@Inject(AuthService) private readonly auth: AuthService) {}
 
   @Post("signup")
-  @RouteConfig({ rateLimit: { max: 10, timeWindow: "1 hour", groupId: "auth-signup" } })
+  @RouteConfig({
+    rateLimit: {
+      max: env().AUTH_SIGNUP_RATE_LIMIT_MAX,
+      timeWindow: SIGNUP_RATE_LIMIT_WINDOW_MS,
+      groupId: "auth-signup",
+    },
+  })
   async signup(@Body() body: unknown, @Req() request: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
     const input = parseWith(SignupSchema, body);
     const result = await this.auth.signup(input, requestMeta(request));
@@ -29,7 +38,7 @@ export class AuthController {
 
   @Post("login")
   @HttpCode(200)
-  @RouteConfig({ rateLimit: { max: 30, timeWindow: "10 minutes", groupId: "auth-login" } })
+  @RouteConfig({ rateLimit: { max: 30, timeWindow: LOGIN_ROUTE_RATE_LIMIT_WINDOW_MS, groupId: "auth-login" } })
   async login(@Body() body: unknown, @Req() request: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
     const input = parseWith(LoginSchema, body);
     const result = await this.auth.login(input, requestMeta(request));
