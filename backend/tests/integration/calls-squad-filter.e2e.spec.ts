@@ -37,7 +37,8 @@ function pgDiagnostics(error: unknown): PgDiagnostic[] {
 async function expectPgFailure(
   operation: PromiseLike<unknown>,
   code: string,
-  constraintName: string,
+  constraintName?: string,
+  messageIncludes?: string,
 ): Promise<void> {
   let received: unknown;
   try {
@@ -46,17 +47,25 @@ async function expectPgFailure(
     received = error;
   }
 
-  expect(received, `Expected PostgreSQL ${code} from ${constraintName}, but the statement succeeded`).toBeDefined();
+  expect(received, `Expected PostgreSQL ${code}, but the statement succeeded`).toBeDefined();
   const diagnostics = pgDiagnostics(received);
   const rendered = JSON.stringify(diagnostics, null, 2);
   expect(
     diagnostics.some((item) => item.code === code),
-    `Expected PostgreSQL ${code} from ${constraintName}; received ${rendered}`,
+    `Expected PostgreSQL ${code}; received ${rendered}`,
   ).toBe(true);
-  expect(
-    diagnostics.some((item) => item.constraintName === constraintName),
-    `Expected constraint ${constraintName}; received ${rendered}`,
-  ).toBe(true);
+  if (constraintName) {
+    expect(
+      diagnostics.some((item) => item.constraintName === constraintName),
+      `Expected constraint ${constraintName}; received ${rendered}`,
+    ).toBe(true);
+  }
+  if (messageIncludes) {
+    expect(
+      diagnostics.some((item) => typeof item.message === "string" && item.message.includes(messageIncludes)),
+      `Expected message containing "${messageIncludes}"; received ${rendered}`,
+    ).toBe(true);
+  }
 }
 
 async function signup(app: NestFastifyApplication, email: string, organizationName: string) {
@@ -276,8 +285,9 @@ describe.sequential("Phase 1B.1 saved Squad Call ownership and filtering", () =>
 
       await expectPgFailure(
         directSql`UPDATE calls SET assistant_id = ${assistantA} WHERE id = ${squadBCall}`,
-        "23503",
-        "calls_squad_entry_identity_fk",
+        "23514",
+        undefined,
+        "call request identity is immutable",
       );
     } finally {
       await directSql.release();
