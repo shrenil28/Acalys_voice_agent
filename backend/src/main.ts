@@ -12,7 +12,12 @@ import { AppModule } from "./app.module.js";
 import { ApiExceptionFilter } from "./common/errors/api-exception.filter.js";
 import { RedisService } from "./common/redis/redis.service.js";
 import { env } from "./config/env.js";
-import { edgeRateLimitIdentity } from "./common/security/rate-limit.js";
+import {
+  EDGE_RATE_LIMIT_NAMESPACE,
+  EDGE_RATE_LIMIT_WINDOW_MS,
+  edgeRateLimitIdentity,
+  edgeRateLimitResponse,
+} from "./common/security/rate-limit.js";
 import { securityClientIp } from "./common/security/trusted-client-ip.js";
 import { PHASE1_OPENAPI } from "./openapi/phase1-openapi.js";
 
@@ -70,18 +75,14 @@ async function bootstrap(): Promise<void> {
     global: true,
     redis: redis.client,
     skipOnError: false,
-    max: 300,
-    timeWindow: "1 minute",
+    max: config.EDGE_RATE_LIMIT_MAX,
+    // Keep this numeric so the Redis PX TTL is an explicit invariant rather than depending on
+    // a human-duration parser. The versioned namespace also prevents stale keys from a previous
+    // limiter contract from contaminating a new deployment.
+    timeWindow: EDGE_RATE_LIMIT_WINDOW_MS,
+    nameSpace: EDGE_RATE_LIMIT_NAMESPACE,
     keyGenerator: (request: any) => edgeRateLimitIdentity(securityClientIp(request)),
-    errorResponseBuilder: (request: any, context: any) => ({
-      error: {
-        code: "RATE_LIMITED",
-        message: "Too many requests.",
-        requestId: request.id,
-        retryable: true,
-        details: { retryAfterSeconds: Math.max(1, Math.ceil(context.ttl / 1_000)) },
-      },
-    }),
+    errorResponseBuilder: (_request: any, context: any) => edgeRateLimitResponse(context.ttl),
   });
 
   app.useGlobalFilters(new ApiExceptionFilter());
