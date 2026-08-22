@@ -181,7 +181,8 @@ test.describe.serial("production auth/session stack", () => {
     await page.getByLabel("Email").fill(account.email);
     await page.getByLabel("Password").fill("definitely-wrong");
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(page.getByRole("alert")).toContainText("Email or password is incorrect.");
+    const authAlert = page.getByRole("alert").filter({ hasText: "Email or password is incorrect." });
+    await expect(authAlert).toContainText("Email or password is incorrect.");
     expect(new URL(page.url()).pathname).toBe("/login");
   });
 
