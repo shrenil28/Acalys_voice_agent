@@ -234,8 +234,6 @@ export class AuthService {
       .limit(1);
 
     if (!row) {
-      // Keep the missing-account path in the same expensive class as password verification.
-      // Both existing and missing identities consume the same distributed account budget.
       const dummyHash = await DUMMY_PASSWORD_HASH;
       await argon2.verify(dummyHash, input.password);
       if (loginBudget.limited) this.loginAttempts.throwLimited(loginBudget.retryAfterSeconds);
@@ -248,8 +246,6 @@ export class AuthService {
       throw new ApiError(401, "INVALID_CREDENTIALS", "Email or password is incorrect.");
     }
 
-    // Upgrade old password hashes opportunistically after a successful verification. Compute the
-    // expensive replacement before taking the user row lock so Argon2 never extends lock hold time.
     const replacementPasswordHash = argon2.needsRehash(row.passwordHash, PASSWORD_OPTIONS)
       ? (await argon2.hash(input.password, PASSWORD_OPTIONS)) as unknown as string
       : undefined;
@@ -266,8 +262,6 @@ export class AuthService {
 
     try {
       committed = await this.database.db.transaction(async (tx) => {
-        // Re-read and lock after password verification. This closes password-change/disable races
-        // and serializes successful session creation so concurrent logins cannot bypass the cap.
         const [lockedUser] = await tx
           .select({ passwordHash: users.passwordHash, disabledAt: users.disabledAt })
           .from(users)
@@ -340,14 +334,10 @@ export class AuthService {
           })),
         ]);
 
-        // Read all response material before commit. A post-commit read failure must never leave an
-        // active session whose raw token was never delivered to the browser.
         const organizationList = await this.listOrganizationMemberships(tx as any, row.userId);
         return { membership: lockedMembership, organizations: organizationList };
       });
     } catch (error) {
-      // A correct password must not leave a legitimate account behind a failure-budget lockout
-      // merely because all of its organization memberships were removed/disabled.
       if (error instanceof ApiError && error.code === "NO_ORGANIZATION") {
         await this.loginAttempts.clear(emailNormalized);
       }
@@ -417,8 +407,6 @@ export class AuthService {
     }
 
     if (session.lastSeenAt.getTime() <= now.getTime() - env().SESSION_TOUCH_INTERVAL_SECONDS * 1_000) {
-      // Await the touch: lastSeenAt is part of the security boundary for idle expiry, not analytics.
-      // The state predicate prevents a concurrent revocation from being accidentally resurrected.
       await this.database.db.update(sessions)
         .set({ lastSeenAt: now, updatedAt: now })
         .where(and(eq(sessions.id, session.sessionId), eq(sessions.state, "active")));
@@ -622,8 +610,6 @@ export class AuthService {
           .for("share");
         if (!lockedMembership) throw Errors.forbidden("You are not a member of that organization.");
 
-        // Rotation preserves absolute authentication lifetime. Repeated workspace switching must
-        // never refresh SESSION_TTL_SECONDS and silently create an immortal browser credential.
         const expiresAt = old[0]!.expiresAt;
         if (expiresAt <= now) throw Errors.unauthorized("Your session has expired.");
 
@@ -677,8 +663,6 @@ export class AuthService {
           })),
         ]);
 
-        // Keep all successor response reads transactional with the rotation. If any read fails,
-        // the old session revocation rolls back and the browser remains on a usable credential.
         const organizationList = await this.listOrganizationMemberships(tx as any, userId);
         return {
           expiresAt,
@@ -724,11 +708,11 @@ export class AuthService {
   async createOrganization(principal: Principal, name: string, meta: RequestMeta): Promise<AuthResult> {
     const userId = requireSessionUser(principal);
     const currentSessionId = requireSessionId(principal);
+    const currentOrgId = principal.orgId;
     const orgId = newId("organization");
     const slug = slugify(name, orgId);
     const sessionId = newId("session");
     const sessionToken = randomToken(32);
-    const now = new Date();
 
     const committed = await this.database.db.transaction(async (tx) => {
       const [lockedUser] = await tx
@@ -745,19 +729,58 @@ export class AuthService {
         .for("update");
       if (!lockedUser || lockedUser.disabledAt) throw Errors.unauthorized("Your account is no longer active.");
 
+      // The guard's principal is only an earlier observation. Re-read and lock the exact current
+      // session/membership inside the transaction so expiry, revocation, membership deletion and
+      // account-disable races all linearize before any new organization is inserted.
+      const [lockedSession] = await tx
+        .select({
+          id: sessions.id,
+          expiresAt: sessions.expiresAt,
+          lastSeenAt: sessions.lastSeenAt,
+        })
+        .from(sessions)
+        .innerJoin(
+          organizationMemberships,
+          and(
+            eq(organizationMemberships.orgId, sessions.orgId),
+            eq(organizationMemberships.userId, sessions.userId),
+          ),
+        )
+        .innerJoin(organizations, eq(organizations.id, sessions.orgId))
+        .where(and(
+          eq(sessions.id, currentSessionId),
+          eq(sessions.userId, userId),
+          eq(sessions.orgId, currentOrgId),
+          eq(sessions.state, "active"),
+          isNull(organizations.deletedAt),
+        ))
+        .limit(1)
+        .for("update");
+
+      // Capture time after the row lock was acquired. A timestamp taken before waiting for a
+      // concurrent transaction could authorize a session that expired while this transaction was blocked.
+      const rotationAt = new Date();
+      if (!lockedSession) throw Errors.unauthorized("Your session is no longer active.");
+      if (sessionIsExpired(lockedSession.lastSeenAt, lockedSession.expiresAt, rotationAt)) {
+        throw Errors.unauthorized("Your session has expired.");
+      }
+
       const old = await tx.update(sessions)
-        .set({ state: "revoked", revokedAt: now, revokedReason: "organization_switch", updatedAt: now })
-        .where(and(eq(sessions.id, currentSessionId), eq(sessions.userId, userId), eq(sessions.state, "active")))
-        .returning({ id: sessions.id, expiresAt: sessions.expiresAt, lastSeenAt: sessions.lastSeenAt });
-      if (old.length === 0) throw Errors.unauthorized("Your session is no longer active.");
+        .set({ state: "revoked", revokedAt: rotationAt, revokedReason: "organization_switch", updatedAt: rotationAt })
+        .where(and(
+          eq(sessions.id, currentSessionId),
+          eq(sessions.userId, userId),
+          eq(sessions.orgId, currentOrgId),
+          eq(sessions.state, "active"),
+        ))
+        .returning({ id: sessions.id });
+      if (old.length !== 1) throw Errors.unauthorized("Your session is no longer active.");
 
-      const expiresAt = old[0]!.expiresAt <= now
-        ? new Date(now.getTime() + env().SESSION_TTL_SECONDS * 1_000)
-        : old[0]!.expiresAt;
-
+      // Never refresh the absolute authentication lifetime during organization creation. The
+      // successor inherits the exact original deadline; only idle activity advances to rotationAt.
+      const expiresAt = lockedSession.expiresAt;
       await tx.insert(organizations).values({ id: orgId, name: name.trim(), slug });
       await tx.insert(organizationMemberships).values({ orgId, userId, role: "owner" });
-
       await tx.insert(sessions).values({
         id: sessionId,
         tokenHash: sha256(sessionToken),
@@ -766,11 +789,12 @@ export class AuthService {
         ipHash: hashIp(meta.ip),
         userAgent: sanitizeUserAgent(meta.userAgent),
         expiresAt,
-        lastSeenAt: now,
-        createdAt: now,
-        updatedAt: now,
+        lastSeenAt: rotationAt,
+        createdAt: rotationAt,
+        updatedAt: rotationAt,
       });
 
+      const automaticallyRevoked = await this.trimActiveSessions(tx as any, userId, sessionId, rotationAt);
       await tx.insert(auditEvents).values([
         {
           id: newId("audit"),
@@ -781,13 +805,53 @@ export class AuthService {
           resourceType: "organization",
           resourceId: orgId,
           requestId: meta.requestId,
-          metadata: { name: name.trim() },
+          metadata: { name: name.trim(), source: "dashboard" },
         },
+        {
+          id: newId("audit"),
+          orgId: currentOrgId,
+          actorType: "user",
+          actorId: userId,
+          action: "auth.organization_switched_from",
+          resourceType: "session",
+          resourceId: currentSessionId,
+          requestId: meta.requestId,
+          metadata: { toOrganizationId: orgId, reason: "organization_created" },
+        },
+        {
+          id: newId("audit"),
+          orgId,
+          actorType: "user",
+          actorId: userId,
+          action: "auth.organization_switched_to",
+          resourceType: "session",
+          resourceId: sessionId,
+          requestId: meta.requestId,
+          metadata: {
+            fromOrganizationId: currentOrgId,
+            createdOrganization: true,
+            automaticallyRevokedCount: automaticallyRevoked.length,
+          },
+        },
+        ...automaticallyRevoked.map((revoked) => ({
+          id: newId("audit"),
+          orgId: revoked.orgId,
+          actorType: "user" as const,
+          actorId: userId,
+          action: "auth.session.revoked",
+          resourceType: "session",
+          resourceId: revoked.id,
+          requestId: meta.requestId,
+          metadata: { reason: "active_session_limit" },
+        })),
       ]);
 
+      // Assemble every value needed for the response before commit. Any failure here rolls back the
+      // organization, owner membership, successor session, old-session revocation and audit rows.
       const organizationList = await this.listOrganizationMemberships(tx as any, userId);
       return {
         expiresAt,
+        rotationAt,
         organizations: organizationList,
         user: {
           id: lockedUser.id,
@@ -811,7 +875,7 @@ export class AuthService {
       session: {
         id: sessionId,
         expiresAt: committed.expiresAt.toISOString(),
-        idleExpiresAt: idleExpiry(now, committed.expiresAt).toISOString(),
+        idleExpiresAt: idleExpiry(committed.rotationAt, committed.expiresAt).toISOString(),
       },
     };
   }
@@ -922,8 +986,6 @@ export class AuthService {
     now: Date,
   ): Promise<Array<{ id: string; orgId: string }>> {
     const idleCutoff = new Date(now.getTime() - env().SESSION_IDLE_TTL_SECONDS * 1_000);
-    // Reap invalid rows first so stale-but-not-yet-cleaned sessions cannot consume the user's
-    // active-session entitlement or cause a valid recent session to be trimmed instead.
     await tx.update(sessions)
       .set({
         state: "revoked",
