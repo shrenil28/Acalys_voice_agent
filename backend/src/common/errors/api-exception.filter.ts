@@ -1,6 +1,7 @@
 import { ArgumentsHost, Catch, HttpException, type ExceptionFilter } from "@nestjs/common";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { ZodError } from "zod";
+import { asEdgeRateLimitFailure } from "../security/rate-limit.js";
 import { ApiError } from "./api-error.js";
 
 @Catch()
@@ -23,6 +24,22 @@ export class ApiExceptionFilter implements ExceptionFilter {
           requestId,
           details: exception.details,
           ...(exception.retryable ? { retryable: true } : {}),
+        },
+      });
+      return;
+    }
+
+    const edgeRateLimitFailure = asEdgeRateLimitFailure(exception);
+    if (edgeRateLimitFailure) {
+      const retryAfterSeconds = edgeRateLimitFailure.details.retryAfterSeconds;
+      void reply.header("retry-after", String(retryAfterSeconds));
+      void reply.status(429).send({
+        error: {
+          code: "RATE_LIMITED",
+          message: "Too many requests.",
+          requestId,
+          retryable: true,
+          details: { retryAfterSeconds },
         },
       });
       return;
