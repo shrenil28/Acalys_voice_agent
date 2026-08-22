@@ -1,0 +1,175 @@
+import type { ReactNode } from "react";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { AuthContextValue } from "@/features/auth/AuthProvider";
+import type { SessionInfo } from "@/lib/api/auth";
+
+const navigation = vi.hoisted(() => ({
+  replace: vi.fn(),
+  push: vi.fn(),
+  refresh: vi.fn(),
+  pathname: "/login",
+  search: new URLSearchParams(),
+}));
+const authState = vi.hoisted(() => ({ current: null as AuthContextValue | null }));
+
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ replace: navigation.replace, push: navigation.push, refresh: navigation.refresh }),
+  usePathname: () => navigation.pathname,
+  useSearchParams: () => navigation.search,
+}));
+vi.mock("next/image", () => ({
+  default: ({ alt }: { alt: string }) => <span role="img" aria-label={alt} />,
+}));
+vi.mock("@/features/auth/AuthProvider", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@/features/auth/AuthProvider")>();
+  return { ...original, useAuth: () => authState.current! };
+});
+vi.mock("@/features/shell/Sidebar", () => ({ Sidebar: () => <aside>Sidebar</aside> }));
+vi.mock("@/components/dashboard/CommandPalette", () => ({ CommandPalette: () => null }));
+
+import { AuthScreen } from "@/features/auth/AuthScreen";
+import { DashboardLayout } from "@/features/shell/DashboardLayout";
+
+const session: SessionInfo = {
+  user: { id: "usr_1", email: "owner@example.com", firstName: "Owner", lastName: "One" },
+  organization: { id: "org_1", name: "Primary", slug: "primary" },
+  role: "owner",
+  permissions: ["*"],
+  organizations: [{ id: "org_1", name: "Primary", slug: "primary", role: "owner" }],
+  session: { id: "sess_01abcdefghijklmnopqrstuvwx", expiresAt: "2030-01-01T00:00:00.000Z", idleExpiresAt: "2030-01-01T00:00:00.000Z" },
+};
+
+function makeAuth(overrides: Partial<AuthContextValue> = {}): AuthContextValue {
+  return {
+    status: "unauthenticated",
+    session: null,
+    error: null,
+    refresh: vi.fn().mockResolvedValue(undefined),
+    login: vi.fn().mockResolvedValue(session),
+    signup: vi.fn().mockResolvedValue(session),
+    logout: vi.fn().mockResolvedValue(undefined),
+    logoutAll: vi.fn().mockResolvedValue(0),
+    switchOrganization: vi.fn().mockResolvedValue(session),
+    createOrganization: vi.fn().mockResolvedValue(session),
+    ...overrides,
+  };
+}
+
+function child(label = "Protected content"): ReactNode {
+  return <div>{label}</div>;
+}
+
+beforeEach(() => {
+  navigation.replace.mockReset();
+  navigation.push.mockReset();
+  navigation.refresh.mockReset();
+  navigation.pathname = "/login";
+  navigation.search = new URLSearchParams();
+  authState.current = makeAuth();
+  window.history.replaceState({}, "", "/");
+});
+
+describe("authentication UI behavior", () => {
+  it("login restores a safe deep link including its query string", async () => {
+    navigation.search = new URLSearchParams({ next: "/metrics?tab=latency" });
+    const user = userEvent.setup();
+    render(<AuthScreen mode="login" />);
+    await user.type(screen.getByLabelText("Email"), "owner@example.com");
+    await user.type(screen.getByLabelText("Password"), "password");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(authState.current!.login).toHaveBeenCalledWith({ email: "owner@example.com", password: "password" });
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith("/metrics?tab=latency"));
+  });
+
+  it("login rejects an unsafe external-style next target and falls back to dashboard root", async () => {
+    navigation.search = new URLSearchParams({ next: "//evil.example/steal" });
+    const user = userEvent.setup();
+    render(<AuthScreen mode="login" />);
+    await user.type(screen.getByLabelText("Email"), "owner@example.com");
+    await user.type(screen.getByLabelText("Password"), "password");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith("/"));
+  });
+
+  it("invalid credentials stay on login and render the existing authentication error treatment", async () => {
+    authState.current = makeAuth({ login: vi.fn().mockRejectedValue(new Error("Email or password is incorrect.")) });
+    const user = userEvent.setup();
+    render(<AuthScreen mode="login" />);
+    await user.type(screen.getByLabelText("Email"), "owner@example.com");
+    await user.type(screen.getByLabelText("Password"), "wrong");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Email or password is incorrect.");
+    expect(navigation.replace).not.toHaveBeenCalled();
+  });
+
+  it("signup submits user and organization identity then restores the requested deep link", async () => {
+    navigation.search = new URLSearchParams({ next: "/assistants" });
+    const user = userEvent.setup();
+    render(<AuthScreen mode="signup" />);
+    await user.type(screen.getByLabelText("First name"), "Ada");
+    await user.type(screen.getByLabelText("Last name"), "Owner");
+    await user.type(screen.getByLabelText("Organization"), "Acalys Test");
+    await user.type(screen.getByLabelText("Work Email"), "ada@example.com");
+    await user.type(screen.getByLabelText("Password"), "correct-horse-battery-staple");
+    await user.click(screen.getByRole("button", { name: "Sign Up" }));
+    expect(authState.current!.signup).toHaveBeenCalledWith({
+      email: "ada@example.com",
+      password: "correct-horse-battery-staple",
+      firstName: "Ada",
+      lastName: "Owner",
+      organizationName: "Acalys Test",
+    });
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith("/assistants"));
+  });
+
+  it("signup failure leaves the form visible and reports the server error", async () => {
+    authState.current = makeAuth({ signup: vi.fn().mockRejectedValue(new Error("An account with this email already exists.")) });
+    const user = userEvent.setup();
+    render(<AuthScreen mode="signup" />);
+    await user.type(screen.getByLabelText("Organization"), "Acalys Test");
+    await user.type(screen.getByLabelText("Work Email"), "existing@example.com");
+    await user.type(screen.getByLabelText("Password"), "correct-horse-battery-staple");
+    await user.click(screen.getByRole("button", { name: "Sign Up" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("already exists");
+    expect(screen.getByRole("heading", { name: "Create your account" })).toBeTruthy();
+  });
+
+  it("already authenticated auth screens redirect without rendering a second dashboard shell", async () => {
+    authState.current = makeAuth({ status: "authenticated", session });
+    navigation.search = new URLSearchParams({ next: "/tools" });
+    render(<AuthScreen mode="login" />);
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith("/tools"));
+  });
+
+  it("dashboard gating preserves pathname and query in the login next parameter", async () => {
+    authState.current = makeAuth({ status: "unauthenticated", session: null });
+    navigation.pathname = "/assistants";
+    window.history.replaceState({}, "", "/assistants?folder=priority");
+    render(<DashboardLayout>{child()}</DashboardLayout>);
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith("/login?next=%2Fassistants%3Ffolder%3Dpriority"));
+    expect(screen.queryByText("Protected content")).toBeNull();
+  });
+
+  it("control-plane unavailable state uses the existing Acalys recovery screen and Retry action", async () => {
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    authState.current = makeAuth({ status: "unavailable", error: "Backend unavailable", refresh });
+    navigation.pathname = "/assistants";
+    const user = userEvent.setup();
+    render(<DashboardLayout>{child()}</DashboardLayout>);
+    expect(screen.getByRole("heading", { name: "Acalys control plane is unavailable" })).toBeTruthy();
+    expect(screen.getByText("Backend unavailable")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: /Retry connection/i }));
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("authenticated dashboard state renders the original shell and protected page", () => {
+    authState.current = makeAuth({ status: "authenticated", session });
+    navigation.pathname = "/assistants";
+    render(<DashboardLayout>{child()}</DashboardLayout>);
+    expect(screen.getByText("Sidebar")).toBeTruthy();
+    expect(screen.getByText("Protected content")).toBeTruthy();
+    expect(navigation.replace).not.toHaveBeenCalled();
+  });
+});
