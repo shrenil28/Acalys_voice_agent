@@ -24,7 +24,7 @@ jobs:
 
   frontend:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: frontend
@@ -37,12 +37,20 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
-      - name: Quality gate
-        run: npm run check
+      - name: Repository structure tests
+        run: npm run test:structure
+      - name: Vitest and React Testing Library
+        run: npm run test:behavior
+      - name: Lint
+        run: npm run lint
+      - name: Type check
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
 
   backend:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     services:
       postgres:
         image: postgres:18-alpine
@@ -93,10 +101,149 @@ jobs:
       - name: Build
         run: npm run build
 
+  playwright-auth-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: acalys_e2e
+          POSTGRES_USER: acalys
+          POSTGRES_PASSWORD: acalys
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U acalys -d acalys_e2e"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://acalys:acalys@127.0.0.1:5432/acalys_e2e
+      DATABASE_URL: postgres://acalys:acalys@127.0.0.1:5432/acalys_e2e
+      REDIS_URL: redis://127.0.0.1:6379
+      CREDENTIAL_MASTER_KEY_BASE64: BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=
+      DASHBOARD_ORIGIN: https://localhost:3443
+      DASHBOARD_GATEWAY_SHARED_SECRET: phase1a-ci-gateway-shared-secret-0000000000000000
+      AUTH_LOGIN_THROTTLE_KEY_SECRET: phase1a-ci-login-throttle-secret-000000000000000
+      SESSION_TTL_SECONDS: 3600
+      SESSION_IDLE_TTL_SECONDS: 900
+      SESSION_TOUCH_INTERVAL_SECONDS: 60
+      SESSION_COOKIE_NAME: __Host-acalys_session
+      LOG_LEVEL: info
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.19.0
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+      - name: Install PostgreSQL client
+        run: sudo apt-get update -qq && sudo apt-get install -y postgresql-client
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci --no-audit --no-fund
+      - name: Apply database migrations
+        working-directory: backend
+        run: ./node_modules/.bin/tsx src/bin/migrate.ts
+      - name: Build backend
+        working-directory: backend
+        run: npm run build
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+      - name: Install Chromium
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      - name: Real auth/session Playwright E2E
+        run: bash scripts/run-auth-e2e.sh
+
+  production-boot-gateway-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: acalys_smoke
+          POSTGRES_USER: acalys
+          POSTGRES_PASSWORD: acalys
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U acalys -d acalys_smoke"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      DATABASE_URL: postgres://acalys:acalys@127.0.0.1:5432/acalys_smoke
+      REDIS_URL: redis://127.0.0.1:6379
+      CREDENTIAL_MASTER_KEY_BASE64: BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=
+      DASHBOARD_ORIGIN: https://localhost:3443
+      DASHBOARD_GATEWAY_SHARED_SECRET: phase1a-ci-gateway-shared-secret-0000000000000000
+      AUTH_LOGIN_THROTTLE_KEY_SECRET: phase1a-ci-login-throttle-secret-000000000000000
+      SESSION_TTL_SECONDS: 3600
+      SESSION_IDLE_TTL_SECONDS: 900
+      SESSION_TOUCH_INTERVAL_SECONDS: 60
+      SESSION_COOKIE_NAME: __Host-acalys_session
+      LOG_LEVEL: info
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.19.0
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+      - name: Clean install backend
+        working-directory: backend
+        run: npm ci --no-audit --no-fund
+      - name: Clean install frontend
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      - name: Apply migrations to disposable PostgreSQL
+        working-directory: backend
+        run: ./node_modules/.bin/tsx src/bin/migrate.ts
+      - name: Reapply migrations to prove idempotent deployment path
+        working-directory: backend
+        run: ./node_modules/.bin/tsx src/bin/migrate.ts
+      - name: Build backend
+        working-directory: backend
+        run: npm run build
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+      - name: Built production boot and gateway smoke
+        run: bash scripts/production-auth-smoke.sh
+
   containers:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [frontend, backend]
+    needs: [repository-hygiene, frontend, backend, playwright-auth-e2e, production-boot-gateway-smoke]
     steps:
       - uses: actions/checkout@v4
       - name: Build backend image
