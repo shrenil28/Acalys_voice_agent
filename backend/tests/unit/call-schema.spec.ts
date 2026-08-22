@@ -5,21 +5,24 @@ import {
   DashboardCallListQuerySchema,
   PublicCallListQuerySchema,
 } from "../../src/modules/calls/call.schemas.js";
+import { normalizeDashboardFingerprint } from "../../src/modules/calls/call-query.service.js";
 
 const web = { transport: { type: "web" as const }, assistantId: "asst_1" };
 
 describe("Create Call request contract", () => {
-  it("accepts a saved-Assistant web call and explicit published version", () => {
+  it("accepts saved Assistant and saved Squad web targets", () => {
     expect(CreateCallSchema.safeParse({ ...web, assistantVersion: "v3" }).success).toBe(true);
+    expect(CreateCallSchema.safeParse({ transport: { type: "web" }, squadId: "sqd_1" }).success).toBe(true);
   });
 
   it("requires exactly one call target", () => {
     expect(CreateCallSchema.safeParse({ transport: { type: "web" } }).success).toBe(false);
-    expect(CreateCallSchema.safeParse({ ...web, squadId: "sq_1" }).success).toBe(false);
+    expect(CreateCallSchema.safeParse({ ...web, squadId: "sqd_1" }).success).toBe(false);
   });
 
-  it("forbids assistantVersion with transient Assistant/Squad targets", () => {
+  it("forbids assistantVersion with transient Assistant/Squad and saved Squad targets", () => {
     expect(CreateCallSchema.safeParse({ transport: { type: "web" }, assistant: { name: "Transient" }, assistantVersion: "v2" }).success).toBe(false);
+    expect(CreateCallSchema.safeParse({ transport: { type: "web" }, squadId: "sqd_1", assistantVersion: "v2" }).success).toBe(false);
   });
 
   it("keeps phone and web shapes mutually exclusive", () => {
@@ -84,16 +87,17 @@ describe("Call list query contracts", () => {
       updatedAtLe: "2026-08-31T23:59:59Z",
     });
     expect(parsed.limit).toBe(1000);
-    for (const dashboardOnly of ["status", "statuses", "types", "cursor", "sortBy", "durationMin", "costMax"]) {
+    for (const dashboardOnly of ["status", "statuses", "types", "cursor", "sortBy", "durationMin", "costMax", "squadIds"]) {
       expect(PublicCallListQuerySchema.safeParse({ [dashboardOnly]: "x" }).success, dashboardOnly).toBe(false);
     }
     expect(PublicCallListQuerySchema.safeParse({ limit: 1001 }).success).toBe(false);
     expect(PublicCallListQuerySchema.parse({}).limit).toBe(100);
   });
 
-  it("accepts the rich dashboard filter/sort contract including inbound history", () => {
+  it("accepts rich dashboard filters and deterministically normalizes Squad IDs", () => {
     const parsed = DashboardCallListQuerySchema.parse({
       assistantIds: "asst_1,asst_2",
+      squadIds: ["sqd_b,sqd_a", "sqd_b"],
       phoneNumberIds: ["pn_1", "pn_2"],
       statuses: "queued,ended",
       types: "webCall,inboundPhoneCall",
@@ -108,20 +112,31 @@ describe("Call list query contracts", () => {
       limit: "50",
     });
     expect(parsed.assistantIds).toEqual(["asst_1", "asst_2"]);
+    expect(parsed.squadIds).toEqual(["sqd_a", "sqd_b"]);
     expect(parsed.types).toEqual(["webCall", "inboundPhoneCall"]);
     expect(parsed.durationMin).toBe(3.5);
     expect(parsed.limit).toBe(50);
+
+    const equivalent = DashboardCallListQuerySchema.parse({ ...parsed, squadIds: "sqd_b,sqd_a" });
+    expect(normalizeDashboardFingerprint(parsed)).toBe(normalizeDashboardFingerprint(equivalent));
+  });
+
+  it("changes cursor identity when Squad filtering changes", () => {
+    const plain = DashboardCallListQuerySchema.parse({ sortBy: "createdAt" });
+    const filtered = DashboardCallListQuerySchema.parse({ sortBy: "createdAt", squadIds: "sqd_a" });
+    expect(normalizeDashboardFingerprint(plain)).not.toBe(normalizeDashboardFingerprint(filtered));
   });
 
   it("rejects impossible dashboard ranges and malformed cursors", () => {
     expect(DashboardCallListQuerySchema.safeParse({ durationMin: 10, durationMax: 2 }).success).toBe(false);
     expect(DashboardCallListQuerySchema.safeParse({ costMin: 4, costMax: 2 }).success).toBe(false);
     expect(DashboardCallListQuerySchema.safeParse({ cursor: "x".repeat(5000) }).success).toBe(false);
+    expect(DashboardCallListQuerySchema.safeParse({ squadIds: "," }).success).toBe(false);
   });
 
-  it("bounds scalable filter option requests", () => {
+  it("bounds scalable filter option requests and accepts Squad history", () => {
     expect(DashboardCallFilterOptionsQuerySchema.parse({ kind: "assistant" }).limit).toBe(25);
-    expect(DashboardCallFilterOptionsQuerySchema.safeParse({ kind: "squad" }).success).toBe(false);
+    expect(DashboardCallFilterOptionsQuerySchema.safeParse({ kind: "squad" }).success).toBe(true);
     expect(DashboardCallFilterOptionsQuerySchema.safeParse({ kind: "assistant", limit: 101 }).success).toBe(false);
   });
 });
