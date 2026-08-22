@@ -9,6 +9,7 @@ const EnvSchema = z.object({
   DASHBOARD_ORIGIN: z.string().url(),
   DASHBOARD_GATEWAY_SHARED_SECRET: z.string().default(""),
   EDGE_RATE_LIMIT_MAX: z.coerce.number().int().min(10).max(100_000).default(300),
+  AUTH_SIGNUP_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(10_000).default(10),
   SESSION_COOKIE_NAME: z.string().min(1).default("__Host-acalys_session"),
   SESSION_TTL_SECONDS: z.coerce.number().int().min(300).max(60 * 60 * 24 * 365).default(60 * 60 * 24 * 30),
   SESSION_IDLE_TTL_SECONDS: z.coerce.number().int().min(300).max(60 * 60 * 24 * 90).default(60 * 60 * 24 * 7),
