@@ -12,6 +12,7 @@ import {
   primaryKey,
   text,
   timestamp,
+  unique,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 
@@ -405,9 +406,34 @@ export const assistants = pgTable(
     ...timestamps,
   },
   (table) => [
+    uniqueIndex("assistants_org_id_id_uidx").on(table.orgId, table.id),
     index("assistants_org_created_idx").on(table.orgId, table.createdAt),
     index("assistants_org_folder_position_idx").on(table.orgId, table.folderId, table.position),
     index("assistants_org_name_idx").on(table.orgId, table.name),
+  ],
+);
+
+export const squads = pgTable(
+  "squads",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    entryAssistantId: text("entry_assistant_id").notNull(),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.orgId, table.entryAssistantId],
+      foreignColumns: [assistants.orgId, assistants.id],
+      name: "squads_entry_assistant_org_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    check("squads_name_length_chk", sql`char_length(trim(${table.name})) BETWEEN 1 AND 120`),
+    unique("squads_org_id_id_entry_uidx").on(table.orgId, table.id, table.entryAssistantId),
+    index("squads_org_created_idx").on(table.orgId, table.createdAt),
+    index("squads_org_entry_assistant_idx").on(table.orgId, table.entryAssistantId),
+    index("squads_org_active_name_idx").on(table.orgId, table.name).where(sql`${table.deletedAt} IS NULL`),
   ],
 );
 
@@ -643,6 +669,8 @@ export const calls = pgTable(
     type: callTypeEnum("type").notNull(),
     status: callStatusEnum("status").notNull(),
     assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "restrict" }),
+    targetKind: text("target_kind").$type<"assistant" | "squad">().notNull().default("assistant"),
+    squadId: text("squad_id"),
     assistantVersionRequested: text("assistant_version_requested"),
     resolvedAssistantVersionId: text("resolved_assistant_version_id").references(() => assistantVersions.id, { onDelete: "restrict" }),
     resolvedAssistantVersionLabel: text("resolved_assistant_version_label"),
@@ -663,6 +691,16 @@ export const calls = pgTable(
     index("calls_org_created_idx").on(table.orgId, table.createdAt),
     index("calls_org_assistant_created_idx").on(table.orgId, table.assistantId, table.createdAt),
     index("calls_org_status_created_idx").on(table.orgId, table.status, table.createdAt),
+    check(
+      "calls_target_identity_chk",
+      sql`(${table.targetKind} = 'assistant' AND ${table.squadId} IS NULL) OR (${table.targetKind} = 'squad' AND ${table.squadId} IS NOT NULL)`,
+    ),
+    foreignKey({
+      columns: [table.orgId, table.squadId, table.assistantId],
+      foreignColumns: [squads.orgId, squads.id, squads.entryAssistantId],
+      name: "calls_squad_entry_identity_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    index("calls_org_squad_created_idx").on(table.orgId, table.squadId, table.createdAt).where(sql`${table.squadId} IS NOT NULL`),
   ],
 );
 
