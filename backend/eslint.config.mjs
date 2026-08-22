@@ -27,9 +27,7 @@ export default [
       "no-cond-assign": ["error", "except-parens"],
       "no-const-assign": "error",
       "no-constant-binary-expression": "error",
-      // Acalys deliberately matches NUL/C0/DEL characters at security boundaries so they can be
-      // rejected or normalized before reaching native HTTP stacks, logs, and session metadata.
-      "no-control-regex": "off",
+      "no-control-regex": "error",
       "no-dupe-args": "error",
       "no-dupe-else-if": "error",
       "no-dupe-keys": "error",
@@ -66,6 +64,14 @@ export default [
       "require-yield": "error",
       "use-isnan": "error",
       "valid-typeof": "error",
+    },
+  },
+  {
+    // This sanitizer intentionally names NUL/C0/DEL characters so browser-supplied user-agent
+    // metadata cannot inject control bytes into persistence or logs. The runtime check remains intact.
+    files: ["src/modules/auth/auth.service.ts"],
+    rules: {
+      "no-control-regex": "off",
     },
   },
 ];
