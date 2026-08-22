@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS squads (
   deleted_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT squads_name_length_chk CHECK (char_length(name) BETWEEN 1 AND 200),
+  CONSTRAINT squads_name_length_chk CHECK (char_length(trim(name)) BETWEEN 1 AND 120),
   CONSTRAINT squads_entry_assistant_org_fk
     FOREIGN KEY (org_id, entry_assistant_id)
     REFERENCES assistants(org_id, id)
@@ -23,9 +23,11 @@ CREATE TABLE IF NOT EXISTS squads (
 );
 
 CREATE INDEX IF NOT EXISTS squads_org_created_idx
-  ON squads (org_id, created_at DESC, id DESC);
+  ON squads (org_id, created_at);
+CREATE INDEX IF NOT EXISTS squads_org_entry_assistant_idx
+  ON squads (org_id, entry_assistant_id);
 CREATE INDEX IF NOT EXISTS squads_org_active_name_idx
-  ON squads (org_id, lower(name), id)
+  ON squads (org_id, name)
   WHERE deleted_at IS NULL;
 
 ALTER TABLE calls
@@ -51,7 +53,7 @@ ALTER TABLE calls
     ON DELETE RESTRICT;
 
 CREATE INDEX IF NOT EXISTS calls_org_squad_created_idx
-  ON calls (org_id, squad_id, created_at DESC, id DESC)
+  ON calls (org_id, squad_id, created_at)
   WHERE squad_id IS NOT NULL;
 
 COMMENT ON COLUMN calls.target_kind IS
