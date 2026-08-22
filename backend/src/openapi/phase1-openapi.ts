@@ -90,6 +90,24 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     "/dashboard/v1/auth/sessions/{sessionId}": {
       delete: { tags: ["Dashboard Auth"], summary: "Revoke one of the current user's browser sessions", security: dashboardSecurity, parameters: [{ name: "sessionId", in: "path", required: true, schema: { type: "string", pattern: "^sess_[0-9a-hjkmnp-tv-z]{26}$" } }], responses: { "200": { description: "Session revoked", content: { "application/json": { schema: { type: "object", required: ["ok", "current"], properties: { ok: { type: "boolean" }, current: { type: "boolean" } } } } } }, "401": errorResponse("Session missing or expired"), "404": errorResponse("Session not found for current user"), "422": errorResponse("Invalid session id") } },
     },
+    "/dashboard/v1/auth/create-organization": {
+      post: {
+        tags: ["Dashboard Auth"],
+        summary: "Create an organization and atomically rotate the browser session into it",
+        description: "Creates the organization and authenticated user owner membership in the same PostgreSQL transaction as successor-session creation, current-session revocation and audit persistence. The successor receives a new HttpOnly __Host- session cookie but inherits the current session's exact absolute authentication expiry; organization creation never refreshes or extends that deadline. A revoked, absolute-expired, idle-expired, disabled-account, or ownership-invalid session fails closed and leaves no partial tenant state.",
+        security: dashboardSecurity,
+        requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/CreateOrganizationRequest" } } } },
+        responses: {
+          "200": {
+            description: "Organization created and session rotated. Set-Cookie replaces the old browser credential; the JSON response never contains raw session-token material.",
+            headers: { "Set-Cookie": { description: "Rotated HttpOnly, Secure, SameSite=Lax __Host- dashboard session cookie in production.", schema: { type: "string" } } },
+            content: { "application/json": { schema: { $ref: "#/components/schemas/AuthResponse" } } },
+          },
+          "401": errorResponse("Session missing, revoked, absolute-expired, idle-expired, account-disabled, or no longer owned by the authenticated user/organization membership"),
+          "422": errorResponse("Invalid organization name or caller-supplied unknown identity fields"),
+        },
+      },
+    },
     "/dashboard/v1/auth/switch-organization": {
       post: { tags: ["Dashboard Auth"], summary: "Rotate the current session into another organization membership", description: "The existing browser session is revoked and a new token is issued atomically. Session org_id is never mutated in place.", security: dashboardSecurity, requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/SwitchOrganizationRequest" } } } }, responses: { "200": { description: "Organization switched", content: { "application/json": { schema: { $ref: "#/components/schemas/AuthResponse" } } } }, "401": errorResponse("Session missing or expired"), "403": errorResponse("Not a member of requested organization"), "409": errorResponse("Organization is already active"), "422": errorResponse("Invalid organization id") } },
     },
@@ -245,6 +263,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       ApiError: { type: "object", required: ["error"], properties: { error: { type: "object", required: ["code", "message", "requestId", "details"], properties: { code: { type: "string" }, message: { type: "string" }, requestId: { type: "string" }, retryable: { type: "boolean", description: "True only when retrying the operation later is expected to be meaningful." }, details: { type: "object", additionalProperties: true } } } } },
       SignupRequest: { type: "object", additionalProperties: false, required: ["email", "password", "organizationName"], properties: { email: { type: "string", format: "email", maxLength: 320 }, password: { type: "string", minLength: 12, maxLength: 256, writeOnly: true }, firstName: { type: "string", maxLength: 80, default: "" }, lastName: { type: "string", maxLength: 80, default: "" }, organizationName: { type: "string", minLength: 1, maxLength: 120 } } },
       LoginRequest: { type: "object", additionalProperties: false, required: ["email", "password"], properties: { email: { type: "string", format: "email", maxLength: 320 }, password: { type: "string", minLength: 1, maxLength: 256, writeOnly: true } } },
+      CreateOrganizationRequest: { type: "object", additionalProperties: false, required: ["name"], properties: { name: { type: "string", minLength: 1, maxLength: 120, description: "Name for the new organization. User and organization ownership are always derived from the authenticated session; client-supplied identity fields are rejected." } } },
       SwitchOrganizationRequest: { type: "object", additionalProperties: false, required: ["organizationId"], properties: { organizationId: { type: "string", minLength: 1, maxLength: 160 } } },
       User: { type: "object", additionalProperties: false, required: ["id", "email", "firstName", "lastName"], properties: { id: { type: "string" }, email: { type: "string", format: "email" }, firstName: { type: "string" }, lastName: { type: "string" } } },
       Organization: { type: "object", additionalProperties: false, required: ["id", "name", "slug"], properties: { id: { type: "string" }, name: { type: "string" }, slug: { type: "string" } } },

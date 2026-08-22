@@ -11,6 +11,7 @@ const REQUIRED_PATHS = [
   "/dashboard/v1/auth/session",
   "/dashboard/v1/auth/sessions",
   "/dashboard/v1/auth/sessions/{sessionId}",
+  "/dashboard/v1/auth/create-organization",
   "/dashboard/v1/auth/switch-organization",
   "/dashboard/v1/api-keys",
   "/dashboard/v1/api-keys/{id}",
@@ -68,6 +69,24 @@ describe("phase-one OpenAPI contract", () => {
     expect(session?.properties?.sessionToken).toBeUndefined();
     expect(switchOp?.description).toContain("revoked and a new token is issued atomically");
     expect(revokeOp?.security).toEqual([{ DashboardSession: [] }]);
+  });
+
+  it("fully contracts atomic organization creation and non-extending session rotation", () => {
+    const operation = PHASE1_OPENAPI.paths?.["/dashboard/v1/auth/create-organization"]?.post as any;
+    const input = PHASE1_OPENAPI.components?.schemas?.CreateOrganizationRequest as any;
+    expect(operation?.security).toEqual([{ DashboardSession: [] }]);
+    expect(operation?.requestBody?.content?.["application/json"]?.schema?.$ref).toBe("#/components/schemas/CreateOrganizationRequest");
+    expect(operation?.responses?.["200"]?.content?.["application/json"]?.schema?.$ref).toBe("#/components/schemas/AuthResponse");
+    expect(operation?.responses?.["200"]?.headers?.["Set-Cookie"]?.description).toContain("HttpOnly");
+    expect(operation?.responses?.["401"]).toBeDefined();
+    expect(operation?.responses?.["422"]).toBeDefined();
+    expect(operation?.description).toContain("exact absolute authentication expiry");
+    expect(operation?.description).toContain("never refreshes or extends");
+    expect(input?.additionalProperties).toBe(false);
+    expect(input?.required).toEqual(["name"]);
+    expect(input?.properties?.name).toMatchObject({ type: "string", minLength: 1, maxLength: 120 });
+    expect(input?.properties?.orgId).toBeUndefined();
+    expect(input?.properties?.userId).toBeUndefined();
   });
 
   it("documents retryable authentication throttling without changing the generic error envelope", () => {

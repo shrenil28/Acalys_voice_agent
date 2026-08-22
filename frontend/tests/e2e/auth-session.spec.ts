@@ -4,7 +4,7 @@ import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
-const BASE_URL = process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:3000";
+const BASE_URL = process.env.PLAYWRIGHT_BASE_URL ?? "https://localhost:3443";
 const BACKEND_URL = process.env.ACALYS_E2E_BACKEND_URL ?? "http://127.0.0.1:4100";
 const DATABASE_URL = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
 const PID_FILE = process.env.ACALYS_E2E_BACKEND_PID_FILE ?? "/tmp/acalys-e2e-backend.pid";
@@ -157,6 +157,7 @@ test.describe.serial("production auth/session stack", () => {
     const cookie = await sessionCookie(context);
     expect(cookie.httpOnly).toBe(true);
     expect(await page.evaluate(() => document.cookie)).not.toContain(cookie.name);
+    expect(readFileSync(BACKEND_LOG, "utf8")).not.toContain(cookie.value);
   });
 
   test("logout returns to login and the same account can authenticate again", async ({ page }) => {
@@ -228,6 +229,7 @@ test.describe.serial("production auth/session stack", () => {
 
     const oldClient = await playwrightRequest.newContext({
       baseURL: BASE_URL,
+      ignoreHTTPSErrors: true,
       extraHTTPHeaders: { cookie: `${beforeSwitch.name}=${beforeSwitch.value}` },
     });
     try {
@@ -301,6 +303,7 @@ test.describe.serial("production auth/session stack", () => {
     const cookie = await sessionCookie(context);
     const forged = await playwrightRequest.newContext({
       baseURL: BASE_URL,
+      ignoreHTTPSErrors: true,
       extraHTTPHeaders: {
         origin: "https://evil.example",
         cookie: `${cookie.name}=${cookie.value}`,
