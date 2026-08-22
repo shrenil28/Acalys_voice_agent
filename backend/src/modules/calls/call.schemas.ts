@@ -133,12 +133,17 @@ const csvArray = <T extends z.ZodTypeAny>(item: T, max = 100) => z.preprocess((v
   return value;
 }, z.array(item).max(max).optional());
 
+const normalizedIdCsvArray = csvArray(z.string().trim().min(1).max(100)).transform((values) =>
+  values ? [...new Set(values)].sort() : undefined,
+);
+
 const CallStatusSchema = z.enum(["scheduled", "queued", "ringing", "in-progress", "forwarding", "ended"]);
 const CallTypeSchema = z.enum(["webCall", "outboundPhoneCall", "inboundPhoneCall"]);
 
 export const DashboardCallListQuerySchema = z.object({
   id: z.string().trim().min(1).max(100).optional(),
   assistantIds: csvArray(z.string().trim().min(1).max(100)),
+  squadIds: normalizedIdCsvArray,
   phoneNumberIds: csvArray(z.string().trim().min(1).max(100)),
   statuses: csvArray(CallStatusSchema, 20),
   types: csvArray(CallTypeSchema, 10),
@@ -166,7 +171,7 @@ export const DashboardCallListQuerySchema = z.object({
 });
 
 export const DashboardCallFilterOptionsQuerySchema = z.object({
-  kind: z.enum(["assistant", "phoneNumber", "endedReason"]),
+  kind: z.enum(["assistant", "squad", "phoneNumber", "endedReason"]),
   q: z.string().trim().max(200).default(""),
   cursor: z.string().trim().min(1).max(4096).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(25),
