@@ -155,7 +155,7 @@ test.describe.serial("production auth/session stack", () => {
     const cookie = await sessionCookie(context);
     expect(cookie.httpOnly).toBe(true);
     expect(await page.evaluate(() => document.cookie)).not.toContain(cookie.name);
-    expect(readFileSync(BACKEND_LOG, "utf8")).not.toContain(cookie.value);
+    expect(readFileSync(BACKEND_LOG, "utf8").includes(cookie.value)).toBe(false);
   });
 
   test("logout returns to login and the same account can authenticate again", async ({ page }) => {
