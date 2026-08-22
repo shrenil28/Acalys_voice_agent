@@ -11,6 +11,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { Download, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { ComposerIcon } from "@/components/dashboard/icons";
@@ -34,19 +35,23 @@ function useFreshness(refreshedAt: number): string {
       else setLabel(`${Math.floor(seconds / 3600)} h ago`);
     };
     render();
-    const timer = window.setInterval(render, 5000);
-    return () => window.clearInterval(timer);
+    const timer = window.setTimeout(render, 5000);
+    return () => window.clearTimeout(timer);
   }, [refreshedAt]);
 
   return label;
 }
 
 export function LogsView() {
-  const [tab, setTab] = useState<LogTab>("Calls");
+  const searchParams = useSearchParams();
+  const tabParam = searchParams.get("tab");
+  const [internalTab, setInternalTab] = useState<LogTab>("Calls");
   const [refreshedAt, setRefreshedAt] = useState(() => Date.now());
   /** Bumping this remounts the panel, which re-runs its query. */
   const [reloadKey, setReloadKey] = useState(0);
   const freshness = useFreshness(refreshedAt);
+
+  const tab = tabParam && LOG_TABS.includes(tabParam as LogTab) ? (tabParam as LogTab) : internalTab;
 
   const refresh = () => {
     setRefreshedAt(Date.now());
@@ -98,7 +103,7 @@ export function LogsView() {
           <button
             key={name}
             type="button"
-            onClick={() => setTab(name)}
+            onClick={() => setInternalTab(name)}
             className={cn(
               "-mb-px cursor-pointer border-b-2 pb-2.5 pt-1 text-sm transition-colors",
               tab === name

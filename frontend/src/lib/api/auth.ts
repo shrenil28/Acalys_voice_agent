@@ -61,6 +61,8 @@ export const authApi = {
   logoutAll: () => api.post<{ ok: boolean; revokedCount: number }>("/auth/logout-all"),
   switchOrganization: (organizationId: string) =>
     api.post<SessionInfo>("/auth/switch-organization", { organizationId }),
+  createOrganization: (name: string) =>
+    api.post<SessionInfo>("/auth/create-organization", { name }),
   listSessions: () => api.get<BrowserSession[]>("/auth/sessions"),
   revokeSession: (sessionId: string) =>
     api.delete<{ ok: boolean; current: boolean }>(`/auth/sessions/${encodeURIComponent(sessionId)}`),

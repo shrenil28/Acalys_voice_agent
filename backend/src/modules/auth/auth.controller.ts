@@ -8,7 +8,7 @@ import { securityClientIp } from "../../common/security/trusted-client-ip.js";
 import { parseWith } from "../../common/validation/zod.js";
 import { env } from "../../config/env.js";
 import { clearSessionCookie, setSessionCookie } from "./auth.cookies.js";
-import { LoginSchema, SessionIdSchema, SignupSchema, SwitchOrganizationSchema } from "./auth.schemas.js";
+import { CreateOrganizationSchema, LoginSchema, SessionIdSchema, SignupSchema, SwitchOrganizationSchema } from "./auth.schemas.js";
 import { AuthService } from "./auth.service.js";
 import { SessionAuthGuard } from "./session-auth.guard.js";
 
@@ -82,6 +82,21 @@ export class AuthController {
     const result = await this.auth.revokeSession(principal, parsedSessionId, requestId);
     if (result.current) clearSessionCookie(reply);
     return { ok: true, current: result.current };
+  }
+
+  @Post("create-organization")
+  @HttpCode(200)
+  @UseGuards(SessionAuthGuard)
+  async createOrganization(
+    @Body() body: unknown,
+    @Req() request: FastifyRequest,
+    @CurrentPrincipal() principal: Principal,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    const input = parseWith(CreateOrganizationSchema, body);
+    const result = await this.auth.createOrganization(principal, input.name, requestMeta(request));
+    setSessionCookie(reply, result.sessionToken, result.expiresAt);
+    return presentAuth(result);
   }
 
   @Post("switch-organization")

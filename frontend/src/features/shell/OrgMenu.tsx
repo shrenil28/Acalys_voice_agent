@@ -10,9 +10,11 @@ import {
   LogOut,
   Monitor,
   Moon,
+  Plus,
   Settings,
   Sun,
   User,
+  X,
 } from "lucide-react";
 import { ChevronUpDownIcon } from "@/components/dashboard/icons";
 import { useAuth } from "@/features/auth/AuthProvider";
@@ -40,6 +42,9 @@ export function OrgMenu({ collapsed = false }: OrgMenuProps) {
   const [actionError, setActionError] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [activeTheme, setActiveTheme] = useState<"light" | "dark" | "system">("dark");
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [newOrgName, setNewOrgName] = useState("");
+  const [creatingOrg, setCreatingOrg] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const [coords, setCoords] = useState({ top: 48, left: 12 });
@@ -106,6 +111,26 @@ export function OrgMenu({ collapsed = false }: OrgMenuProps) {
     }
   }
 
+  async function handleCreateOrg(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newOrgName.trim() || creatingOrg) return;
+    setCreatingOrg(true);
+    setActionError(null);
+    try {
+      await auth.createOrganization(newOrgName.trim());
+      setShowCreateModal(false);
+      setNewOrgName("");
+      setOpen(false);
+      setIsHovered(false);
+      setIsPinned(false);
+      router.refresh();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Unable to create organization.");
+    } finally {
+      setCreatingOrg(false);
+    }
+  }
+
   async function handleSignOut() {
     if (signingOut) return;
     setSigningOut(true);
@@ -167,21 +192,20 @@ export function OrgMenu({ collapsed = false }: OrgMenuProps) {
             >
               <button
                 type="button"
-                disabled={organizations.length < 2}
                 onClick={() => setIsPinned((value) => !value)}
                 className={cn(
-                  "flex w-full items-center justify-between rounded-lg px-3 py-2 text-left transition-colors hover:bg-zinc-800/60 hover:text-white disabled:cursor-default disabled:opacity-45",
-                  showOrgFlyout && organizations.length > 1 && "bg-zinc-800/80 text-white",
+                  "flex w-full items-center justify-between rounded-lg px-3 py-2 text-left transition-colors hover:bg-zinc-800/60 hover:text-white",
+                  showOrgFlyout && "bg-zinc-800/80 text-white",
                 )}
               >
                 <div className="flex items-center gap-2.5">
                   <ArrowLeftRight className="h-4 w-4 shrink-0 text-zinc-400" />
                   <span>Switch organization</span>
                 </div>
-                {organizations.length > 1 ? <ChevronRight className="h-3.5 w-3.5 text-zinc-500" /> : null}
+                <ChevronRight className="h-3.5 w-3.5 text-zinc-500" />
               </button>
 
-              {showOrgFlyout && organizations.length > 1 ? (
+              {showOrgFlyout ? (
                 <div className="absolute left-full top-0 ml-1.5 w-64 rounded-xl border border-zinc-800 bg-[#121215] p-1.5 text-sm text-zinc-200 shadow-2xl backdrop-blur-md animate-in fade-in zoom-in-95 duration-150">
                   <div className="border-b border-zinc-800 px-2.5 py-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-400">
                     Organizations
@@ -215,6 +239,21 @@ export function OrgMenu({ collapsed = false }: OrgMenuProps) {
                       );
                     })}
                   </div>
+
+                  <div className="my-1 border-t border-zinc-800" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowCreateModal(true);
+                      setOpen(false);
+                      setIsHovered(false);
+                      setIsPinned(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-teal-400 transition-colors hover:bg-zinc-800/60 hover:text-teal-300"
+                  >
+                    <Plus className="h-3.5 w-3.5 shrink-0" />
+                    <span>Create Organization</span>
+                  </button>
                 </div>
               ) : null}
             </div>
@@ -255,6 +294,59 @@ export function OrgMenu({ collapsed = false }: OrgMenuProps) {
               <ThemeButton active={activeTheme === "dark"} title="Dark Theme" onClick={() => applyTheme("dark")}><Moon className="h-4 w-4" /></ThemeButton>
               <ThemeButton active={activeTheme === "system"} title="System Theme" onClick={() => applyTheme("system")}><Monitor className="h-4 w-4" /></ThemeButton>
             </div>
+          </div>
+        </div>
+      ) : null}
+
+      {showCreateModal ? (
+        <div className="fixed inset-0 z-[300] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-in fade-in duration-150">
+          <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-[#121215] p-6 shadow-2xl animate-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between pb-4 border-b border-zinc-800">
+              <h2 className="text-lg font-semibold text-white">Create New Organization</h2>
+              <button
+                type="button"
+                onClick={() => setShowCreateModal(false)}
+                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white transition-colors"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleCreateOrg(e)} className="mt-4 flex flex-col gap-4">
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                  Organization Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  maxLength={120}
+                  placeholder="e.g. Acme Corp"
+                  value={newOrgName}
+                  onChange={(e) => setNewOrgName(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500"
+                />
+              </div>
+              {actionError ? (
+                <p className="text-xs text-red-400 leading-relaxed">{actionError}</p>
+              ) : null}
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCreateModal(false)}
+                  className="rounded-lg px-4 py-2 text-xs font-medium text-zinc-400 hover:bg-zinc-800 hover:text-white transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={creatingOrg || !newOrgName.trim()}
+                  className="flex items-center gap-2 rounded-lg bg-teal-500 px-4 py-2 text-xs font-medium text-black transition-colors hover:bg-teal-400 disabled:opacity-50"
+                >
+                  {creatingOrg ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                  <span>Create & Switch</span>
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       ) : null}

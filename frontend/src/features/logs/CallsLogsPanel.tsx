@@ -188,10 +188,13 @@ function useRemoteCallOptions(kind: CallFilterOptionKind, selected: string[]) {
     }
   }, [kind, debouncedQuery, nextCursor, loading]);
 
-  const selectedOptions = selected.map((id) => cache.current.get(id) ?? { id, label: id });
+  const selectedOptions = useMemo(
+    () => selected.map((id) => displayOption(cache.current.get(id) ?? { id, label: id })),
+    [selected]
+  );
   return {
     options: items.map(displayOption),
-    selectedOptions: selectedOptions.map(displayOption),
+    selectedOptions,
     loading,
     error,
     hasMore: Boolean(nextCursor),
@@ -229,7 +232,7 @@ export function CallsLogsPanel() {
   const [statuses, setStatuses] = useState<ApiCallStatus[]>([]);
   const [sort, setSort] = useState<LogSort | null>(null);
   const [pageSize, setPageSize] = useState(25);
-  const [pagination, setPagination] = useState<{ identity: string; cursor?: string; history: Array<string | undefined> }>({ identity: "", history: [] });
+  const [pageState, setPageState] = useState<{ identity: string; cursor?: string; history: Array<string | undefined> }>({ identity: "", history: [] });
   const [rawRows, setRawRows] = useState<DashboardCall[]>([]);
   const [nextCursor, setNextCursor] = useState<string | undefined>();
   const [totalCount, setTotalCount] = useState(0);
@@ -265,41 +268,45 @@ export function CallsLogsPanel() {
   }, [active, sort, filters.range.start, filters.range.end, filters.owners, debouncedCallId, phoneNumbers, types, debouncedCustomerPhone, reasons, statuses]);
 
   const queryIdentity = useMemo(() => JSON.stringify({ ...queryBase, limit: pageSize }), [queryBase, pageSize]);
-  const currentPagination = pagination.identity === queryIdentity
-    ? pagination
-    : { identity: queryIdentity, cursor: undefined, history: [] as Array<string | undefined> };
+
+  const effectiveCursor = pageState.identity === queryIdentity ? pageState.cursor : undefined;
+  const effectiveHistory = useMemo(
+    () => (pageState.identity === queryIdentity ? pageState.history : []),
+    [pageState.identity, pageState.history, queryIdentity],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
-    queueMicrotask(() => {
-      setLoading(true);
-      setListError(null);
-      setNextCursor(undefined);
-    });
-    listDashboardCalls({ ...queryBase, limit: pageSize, cursor: currentPagination.cursor }, controller.signal)
+    let cancelled = false;
+
+    listDashboardCalls({ ...queryBase, limit: pageSize, cursor: effectiveCursor }, controller.signal)
       .then((result) => {
+        if (cancelled) return;
         // Concurrent deletion can invalidate the last cursor page. Walk back one page rather than
         // showing a blank page whose total count says data still exists.
-        if (result.items.length === 0 && currentPagination.history.length > 0 && result.totalCount > 0) {
-          const history = currentPagination.history.slice(0, -1);
-          setPagination({ identity: queryIdentity, cursor: currentPagination.history.at(-1), history });
+        if (result.items.length === 0 && effectiveHistory.length > 0 && result.totalCount > 0) {
+          const history = effectiveHistory.slice(0, -1);
+          setPageState({ identity: queryIdentity, cursor: history.at(-1), history });
           return;
         }
         setRawRows(result.items);
         setNextCursor(result.nextCursor);
         setTotalCount(Number.isFinite(result.totalCount) ? result.totalCount : result.items.length);
+        setListError(null);
+        setLoading(false);
       })
       .catch((cause: unknown) => {
-        if (controller.signal.aborted) return;
+        if (cancelled || controller.signal.aborted) return;
         setRawRows([]);
         setTotalCount(0);
         setListError(cause instanceof Error ? cause.message : "Unable to load Calls.");
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        setLoading(false);
       });
-    return () => controller.abort();
-  }, [queryBase, pageSize, currentPagination.cursor, currentPagination.history, currentPagination.history.length, queryIdentity, retryNonce]);
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [queryBase, pageSize, queryIdentity, effectiveCursor, effectiveHistory, retryNonce]);
 
   const rows = useMemo(() => rawRows.map(callToRow), [rawRows]);
   const openCallId = searchParams.get("call");
@@ -313,13 +320,7 @@ export function CallsLogsPanel() {
   }, [pathname, router, searchParams]);
 
   useEffect(() => {
-    if (!openCallId) {
-      queueMicrotask(() => {
-        setDetail(null);
-        setDetailError(null);
-      });
-      return;
-    }
+    if (!openCallId) return;
     let disposed = false;
     let timer: number | undefined;
     let controller: AbortController | undefined;
@@ -490,24 +491,24 @@ export function CallsLogsPanel() {
           onSort: setSort,
           pageSize,
           onPageSize: setPageSize,
-          pageIndex: currentPagination.history.length,
+          pageIndex: effectiveHistory.length,
           totalCount,
           hasNext: Boolean(nextCursor),
-          canPrevious: currentPagination.history.length > 0,
+          canPrevious: effectiveHistory.length > 0,
           onNext: () => {
             if (!nextCursor) return;
-            setPagination({
+            setPageState({
               identity: queryIdentity,
               cursor: nextCursor,
-              history: [...currentPagination.history, currentPagination.cursor],
+              history: [...effectiveHistory, effectiveCursor],
             });
           },
           onPrevious: () => {
-            if (currentPagination.history.length === 0) return;
-            const history = currentPagination.history.slice(0, -1);
-            setPagination({
+            if (effectiveHistory.length === 0) return;
+            const history = effectiveHistory.slice(0, -1);
+            setPageState({
               identity: queryIdentity,
-              cursor: currentPagination.history.at(-1),
+              cursor: history.at(-1),
               history,
             });
           },

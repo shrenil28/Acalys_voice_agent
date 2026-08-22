@@ -24,6 +24,7 @@ type AuthContextValue = {
   logout: () => Promise<void>;
   logoutAll: () => Promise<number>;
   switchOrganization: (organizationId: string) => Promise<SessionInfo>;
+  createOrganization: (name: string) => Promise<SessionInfo>;
 };
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -122,6 +123,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     },
     switchOrganization: async (organizationId) => {
       const next = await authApi.switchOrganization(organizationId);
+      setSession(next);
+      setError(null);
+      setStatus("authenticated");
+      return next;
+    },
+    createOrganization: async (name) => {
+      const next = await authApi.createOrganization(name);
       setSession(next);
       setError(null);
       setStatus("authenticated");

@@ -721,6 +721,101 @@ export class AuthService {
     };
   }
 
+  async createOrganization(principal: Principal, name: string, meta: RequestMeta): Promise<AuthResult> {
+    const userId = requireSessionUser(principal);
+    const currentSessionId = requireSessionId(principal);
+    const orgId = newId("organization");
+    const slug = slugify(name, orgId);
+    const sessionId = newId("session");
+    const sessionToken = randomToken(32);
+    const now = new Date();
+
+    const committed = await this.database.db.transaction(async (tx) => {
+      const [lockedUser] = await tx
+        .select({
+          id: users.id,
+          email: users.email,
+          firstName: users.firstName,
+          lastName: users.lastName,
+          disabledAt: users.disabledAt,
+        })
+        .from(users)
+        .where(eq(users.id, userId))
+        .limit(1)
+        .for("update");
+      if (!lockedUser || lockedUser.disabledAt) throw Errors.unauthorized("Your account is no longer active.");
+
+      const old = await tx.update(sessions)
+        .set({ state: "revoked", revokedAt: now, revokedReason: "organization_switch", updatedAt: now })
+        .where(and(eq(sessions.id, currentSessionId), eq(sessions.userId, userId), eq(sessions.state, "active")))
+        .returning({ id: sessions.id, expiresAt: sessions.expiresAt, lastSeenAt: sessions.lastSeenAt });
+      if (old.length === 0) throw Errors.unauthorized("Your session is no longer active.");
+
+      const expiresAt = old[0]!.expiresAt <= now
+        ? new Date(now.getTime() + env().SESSION_TTL_SECONDS * 1_000)
+        : old[0]!.expiresAt;
+
+      await tx.insert(organizations).values({ id: orgId, name: name.trim(), slug });
+      await tx.insert(organizationMemberships).values({ orgId, userId, role: "owner" });
+
+      await tx.insert(sessions).values({
+        id: sessionId,
+        tokenHash: sha256(sessionToken),
+        userId,
+        orgId,
+        ipHash: hashIp(meta.ip),
+        userAgent: sanitizeUserAgent(meta.userAgent),
+        expiresAt,
+        lastSeenAt: now,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      await tx.insert(auditEvents).values([
+        {
+          id: newId("audit"),
+          orgId,
+          actorType: "user",
+          actorId: userId,
+          action: "organization.created",
+          resourceType: "organization",
+          resourceId: orgId,
+          requestId: meta.requestId,
+          metadata: { name: name.trim() },
+        },
+      ]);
+
+      const organizationList = await this.listOrganizationMemberships(tx as any, userId);
+      return {
+        expiresAt,
+        organizations: organizationList,
+        user: {
+          id: lockedUser.id,
+          email: lockedUser.email,
+          firstName: lockedUser.firstName,
+          lastName: lockedUser.lastName,
+        },
+      };
+    });
+
+    const nextPrincipal = principalFor(sessionId, userId, orgId, "owner");
+    return {
+      sessionToken,
+      expiresAt: committed.expiresAt,
+      principal: nextPrincipal,
+      user: committed.user,
+      organization: { id: orgId, name: name.trim(), slug },
+      role: "owner",
+      permissions: permissionsForRole("owner"),
+      organizations: committed.organizations,
+      session: {
+        id: sessionId,
+        expiresAt: committed.expiresAt.toISOString(),
+        idleExpiresAt: idleExpiry(now, committed.expiresAt).toISOString(),
+      },
+    };
+  }
+
   async revokeExpiredSessions(): Promise<number> {
     const now = new Date();
     const idleCutoff = new Date(now.getTime() - env().SESSION_IDLE_TTL_SECONDS * 1_000);

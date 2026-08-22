@@ -47,9 +47,7 @@ const COMMAND_ITEMS: CommandItem[] = [
     section: "Actions",
     shortcut: "Ctrl O",
     icon: Building2,
-    action: () => {
-      alert("Organization Switcher: Acme Labs");
-    },
+    href: "/settings/organization",
   },
   // Recent
   {
@@ -137,7 +135,7 @@ const COMMAND_ITEMS: CommandItem[] = [
   {
     id: "page-suites",
     label: "Suites",
-    category: "Test",
+    category: "Simulations",
     section: "All Pages",
     href: "/simulations/suites",
     icon: FlaskConical,
@@ -145,18 +143,58 @@ const COMMAND_ITEMS: CommandItem[] = [
   {
     id: "page-runs",
     label: "Runs",
-    category: "Test",
+    category: "Simulations",
     section: "All Pages",
     href: "/simulations/runs",
     icon: Play,
   },
-  // All Pages - Observe
+  // All Pages - Observe & Logs Subtabs
   {
     id: "page-logs",
     label: "Logs",
     category: "Observe",
     section: "All Pages",
     href: "/logs",
+    icon: LogsIcon,
+  },
+  {
+    id: "subtab-calls-logs",
+    label: "Calls",
+    category: "Logs",
+    section: "All Pages",
+    href: "/logs?tab=Calls",
+    icon: LogsIcon,
+  },
+  {
+    id: "subtab-chat-logs",
+    label: "Chat",
+    category: "Logs",
+    section: "All Pages",
+    href: "/logs?tab=Chat",
+    icon: LogsIcon,
+  },
+  {
+    id: "subtab-sessions-logs",
+    label: "Sessions",
+    category: "Logs",
+    section: "All Pages",
+    href: "/logs?tab=Sessions",
+    icon: LogsIcon,
+  },
+  {
+    id: "subtab-webhooks-logs",
+    label: "Webhooks",
+    category: "Logs",
+    section: "All Pages",
+    href: "/logs?tab=Webhooks",
+    icon: LogsIcon,
+  },
+  {
+    id: "subtab-api-logs",
+    label: "API",
+    category: "Logs",
+    section: "All Pages",
+    href: "/logs?tab=API",
     icon: LogsIcon,
   },
   {
@@ -184,6 +222,30 @@ const COMMAND_ITEMS: CommandItem[] = [
     icon: TriangleAlert,
   },
   {
+    id: "subtab-issues-monitoring",
+    label: "Issues",
+    category: "Monitoring",
+    section: "All Pages",
+    href: "/monitoring/issues",
+    icon: TriangleAlert,
+  },
+  {
+    id: "subtab-monitors-monitoring",
+    label: "Monitors",
+    category: "Monitoring",
+    section: "All Pages",
+    href: "/monitoring/monitors",
+    icon: TriangleAlert,
+  },
+  {
+    id: "subtab-notifiers-monitoring",
+    label: "Notifiers",
+    category: "Monitoring",
+    section: "All Pages",
+    href: "/monitoring/notifiers",
+    icon: TriangleAlert,
+  },
+  {
     id: "page-metrics",
     label: "Metrics",
     category: "Observe",
@@ -191,7 +253,7 @@ const COMMAND_ITEMS: CommandItem[] = [
     href: "/metrics",
     icon: MetricsIcon,
   },
-  // All Pages - Manage
+  // All Pages - Manage & Settings Subtabs
   {
     id: "page-api-keys",
     label: "API Keys",
@@ -207,6 +269,38 @@ const COMMAND_ITEMS: CommandItem[] = [
     section: "All Pages",
     href: "/settings/integrations",
     icon: IntegrationsIcon,
+  },
+  {
+    id: "subtab-profile-settings",
+    label: "Profile",
+    category: "Settings",
+    section: "All Pages",
+    href: "/settings/profile",
+    icon: Building2,
+  },
+  {
+    id: "subtab-organization-settings",
+    label: "Organization",
+    category: "Settings",
+    section: "All Pages",
+    href: "/settings/organization",
+    icon: Building2,
+  },
+  {
+    id: "subtab-members-settings",
+    label: "Members",
+    category: "Settings",
+    section: "All Pages",
+    href: "/settings/members",
+    icon: Building2,
+  },
+  {
+    id: "subtab-billing-settings",
+    label: "Billing",
+    category: "Settings",
+    section: "All Pages",
+    href: "/settings/billing",
+    icon: Building2,
   },
 ];
 
@@ -258,15 +352,15 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
       } else if ((e.ctrlKey && e.key.toLowerCase() === "o") || (e.metaKey && e.key.toLowerCase() === "o")) {
         if (open) {
           e.preventDefault();
-          alert("Organization Switcher: Acme Labs");
           onOpenChange(false);
+          router.push("/settings/organization");
         }
       }
     };
 
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [open, onOpenChange]);
+  }, [open, onOpenChange, router]);
 
   if (!open) return null;
 
