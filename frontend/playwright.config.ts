@@ -8,12 +8,12 @@ export default defineConfig({
   retries: 0,
   timeout: 45_000,
   expect: { timeout: 10_000 },
-  reporter: process.env.CI ? [["line"], ["html", { open: "never", outputFolder: "playwright-report" }]] : "list",
+  reporter: process.env.CI ? "line" : "list",
   use: {
     baseURL: process.env.PLAYWRIGHT_BASE_URL ?? "https://localhost:3443",
     ignoreHTTPSErrors: true,
     trace: "off",
-    screenshot: "only-on-failure",
+    screenshot: "off",
     video: "off",
   },
   projects: [
