@@ -14,7 +14,10 @@ export type CallEntity = {
   orgId: string;
   type: CallType;
   status: CallStatus;
+  /** Materialized executable Assistant. For saved Squad Calls this is the Squad entry Assistant. */
   assistantId: string;
+  /** Authoritative saved Squad identity when the Call was created with squadId. */
+  squadId?: string;
   assistantVersion?: string;
   resolvedAssistantVersionId?: string;
   resolvedAssistantVersion?: string;
@@ -35,6 +38,8 @@ export type CallEntity = {
 export type DashboardCallEntity = CallEntity & {
   assistantName: string;
   assistantDeleted: boolean;
+  squadName: string | null;
+  squadDeleted: boolean;
   phoneNumber: string | null;
   phoneNumberName: string | null;
   phoneNumberDeleted: boolean;
