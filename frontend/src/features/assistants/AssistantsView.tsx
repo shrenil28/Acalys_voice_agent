@@ -1,12 +1,15 @@
 "use client";
 
-import { useState, useRef } from "react";
+import { useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { cn } from "@/lib/utils";
+import type { AcalysAssistant } from "@/types/acalys-assistant";
 import { useAssistants } from "@/features/assistants/use-assistants";
-import { AssistantsListPanel, AssistantsListPanelHandle } from "@/features/assistants/AssistantsListPanel";
+import { AssistantsListPanel, type Assistant as ListAssistant } from "@/features/assistants/AssistantsListPanel";
 import { AssistantEditorHeader } from "@/features/assistants/AssistantEditorHeader";
-import { AssistantEditorTabs, AssistantEditorTabId } from "@/features/assistants/AssistantEditorTabs";
+import { AssistantEditorTabs, type AssistantEditorTabId } from "@/features/assistants/AssistantEditorTabs";
+import { AssistantsEmptyState } from "./AssistantsEmptyState";
+import { assistantProvidersLabel } from "./assistant-templates";
 
 import { AssistantMainTab } from "./tabs/AssistantMainTab";
 import { AssistantLogsTab } from "./tabs/AssistantLogsTab";
@@ -31,11 +34,23 @@ import {
   type TalkAction,
 } from "./AssistantHeaderPanels";
 
+function toListAssistant(assistant: AcalysAssistant): ListAssistant {
+  return {
+    id: assistant.id,
+    name: assistant.name,
+    providers: assistantProvidersLabel(assistant),
+    version: assistant.version,
+    folderId: assistant.folderId ?? null,
+  };
+}
+
 export function AssistantsView() {
-  // `/assistants?assistant=<id>` — where the Logs table's owner column points.
   const requestedAssistantId = useSearchParams().get("assistant") ?? undefined;
 
   const {
+    assistants,
+    hydrated,
+    selectedId,
     setSelectedId,
     selectedAssistant,
     activeTab,
@@ -46,10 +61,13 @@ export function AssistantsView() {
     updateModelConfig,
     updateVoiceConfig,
     updateTranscriberConfig,
-    // Call simulator
+    createAssistant,
+    createAssistantFromTemplate,
+    duplicateAssistant,
+    deleteAssistant,
+    reorderAssistants,
     isCallActive,
     setIsCallActive,
-    // Composer
     isComposerOpen,
     setIsComposerOpen,
   } = useAssistants(requestedAssistantId);
@@ -57,7 +75,6 @@ export function AssistantsView() {
   const [isListPanelCollapsed, setIsListPanelCollapsed] = useState(false);
   const [attachedTools, setAttachedTools] = useState<AttachedTool[]>([]);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
-  // Assistant the user tried to open while this one had unpublished changes.
   const [pendingAssistantId, setPendingAssistantId] = useState<string | null>(null);
   const [isStructuredOutputOpen, setIsStructuredOutputOpen] = useState(false);
   const [headerPanel, setHeaderPanel] = useState<
@@ -76,27 +93,35 @@ export function AssistantsView() {
     },
   ]);
 
-  const handleMoreAction = (action: MoreAction) => {
-    if (action === "configuration" || action === "version-history") setHeaderPanel(action);
-    // Duplicate, Docs and Delete need routes//API that don't exist yet.
-  };
+  if (!hydrated) {
+    return <div className="h-screen w-full bg-neutral-950" aria-label="Loading Assistants" />;
+  }
 
-  const handleTalkAction = (action: TalkAction) => {
-    if (action === "chat") setHeaderPanel("chat");
-    else if (action === "variables") setShowVariables(true);
-    else navigator.clipboard?.writeText(window.location.href);
-  };
-  const listPanelRef = useRef<AssistantsListPanelHandle>(null);
+  if (!selectedAssistant) {
+    return (
+      <div className="flex h-screen w-full flex-col overflow-hidden bg-neutral-950 font-sans text-white">
+        <header className="flex h-[52px] shrink-0 items-center border-b border-zinc-800 px-5">
+          <h1 className="text-[15px] font-semibold text-white">Assistants</h1>
+        </header>
+        <AssistantsEmptyState
+          onCreateScratch={() => {
+            createAssistant();
+          }}
+          onCreateTemplate={(templateId) => {
+            createAssistantFromTemplate(templateId);
+          }}
+        />
+      </div>
+    );
+  }
 
   const openAssistant = (id: string) => {
     setSelectedId(id);
-    // Attachments are per-assistant, so they don't carry across the switch.
     setAttachedTools([]);
     setHasUnsavedChanges(false);
   };
 
-  // Leaving the assistant is what prompts — switching editor tabs is not.
-  const handleSelectAssistantFromList = (assistant: { id: string }) => {
+  const handleSelectAssistantFromList = (assistant: ListAssistant) => {
     if (hasUnsavedChanges && assistant.id !== selectedAssistant.id) {
       setPendingAssistantId(assistant.id);
       return;
@@ -105,24 +130,61 @@ export function AssistantsView() {
   };
 
   const handleRenameAssistant = (newName: string) => {
-    updateAssistant(selectedAssistant.id, { name: newName });
-    listPanelRef.current?.renameAssistant(selectedAssistant.id, newName);
+    const trimmed = newName.trim();
+    if (!trimmed) return;
+    updateAssistant(selectedAssistant.id, { name: trimmed });
   };
 
-  return (
-    <div className="flex h-screen w-full bg-black text-white overflow-hidden font-sans">
-      {/* Left Collapsible List Panel */}
-      {!isListPanelCollapsed && (
-        <AssistantsListPanel
-          ref={listPanelRef}
-          onSelectAssistant={handleSelectAssistantFromList}
-        />
-      )}
+  const handleMoreAction = (action: MoreAction) => {
+    if (action === "configuration" || action === "version-history") {
+      setHeaderPanel(action);
+      return;
+    }
+    if (action === "duplicate") {
+      const duplicated = duplicateAssistant(selectedAssistant.id);
+      if (duplicated) {
+        setAttachedTools([]);
+        setHasUnsavedChanges(false);
+        setHeaderPanel(null);
+      }
+      return;
+    }
+    if (action === "delete") {
+      const confirmed = window.confirm(`Delete ${selectedAssistant.name}? This removes the Assistant from this workspace.`);
+      if (!confirmed) return;
+      deleteAssistant(selectedAssistant.id);
+      setAttachedTools([]);
+      setHasUnsavedChanges(false);
+      setPendingAssistantId(null);
+      setHeaderPanel(null);
+      setActiveConfigDrawerSection(null);
+    }
+  };
 
-      {/* Main Detail & Editor Area */}
-      <div className="flex-1 flex flex-col h-full overflow-hidden bg-neutral-950 border-l border-zinc-800">
-        {/* Header */}
-        <div className="border-b border-zinc-800 shrink-0">
+  const handleTalkAction = (action: TalkAction) => {
+    if (action === "chat") setHeaderPanel("chat");
+    else if (action === "variables") setShowVariables(true);
+    else navigator.clipboard?.writeText(window.location.href);
+  };
+
+  const listAssistants = assistants.map(toListAssistant);
+
+  return (
+    <div className="flex h-screen w-full overflow-hidden bg-black font-sans text-white">
+      {!isListPanelCollapsed ? (
+        <AssistantsListPanel
+          assistants={listAssistants}
+          selectedId={selectedId}
+          onSelectAssistant={handleSelectAssistantFromList}
+          onCreateAssistant={() => toListAssistant(createAssistant())}
+          onCreateAssistantFromTemplate={(templateId) => toListAssistant(createAssistantFromTemplate(templateId))}
+          onMoveAssistant={(assistantId, folderId) => updateAssistant(assistantId, { folderId })}
+          onReorderAssistants={reorderAssistants}
+        />
+      ) : null}
+
+      <div className="flex h-full flex-1 flex-col overflow-hidden border-l border-zinc-800 bg-neutral-950">
+        <div className="shrink-0 border-b border-zinc-800">
           <AssistantEditorHeader
             assistant={{
               id: selectedAssistant.id,
@@ -130,7 +192,7 @@ export function AssistantsView() {
               version: selectedAssistant.version,
             }}
             onRename={handleRenameAssistant}
-            onToggleListPanel={() => setIsListPanelCollapsed(!isListPanelCollapsed)}
+            onToggleListPanel={() => setIsListPanelCollapsed((collapsed) => !collapsed)}
             onStartCall={() => setIsCallActive(true)}
             onMoreAction={handleMoreAction}
             onTalkAction={handleTalkAction}
@@ -140,23 +202,20 @@ export function AssistantsView() {
           />
         </div>
 
-        {/* Tab Selection Bar & Preset Controls */}
-        <div className="border-b border-zinc-800/80 bg-neutral-900/50 shrink-0 px-4">
+        <div className="shrink-0 border-b border-zinc-800/80 bg-neutral-900/50 px-4">
           <AssistantEditorTabs
             activeTab={activeTab}
             onTabChange={(tab: AssistantEditorTabId) => setActiveTab(tab)}
           />
         </div>
 
-        {/* Main Tab Content */}
-        {/* Logs runs edge-to-edge with its own padding; the other tabs stay centred. */}
         <div
           className={cn(
             "hide-scrollbar flex-1 overflow-y-auto",
             activeTab === "logs" ? "w-full" : "mx-auto w-full max-w-[1280px] p-4 md:p-6",
           )}
         >
-          {activeTab === "assistant" && (
+          {activeTab === "assistant" ? (
             <AssistantMainTab
               assistant={selectedAssistant}
               onUpdateModel={(updates) => updateModelConfig(selectedAssistant.id, updates)}
@@ -168,46 +227,45 @@ export function AssistantsView() {
                 })
               }
             />
-          )}
+          ) : null}
 
-          {activeTab === "logs" && <AssistantLogsTab assistantId={selectedAssistant.id} />}
+          {activeTab === "logs" ? <AssistantLogsTab assistantId={selectedAssistant.id} /> : null}
 
-          {activeTab === "tools" && (
+          {activeTab === "tools" ? (
             <AssistantToolsTab
               assistantId={selectedAssistant.id}
               attached={attachedTools}
               onAttachedChange={setAttachedTools}
               onDirty={() => setHasUnsavedChanges(true)}
             />
-          )}
+          ) : null}
 
-          {activeTab === "analysis" && (
+          {activeTab === "analysis" ? (
             <AssistantAnalysisTab onAddField={() => setIsStructuredOutputOpen(true)} />
-          )}
+          ) : null}
 
-          {activeTab === "advanced" && (
+          {activeTab === "advanced" ? (
             <AssistantAdvancedTab assistantId={selectedAssistant.id} />
-          )}
+          ) : null}
         </div>
       </div>
 
-      {/* Each config card opens an in-flow right side panel, not a centred modal. */}
       <TranscriberSettingsPanel
         open={activeConfigDrawerSection === "transcriber"}
         onClose={() => setActiveConfigDrawerSection(null)}
-        onModelChange={(m) => updateTranscriberConfig(selectedAssistant.id, { model: m.name })}
+        onModelChange={(model) => updateTranscriberConfig(selectedAssistant.id, { model: model.name })}
       />
 
       <ModelSettingsPanel
         open={activeConfigDrawerSection === "model"}
         onClose={() => setActiveConfigDrawerSection(null)}
-        onModelChange={(m) => updateModelConfig(selectedAssistant.id, { model: m.name })}
+        onModelChange={(model) => updateModelConfig(selectedAssistant.id, { model: model.name })}
       />
 
       <VoiceSettingsPanel
         open={activeConfigDrawerSection === "voice"}
         onClose={() => setActiveConfigDrawerSection(null)}
-        onVoiceChange={(v) => updateVoiceConfig(selectedAssistant.id, { voiceId: v.id, name: v.name })}
+        onVoiceChange={(voice) => updateVoiceConfig(selectedAssistant.id, { voiceId: voice.id, name: voice.name })}
       />
 
       {isStructuredOutputOpen ? (
@@ -243,7 +301,7 @@ export function AssistantsView() {
         <VersionHistoryPanel
           versions={versions}
           onClose={() => setHeaderPanel(null)}
-          onEdit={(v) => setEditingVersion(v)}
+          onEdit={(version) => setEditingVersion(version)}
         />
       ) : null}
 
@@ -263,9 +321,9 @@ export function AssistantsView() {
           version={editingVersion}
           onClose={() => setEditingVersion(null)}
           onSave={(name, description) => {
-            setVersions((prev) =>
-              prev.map((v) => (v.id === editingVersion.id ? { ...v, name, description } : v)),
-            );
+            setVersions((current) => current.map((version) => (
+              version.id === editingVersion.id ? { ...version, name, description } : version
+            )));
             setEditingVersion(null);
           }}
         />
