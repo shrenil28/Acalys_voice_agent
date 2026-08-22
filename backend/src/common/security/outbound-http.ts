@@ -70,5 +70,10 @@ export function isSafeHttpFieldName(value: string): boolean {
 export function isSafeHttpFieldValue(value: string): boolean {
   // CR/LF is enough for response/request splitting; NUL is rejected because many native HTTP
   // stacks terminate or mishandle it even if a JS client appears to preserve the string.
-  return value.length <= 16_000 && !/[\u0000\r\n]/.test(value);
+  if (value.length > 16_000) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code === 0 || code === 10 || code === 13) return false;
+  }
+  return true;
 }
