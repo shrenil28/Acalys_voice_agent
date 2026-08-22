@@ -1,7 +1,6 @@
 import { expect, request as playwrightRequest, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import path from "node:path";
 
 const BASE_URL = process.env.PLAYWRIGHT_BASE_URL ?? "https://localhost:3443";
@@ -9,8 +8,7 @@ const BACKEND_URL = process.env.ACALYS_E2E_BACKEND_URL ?? "http://127.0.0.1:4100
 const DATABASE_URL = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
 const PID_FILE = process.env.ACALYS_E2E_BACKEND_PID_FILE ?? "/tmp/acalys-e2e-backend.pid";
 const BACKEND_LOG = process.env.ACALYS_E2E_BACKEND_LOG ?? "/tmp/acalys-e2e-backend.log";
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const BACKEND_DIR = process.env.ACALYS_E2E_BACKEND_DIR ?? path.resolve(HERE, "../../../backend");
+const BACKEND_DIR = process.env.ACALYS_E2E_BACKEND_DIR ?? path.resolve(process.cwd(), "../backend");
 const PASSWORD = "correct-horse-battery-staple";
 let serial = 0;
 
