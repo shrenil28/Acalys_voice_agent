@@ -93,7 +93,7 @@ describe.sequential("organization creation session rotation", () => {
     expect(result.session.id).not.toBe(created.body.session.id);
     expect(result.organization.name).toBe("Rotated Workspace");
 
-    await expect(auth.authenticateSession(created.rawToken)).rejects.toMatchObject({ status: 401 });
+    await expect(auth.authenticateSession(created.rawToken)).rejects.toMatchObject({ statusCode: 401, code: "UNAUTHENTICATED" });
     const active = await activeSessions(database, created.body.user.id);
     expect(active.filter((row) => row.id === result.session.id)).toHaveLength(1);
   });
@@ -108,7 +108,7 @@ describe.sequential("organization creation session rotation", () => {
       updatedAt: new Date(),
     }).where(eq(sessions.id, created.body.session.id));
 
-    await expect(auth.createOrganization(created.principal, "Must Not Exist Absolute", {})).rejects.toMatchObject({ status: 401 });
+    await expect(auth.createOrganization(created.principal, "Must Not Exist Absolute", {})).rejects.toMatchObject({ statusCode: 401, code: "UNAUTHENTICATED" });
     expect(await countNamedOrganizations(database, "Must Not Exist Absolute")).toBe(0);
     expect(await activeSessions(database, created.body.user.id)).toHaveLength(1);
   });
@@ -122,7 +122,7 @@ describe.sequential("organization creation session rotation", () => {
       updatedAt: new Date(),
     }).where(eq(sessions.id, created.body.session.id));
 
-    await expect(auth.createOrganization(created.principal, "Must Not Exist Idle", {})).rejects.toMatchObject({ status: 401 });
+    await expect(auth.createOrganization(created.principal, "Must Not Exist Idle", {})).rejects.toMatchObject({ statusCode: 401, code: "UNAUTHENTICATED" });
     expect(await countNamedOrganizations(database, "Must Not Exist Idle")).toBe(0);
   });
 
@@ -136,7 +136,7 @@ describe.sequential("organization creation session rotation", () => {
       updatedAt: now,
     }).where(eq(sessions.id, created.body.session.id));
 
-    await expect(auth.createOrganization(created.principal, "Must Not Exist Revoked", {})).rejects.toMatchObject({ status: 401 });
+    await expect(auth.createOrganization(created.principal, "Must Not Exist Revoked", {})).rejects.toMatchObject({ statusCode: 401, code: "UNAUTHENTICATED" });
     expect(await countNamedOrganizations(database, "Must Not Exist Revoked")).toBe(0);
   });
 
@@ -144,7 +144,7 @@ describe.sequential("organization creation session rotation", () => {
     const created = await fresh("disabled-race");
     await database.db.update(users).set({ disabledAt: new Date(), updatedAt: new Date() }).where(eq(users.id, created.body.user.id));
 
-    await expect(auth.createOrganization(created.principal, "Must Not Exist Disabled", {})).rejects.toMatchObject({ status: 401 });
+    await expect(auth.createOrganization(created.principal, "Must Not Exist Disabled", {})).rejects.toMatchObject({ statusCode: 401, code: "UNAUTHENTICATED" });
     expect(await countNamedOrganizations(database, "Must Not Exist Disabled")).toBe(0);
   });
 
@@ -233,7 +233,7 @@ describe.sequential("organization creation session rotation", () => {
     const second = await fresh("owner-b");
     const forged: Principal = { ...second.principal, sessionId: first.body.session.id, orgId: first.body.organization.id };
 
-    await expect(auth.createOrganization(forged, "Cross Wired Workspace", {})).rejects.toMatchObject({ status: 401 });
+    await expect(auth.createOrganization(forged, "Cross Wired Workspace", {})).rejects.toMatchObject({ statusCode: 401, code: "UNAUTHENTICATED" });
     expect(await countNamedOrganizations(database, "Cross Wired Workspace")).toBe(0);
 
     await expect(database.db.update(sessions).set({ orgId: second.body.organization.id }).where(eq(sessions.id, first.body.session.id)))
