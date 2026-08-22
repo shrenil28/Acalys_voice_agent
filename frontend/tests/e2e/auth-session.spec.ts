@@ -101,7 +101,7 @@ async function expectStableLogin(page: Page) {
 }
 
 async function secondSession(browser: Browser, email: string) {
-  const context = await browser.newContext();
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
   const page = await context.newPage();
   await login(page, email);
   await page.waitForURL((url) => url.pathname !== "/login");
