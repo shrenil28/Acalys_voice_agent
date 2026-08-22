@@ -14,7 +14,7 @@ const callResponse = (schema = "Call", description = "Call") => ({
 });
 
 const publicCallListResponse = {
-  description: "Calls matching the current Vapi-compatible public query surface.",
+  description: "Calls matching the current Vapi-compatible public query surface. Saved Squad-backed Calls expose squadId in the Call representation.",
   content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/Call" } } } },
 };
 
@@ -39,17 +39,17 @@ const filterOptionsResponse = {
 
 const createResponses = {
   "201": {
-    description: "Created. Batch requests return an array; single/web requests return one Call. subscriptionLimits is informational; durable dispatcher leases remain authoritative for concurrency admission.",
+    description: "Created. Batch requests return an array; single/web requests return one Call. Saved Squad targets retain squadId while the accepted Call runtime materializes the Squad entry Assistant. subscriptionLimits is informational; durable dispatcher leases remain authoritative for concurrency admission.",
     content: { "application/json": { schema: { oneOf: [
       { $ref: "#/components/schemas/Call" },
       { type: "array", minItems: 1, maxItems: 1000, items: { $ref: "#/components/schemas/Call" } },
     ] } } },
   },
   "401": errorResponse("Authentication missing or invalid"),
-  "403": errorResponse("call:write permission/scope missing or Assistant allowlist denies the target"),
-  "404": errorResponse("Saved Assistant, published version, or saved Phone Number is not accessible in the caller organization"),
+  "403": errorResponse("call:write permission/scope missing or Assistant allowlist denies the Assistant/Squad entry target"),
+  "404": errorResponse("Saved Assistant, saved Squad, published version, or saved Phone Number is not accessible in the caller organization"),
   "409": errorResponse("Assistant/dependency state is not publishable/executable, or the idempotency key was reused with a different request"),
-  "422": errorResponse("Request validation failed or a not-yet-enabled transient/Squad target mode was requested"),
+  "422": errorResponse("Request validation failed or a not-yet-enabled transient Assistant/Squad/Phone Number target was requested"),
   "429": rateLimitResponse,
 };
 
@@ -79,7 +79,8 @@ const csvParameter = (name: string, description: string, itemSchema: Record<stri
 
 const dashboardListParameters = [
   { in: "query", name: "id", schema: { type: "string" } },
-  csvParameter("assistantIds", "Filter by Assistant IDs."),
+  csvParameter("assistantIds", "Filter by Assistant-primary Call targets."),
+  csvParameter("squadIds", "Dashboard-only filter by saved Squad-primary Call targets. Values are deduplicated and normalized for cursor identity."),
   csvParameter("phoneNumberIds", "Filter by saved Phone Number IDs."),
   csvParameter("statuses", "Filter by persisted Call statuses.", { type: "string", enum: ["scheduled", "queued", "ringing", "in-progress", "forwarding", "ended"] }),
   csvParameter("types", "Filter by persisted Call types.", { type: "string", enum: ["webCall", "outboundPhoneCall", "inboundPhoneCall"] }),
@@ -108,7 +109,7 @@ export const CALL_PATHS: Record<string, any> = {
     get: {
       tags: ["Calls"],
       summary: "List Calls for the authenticated organization",
-      description: "Vapi-compatible public list surface. Dashboard-only status/type/range/sort/cursor extensions are intentionally rejected. API-key Assistant allowlists are applied server-side.",
+      description: "Vapi-compatible public list surface. Saved Squad Calls expose squadId in the response, but the Phase 1B.1 Squad multi-select filter is intentionally dashboard-only; public dashboard extensions such as statuses/types/sort/cursor/squadIds are rejected. API-key Assistant allowlists are applied server-side, including Squad entry Assistants.",
       security: apiKeySecurity,
       parameters: publicListParameters,
       responses: {
@@ -122,7 +123,7 @@ export const CALL_PATHS: Record<string, any> = {
     post: {
       tags: ["Calls"],
       summary: "Create a durable web or outbound Call",
-      description: "Saved Assistant targets are enabled. assistantVersion pins an immutable published Assistant version. For any scheduled Call, including a pinned Assistant version, the exact Assistant/Tool runtime snapshot is resolved at execution eligibility so Tool Latest selections are not frozen at schedule creation. Inbound telephony creation, transient Assistant/Phone Number execution, and Squad runtime are not yet enabled.",
+      description: "Saved Assistant and saved Squad targets are enabled. A saved Squad is locked in the caller organization, its first/entry Assistant is materialized into the accepted Assistant runtime, and the historical squadId is retained on the Call. Full multi-member handoff/orchestration remains a later Squad-runtime slice. assistantVersion pins an immutable published Assistant version and is valid only for direct assistantId targets. For any scheduled Call, the exact Assistant/Tool runtime snapshot is resolved at execution eligibility so Tool Latest selections are not frozen at schedule creation. Inbound telephony creation and transient Assistant/Squad/Phone Number execution are not enabled here.",
       security: apiKeySecurity,
       parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }],
       requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/CreateCallRequest" } } } },
@@ -136,7 +137,7 @@ export const CALL_PATHS: Record<string, any> = {
       responses: {
         "200": callResponse(),
         "401": errorResponse("API key missing or invalid"),
-        "403": errorResponse("call:read scope missing or Assistant allowlist denies the Call"),
+        "403": errorResponse("call:read scope missing or Assistant allowlist denies the Call/Squad entry Assistant"),
         "404": errorResponse("Call not found in caller organization/Assistant allowlist"),
         "429": rateLimitResponse,
       },
@@ -146,7 +147,7 @@ export const CALL_PATHS: Record<string, any> = {
     get: {
       tags: ["Dashboard Calls"],
       summary: "List organization Calls with dashboard filters",
-      description: "Server-side filtering, deterministic sorting, cursor pagination and total count for Logs → Calls. Nullable startedAt/duration values sort last.",
+      description: "Server-side filtering, deterministic sorting, cursor pagination and total count for Logs → Calls. Assistant and Squad target filters are disjoint primary-target filters; multiple values are OR-within-group and separate filter groups compose with AND. Nullable startedAt/duration values sort last.",
       security: dashboardSecurity,
       parameters: dashboardListParameters,
       responses: {
@@ -181,10 +182,10 @@ export const CALL_PATHS: Record<string, any> = {
     get: {
       tags: ["Dashboard Calls"],
       summary: "Search historical Calls filter options",
-      description: "Options are derived from actual Call history so soft-deleted Assistants and Phone Numbers referenced by historical Calls remain filterable.",
+      description: "Options are derived from actual Call history so soft-deleted Assistants, Squads and Phone Numbers referenced by historical Calls remain filterable. Squad search matches persisted display name and Squad ID.",
       security: dashboardSecurity,
       parameters: [
-        { in: "query", name: "kind", required: true, schema: { type: "string", enum: ["assistant", "phoneNumber", "endedReason"] } },
+        { in: "query", name: "kind", required: true, schema: { type: "string", enum: ["assistant", "squad", "phoneNumber", "endedReason"] } },
         { in: "query", name: "q", schema: { type: "string", maxLength: 200, default: "" } },
         { in: "query", name: "cursor", schema: { type: "string", maxLength: 4096 } },
         { in: "query", name: "limit", schema: { type: "integer", minimum: 1, maximum: 100, default: 25 } },
@@ -217,13 +218,13 @@ export const CALL_SCHEMAS: Record<string, any> = {
   },
   CreateCallRequest: {
     type: "object", additionalProperties: false,
-    description: "Exactly one Call target is required (saved assistantId is the enabled mode in this phase; transient Assistant/Squad targets are recognized but return 422). Web Calls require transport.type=web and cannot include phone/customer/schedule fields. Outbound phone Calls require exactly one saved phoneNumberId and either customer or customers, with schedulePlan optional. assistantVersion is valid only with assistantId. Unknown top-level properties are rejected.",
+    description: "Exactly one Call target is required. Saved assistantId and saved squadId are enabled; transient Assistant/Squad targets are recognized but return 422. A saved Squad retains squadId and materializes its authoritative entry Assistant into the accepted Call runtime. Web Calls require transport.type=web and cannot include phone/customer/schedule fields. Outbound phone Calls require exactly one saved phoneNumberId and either customer or customers, with schedulePlan optional. assistantVersion is valid only with assistantId. Unknown top-level properties are rejected.",
     properties: {
       assistantId: { type: "string" },
-      assistantVersion: { type: "string", pattern: "^v[1-9][0-9]*$", description: "Published Assistant label such as v3; valid only with assistantId." },
-      assistant: { type: "object", additionalProperties: true, description: "Recognized for compatibility but transient Assistant execution is not enabled in this phase." },
-      squadId: { type: "string", description: "Recognized for compatibility but Squad runtime is not enabled in this phase." },
-      squad: { type: "object", additionalProperties: true, description: "Recognized for compatibility but Squad runtime is not enabled in this phase." },
+      assistantVersion: { type: "string", pattern: "^v[1-9][0-9]*$", description: "Published Assistant label such as v3; valid only with direct assistantId." },
+      assistant: { type: "object", additionalProperties: true, description: "Recognized for compatibility but transient Assistant execution is not enabled in this slice." },
+      squadId: { type: "string", description: "Saved Squad target. The Squad must be active and owned by the authenticated organization." },
+      squad: { type: "object", additionalProperties: true, description: "Recognized for compatibility but transient Squad execution is not enabled in this slice." },
       phoneNumberId: { type: "string" },
       phoneNumber: { type: "object", additionalProperties: true, description: "Recognized but transient Phone Number runtime is not enabled in this phase." },
       customer: { $ref: "#/components/schemas/CallCustomer" },
@@ -250,8 +251,9 @@ export const CALL_SCHEMAS: Record<string, any> = {
       orgId: { type: "string" },
       type: { type: "string", enum: ["webCall", "outboundPhoneCall", "inboundPhoneCall"] },
       status: { type: "string", enum: ["scheduled", "queued", "ringing", "in-progress", "forwarding", "ended"] },
-      assistantId: { type: "string" },
-      assistantVersion: { type: "string", pattern: "^v[1-9][0-9]*$", description: "Requested pinned version when supplied." },
+      assistantId: { type: "string", description: "Executable Assistant identity. For saved Squad Calls this is the persisted Squad entry Assistant; squadId remains the authoritative primary target identity." },
+      squadId: { type: "string", description: "Saved Squad identity when the Call was created through a persisted Squad target." },
+      assistantVersion: { type: "string", pattern: "^v[1-9][0-9]*$", description: "Requested pinned version when supplied for a direct Assistant target." },
       resolvedAssistantVersionId: { type: "string", description: "Exact immutable published Assistant version selected for execution." },
       resolvedAssistantVersion: { type: "string", pattern: "^v[1-9][0-9]*$", description: "Exact immutable published Assistant version label selected for execution." },
       phoneNumberId: { type: "string" },
@@ -273,10 +275,12 @@ export const CALL_SCHEMAS: Record<string, any> = {
       { $ref: "#/components/schemas/Call" },
       {
         type: "object",
-        required: ["assistantName", "assistantDeleted", "phoneNumber", "phoneNumberName", "phoneNumberDeleted"],
+        required: ["assistantName", "assistantDeleted", "squadName", "squadDeleted", "phoneNumber", "phoneNumberName", "phoneNumberDeleted"],
         properties: {
-          assistantName: { type: "string" },
+          assistantName: { type: "string", description: "Materialized Assistant display name; for Squad Calls this is the entry Assistant." },
           assistantDeleted: { type: "boolean" },
+          squadName: { type: ["string", "null"], description: "Historical Squad display name for Squad-backed Calls." },
+          squadDeleted: { type: "boolean", description: "True when the persisted historical Squad has since been soft-deleted." },
           phoneNumber: { type: ["string", "null"] },
           phoneNumberName: { type: ["string", "null"] },
           phoneNumberDeleted: { type: "boolean" },
@@ -289,7 +293,7 @@ export const CALL_SCHEMAS: Record<string, any> = {
     properties: {
       id: { type: "string" },
       label: { type: "string" },
-      deleted: { type: "boolean", description: "Present for Assistant/Phone Number options when the referenced resource has been soft-deleted." },
+      deleted: { type: "boolean", description: "Present for Assistant/Squad/Phone Number options when the referenced historical resource has been soft-deleted." },
     },
   },
 };
