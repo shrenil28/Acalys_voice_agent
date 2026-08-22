@@ -69,14 +69,33 @@ export type CallsListQuery = {
 export type CallFilterOptionKind = "assistant" | "squad" | "phoneNumber" | "endedReason";
 export type CallFilterOption = { id: string; label: string; deleted?: boolean };
 
+/**
+ * Adds a non-empty list of values to URL parameters as a comma-separated value.
+ *
+ * @param params - The URL parameters to update
+ * @param key - The parameter name
+ * @param values - The values to serialize
+ */
 function appendList(params: URLSearchParams, key: string, values: string[] | undefined): void {
   if (values?.length) params.set(key, values.join(","));
 }
 
+/**
+ * Normalizes a list by removing duplicate values and sorting them.
+ *
+ * @param values - The values to normalize
+ * @returns The sorted unique values, or `undefined` when the input is missing or empty
+ */
 function normalizedList(values: string[] | undefined): string[] | undefined {
   return values?.length ? [...new Set(values)].sort() : undefined;
 }
 
+/**
+ * Retrieves dashboard calls matching the specified filters and pagination settings.
+ *
+ * @param query - Filters, sorting options, pagination cursor, and result limit
+ * @returns The matching calls, pagination metadata, and total result count
+ */
 export async function listDashboardCalls(
   query: CallsListQuery,
   signal?: AbortSignal,

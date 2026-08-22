@@ -71,6 +71,12 @@ const CALL_STATUS_OPTIONS: Array<{ id: ApiCallStatus; label: string }> = [
   { id: "ended", label: "Ended" },
 ];
 
+/**
+ * Converts a dashboard call into a row suitable for the calls log table.
+ *
+ * @param call - The persisted dashboard call to transform
+ * @returns A calls log row containing ownership, contact, timing, status, and cost data
+ */
 function callToRow(call: DashboardCall): CallLogRow {
   return {
     id: call.id,
@@ -143,6 +149,13 @@ function displayOption(option: CallFilterOption): { id: string; label: string } 
   return { id: option.id, label: option.deleted ? `${option.label} (deleted)` : option.label };
 }
 
+/**
+ * Provides searchable, paginated options for a call filter.
+ *
+ * @param kind - The call filter option category to load
+ * @param selected - The IDs of currently selected options
+ * @returns The available options, selected option records, loading and error state, pagination status, and controls for searching, loading more options, and retrying
+ */
 function useRemoteCallOptions(kind: CallFilterOptionKind, selected: string[]) {
   const [query, setQuery] = useState("");
   const debouncedQuery = useDebounced(query);
@@ -224,6 +237,12 @@ function useRemoteCallOptions(kind: CallFilterOptionKind, selected: string[]) {
   };
 }
 
+/**
+ * Maps a log table sort selection to the corresponding backend query fields.
+ *
+ * @param sort - The selected log sort, or `null` to use the default ordering.
+ * @returns The backend sort field and direction.
+ */
 function backendSort(sort: LogSort | null): Pick<CallsListQuery, "sortBy" | "sortDir"> {
   if (!sort) return { sortBy: "createdAt", sortDir: "desc" };
   if (sort.key === "Start Time") return { sortBy: "startedAt", sortDir: sort.dir };
@@ -232,11 +251,20 @@ function backendSort(sort: LogSort | null): Pick<CallsListQuery, "sortBy" | "sor
   return { sortBy: "createdAt", sortDir: "desc" };
 }
 
+/**
+ * Parses squad IDs from a comma-separated URL query value.
+ *
+ * @param raw - The raw URL query value containing squad IDs
+ * @returns Sorted, unique, non-empty squad IDs
+ */
 function parseSquadUrlState(raw: string | null): string[] {
   if (!raw) return [];
   return [...new Set(raw.split(",").map((value) => value.trim()).filter(Boolean))].sort();
 }
 
+/**
+ * Displays the Calls log panel with filtering, sorting, pagination, and call details.
+ */
 export function CallsLogsPanel() {
   const filters = useLogFilters({
     defaultPreset: "7d",

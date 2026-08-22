@@ -44,6 +44,12 @@ type OptionCursor = { v: 1; fingerprint: string; label: string; id: string };
 
 const callTarget = alias(callSquadTargets, "call_target");
 
+/**
+ * Encodes an object as a URL-safe Base64 string.
+ *
+ * @param value - The object to encode
+ * @returns The URL-safe Base64 representation of `value`
+ */
 function encodeOpaque(value: object): string {
   return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
 }
@@ -61,12 +67,25 @@ function decodeOpaque<T>(value: string | undefined, code: string): T | undefined
   }
 }
 
+/**
+ * Restricts call queries to assistants authorized for an API-key principal.
+ *
+ * @param principal - The principal whose assistant permissions determine the restriction
+ * @returns A SQL condition for the authorized assistants, or `undefined` when no restriction applies
+ */
 function allowedAssistantCondition(principal?: Principal): SQL<unknown> | undefined {
   if (principal?.authType !== "apiKey" || !principal.allowedAssistants?.length) return undefined;
   // Squad Calls deliberately participate using their authoritative materialized entry Assistant.
   return inArray(calls.assistantId, [...principal.allowedAssistants]);
 }
 
+/**
+ * Builds SQL conditions for the specified date range boundaries.
+ *
+ * @param column - The database column to compare against the date values
+ * @param values - Optional greater-than, greater-than-or-equal, less-than, and less-than-or-equal date boundaries
+ * @returns SQL conditions representing the provided date range boundaries
+ */
 function dateRangeConditions(column: any, values: {
   gt?: string; ge?: string; lt?: string; le?: string;
 }): SQL<unknown>[] {
@@ -78,10 +97,22 @@ function dateRangeConditions(column: any, values: {
   return conditions;
 }
 
+/**
+ * Removes duplicate IDs and returns the remaining IDs in sorted order.
+ *
+ * @param values - The IDs to normalize
+ * @returns A sorted array containing each unique ID
+ */
 function normalizedIds(values: readonly string[] | undefined): string[] {
   return [...new Set(values ?? [])].sort();
 }
 
+/**
+ * Creates a stable fingerprint for dashboard call filters and sorting parameters.
+ *
+ * @param query - The dashboard call filters and sort configuration to fingerprint
+ * @returns A hash representing the normalized query parameters
+ */
 export function normalizeDashboardFingerprint(query: DashboardCallListQuery): string {
   return requestHash({
     id: query.id ?? null,
@@ -155,6 +186,13 @@ function dashboardOrder(query: DashboardCallListQuery): SQL<unknown>[] {
   return [sql`${calls.durationMs} ${sql.raw(query.sortDir === "asc" ? "ASC" : "DESC")} NULLS LAST`, idOrder];
 }
 
+/**
+ * Extracts the value used to sort a call for dashboard pagination.
+ *
+ * @param row - The call record whose sort value is extracted
+ * @param sortBy - The dashboard sort field
+ * @returns The sort value, or `null` when the selected field has no value
+ */
 function cursorValue(row: typeof calls.$inferSelect, sortBy: DashboardCallListQuery["sortBy"]): string | number | null {
   switch (sortBy) {
     case "createdAt": return row.createdAt.toISOString();
@@ -164,6 +202,11 @@ function cursorValue(row: typeof calls.$inferSelect, sortBy: DashboardCallListQu
   }
 }
 
+/**
+ * Builds the organization-scoped join condition between call targets and calls.
+ *
+ * @returns A condition matching target and call IDs within the same organization.
+ */
 function targetJoin() {
   return and(eq(callTarget.id, calls.id), eq(callTarget.orgId, calls.orgId));
 }

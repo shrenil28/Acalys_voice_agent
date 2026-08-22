@@ -7,6 +7,13 @@ type CallTargetMetadata = {
   squadId?: string | null;
 };
 
+/**
+ * Serializes a database call row into a call entity.
+ *
+ * @param subscriptionLimits - Optional subscription limits to include in the entity.
+ * @param target - Optional target metadata, including the squad identifier.
+ * @returns The serialized call entity with normalized timestamps, cost, and duration.
+ */
 export function serializeCall(
   row: CallRow,
   subscriptionLimits?: SubscriptionLimits,
@@ -43,6 +50,12 @@ export function serializeCall(
   };
 }
 
+/**
+ * Builds a dashboard representation of a call with related assistant, squad, and phone-number metadata.
+ *
+ * @param metadata - Related entity names, identifiers, and deletion timestamps used to enrich the call
+ * @returns The serialized dashboard call
+ */
 export function serializeDashboardCall(row: CallRow, metadata: {
   assistantName: string;
   assistantDeletedAt: Date | null;
