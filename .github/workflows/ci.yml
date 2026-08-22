@@ -24,7 +24,7 @@ jobs:
       - name: Verify authentication artifact policy
         run: |
           test ! -e .github/workflows/phase1a-backend-lock-sync.yml
-          if grep -R -n 'actions/upload-artifact' .github/workflows; then
+          if grep -R -nE 'actions/upload[-]artifact' .github/workflows; then
             echo 'Authentication acceptance must not upload CI artifacts.' >&2
             exit 1
           fi
