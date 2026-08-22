@@ -314,7 +314,9 @@ export function CallsLogsPanel() {
   useEffect(() => {
     const controller = new AbortController();
     let cancelled = false;
-    setLoading(true);
+    queueMicrotask(() => {
+      if (!cancelled) setLoading(true);
+    });
 
     listDashboardCalls({ ...queryBase, limit: pageSize, cursor: effectiveCursor }, controller.signal)
       .then((result) => {
