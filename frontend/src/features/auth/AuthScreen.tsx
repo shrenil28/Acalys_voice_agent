@@ -156,18 +156,7 @@ export function AuthScreen({ mode }: { mode: "login" | "signup" }) {
               maxLength={256}
             />
 
-            {error ? (
-              <div role="alert" className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2.5 text-xs text-red-300">
-                {error}
-              </div>
-            ) : null}
-
-            {infoMessage ? (
-              <div role="status" className="rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-300">
-                {infoMessage}
-              </div>
-            ) : null}
-
+            {/* Submit Button */}
             <button
               type="submit"
               disabled={busy}
@@ -263,6 +252,43 @@ export function AuthScreen({ mode }: { mode: "login" | "signup" }) {
           </a>
         </div>
       </footer>
+
+      {/* Bottom Right Toast Notification - Crisp White Box */}
+      {error ? (
+        <div
+          role="alert"
+          onClick={() => setError(null)}
+          className="fixed bottom-5 right-5 z-50 flex w-80 cursor-pointer items-start gap-3 rounded-xl border border-zinc-200 bg-white p-4 shadow-2xl transition-all duration-200 hover:shadow-zinc-700/20"
+        >
+          <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-red-100 text-red-600 mt-0.5">
+            <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" />
+            </svg>
+          </div>
+          <div className="flex-1 text-left">
+            <p className="text-xs font-bold text-zinc-900">Authentication Error</p>
+            <p className="mt-0.5 text-xs text-zinc-600 leading-relaxed">{error}</p>
+          </div>
+        </div>
+      ) : null}
+
+      {!error && infoMessage ? (
+        <div
+          role="status"
+          onClick={() => setInfoMessage(null)}
+          className="fixed bottom-5 right-5 z-50 flex w-80 cursor-pointer items-start gap-3 rounded-xl border border-zinc-200 bg-white p-4 shadow-2xl transition-all duration-200 hover:shadow-zinc-700/20"
+        >
+          <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-emerald-600 mt-0.5">
+            <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M11.25 11.25l.041-.02a.75.75 0 011.063.852l-.708 2.836a.75.75 0 001.063.853l.041-.021M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9-3.75h.008v.008H12V8.25z" />
+            </svg>
+          </div>
+          <div className="flex-1 text-left">
+            <p className="text-xs font-bold text-zinc-900">Notice</p>
+            <p className="mt-0.5 text-xs text-zinc-600 leading-relaxed">{infoMessage}</p>
+          </div>
+        </div>
+      ) : null}
     </main>
   );
 }

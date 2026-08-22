@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { Inject, Injectable } from "@nestjs/common";
 import { createHmac } from "node:crypto";
 import { RedisService } from "../../common/redis/redis.service.js";
 import { ApiError } from "../../common/errors/api-error.js";
@@ -35,7 +35,7 @@ export function loginAttemptKey(emailNormalized: string, secret = env().AUTH_LOG
 
 @Injectable()
 export class LoginAttemptLimiter {
-  constructor(private readonly redis: RedisService) {}
+  constructor(@Inject(RedisService) private readonly redis: RedisService) {}
 
   async consume(emailNormalized: string): Promise<LoginAttemptBudget> {
     try {

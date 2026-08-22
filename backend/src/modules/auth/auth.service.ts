@@ -131,8 +131,8 @@ function principalFor(sessionId: string, userId: string, orgId: string, role: Or
 @Injectable()
 export class AuthService {
   constructor(
-    private readonly database: Database,
-    private readonly loginAttempts: LoginAttemptLimiter,
+    @Inject(Database) private readonly database: Database,
+    @Inject(LoginAttemptLimiter) private readonly loginAttempts: LoginAttemptLimiter,
   ) {}
 
   async signup(input: SignupInput, meta: RequestMeta): Promise<AuthResult> {
