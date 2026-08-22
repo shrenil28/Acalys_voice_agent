@@ -71,7 +71,13 @@ async function switchOrganizationUi(page: Page, currentName: string, targetName:
   await page.getByRole("button", { name: currentName }).first().click();
   await page.getByRole("button", { name: "Switch organization" }).click();
   await page.getByRole("button", { name: new RegExp(targetName) }).click();
-  await expect(page.getByRole("button", { name: targetName }).first()).toBeVisible();
+  await expect
+    .poll(async () => {
+      const current = await sessionInfo(page);
+      return current.status === 200 ? current.body.organization.name : null;
+    })
+    .toBe(targetName);
+  await expect(page.locator(".sidebar-org-name").filter({ hasText: targetName })).toBeVisible();
 }
 
 async function sessionCookie(context: BrowserContext) {
