@@ -1,8 +1,8 @@
 process.env.NODE_ENV = "test";
 process.env.PORT = process.env.PORT ?? "4100";
 process.env.HOST = process.env.HOST ?? "127.0.0.1";
-process.env.DATABASE_URL = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL ?? "postgres://acalys:acalys@127.0.0.1:54329/acalys_test";
-process.env.REDIS_URL = process.env.REDIS_URL ?? "redis://127.0.0.1:63799";
+process.env.DATABASE_URL = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL ?? "postgres://acalys:acalys@127.0.0.1:5432/acalys_test";
+process.env.REDIS_URL = process.env.REDIS_URL ?? "redis://127.0.0.1:6379";
 process.env.DASHBOARD_ORIGIN = process.env.DASHBOARD_ORIGIN ?? "http://localhost:3000";
 process.env.SESSION_COOKIE_NAME = "acalys_session";
 process.env.SESSION_TTL_SECONDS = "3600";
