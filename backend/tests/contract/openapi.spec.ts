@@ -316,13 +316,13 @@ describe("phase-one OpenAPI contract", () => {
     expect(publicList?.parameters?.find((parameter: any) => parameter.name === "limit")?.schema?.maximum).toBe(1000);
 
     const dashboardParameterNames = dashboardList?.parameters?.map((parameter: any) => parameter.name);
-    for (const name of ["assistantIds", "phoneNumberIds", "statuses", "types", "customerPhone", "endedReasons", "startedAtGe", "durationMin", "costMax", "sortBy", "sortDir", "cursor", "limit"]) {
+    for (const name of ["assistantIds", "squadIds", "phoneNumberIds", "statuses", "types", "customerPhone", "endedReasons", "startedAtGe", "durationMin", "costMax", "sortBy", "sortDir", "cursor", "limit"]) {
       expect(dashboardParameterNames, name).toContain(name);
     }
     expect(dashboardList?.responses?.["200"]?.headers?.["X-Next-Cursor"]).toBeTruthy();
     expect(dashboardList?.responses?.["200"]?.headers?.["X-Total-Count"]).toBeTruthy();
     expect(dashboardList?.responses?.["429"]).toBeDefined();
-    expect(filterOptions?.parameters?.find((parameter: any) => parameter.name === "kind")?.schema?.enum).toEqual(["assistant", "phoneNumber", "endedReason"]);
+    expect(filterOptions?.parameters?.find((parameter: any) => parameter.name === "kind")?.schema?.enum).toEqual(["assistant", "squad", "phoneNumber", "endedReason"]);
     expect(filterOptions?.responses?.["429"]).toBeDefined();
     expect(dashboardDetail?.responses?.["200"]?.content?.["application/json"]?.schema?.$ref).toBe("#/components/schemas/DashboardCall");
     expect(dashboardDetail?.responses?.["429"]).toBeDefined();
