@@ -69,6 +69,7 @@ const e2e = "frontend/tests/e2e/auth-session.spec.ts";
 replaceOnce(e2e, `const BASE_URL = process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:3000";`, `const BASE_URL = process.env.PLAYWRIGHT_BASE_URL ?? "https://localhost:3443";`);
 let source = readFileSync(e2e, "utf8");
 source = source.replaceAll(`      baseURL: BASE_URL,\n      extraHTTPHeaders:`, `      baseURL: BASE_URL,\n      ignoreHTTPSErrors: true,\n      extraHTTPHeaders:`);
+source = source.replace(`  const context = await browser.newContext();`, `  const context = await browser.newContext({ ignoreHTTPSErrors: true });`);
 const leakAnchor = `    expect(cookie.httpOnly).toBe(true);\n    expect(await page.evaluate(() => document.cookie)).not.toContain(cookie.name);`;
 const leakReplacement = `${leakAnchor}\n    expect(readFileSync(BACKEND_LOG, "utf8")).not.toContain(cookie.value);`;
 if (!source.includes(leakReplacement)) {
