@@ -9,6 +9,7 @@ export type DashboardCall = {
   type: ApiCallType;
   status: ApiCallStatus;
   assistantId: string;
+  squadId?: string;
   assistantVersion?: string;
   resolvedAssistantVersionId?: string;
   resolvedAssistantVersion?: string;
@@ -31,6 +32,8 @@ export type DashboardCall = {
   updatedAt: string;
   assistantName: string;
   assistantDeleted: boolean;
+  squadName: string | null;
+  squadDeleted: boolean;
   phoneNumber: string | null;
   phoneNumberName: string | null;
   phoneNumberDeleted: boolean;
@@ -39,6 +42,7 @@ export type DashboardCall = {
 export type CallsListQuery = {
   id?: string;
   assistantIds?: string[];
+  squadIds?: string[];
   phoneNumberIds?: string[];
   statuses?: ApiCallStatus[];
   types?: ApiCallType[];
@@ -62,11 +66,15 @@ export type CallsListQuery = {
   limit?: number;
 };
 
-export type CallFilterOptionKind = "assistant" | "phoneNumber" | "endedReason";
+export type CallFilterOptionKind = "assistant" | "squad" | "phoneNumber" | "endedReason";
 export type CallFilterOption = { id: string; label: string; deleted?: boolean };
 
 function appendList(params: URLSearchParams, key: string, values: string[] | undefined): void {
   if (values?.length) params.set(key, values.join(","));
+}
+
+function normalizedList(values: string[] | undefined): string[] | undefined {
+  return values?.length ? [...new Set(values)].sort() : undefined;
 }
 
 export async function listDashboardCalls(
@@ -76,6 +84,7 @@ export async function listDashboardCalls(
   const params = new URLSearchParams();
   if (query.id) params.set("id", query.id);
   appendList(params, "assistantIds", query.assistantIds);
+  appendList(params, "squadIds", normalizedList(query.squadIds));
   appendList(params, "phoneNumberIds", query.phoneNumberIds);
   appendList(params, "statuses", query.statuses);
   appendList(params, "types", query.types);
