@@ -1,0 +1,91 @@
+export type ConfigCardSection = "transcriber" | "model" | "voice";
+
+export type TranscriberProvider = "deepgram" | "assembly-ai" | "whisper" | "gladia" | "speechmatics";
+
+export type TranscriberConfig = {
+  provider: TranscriberProvider;
+  model: string;
+  language: string;
+};
+
+export type ModelProvider = "openai" | "anthropic" | "groq" | "together" | "anyscale" | "custom-llm";
+
+export type ModelConfig = {
+  provider: ModelProvider;
+  model: string;
+  temperature: number;
+  maxTokens?: number;
+  systemPrompt: string;
+  firstMessage: string;
+  firstMessageMode: "assistant-speaks-first" | "user-speaks-first" | "assistant-speaks-first-with-model-generated-message";
+};
+
+export type VoiceProvider = "acalys" | "vapi" | "elevenlabs" | "playht" | "azure" | "cartesia" | "deepgram" | "openai" | "rime" | "lmnt";
+
+export type VoiceConfig = {
+  provider: VoiceProvider;
+  voiceId: string;
+  name: string;
+  model?: string;
+  speed?: number;
+  stability?: number;
+  similarityBoost?: number;
+};
+
+export type ToolType = "endCall" | "transferCall" | "dtmf" | "function" | "ghl" | "make";
+
+export type ToolConfig = {
+  id: string;
+  type: ToolType;
+  name: string;
+  description: string;
+  enabled: boolean;
+  functionName?: string;
+  destNumber?: string;
+  parameters?: Record<string, unknown>;
+};
+
+export type AnalysisConfig = {
+  structuredDataSchema: string;
+  summaryPrompt: string;
+  successEvaluationPrompt: string;
+  successEvaluationRubric: "NumericScore" | "Checklist" | "Descriptive";
+};
+
+export type AdvancedConfig = {
+  silenceTimeoutSeconds: number;
+  maxDurationSeconds: number;
+  backgroundSound: "off" | "office" | "cafe" | "rain";
+  recordingEnabled: boolean;
+  privacyMode: boolean;
+  serverUrl: string;
+  serverUrlSecret: string;
+};
+
+export type AssistantCallLog = {
+  id: string;
+  assistantId: string;
+  timestamp: string;
+  duration: string;
+  cost: string;
+  status: "ended" | "in-progress" | "failed";
+  endedReason: string;
+  transcript: { role: "user" | "assistant" | "system"; content: string; time: string }[];
+};
+
+export type AcalysAssistant = {
+  id: string;
+  name: string;
+  version: string;
+  orgId: string;
+  folderId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  transcriber: TranscriberConfig;
+  model: ModelConfig;
+  voice: VoiceConfig;
+  tools: ToolConfig[];
+  analysis: AnalysisConfig;
+  advanced: AdvancedConfig;
+  files: { id: string; name: string; size: string }[];
+};

@@ -1,0 +1,52 @@
+import type { calls } from "../../common/db/schema.js";
+import type { CallEntity, DashboardCallEntity, SubscriptionLimits } from "./call.types.js";
+
+type CallRow = typeof calls.$inferSelect;
+
+export function serializeCall(row: CallRow, subscriptionLimits?: SubscriptionLimits): CallEntity {
+  const customer = row.customer as CallEntity["customer"] | null;
+  return {
+    id: row.id,
+    orgId: row.orgId,
+    type: row.type,
+    status: row.status,
+    assistantId: row.assistantId,
+    ...(row.assistantVersionRequested ? { assistantVersion: row.assistantVersionRequested } : {}),
+    ...(row.resolvedAssistantVersionId ? { resolvedAssistantVersionId: row.resolvedAssistantVersionId } : {}),
+    ...(row.resolvedAssistantVersionLabel ? { resolvedAssistantVersion: row.resolvedAssistantVersionLabel } : {}),
+    ...(row.phoneNumberId ? { phoneNumberId: row.phoneNumberId } : {}),
+    ...(customer ? { customer } : {}),
+    assistantOverrides: row.assistantOverrides,
+    ...(row.scheduleEarliestAt ? {
+      schedulePlan: {
+        earliestAt: row.scheduleEarliestAt.toISOString(),
+        ...(row.scheduleLatestAt ? { latestAt: row.scheduleLatestAt.toISOString() } : {}),
+      },
+    } : {}),
+    cost: row.costMicros / 1_000_000,
+    duration: row.durationMs === null ? null : row.durationMs / 1000,
+    ...(row.endedReason ? { endedReason: row.endedReason } : {}),
+    startedAt: row.startedAt?.toISOString() ?? null,
+    endedAt: row.endedAt?.toISOString() ?? null,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+    ...(subscriptionLimits ? { subscriptionLimits } : {}),
+  };
+}
+
+export function serializeDashboardCall(row: CallRow, metadata: {
+  assistantName: string;
+  assistantDeletedAt: Date | null;
+  phoneNumber: string | null;
+  phoneNumberName: string | null;
+  phoneNumberDeletedAt: Date | null;
+}): DashboardCallEntity {
+  return {
+    ...serializeCall(row),
+    assistantName: metadata.assistantName,
+    assistantDeleted: metadata.assistantDeletedAt !== null,
+    phoneNumber: metadata.phoneNumber,
+    phoneNumberName: metadata.phoneNumberName,
+    phoneNumberDeleted: metadata.phoneNumberDeletedAt !== null,
+  };
+}

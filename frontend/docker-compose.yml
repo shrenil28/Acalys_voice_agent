@@ -1,0 +1,31 @@
+# Local dashboard development only. Production deployment configuration lives at the platform level.
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    image: acalys/web:dev
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    environment:
+      NODE_ENV: development
+      NEXT_TELEMETRY_DISABLED: "1"
+      ACALYS_DASHBOARD_INTERNAL_URL: "${ACALYS_DASHBOARD_INTERNAL_URL:-http://host.docker.internal:4100}"
+      ACALYS_SESSION_COOKIE_NAME: "${ACALYS_SESSION_COOKIE_NAME:-acalys_session}"
+      NEXT_PUBLIC_ACALYS_DASHBOARD_API_URL: "/api/acalys"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - .:/app
+      - web_node_modules:/app/node_modules
+      - web_next:/app/.next
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  web_node_modules:
+  web_next:

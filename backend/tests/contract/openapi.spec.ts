@@ -1,0 +1,322 @@
+import { describe, expect, it } from "vitest";
+import { PHASE1_OPENAPI } from "../../src/openapi/phase1-openapi.js";
+
+const REQUIRED_PATHS = [
+  "/livez",
+  "/readyz",
+  "/dashboard/v1/auth/signup",
+  "/dashboard/v1/auth/login",
+  "/dashboard/v1/auth/logout",
+  "/dashboard/v1/auth/logout-all",
+  "/dashboard/v1/auth/session",
+  "/dashboard/v1/auth/sessions",
+  "/dashboard/v1/auth/sessions/{sessionId}",
+  "/dashboard/v1/auth/switch-organization",
+  "/dashboard/v1/api-keys",
+  "/dashboard/v1/api-keys/{id}",
+  "/dashboard/v1/credentials",
+  "/dashboard/v1/credentials/{id}",
+  "/dashboard/v1/catalog/providers",
+  "/dashboard/v1/tools",
+  "/dashboard/v1/tools/{id}",
+  "/dashboard/v1/tools/{id}/publish",
+  "/dashboard/v1/tools/{toolId}/versions",
+  "/dashboard/v1/tools/{toolId}/versions/{versionId}",
+  "/dashboard/v1/tools/{toolId}/versions/{versionId}/restore",
+  "/dashboard/v1/assistant-folders",
+  "/dashboard/v1/assistant-folders/order",
+  "/dashboard/v1/assistant-folders/{id}",
+  "/dashboard/v1/assistants",
+  "/dashboard/v1/assistants/{id}",
+  "/dashboard/v1/assistants/{id}/model",
+  "/dashboard/v1/assistants/{id}/voice",
+  "/dashboard/v1/assistants/{id}/transcriber",
+  "/dashboard/v1/assistants/{id}/analysis",
+  "/dashboard/v1/assistants/{id}/advanced",
+  "/dashboard/v1/assistants/{id}/advanced/server-url-secret",
+  "/dashboard/v1/assistants/{id}/duplicate",
+  "/dashboard/v1/assistants/{id}/move",
+  "/dashboard/v1/assistants/{id}/publish",
+  "/dashboard/v1/assistants/{id}/draft",
+  "/dashboard/v1/assistants/{assistantId}/tool-bindings",
+  "/dashboard/v1/assistants/{assistantId}/versions",
+  "/dashboard/v1/assistants/{assistantId}/versions/{versionId}",
+  "/dashboard/v1/assistants/{assistantId}/versions/{versionId}/publish",
+  "/dashboard/v1/assistants/{assistantId}/versions/{versionId}/restore",
+  "/assistant",
+  "/assistant/{id}",
+  "/call",
+  "/call/{id}",
+  "/dashboard/v1/calls",
+  "/dashboard/v1/calls/{id}",
+] as const;
+
+describe("phase-one OpenAPI contract", () => {
+  it("documents every exposed phase-one route", () => {
+    for (const path of REQUIRED_PATHS) expect(PHASE1_OPENAPI.paths?.[path], path).toBeDefined();
+  });
+
+  it("documents session rotation, idle expiry and account-level revocation without exposing tokens", () => {
+    const session = PHASE1_OPENAPI.components?.schemas?.SessionInfo as any;
+    const identity = PHASE1_OPENAPI.components?.schemas?.SessionIdentity as any;
+    const authResponse = PHASE1_OPENAPI.components?.schemas?.AuthResponse as any;
+    const switchOp = PHASE1_OPENAPI.paths?.["/dashboard/v1/auth/switch-organization"]?.post as any;
+    const revokeOp = PHASE1_OPENAPI.paths?.["/dashboard/v1/auth/sessions/{sessionId}"]?.delete as any;
+    expect(session?.required).toEqual(expect.arrayContaining(["permissions", "organizations", "session"]));
+    expect(identity?.required).toEqual(["id", "expiresAt", "idleExpiresAt"]);
+    expect(authResponse?.$ref).toBe("#/components/schemas/SessionInfo");
+    expect(session?.properties?.sessionToken).toBeUndefined();
+    expect(switchOp?.description).toContain("revoked and a new token is issued atomically");
+    expect(revokeOp?.security).toEqual([{ DashboardSession: [] }]);
+  });
+
+  it("documents retryable authentication throttling without changing the generic error envelope", () => {
+    const error = PHASE1_OPENAPI.components?.schemas?.ApiError as any;
+    const login = PHASE1_OPENAPI.paths?.["/dashboard/v1/auth/login"]?.post as any;
+    expect(error?.properties?.error?.properties?.retryable?.type).toBe("boolean");
+    expect(login?.responses?.["429"]?.headers?.["Retry-After"]?.schema).toMatchObject({ type: "integer", minimum: 1 });
+    expect(login?.responses?.["503"]).toBeDefined();
+    expect(login?.description).toContain("Invalid-account and invalid-password responses are intentionally indistinguishable");
+
+    const revoke = PHASE1_OPENAPI.paths?.["/dashboard/v1/auth/sessions/{sessionId}"]?.delete as any;
+    const switchOrganization = PHASE1_OPENAPI.paths?.["/dashboard/v1/auth/switch-organization"]?.post as any;
+    expect(revoke?.responses?.["401"]).toBeDefined();
+    expect(switchOrganization?.responses?.["401"]).toBeDefined();
+    expect(switchOrganization?.responses?.["422"]).toBeDefined();
+  });
+
+  it("keeps browser-session and public API-key security schemes separate", () => {
+    expect(PHASE1_OPENAPI.components?.securitySchemes?.DashboardSession).toMatchObject({
+      type: "apiKey",
+      in: "cookie",
+    });
+    expect(PHASE1_OPENAPI.components?.securitySchemes?.ApiKeyBearer).toMatchObject({
+      type: "http",
+      scheme: "bearer",
+    });
+    expect(PHASE1_OPENAPI.paths?.["/dashboard/v1/assistants"]?.get?.security).toEqual([{ DashboardSession: [] }]);
+    expect(PHASE1_OPENAPI.paths?.["/assistant"]?.get?.security).toEqual([{ ApiKeyBearer: [] }]);
+  });
+
+  it("never documents serverUrlSecret as readable output", () => {
+    const assistant = PHASE1_OPENAPI.components?.schemas?.Assistant as any;
+    const advanced = PHASE1_OPENAPI.components?.schemas?.AdvancedConfig as any;
+    const patch = PHASE1_OPENAPI.components?.schemas?.AdvancedConfigPatch as any;
+    expect(assistant).toBeDefined();
+    expect(advanced?.properties?.serverUrlSecret?.readOnly).toBe(true);
+    expect(advanced?.properties?.serverUrlSecret?.example ?? "").toBe("");
+    expect(patch?.properties?.serverUrlSecret?.writeOnly).toBe(true);
+  });
+
+
+  it("never documents custom credential clientSecret as readable output", () => {
+    const credential = PHASE1_OPENAPI.components?.schemas?.Credential as any;
+    const create = PHASE1_OPENAPI.components?.schemas?.CreateCredentialRequest as any;
+    expect(credential?.properties?.clientSecret).toBeUndefined();
+    expect(create?.properties?.clientSecret?.writeOnly).toBe(true);
+  });
+
+  it("documents optimistic concurrency when clearing a stored server secret", () => {
+    const operation = PHASE1_OPENAPI.paths?.["/dashboard/v1/assistants/{id}/advanced/server-url-secret"]?.delete;
+    const refs = (operation?.parameters ?? []).map((parameter: any) => parameter.$ref);
+    expect(refs).toContain("#/components/parameters/IfMatch");
+  });
+
+  it("documents per-user Assistant publish/restore isolation rather than a shared mutable draft", () => {
+    const publish = PHASE1_OPENAPI.paths?.["/dashboard/v1/assistants/{id}/publish"]?.post as any;
+    const discard = PHASE1_OPENAPI.paths?.["/dashboard/v1/assistants/{id}/draft"]?.delete as any;
+    const capture = PHASE1_OPENAPI.paths?.["/dashboard/v1/assistants/{assistantId}/versions"]?.post as any;
+    const publishCheckpoint = PHASE1_OPENAPI.paths?.["/dashboard/v1/assistants/{assistantId}/versions/{versionId}/publish"]?.post as any;
+    const restore = PHASE1_OPENAPI.paths?.["/dashboard/v1/assistants/{assistantId}/versions/{versionId}/restore"]?.post as any;
+    expect(publish?.summary).toContain("caller's per-user Assistant draft");
+    expect(publish?.description).toContain("Other users' drafts remain isolated");
+    expect(publish?.requestBody?.content?.["application/json"]?.schema?.$ref).toBe("#/components/schemas/PublishAssistantDraftRequest");
+    expect(discard?.description).toContain("every teammate draft remain untouched");
+    expect(discard?.parameters?.map((parameter: any) => parameter.$ref)).toContain("#/components/parameters/IfMatch");
+    expect(capture?.description).toContain("Other users' drafts are never visible or captured");
+    expect(publishCheckpoint?.description).toContain("shared/public Assistant configuration");
+    expect(publishCheckpoint?.description).toContain("Per-user drafts are preserved");
+    expect(restore?.description).toContain("preserves every other editor's draft");
+    expect(restore?.description).toContain("encrypted server secret");
+  });
+
+  it("documents normal Publish review preconditions separately from intentional Quick Publish", () => {
+    const publish = PHASE1_OPENAPI.paths?.["/dashboard/v1/assistants/{id}/publish"]?.post as any;
+    const review = PHASE1_OPENAPI.paths?.["/dashboard/v1/assistants/{id}/draft/diff"]?.get as any;
+    const publishInput = PHASE1_OPENAPI.components?.schemas?.PublishAssistantDraftRequest as any;
+    const draftDiff = PHASE1_OPENAPI.components?.schemas?.AssistantDraftDiff as any;
+    expect(publishInput?.additionalProperties).toBe(false);
+    expect(publishInput?.required).toBeUndefined();
+    expect(publishInput?.properties?.name?.maxLength).toBe(120);
+    expect(publishInput?.properties?.description?.maxLength).toBe(4000);
+    expect(publishInput?.properties?.reviewToken?.maxLength).toBe(1024);
+    expect(publishInput?.properties?.reviewToken?.description).toContain("Quick Publish");
+    expect(review?.responses?.["200"]?.content?.["application/json"]?.schema?.$ref).toBe("#/components/schemas/AssistantDraftDiff");
+    expect(review?.responses?.["200"]?.headers?.ETag).toBeDefined();
+    expect(review?.responses?.["200"]?.headers?.["Cache-Control"]?.schema?.example).toBe("private, no-store");
+    expect(draftDiff?.required).toEqual(expect.arrayContaining(["baseVersion", "effectiveRevision", "hasDraft", "reviewToken", "changes", "warnings"]));
+    expect(draftDiff?.properties?.baseVersion?.anyOf).toEqual(expect.arrayContaining([expect.objectContaining({ type: "null" })]));
+    expect(review?.description).toContain("pending server-secret intent");
+    expect(publish?.description).toContain("exact reviewed draft/current-version baseline");
+    expect(publish?.responses?.["412"]?.description).toContain("review became stale");
+  });
+
+  it("documents Vapi-style Assistant View Changes and JSON Export as secret-free version-history operations", () => {
+    const diff = PHASE1_OPENAPI.paths?.["/dashboard/v1/assistants/{assistantId}/versions/{versionId}/diff"]?.get as any;
+    const exported = PHASE1_OPENAPI.paths?.["/dashboard/v1/assistants/{assistantId}/versions/{versionId}/export"]?.get as any;
+    const change = PHASE1_OPENAPI.components?.schemas?.AssistantVersionChange as any;
+    expect(diff?.summary).toContain("preceding version");
+    expect(diff?.responses?.["409"]).toBeDefined();
+    expect(diff?.responses?.["200"]?.content?.["application/json"]?.schema?.$ref).toBe("#/components/schemas/AssistantVersionDiff");
+    expect(change?.properties?.path?.description).toContain("RFC 6901");
+    expect(exported?.description).toContain("secret-free");
+    expect(exported?.responses?.["200"]?.content?.["application/json"]?.schema?.$ref).toBe("#/components/schemas/AssistantVersionSnapshot");
+    expect(exported?.responses?.["200"]?.headers?.["Cache-Control"]?.schema?.example).toBe("private, no-store");
+  });
+
+  it("documents Redis as part of readiness", () => {
+    expect((PHASE1_OPENAPI.paths?.["/readyz"]?.get?.responses?.["200"] as any)?.description).toContain("Redis");
+  });
+
+  it("documents Tools as draft-edit then explicit-publish, with backend-owned fields excluded from PATCH", () => {
+    const patch = PHASE1_OPENAPI.components?.schemas?.PatchToolRequest as any;
+    const create = PHASE1_OPENAPI.components?.schemas?.CreateToolRequest as any;
+    const tool = PHASE1_OPENAPI.components?.schemas?.Tool as any;
+    expect(create?.additionalProperties).toBe(false);
+    expect(create?.required).toEqual(["name", "apiType"]);
+    expect(patch?.additionalProperties).toBe(false);
+    expect(patch?.minProperties).toBe(1);
+    for (const serverOwned of ["id", "apiType", "version", "draft", "createdAt"]) {
+      expect(patch?.properties?.[serverOwned], serverOwned).toBeUndefined();
+    }
+    expect(tool?.properties?.fn?.$ref).toBe("#/components/schemas/ToolFunctionConfig");
+    expect(PHASE1_OPENAPI.paths?.["/dashboard/v1/tools/{id}/publish"]?.post).toBeDefined();
+  });
+
+  it("documents tool header plaintext only at the authorized API boundary and credential ids rather than credential secrets", () => {
+    const header = PHASE1_OPENAPI.components?.schemas?.ToolHttpHeader as any;
+    const fn = PHASE1_OPENAPI.components?.schemas?.ToolFunctionConfig as any;
+    expect(header?.properties?.value).toBeDefined();
+    expect(header?.description).toContain("encrypted at rest");
+    expect(fn?.properties?.credential?.description).toContain("Never a secret");
+  });
+
+  it("documents tool versions as immutable secret-free snapshots with restore-to-draft semantics", () => {
+    const snapshot = PHASE1_OPENAPI.components?.schemas?.ToolVersionSnapshot as any;
+    const headerSnapshot = PHASE1_OPENAPI.components?.schemas?.ToolVersionHeaderSnapshot as any;
+    const versionFn = PHASE1_OPENAPI.components?.schemas?.ToolVersionFunctionConfig as any;
+    const restore = PHASE1_OPENAPI.paths?.["/dashboard/v1/tools/{toolId}/versions/{versionId}/restore"]?.post as any;
+    const publish = PHASE1_OPENAPI.paths?.["/dashboard/v1/tools/{id}/publish"]?.post as any;
+    expect(snapshot?.properties?.headers?.items?.$ref).toBe("#/components/schemas/ToolVersionHeaderSnapshot");
+    expect(headerSnapshot?.properties?.value).toBeUndefined();
+    expect(headerSnapshot?.properties?.encryptedValueHash?.readOnly).toBe(true);
+    expect(versionFn?.properties?.credential?.enum).toEqual(["none"]);
+    expect(versionFn?.properties?.headers?.maxItems).toBe(0);
+    expect(restore?.description).toContain("does not change the current published version");
+    expect(publish?.requestBody?.content?.["application/json"]?.schema?.$ref).toBe("#/components/schemas/PublishToolVersionRequest");
+  });
+
+  it("documents credential deletion conflicts when an active tool still references the secret", () => {
+    expect(PHASE1_OPENAPI.paths?.["/dashboard/v1/credentials/{id}"]?.delete?.responses?.["409"]).toBeDefined();
+  });
+
+  it("documents Vapi-style reusable Tool pinning and Assistant snapshot v2 semantics", () => {
+    const path = PHASE1_OPENAPI.paths?.["/dashboard/v1/assistants/{assistantId}/tool-bindings"] as any;
+    const binding = PHASE1_OPENAPI.components?.schemas?.AssistantToolBinding as any;
+    const input = PHASE1_OPENAPI.components?.schemas?.AssistantToolBindingInput as any;
+    const snapshot = PHASE1_OPENAPI.components?.schemas?.AssistantVersionSnapshot as any;
+    const snapshotV2 = PHASE1_OPENAPI.components?.schemas?.AssistantVersionSnapshotV2 as any;
+
+    expect(path?.get?.description).toContain("Latest");
+    expect(path?.put?.description).toContain("does not affect live calls until the Assistant is published");
+    expect(path?.put?.parameters?.map((parameter: any) => parameter.$ref)).toContain("#/components/parameters/IfMatch");
+    expect(input?.properties?.versionMode?.enum).toEqual(["latest", "pinned"]);
+    expect(binding?.required).toContain("resolvedVersionId");
+    expect(snapshot?.oneOf).toEqual([
+      { $ref: "#/components/schemas/AssistantVersionSnapshotV1" },
+      { $ref: "#/components/schemas/AssistantVersionSnapshotV2" },
+    ]);
+    expect(snapshotV2?.allOf?.[1]?.properties?.reusableTools?.items?.$ref).toBe("#/components/schemas/AssistantReusableToolSnapshot");
+  });
+
+  it("documents Vapi-compatible public Assistant reusable Tool references without leaking dashboard storage fields", () => {
+    const publicAssistant = PHASE1_OPENAPI.components?.schemas?.PublicAssistant as any;
+    const publicModel = PHASE1_OPENAPI.components?.schemas?.PublicModelConfig as any;
+    const publicModelPatch = PHASE1_OPENAPI.components?.schemas?.PublicModelConfigPatch as any;
+    const toolRef = PHASE1_OPENAPI.components?.schemas?.PublicAssistantToolRef as any;
+    const create = PHASE1_OPENAPI.paths?.["/assistant"]?.post as any;
+    const patch = PHASE1_OPENAPI.paths?.["/assistant/{id}"]?.patch as any;
+
+    expect(publicAssistant?.properties?.model?.$ref).toBe("#/components/schemas/PublicModelConfig");
+    expect(publicAssistant?.required).toContain("latestVersion");
+    expect(publicAssistant?.properties?.latestVersion).toMatchObject({ type: "string", nullable: true, readOnly: true });
+    expect(publicModel?.properties?.toolIds).toBeDefined();
+    expect(publicModel?.properties?.toolRefs?.items?.$ref).toBe("#/components/schemas/PublicAssistantToolRef");
+    expect(publicModelPatch?.properties?.toolIds).toBeDefined();
+    expect(publicModelPatch?.properties?.toolRefs).toBeDefined();
+    expect(toolRef?.required).toEqual(["toolId"]);
+    expect(toolRef?.properties?.version?.description).toContain("Omit to follow Latest");
+    expect(create?.requestBody?.content?.["application/json"]?.schema?.$ref).toBe("#/components/schemas/PublicCreateAssistantRequest");
+    expect(create?.responses?.["201"]?.content?.["application/json"]?.schema?.$ref).toBe("#/components/schemas/PublicAssistant");
+    expect(patch?.requestBody?.content?.["application/json"]?.schema?.$ref).toBe("#/components/schemas/PublicPatchAssistantRequest");
+    expect(patch?.description).toContain("Omitting both preserves");
+
+    const dashboardAssistant = PHASE1_OPENAPI.components?.schemas?.Assistant as any;
+    const dashboardModel = PHASE1_OPENAPI.components?.schemas?.ModelConfig as any;
+    expect(dashboardAssistant?.properties?.model?.$ref).toBe("#/components/schemas/ModelConfig");
+    expect(dashboardModel?.properties?.toolRefs).toBeUndefined();
+  });
+
+  it("documents the durable Call creation/versioning and public-vs-dashboard query contract", () => {
+    const create = PHASE1_OPENAPI.paths?.["/call"]?.post as any;
+    const publicList = PHASE1_OPENAPI.paths?.["/call"]?.get as any;
+    const dashboardList = PHASE1_OPENAPI.paths?.["/dashboard/v1/calls"]?.get as any;
+    const filterOptions = PHASE1_OPENAPI.paths?.["/dashboard/v1/logs/calls/filter-options"]?.get as any;
+    const dashboardDetail = PHASE1_OPENAPI.paths?.["/dashboard/v1/calls/{id}"]?.get as any;
+    const request = PHASE1_OPENAPI.components?.schemas?.CreateCallRequest as any;
+    const call = PHASE1_OPENAPI.components?.schemas?.Call as any;
+    const dashboardCall = PHASE1_OPENAPI.components?.schemas?.DashboardCall as any;
+
+    expect(create?.security).toEqual([{ ApiKeyBearer: [] }]);
+    expect(create?.parameters?.map((parameter: any) => parameter.$ref)).toContain("#/components/parameters/IdempotencyKey");
+    expect(create?.description).toContain("assistantVersion");
+    expect(create?.description).toContain("execution eligibility");
+    expect(create?.responses?.["409"]).toBeDefined();
+    expect(create?.responses?.["429"]).toBeDefined();
+    expect(request?.description).toContain("Exactly one Call target");
+
+    const publicParameterNames = publicList?.parameters?.map((parameter: any) => parameter.name);
+    expect(publicList?.description).toContain("Assistant allowlists");
+    expect(publicParameterNames).toContain("createdAtGe");
+    expect(publicParameterNames).toContain("updatedAtLe");
+    expect(publicParameterNames).not.toContain("cursor");
+    expect(publicParameterNames).not.toContain("statuses");
+    expect(publicParameterNames).not.toContain("sortBy");
+    expect(publicList?.responses?.["200"]?.headers).toBeUndefined();
+    expect(publicList?.responses?.["429"]).toBeDefined();
+    expect(publicList?.parameters?.find((parameter: any) => parameter.name === "limit")?.schema?.maximum).toBe(1000);
+
+    const dashboardParameterNames = dashboardList?.parameters?.map((parameter: any) => parameter.name);
+    for (const name of ["assistantIds", "phoneNumberIds", "statuses", "types", "customerPhone", "endedReasons", "startedAtGe", "durationMin", "costMax", "sortBy", "sortDir", "cursor", "limit"]) {
+      expect(dashboardParameterNames, name).toContain(name);
+    }
+    expect(dashboardList?.responses?.["200"]?.headers?.["X-Next-Cursor"]).toBeTruthy();
+    expect(dashboardList?.responses?.["200"]?.headers?.["X-Total-Count"]).toBeTruthy();
+    expect(dashboardList?.responses?.["429"]).toBeDefined();
+    expect(filterOptions?.parameters?.find((parameter: any) => parameter.name === "kind")?.schema?.enum).toEqual(["assistant", "phoneNumber", "endedReason"]);
+    expect(filterOptions?.responses?.["429"]).toBeDefined();
+    expect(dashboardDetail?.responses?.["200"]?.content?.["application/json"]?.schema?.$ref).toBe("#/components/schemas/DashboardCall");
+    expect(dashboardDetail?.responses?.["429"]).toBeDefined();
+
+    expect(request?.properties?.assistantVersion?.pattern).toBe("^v[1-9][0-9]*$");
+    expect(request?.properties?.transport?.properties?.type?.const).toBe("web");
+    expect(call?.properties?.status?.enum).toEqual(["scheduled", "queued", "ringing", "in-progress", "forwarding", "ended"]);
+    expect(call?.properties?.type?.enum).toEqual(["webCall", "outboundPhoneCall", "inboundPhoneCall"]);
+    expect(call?.required).toContain("startedAt");
+    expect(call?.properties?.startedAt?.type).toEqual(["string", "null"]);
+    expect(call?.properties?.duration?.type).toEqual(["number", "null"]);
+    expect(call?.properties?.subscriptionLimits?.$ref).toBe("#/components/schemas/SubscriptionLimits");
+    expect(dashboardCall?.allOf?.[1]?.additionalProperties).toBeUndefined();
+  });
+
+});

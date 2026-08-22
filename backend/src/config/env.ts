@@ -1,0 +1,91 @@
+import { z } from "zod";
+
+const EnvSchema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  PORT: z.coerce.number().int().min(1).max(65535).default(4100),
+  HOST: z.string().default("0.0.0.0"),
+  DATABASE_URL: z.string().min(1),
+  REDIS_URL: z.string().min(1).default("redis://localhost:6379"),
+  DASHBOARD_ORIGIN: z.string().url(),
+  DASHBOARD_GATEWAY_SHARED_SECRET: z.string().default(""),
+  SESSION_COOKIE_NAME: z.string().min(1).default("__Host-acalys_session"),
+  SESSION_TTL_SECONDS: z.coerce.number().int().min(300).max(60 * 60 * 24 * 365).default(60 * 60 * 24 * 30),
+  SESSION_IDLE_TTL_SECONDS: z.coerce.number().int().min(300).max(60 * 60 * 24 * 90).default(60 * 60 * 24 * 7),
+  SESSION_TOUCH_INTERVAL_SECONDS: z.coerce.number().int().min(30).max(60 * 60).default(300),
+  SESSION_MAX_ACTIVE_PER_USER: z.coerce.number().int().min(1).max(100).default(20),
+  SESSION_REAPER_INTERVAL_SECONDS: z.coerce.number().int().min(30).max(86_400).default(300),
+  SESSION_REVOKED_RETENTION_DAYS: z.coerce.number().int().min(7).max(3650).default(90),
+  AUTH_LOGIN_FAILURE_LIMIT: z.coerce.number().int().min(5).max(1000).default(20),
+  AUTH_LOGIN_FAILURE_WINDOW_SECONDS: z.coerce.number().int().min(60).max(86_400).default(600),
+  AUTH_LOGIN_THROTTLE_KEY_SECRET: z.string().default(""),
+  CREDENTIAL_MASTER_KEY_BASE64: z.string().min(1),
+  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(8).default(0),
+  LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
+}).superRefine((value, ctx) => {
+  if (value.SESSION_IDLE_TTL_SECONDS > value.SESSION_TTL_SECONDS) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["SESSION_IDLE_TTL_SECONDS"],
+      message: "Session idle lifetime cannot exceed the absolute session lifetime.",
+    });
+  }
+  if (value.SESSION_TOUCH_INTERVAL_SECONDS * 2 > value.SESSION_IDLE_TTL_SECONDS) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["SESSION_TOUCH_INTERVAL_SECONDS"],
+      message: "Session touch interval must be at most half of the idle lifetime.",
+    });
+  }
+  if (value.NODE_ENV !== "production") return;
+  if (!value.SESSION_COOKIE_NAME.startsWith("__Host-")) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["SESSION_COOKIE_NAME"],
+      message: "Production session cookies must use the __Host- prefix.",
+    });
+  }
+  if (value.DASHBOARD_GATEWAY_SHARED_SECRET.length < 32) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["DASHBOARD_GATEWAY_SHARED_SECRET"],
+      message: "Production dashboard gateway shared secret must be at least 32 characters.",
+    });
+  }
+  if (value.AUTH_LOGIN_THROTTLE_KEY_SECRET.length < 32) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["AUTH_LOGIN_THROTTLE_KEY_SECRET"],
+      message: "Production login-throttle key secret must be at least 32 characters.",
+    });
+  }
+  if (!value.DASHBOARD_ORIGIN.startsWith("https://")) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["DASHBOARD_ORIGIN"],
+      message: "Production dashboard origin must use HTTPS.",
+    });
+  }
+});
+
+export type AppEnv = z.infer<typeof EnvSchema>;
+
+let cached: AppEnv | undefined;
+
+export function env(): AppEnv {
+  if (cached) return cached;
+  const parsed = EnvSchema.safeParse(process.env);
+  if (!parsed.success) {
+    const message = parsed.error.issues
+      .map((issue) => `${issue.path.join(".") || "environment"}: ${issue.message}`)
+      .join("\n");
+    throw new Error(`Invalid environment configuration:\n${message}`);
+  }
+
+  const key = Buffer.from(parsed.data.CREDENTIAL_MASTER_KEY_BASE64, "base64");
+  if (key.length !== 32) {
+    throw new Error("CREDENTIAL_MASTER_KEY_BASE64 must decode to exactly 32 bytes");
+  }
+
+  cached = parsed.data;
+  return cached;
+}

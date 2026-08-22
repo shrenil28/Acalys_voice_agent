@@ -1,0 +1,123 @@
+"use client";
+
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
+import { AcalysApiError } from "@/lib/api/client";
+import { authApi, type LoginInput, type SessionInfo, type SignupInput } from "@/lib/api/auth";
+
+export type AuthStatus = "loading" | "authenticated" | "unauthenticated" | "unavailable";
+
+type AuthContextValue = {
+  status: AuthStatus;
+  session: SessionInfo | null;
+  error: string | null;
+  refresh: () => Promise<void>;
+  login: (input: LoginInput) => Promise<SessionInfo>;
+  signup: (input: SignupInput) => Promise<SessionInfo>;
+  logout: () => Promise<void>;
+  logoutAll: () => Promise<number>;
+  switchOrganization: (organizationId: string) => Promise<SessionInfo>;
+};
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+function classify(error: unknown): { status: AuthStatus; message: string | null } {
+  if (error instanceof AcalysApiError && error.status === 401) {
+    return { status: "unauthenticated", message: null };
+  }
+  return {
+    status: "unavailable",
+    message: error instanceof Error ? error.message : "The Acalys control plane is unavailable.",
+  };
+}
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [status, setStatus] = useState<AuthStatus>("loading");
+  const [session, setSession] = useState<SessionInfo | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    setStatus((current) => (current === "authenticated" ? current : "loading"));
+    try {
+      const next = await authApi.session();
+      setSession(next);
+      setError(null);
+      setStatus("authenticated");
+    } catch (cause) {
+      const next = classify(cause);
+      setSession(null);
+      setError(next.message);
+      setStatus(next.status);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  useEffect(() => {
+    const invalidate = () => {
+      setSession(null);
+      setError(null);
+      setStatus("unauthenticated");
+    };
+    window.addEventListener("acalys:session-invalidated", invalidate);
+    return () => window.removeEventListener("acalys:session-invalidated", invalidate);
+  }, []);
+
+  const value = useMemo<AuthContextValue>(() => ({
+    status,
+    session,
+    error,
+    refresh,
+    login: async (input) => {
+      const next = await authApi.login(input);
+      setSession(next);
+      setError(null);
+      setStatus("authenticated");
+      return next;
+    },
+    signup: async (input) => {
+      const next = await authApi.signup(input);
+      setSession(next);
+      setError(null);
+      setStatus("authenticated");
+      return next;
+    },
+    logout: async () => {
+      await authApi.logout();
+      setSession(null);
+      setError(null);
+      setStatus("unauthenticated");
+    },
+    logoutAll: async () => {
+      const result = await authApi.logoutAll();
+      setSession(null);
+      setError(null);
+      setStatus("unauthenticated");
+      return result.revokedCount;
+    },
+    switchOrganization: async (organizationId) => {
+      const next = await authApi.switchOrganization(organizationId);
+      setSession(next);
+      setError(null);
+      setStatus("authenticated");
+      return next;
+    },
+  }), [error, refresh, session, status]);
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
+
+export function useAuth(): AuthContextValue {
+  const value = useContext(AuthContext);
+  if (!value) throw new Error("useAuth must be used within AuthProvider");
+  return value;
+}

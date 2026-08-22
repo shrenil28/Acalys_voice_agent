@@ -1,0 +1,51 @@
+import type {
+  AdvancedConfigStored,
+  AnalysisConfig,
+  ModelConfig,
+  TranscriberConfig,
+  VoiceConfig,
+} from "../../common/db/schema.js";
+
+export const DEFAULT_TRANSCRIBER: TranscriberConfig = {
+  provider: "deepgram",
+  model: "Nova 3",
+  language: "en-US",
+};
+
+export const DEFAULT_MODEL: ModelConfig = {
+  provider: "openai",
+  model: "gpt-4o",
+  temperature: 0.7,
+  firstMessageMode: "assistant-speaks-first",
+  firstMessage: "Hello, how can I help you today?",
+  systemPrompt: "You are a helpful voice assistant built on Acalys AI.",
+};
+
+export const DEFAULT_VOICE: VoiceConfig = {
+  provider: "acalys",
+  voiceId: "elliot-acalys-001",
+  name: "Elliot",
+};
+
+export const DEFAULT_ANALYSIS: AnalysisConfig = {
+  structuredDataSchema: "{}",
+  summaryPrompt: "Summarize call outcome.",
+  successEvaluationPrompt: "Did the call succeed?",
+  successEvaluationRubric: "Checklist",
+};
+
+export const DEFAULT_ADVANCED: AdvancedConfigStored = {
+  silenceTimeoutSeconds: 30,
+  maxDurationSeconds: 600,
+  backgroundSound: "off",
+  recordingEnabled: true,
+  privacyMode: false,
+  serverUrl: "",
+};
+
+export const DEFAULT_TOOL = {
+  type: "endCall" as const,
+  name: "End Call",
+  description: "Ends the call",
+  enabled: true,
+};

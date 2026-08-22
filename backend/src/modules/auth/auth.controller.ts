@@ -1,0 +1,114 @@
+import { Body, Controller, Delete, Get, HttpCode, Param, Post, Req, Res, UseGuards } from "@nestjs/common";
+import { ApiTags } from "@nestjs/swagger";
+import { RouteConfig } from "@nestjs/platform-fastify";
+import type { FastifyReply, FastifyRequest } from "fastify";
+import { CurrentPrincipal, CurrentRequestId, type Principal } from "../../common/http/request-context.js";
+import { DashboardOriginGuard } from "../../common/security/dashboard-origin.guard.js";
+import { securityClientIp } from "../../common/security/trusted-client-ip.js";
+import { parseWith } from "../../common/validation/zod.js";
+import { env } from "../../config/env.js";
+import { clearSessionCookie, setSessionCookie } from "./auth.cookies.js";
+import { LoginSchema, SessionIdSchema, SignupSchema, SwitchOrganizationSchema } from "./auth.schemas.js";
+import { AuthService } from "./auth.service.js";
+import { SessionAuthGuard } from "./session-auth.guard.js";
+
+@ApiTags("Dashboard Auth")
+@Controller("dashboard/v1/auth")
+@UseGuards(DashboardOriginGuard)
+export class AuthController {
+  constructor(private readonly auth: AuthService) {}
+
+  @Post("signup")
+  @RouteConfig({ rateLimit: { max: 10, timeWindow: "1 hour", groupId: "auth-signup" } })
+  async signup(@Body() body: unknown, @Req() request: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
+    const input = parseWith(SignupSchema, body);
+    const result = await this.auth.signup(input, requestMeta(request));
+    setSessionCookie(reply, result.sessionToken, result.expiresAt);
+    return presentAuth(result);
+  }
+
+  @Post("login")
+  @HttpCode(200)
+  @RouteConfig({ rateLimit: { max: 30, timeWindow: "10 minutes", groupId: "auth-login" } })
+  async login(@Body() body: unknown, @Req() request: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
+    const input = parseWith(LoginSchema, body);
+    const result = await this.auth.login(input, requestMeta(request));
+    setSessionCookie(reply, result.sessionToken, result.expiresAt);
+    return presentAuth(result);
+  }
+
+  @Post("logout")
+  @HttpCode(200)
+  async logout(@Req() request: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
+    await this.auth.logout(request.cookies?.[env().SESSION_COOKIE_NAME], request.id);
+    clearSessionCookie(reply);
+    return { ok: true };
+  }
+
+  @Post("logout-all")
+  @HttpCode(200)
+  @UseGuards(SessionAuthGuard)
+  async logoutAll(
+    @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    const revokedCount = await this.auth.logoutAll(principal, requestId);
+    clearSessionCookie(reply);
+    return { ok: true, revokedCount };
+  }
+
+  @Get("session")
+  @UseGuards(SessionAuthGuard)
+  async session(@CurrentPrincipal() principal: Principal) {
+    return this.auth.me(principal);
+  }
+
+  @Get("sessions")
+  @UseGuards(SessionAuthGuard)
+  async sessions(@CurrentPrincipal() principal: Principal) {
+    return this.auth.listSessions(principal);
+  }
+
+  @Delete("sessions/:sessionId")
+  @UseGuards(SessionAuthGuard)
+  async revokeSession(
+    @Param("sessionId") sessionId: string,
+    @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    const parsedSessionId = parseWith(SessionIdSchema, sessionId);
+    const result = await this.auth.revokeSession(principal, parsedSessionId, requestId);
+    if (result.current) clearSessionCookie(reply);
+    return { ok: true, current: result.current };
+  }
+
+  @Post("switch-organization")
+  @HttpCode(200)
+  @UseGuards(SessionAuthGuard)
+  async switchOrganization(
+    @Body() body: unknown,
+    @Req() request: FastifyRequest,
+    @CurrentPrincipal() principal: Principal,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    const input = parseWith(SwitchOrganizationSchema, body);
+    const result = await this.auth.switchOrganization(principal, input, requestMeta(request));
+    setSessionCookie(reply, result.sessionToken, result.expiresAt);
+    return presentAuth(result);
+  }
+}
+
+function requestMeta(request: FastifyRequest) {
+  return {
+    ip: securityClientIp(request),
+    userAgent: request.headers["user-agent"],
+    requestId: request.id,
+  };
+}
+
+function presentAuth(result: Awaited<ReturnType<AuthService["login"]>>) {
+  const { sessionToken: _sessionToken, expiresAt: _expiresAt, principal: _principal, ...safe } = result;
+  return safe;
+}
