@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useSearchParams } from "next/navigation";
+import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { AcalysAssistant } from "@/types/acalys-assistant";
 import { useAssistants } from "@/features/assistants/use-assistants";
@@ -20,7 +21,6 @@ import { AssistantAdvancedTab } from "./tabs/AssistantAdvancedTab";
 import { TranscriberSettingsPanel } from "./TranscriberSettingsPanel";
 import { ModelSettingsPanel } from "./ModelSettingsPanel";
 import { VoiceSettingsPanel } from "./VoiceSettingsPanel";
-import { ComposerModal } from "./ComposerModal";
 import { ActiveCallModal } from "./ActiveCallModal";
 import {
   ChatPanel,
@@ -77,6 +77,7 @@ export function AssistantsView() {
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [pendingAssistantId, setPendingAssistantId] = useState<string | null>(null);
   const [isStructuredOutputOpen, setIsStructuredOutputOpen] = useState(false);
+  const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [headerPanel, setHeaderPanel] = useState<
     "configuration" | "version-history" | "composer" | "chat" | null
   >(null);
@@ -150,14 +151,7 @@ export function AssistantsView() {
       return;
     }
     if (action === "delete") {
-      const confirmed = window.confirm(`Delete ${selectedAssistant.name}? This removes the Assistant from this workspace.`);
-      if (!confirmed) return;
-      deleteAssistant(selectedAssistant.id);
-      setAttachedTools([]);
-      setHasUnsavedChanges(false);
-      setPendingAssistantId(null);
-      setHeaderPanel(null);
-      setActiveConfigDrawerSection(null);
+      setIsDeleteModalOpen(true);
     }
   };
 
@@ -197,7 +191,10 @@ export function AssistantsView() {
             onMoreAction={handleMoreAction}
             onTalkAction={handleTalkAction}
             onViewFullHistory={() => setHeaderPanel("version-history")}
-            onOpenComposer={() => setHeaderPanel("composer")}
+            onOpenComposer={() => {
+              setActiveTab("assistant");
+              setIsComposerOpen(true);
+            }}
             versions={versions}
           />
         </div>
@@ -221,6 +218,8 @@ export function AssistantsView() {
               onUpdateModel={(updates) => updateModelConfig(selectedAssistant.id, updates)}
               onSelectConfigSection={(section) => setActiveConfigDrawerSection(section)}
               onOpenComposer={() => setIsComposerOpen(true)}
+              isComposerOpen={isComposerOpen}
+              onCloseComposer={() => setIsComposerOpen(false)}
               onAddFile={(file) =>
                 updateAssistant(selectedAssistant.id, {
                   files: [...selectedAssistant.files, file],
@@ -276,13 +275,6 @@ export function AssistantsView() {
         />
       ) : null}
 
-      <ComposerModal
-        isOpen={isComposerOpen}
-        onClose={() => setIsComposerOpen(false)}
-        currentPrompt={selectedAssistant.model.systemPrompt}
-        onApplyPrompt={(newPrompt) => updateModelConfig(selectedAssistant.id, { systemPrompt: newPrompt })}
-      />
-
       {pendingAssistantId ? (
         <UnsavedChangesDialog
           onStay={() => setPendingAssistantId(null)}
@@ -336,6 +328,52 @@ export function AssistantsView() {
         assistant={selectedAssistant}
         onClose={() => setIsCallActive(false)}
       />
+
+      {isDeleteModalOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
+          <div className="flex w-full max-w-md flex-col gap-4 rounded-xl border border-zinc-800 bg-zinc-900/95 p-6 shadow-2xl animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="text-base font-semibold text-white">Delete Assistant</h3>
+                <p className="mt-1 text-xs text-zinc-400">
+                  Delete <span className="font-medium text-white">{selectedAssistant.name}</span>? This removes the Assistant from this workspace.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsDeleteModalOpen(false)}
+                className="rounded-md p-1 text-zinc-400 transition-colors hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setIsDeleteModalOpen(false)}
+                className="cursor-pointer rounded-lg bg-zinc-800 px-4 py-2 text-xs font-medium text-zinc-300 transition-colors hover:bg-zinc-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  deleteAssistant(selectedAssistant.id);
+                  setAttachedTools([]);
+                  setHasUnsavedChanges(false);
+                  setPendingAssistantId(null);
+                  setHeaderPanel(null);
+                  setActiveConfigDrawerSection(null);
+                  setIsDeleteModalOpen(false);
+                }}
+                className="cursor-pointer rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-rose-500"
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

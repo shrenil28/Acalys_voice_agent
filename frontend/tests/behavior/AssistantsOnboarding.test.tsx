@@ -43,14 +43,16 @@ describe("Assistant first-run onboarding", () => {
     );
 
     expect(screen.getByText("Create Your First Assistant")).toBeTruthy();
-    expect(screen.getByText("Start with a Template")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Build from Template/i })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /Create Assistant/i }));
+    expect(onCreateScratch).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /Build from Template/i }));
     expect(screen.getByText("Customer Support Agent")).toBeTruthy();
     expect(screen.getByText("Sales SDR Qualifier")).toBeTruthy();
     expect(screen.getByText("Appointment Scheduler")).toBeTruthy();
     expect(screen.getByText("Inbound Call Router")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "Create from Scratch" }));
-    expect(onCreateScratch).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole("button", { name: /Customer Support Agent/i }));
     expect(onCreateTemplate).toHaveBeenCalledWith("customer-support");
