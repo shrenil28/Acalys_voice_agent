@@ -52,6 +52,24 @@ ALTER TABLE calls
     ON UPDATE RESTRICT
     ON DELETE RESTRICT;
 
+-- 0011 made the original request fields immutable before Squad targeting existed. These two
+-- columns are equally part of the historical request identity. A dedicated trigger is used here
+-- instead of rewriting the 0011 function so already-deployed databases receive the protection.
+CREATE OR REPLACE FUNCTION enforce_call_target_identity_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.target_kind IS DISTINCT FROM OLD.target_kind
+    OR NEW.squad_id IS DISTINCT FROM OLD.squad_id
+  THEN
+    RAISE EXCEPTION 'call request identity is immutable' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS calls_target_identity_immutable_trigger ON calls;
+CREATE TRIGGER calls_target_identity_immutable_trigger
+BEFORE UPDATE ON calls
+FOR EACH ROW EXECUTE FUNCTION enforce_call_target_identity_immutable();
+
 CREATE INDEX IF NOT EXISTS calls_org_squad_created_idx
   ON calls (org_id, squad_id, created_at)
   WHERE squad_id IS NOT NULL;
