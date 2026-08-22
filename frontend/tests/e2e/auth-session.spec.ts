@@ -36,7 +36,7 @@ async function login(page: Page, email: string, next?: string) {
   await page.goto(next ? `/login?next=${encodeURIComponent(next)}` : "/login");
   await page.getByLabel("Email").fill(email);
   await page.getByLabel("Password").fill(PASSWORD);
-  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
 }
 
 async function sessionInfo(page: Page) {
@@ -180,7 +180,7 @@ test.describe.serial("production auth/session stack", () => {
     await page.goto("/login");
     await page.getByLabel("Email").fill(account.email);
     await page.getByLabel("Password").fill("definitely-wrong");
-    await page.getByRole("button", { name: "Sign in" }).click();
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(page.getByRole("alert")).toContainText("Email or password is incorrect.");
     expect(new URL(page.url()).pathname).toBe("/login");
   });
