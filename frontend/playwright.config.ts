@@ -10,7 +10,8 @@ export default defineConfig({
   expect: { timeout: 10_000 },
   reporter: process.env.CI ? [["line"], ["html", { open: "never", outputFolder: "playwright-report" }]] : "list",
   use: {
-    baseURL: process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:3000",
+    baseURL: process.env.PLAYWRIGHT_BASE_URL ?? "https://localhost:3443",
+    ignoreHTTPSErrors: true,
     trace: "off",
     screenshot: "only-on-failure",
     video: "off",
