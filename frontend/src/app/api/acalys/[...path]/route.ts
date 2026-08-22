@@ -9,6 +9,7 @@ const INTERNAL_BASE = (process.env.ACALYS_DASHBOARD_INTERNAL_URL ?? "http://127.
 const GATEWAY_SHARED_SECRET = process.env.ACALYS_DASHBOARD_GATEWAY_SHARED_SECRET ?? "";
 const CLIENT_IP_SOURCE_HEADER = (process.env.ACALYS_TRUSTED_CLIENT_IP_SOURCE_HEADER ?? "").trim().toLowerCase();
 const SESSION_COOKIE_NAME = process.env.ACALYS_SESSION_COOKIE_NAME ?? (process.env.NODE_ENV === "production" ? "__Host-acalys_session" : "acalys_session");
+const PUBLIC_ORIGIN = normalizeConfiguredOrigin(process.env.ACALYS_DASHBOARD_PUBLIC_ORIGIN);
 const CLIENT_IP_HEADER = "x-acalys-client-ip";
 const CLIENT_IP_TIMESTAMP_HEADER = "x-acalys-client-ip-timestamp";
 const CLIENT_IP_SIGNATURE_HEADER = "x-acalys-client-ip-signature";
@@ -42,6 +43,19 @@ const ALLOWED_RESPONSE_HEADERS = [
 ];
 
 type Context = { params: Promise<{ path: string[] }> };
+
+function normalizeConfiguredOrigin(value: string | undefined): string | null {
+  if (!value?.trim()) return null;
+  try {
+    const parsed = new URL(value.trim());
+    if (!parsed.protocol.startsWith("http") || parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
 
 function errorResponse(
   status: number,
@@ -106,7 +120,20 @@ async function proxy(request: NextRequest, { params }: Context): Promise<Respons
   if (!["GET", "HEAD"].includes(request.method)) {
     const origin = request.headers.get("origin");
     const fetchSite = request.headers.get("sec-fetch-site");
-    if (origin && origin !== request.nextUrl.origin) {
+    const expectedOrigin = PUBLIC_ORIGIN ?? (process.env.NODE_ENV === "production" ? null : request.nextUrl.origin);
+    if (!expectedOrigin) {
+      return errorResponse(
+        503,
+        "GATEWAY_PUBLIC_ORIGIN_UNAVAILABLE",
+        "The dashboard gateway public origin is not configured correctly",
+        requestId,
+        true,
+      );
+    }
+    // Production dashboard mutations are browser-originated and must carry an exact trusted
+    // Origin. We intentionally do not trust request.nextUrl.origin behind TLS termination,
+    // because that reflects the internal Next hop rather than the externally authenticated origin.
+    if (!origin || origin !== expectedOrigin) {
       return errorResponse(403, "CROSS_ORIGIN_MUTATION_REJECTED", "Dashboard mutations must be same-origin", requestId);
     }
     if (fetchSite && !["same-origin", "same-site", "none"].includes(fetchSite)) {
