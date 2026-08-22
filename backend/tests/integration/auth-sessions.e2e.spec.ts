@@ -324,7 +324,7 @@ describe.sequential("dashboard authentication sessions", () => {
       method: "GET", url: "/dashboard/v1/auth/session", headers: { cookie },
     });
     expect(oldCookieAttempt.statusCode).toBe(401);
-    expect(String(oldCookieAttempt.headers["set-cookie"])).toContain("acalys_session=");
+    expect(oldCookieAttempt.headers["set-cookie"]).toBeUndefined();
 
     const switchedExpiry = new Date(body.session.expiresAt).getTime();
     const [oldSession] = await database.db
@@ -555,7 +555,7 @@ describe.sequential("dashboard authentication sessions", () => {
     cookie = (await login(app)).cookie;
   });
 
-  it("idle-expired sessions fail closed, are revoked durably, and clear the browser cookie", async () => {
+  it("idle-expired sessions fail closed, are revoked durably, and do not mutate the browser cookie", async () => {
     const current = await app.getHttpAdapter().getInstance().inject({
       method: "GET", url: "/dashboard/v1/auth/session", headers: { cookie },
     });
@@ -573,7 +573,7 @@ describe.sequential("dashboard authentication sessions", () => {
       method: "GET", url: "/dashboard/v1/auth/session", headers: { cookie },
     });
     expect(expired.statusCode).toBe(401);
-    expect(String(expired.headers["set-cookie"])).toContain("acalys_session=");
+    expect(expired.headers["set-cookie"]).toBeUndefined();
 
     const [persisted] = await database.db
       .select({ state: sessions.state, revokedAt: sessions.revokedAt, revokedReason: sessions.revokedReason })
