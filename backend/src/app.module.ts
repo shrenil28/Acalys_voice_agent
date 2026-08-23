@@ -11,6 +11,7 @@ import { CredentialModule } from "./modules/credentials/credential.module.js";
 import { ProviderCatalogModule } from "./modules/provider-catalog/provider-catalog.module.js";
 import { ToolModule } from "./modules/tools/tool.module.js";
 import { CallModule } from "./modules/calls/call.module.js";
+import { WebhookModule } from "./modules/webhooks/webhook.module.js";
 
 @Module({
   imports: [
@@ -26,6 +27,7 @@ import { CallModule } from "./modules/calls/call.module.js";
     ProviderCatalogModule,
     ToolModule,
     CallModule,
+    WebhookModule,
   ],
 })
 export class AppModule {}

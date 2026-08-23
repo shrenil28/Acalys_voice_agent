@@ -11,6 +11,7 @@ import { SwaggerModule } from "@nestjs/swagger";
 import { AppModule } from "./app.module.js";
 import { ApiExceptionFilter } from "./common/errors/api-exception.filter.js";
 import { CallDispatchOrchestratorService } from "./modules/calls/call-dispatch-orchestrator.service.js";
+import { OutboxPublisherService } from "./modules/webhooks/outbox-publisher.service.js";
 import { RedisService } from "./common/redis/redis.service.js";
 import { env } from "./config/env.js";
 import {
@@ -105,6 +106,10 @@ async function bootstrap(): Promise<void> {
   if (config.DISPATCH_ORCHESTRATOR_ENABLED) {
     const orchestrator = app.get(CallDispatchOrchestratorService);
     orchestrator.start(`orchestrator-${randomUUID()}`);
+  }
+  if (config.OUTBOX_PUBLISHER_ENABLED) {
+    const publisher = app.get(OutboxPublisherService);
+    publisher.start(`outbox-${randomUUID()}`);
   }
 
   Logger.log(`Acalys API listening on ${config.HOST}:${config.PORT}`, "Bootstrap");

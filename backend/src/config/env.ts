@@ -30,6 +30,7 @@ const EnvSchema = z.object({
   DISPATCH_ORCHESTRATOR_HEARTBEAT_EXTENSION_MS: z.coerce.number().int().min(1_000).max(300_000).default(30_000),
   DISPATCH_ORCHESTRATOR_NOT_FOUND_THRESHOLD: z.coerce.number().int().min(1).max(100).default(3),
   DISPATCH_ORCHESTRATOR_MAX_UNCONFIRMED_DWELL_MS: z.coerce.number().int().min(1_000).max(86_400_000).default(300_000),
+  OUTBOX_PUBLISHER_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(8).default(0),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
 }).superRefine((value, ctx) => {

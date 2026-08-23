@@ -1,3 +1,4 @@
+import dns from "node:dns";
 import { isIP } from "node:net";
 
 /** RFC 9110 `token`, used for HTTP field names. */
@@ -61,6 +62,30 @@ export function isPublicHttpsUrl(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * The delivery-time layer the module docstring above requires: re-resolves DNS and rejects any
+ * address that is not a public destination, immediately before connecting. Returns the resolved
+ * addresses so the caller can pin the actual connection to them (via a custom `lookup`), closing
+ * the DNS-rebinding gap where a hostname resolves safely here but differently a moment later.
+ */
+export type ResolvedPublicHttpsUrl = {
+  hostname: string;
+  records: Array<{ address: string; family: 4 | 6 }>;
+};
+
+export async function resolvePublicHttpsAddresses(value: string): Promise<ResolvedPublicHttpsUrl> {
+  if (!isPublicHttpsUrl(value)) throw new Error("URL failed the store-time public-HTTPS check.");
+  const hostname = new URL(value).hostname;
+  const records = await dns.promises.lookup(hostname, { all: true, verbatim: true });
+  if (records.length === 0) throw new Error("DNS resolution returned no addresses.");
+  for (const record of records) {
+    if (isForbiddenLiteralHost(record.address)) {
+      throw new Error(`Resolved address ${record.address} is not a public destination.`);
+    }
+  }
+  return { hostname, records: records.map((record) => ({ address: record.address, family: record.family as 4 | 6 })) };
 }
 
 export function isSafeHttpFieldName(value: string): boolean {

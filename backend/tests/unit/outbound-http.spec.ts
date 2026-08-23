@@ -1,5 +1,12 @@
-import { describe, expect, it } from "vitest";
-import { isForbiddenLiteralHost, isPublicHttpsUrl, isSafeHttpFieldName, isSafeHttpFieldValue } from "../../src/common/security/outbound-http.js";
+import dns from "node:dns";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  isForbiddenLiteralHost,
+  isPublicHttpsUrl,
+  isSafeHttpFieldName,
+  isSafeHttpFieldValue,
+  resolvePublicHttpsAddresses,
+} from "../../src/common/security/outbound-http.js";
 
 describe("outbound HTTP store/publish-time safety", () => {
   it("accepts normal public HTTPS endpoints", () => {
@@ -48,5 +55,25 @@ describe("outbound HTTP store/publish-time safety", () => {
     expect(isSafeHttpFieldValue("Bearer abc.def-123")).toBe(true);
     expect(isSafeHttpFieldValue("hello\r\nX-Injected: yes")).toBe(false);
     expect(isSafeHttpFieldValue("bad\0value")).toBe(false);
+  });
+});
+
+describe("resolvePublicHttpsAddresses", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("rejects a URL that fails the store-time check without ever resolving DNS", async () => {
+    const spy = vi.spyOn(dns.promises, "lookup");
+    await expect(resolvePublicHttpsAddresses("http://example.com")).rejects.toThrow(/store-time/);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("rejects when the resolved address is private, and accepts when it is public", async () => {
+    const spy = vi.spyOn(dns.promises, "lookup").mockResolvedValue([{ address: "10.0.0.5", family: 4 }] as any);
+    await expect(resolvePublicHttpsAddresses("https://internal.example.com/webhook")).rejects.toThrow(/not a public destination/);
+    spy.mockResolvedValue([{ address: "93.184.216.34", family: 4 }] as any);
+    const resolved = await resolvePublicHttpsAddresses("https://internal.example.com/webhook");
+    expect(resolved.records).toEqual([{ address: "93.184.216.34", family: 4 }]);
   });
 });

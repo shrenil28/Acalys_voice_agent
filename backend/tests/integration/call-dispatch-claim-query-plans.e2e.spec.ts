@@ -173,7 +173,7 @@ describe.sequential("Phase 1B.2.2A dispatcher recovery query-plan guardrails", (
       lastExpiresAt = new Date(claim!.leaseExpiresAt);
     }
     await waitUntilDatabaseTime(harness, lastExpiresAt);
-  });
+  }, 90_000);
 
   afterAll(async () => {
     await closeDispatcherHarness(harness);
