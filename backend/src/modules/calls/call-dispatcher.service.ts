@@ -1,5 +1,5 @@
-import { Injectable } from "@nestjs/common";
-import { and, asc, eq, isNull, lte, sql } from "drizzle-orm";
+import { Injectable, Logger } from "@nestjs/common";
+import { and, asc, eq, isNull, lte, sql, type SQL } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
 import {
   auditEvents,
@@ -26,6 +26,14 @@ type DispatchJobRow = typeof callDispatchJobs.$inferSelect;
 type DispatchAttemptRow = typeof callDispatchAttempts.$inferSelect;
 type ConcurrencyLeaseRow = typeof callConcurrencyLeases.$inferSelect;
 type CallRow = typeof calls.$inferSelect;
+
+type ClaimOrganizationOutcome =
+  | { kind: "claimed"; claim: DispatchClaim; callType: string }
+  | { kind: "saturated"; active: number; limit: number }
+  | { kind: "fairness_skipped" }
+  | { kind: "schedule_expired"; callType: string }
+  | { kind: "runtime_resolution_failed"; callType: string; failureCode: string }
+  | { kind: "no_work" };
 
 export type DispatchClaim = {
   orgId: string;
@@ -73,8 +81,19 @@ export function computeRetryDelayMs(
   return Math.max(0, Math.round(bounded + jitter));
 }
 
+function claimFailureCode(error: unknown): string {
+  if (error instanceof ApiError) return sanitizeDispatchFailureCode(error.code);
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string") return sanitizeDispatchFailureCode(code);
+  }
+  return "dispatch_claim_failed";
+}
+
 @Injectable()
 export class CallDispatcherService {
+  private readonly logger = new Logger(CallDispatcherService.name);
+
   constructor(
     private readonly database: Database,
     private readonly assistantRuntime: AssistantRuntimeResolver,
@@ -87,25 +106,37 @@ export class CallDispatcherService {
     const leaseMs = this.validateLeaseMs(options.leaseMs ?? DEFAULT_LEASE_MS);
     const candidateLimit = Math.max(1, Math.min(256, options.candidateOrganizations ?? DEFAULT_CANDIDATE_ORGS));
 
-    const candidates = await this.database.client`
-      SELECT j.org_id
-      FROM call_dispatch_jobs j
-      JOIN calls c ON c.id = j.call_id AND c.org_id = j.org_id
-      JOIN organization_concurrency_limits l ON l.org_id = j.org_id
-      WHERE j.state IN ('pending', 'retry_wait')
-        AND j.next_eligible_at <= ${now.toISOString()}
-        AND j.attempt_count < j.max_attempts
-        AND c.status IN ('scheduled', 'queued')
-        AND c.type <> 'inboundPhoneCall'
-      GROUP BY j.org_id, l.last_dispatch_turn_at
-      ORDER BY l.last_dispatch_turn_at ASC NULLS FIRST, min(j.next_eligible_at) ASC, j.org_id ASC
-      LIMIT ${candidateLimit}
-    ` as unknown as Array<{ org_id: string }>;
+    // Refetch the current oldest eligible organization between attempts. Under concurrent workers,
+    // a candidate snapshot can become stale while waiting for that organization's allocation lock;
+    // revalidation in tryClaimOrganization prevents the stale worker from consuming another hot-
+    // tenant turn. candidateOrganizations remains the maximum organizations examined per poll.
+    for (let examined = 0; examined < candidateLimit; examined += 1) {
+      const orgId = await this.selectCandidateOrganization(now);
+      if (!orgId) {
+        this.observe("no_eligible_work");
+        return null;
+      }
 
-    for (const candidate of candidates) {
-      const claim = await this.tryClaimOrganization(candidate.org_id, workerId, now, leaseMs);
-      if (claim) return claim;
+      const outcome = await this.tryClaimOrganization(orgId, workerId, now, leaseMs);
+      if (outcome.kind === "claimed") {
+        this.observe("claim_success", { callType: outcome.callType, attempt: outcome.claim.attempt });
+        return outcome.claim;
+      }
+      if (outcome.kind === "saturated") {
+        this.observe("organization_saturated", { active: outcome.active, limit: outcome.limit });
+      } else if (outcome.kind === "fairness_skipped") {
+        this.observe("fairness_candidate_skipped");
+      } else if (outcome.kind === "schedule_expired") {
+        this.observe("schedule_expired_before_admission", { callType: outcome.callType });
+      } else if (outcome.kind === "runtime_resolution_failed") {
+        this.observe("runtime_resolution_failure_before_admission", {
+          callType: outcome.callType,
+          failureCode: outcome.failureCode,
+        });
+      }
     }
+
+    this.observe("no_eligible_work", { candidateWindowExhausted: true });
     return null;
   }
 
@@ -326,139 +357,224 @@ export class CallDispatcherService {
     });
   }
 
-  private async tryClaimOrganization(orgId: string, workerId: string, now: Date, leaseMs: number): Promise<DispatchClaim | null> {
-    return this.database.db.transaction(async (tx) => {
-      const [allocation] = await tx.select().from(organizationConcurrencyLimits).where(eq(organizationConcurrencyLimits.orgId, orgId)).limit(1).for("update");
-      if (!allocation) return null;
-      // Consuming a fairness turn even when saturated prevents one hot tenant from winning every poll.
-      await tx.update(organizationConcurrencyLimits).set({ lastDispatchTurnAt: now, updatedAt: now }).where(eq(organizationConcurrencyLimits.orgId, orgId));
+  private candidateOrganizationQuery(now: Date): SQL<unknown> {
+    return sql`
+      SELECT j.org_id
+      FROM ${callDispatchJobs} j
+      JOIN ${calls} c ON c.id = j.call_id AND c.org_id = j.org_id
+      JOIN ${organizationConcurrencyLimits} l ON l.org_id = j.org_id
+      WHERE j.state IN ('pending', 'retry_wait')
+        AND j.next_eligible_at <= ${now.toISOString()}
+        AND j.attempt_count < j.max_attempts
+        AND c.type <> 'inboundPhoneCall'
+        AND (
+          c.status = 'queued'
+          OR (
+            c.status = 'scheduled'
+            AND c.schedule_earliest_at IS NOT NULL
+            AND c.schedule_earliest_at <= ${now.toISOString()}
+          )
+        )
+      GROUP BY j.org_id, l.last_dispatch_turn_at
+      ORDER BY l.last_dispatch_turn_at ASC NULLS FIRST, min(j.next_eligible_at) ASC, j.org_id ASC
+      LIMIT 1
+    `;
+  }
 
-      const [usage] = await tx.select({ count: sql<number>`count(*)::int` }).from(callConcurrencyLeases).where(and(
-        eq(callConcurrencyLeases.orgId, orgId), isNull(callConcurrencyLeases.releasedAt),
-      ));
-      if ((usage?.count ?? 0) >= allocation.concurrencyLimit) return null;
+  private async selectCandidateOrganization(now: Date): Promise<string | null> {
+    const rows = await this.database.db.execute(this.candidateOrganizationQuery(now)) as unknown as Array<{ org_id: string }>;
+    return rows[0]?.org_id ?? null;
+  }
 
-      const lockedRows = await tx.execute(sql`
-        SELECT c.id AS call_id, j.id AS job_id
-        FROM ${callDispatchJobs} j
-        JOIN ${calls} c ON c.id = j.call_id AND c.org_id = j.org_id
-        WHERE j.org_id = ${orgId}
-          AND j.state IN ('pending', 'retry_wait')
-          AND j.next_eligible_at <= ${now.toISOString()}
-          AND j.attempt_count < j.max_attempts
-          AND c.status IN ('scheduled', 'queued')
-          AND c.type <> 'inboundPhoneCall'
-        ORDER BY j.next_eligible_at ASC, j.created_at ASC, j.id ASC
-        FOR UPDATE OF c SKIP LOCKED
-        LIMIT 1
-      `) as unknown as Array<{ call_id: string; job_id: string }>;
-      const selected = lockedRows[0];
-      if (!selected) return null;
+  private async selectCandidateOrganizationTx(tx: any, now: Date): Promise<string | null> {
+    const rows = await tx.execute(this.candidateOrganizationQuery(now)) as unknown as Array<{ org_id: string }>;
+    return rows[0]?.org_id ?? null;
+  }
 
-      const [call] = await tx.select().from(calls).where(and(eq(calls.orgId, orgId), eq(calls.id, selected.call_id))).limit(1);
-      const [job] = await tx.select().from(callDispatchJobs).where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, selected.job_id))).limit(1).for("update");
-      if (!call || !job || !(["pending", "retry_wait"] as const).includes(job.state as "pending" | "retry_wait") || job.nextEligibleAt > now || job.attemptCount >= job.maxAttempts) return null;
+  private async consumeFairnessTurnTx(tx: any, orgId: string, now: Date): Promise<void> {
+    // Injected deterministic clocks can give several claims the same timestamp. Advance by one
+    // microsecond when needed so each consumed turn is strictly newer than its predecessor.
+    await tx.execute(sql`
+      UPDATE ${organizationConcurrencyLimits}
+      SET last_dispatch_turn_at = CASE
+        WHEN last_dispatch_turn_at IS NULL THEN ${now.toISOString()}::timestamptz
+        ELSE GREATEST(${now.toISOString()}::timestamptz, last_dispatch_turn_at + interval '1 microsecond')
+      END,
+      updated_at = ${now.toISOString()}::timestamptz
+      WHERE org_id = ${orgId}
+    `);
+  }
 
-      if (call.scheduleLatestAt && now > call.scheduleLatestAt) {
-        await this.deadLetterBeforeLeaseTx(tx, call, job, workerId, "schedule_window_expired", "The call schedule window ended before dispatch capacity became available.", now);
-        return null;
-      }
+  private async tryClaimOrganization(orgId: string, workerId: string, now: Date, leaseMs: number): Promise<ClaimOrganizationOutcome> {
+    try {
+      return await this.database.db.transaction(async (tx): Promise<ClaimOrganizationOutcome> => {
+        const [allocation] = await tx.select().from(organizationConcurrencyLimits).where(eq(organizationConcurrencyLimits.orgId, orgId)).limit(1).for("update");
+        if (!allocation) return { kind: "no_work" };
 
-      let [resolution] = await tx.select().from(callRuntimeResolutions).where(and(eq(callRuntimeResolutions.orgId, orgId), eq(callRuntimeResolutions.callId, call.id))).limit(1);
-      if (call.status === "scheduled") {
-        try {
-          const runtime = await this.assistantRuntime.resolveTx(tx, orgId, call.assistantId, {
-            source: "outbound",
-            ...(call.assistantVersionRequested ? { assistantVersion: call.assistantVersionRequested as `v${number}` } : {}),
-          });
-          [resolution] = await tx.insert(callRuntimeResolutions).values(this.callService.runtimeResolutionValues(call.id, runtime, now)).returning();
-          await this.callService.transitionTx(tx, orgId, call.id, "queued", {
-            actorType: "system",
-            reason: "dispatch.execution_eligible",
-            resolvedAssistantVersionId: runtime.assistantVersionId,
-            resolvedAssistantVersionLabel: runtime.assistantVersion,
-            now,
-          });
-        } catch (error) {
-          const code = error instanceof ApiError ? sanitizeDispatchFailureCode(error.code) : "runtime_resolution_failed";
-          const message = sanitizeDispatchFailureMessage(error);
-          await this.deadLetterBeforeLeaseTx(tx, call, job, workerId, code, message, now);
-          return null;
+        // Workers can all snapshot the same oldest tenant before the first claim commits. Once the
+        // allocation lock is acquired, re-check global fairness. A stale waiter yields without
+        // consuming another turn, then claimNext refetches the current oldest organization.
+        const currentFairCandidate = await this.selectCandidateOrganizationTx(tx, now);
+        if (currentFairCandidate !== orgId) return { kind: "fairness_skipped" };
+
+        // Saturation and pre-capacity terminal handling intentionally consume a scheduling turn.
+        // This is the starvation-resistant rule inherited from the original dispatcher.
+        await this.consumeFairnessTurnTx(tx, orgId, now);
+
+        const lockedRows = await tx.execute(sql`
+          SELECT c.id AS call_id, j.id AS job_id
+          FROM ${callDispatchJobs} j
+          JOIN ${calls} c ON c.id = j.call_id AND c.org_id = j.org_id
+          WHERE j.org_id = ${orgId}
+            AND j.state IN ('pending', 'retry_wait')
+            AND j.next_eligible_at <= ${now.toISOString()}
+            AND j.attempt_count < j.max_attempts
+            AND c.type <> 'inboundPhoneCall'
+            AND (
+              c.status = 'queued'
+              OR (
+                c.status = 'scheduled'
+                AND c.schedule_earliest_at IS NOT NULL
+                AND c.schedule_earliest_at <= ${now.toISOString()}
+              )
+            )
+          ORDER BY j.next_eligible_at ASC, j.created_at ASC, j.id ASC
+          FOR UPDATE OF c, j SKIP LOCKED
+          LIMIT 1
+        `) as unknown as Array<{ call_id: string; job_id: string }>;
+        const selected = lockedRows[0];
+        if (!selected) return { kind: "no_work" };
+
+        const [call] = await tx.select().from(calls).where(and(eq(calls.orgId, orgId), eq(calls.id, selected.call_id))).limit(1);
+        const [job] = await tx.select().from(callDispatchJobs).where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, selected.job_id))).limit(1).for("update");
+        if (!call || !job || !(["pending", "retry_wait"] as const).includes(job.state as "pending" | "retry_wait") || job.nextEligibleAt > now || job.attemptCount >= job.maxAttempts) {
+          return { kind: "no_work" };
         }
-      } else if (!resolution) {
-        // Upgrade recovery for Calls created by the pre-dispatch Call Core. Those queued rows
-        // already froze an exact published Assistant version but predate the durable runtime
-        // resolution table, so their Tool selection cannot be recovered byte-for-byte. Rehydrate
-        // the exact Assistant version once at first eligibility and persist the selected immutable
-        // Tool versions with an explicit warning. New post-0013 queued Calls can never reach this
-        // branch because the deferred runtime constraint requires a resolution at commit.
-        if (!call.resolvedAssistantVersionLabel || !call.resolvedAssistantVersionId) {
-          await this.deadLetterBeforeLeaseTx(tx, call, job, workerId, "runtime_resolution_missing", "Queued Call has no durable exact runtime resolution.", now);
-          return null;
+        if (call.status === "scheduled" && (!call.scheduleEarliestAt || call.scheduleEarliestAt > now)) {
+          // Defense in depth against direct SQL tampering or a stale candidate predicate.
+          return { kind: "no_work" };
         }
-        try {
-          const runtime = await this.assistantRuntime.resolveTx(tx, orgId, call.assistantId, {
-            source: "outbound",
-            assistantVersion: call.resolvedAssistantVersionLabel as `v${number}`,
-          });
-          const values = this.callService.runtimeResolutionValues(call.id, runtime, now);
-          values.warnings = [
-            ...(values.warnings as any[]),
-            {
-              code: "LEGACY_CALL_RUNTIME_REHYDRATED",
-              message: "This queued Call predates durable Call runtime snapshots; its exact Assistant version was preserved and Tool versions were re-resolved during dispatcher migration recovery.",
-            },
-          ];
-          [resolution] = await tx.insert(callRuntimeResolutions).values(values).returning();
-        } catch (error) {
-          const code = error instanceof ApiError ? sanitizeDispatchFailureCode(error.code) : "runtime_resolution_rehydration_failed";
-          const message = sanitizeDispatchFailureMessage(error);
-          await this.deadLetterBeforeLeaseTx(tx, call, job, workerId, code, message, now);
-          return null;
+
+        // The schedule window is inclusive at latestAt: a claim at exactly latestAt may start;
+        // strictly later work is terminalized before capacity is inspected or leased.
+        if (call.scheduleLatestAt && now > call.scheduleLatestAt) {
+          await this.deadLetterBeforeLeaseTx(tx, call, job, workerId, "schedule_window_expired", "The call schedule window ended before dispatch capacity became available.", now);
+          return { kind: "schedule_expired", callType: call.type };
         }
-      }
-      if (!resolution) throw new Error("Runtime resolution insert did not return a row.");
 
-      const leaseToken = randomToken(32);
-      const leaseTokenHash = sha256Hex(leaseToken);
-      const leaseExpiresAt = new Date(now.getTime() + leaseMs);
-      const sequence = job.attemptCount + 1;
-      const attemptId = newId("callDispatchAttempt");
-      const leaseId = newId("callConcurrencyLease");
+        const [usage] = await tx.select({ count: sql<number>`count(*)::int` }).from(callConcurrencyLeases).where(and(
+          eq(callConcurrencyLeases.orgId, orgId), isNull(callConcurrencyLeases.releasedAt),
+        ));
+        const active = usage?.count ?? 0;
+        if (active >= allocation.concurrencyLimit) {
+          return { kind: "saturated", active, limit: allocation.concurrencyLimit };
+        }
 
-      await tx.insert(callDispatchAttempts).values({
-        id: attemptId, orgId, jobId: job.id, callId: call.id, sequence,
-        state: "leased", workerId, leaseTokenHash, leaseStartedAt: now, leaseExpiresAt,
-        createdAt: now, updatedAt: now,
+        let [resolution] = await tx.select().from(callRuntimeResolutions).where(and(eq(callRuntimeResolutions.orgId, orgId), eq(callRuntimeResolutions.callId, call.id))).limit(1);
+        if (call.status === "scheduled") {
+          try {
+            const runtime = await this.assistantRuntime.resolveTx(tx, orgId, call.assistantId, {
+              source: "outbound",
+              ...(call.assistantVersionRequested ? { assistantVersion: call.assistantVersionRequested as `v${number}` } : {}),
+            });
+            [resolution] = await tx.insert(callRuntimeResolutions).values(this.callService.runtimeResolutionValues(call.id, runtime, now)).returning();
+            await this.callService.transitionTx(tx, orgId, call.id, "queued", {
+              actorType: "system",
+              reason: "dispatch.execution_eligible",
+              resolvedAssistantVersionId: runtime.assistantVersionId,
+              resolvedAssistantVersionLabel: runtime.assistantVersion,
+              now,
+            });
+          } catch (error) {
+            const code = error instanceof ApiError ? sanitizeDispatchFailureCode(error.code) : "runtime_resolution_failed";
+            const message = sanitizeDispatchFailureMessage(error);
+            await this.deadLetterBeforeLeaseTx(tx, call, job, workerId, code, message, now);
+            return { kind: "runtime_resolution_failed", callType: call.type, failureCode: code };
+          }
+        } else if (!resolution) {
+          // Upgrade recovery for Calls created by the pre-dispatch Call Core. Those queued rows
+          // already froze an exact published Assistant version but predate the durable runtime
+          // resolution table, so their Tool selection cannot be recovered byte-for-byte. Rehydrate
+          // the exact Assistant version once at first eligibility and persist the selected immutable
+          // Tool versions with an explicit warning. New post-0013 queued Calls can never reach this
+          // branch because the deferred runtime constraint requires a resolution at commit.
+          if (!call.resolvedAssistantVersionLabel || !call.resolvedAssistantVersionId) {
+            const code = "runtime_resolution_missing";
+            await this.deadLetterBeforeLeaseTx(tx, call, job, workerId, code, "Queued Call has no durable exact runtime resolution.", now);
+            return { kind: "runtime_resolution_failed", callType: call.type, failureCode: code };
+          }
+          try {
+            const runtime = await this.assistantRuntime.resolveTx(tx, orgId, call.assistantId, {
+              source: "outbound",
+              assistantVersion: call.resolvedAssistantVersionLabel as `v${number}`,
+            });
+            const values = this.callService.runtimeResolutionValues(call.id, runtime, now);
+            values.warnings = [
+              ...(values.warnings as any[]),
+              {
+                code: "LEGACY_CALL_RUNTIME_REHYDRATED",
+                message: "This queued Call predates durable Call runtime snapshots; its exact Assistant version was preserved and Tool versions were re-resolved during dispatcher migration recovery.",
+              },
+            ];
+            [resolution] = await tx.insert(callRuntimeResolutions).values(values).returning();
+          } catch (error) {
+            const code = error instanceof ApiError ? sanitizeDispatchFailureCode(error.code) : "runtime_resolution_rehydration_failed";
+            const message = sanitizeDispatchFailureMessage(error);
+            await this.deadLetterBeforeLeaseTx(tx, call, job, workerId, code, message, now);
+            return { kind: "runtime_resolution_failed", callType: call.type, failureCode: code };
+          }
+        }
+        if (!resolution) throw new Error("Runtime resolution insert did not return a row.");
+
+        const leaseToken = randomToken(32);
+        const leaseTokenHash = sha256Hex(leaseToken);
+        const leaseExpiresAt = new Date(now.getTime() + leaseMs);
+        const sequence = job.attemptCount + 1;
+        const attemptId = newId("callDispatchAttempt");
+        const leaseId = newId("callConcurrencyLease");
+
+        await tx.insert(callDispatchAttempts).values({
+          id: attemptId, orgId, jobId: job.id, callId: call.id, sequence,
+          state: "leased", workerId, leaseTokenHash, leaseStartedAt: now, leaseExpiresAt,
+          createdAt: now, updatedAt: now,
+        });
+        await tx.update(callDispatchJobs).set({
+          state: "leased", attemptCount: sequence, activeAttemptId: attemptId, leasedAt: now,
+          lastFailureCode: null, lastFailureMessage: null, updatedAt: now,
+        }).where(eq(callDispatchJobs.id, job.id));
+        await tx.insert(callConcurrencyLeases).values({
+          id: leaseId, orgId, jobId: job.id, attemptId, callId: call.id, workerId, leaseTokenHash,
+          acquiredAt: now, expiresAt: leaseExpiresAt, lastHeartbeatAt: now, createdAt: now, updatedAt: now,
+        });
+        await this.appendDispatchEventTx(tx, orgId, "call.dispatch.leased", call.id, {
+          jobId: job.id, attemptId, attempt: sequence, leaseExpiresAt: leaseExpiresAt.toISOString(),
+        }, now);
+
+        const claim: DispatchClaim = {
+          orgId,
+          callId: call.id,
+          jobId: job.id,
+          attemptId,
+          attempt: sequence,
+          leaseToken,
+          leaseExpiresAt: leaseExpiresAt.toISOString(),
+          providerIdempotencyKey: job.providerIdempotencyKey,
+          runtime: {
+            assistantVersionId: resolution.assistantVersionId,
+            assistantVersion: resolution.assistantVersionLabel,
+            toolVersions: resolution.toolVersions,
+          },
+        };
+
+        // Claim linearization point: COMMIT of this transaction. Until commit, none of the Call
+        // transition/runtime/job/attempt/capacity facts are externally visible; after commit they
+        // become visible together. A rollback establishes none of the claim-owned mutations.
+        return { kind: "claimed", claim, callType: call.type };
       });
-      await tx.update(callDispatchJobs).set({
-        state: "leased", attemptCount: sequence, activeAttemptId: attemptId, leasedAt: now,
-        lastFailureCode: null, lastFailureMessage: null, updatedAt: now,
-      }).where(eq(callDispatchJobs.id, job.id));
-      await tx.insert(callConcurrencyLeases).values({
-        id: leaseId, orgId, jobId: job.id, attemptId, callId: call.id, workerId, leaseTokenHash,
-        acquiredAt: now, expiresAt: leaseExpiresAt, lastHeartbeatAt: now, createdAt: now, updatedAt: now,
-      });
-      await this.appendDispatchEventTx(tx, orgId, "call.dispatch.leased", call.id, {
-        jobId: job.id, attemptId, attempt: sequence, leaseExpiresAt: leaseExpiresAt.toISOString(),
-      }, now);
-
-      return {
-        orgId,
-        callId: call.id,
-        jobId: job.id,
-        attemptId,
-        attempt: sequence,
-        leaseToken,
-        leaseExpiresAt: leaseExpiresAt.toISOString(),
-        providerIdempotencyKey: job.providerIdempotencyKey,
-        runtime: {
-          assistantVersionId: resolution.assistantVersionId,
-          assistantVersion: resolution.assistantVersionLabel,
-          toolVersions: resolution.toolVersions,
-        },
-      };
-    });
+    } catch (error) {
+      this.observe("claim_transaction_rollback", { failureCode: claimFailureCode(error) });
+      throw error;
+    }
   }
 
   private async deadLetterBeforeLeaseTx(tx: any, call: CallRow, job: DispatchJobRow, workerId: string, rawCode: string, rawMessage: string, now: Date): Promise<void> {
@@ -521,6 +637,12 @@ export class CallDispatcherService {
       id: newId("audit"), orgId, actorType, actorId: actorId ?? null,
       action, resourceType: "call", resourceId: callId, metadata, createdAt: now,
     });
+  }
+
+  private observe(event: string, dimensions: Record<string, string | number | boolean> = {}): void {
+    // Intentionally no orgId/callId/workerId/customer data, credentials, provider config, or lease
+    // token. These are low-cardinality operational events suitable for the existing application log.
+    this.logger.log({ event: `call_dispatch.${event}`, ...dimensions });
   }
 
   private validateWorkerId(value: string): string {
