@@ -106,14 +106,31 @@ export function MultiSelectFilter({
   const [query, setQuery] = useState("");
   const ref = useDismiss(open, () => setOpen(false));
 
-  const merged = new Map<string, { id: string; label: string }>();
-  for (const option of selectedOptions) if (selected.includes(option.id)) merged.set(option.id, option);
+  const selectedMap = new Map<string, { id: string; label: string }>();
+  for (const option of selectedOptions) {
+    if (selected.includes(option.id)) selectedMap.set(option.id, option);
+  }
+
+  const merged = new Map(selectedMap);
   for (const option of options) merged.set(option.id, option);
-  const source = [...merged.values()];
+
+  // Remote result rows and retained selected values are deliberately separate.
+  // A selected value that is outside the current page/query must stay actionable,
+  // but it must not make a zero-result search look non-empty or participate in
+  // "Select Loaded". If the current result page contains that selected value,
+  // the normal result row owns it so the UI never renders a duplicate.
+  const remoteResultIds = new Set(options.map((option) => option.id));
+  const retainedSelectedRows = remoteSearch
+    ? [...selectedMap.values()].filter((option) => !remoteResultIds.has(option.id))
+    : [];
   const rows = remoteSearch
-    ? source
-    : source.filter((o) => o.label.toLowerCase().includes(query.trim().toLowerCase()));
-  const allSelected = rows.length > 0 && rows.every((o) => selected.includes(o.id));
+    ? options
+    : [...merged.values()].filter((option) => option.label.toLowerCase().includes(query.trim().toLowerCase()));
+  const allSelected = rows.length > 0 && rows.every((option) => selected.includes(option.id));
+
+  const toggleOption = (id: string) => {
+    onChange(selected.includes(id) ? selected.filter((value) => value !== id) : [...selected, id]);
+  };
 
   return (
     <div ref={ref} className="relative" title={disabled ? disabledHint : undefined}>
@@ -122,7 +139,7 @@ export function MultiSelectFilter({
         aria-label={label}
         aria-expanded={open}
         disabled={disabled}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => setOpen((value) => !value)}
         className={cn(
           TRIGGER_CLASS,
           selected.length > 0 && "text-white",
@@ -140,8 +157,8 @@ export function MultiSelectFilter({
             <input
               autoFocus
               value={query}
-              onChange={(e) => {
-                const next = e.target.value;
+              onChange={(event) => {
+                const next = event.target.value;
                 setQuery(next);
                 onRemoteSearch?.(next);
               }}
@@ -151,6 +168,23 @@ export function MultiSelectFilter({
             />
             {loading ? <LoaderCircle className="h-3.5 w-3.5 shrink-0 animate-spin text-white/40" /> : null}
           </div>
+
+          {retainedSelectedRows.length > 0 ? (
+            <div className="border-b border-zinc-800 py-1">
+              <p className="px-3 pb-1 pt-1.5 text-[11px] font-medium uppercase tracking-wide text-white/35">Selected</p>
+              {retainedSelectedRows.map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  onClick={() => toggleOption(option.id)}
+                  className="flex w-full items-center gap-2.5 whitespace-nowrap px-3 py-2 text-left text-sm text-white transition-colors hover:bg-zinc-800"
+                >
+                  <Checkbox on />
+                  <span className="truncate">{option.label}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
 
           {error ? (
             <div className="flex items-center justify-between gap-3 px-3 py-3 text-sm text-rose-300/80">
@@ -169,25 +203,31 @@ export function MultiSelectFilter({
             <p className="px-3 py-6 text-center text-sm text-white/60">{emptyText}</p>
           ) : (
             <div className="max-h-[260px] overflow-y-auto overscroll-contain py-1">
-              <button
-                type="button"
-                onClick={() => onChange(allSelected ? selected.filter((id) => !rows.some((o) => o.id === id)) : [...new Set([...selected, ...rows.map((o) => o.id)])])}
-                className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm font-medium text-white transition-colors hover:bg-zinc-800"
-              >
-                <Checkbox on={allSelected} />
-                {remoteSearch ? "Select Loaded" : "Select All"}
-              </button>
-              {rows.map((o) => (
+              {rows.length > 0 ? (
                 <button
-                  key={o.id}
                   type="button"
                   onClick={() =>
-                    onChange(selected.includes(o.id) ? selected.filter((x) => x !== o.id) : [...selected, o.id])
+                    onChange(
+                      allSelected
+                        ? selected.filter((id) => !rows.some((option) => option.id === id))
+                        : [...new Set([...selected, ...rows.map((option) => option.id)])],
+                    )
                   }
+                  className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm font-medium text-white transition-colors hover:bg-zinc-800"
+                >
+                  <Checkbox on={allSelected} />
+                  {remoteSearch ? "Select Loaded" : "Select All"}
+                </button>
+              ) : null}
+              {rows.map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  onClick={() => toggleOption(option.id)}
                   className="flex w-full items-center gap-2.5 whitespace-nowrap px-3 py-2 text-left text-sm text-white transition-colors hover:bg-zinc-800"
                 >
-                  <Checkbox on={selected.includes(o.id)} />
-                  <span className="truncate">{o.label}</span>
+                  <Checkbox on={selected.includes(option.id)} />
+                  <span className="truncate">{option.label}</span>
                 </button>
               ))}
               {hasMore && onLoadMore ? (
@@ -217,7 +257,6 @@ export function TextFilter({
   onChange,
 }: {
   label: string;
-  /** Controlled when provided; self-contained otherwise. */
   value?: string;
   onChange?: (value: string) => void;
 }) {
@@ -237,7 +276,7 @@ export function TextFilter({
         type="button"
         aria-label={label}
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => setOpen((value) => !value)}
         className={cn(TRIGGER_CLASS, "justify-start", current && "text-white")}
       >
         <span className="truncate">{current || label}</span>
@@ -247,7 +286,7 @@ export function TextFilter({
           <input
             autoFocus
             value={current}
-            onChange={(e) => commit(e.target.value)}
+            onChange={(event) => commit(event.target.value)}
             placeholder={`Enter ${label}`}
             aria-label={`Enter ${label}`}
             className="w-full rounded-md border border-zinc-700 bg-neutral-900 px-3 py-2 text-sm text-white outline-none placeholder:text-white/40 focus-visible:border-teal-500"
@@ -280,7 +319,7 @@ export function ToolbarMenu({
   const [query, setQuery] = useState("");
   const ref = useDismiss(open, () => setOpen(false));
 
-  const rows = items.filter((i) => i.toLowerCase().includes(query.trim().toLowerCase()));
+  const rows = items.filter((item) => item.toLowerCase().includes(query.trim().toLowerCase()));
 
   return (
     <div ref={ref} className="relative">
@@ -288,7 +327,7 @@ export function ToolbarMenu({
         type="button"
         aria-label={ariaLabel}
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => setOpen((value) => !value)}
         className={cn(
           "flex h-9 w-9 cursor-pointer items-center justify-center rounded-md border border-zinc-800 bg-neutral-900 transition-colors hover:border-zinc-700",
           open ? "text-white" : "text-white/60",
@@ -305,7 +344,7 @@ export function ToolbarMenu({
               <input
                 autoFocus
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                onChange={(event) => setQuery(event.target.value)}
                 placeholder={searchable}
                 aria-label={searchable}
                 className="w-full bg-transparent text-sm text-white outline-none placeholder:text-white/40"
@@ -314,15 +353,15 @@ export function ToolbarMenu({
           ) : null}
           {heading ? <p className="px-3 pb-1 pt-2.5 text-xs text-white/50">{heading}</p> : null}
           <div className="max-h-[340px] overflow-y-auto overscroll-contain py-1">
-            {rows.map((i) => (
+            {rows.map((item) => (
               <button
-                key={i}
+                key={item}
                 type="button"
-                onClick={() => onToggle(i)}
+                onClick={() => onToggle(item)}
                 className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm text-white transition-colors hover:bg-zinc-800"
               >
-                <Checkbox on={checked.includes(i)} />
-                {i}
+                <Checkbox on={checked.includes(item)} />
+                {item}
               </button>
             ))}
           </div>
@@ -343,7 +382,6 @@ export function TableSkeleton(props?: { template?: string; count?: number }) {
 }
 
 export function EmptyState({ title, body, icon }: { title: string; body?: string; icon: boolean }) {
-  // Calls uses the large illustrated state; the other subtabs use a plain line.
   if (!icon) {
     return <p className="py-10 text-center text-sm text-white/70">{title}</p>;
   }
@@ -371,12 +409,12 @@ export function RowsPerPageSelect({
       <select
         value={value}
         aria-label="Rows per page"
-        onChange={(e) => onChange(e.target.value)}
+        onChange={(event) => onChange(event.target.value)}
         className="h-8 cursor-pointer appearance-none rounded-md border border-zinc-800 bg-neutral-900 pl-3 pr-7 text-sm text-white outline-none focus-visible:border-teal-500"
       >
-        {ROWS_PER_PAGE.map((r) => (
-          <option key={r} value={r}>
-            {r}
+        {ROWS_PER_PAGE.map((rowCount) => (
+          <option key={rowCount} value={rowCount}>
+            {rowCount}
           </option>
         ))}
       </select>

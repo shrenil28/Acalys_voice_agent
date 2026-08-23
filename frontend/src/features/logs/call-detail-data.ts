@@ -32,12 +32,19 @@ export function dashboardCallToLogRow(call: DashboardCall): CallLogRow {
     endedReason: call.endedReason ?? "completed",
     customerPhone: call.customer?.number ?? "-",
     assistantPhone: call.phoneNumber ?? "-",
-    owner: {
-      id: call.assistantId,
-      name: call.assistantName || "Assistant",
-      version: call.assistantVersion ?? "v1",
-      kind: "assistant",
-    },
+    owner: call.squadId
+      ? {
+          id: call.squadId,
+          name: call.squadName ?? call.squadId,
+          version: "—",
+          kind: "squad",
+        }
+      : {
+          id: call.assistantId,
+          name: call.assistantName || "Assistant",
+          version: call.resolvedAssistantVersion ?? call.assistantVersion ?? "v1",
+          kind: "assistant",
+        },
   };
 }
 
