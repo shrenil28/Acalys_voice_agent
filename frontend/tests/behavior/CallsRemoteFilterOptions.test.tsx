@@ -21,6 +21,7 @@ vi.mock("@/lib/api/calls", () => ({
 }));
 
 import { useRemoteCallOptions } from "@/features/logs/CallsLogsPanel";
+import { MultiSelectFilter } from "@/features/logs/log-primitives";
 
 function selectedLabels(): string {
   return screen.getByTestId("selected-labels").textContent ?? "";
@@ -38,6 +39,28 @@ function Harness({ selected }: { selected: string[] }) {
       <div data-testid="search-options">{options.options.map((option) => option.label).join("|")}</div>
       <button type="button" onClick={() => options.setQuery("Other Squad")}>Search other</button>
     </div>
+  );
+}
+
+function FilterHarness({ selected }: { selected: string[] }) {
+  const options = useRemoteCallOptions("squad", selected);
+  return (
+    <MultiSelectFilter
+      label="Squads"
+      options={options.options}
+      selected={selected}
+      selectedOptions={options.selectedOptions}
+      onChange={() => undefined}
+      searchPlaceholder="Search squads..."
+      emptyText="No results found."
+      remoteSearch
+      onRemoteSearch={options.setQuery}
+      loading={options.loading}
+      error={options.error}
+      onRetry={options.retry}
+      hasMore={options.hasMore}
+      onLoadMore={options.loadMore}
+    />
   );
 }
 
@@ -117,5 +140,38 @@ describe("Calls remote selected-option hydration", () => {
       await Promise.resolve();
     });
     expect(selectedLabels()).not.toContain("Org A Stale Secret");
+  });
+
+  it("keeps a retained deleted selection separate from an empty successful retry result", async () => {
+    let recoverableAttempts = 0;
+    mocks.hydrate.mockResolvedValue([
+      { id: "sqd_deleted", label: "Historical Support", deleted: true },
+    ]);
+    mocks.list.mockImplementation(async (_kind: string, options: { q?: string }) => {
+      if (options.q === "recoverable") {
+        recoverableAttempts += 1;
+        if (recoverableAttempts === 1) throw new Error("Temporary Squad option failure");
+        return { items: [], hasMore: false };
+      }
+      return { items: [], hasMore: false };
+    });
+
+    render(<FilterHarness selected={["sqd_deleted"]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Squads" }));
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Historical Support (deleted)" })).toBeTruthy());
+    const search = screen.getByLabelText("Search squads...");
+    fireEvent.change(search, { target: { value: "recoverable" } });
+
+    await waitFor(() => expect(screen.getByText("Temporary Squad option failure")).toBeTruthy());
+    expect(screen.getByRole("button", { name: "Historical Support (deleted)" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getByText("No results found.")).toBeTruthy());
+
+    expect(search.getAttribute("value")).toBe("recoverable");
+    expect(screen.getByRole("button", { name: "Historical Support (deleted)" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Select Loaded" })).toBeNull();
+    expect(recoverableAttempts).toBe(2);
   });
 });
