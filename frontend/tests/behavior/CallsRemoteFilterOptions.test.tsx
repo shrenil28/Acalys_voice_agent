@@ -22,6 +22,14 @@ vi.mock("@/lib/api/calls", () => ({
 
 import { useRemoteCallOptions } from "@/features/logs/CallsLogsPanel";
 
+function selectedLabels(): string {
+  return screen.getByTestId("selected-labels").textContent ?? "";
+}
+
+function searchOptions(): string {
+  return screen.getByTestId("search-options").textContent ?? "";
+}
+
 function Harness({ selected }: { selected: string[] }) {
   const options = useRemoteCallOptions("squad", selected);
   return (
@@ -55,13 +63,13 @@ describe("Calls remote selected-option hydration", () => {
 
     render(<Harness selected={["sqd_selected"]} />);
 
-    await waitFor(() => expect(screen.getByTestId("selected-labels")).toHaveTextContent("Primary Squad"));
+    await waitFor(() => expect(selectedLabels()).toContain("Primary Squad"));
     expect(mocks.hydrate).toHaveBeenCalledTimes(1);
     expect(mocks.hydrate.mock.calls[0]?.[1]).toEqual(["sqd_selected"]);
 
     fireEvent.click(screen.getByRole("button", { name: "Search other" }));
-    await waitFor(() => expect(screen.getByTestId("search-options")).toHaveTextContent("Other Squad"));
-    expect(screen.getByTestId("selected-labels")).toHaveTextContent("Primary Squad");
+    await waitFor(() => expect(searchOptions()).toContain("Other Squad"));
+    expect(selectedLabels()).toContain("Primary Squad");
   });
 
   it("retains the deleted marker for an authoritative selected resource", async () => {
@@ -70,7 +78,7 @@ describe("Calls remote selected-option hydration", () => {
     ]);
 
     render(<Harness selected={["sqd_deleted"]} />);
-    await waitFor(() => expect(screen.getByTestId("selected-labels")).toHaveTextContent("Historical Support (deleted)"));
+    await waitFor(() => expect(selectedLabels()).toContain("Historical Support (deleted)"));
   });
 
   it("does not disclose a foreign selected resource label when hydration omits it", async () => {
@@ -78,8 +86,8 @@ describe("Calls remote selected-option hydration", () => {
 
     render(<Harness selected={["sqd_foreign"]} />);
     await waitFor(() => expect(mocks.hydrate).toHaveBeenCalled());
-    expect(screen.getByTestId("selected-labels")).toHaveTextContent("sqd_foreign");
-    expect(screen.getByTestId("selected-labels")).not.toHaveTextContent("Foreign Secret Squad");
+    expect(selectedLabels()).toContain("sqd_foreign");
+    expect(selectedLabels()).not.toContain("Foreign Secret Squad");
   });
 
   it("drops old-organization cached labels immediately and ignores stale hydration", async () => {
@@ -95,19 +103,19 @@ describe("Calls remote selected-option hydration", () => {
       .mockResolvedValueOnce([]);
 
     const view = render(<Harness selected={["sqd_shared"]} />);
-    await waitFor(() => expect(screen.getByTestId("selected-labels")).toHaveTextContent("Org A Selected Squad"));
+    await waitFor(() => expect(selectedLabels()).toContain("Org A Selected Squad"));
     await waitFor(() => expect(mocks.hydrate).toHaveBeenCalledTimes(1));
 
     mocks.organizationId = "org_b";
     view.rerender(<Harness selected={["sqd_shared"]} />);
-    expect(screen.getByTestId("selected-labels")).toHaveTextContent("sqd_shared");
-    expect(screen.getByTestId("selected-labels")).not.toHaveTextContent("Org A Selected Squad");
+    expect(selectedLabels()).toContain("sqd_shared");
+    expect(selectedLabels()).not.toContain("Org A Selected Squad");
 
     await waitFor(() => expect(mocks.hydrate).toHaveBeenCalledTimes(2));
     await act(async () => {
       resolveOldHydration?.([{ id: "sqd_shared", label: "Org A Stale Secret" }]);
       await Promise.resolve();
     });
-    expect(screen.getByTestId("selected-labels")).not.toHaveTextContent("Org A Stale Secret");
+    expect(selectedLabels()).not.toContain("Org A Stale Secret");
   });
 });
