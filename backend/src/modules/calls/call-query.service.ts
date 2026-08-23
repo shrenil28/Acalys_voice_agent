@@ -17,7 +17,7 @@ import {
   type SQL,
 } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
-import { assistants, calls, phoneNumbers } from "../../common/db/schema.js";
+import { assistants, calls, phoneNumbers, squads } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import type { Principal } from "../../common/http/request-context.js";
 import { requestHash } from "../idempotency/idempotency.js";
@@ -73,10 +73,15 @@ function dateRangeConditions(column: any, values: {
   return conditions;
 }
 
-function normalizeDashboardFingerprint(query: DashboardCallListQuery): string {
+function normalizedIds(values: readonly string[] | undefined): string[] {
+  return [...new Set(values ?? [])].sort();
+}
+
+export function normalizeDashboardFingerprint(query: DashboardCallListQuery): string {
   return requestHash({
     id: query.id ?? null,
     assistantIds: [...(query.assistantIds ?? [])].sort(),
+    squadIds: normalizedIds(query.squadIds),
     phoneNumberIds: [...(query.phoneNumberIds ?? [])].sort(),
     statuses: [...(query.statuses ?? [])].sort(),
     types: [...(query.types ?? [])].sort(),
@@ -99,7 +104,10 @@ function normalizeDashboardFingerprint(query: DashboardCallListQuery): string {
   });
 }
 
-function dashboardCursorCondition(query: DashboardCallListQuery, cursor: DashboardCursor | undefined): SQL<unknown> | undefined {
+function dashboardCursorCondition(
+  query: DashboardCallListQuery,
+  cursor: DashboardCursor | undefined,
+): SQL<unknown> | undefined {
   if (!cursor) return undefined;
   const expected = normalizeDashboardFingerprint(query);
   if (
@@ -108,30 +116,43 @@ function dashboardCursorCondition(query: DashboardCallListQuery, cursor: Dashboa
     || cursor.sortBy !== query.sortBy
     || cursor.sortDir !== query.sortDir
     || typeof cursor.id !== "string"
-  ) throw new ApiError(400, "CURSOR_QUERY_MISMATCH", "The pagination cursor does not belong to this filter/sort query.");
+  ) {
+    throw new ApiError(
+      400,
+      "CURSOR_QUERY_MISMATCH",
+      "The pagination cursor does not belong to this filter/sort query.",
+    );
+  }
 
   const idCmp = query.sortDir === "asc" ? gt(calls.id, cursor.id) : lt(calls.id, cursor.id);
   const valueCmp = (column: any, value: any) => query.sortDir === "asc" ? gt(column, value) : lt(column, value);
-
   switch (query.sortBy) {
     case "createdAt": {
-      if (typeof cursor.value !== "string" || Number.isNaN(Date.parse(cursor.value))) throw new ApiError(400, "INVALID_CURSOR", "The pagination cursor is invalid.");
+      if (typeof cursor.value !== "string" || Number.isNaN(Date.parse(cursor.value))) {
+        throw new ApiError(400, "INVALID_CURSOR", "The pagination cursor is invalid.");
+      }
       const value = new Date(cursor.value);
       return or(valueCmp(calls.createdAt, value), and(eq(calls.createdAt, value), idCmp));
     }
     case "cost": {
-      if (typeof cursor.value !== "number" || !Number.isFinite(cursor.value)) throw new ApiError(400, "INVALID_CURSOR", "The pagination cursor is invalid.");
+      if (typeof cursor.value !== "number" || !Number.isFinite(cursor.value)) {
+        throw new ApiError(400, "INVALID_CURSOR", "The pagination cursor is invalid.");
+      }
       return or(valueCmp(calls.costMicros, cursor.value), and(eq(calls.costMicros, cursor.value), idCmp));
     }
     case "startedAt": {
       if (cursor.value === null) return and(isNull(calls.startedAt), idCmp);
-      if (typeof cursor.value !== "string" || Number.isNaN(Date.parse(cursor.value))) throw new ApiError(400, "INVALID_CURSOR", "The pagination cursor is invalid.");
+      if (typeof cursor.value !== "string" || Number.isNaN(Date.parse(cursor.value))) {
+        throw new ApiError(400, "INVALID_CURSOR", "The pagination cursor is invalid.");
+      }
       const value = new Date(cursor.value);
       return or(valueCmp(calls.startedAt, value), and(eq(calls.startedAt, value), idCmp), isNull(calls.startedAt));
     }
     case "duration": {
       if (cursor.value === null) return and(isNull(calls.durationMs), idCmp);
-      if (typeof cursor.value !== "number" || !Number.isFinite(cursor.value)) throw new ApiError(400, "INVALID_CURSOR", "The pagination cursor is invalid.");
+      if (typeof cursor.value !== "number" || !Number.isFinite(cursor.value)) {
+        throw new ApiError(400, "INVALID_CURSOR", "The pagination cursor is invalid.");
+      }
       return or(valueCmp(calls.durationMs, cursor.value), and(eq(calls.durationMs, cursor.value), idCmp), isNull(calls.durationMs));
     }
   }
@@ -139,13 +160,22 @@ function dashboardCursorCondition(query: DashboardCallListQuery, cursor: Dashboa
 
 function dashboardOrder(query: DashboardCallListQuery): SQL<unknown>[] {
   const idOrder = query.sortDir === "asc" ? asc(calls.id) : desc(calls.id);
-  if (query.sortBy === "createdAt") return [query.sortDir === "asc" ? asc(calls.createdAt) : desc(calls.createdAt), idOrder];
-  if (query.sortBy === "cost") return [query.sortDir === "asc" ? asc(calls.costMicros) : desc(calls.costMicros), idOrder];
-  if (query.sortBy === "startedAt") return [sql`${calls.startedAt} ${sql.raw(query.sortDir === "asc" ? "ASC" : "DESC")} NULLS LAST`, idOrder];
+  if (query.sortBy === "createdAt") {
+    return [query.sortDir === "asc" ? asc(calls.createdAt) : desc(calls.createdAt), idOrder];
+  }
+  if (query.sortBy === "cost") {
+    return [query.sortDir === "asc" ? asc(calls.costMicros) : desc(calls.costMicros), idOrder];
+  }
+  if (query.sortBy === "startedAt") {
+    return [sql`${calls.startedAt} ${sql.raw(query.sortDir === "asc" ? "ASC" : "DESC")} NULLS LAST`, idOrder];
+  }
   return [sql`${calls.durationMs} ${sql.raw(query.sortDir === "asc" ? "ASC" : "DESC")} NULLS LAST`, idOrder];
 }
 
-function cursorValue(row: typeof calls.$inferSelect, sortBy: DashboardCallListQuery["sortBy"]): string | number | null {
+function cursorValue(
+  row: typeof calls.$inferSelect,
+  sortBy: DashboardCallListQuery["sortBy"],
+): string | number | null {
   switch (sortBy) {
     case "createdAt": return row.createdAt.toISOString();
     case "startedAt": return row.startedAt?.toISOString() ?? null;
@@ -162,34 +192,47 @@ export class CallQueryService {
     if (query.limit === 0) return [];
     const conditions: SQL<unknown>[] = [eq(calls.orgId, orgId)];
     if (query.id) conditions.push(eq(calls.id, query.id));
-    if (query.assistantId) conditions.push(eq(calls.assistantId, query.assistantId));
+    if (query.assistantId) {
+      conditions.push(and(eq(calls.targetKind, "assistant"), eq(calls.assistantId, query.assistantId))!);
+    }
     if (query.phoneNumberId) conditions.push(eq(calls.phoneNumberId, query.phoneNumberId));
-    conditions.push(...dateRangeConditions(calls.createdAt, { gt: query.createdAtGt, ge: query.createdAtGe, lt: query.createdAtLt, le: query.createdAtLe }));
-    conditions.push(...dateRangeConditions(calls.updatedAt, { gt: query.updatedAtGt, ge: query.updatedAtGe, lt: query.updatedAtLt, le: query.updatedAtLe }));
+    conditions.push(...dateRangeConditions(calls.createdAt, {
+      gt: query.createdAtGt, ge: query.createdAtGe, lt: query.createdAtLt, le: query.createdAtLe,
+    }));
+    conditions.push(...dateRangeConditions(calls.updatedAt, {
+      gt: query.updatedAtGt, ge: query.updatedAtGe, lt: query.updatedAtLt, le: query.updatedAtLe,
+    }));
     const allowlist = allowedAssistantCondition(principal);
     if (allowlist) conditions.push(allowlist);
 
-    const rows = await this.database.db.select().from(calls).where(and(...conditions))
-      .orderBy(desc(calls.createdAt), desc(calls.id)).limit(query.limit);
-    return rows.map((row) => serializeCall(row));
+    const rows = await this.database.db.select().from(calls)
+      .where(and(...conditions)).orderBy(desc(calls.createdAt), desc(calls.id)).limit(query.limit);
+    return rows.map((row) => serializeCall(row, undefined, { squadId: row.squadId }));
   }
 
   async getDashboard(orgId: string, id: string): Promise<DashboardCallEntity> {
     const [row] = await this.database.db.select({
       call: calls,
+      squadId: calls.squadId,
       assistantName: assistants.name,
       assistantDeletedAt: assistants.deletedAt,
+      squadName: squads.name,
+      squadDeletedAt: squads.deletedAt,
       phoneNumber: phoneNumbers.number,
       phoneNumberName: phoneNumbers.name,
       phoneNumberDeletedAt: phoneNumbers.deletedAt,
     }).from(calls)
       .innerJoin(assistants, and(eq(assistants.id, calls.assistantId), eq(assistants.orgId, calls.orgId)))
+      .leftJoin(squads, and(eq(squads.id, calls.squadId), eq(squads.orgId, calls.orgId)))
       .leftJoin(phoneNumbers, and(eq(phoneNumbers.id, calls.phoneNumberId), eq(phoneNumbers.orgId, calls.orgId)))
       .where(and(eq(calls.orgId, orgId), eq(calls.id, id))).limit(1);
     if (!row) throw Errors.notFound("call");
     return serializeDashboardCall(row.call, {
       assistantName: row.assistantName,
       assistantDeletedAt: row.assistantDeletedAt,
+      squadId: row.squadId,
+      squadName: row.squadName,
+      squadDeletedAt: row.squadDeletedAt,
       phoneNumber: row.phoneNumber,
       phoneNumberName: row.phoneNumberName,
       phoneNumberDeletedAt: row.phoneNumberDeletedAt,
@@ -203,14 +246,23 @@ export class CallQueryService {
   }> {
     const base: SQL<unknown>[] = [eq(calls.orgId, orgId)];
     if (query.id) base.push(eq(calls.id, query.id));
-    if (query.assistantIds?.length) base.push(inArray(calls.assistantId, query.assistantIds));
+    if (query.assistantIds?.length) {
+      base.push(and(eq(calls.targetKind, "assistant"), inArray(calls.assistantId, query.assistantIds))!);
+    }
+    if (query.squadIds?.length) {
+      base.push(and(eq(calls.targetKind, "squad"), inArray(calls.squadId, normalizedIds(query.squadIds)))!);
+    }
     if (query.phoneNumberIds?.length) base.push(inArray(calls.phoneNumberId, query.phoneNumberIds));
     if (query.statuses?.length) base.push(inArray(calls.status, query.statuses));
     if (query.types?.length) base.push(inArray(calls.type, query.types));
     if (query.customerPhone) base.push(eq(calls.customerPhone, query.customerPhone));
     if (query.endedReasons?.length) base.push(inArray(calls.endedReason, query.endedReasons));
-    base.push(...dateRangeConditions(calls.createdAt, { gt: query.createdAtGt, ge: query.createdAtGe, lt: query.createdAtLt, le: query.createdAtLe }));
-    base.push(...dateRangeConditions(calls.startedAt, { gt: query.startedAtGt, ge: query.startedAtGe, lt: query.startedAtLt, le: query.startedAtLe }));
+    base.push(...dateRangeConditions(calls.createdAt, {
+      gt: query.createdAtGt, ge: query.createdAtGe, lt: query.createdAtLt, le: query.createdAtLe,
+    }));
+    base.push(...dateRangeConditions(calls.startedAt, {
+      gt: query.startedAtGt, ge: query.startedAtGe, lt: query.startedAtLt, le: query.startedAtLe,
+    }));
     if (query.durationMin !== undefined) base.push(gte(calls.durationMs, Math.round(query.durationMin * 1000)));
     if (query.durationMax !== undefined) base.push(lte(calls.durationMs, Math.round(query.durationMax * 1000)));
     if (query.costMin !== undefined) base.push(gte(calls.costMicros, Math.round(query.costMin * 1_000_000)));
@@ -223,13 +275,17 @@ export class CallQueryService {
     const [rows, counts] = await Promise.all([
       this.database.db.select({
         call: calls,
+        squadId: calls.squadId,
         assistantName: assistants.name,
         assistantDeletedAt: assistants.deletedAt,
+        squadName: squads.name,
+        squadDeletedAt: squads.deletedAt,
         phoneNumber: phoneNumbers.number,
         phoneNumberName: phoneNumbers.name,
         phoneNumberDeletedAt: phoneNumbers.deletedAt,
       }).from(calls)
         .innerJoin(assistants, and(eq(assistants.id, calls.assistantId), eq(assistants.orgId, calls.orgId)))
+        .leftJoin(squads, and(eq(squads.id, calls.squadId), eq(squads.orgId, calls.orgId)))
         .leftJoin(phoneNumbers, and(eq(phoneNumbers.id, calls.phoneNumberId), eq(phoneNumbers.orgId, calls.orgId)))
         .where(and(...pageConditions))
         .orderBy(...dashboardOrder(query))
@@ -245,6 +301,9 @@ export class CallQueryService {
       items: page.map((row) => serializeDashboardCall(row.call, {
         assistantName: row.assistantName,
         assistantDeletedAt: row.assistantDeletedAt,
+        squadId: row.squadId,
+        squadName: row.squadName,
+        squadDeletedAt: row.squadDeletedAt,
         phoneNumber: row.phoneNumber,
         phoneNumberName: row.phoneNumberName,
         phoneNumberDeletedAt: row.phoneNumberDeletedAt,
@@ -269,65 +328,178 @@ export class CallQueryService {
   }> {
     const fingerprint = requestHash({ kind: query.kind, q: query.q.toLocaleLowerCase("en-US") });
     const cursor = decodeOpaque<OptionCursor>(query.cursor, "INVALID_CURSOR");
-    if (cursor && (cursor.v !== 1 || cursor.fingerprint !== fingerprint || typeof cursor.label !== "string" || typeof cursor.id !== "string")) {
-      throw new ApiError(400, "CURSOR_QUERY_MISMATCH", "The filter-option cursor does not belong to this search.");
+    if (
+      cursor
+      && (cursor.v !== 1
+        || cursor.fingerprint !== fingerprint
+        || typeof cursor.label !== "string"
+        || typeof cursor.id !== "string")
+    ) {
+      throw new ApiError(
+        400,
+        "CURSOR_QUERY_MISMATCH",
+        "The filter-option cursor does not belong to this search.",
+      );
     }
 
     if (query.kind === "endedReason") return this.endedReasonOptions(orgId, query, fingerprint, cursor);
     if (query.kind === "assistant") return this.assistantOptions(orgId, query, fingerprint, cursor);
+    if (query.kind === "squad") return this.squadOptions(orgId, query, fingerprint, cursor);
     return this.phoneNumberOptions(orgId, query, fingerprint, cursor);
   }
 
-  private async assistantOptions(orgId: string, query: DashboardCallFilterOptionsQuery, fingerprint: string, cursor?: OptionCursor) {
+  private async assistantOptions(
+    orgId: string,
+    query: DashboardCallFilterOptionsQuery,
+    fingerprint: string,
+    cursor?: OptionCursor,
+  ) {
     const label = sql<string>`coalesce(nullif(${assistants.name}, ''), ${calls.assistantId})`;
     const lowerLabel = sql<string>`lower(${label})`;
-    const conditions: SQL<unknown>[] = [eq(calls.orgId, orgId)];
-    if (query.q) conditions.push(or(ilike(assistants.name, `%${query.q}%`), ilike(calls.assistantId, `%${query.q}%`))!);
-    if (cursor) conditions.push(or(gt(lowerLabel, cursor.label.toLowerCase()), and(eq(lowerLabel, cursor.label.toLowerCase()), or(gt(label, cursor.label), and(eq(label, cursor.label), gt(calls.assistantId, cursor.id)))))!);
+    const conditions: SQL<unknown>[] = [eq(calls.orgId, orgId), eq(calls.targetKind, "assistant")];
+    if (query.q) {
+      conditions.push(or(ilike(assistants.name, `%${query.q}%`), ilike(calls.assistantId, `%${query.q}%`))!);
+    }
+    if (cursor) {
+      conditions.push(or(
+        gt(lowerLabel, cursor.label.toLowerCase()),
+        and(
+          eq(lowerLabel, cursor.label.toLowerCase()),
+          or(gt(label, cursor.label), and(eq(label, cursor.label), gt(calls.assistantId, cursor.id))),
+        ),
+      )!);
+    }
 
-    const rows = await this.database.db.select({ id: calls.assistantId, label, deletedAt: assistants.deletedAt })
-      .from(calls).innerJoin(assistants, and(eq(assistants.id, calls.assistantId), eq(assistants.orgId, calls.orgId)))
-      .where(and(...conditions)).groupBy(calls.assistantId, assistants.name, assistants.deletedAt)
-      .orderBy(lowerLabel, label, calls.assistantId).limit(query.limit + 1);
-    return this.optionPage(rows.map((row) => ({ id: row.id, label: row.label, deleted: row.deletedAt !== null })), query.limit, fingerprint);
+    const rows = await this.database.db.select({
+      id: calls.assistantId,
+      label,
+      deletedAt: assistants.deletedAt,
+    }).from(calls)
+      .innerJoin(assistants, and(eq(assistants.id, calls.assistantId), eq(assistants.orgId, calls.orgId)))
+      .where(and(...conditions))
+      .groupBy(calls.assistantId, assistants.name, assistants.deletedAt)
+      .orderBy(lowerLabel, label, calls.assistantId)
+      .limit(query.limit + 1);
+    return this.optionPage(
+      rows.map((row) => ({ id: row.id, label: row.label, deleted: row.deletedAt !== null })),
+      query.limit,
+      fingerprint,
+    );
   }
 
-  private async phoneNumberOptions(orgId: string, query: DashboardCallFilterOptionsQuery, fingerprint: string, cursor?: OptionCursor) {
-    const label = sql<string>`coalesce(${phoneNumbers.number}, ${phoneNumbers.sipUri}, nullif(${phoneNumbers.name}, ''), ${calls.phoneNumberId})`;
+  private async squadOptions(
+    orgId: string,
+    query: DashboardCallFilterOptionsQuery,
+    fingerprint: string,
+    cursor?: OptionCursor,
+  ) {
+    const label = sql<string>`coalesce(nullif(${squads.name}, ''), ${calls.squadId})`;
     const lowerLabel = sql<string>`lower(${label})`;
-    const conditions: SQL<unknown>[] = [eq(calls.orgId, orgId), isNotNull(calls.phoneNumberId)];
-    if (query.q) conditions.push(sql`${label} ILIKE ${`%${query.q}%`}`);
-    if (cursor) conditions.push(or(gt(lowerLabel, cursor.label.toLowerCase()), and(eq(lowerLabel, cursor.label.toLowerCase()), or(gt(label, cursor.label), and(eq(label, cursor.label), gt(calls.phoneNumberId, cursor.id)))))!);
+    const conditions: SQL<unknown>[] = [
+      eq(calls.orgId, orgId),
+      eq(calls.targetKind, "squad"),
+      isNotNull(calls.squadId),
+    ];
+    if (query.q) {
+      conditions.push(or(ilike(squads.name, `%${query.q}%`), ilike(calls.squadId, `%${query.q}%`))!);
+    }
+    if (cursor) {
+      conditions.push(or(
+        gt(lowerLabel, cursor.label.toLowerCase()),
+        and(
+          eq(lowerLabel, cursor.label.toLowerCase()),
+          or(gt(label, cursor.label), and(eq(label, cursor.label), gt(calls.squadId, cursor.id))),
+        ),
+      )!);
+    }
 
-    const rows = await this.database.db.select({ id: calls.phoneNumberId, label, deletedAt: phoneNumbers.deletedAt })
-      .from(calls).innerJoin(phoneNumbers, and(eq(phoneNumbers.id, calls.phoneNumberId), eq(phoneNumbers.orgId, calls.orgId)))
-      .where(and(...conditions)).groupBy(calls.phoneNumberId, phoneNumbers.number, phoneNumbers.sipUri, phoneNumbers.name, phoneNumbers.deletedAt)
-      .orderBy(lowerLabel, label, calls.phoneNumberId).limit(query.limit + 1);
+    const rows = await this.database.db.select({
+      id: calls.squadId,
+      label,
+      deletedAt: squads.deletedAt,
+    }).from(calls)
+      .innerJoin(squads, and(eq(squads.id, calls.squadId), eq(squads.orgId, calls.orgId)))
+      .where(and(...conditions))
+      .groupBy(calls.squadId, squads.name, squads.deletedAt)
+      .orderBy(lowerLabel, label, calls.squadId)
+      .limit(query.limit + 1);
     const options = rows.filter((row): row is typeof row & { id: string } => row.id !== null)
       .map((row) => ({ id: row.id, label: row.label, deleted: row.deletedAt !== null }));
     return this.optionPage(options, query.limit, fingerprint);
   }
 
-  private async endedReasonOptions(orgId: string, query: DashboardCallFilterOptionsQuery, fingerprint: string, cursor?: OptionCursor) {
+  private async phoneNumberOptions(
+    orgId: string,
+    query: DashboardCallFilterOptionsQuery,
+    fingerprint: string,
+    cursor?: OptionCursor,
+  ) {
+    const label = sql<string>`coalesce(${phoneNumbers.number}, ${phoneNumbers.sipUri}, nullif(${phoneNumbers.name}, ''), ${calls.phoneNumberId})`;
+    const lowerLabel = sql<string>`lower(${label})`;
+    const conditions: SQL<unknown>[] = [eq(calls.orgId, orgId), isNotNull(calls.phoneNumberId)];
+    if (query.q) conditions.push(sql`${label} ILIKE ${`%${query.q}%`}`);
+    if (cursor) {
+      conditions.push(or(
+        gt(lowerLabel, cursor.label.toLowerCase()),
+        and(
+          eq(lowerLabel, cursor.label.toLowerCase()),
+          or(gt(label, cursor.label), and(eq(label, cursor.label), gt(calls.phoneNumberId, cursor.id))),
+        ),
+      )!);
+    }
+
+    const rows = await this.database.db.select({
+      id: calls.phoneNumberId,
+      label,
+      deletedAt: phoneNumbers.deletedAt,
+    }).from(calls)
+      .innerJoin(phoneNumbers, and(eq(phoneNumbers.id, calls.phoneNumberId), eq(phoneNumbers.orgId, calls.orgId)))
+      .where(and(...conditions))
+      .groupBy(calls.phoneNumberId, phoneNumbers.number, phoneNumbers.sipUri, phoneNumbers.name, phoneNumbers.deletedAt)
+      .orderBy(lowerLabel, label, calls.phoneNumberId)
+      .limit(query.limit + 1);
+    const options = rows.filter((row): row is typeof row & { id: string } => row.id !== null)
+      .map((row) => ({ id: row.id, label: row.label, deleted: row.deletedAt !== null }));
+    return this.optionPage(options, query.limit, fingerprint);
+  }
+
+  private async endedReasonOptions(
+    orgId: string,
+    query: DashboardCallFilterOptionsQuery,
+    fingerprint: string,
+    cursor?: OptionCursor,
+  ) {
     const reason = calls.endedReason;
     const lowerReason = sql<string>`lower(${reason})`;
     const conditions: SQL<unknown>[] = [eq(calls.orgId, orgId), isNotNull(reason)];
     if (query.q) conditions.push(ilike(reason, `%${query.q}%`));
-    if (cursor) conditions.push(or(gt(lowerReason, cursor.label.toLowerCase()), and(eq(lowerReason, cursor.label.toLowerCase()), gt(reason, cursor.label)))!);
+    if (cursor) {
+      conditions.push(or(
+        gt(lowerReason, cursor.label.toLowerCase()),
+        and(eq(lowerReason, cursor.label.toLowerCase()), gt(reason, cursor.label)),
+      )!);
+    }
 
     const rows = await this.database.db.select({ reason }).from(calls).where(and(...conditions))
       .groupBy(reason).orderBy(lowerReason, reason).limit(query.limit + 1);
-    const options = rows.filter((row): row is { reason: string } => row.reason !== null).map((row) => ({ id: row.reason, label: row.reason }));
+    const options = rows.filter((row): row is { reason: string } => row.reason !== null)
+      .map((row) => ({ id: row.reason, label: row.reason }));
     return this.optionPage(options, query.limit, fingerprint);
   }
 
-  private optionPage(items: CallFilterOption[], limit: number, fingerprint: string): { items: CallFilterOption[]; nextCursor?: string } {
+  private optionPage(
+    items: CallFilterOption[],
+    limit: number,
+    fingerprint: string,
+  ): { items: CallFilterOption[]; nextCursor?: string } {
     const hasMore = items.length > limit;
     const page = hasMore ? items.slice(0, limit) : items;
     const last = page.at(-1);
     return {
       items: page,
-      ...(hasMore && last ? { nextCursor: encodeOpaque({ v: 1, fingerprint, label: last.label, id: last.id } satisfies OptionCursor) } : {}),
+      ...(hasMore && last
+        ? { nextCursor: encodeOpaque({ v: 1, fingerprint, label: last.label, id: last.id } satisfies OptionCursor) }
+        : {}),
     };
   }
 }

@@ -9,7 +9,9 @@ type AssistantMainTabProps = {
   assistant: AcalysAssistant;
   onUpdateModel: (updates: Partial<AcalysAssistant["model"]>) => void;
   onSelectConfigSection: (section: ConfigCardSection) => void;
-  onOpenComposer: () => void;
+  onOpenComposer?: () => void;
+  isComposerOpen?: boolean;
+  onCloseComposer?: () => void;
   onAddFile: (file: { id: string; name: string; size: string }) => void;
 };
 
@@ -419,6 +421,8 @@ function SystemPromptPanel({
   expanded,
   onToggleExpand,
   onOpenComposer,
+  isComposerOpen,
+  onCloseComposer,
   textareaClassName,
 }: {
   value: string;
@@ -426,12 +430,22 @@ function SystemPromptPanel({
   expanded: boolean;
   onToggleExpand: () => void;
   onOpenComposer?: () => void;
+  isComposerOpen?: boolean;
+  onCloseComposer?: () => void;
   textareaClassName: string;
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [generateOpen, setGenerateOpen] = useState(false);
+  const [prevIsComposerOpen, setPrevIsComposerOpen] = useState(isComposerOpen);
+  const [generateOpen, setGenerateOpen] = useState(isComposerOpen ?? false);
   const [editInstruction, setEditInstruction] = useState("");
+
+  if (isComposerOpen !== prevIsComposerOpen) {
+    setPrevIsComposerOpen(isComposerOpen);
+    if (isComposerOpen) {
+      setGenerateOpen(true);
+    }
+  }
 
   // Ctrl+I opens the same search the magnifier does, per the header's own hint.
   useEffect(() => {
@@ -448,14 +462,14 @@ function SystemPromptPanel({
   const closeGenerate = () => {
     setGenerateOpen(false);
     setEditInstruction("");
+    onCloseComposer?.();
   };
 
   const submitEdit = () => {
     const instruction = editInstruction.trim();
     if (!instruction) return;
-    // Until Composer orchestration is connected, append the instruction as a visible marker so
-    // the flow produces a real, observable result instead of silently closing.
-    onChange(`${value}\n\n<!-- edit requested: ${instruction} -->`);
+    const enhancedPrompt = `${value.trim()}\n\n## Custom Behavioral Rule\n- ${instruction}`;
+    onChange(enhancedPrompt);
     closeGenerate();
   };
 
@@ -696,6 +710,8 @@ export function AssistantMainTab({
   onUpdateModel,
   onSelectConfigSection,
   onOpenComposer,
+  isComposerOpen,
+  onCloseComposer,
   onAddFile,
 }: AssistantMainTabProps) {
   const [selectedPreset, setSelectedPreset] = useState<string | null>("balanced");
@@ -872,6 +888,8 @@ export function AssistantMainTab({
           expanded={false}
           onToggleExpand={() => setIsPromptExpanded(true)}
           onOpenComposer={onOpenComposer}
+          isComposerOpen={isComposerOpen}
+          onCloseComposer={onCloseComposer}
           textareaClassName="relative flex h-[260px] w-full resize-none rounded-md border border-zinc-800 bg-black px-3 py-2 text-sm leading-5 text-white outline-none focus-visible:border-teal-500"
         />
       </div>

@@ -3,7 +3,15 @@ import type { CallEntity, DashboardCallEntity, SubscriptionLimits } from "./call
 
 type CallRow = typeof calls.$inferSelect;
 
-export function serializeCall(row: CallRow, subscriptionLimits?: SubscriptionLimits): CallEntity {
+type CallTargetMetadata = {
+  squadId?: string | null;
+};
+
+export function serializeCall(
+  row: CallRow,
+  subscriptionLimits?: SubscriptionLimits,
+  target: CallTargetMetadata = {},
+): CallEntity {
   const customer = row.customer as CallEntity["customer"] | null;
   return {
     id: row.id,
@@ -11,6 +19,7 @@ export function serializeCall(row: CallRow, subscriptionLimits?: SubscriptionLim
     type: row.type,
     status: row.status,
     assistantId: row.assistantId,
+    ...(target.squadId ? { squadId: target.squadId } : {}),
     ...(row.assistantVersionRequested ? { assistantVersion: row.assistantVersionRequested } : {}),
     ...(row.resolvedAssistantVersionId ? { resolvedAssistantVersionId: row.resolvedAssistantVersionId } : {}),
     ...(row.resolvedAssistantVersionLabel ? { resolvedAssistantVersion: row.resolvedAssistantVersionLabel } : {}),
@@ -37,14 +46,19 @@ export function serializeCall(row: CallRow, subscriptionLimits?: SubscriptionLim
 export function serializeDashboardCall(row: CallRow, metadata: {
   assistantName: string;
   assistantDeletedAt: Date | null;
+  squadId: string | null;
+  squadName: string | null;
+  squadDeletedAt: Date | null;
   phoneNumber: string | null;
   phoneNumberName: string | null;
   phoneNumberDeletedAt: Date | null;
 }): DashboardCallEntity {
   return {
-    ...serializeCall(row),
+    ...serializeCall(row, undefined, { squadId: metadata.squadId }),
     assistantName: metadata.assistantName,
     assistantDeleted: metadata.assistantDeletedAt !== null,
+    squadName: metadata.squadName,
+    squadDeleted: metadata.squadId !== null && metadata.squadDeletedAt !== null,
     phoneNumber: metadata.phoneNumber,
     phoneNumberName: metadata.phoneNumberName,
     phoneNumberDeleted: metadata.phoneNumberDeletedAt !== null,

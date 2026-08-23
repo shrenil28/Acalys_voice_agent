@@ -75,12 +75,19 @@ function callToRow(call: DashboardCall): CallLogRow {
   return {
     id: call.id,
     shortId: shortenId(call.id),
-    owner: {
-      kind: "assistant",
-      id: call.assistantId,
-      name: call.assistantName,
-      version: call.resolvedAssistantVersion ?? call.assistantVersion ?? "—",
-    },
+    owner: call.squadId
+      ? {
+          kind: "squad",
+          id: call.squadId,
+          name: call.squadName ?? call.squadId,
+          version: "—",
+        }
+      : {
+          kind: "assistant",
+          id: call.assistantId,
+          name: call.assistantName,
+          version: call.resolvedAssistantVersion ?? call.assistantVersion ?? "—",
+        },
     assistantPhone: call.phoneNumber,
     customerPhone: call.customer?.number ?? null,
     type: API_TYPE_TO_LOG[call.type],
@@ -145,13 +152,17 @@ function useRemoteCallOptions(kind: CallFilterOptionKind, selected: string[]) {
   const [error, setError] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
   const cache = useRef(new Map<string, CallFilterOption>());
+  const loadMoreController = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    loadMoreController.current?.abort();
+    loadMoreController.current = null;
     const controller = new AbortController();
     setLoading(true);
     setError(null);
     listCallFilterOptions(kind, { q: debouncedQuery, signal: controller.signal })
       .then((result) => {
+        if (controller.signal.aborted) return;
         for (const item of result.items) cache.current.set(item.id, item);
         setItems(result.items);
         setNextCursor(result.nextCursor);
@@ -170,10 +181,14 @@ function useRemoteCallOptions(kind: CallFilterOptionKind, selected: string[]) {
 
   const loadMore = useCallback(async () => {
     if (!nextCursor || loading) return;
+    loadMoreController.current?.abort();
+    const controller = new AbortController();
+    loadMoreController.current = controller;
     setLoading(true);
     setError(null);
     try {
-      const result = await listCallFilterOptions(kind, { q: debouncedQuery, cursor: nextCursor });
+      const result = await listCallFilterOptions(kind, { q: debouncedQuery, cursor: nextCursor, signal: controller.signal });
+      if (controller.signal.aborted) return;
       for (const item of result.items) cache.current.set(item.id, item);
       setItems((current) => {
         const merged = new Map(current.map((item) => [item.id, item]));
@@ -182,11 +197,16 @@ function useRemoteCallOptions(kind: CallFilterOptionKind, selected: string[]) {
       });
       setNextCursor(result.nextCursor);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to load more options.");
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Unable to load more options.");
     } finally {
-      setLoading(false);
+      if (loadMoreController.current === controller) {
+        loadMoreController.current = null;
+        setLoading(false);
+      }
     }
   }, [kind, debouncedQuery, nextCursor, loading]);
+
+  useEffect(() => () => loadMoreController.current?.abort(), []);
 
   const selectedOptions = useMemo(
     () => selected.map((id) => displayOption(cache.current.get(id) ?? { id, label: id })),
@@ -212,6 +232,11 @@ function backendSort(sort: LogSort | null): Pick<CallsListQuery, "sortBy" | "sor
   return { sortBy: "createdAt", sortDir: "desc" };
 }
 
+function parseSquadUrlState(raw: string | null): string[] {
+  if (!raw) return [];
+  return [...new Set(raw.split(",").map((value) => value.trim()).filter(Boolean))].sort();
+}
+
 export function CallsLogsPanel() {
   const filters = useLogFilters({
     defaultPreset: "7d",
@@ -223,7 +248,6 @@ export function CallsLogsPanel() {
   const pathname = usePathname();
   const searchParams = useSearchParams();
 
-  const [squads, setSquads] = useState<string[]>([]);
   const [callId, setCallId] = useState("");
   const [customerPhone, setCustomerPhone] = useState("");
   const [phoneNumbers, setPhoneNumbers] = useState<string[]>([]);
@@ -242,11 +266,23 @@ export function CallsLogsPanel() {
   const [detail, setDetail] = useState<DashboardCall | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
 
+  const squads = useMemo(() => parseSquadUrlState(searchParams.get("squads")), [searchParams]);
+  const setSquads = useCallback((next: string[]) => {
+    const normalized = [...new Set(next.map((value) => value.trim()).filter(Boolean))].sort();
+    const params = new URLSearchParams(searchParams.toString());
+    if (normalized.length) params.set("squads", normalized.join(","));
+    else params.delete("squads");
+    setPageState({ identity: "", history: [] });
+    const search = params.toString();
+    router.push(search ? `${pathname}?${search}` : pathname, { scroll: false });
+  }, [pathname, router, searchParams]);
+
   const active = useCallback((name: string) => filters.activeFilters.includes(name), [filters.activeFilters]);
   const debouncedCallId = useDebounced(callId.trim());
   const debouncedCustomerPhone = useDebounced(customerPhone.trim());
 
   const assistantOptions = useRemoteCallOptions("assistant", filters.owners);
+  const squadOptions = useRemoteCallOptions("squad", squads);
   const phoneOptions = useRemoteCallOptions("phoneNumber", phoneNumbers);
   const reasonOptions = useRemoteCallOptions("endedReason", reasons);
 
@@ -258,14 +294,14 @@ export function CallsLogsPanel() {
     }
     if (active("Call ID") && debouncedCallId) query.id = debouncedCallId;
     if (active("Assistants") && filters.owners.length) query.assistantIds = filters.owners;
-    // Squad stays visually present but has no backend criterion until Calls own a real squadId.
+    if (active("Squads") && squads.length) query.squadIds = squads;
     if (active("Phone Numbers") && phoneNumbers.length) query.phoneNumberIds = phoneNumbers;
     if (active("Call Types") && types.length) query.types = types.map((type) => LOG_TYPE_TO_API[type as CallLogType]);
     if (active("Customer Phone Number") && debouncedCustomerPhone) query.customerPhone = debouncedCustomerPhone;
     if (active("Ended Reason") && reasons.length) query.endedReasons = reasons;
     if (active("Call Status") && statuses.length) query.statuses = statuses;
     return query;
-  }, [active, sort, filters.range.start, filters.range.end, filters.owners, debouncedCallId, phoneNumbers, types, debouncedCustomerPhone, reasons, statuses]);
+  }, [active, sort, filters.range.start, filters.range.end, filters.owners, squads, debouncedCallId, phoneNumbers, types, debouncedCustomerPhone, reasons, statuses]);
 
   const queryIdentity = useMemo(() => JSON.stringify({ ...queryBase, limit: pageSize }), [queryBase, pageSize]);
 
@@ -278,6 +314,9 @@ export function CallsLogsPanel() {
   useEffect(() => {
     const controller = new AbortController();
     let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) setLoading(true);
+    });
 
     listDashboardCalls({ ...queryBase, limit: pageSize, cursor: effectiveCursor }, controller.signal)
       .then((result) => {
@@ -392,12 +431,19 @@ export function CallsLogsPanel() {
         return (
           <MultiSelectFilter
             label="Squads"
-            options={[]}
+            options={squadOptions.options}
+            selectedOptions={squadOptions.selectedOptions}
             selected={squads}
             onChange={setSquads}
-            disabled
-            disabledHint="Squad filtering will be enabled when Calls have real squad runtime ownership."
-            footer="Squad runtime ownership is not implemented yet."
+            searchPlaceholder="Search squads..."
+            emptyText="No results found."
+            remoteSearch
+            onRemoteSearch={squadOptions.setQuery}
+            loading={squadOptions.loading}
+            error={squadOptions.error}
+            onRetry={squadOptions.retry}
+            hasMore={squadOptions.hasMore}
+            onLoadMore={squadOptions.loadMore}
           />
         );
       case "Phone Numbers":

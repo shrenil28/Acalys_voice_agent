@@ -12,13 +12,14 @@ import {
   organizationConcurrencyLimits,
   outboxEvents,
   phoneNumbers,
+  squads,
 } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import type { Principal } from "../../common/http/request-context.js";
 import { newId } from "../../common/security/ids.js";
-import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
 import type { AssistantRuntimeConfiguration } from "../assistants/assistant-runtime.types.js";
+import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
 import { assertCallTransition } from "./call-state-machine.js";
 import { serializeCall } from "./call.presenter.js";
 import type { CreateCallInput } from "./call.schemas.js";
@@ -31,9 +32,17 @@ class IdempotencyRaceError extends Error {}
 
 type CreateContext = { principal: Principal; requestId?: string };
 type CallRow = typeof calls.$inferSelect;
+type ResolvedCallTarget = {
+  targetKind: "assistant" | "squad";
+  assistantId: string;
+  squadId?: string;
+};
 
 function actor(context: CreateContext) {
-  return { actorType: context.principal.authType === "session" ? "user" : "api_key", actorId: context.principal.actorId };
+  return {
+    actorType: context.principal.authType === "session" ? "user" : "api_key",
+    actorId: context.principal.actorId,
+  };
 }
 
 @Injectable()
@@ -51,9 +60,6 @@ export class CallService {
     idempotencyRoute = "POST /call",
   ): Promise<CallEntity | CallEntity[]> {
     this.assertSupportedTarget(input);
-    const assistantId = input.assistantId!;
-    this.assertAssistantAllowlist(context.principal, assistantId);
-
     const idempotencyKey = rawIdempotencyKey ? this.parseIdempotencyKey(rawIdempotencyKey) : undefined;
     const hash = requestHash(input);
     if (idempotencyKey) {
@@ -65,10 +71,8 @@ export class CallService {
     const isWeb = input.transport?.type === "web";
     const customers = isWeb ? [undefined] : (input.customers ?? [input.customer!]);
     const batchId = customers.length > 1 ? newId("callBatch") : null;
-
-    if (input.schedulePlan) {
-      const earliest = new Date(input.schedulePlan.earliestAt);
-      if (earliest <= now) throw Errors.validation({ schedulePlan: "schedulePlan.earliestAt must be in the future." });
+    if (input.schedulePlan && new Date(input.schedulePlan.earliestAt) <= now) {
+      throw Errors.validation({ schedulePlan: "schedulePlan.earliestAt must be in the future." });
     }
 
     try {
@@ -81,26 +85,29 @@ export class CallService {
             lt(idempotencyKeys.expiresAt, now),
           ));
           const reserved = await tx.insert(idempotencyKeys).values({
-            id: newId("idempotency"), orgId, key: idempotencyKey, route: idempotencyRoute,
-            requestHash: hash, resourceType: customers.length > 1 ? "call_batch" : "call",
+            id: newId("idempotency"),
+            orgId,
+            key: idempotencyKey,
+            route: idempotencyRoute,
+            requestHash: hash,
+            resourceType: customers.length > 1 ? "call_batch" : "call",
             expiresAt: new Date(now.getTime() + IDEMPOTENCY_TTL_MS),
           }).onConflictDoNothing().returning({ id: idempotencyKeys.id });
           if (!reserved.length) throw new IdempotencyRaceError();
         }
 
         if (!isWeb) await this.assertPhoneNumberTx(tx, orgId, input.phoneNumberId!);
+        const target = await this.resolveTargetTx(tx, orgId, input, context.principal);
+        const assistantId = target.assistantId;
 
         let runtime: AssistantRuntimeConfiguration | undefined;
-        if (!input.schedulePlan) {
+        if (input.schedulePlan) {
+          await this.assistantRuntime.assertSchedulableTx(tx, orgId, assistantId, input.assistantVersion);
+        } else {
           runtime = await this.assistantRuntime.resolveTx(tx, orgId, assistantId, {
             source: isWeb ? "web" : "outbound",
             ...(input.assistantVersion ? { assistantVersion: input.assistantVersion } : {}),
           });
-        } else {
-          // Scheduled Calls deliberately do not resolve current runtime dependencies here.
-          // "current" may be unpublished today and become valid before execution eligibility; an
-          // explicit pin only validates that its immutable published Assistant version exists.
-          await this.assistantRuntime.assertSchedulableTx(tx, orgId, assistantId, input.assistantVersion);
         }
 
         const initialStatus: CallStatus = input.schedulePlan ? "scheduled" : "queued";
@@ -115,6 +122,8 @@ export class CallService {
           type: isWeb ? "webCall" as const : "outboundPhoneCall" as const,
           status: initialStatus,
           assistantId,
+          targetKind: target.targetKind,
+          squadId: target.squadId ?? null,
           assistantVersionRequested: input.assistantVersion ?? null,
           resolvedAssistantVersionId: runtime?.assistantVersionId ?? null,
           resolvedAssistantVersionLabel: runtime?.assistantVersion ?? null,
@@ -126,12 +135,15 @@ export class CallService {
           createdAt: now,
           updatedAt: now,
         }))).returning();
-        if (insertedRows.length !== plans.length) throw new Error("Call batch insert returned an unexpected row count.");
-
-        if (runtime) {
-          await tx.insert(callRuntimeResolutions).values(plans.map(({ callId }) => this.runtimeResolutionValues(callId, runtime!, now)));
+        if (insertedRows.length !== plans.length) {
+          throw new Error("Call batch insert returned an unexpected row count.");
         }
 
+        if (runtime) {
+          await tx.insert(callRuntimeResolutions).values(
+            plans.map(({ callId }) => this.runtimeResolutionValues(callId, runtime!, now)),
+          );
+        }
         await tx.insert(callDispatchJobs).values(plans.map(({ callId }) => ({
           id: newId("callDispatchJob"),
           orgId,
@@ -145,24 +157,48 @@ export class CallService {
           createdAt: now,
           updatedAt: now,
         })));
-
         await tx.insert(callStateTransitions).values(plans.map(({ callId }) => ({
-          id: newId("callTransition"), orgId, callId, sequence: 1, fromStatus: null, toStatus: initialStatus,
-          reason: input.schedulePlan ? "call.scheduled" : "call.created", actorType: actorIdentity.actorType,
-          actorId: actorIdentity.actorId, metadata: {}, createdAt: now,
+          id: newId("callTransition"),
+          orgId,
+          callId,
+          sequence: 1,
+          fromStatus: null,
+          toStatus: initialStatus,
+          reason: input.schedulePlan ? "call.scheduled" : "call.created",
+          actorType: actorIdentity.actorType,
+          actorId: actorIdentity.actorId,
+          metadata: {},
+          createdAt: now,
         })));
         await tx.insert(outboxEvents).values(plans.map(({ callId }) => ({
-          id: newId("event"), orgId, eventType: input.schedulePlan ? "call.scheduled" : "call.queued",
-          aggregateType: "call", aggregateId: callId,
-          payload: { callId, assistantId, status: initialStatus },
+          id: newId("event"),
+          orgId,
+          eventType: input.schedulePlan ? "call.scheduled" : "call.queued",
+          aggregateType: "call",
+          aggregateId: callId,
+          payload: {
+            callId,
+            targetKind: target.targetKind,
+            assistantId,
+            ...(target.squadId ? { squadId: target.squadId } : {}),
+            status: initialStatus,
+          },
           createdAt: now,
         })));
         await tx.insert(auditEvents).values(plans.map(({ callId }) => ({
-          id: newId("audit"), orgId, actorType: actorIdentity.actorType, actorId: actorIdentity.actorId,
-          action: "call.created", resourceType: "call", resourceId: callId, requestId: context.requestId,
+          id: newId("audit"),
+          orgId,
+          actorType: actorIdentity.actorType,
+          actorId: actorIdentity.actorId,
+          action: "call.created",
+          resourceType: "call",
+          resourceId: callId,
+          requestId: context.requestId,
           metadata: {
             type: isWeb ? "webCall" : "outboundPhoneCall",
+            targetKind: target.targetKind,
             assistantId,
+            ...(target.squadId ? { squadId: target.squadId } : {}),
             ...(input.assistantVersion ? { assistantVersion: input.assistantVersion } : {}),
             scheduled: Boolean(input.schedulePlan),
             batch: customers.length > 1,
@@ -177,14 +213,18 @@ export class CallService {
           if (!row) throw new Error(`Call insert result is missing ${callId}.`);
           return row;
         });
-        const response = created.map((row) => serializeCall(row, subscriptionLimits));
+        const response = created.map((row) => serializeCall(row, subscriptionLimits, { squadId: row.squadId }));
         const result: CallEntity | CallEntity[] = response.length === 1 ? response[0]! : response;
         if (idempotencyKey) {
           await tx.update(idempotencyKeys).set({
             resourceId: created.length === 1 ? created[0]!.id : batchId,
             responseStatus: 201,
             responseBody: result,
-          }).where(and(eq(idempotencyKeys.orgId, orgId), eq(idempotencyKeys.route, idempotencyRoute), eq(idempotencyKeys.key, idempotencyKey)));
+          }).where(and(
+            eq(idempotencyKeys.orgId, orgId),
+            eq(idempotencyKeys.route, idempotencyRoute),
+            eq(idempotencyKeys.key, idempotencyKey),
+          ));
         }
         return result;
       });
@@ -199,10 +239,12 @@ export class CallService {
 
   async get(orgId: string, id: string, principal?: Principal): Promise<CallEntity> {
     const conditions: SQL<unknown>[] = [eq(calls.id, id), eq(calls.orgId, orgId)];
-    if (principal?.authType === "apiKey" && principal.allowedAssistants?.length) conditions.push(inArray(calls.assistantId, [...principal.allowedAssistants]));
+    if (principal?.authType === "apiKey" && principal.allowedAssistants?.length) {
+      conditions.push(inArray(calls.assistantId, [...principal.allowedAssistants]));
+    }
     const [row] = await this.database.db.select().from(calls).where(and(...conditions)).limit(1);
     if (!row) throw Errors.notFound("call");
-    return serializeCall(row);
+    return serializeCall(row, undefined, { squadId: row.squadId });
   }
 
   async transition(orgId: string, id: string, toStatus: CallStatus, options: {
@@ -216,9 +258,6 @@ export class CallService {
     return this.database.db.transaction((tx) => this.transitionTx(tx, orgId, id, toStatus, options));
   }
 
-  /** Internal transaction-aware transition used by the dispatcher so Call state/history/outbox
-   * can commit atomically with job/attempt/lease ownership changes. Call must always be locked
-   * before its dispatch job on paths that may terminate it. */
   async transitionTx(tx: any, orgId: string, id: string, toStatus: CallStatus, options: {
     reason?: string;
     actorType: string;
@@ -228,9 +267,10 @@ export class CallService {
     resolvedAssistantVersionLabel?: string;
     now?: Date;
   }): Promise<CallEntity> {
-    const [row] = await tx.select().from(calls).where(and(eq(calls.orgId, orgId), eq(calls.id, id))).limit(1).for("update");
+    const [row] = await tx.select().from(calls)
+      .where(and(eq(calls.orgId, orgId), eq(calls.id, id))).limit(1).for("update");
     if (!row) throw Errors.notFound("call");
-    if (row.status === toStatus) return serializeCall(row);
+    if (row.status === toStatus) return serializeCall(row, undefined, { squadId: row.squadId });
     assertCallTransition(row.status, toStatus);
 
     if ((options.resolvedAssistantVersionId === undefined) !== (options.resolvedAssistantVersionLabel === undefined)) {
@@ -239,18 +279,24 @@ export class CallService {
     if (row.resolvedAssistantVersionId && options.resolvedAssistantVersionId && (
       row.resolvedAssistantVersionId !== options.resolvedAssistantVersionId
       || row.resolvedAssistantVersionLabel !== options.resolvedAssistantVersionLabel
-    )) throw new Error("resolved assistant version cannot change after selection");
+    )) {
+      throw new Error("resolved assistant version cannot change after selection");
+    }
 
     const effectiveResolvedVersionId = row.resolvedAssistantVersionId ?? options.resolvedAssistantVersionId;
     if (["queued", "ringing", "in-progress", "forwarding"].includes(toStatus) && !effectiveResolvedVersionId) {
-      throw new ApiError(409, "CALL_RUNTIME_VERSION_REQUIRED", "A Call must resolve an exact published Assistant version before it can enter an executable state.", { toStatus });
+      throw new ApiError(
+        409,
+        "CALL_RUNTIME_VERSION_REQUIRED",
+        "A Call must resolve an exact published Assistant version before it can enter an executable state.",
+        { toStatus },
+      );
     }
 
     const now = options.now ?? new Date();
     const [{ nextSequence = 2 } = { nextSequence: 2 }] = await tx.select({
       nextSequence: sql<number>`coalesce(max(${callStateTransitions.sequence}), 0)::int + 1`,
     }).from(callStateTransitions).where(eq(callStateTransitions.callId, id));
-
     const [updated] = await tx.update(calls).set({
       status: toStatus,
       ...(options.resolvedAssistantVersionId ? {
@@ -258,21 +304,36 @@ export class CallService {
         resolvedAssistantVersionLabel: options.resolvedAssistantVersionLabel!,
       } : {}),
       ...(toStatus === "in-progress" && !row.startedAt ? { startedAt: now } : {}),
-      ...(toStatus === "ended" ? { endedAt: now, endedReason: options.endedReason ?? row.endedReason ?? "unknown" } : {}),
+      ...(toStatus === "ended"
+        ? { endedAt: now, endedReason: options.endedReason ?? row.endedReason ?? "unknown" }
+        : {}),
       updatedAt: now,
     }).where(and(eq(calls.orgId, orgId), eq(calls.id, id))).returning();
     if (!updated) throw Errors.notFound("call");
 
     await tx.insert(callStateTransitions).values({
-      id: newId("callTransition"), orgId, callId: id, sequence: nextSequence,
-      fromStatus: row.status, toStatus, reason: options.reason ?? null,
-      actorType: options.actorType, actorId: options.actorId ?? null, metadata: {}, createdAt: now,
+      id: newId("callTransition"),
+      orgId,
+      callId: id,
+      sequence: nextSequence,
+      fromStatus: row.status,
+      toStatus,
+      reason: options.reason ?? null,
+      actorType: options.actorType,
+      actorId: options.actorId ?? null,
+      metadata: {},
+      createdAt: now,
     });
     await tx.insert(outboxEvents).values({
-      id: newId("event"), orgId, eventType: "call.status.updated", aggregateType: "call", aggregateId: id,
-      payload: { callId: id, fromStatus: row.status, toStatus }, createdAt: now,
+      id: newId("event"),
+      orgId,
+      eventType: "call.status.updated",
+      aggregateType: "call",
+      aggregateId: id,
+      payload: { callId: id, fromStatus: row.status, toStatus },
+      createdAt: now,
     });
-    return serializeCall(updated);
+    return serializeCall(updated, undefined, { squadId: updated.squadId });
   }
 
   runtimeResolutionValues(callId: string, runtime: AssistantRuntimeConfiguration, now = new Date()) {
@@ -296,19 +357,76 @@ export class CallService {
   }
 
   private assertSupportedTarget(input: CreateCallInput): void {
-    if (!input.assistantId) throw new ApiError(422, "CALL_TARGET_MODE_UNAVAILABLE", "This phase supports saved assistantId call targets. Transient assistants and Squads will be enabled with their runtime resolvers.", {});
-    if (input.phoneNumber) throw new ApiError(422, "TRANSIENT_PHONE_NUMBER_UNAVAILABLE", "This phase requires a saved organization phoneNumberId for outbound phone calls.", {});
+    if (input.assistant || input.squad) {
+      throw new ApiError(
+        422,
+        "CALL_TARGET_MODE_UNAVAILABLE",
+        "This phase supports saved assistantId and saved squadId Call targets. Transient Assistant and Squad configurations require their future runtime resolvers.",
+        {},
+      );
+    }
+    if (!input.assistantId && !input.squadId) {
+      throw new ApiError(
+        422,
+        "CALL_TARGET_MODE_UNAVAILABLE",
+        "A saved assistantId or saved squadId Call target is required.",
+        {},
+      );
+    }
+    if (input.phoneNumber) {
+      throw new ApiError(
+        422,
+        "TRANSIENT_PHONE_NUMBER_UNAVAILABLE",
+        "This phase requires a saved organization phoneNumberId for outbound phone calls.",
+        {},
+      );
+    }
   }
 
-  private assertAssistantAllowlist(principal: Principal, assistantId: string): void {
+  private async resolveTargetTx(
+    tx: any,
+    orgId: string,
+    input: CreateCallInput,
+    principal: Principal,
+  ): Promise<ResolvedCallTarget> {
+    if (input.assistantId) {
+      this.assertAssistantAllowlist(principal, input.assistantId, "assistant");
+      return { targetKind: "assistant", assistantId: input.assistantId };
+    }
+
+    const [squad] = await tx.select({
+      id: squads.id,
+      entryAssistantId: squads.entryAssistantId,
+    }).from(squads).where(and(
+      eq(squads.orgId, orgId),
+      eq(squads.id, input.squadId!),
+      isNull(squads.deletedAt),
+    )).limit(1).for("update");
+    if (!squad) throw Errors.notFound("squad");
+
+    this.assertAssistantAllowlist(principal, squad.entryAssistantId, "squad");
+    return {
+      targetKind: "squad",
+      assistantId: squad.entryAssistantId,
+      squadId: squad.id,
+    };
+  }
+
+  private assertAssistantAllowlist(
+    principal: Principal,
+    assistantId: string,
+    hiddenResource: "assistant" | "squad",
+  ): void {
     if (principal.authType !== "apiKey") return;
     const allowed = principal.allowedAssistants ?? [];
-    if (allowed.length > 0 && !allowed.includes(assistantId)) throw Errors.notFound("assistant");
+    if (allowed.length > 0 && !allowed.includes(assistantId)) throw Errors.notFound(hiddenResource);
   }
 
   private async assertPhoneNumberTx(tx: any, orgId: string, phoneNumberId: string): Promise<void> {
     const [row] = await tx.select({ id: phoneNumbers.id }).from(phoneNumbers).where(and(
-      eq(phoneNumbers.id, phoneNumberId), eq(phoneNumbers.orgId, orgId), isNull(phoneNumbers.deletedAt),
+      eq(phoneNumbers.id, phoneNumberId),
+      eq(phoneNumbers.orgId, orgId),
+      isNull(phoneNumbers.deletedAt),
     )).limit(1).for("share");
     if (!row) throw Errors.notFound("phone_number");
   }
@@ -316,11 +434,13 @@ export class CallService {
   private async readSubscriptionLimitsTx(tx: any, orgId: string): Promise<SubscriptionLimits> {
     await tx.insert(organizationConcurrencyLimits).values({ orgId, concurrencyLimit: 10 }).onConflictDoNothing();
     const [allocation] = await tx.select({ concurrencyLimit: organizationConcurrencyLimits.concurrencyLimit })
-      .from(organizationConcurrencyLimits).where(eq(organizationConcurrencyLimits.orgId, orgId)).limit(1);
+      .from(organizationConcurrencyLimits)
+      .where(eq(organizationConcurrencyLimits.orgId, orgId))
+      .limit(1);
     if (!allocation) throw new Error("Organization concurrency allocation is missing.");
-    const [usage] = await tx.select({ count: sql<number>`count(*)::int` }).from(callConcurrencyLeases).where(and(
-      eq(callConcurrencyLeases.orgId, orgId), isNull(callConcurrencyLeases.releasedAt),
-    ));
+    const [usage] = await tx.select({ count: sql<number>`count(*)::int` })
+      .from(callConcurrencyLeases)
+      .where(and(eq(callConcurrencyLeases.orgId, orgId), isNull(callConcurrencyLeases.releasedAt)));
     const active = usage?.count ?? 0;
     const remaining = Math.max(0, allocation.concurrencyLimit - active);
     return {
@@ -331,19 +451,48 @@ export class CallService {
   }
 
   private parseIdempotencyKey(raw: string): string {
-    try { return validateIdempotencyKey(raw); }
-    catch (cause) { throw Errors.validation({ idempotencyKey: cause instanceof Error ? cause.message : "Invalid Idempotency-Key." }); }
+    try {
+      return validateIdempotencyKey(raw);
+    } catch (cause) {
+      throw Errors.validation({
+        idempotencyKey: cause instanceof Error ? cause.message : "Invalid Idempotency-Key.",
+      });
+    }
   }
 
-  private async readIdempotencyReplay(orgId: string, route: string, key: string, hash: string, race = false): Promise<CallEntity | CallEntity[] | undefined> {
+  private async readIdempotencyReplay(
+    orgId: string,
+    route: string,
+    key: string,
+    hash: string,
+    race = false,
+  ): Promise<CallEntity | CallEntity[] | undefined> {
     const now = new Date();
     const [row] = await this.database.db.select().from(idempotencyKeys).where(and(
-      eq(idempotencyKeys.orgId, orgId), eq(idempotencyKeys.route, route), eq(idempotencyKeys.key, key), gt(idempotencyKeys.expiresAt, now),
+      eq(idempotencyKeys.orgId, orgId),
+      eq(idempotencyKeys.route, route),
+      eq(idempotencyKeys.key, key),
+      gt(idempotencyKeys.expiresAt, now),
     )).limit(1);
     if (!row) return undefined;
-    if (row.requestHash !== hash) throw Errors.conflict("IDEMPOTENCY_KEY_REUSED", "Idempotency-Key was already used with a different Call request.");
-    if (row.responseStatus === 201 && row.responseBody) return row.responseBody as CallEntity | CallEntity[];
-    if (race) throw Errors.conflict("IDEMPOTENCY_REQUEST_IN_PROGRESS", "A request with this Idempotency-Key is still being committed. Retry the same request.");
-    throw Errors.conflict("IDEMPOTENCY_REQUEST_IN_PROGRESS", "A request with this Idempotency-Key is already in progress.");
+    if (row.requestHash !== hash) {
+      throw Errors.conflict(
+        "IDEMPOTENCY_KEY_REUSED",
+        "Idempotency-Key was already used with a different Call request.",
+      );
+    }
+    if (row.responseStatus === 201 && row.responseBody) {
+      return row.responseBody as CallEntity | CallEntity[];
+    }
+    if (race) {
+      throw Errors.conflict(
+        "IDEMPOTENCY_REQUEST_IN_PROGRESS",
+        "A request with this Idempotency-Key is still being committed. Retry the same request.",
+      );
+    }
+    throw Errors.conflict(
+      "IDEMPOTENCY_REQUEST_IN_PROGRESS",
+      "A request with this Idempotency-Key is already in progress.",
+    );
   }
 }
