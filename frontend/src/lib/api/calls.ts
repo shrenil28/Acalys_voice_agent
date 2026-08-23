@@ -151,3 +151,17 @@ export async function listCallFilterOptions(
     hasMore: response.headers.get("x-has-more") === "true" || Boolean(nextCursor),
   };
 }
+
+export async function hydrateCallFilterOptions(
+  kind: CallFilterOptionKind,
+  ids: string[],
+  signal?: AbortSignal,
+): Promise<CallFilterOption[]> {
+  const normalized = normalizedList(ids);
+  if (!normalized?.length) return [];
+  const params = new URLSearchParams({ kind, ids: normalized.join(",") });
+  return (await api.getMeta<CallFilterOption[]>(
+    `/logs/calls/filter-options/selected?${params.toString()}`,
+    signal ? { signal } : undefined,
+  )).data;
+}
