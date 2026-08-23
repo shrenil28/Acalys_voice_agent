@@ -331,6 +331,15 @@ export class CallDispatcherService {
       if (tokenAttempt.id !== job.activeAttemptId) {
         throw new ApiError(409, "DISPATCH_LEASE_STALE", "The dispatcher attempt is no longer current.");
       }
+      if (job.state === "dispatched" || tokenAttempt.state === "dispatched") {
+        if (job.state !== "dispatched" || tokenAttempt.state !== "dispatched") {
+          throw new ApiError(409, "DISPATCH_STATE_CORRUPT", "Dispatcher acknowledgement state is inconsistent.");
+        }
+        throw Errors.conflict(
+          "DISPATCH_ALREADY_DISPATCHED",
+          "A provider-acknowledged dispatch cannot be converted into a retry or dead-letter outcome.",
+        );
+      }
 
       if (call.status === "ended" || job.state === "cancelled" || job.state === "completed") {
         throw new ApiError(409, "DISPATCH_LEASE_STALE", "The dispatcher lease lost the terminal Call race.");

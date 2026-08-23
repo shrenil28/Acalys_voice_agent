@@ -11,26 +11,22 @@ The existing Acalys frontend is a product/UI specification and its visual identi
 - Canonical repository: `shrenil28/Acalys_voice_agent`
 - Canonical branch: `main` (the repository intentionally maintains one branch)
 - Fresh root checkpoint: `704f7d5596196ae56a48af77dbd6fa302d7078d6`
-- Last accepted checkpoint: **Phase 1B.2.2 — heartbeat and lost-lease authority** at `9b6f6e47322558a339c4a93fbdbcf380d2f336d6`
-- Canonical acceptance: GitHub Actions run `32651360009` passed every job on that exact `main` SHA
-- Current micro-slice: **Phase 1B.2.2 — idempotent failure and retry/dead-letter authority**
+- Last accepted checkpoint: **Phase 1B.2.2 — idempotent failure and retry/dead-letter authority** at `938a879e9e2fc0f6f16f8f5f6db1fb331227612a`
+- Canonical acceptance: GitHub Actions run `32652463109` passed every job on that exact `main` SHA
+- Current micro-slice: **Phase 1B.2.2 — dispatch ACK-versus-failure boundary authority**
 
 ## Immediate next action
 
-Make worker failure acknowledgement exactly replayable from immutable attempt history, enforce database-owned retry/dead-letter outcomes, and canonicalize schedule-expiry causality.
+Prevent an acknowledged provider execution from being converted into retry/dead-letter work, then continue the final recovery/operational-authority closure before introducing `CallTransportProvider`.
 
 Local current-micro-slice evidence on 23 August 2026:
 
-- parallel adversarial audit, migration implementation and focused test design completed;
-- backend lint, typecheck and production build passed;
-- backend unit 227/227 and contract 20/20 passed;
-- focused failure-authority suite passed: 6/6;
-- dispatcher retry/eligibility/lease regression suites passed: 31/31;
-- full real-PostgreSQL/Redis integration suite passed on the final migration: 203/203;
-- retry jitter respects the final configured maximum;
-- worker failure replay is owned by immutable token-addressed attempt history and survives later claims;
-- original worker payload is separated from the effective retry/dead-letter cause, including canonical schedule-window expiry;
-- canonical CI acceptance remains pending for this working tree.
+- canonical failure/retry authority is accepted at `938a879e9e2fc0f6f16f8f5f6db1fb331227612a`;
+- closure audit found one immediate P1: `reportFailure` can currently follow dispatch ACK and release runtime capacity;
+- service and database guards now reject ACK-to-retry/dead-letter conversion;
+- focused ACK/failure and lease lifecycle suites passed: 13/13, including eight concurrent races and coherent SQL forgeries;
+- backend lint/typecheck/build, unit 227/227 and contract 20/20 passed;
+- final full PostgreSQL/Redis integration passed 207/207; canonical CI remains pending.
 
 ## Near-term roadmap boundary
 

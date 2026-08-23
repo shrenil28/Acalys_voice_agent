@@ -59,7 +59,7 @@ describe.sequential("Phase 1B.2.2 dispatcher lease lifecycle", () => {
       claim!.leaseToken,
       { code: "late_worker_failure", retryable: true },
       afterClaimExpiry,
-    )).rejects.toMatchObject({ code: "DISPATCH_LEASE_EXPIRED" });
+    )).rejects.toMatchObject({ code: "DISPATCH_ALREADY_DISPATCHED" });
 
     await harness.dispatcher.cancelCall(
       tenant.orgId,
