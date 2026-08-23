@@ -195,6 +195,41 @@ describe.sequential("Phase 1B.2.2 dispatcher PostgreSQL clock ownership authorit
     await expectNoUnauthorizedEffects(harness, claimed, "leased", 0);
   });
 
+  it("uses PostgreSQL time when acquiring ownership even when the caller clock is far in the future", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "claim-future-caller");
+    await setConcurrencyLimit(harness, tenant.orgId, 1);
+    const call = await createWebCall(harness, tenant);
+
+    const claim = await harness.dispatcher.claimNext("worker.database-clock-claim-future", {
+      now: FUTURE_CALLER_TIME,
+      leaseMs: VALID_LEASE_MS,
+      candidateOrganizations: 1,
+    });
+
+    expect(claim?.callId).toBe(call.id);
+    const ownership = await harness.sql<{
+      database_bounded: boolean;
+      attempt_matches: boolean;
+      lease_started_matches: boolean;
+    }[]>`
+      SELECT
+        lease.acquired_at >= clock_timestamp() - interval '10 seconds'
+          AND lease.expires_at <= clock_timestamp() + interval '10 seconds' AS database_bounded,
+        attempt.lease_expires_at = lease.expires_at AS attempt_matches,
+        attempt.lease_started_at = lease.acquired_at AS lease_started_matches
+      FROM call_concurrency_leases lease
+      JOIN call_dispatch_attempts attempt ON attempt.id = lease.attempt_id
+      WHERE lease.attempt_id = ${claim!.attemptId}
+    `;
+    expect(ownership).toEqual([{
+      database_bounded: true,
+      attempt_matches: true,
+      lease_started_matches: true,
+    }]);
+    expect(Date.parse(claim!.leaseExpiresAt)).toBeLessThan(FUTURE_CALLER_TIME.getTime());
+  });
+
   it("rejects a heartbeat that crosses actual lease expiry while waiting for the job lock", async () => {
     harness = await createDispatcherHarness();
     const claimed = await createClaim(harness, "heartbeat-lock-crossing");

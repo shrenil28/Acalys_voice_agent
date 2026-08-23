@@ -19,6 +19,7 @@ import {
   endCallViaService,
   readJob,
   setConcurrencyLimit,
+  waitUntilDatabaseTime,
 } from "../helpers/dispatcher-phase1b21.js";
 
 function deferred<T = void>() {
@@ -446,10 +447,14 @@ describe.sequential("Phase 1B.2.1 claim transaction rollback injection", () => {
   it.each(faultPoints)("rolls back every claim-owned mutation at %s and permits a healthy retry", async (faultAt) => {
     harness = await createDispatcherHarness();
     const tenant = await createTenant(harness, `fault-${faultAt}`);
-    const earliest = new Date(Date.now() + 3_600_000);
-    const call = await createScheduledCall(harness, tenant, earliest, new Date(earliest.getTime() + 60_000), { number: "+14155553301" });
+    // A short future window keeps this a real 'scheduled' Call (so the fault points inside the
+    // scheduled-admission runtime-resolution branch are actually reached) while only costing a
+    // brief real wait, instead of a caller-controlled clock the database no longer honors.
+    const earliest = new Date(Date.now() + 1_000);
+    const call = await createScheduledCall(harness, tenant, earliest, new Date(earliest.getTime() + 3_600_000), { number: "+14155553301" });
+    await waitUntilDatabaseTime(harness, earliest);
 
-    await expect(harness.dispatcher.claimNext("worker.fault", { now: earliest, faultAt, candidateOrganizations: 1 }))
+    await expect(harness.dispatcher.claimNext("worker.fault", { faultAt, candidateOrganizations: 1 }))
       .rejects.toBeInstanceOf(DispatchClaimFaultInjectedError);
 
     const rolledBack = await dispatcherState(harness, call.id);
@@ -463,7 +468,7 @@ describe.sequential("Phase 1B.2.1 claim transaction rollback injection", () => {
     expect(rolledBack.leases).toHaveLength(0);
     expect(rolledBack.allocation.active_lease_count).toBe(0);
 
-    const healthy = await harness.dispatcher.claimNext("worker.healthy", { now: earliest, candidateOrganizations: 1 });
+    const healthy = await harness.dispatcher.claimNext("worker.healthy", { candidateOrganizations: 1 });
     expect(healthy).toMatchObject({ callId: call.id, attempt: 1 });
     expect((await readJob(harness, call.id)).attempt_count).toBe(1);
   });

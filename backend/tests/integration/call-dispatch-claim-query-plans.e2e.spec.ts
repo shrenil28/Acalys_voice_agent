@@ -5,6 +5,9 @@ import {
   createDispatcherHarness,
   createScheduledBatch,
   createTenant,
+  createWebCall,
+  setConcurrencyLimit,
+  waitUntilDatabaseTime,
 } from "../helpers/dispatcher-phase1b21.js";
 
 type PlanNode = Record<string, unknown> & { Plans?: PlanNode[] };
@@ -150,5 +153,59 @@ describe.sequential("Phase 1B.2.1 dispatcher query-plan guardrails", () => {
     const names = new Set(indexes.map((row) => row.indexname));
     expect(names.has("call_dispatch_jobs_org_state_eligible_idx")).toBe(true);
     expect([...names].some((name) => name.includes("organization_concurrency_limits_pkey"))).toBe(true);
+  });
+});
+
+describe.sequential("Phase 1B.2.2A dispatcher recovery query-plan guardrails", () => {
+  let harness: DispatcherHarness;
+  const recoveryLimit = 100;
+  const fixtureCount = 400;
+
+  beforeAll(async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "recovery-plan");
+    await setConcurrencyLimit(harness, tenant.orgId, fixtureCount);
+    let lastExpiresAt = new Date(0);
+    for (let index = 0; index < fixtureCount; index += 1) {
+      const call = await createWebCall(harness, tenant);
+      const claim = await harness.dispatcher.claimNext(`worker.recovery-plan-${index}`, { leaseMs: 1_000, candidateOrganizations: 1 });
+      expect(claim?.callId).toBe(call.id);
+      lastExpiresAt = new Date(claim!.leaseExpiresAt);
+    }
+    await waitUntilDatabaseTime(harness, lastExpiresAt);
+  });
+
+  afterAll(async () => {
+    await closeDispatcherHarness(harness);
+  });
+
+  it("keeps expiry recovery a bounded, indexed batch instead of a full scan of expired work", async () => {
+    // Mirrors the exact candidate-selection query recoverExpired() issues, at realistic
+    // multi-hundred-row expired-lease cardinality, to prove it stays a finite indexed batch.
+    const rows = await harness.sql<Record<string, unknown>[]>`
+      EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+      SELECT lease.id, lease.org_id, lease.call_id, lease.job_id, lease.attempt_id
+      FROM call_concurrency_leases lease
+      INNER JOIN call_dispatch_jobs job
+        ON job.id = lease.job_id
+       AND job.org_id = lease.org_id
+       AND job.call_id = lease.call_id
+       AND job.active_attempt_id = lease.attempt_id
+       AND job.state = 'leased'
+      WHERE lease.released_at IS NULL
+        AND lease.expires_at <= clock_timestamp()
+      ORDER BY lease.expires_at ASC, lease.id ASC
+      LIMIT ${recoveryLimit}
+      FOR UPDATE OF lease SKIP LOCKED
+    `;
+    const document = explainDocument(rows[0]!);
+    assertBoundedPlan(document, fixtureCount, 2_000);
+    expect(Number(document.Plan["Actual Rows"] ?? 0)).toBeLessThanOrEqual(recoveryLimit);
+
+    const indexes = await harness.sql<{ indexname: string }[]>`
+      SELECT indexname FROM pg_indexes
+      WHERE schemaname = 'public' AND tablename = 'call_concurrency_leases'
+    `;
+    expect(new Set(indexes.map((row) => row.indexname)).has("call_concurrency_leases_recovery_idx")).toBe(true);
   });
 });

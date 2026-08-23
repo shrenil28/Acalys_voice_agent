@@ -49,7 +49,15 @@ export type ClaimFaultPoint =
   | "after_attempt_insert"
   | "after_job_lease_update"
   | "before_capacity_lease_insert"
-  | "after_capacity_lease_insert";
+  | "after_capacity_lease_insert"
+  | "after_attempt_expiration"
+  | "after_job_mutation"
+  | "after_retry_calculation"
+  // Capacity release and its organization counter decrement commit in the same trigger-driven
+  // UPDATE (see releaseLeaseTx / enforce_call_concurrency_lease), so there is no separate
+  // application-level point between them to inject a fault at.
+  | "after_capacity_release"
+  | "before_recovery_commit";
 
 export class DispatchClaimFaultInjectedError extends Error {
   constructor(readonly point: ClaimFaultPoint) {
@@ -126,27 +134,29 @@ export class CallDispatcherService {
     options: { now?: Date; leaseMs?: number; candidateOrganizations?: number; faultAt?: ClaimFaultPoint } = {},
   ): Promise<DispatchClaim | null> {
     const workerId = this.validateWorkerId(workerIdRaw);
-    const now = options.now ?? new Date();
+    const requestedNow = options.now ?? new Date();
     const leaseMs = this.validateLeaseMs(options.leaseMs ?? DEFAULT_LEASE_MS);
-    if (!Number.isFinite(now.getTime())) throw Errors.validation({ now: "now must be a valid timestamp." });
+    if (!Number.isFinite(requestedNow.getTime())) throw Errors.validation({ now: "now must be a valid timestamp." });
     const candidateLimit = this.validateCandidateOrganizations(options.candidateOrganizations ?? DEFAULT_CANDIDATE_ORGS);
-    const nowIso = now.toISOString();
 
     const candidates = await this.database.client`
-      WITH eligible_organizations AS MATERIALIZED (
+      WITH authority AS MATERIALIZED (
+        SELECT clock_timestamp() AS now
+      ), eligible_organizations AS MATERIALIZED (
         SELECT
           j.org_id,
           min(GREATEST(j.next_eligible_at, COALESCE(c.schedule_earliest_at, j.next_eligible_at))) AS effective_eligible_at
         FROM call_dispatch_jobs j
         JOIN calls c ON c.id = j.call_id AND c.org_id = j.org_id
+        CROSS JOIN authority
         WHERE j.state IN ('pending', 'retry_wait')
           AND j.attempt_count < j.max_attempts
           AND c.status IN ('scheduled', 'queued')
           AND c.type <> 'inboundPhoneCall'
-          AND (c.schedule_earliest_at IS NULL OR c.schedule_earliest_at <= ${nowIso})
+          AND (c.schedule_earliest_at IS NULL OR c.schedule_earliest_at <= authority.now)
           AND (
-            j.next_eligible_at <= ${nowIso}
-            OR (c.schedule_latest_at IS NOT NULL AND c.schedule_latest_at < ${nowIso})
+            j.next_eligible_at <= authority.now
+            OR (c.schedule_latest_at IS NOT NULL AND c.schedule_latest_at < authority.now)
           )
         GROUP BY j.org_id
       )
@@ -170,7 +180,7 @@ export class CallDispatcherService {
       try {
         // The transaction promise resolves only after COMMIT. A returned claim therefore never
         // describes uncommitted runtime/attempt/job/capacity state.
-        outcome = await this.tryClaimOrganization(candidate.org_id, workerId, now, leaseMs, options.faultAt);
+        outcome = await this.tryClaimOrganization(candidate.org_id, workerId, leaseMs, options.faultAt);
       } catch (error) {
         this.logAdmissionOutcome("claim_transaction_rollback", candidateLimit);
         throw error;
@@ -196,7 +206,7 @@ export class CallDispatcherService {
     const extension = this.validateLeaseMs(extensionMs);
     if (!Number.isFinite(now.getTime())) throw Errors.validation({ now: "now must be a valid timestamp." });
     try {
-      return await this.database.db.transaction(async (tx) => {
+      const result = await this.database.db.transaction(async (tx) => {
         const [job] = await tx.select().from(callDispatchJobs).where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, jobId))).limit(1).for("update");
         if (!job) throw Errors.notFound("call_dispatch_job");
         const ownership = await this.lockOwnershipTx(tx, job, leaseToken);
@@ -216,12 +226,18 @@ export class CallDispatcherService {
         }).where(eq(callDispatchAttempts.id, ownership.attempt.id));
         return { leaseExpiresAt: lease.expiresAt.toISOString() };
       });
+      this.logDispatchEvent("heartbeat_extended");
+      return result;
     } catch (error) {
       if (isPostgresConstraint(error, "23514", [
         "call_dispatch_attempts_expired_lease_renewal_chk",
         "call_concurrency_leases_expired_lease_renewal_chk",
       ])) {
+        this.logDispatchEvent("heartbeat_stale_rejected");
         throw new ApiError(409, "DISPATCH_LEASE_EXPIRED", "The dispatcher lease expired before the heartbeat committed.");
+      }
+      if (error instanceof ApiError && error.code === "DISPATCH_LEASE_EXPIRED") {
+        this.logDispatchEvent("heartbeat_stale_rejected");
       }
       throw error;
     }
@@ -286,7 +302,7 @@ export class CallDispatcherService {
     const validatedLeaseToken = this.validateLeaseToken(leaseToken);
     const suppliedTokenHash = sha256Hex(validatedLeaseToken);
 
-    return this.database.db.transaction(async (tx) => {
+    const outcome = await this.database.db.transaction(async (tx): Promise<{ state: "retry_wait" | "dead_letter"; nextEligibleAt?: string }> => {
       const [call] = await tx.select().from(calls).where(and(eq(calls.orgId, orgId), eq(calls.id, preliminary[0]!.callId))).limit(1).for("update");
       if (!call) throw Errors.notFound("call");
       const [job] = await tx.select().from(callDispatchJobs).where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, jobId))).limit(1).for("update");
@@ -429,6 +445,8 @@ export class CallDispatcherService {
       }, authorityNow);
       return { state: "dead_letter" };
     });
+    this.logDispatchEvent(outcome.state === "dead_letter" ? "attempt_dead_lettered" : "attempt_retry_scheduled");
+    return outcome;
   }
 
   async reportCompletion(
@@ -504,7 +522,7 @@ export class CallDispatcherService {
     });
   }
 
-  async recoverExpired(options: { now?: Date; limit?: number } = {}): Promise<{ recovered: number; deadLettered: number }> {
+  async recoverExpired(options: { now?: Date; limit?: number; faultAt?: ClaimFaultPoint } = {}): Promise<{ recovered: number; deadLettered: number }> {
     const requestedNow = options.now ?? new Date();
     if (!Number.isFinite(requestedNow.getTime())) throw Errors.validation({ now: "now must be a valid timestamp." });
     const limit = Math.max(1, Math.min(1000, options.limit ?? 100));
@@ -526,8 +544,10 @@ export class CallDispatcherService {
         isNull(callConcurrencyLeases.releasedAt),
         sql`${callConcurrencyLeases.expiresAt} <= clock_timestamp()`,
       ))
-      .orderBy(asc(callConcurrencyLeases.expiresAt), asc(callConcurrencyLeases.id)).limit(limit);
+      .orderBy(asc(callConcurrencyLeases.expiresAt), asc(callConcurrencyLeases.id)).limit(limit)
+      .for("update", { skipLocked: true });
 
+    const recoveryStartedAtMs = Date.now();
     let recovered = 0;
     let deadLettered = 0;
     for (const candidate of rows) {
@@ -550,6 +570,7 @@ export class CallDispatcherService {
         if (job.state !== "leased" || attempt.state !== "leased") return "ignored" as const;
 
         await this.releaseLeaseTx(tx, lease, "lease_expired", authorityNow);
+        this.injectClaimFault(options.faultAt, "after_capacity_release");
         const code = "worker_lease_expired";
         const message = "Worker lease expired before dispatcher ownership was cleanly released.";
 
@@ -586,13 +607,23 @@ export class CallDispatcherService {
         }
 
         await tx.update(callDispatchAttempts).set({ state: "expired", failureCode: code, failureMessage: message, failureCause: "worker_lease_expired", retryNextEligibleAt: nextEligibleAt, completedAt: authorityNow, updatedAt: authorityNow }).where(eq(callDispatchAttempts.id, attempt.id));
+        this.injectClaimFault(options.faultAt, "after_attempt_expiration");
         await tx.update(callDispatchJobs).set({ state: "retry_wait", nextEligibleAt, lastFailureCode: code, lastFailureMessage: message, updatedAt: authorityNow }).where(eq(callDispatchJobs.id, job.id));
+        this.injectClaimFault(options.faultAt, "after_job_mutation");
+        this.injectClaimFault(options.faultAt, "after_retry_calculation");
         await this.appendDispatchEventTx(tx, candidate.orgId, "call.dispatch.lease_expired", call.id, { jobId: job.id, attemptId: attempt.id, attempt: attempt.sequence, nextEligibleAt: nextEligibleAt.toISOString() }, authorityNow);
+        this.injectClaimFault(options.faultAt, "before_recovery_commit");
         return "recovered" as const;
       });
       if (outcome === "recovered") recovered += 1;
       if (outcome === "dead_letter") deadLettered += 1;
     }
+    this.logDispatchEvent("recovery_batch_completed", {
+      scanned: rows.length,
+      recovered,
+      deadLettered,
+      durationMs: Date.now() - recoveryStartedAtMs,
+    });
     return { recovered, deadLettered };
   }
 
@@ -629,28 +660,30 @@ export class CallDispatcherService {
   private async tryClaimOrganization(
     orgId: string,
     workerId: string,
-    now: Date,
     leaseMs: number,
     faultAt?: ClaimFaultPoint,
   ): Promise<ClaimAdmissionOutcome> {
     return this.database.db.transaction(async (tx) => {
-      const nowIso = now.toISOString();
       // Lock ownership before allocation. Terminalization also starts Call -> job, so claim and
       // cancellation cannot form an allocation<->Call lock cycle. SKIP LOCKED lets peer workers
       // make progress instead of queueing behind a Call another worker already owns.
       const lockedRows = await tx.execute(sql`
+        WITH authority AS MATERIALIZED (
+          SELECT clock_timestamp() AS now
+        )
         SELECT c.id AS call_id, j.id AS job_id
         FROM ${callDispatchJobs} j
         JOIN ${calls} c ON c.id = j.call_id AND c.org_id = j.org_id
+        CROSS JOIN authority
         WHERE j.org_id = ${orgId}
           AND j.state IN ('pending', 'retry_wait')
           AND j.attempt_count < j.max_attempts
           AND c.status IN ('scheduled', 'queued')
           AND c.type <> 'inboundPhoneCall'
-          AND (c.schedule_earliest_at IS NULL OR c.schedule_earliest_at <= ${nowIso})
+          AND (c.schedule_earliest_at IS NULL OR c.schedule_earliest_at <= authority.now)
           AND (
-            j.next_eligible_at <= ${nowIso}
-            OR (c.schedule_latest_at IS NOT NULL AND c.schedule_latest_at < ${nowIso})
+            j.next_eligible_at <= authority.now
+            OR (c.schedule_latest_at IS NOT NULL AND c.schedule_latest_at < authority.now)
           )
         ORDER BY
           GREATEST(j.next_eligible_at, COALESCE(c.schedule_earliest_at, j.next_eligible_at)) ASC,
@@ -661,16 +694,21 @@ export class CallDispatcherService {
       `);
       const locked = lockedRows[0] as { call_id?: string; job_id?: string } | undefined;
       if (!locked?.call_id || !locked.job_id) {
-        await this.advanceFairnessTx(tx, orgId, now);
+        await this.advanceFairnessTx(tx, orgId, await this.databaseAuthorityNowTx(tx));
         return { kind: "fairness_candidate_skipped" };
       }
 
       const [call] = await tx.select().from(calls).where(and(eq(calls.orgId, orgId), eq(calls.id, locked.call_id))).limit(1);
       const [job] = await tx.select().from(callDispatchJobs).where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, locked.job_id))).limit(1);
       if (!call || !job) {
-        await this.advanceFairnessTx(tx, orgId, now);
+        await this.advanceFairnessTx(tx, orgId, await this.databaseAuthorityNowTx(tx));
         return { kind: "fairness_candidate_skipped" };
       }
+
+      // Candidate discovery is only an optimization. Admission is re-decided from PostgreSQL
+      // time after the exact Call/job rows are locked, so a caller clock cannot make work early,
+      // stale, or expired while this transaction waits on authoritative state.
+      const admissionAuthorityNow = await this.databaseAuthorityNowTx(tx);
 
       // Re-check every mutable/authoritative eligibility fact while the exact Call/job rows are
       // locked. Candidate discovery is an optimization, never the admission authority.
@@ -679,24 +717,24 @@ export class CallDispatcherService {
         || !(["scheduled", "queued"] as const).includes(call.status as "scheduled" | "queued")
         || !(["pending", "retry_wait"] as const).includes(job.state as "pending" | "retry_wait")
         || job.attemptCount >= job.maxAttempts;
-      const beforeEarliest = call.scheduleEarliestAt !== null && now < call.scheduleEarliestAt;
-      const beforeJobEligibility = now < job.nextEligibleAt;
+      const beforeEarliest = call.scheduleEarliestAt !== null && admissionAuthorityNow < call.scheduleEarliestAt;
+      const beforeJobEligibility = admissionAuthorityNow < job.nextEligibleAt;
 
-      if (terminalOrInvalid || beforeEarliest || (beforeJobEligibility && !(call.scheduleLatestAt && now > call.scheduleLatestAt))) {
-        await this.advanceFairnessTx(tx, orgId, now);
+      if (terminalOrInvalid || beforeEarliest || (beforeJobEligibility && !(call.scheduleLatestAt && admissionAuthorityNow > call.scheduleLatestAt))) {
+        await this.advanceFairnessTx(tx, orgId, admissionAuthorityNow);
         return { kind: "fairness_candidate_skipped" };
       }
 
-      if (call.scheduleLatestAt !== null && now > call.scheduleLatestAt) {
+      if (call.scheduleLatestAt !== null && admissionAuthorityNow > call.scheduleLatestAt) {
         await this.deadLetterBeforeLeaseTx(
           tx, call, job, workerId, "schedule_window_expired",
-          "The Call schedule window expired before dispatcher admission.", now,
+          "The Call schedule window expired before dispatcher admission.", admissionAuthorityNow,
         );
-        await this.advanceFairnessTx(tx, orgId, now);
+        await this.advanceFairnessTx(tx, orgId, admissionAuthorityNow);
         return { kind: "schedule_expired_before_admission" };
       }
 
-      const allocation = await this.advanceFairnessTx(tx, orgId, now);
+      const allocation = await this.advanceFairnessTx(tx, orgId, admissionAuthorityNow);
       if (!allocation || allocation.activeLeaseCount >= allocation.concurrencyLimit) {
         return { kind: "organization_saturated" };
       }
@@ -710,7 +748,7 @@ export class CallDispatcherService {
         if (resolution) {
           await this.deadLetterBeforeLeaseTx(
             tx, call, job, workerId, "runtime_resolution_premature",
-            "Scheduled Call already had a durable runtime resolution before admission.", now,
+            "Scheduled Call already had a durable runtime resolution before admission.", admissionAuthorityNow,
           );
           return { kind: "runtime_resolution_failure_before_admission" };
         }
@@ -720,7 +758,7 @@ export class CallDispatcherService {
             ...(call.assistantVersionRequested ? { assistantVersion: call.assistantVersionRequested as `v${number}` } : {}),
           });
           [resolution] = await tx.insert(callRuntimeResolutions)
-            .values(this.callService.runtimeResolutionValues(call.id, runtime, now))
+            .values(this.callService.runtimeResolutionValues(call.id, runtime, admissionAuthorityNow))
             .returning();
           this.injectClaimFault(faultAt, "after_runtime_resolution");
 
@@ -729,14 +767,14 @@ export class CallDispatcherService {
             reason: "dispatch.execution_eligible",
             resolvedAssistantVersionId: runtime.assistantVersionId,
             resolvedAssistantVersionLabel: runtime.assistantVersion,
-            now,
+            now: admissionAuthorityNow,
           });
           this.injectClaimFault(faultAt, "after_call_transition");
         } catch (error) {
           if (error instanceof DispatchClaimFaultInjectedError) throw error;
           const code = error instanceof ApiError ? sanitizeDispatchFailureCode(error.code) : "runtime_resolution_failed";
           const message = sanitizeDispatchFailureMessage(error);
-          await this.deadLetterBeforeLeaseTx(tx, call, job, workerId, code, message, now);
+          await this.deadLetterBeforeLeaseTx(tx, call, job, workerId, code, message, admissionAuthorityNow);
           return { kind: "runtime_resolution_failure_before_admission" };
         }
       } else if (!resolution) {
@@ -745,7 +783,7 @@ export class CallDispatcherService {
         if (!call.resolvedAssistantVersionLabel || !call.resolvedAssistantVersionId) {
           await this.deadLetterBeforeLeaseTx(
             tx, call, job, workerId, "runtime_resolution_missing",
-            "Queued Call has no durable exact runtime resolution.", now,
+            "Queued Call has no durable exact runtime resolution.", admissionAuthorityNow,
           );
           return { kind: "runtime_resolution_failure_before_admission" };
         }
@@ -754,7 +792,7 @@ export class CallDispatcherService {
             source: "outbound",
             assistantVersion: call.resolvedAssistantVersionLabel as `v${number}`,
           });
-          const values = this.callService.runtimeResolutionValues(call.id, runtime, now);
+          const values = this.callService.runtimeResolutionValues(call.id, runtime, admissionAuthorityNow);
           values.warnings = [
             ...values.warnings,
             {
@@ -768,7 +806,7 @@ export class CallDispatcherService {
           if (error instanceof DispatchClaimFaultInjectedError) throw error;
           const code = error instanceof ApiError ? sanitizeDispatchFailureCode(error.code) : "runtime_resolution_rehydration_failed";
           const message = sanitizeDispatchFailureMessage(error);
-          await this.deadLetterBeforeLeaseTx(tx, call, job, workerId, code, message, now);
+          await this.deadLetterBeforeLeaseTx(tx, call, job, workerId, code, message, admissionAuthorityNow);
           return { kind: "runtime_resolution_failure_before_admission" };
         }
       } else {
@@ -776,36 +814,57 @@ export class CallDispatcherService {
       }
       if (!resolution) throw new Error("Runtime resolution insert did not return a row.");
 
+      // Re-read PostgreSQL time immediately before minting ownership. Runtime resolution can take
+      // long enough to cross a schedule boundary, and ownership duration must start at the real
+      // acquisition point rather than the earlier admission check.
+      const leaseAuthorityNow = await this.databaseAuthorityNowTx(tx);
+      if (call.scheduleEarliestAt !== null && leaseAuthorityNow < call.scheduleEarliestAt) {
+        // Runtime resolution was created in this transaction. Abort rather than committing a
+        // snapshot for work that no longer reaches ownership acquisition.
+        throw new Error("Dispatcher ownership window moved before lease acquisition.");
+      }
+      if (call.scheduleLatestAt !== null && leaseAuthorityNow > call.scheduleLatestAt) {
+        await this.deadLetterBeforeLeaseTx(
+          tx, call, job, workerId, "schedule_window_expired",
+          "The Call schedule window expired before dispatcher ownership was acquired.", leaseAuthorityNow,
+        );
+        return { kind: "schedule_expired_before_admission" };
+      }
       const leaseToken = randomToken(32);
       const leaseTokenHash = sha256Hex(leaseToken);
-      const leaseExpiresAt = new Date(now.getTime() + leaseMs);
+      const leaseExpiresAt = new Date(leaseAuthorityNow.getTime() + leaseMs);
       const sequence = job.attemptCount + 1;
       const attemptId = newId("callDispatchAttempt");
       const leaseId = newId("callConcurrencyLease");
 
       await tx.insert(callDispatchAttempts).values({
         id: attemptId, orgId, jobId: job.id, callId: call.id, sequence,
-        state: "leased", workerId, leaseTokenHash, leaseStartedAt: now, leaseExpiresAt,
-        createdAt: now, updatedAt: now,
+        state: "leased", workerId, leaseTokenHash, leaseStartedAt: leaseAuthorityNow, leaseExpiresAt,
+        createdAt: leaseAuthorityNow, updatedAt: leaseAuthorityNow,
       });
       this.injectClaimFault(faultAt, "after_attempt_insert");
 
       await tx.update(callDispatchJobs).set({
-        state: "leased", attemptCount: sequence, activeAttemptId: attemptId, leasedAt: now,
-        lastFailureCode: null, lastFailureMessage: null, updatedAt: now,
+        state: "leased", attemptCount: sequence, activeAttemptId: attemptId, leasedAt: leaseAuthorityNow,
+        lastFailureCode: null, lastFailureMessage: null, updatedAt: leaseAuthorityNow,
       }).where(eq(callDispatchJobs.id, job.id));
       this.injectClaimFault(faultAt, "after_job_lease_update");
       this.injectClaimFault(faultAt, "before_capacity_lease_insert");
 
       await tx.insert(callConcurrencyLeases).values({
         id: leaseId, orgId, jobId: job.id, attemptId, callId: call.id, workerId, leaseTokenHash,
-        acquiredAt: now, expiresAt: leaseExpiresAt, lastHeartbeatAt: now, createdAt: now, updatedAt: now,
+        acquiredAt: leaseAuthorityNow, expiresAt: leaseExpiresAt, lastHeartbeatAt: leaseAuthorityNow,
+        createdAt: leaseAuthorityNow, updatedAt: leaseAuthorityNow,
       });
       this.injectClaimFault(faultAt, "after_capacity_lease_insert");
 
       await this.appendDispatchEventTx(tx, orgId, "call.dispatch.leased", call.id, {
         jobId: job.id, attemptId, attempt: sequence, leaseExpiresAt: leaseExpiresAt.toISOString(),
-      }, now);
+      }, leaseAuthorityNow);
+      this.logDispatchEvent("capacity_reservation_active", {
+        activeLeaseCount: allocation.activeLeaseCount + 1,
+        concurrencyLimit: allocation.concurrencyLimit,
+      });
 
       return {
         kind: "claimed",
@@ -871,6 +930,13 @@ export class CallDispatcherService {
     // Keep operational dimensions bounded and low-cardinality. IDs, PII, tokens, hashes,
     // credentials and provider configuration belong in neither metric labels nor this log payload.
     this.logger.log({ event, component: "call_dispatch_admission", candidateWindow });
+  }
+
+  // Shared operational-log sink for heartbeat/retry/recovery outcomes. Every payload here is a
+  // bounded, low-cardinality count, duration, or state label: never a job/attempt/call id, worker
+  // id, lease token, lease-token hash, or failure message. Those never belong in logs/traces.
+  private logDispatchEvent(event: string, fields: Record<string, number | string | boolean> = {}): void {
+    this.logger.log({ event, component: "call_dispatch_lifecycle", ...fields });
   }
 
   private async deadLetterBeforeLeaseTx(tx: any, call: CallRow, job: DispatchJobRow, workerId: string, rawCode: string, rawMessage: string, now: Date): Promise<void> {

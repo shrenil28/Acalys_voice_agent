@@ -8,6 +8,8 @@ import {
   createTenant,
   createWebCall,
   dispatcherState,
+  setPendingJobAttemptBudget,
+  waitUntilDatabaseTime,
 } from "../helpers/dispatcher-phase1b21.js";
 
 describe.sequential("Phase 1B.2.2 dispatcher failure authority", () => {
@@ -140,6 +142,7 @@ describe.sequential("Phase 1B.2.2 dispatcher failure authority", () => {
     );
     expect(failed.state).toBe("retry_wait");
     const secondAt = new Date(failed.nextEligibleAt!);
+    await waitUntilDatabaseTime(harness, secondAt);
     const second = await harness.dispatcher.claimNext("worker.failure-owner-2", {
       now: secondAt,
       leaseMs: 30_000,
@@ -173,9 +176,13 @@ describe.sequential("Phase 1B.2.2 dispatcher failure authority", () => {
     harness = await createDispatcherHarness();
     const tenant = await createTenant(harness, "dead-letter-replay");
     const call = await createWebCall(harness, tenant);
+    // Cap the attempt budget so the retry backoff this test must really wait through (PostgreSQL
+    // time is now authoritative for eligibility) stays short instead of exhausting all 8 default
+    // attempts, whose exponential backoff would take minutes of real wall-clock time.
+    await setPendingJobAttemptBudget(harness, call.id, 3);
     let now = new Date(Date.now() + 5_000);
 
-    for (let expectedAttempt = 1; expectedAttempt < 8; expectedAttempt += 1) {
+    for (let expectedAttempt = 1; expectedAttempt < 3; expectedAttempt += 1) {
       const claim = await harness.dispatcher.claimNext(`worker.dead-letter-${expectedAttempt}`, {
         now,
         leaseMs: 30_000,
@@ -191,14 +198,15 @@ describe.sequential("Phase 1B.2.2 dispatcher failure authority", () => {
       );
       expect(failed.state).toBe("retry_wait");
       now = new Date(failed.nextEligibleAt!);
+      await waitUntilDatabaseTime(harness, now);
     }
 
-    const finalClaim = await harness.dispatcher.claimNext("worker.dead-letter-8", {
+    const finalClaim = await harness.dispatcher.claimNext("worker.dead-letter-3", {
       now,
       leaseMs: 30_000,
       candidateOrganizations: 1,
     });
-    expect(finalClaim).toMatchObject({ callId: call.id, attempt: 8 });
+    expect(finalClaim).toMatchObject({ callId: call.id, attempt: 3 });
     const outcomes = await Promise.all(Array.from({ length: 8 }, (_, index) =>
       harness!.dispatcher.reportFailure(
         tenant.orgId,
@@ -211,9 +219,9 @@ describe.sequential("Phase 1B.2.2 dispatcher failure authority", () => {
 
     const state = await dispatcherState(harness, call.id);
     expect(state.call).toMatchObject({ status: "ended", ended_reason: "provider_timeout" });
-    expect(state.job).toMatchObject({ state: "dead_letter", attempt_count: 8 });
-    expect(state.attempts).toHaveLength(8);
-    expect(state.attempts[7]).toMatchObject({ state: "dead_letter", failure_code: "provider_timeout" });
+    expect(state.job).toMatchObject({ state: "dead_letter", attempt_count: 3 });
+    expect(state.attempts).toHaveLength(3);
+    expect(state.attempts[2]).toMatchObject({ state: "dead_letter", failure_code: "provider_timeout" });
     expect(await allocationUsage(harness, tenant.orgId)).toMatchObject({ active_lease_count: 0, actual: 0 });
 
     const facts = await harness.sql<{ dispatch_events: number; audits: number }[]>`
@@ -236,6 +244,7 @@ describe.sequential("Phase 1B.2.2 dispatcher failure authority", () => {
       claimedAt,
       new Date(claimedAt.getTime() + 500),
     );
+    await waitUntilDatabaseTime(harness, claimedAt);
     const claim = await harness.dispatcher.claimNext("worker.failure-schedule-cause", {
       now: claimedAt,
       leaseMs: 30_000,

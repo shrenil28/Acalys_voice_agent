@@ -80,6 +80,65 @@ async function jobFor(db: Database, callId: string) {
   return job!;
 }
 
+async function waitUntilDatabaseTime(db: Database, timestamp: string | Date): Promise<void> {
+  const iso = timestamp instanceof Date ? timestamp.toISOString() : timestamp;
+  await db.client`
+    SELECT pg_sleep(
+      GREATEST(EXTRACT(EPOCH FROM (${iso}::timestamptz - clock_timestamp())), 0) + 0.025
+    )
+  `;
+}
+
+async function rebaseScheduledWindows(
+  db: Database,
+  callIds: string[],
+  earliestOffsetMs = -5_000,
+  latestOffsetMs = 60 * 60_000,
+): Promise<void> {
+  const rows = await db.client<{ now: string }[]>`SELECT clock_timestamp()::text AS now`;
+  const authorityNowRaw = rows[0]?.now;
+  if (!authorityNowRaw) throw new Error("database clock was not available");
+  const authorityNow = new Date(authorityNowRaw);
+  const earliest = new Date(authorityNow.getTime() + earliestOffsetMs);
+  const latest = new Date(authorityNow.getTime() + latestOffsetMs);
+
+  try {
+    await db.client.unsafe("ALTER TABLE calls DISABLE TRIGGER calls_identity_and_status_trigger");
+    for (const callId of callIds) {
+      await db.client`
+        UPDATE calls
+        SET schedule_earliest_at = ${earliest.toISOString()},
+            schedule_latest_at = ${latest.toISOString()},
+            updated_at = clock_timestamp()
+        WHERE id = ${callId} AND status = 'scheduled'
+      `;
+    }
+  } finally {
+    await db.client.unsafe("ALTER TABLE calls ENABLE TRIGGER calls_identity_and_status_trigger");
+  }
+
+  for (const callId of callIds) {
+    await db.client`
+      UPDATE call_dispatch_jobs
+      SET next_eligible_at = ${earliest.toISOString()}, updated_at = clock_timestamp()
+      WHERE call_id = ${callId} AND state = 'pending'
+    `;
+  }
+}
+
+async function setPendingJobAttemptBudget(db: Database, callId: string, maxAttempts: number): Promise<void> {
+  try {
+    await db.client.unsafe("ALTER TABLE call_dispatch_jobs DISABLE TRIGGER call_dispatch_jobs_identity_trigger");
+    await db.client`
+      UPDATE call_dispatch_jobs
+      SET max_attempts = ${maxAttempts}, updated_at = clock_timestamp()
+      WHERE call_id = ${callId} AND state = 'pending' AND attempt_count = 0
+    `;
+  } finally {
+    await db.client.unsafe("ALTER TABLE call_dispatch_jobs ENABLE TRIGGER call_dispatch_jobs_identity_trigger");
+  }
+}
+
 async function expireOwnershipLease(db: Database, attemptId: string): Promise<Date> {
   const rows = await db.client<{ expires_at: string }[]>`
     SELECT expires_at::text AS expires_at
@@ -153,9 +212,9 @@ describe.sequential("durable Call dispatcher", () => {
     expect(pinnedCall.resolvedAssistantVersionId).toBeUndefined();
 
     await publishV2(app, cookie, assistantId, assistantPublishEtag);
-    const eligible = new Date(earliest.getTime() + 1000);
-    const first = await dispatcher.claimNext("worker-scheduled-a", { now: eligible });
-    const second = await dispatcher.claimNext("worker-scheduled-b", { now: new Date(eligible.getTime() + 1) });
+    await rebaseScheduledWindows(db, [currentCall.id, pinnedCall.id]);
+    const first = await dispatcher.claimNext("worker-scheduled-a", { now: new Date(0) });
+    const second = await dispatcher.claimNext("worker-scheduled-b", { now: new Date(0) });
     expect(first).toBeTruthy();
     expect(second).toBeTruthy();
     const byCall = new Map([[first!.callId, first!], [second!.callId, second!]]);
@@ -165,8 +224,8 @@ describe.sequential("durable Call dispatcher", () => {
     const resolutions = await db.db.select().from(callRuntimeResolutions).where(eq(callRuntimeResolutions.orgId, orgId));
     expect(resolutions.find((row) => row.callId === currentCall.id)?.assistantVersionLabel).toBe("v2");
     expect(resolutions.find((row) => row.callId === pinnedCall.id)?.assistantVersionLabel).toBe("v1");
-    await dispatcher.cancelCall(orgId, currentCall.id, { actorType: "system" }, new Date(eligible.getTime() + 2));
-    await dispatcher.cancelCall(orgId, pinnedCall.id, { actorType: "system" }, new Date(eligible.getTime() + 3));
+    await dispatcher.cancelCall(orgId, currentCall.id, { actorType: "system" });
+    await dispatcher.cancelCall(orgId, pinnedCall.id, { actorType: "system" });
   });
 
   it("heartbeats only the exact unexpired token and never shortens a lease", async () => {
@@ -215,19 +274,18 @@ describe.sequential("durable Call dispatcher", () => {
 
   it("retries provider failures with durable backoff, stable provider idempotency and crash attempt budgeting", async () => {
     const call = await createWeb(app, cookie, assistantId);
-    let now = new Date(Date.now() + 1000);
-    const first = await dispatcher.claimNext("worker-retry-1", { now, leaseMs: 5_000 });
+    const first = await dispatcher.claimNext("worker-retry-1", { now: new Date(0), leaseMs: 5_000 });
     expect(first?.callId).toBe(call.id);
-    const failure = await dispatcher.reportFailure(orgId, first!.jobId, first!.leaseToken, { code: "provider_timeout", message: "Bearer secret-token", retryable: true }, new Date(now.getTime() + 10));
+    const failure = await dispatcher.reportFailure(orgId, first!.jobId, first!.leaseToken, { code: "provider_timeout", message: "Bearer secret-token", retryable: true }, new Date(0));
     expect(failure.state).toBe("retry_wait");
     const dispatchEvents = await db.db.select().from(outboxEvents).where(and(eq(outboxEvents.orgId, orgId), eq(outboxEvents.aggregateId, call.id)));
     const callAudits = await db.db.select().from(auditEvents).where(and(eq(auditEvents.orgId, orgId), eq(auditEvents.resourceId, call.id)));
     expect(JSON.stringify(dispatchEvents)).not.toContain("secret-token");
     expect(JSON.stringify(callAudits)).not.toContain("secret-token");
-    expect(await dispatcher.claimNext("worker-too-early", { now: new Date(Date.parse(failure.nextEligibleAt!) - 1) })).toBeNull();
+    expect(await dispatcher.claimNext("worker-too-early", { now: new Date(Date.parse(failure.nextEligibleAt!) + 60_000) })).toBeNull();
 
-    now = new Date(Date.parse(failure.nextEligibleAt!) + 1);
-    const second = await dispatcher.claimNext("worker-retry-2", { now, leaseMs: 1_000 });
+    await waitUntilDatabaseTime(db, failure.nextEligibleAt!);
+    const second = await dispatcher.claimNext("worker-retry-2", { now: new Date(0), leaseMs: 1_000 });
     expect(second).toBeTruthy();
     expect(second!.attempt).toBe(2);
     expect(second!.providerIdempotencyKey).toBe(first!.providerIdempotencyKey);
@@ -235,10 +293,12 @@ describe.sequential("durable Call dispatcher", () => {
     const recoveryAt = await expireOwnershipLease(db, second!.attemptId);
     const recovered = await dispatcher.recoverExpired({ now: new Date(recoveryAt.getTime() - 60_000) });
     expect(recovered.recovered).toBeGreaterThanOrEqual(1);
-    const third = await dispatcher.claimNext("worker-retry-3", { now: new Date(recoveryAt.getTime() + 120_000), leaseMs: 5_000 });
+    const recoveredJob = await jobFor(db, call.id);
+    await waitUntilDatabaseTime(db, recoveredJob.nextEligibleAt);
+    const third = await dispatcher.claimNext("worker-retry-3", { now: new Date(0), leaseMs: 5_000 });
     expect(third?.attempt).toBe(3);
     expect(third?.providerIdempotencyKey).toBe(first!.providerIdempotencyKey);
-    await dispatcher.cancelCall(orgId, call.id, { actorType: "system" }, new Date(recoveryAt.getTime() + 120_001));
+    await dispatcher.cancelCall(orgId, call.id, { actorType: "system" });
 
     const attempts = await db.db.select().from(callDispatchAttempts).where(eq(callDispatchAttempts.jobId, first!.jobId)).orderBy(callDispatchAttempts.sequence);
     expect(attempts.map((attempt) => attempt.sequence)).toEqual([1, 2, 3]);
@@ -247,22 +307,23 @@ describe.sequential("durable Call dispatcher", () => {
 
   it("consumes the attempt budget across repeated failures and dead-letters deterministically", async () => {
     const call = await createWeb(app, cookie, assistantId);
-    let now = new Date(Date.now() + 1000);
+    await setPendingJobAttemptBudget(db, call.id, 3);
     let finalState = "";
-    for (let expectedAttempt = 1; expectedAttempt <= 8; expectedAttempt += 1) {
-      const claim = await dispatcher.claimNext(`worker-budget-${expectedAttempt}`, { now, leaseMs: 10_000 });
+    for (let expectedAttempt = 1; expectedAttempt <= 3; expectedAttempt += 1) {
+      const claim = await dispatcher.claimNext(`worker-budget-${expectedAttempt}`, { now: new Date(0), leaseMs: 10_000 });
       expect(claim?.callId).toBe(call.id);
       expect(claim?.attempt).toBe(expectedAttempt);
-      const result = await dispatcher.reportFailure(orgId, claim!.jobId, claim!.leaseToken, { code: "retryable_failure", retryable: true }, new Date(now.getTime() + 1));
+      const result = await dispatcher.reportFailure(orgId, claim!.jobId, claim!.leaseToken, { code: "retryable_failure", retryable: true }, new Date(0));
       finalState = result.state;
-      if (result.state === "retry_wait") now = new Date(Date.parse(result.nextEligibleAt!) + 1);
+      if (result.state === "retry_wait") await waitUntilDatabaseTime(db, result.nextEligibleAt!);
     }
     expect(finalState).toBe("dead_letter");
     const [storedCall] = await db.db.select().from(calls).where(eq(calls.id, call.id)).limit(1);
     const job = await jobFor(db, call.id);
     expect(storedCall?.status).toBe("ended");
     expect(job.state).toBe("dead_letter");
-    expect(job.attemptCount).toBe(8);
+    expect(job.attemptCount).toBe(3);
+    expect(job.maxAttempts).toBe(3);
   });
 
   it("cancellation wins against late worker responses and ordinary Call end releases capacity exactly once", async () => {
@@ -323,7 +384,8 @@ describe.sequential("durable Call dispatcher", () => {
     const earliest = new Date(Date.now() + 60 * 60_000);
     const scheduled = await createScheduled(app, cookie, extra.assistant.id, phoneNumberId, "+14155552066", earliest);
     await db.db.update(assistants).set({ deletedAt: new Date() }).where(and(eq(assistants.orgId, orgId), eq(assistants.id, extra.assistant.id)));
-    const claim = await dispatcher.claimNext("worker-invalid-resolution", { now: new Date(earliest.getTime() + 1) });
+    await rebaseScheduledWindows(db, [scheduled.id]);
+    const claim = await dispatcher.claimNext("worker-invalid-resolution", { now: new Date(0) });
     expect(claim).toBeNull();
     const storedJob = await jobFor(db, scheduled.id);
     const [storedCall] = await db.db.select().from(calls).where(eq(calls.id, scheduled.id)).limit(1);

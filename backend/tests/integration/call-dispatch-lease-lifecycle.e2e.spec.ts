@@ -9,6 +9,7 @@ import {
   dispatcherState,
   expireOwnershipLease,
   setConcurrencyLimit,
+  waitUntilDatabaseTime,
 } from "../helpers/dispatcher-phase1b21.js";
 
 describe.sequential("Phase 1B.2.2 dispatcher lease lifecycle", () => {
@@ -393,6 +394,7 @@ describe.sequential("Phase 1B.2.2 dispatcher lease lifecycle", () => {
     expect(await harness.dispatcher.recoverExpired({ now: expiredAt })).toEqual({ recovered: 1, deadLettered: 0 });
     const recovered = await dispatcherState(harness, call.id);
     const secondAt = new Date(recovered.job.next_eligible_at);
+    await waitUntilDatabaseTime(harness, secondAt);
     const second = await harness.dispatcher.claimNext("worker.lifecycle-new-owner", {
       now: secondAt,
       leaseMs: 30_000,

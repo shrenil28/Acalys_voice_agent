@@ -279,6 +279,28 @@ export async function readJob(harness: DispatcherHarness, callId: string) {
   return rows[0]!;
 }
 
+export async function waitUntilDatabaseTime(harness: DispatcherHarness, timestamp: string | Date): Promise<void> {
+  const iso = timestamp instanceof Date ? timestamp.toISOString() : timestamp;
+  await harness.sql`
+    SELECT pg_sleep(
+      GREATEST(EXTRACT(EPOCH FROM (${iso}::timestamptz - clock_timestamp())), 0) + 0.025
+    )
+  `;
+}
+
+export async function setPendingJobAttemptBudget(harness: DispatcherHarness, callId: string, maxAttempts: number): Promise<void> {
+  try {
+    await harness.sql.unsafe("ALTER TABLE call_dispatch_jobs DISABLE TRIGGER call_dispatch_jobs_identity_trigger");
+    await harness.sql`
+      UPDATE call_dispatch_jobs
+      SET max_attempts = ${maxAttempts}, updated_at = clock_timestamp()
+      WHERE call_id = ${callId} AND state = 'pending' AND attempt_count = 0
+    `;
+  } finally {
+    await harness.sql.unsafe("ALTER TABLE call_dispatch_jobs ENABLE TRIGGER call_dispatch_jobs_identity_trigger");
+  }
+}
+
 export async function readCall(harness: DispatcherHarness, callId: string) {
   const [row] = await harness.db.db.select().from((await import("../../src/common/db/schema.js")).calls).where(eq((await import("../../src/common/db/schema.js")).calls.id, callId)).limit(1);
   return row;
