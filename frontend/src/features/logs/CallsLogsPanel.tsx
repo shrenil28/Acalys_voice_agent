@@ -9,10 +9,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { CALL_LOG_TYPES, type CallLogRow, type CallLogType } from "@/types/acalys-logs";
+import { useAuth } from "@/features/auth/AuthProvider";
 import { useLogFilters } from "@/features/logs/use-logs";
 import { shortenId } from "@/lib/seeded-random";
 import {
   getDashboardCall,
+  hydrateCallFilterOptions,
   listCallFilterOptions,
   listDashboardCalls,
   type ApiCallStatus,
@@ -143,7 +145,10 @@ function displayOption(option: CallFilterOption): { id: string; label: string } 
   return { id: option.id, label: option.deleted ? `${option.label} (deleted)` : option.label };
 }
 
-function useRemoteCallOptions(kind: CallFilterOptionKind, selected: string[]) {
+export function useRemoteCallOptions(kind: CallFilterOptionKind, selected: string[]) {
+  const auth = useAuth();
+  const organizationId = auth.session?.organization.id ?? null;
+  const scope = organizationId ? `${organizationId}:${kind}` : null;
   const [query, setQuery] = useState("");
   const debouncedQuery = useDebounced(query);
   const [items, setItems] = useState<CallFilterOption[]>([]);
@@ -151,73 +156,126 @@ function useRemoteCallOptions(kind: CallFilterOptionKind, selected: string[]) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
+  const [cacheRevision, setCacheRevision] = useState(0);
   const cache = useRef(new Map<string, CallFilterOption>());
+  const cacheScope = useRef<string | null>(scope);
+  const itemsScope = useRef<string | null>(null);
+  const errorScope = useRef<string | null>(null);
   const loadMoreController = useRef<AbortController | null>(null);
+
+  if (cacheScope.current !== scope) {
+    cacheScope.current = scope;
+    cache.current.clear();
+    itemsScope.current = null;
+    errorScope.current = null;
+  }
 
   useEffect(() => {
     loadMoreController.current?.abort();
     loadMoreController.current = null;
+    if (!scope) return;
+    const requestScope = scope;
     const controller = new AbortController();
     setLoading(true);
     setError(null);
+    errorScope.current = requestScope;
     listCallFilterOptions(kind, { q: debouncedQuery, signal: controller.signal })
       .then((result) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || cacheScope.current !== requestScope) return;
         for (const item of result.items) cache.current.set(item.id, item);
+        itemsScope.current = requestScope;
         setItems(result.items);
         setNextCursor(result.nextCursor);
+        setCacheRevision((value) => value + 1);
       })
       .catch((cause: unknown) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || cacheScope.current !== requestScope) return;
+        itemsScope.current = requestScope;
         setItems([]);
         setNextCursor(undefined);
+        errorScope.current = requestScope;
         setError(cause instanceof Error ? cause.message : "Unable to load options.");
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted && cacheScope.current === requestScope) setLoading(false);
       });
     return () => controller.abort();
-  }, [kind, debouncedQuery, retryNonce]);
+  }, [kind, debouncedQuery, retryNonce, scope]);
+
+  const selectedIds = useMemo(
+    () => [...new Set(selected.map((id) => id.trim()).filter(Boolean))].sort(),
+    [selected],
+  );
+  const selectedIdentity = selectedIds.join("\u0000");
+
+  useEffect(() => {
+    if (!scope || selectedIds.length === 0) return;
+    const requestScope = scope;
+    const controller = new AbortController();
+    hydrateCallFilterOptions(kind, selectedIds, controller.signal)
+      .then((hydrated) => {
+        if (controller.signal.aborted || cacheScope.current !== requestScope) return;
+        const returnedIds = new Set(hydrated.map((item) => item.id));
+        for (const id of selectedIds) {
+          if (!returnedIds.has(id)) cache.current.delete(id);
+        }
+        for (const item of hydrated) cache.current.set(item.id, item);
+        setCacheRevision((value) => value + 1);
+      })
+      .catch(() => {
+        // Selection remains usable by ID if authoritative label hydration is temporarily unavailable.
+        // Search-option errors stay independent and continue to use the normal Retry UI.
+      });
+    return () => controller.abort();
+  }, [kind, scope, selectedIdentity]);
 
   const loadMore = useCallback(async () => {
-    if (!nextCursor || loading) return;
+    if (!scope || itemsScope.current !== scope || !nextCursor || loading) return;
     loadMoreController.current?.abort();
+    const requestScope = scope;
     const controller = new AbortController();
     loadMoreController.current = controller;
     setLoading(true);
     setError(null);
+    errorScope.current = requestScope;
     try {
       const result = await listCallFilterOptions(kind, { q: debouncedQuery, cursor: nextCursor, signal: controller.signal });
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || cacheScope.current !== requestScope) return;
       for (const item of result.items) cache.current.set(item.id, item);
+      itemsScope.current = requestScope;
       setItems((current) => {
         const merged = new Map(current.map((item) => [item.id, item]));
         for (const item of result.items) merged.set(item.id, item);
         return [...merged.values()];
       });
       setNextCursor(result.nextCursor);
+      setCacheRevision((value) => value + 1);
     } catch (cause) {
-      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Unable to load more options.");
+      if (!controller.signal.aborted && cacheScope.current === requestScope) {
+        errorScope.current = requestScope;
+        setError(cause instanceof Error ? cause.message : "Unable to load more options.");
+      }
     } finally {
       if (loadMoreController.current === controller) {
         loadMoreController.current = null;
-        setLoading(false);
+        if (cacheScope.current === requestScope) setLoading(false);
       }
     }
-  }, [kind, debouncedQuery, nextCursor, loading]);
+  }, [kind, debouncedQuery, nextCursor, loading, scope]);
 
   useEffect(() => () => loadMoreController.current?.abort(), []);
 
   const selectedOptions = useMemo(
-    () => selected.map((id) => displayOption(cache.current.get(id) ?? { id, label: id })),
-    [selected]
+    () => selectedIds.map((id) => displayOption(cache.current.get(id) ?? { id, label: id })),
+    [selectedIds, cacheRevision, scope],
   );
+  const visibleItems = itemsScope.current === scope ? items : [];
   return {
-    options: items.map(displayOption),
+    options: visibleItems.map(displayOption),
     selectedOptions,
     loading,
-    error,
-    hasMore: Boolean(nextCursor),
+    error: errorScope.current === scope ? error : null,
+    hasMore: itemsScope.current === scope && Boolean(nextCursor),
     setQuery,
     loadMore,
     retry: () => setRetryNonce((value) => value + 1),
