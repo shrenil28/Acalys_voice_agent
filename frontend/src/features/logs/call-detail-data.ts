@@ -455,7 +455,7 @@ function buildWaveform(row: CallLogRow, transcript: TranscriptTurn[], rand: () =
     const turns = transcript.filter((turn) => turn.role === role);
     return Array.from({ length: WAVE_SAMPLES }, (_, index) => {
       const at = start + (index / WAVE_SAMPLES) * totalMs;
-      const turn = turns.find((candidate) => at >= turn.at && at <= candidate.endAt);
+      const turn = turns.find((candidate) => at >= candidate.at && at <= candidate.endAt);
       if (!turn) return rand() * 0.02;
       // A syllable-ish envelope so the lane reads as speech rather than noise.
       const progress = (at - turn.at) / Math.max(1, turn.endAt - turn.at);
