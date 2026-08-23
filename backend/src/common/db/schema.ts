@@ -779,6 +779,7 @@ export const callDispatchAttempts = pgTable(
     leaseTokenHash: text("lease_token_hash"),
     leaseStartedAt: timestamp("lease_started_at", { withTimezone: true, mode: "date" }),
     leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, mode: "date" }),
+    transportDispatchAttemptedAt: timestamp("transport_dispatch_attempted_at", { withTimezone: true, mode: "date" }),
     providerDispatchId: text("provider_dispatch_id"),
     failureCode: text("failure_code"),
     failureMessage: text("failure_message"),
