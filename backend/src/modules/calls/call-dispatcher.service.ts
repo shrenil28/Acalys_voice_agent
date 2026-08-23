@@ -309,6 +309,78 @@ export class CallDispatcherService {
     });
   }
 
+  async reportCompletion(
+    orgId: string,
+    jobId: string,
+    leaseToken: string,
+    input: { endedReason?: string } = {},
+    now = new Date(),
+  ): Promise<{ state: "completed"; endedReason: string }> {
+    const preliminary = await this.database.db.select({ callId: callDispatchJobs.callId }).from(callDispatchJobs)
+      .where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, jobId))).limit(1);
+    if (!preliminary[0]) throw Errors.notFound("call_dispatch_job");
+    const endedReason = sanitizeDispatchFailureCode(input.endedReason ?? "completed");
+
+    return this.database.db.transaction(async (tx) => {
+      // Completion, cancellation, failure and recovery all begin with the Call lock and then take
+      // job -> attempt -> lease. Whichever terminal operation gets the Call lock first defines the
+      // committed outcome without a lock-order cycle.
+      const [call] = await tx.select().from(calls)
+        .where(and(eq(calls.orgId, orgId), eq(calls.id, preliminary[0]!.callId))).limit(1).for("update");
+      if (!call) throw Errors.notFound("call");
+      const [job] = await tx.select().from(callDispatchJobs)
+        .where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, jobId))).limit(1).for("update");
+      if (!job) throw Errors.notFound("call_dispatch_job");
+
+      if (job.state === "completed") {
+        if (!job.activeAttemptId || call.status !== "ended") {
+          throw new ApiError(409, "DISPATCH_STATE_CORRUPT", "Completed dispatcher state is inconsistent.");
+        }
+        const [attempt] = await tx.select().from(callDispatchAttempts)
+          .where(and(eq(callDispatchAttempts.jobId, job.id), eq(callDispatchAttempts.id, job.activeAttemptId)))
+          .limit(1).for("update");
+        if (!attempt || attempt.state !== "completed") {
+          throw new ApiError(409, "DISPATCH_STATE_CORRUPT", "Completed dispatcher attempt is inconsistent.");
+        }
+        this.assertAttemptToken(attempt, leaseToken);
+        if (call.endedReason !== endedReason) {
+          throw Errors.conflict("DISPATCH_COMPLETION_CONFLICT", "The same dispatch attempt already completed with a different ended reason.");
+        }
+        return { state: "completed", endedReason };
+      }
+
+      if (call.status === "ended" || job.state === "cancelled" || job.state === "dead_letter") {
+        throw new ApiError(409, "DISPATCH_LEASE_STALE", "The dispatcher lease lost the terminal Call race.");
+      }
+      const ownership = await this.lockOwnershipTx(tx, job, leaseToken, now);
+      if (job.state !== "dispatched" || ownership.attempt.state !== "dispatched") {
+        throw Errors.conflict("DISPATCH_NOT_ACKNOWLEDGED", "A Call cannot complete before dispatch acknowledgement commits.");
+      }
+
+      await this.callService.transitionTx(tx, orgId, call.id, "ended", {
+        actorType: "worker",
+        actorId: ownership.attempt.workerId,
+        reason: "dispatch.completed",
+        endedReason,
+        now,
+      });
+      // The Call terminal trigger atomically marks the attempt/job completed and releases capacity
+      // before either event can commit. Exact terminal replay returns above without duplicating it.
+      await this.appendDispatchEventTx(tx, orgId, "call.dispatch.completed", call.id, {
+        jobId: job.id,
+        attemptId: ownership.attempt.id,
+        attempt: ownership.attempt.sequence,
+        endedReason,
+      }, now);
+      await this.appendAuditTx(tx, orgId, "call.dispatch.completed", call.id, {
+        jobId: job.id,
+        attemptId: ownership.attempt.id,
+        endedReason,
+      }, now, "worker", ownership.attempt.workerId);
+      return { state: "completed", endedReason };
+    });
+  }
+
   async recoverExpired(options: { now?: Date; limit?: number } = {}): Promise<{ recovered: number; deadLettered: number }> {
     const now = options.now ?? new Date();
     const limit = Math.max(1, Math.min(1000, options.limit ?? 100));
@@ -708,6 +780,14 @@ export class CallDispatcherService {
       throw new ApiError(409, "DISPATCH_LEASE_NOT_OWNED", "The supplied lease token does not own this dispatcher attempt.");
     }
     return { attempt, lease };
+  }
+
+  private assertAttemptToken(attempt: DispatchAttemptRow, leaseTokenRaw: string): void {
+    const leaseToken = this.validateLeaseToken(leaseTokenRaw);
+    const suppliedHash = sha256Hex(leaseToken);
+    if (!attempt.leaseTokenHash || !constantTimeEqual(attempt.leaseTokenHash, suppliedHash)) {
+      throw new ApiError(409, "DISPATCH_LEASE_NOT_OWNED", "The supplied lease token does not own this dispatcher attempt.");
+    }
   }
 
   private async releaseLeaseTx(tx: any, lease: ConcurrencyLeaseRow, reason: string, now: Date): Promise<void> {

@@ -11,13 +11,13 @@ The existing Acalys frontend is a product/UI specification and its visual identi
 - Canonical repository: `shrenil28/Acalys_voice_agent`
 - Canonical branch: `main` (the repository intentionally maintains one branch)
 - Fresh root checkpoint: `704f7d5596196ae56a48af77dbd6fa302d7078d6`
-- Last accepted checkpoint: **Phase 1B.2.2 — claim-expiry/runtime-capacity separation** at `5e4d1ba62ead7bc1ae3950524b7114381ed49446`
-- Canonical acceptance: GitHub Actions run `32648641623` passed every job on that exact `main` SHA
-- Current micro-slice: **Phase 1B.2.2 — idempotent dispatch acknowledgement authority**
+- Last accepted checkpoint: **Phase 1B.2.2 — idempotent dispatch acknowledgement authority** at `4a6b18e6b09eb127bf4d78834e4f42d9ca5a008b`
+- Canonical acceptance: GitHub Actions run `32649516344` passed every job on that exact `main` SHA
+- Current micro-slice: **Phase 1B.2.2 — completion/cancellation terminal race semantics**
 
 ## Immediate next action
 
-Canonically accept immutable, retry-safe dispatch acknowledgement, then continue Phase 1B.2.2 depth-first through completion/cancellation races and terminal capacity release.
+Canonically accept token-authorized completion, exact terminal replay, cancellation linearization and terminal capacity release; then continue Phase 1B.2.2 through the remaining retry/dead-letter boundaries.
 
 Local current-micro-slice evidence on 23 August 2026:
 
@@ -25,9 +25,9 @@ Local current-micro-slice evidence on 23 August 2026:
 - backend lint and production build passed;
 - backend unit suite passed: 227/227;
 - backend contract suite passed: 20/20;
-- full backend real-PostgreSQL/Redis integration suite passed: 192/192;
-- focused Phase 1B.2.2 lifecycle suite passed: 4/4;
-- concurrent exact acknowledgement replay, single-event emission, null/non-null payload conflicts and direct-SQL acknowledgement tampering are covered;
+- full backend real-PostgreSQL/Redis integration suite passed: 195/195;
+- focused Phase 1B.2.2 lifecycle suite passed: 7/7;
+- concurrent exact completion replay, wrong-token/payload conflict rejection, pre-ACK rejection, single terminal event/audit and eight cancellation/completion races are covered;
 - frontend browser, container and clean-install CI remains unverified for this local working tree.
 
 ## Near-term roadmap boundary

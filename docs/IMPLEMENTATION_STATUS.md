@@ -19,7 +19,7 @@ This file records implemented production behavior, not the number of visible scr
 - Durable Call control-plane records, state history, scheduling, batch creation and query/filter foundations.
 - Dispatch jobs/attempts, leases, retry/dead-letter logic and tenant-aware concurrency foundations.
 - Phase 1B.2.1 dispatcher claim/admission hardening: authoritative schedule eligibility, commit-linearized runtime/attempt/job/capacity admission, serialized capacity-limit races, bounded tenant fairness, provider-neutral idempotency, one-way lease-token persistence, direct-SQL lifecycle guards, rollback injection and realistic query-plan evidence.
-- Phase 1B.2.2 in progress: expired pre-dispatch claims are reclaimable exactly once; an expired claim token on acknowledged/dispatched work no longer releases runtime capacity or requeues the Call; exact dispatch acknowledgements are concurrent-replay safe, emit one event, conflict on payload drift and have PostgreSQL-immutable provider identity/timestamps.
+- Phase 1B.2.2 in progress: expired pre-dispatch claims are reclaimable exactly once; dispatched work retains runtime capacity after claim-token expiry; exact acknowledgements are concurrent-replay safe and PostgreSQL-immutable; token-authorized completion is exact-replay safe, conflicts on payload drift, requires committed acknowledgement, linearizes with cancellation, emits one terminal event/audit and releases capacity exactly once.
 - Dashboard Calls/Logs frontend integration foundation.
 
 ## Frontend surfaces present but not yet production-backed end-to-end

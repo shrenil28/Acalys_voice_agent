@@ -202,4 +202,153 @@ describe.sequential("Phase 1B.2.2 dispatcher lease lifecycle", () => {
       new Date(claimedAt.getTime() + 3),
     );
   });
+
+  it("completes exactly once under concurrent exact terminal replay", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "completion-replay");
+    const call = await createWebCall(harness, tenant);
+    const claimedAt = new Date(Date.now() + 5_000);
+    const claim = await harness.dispatcher.claimNext("worker.lifecycle-complete", {
+      now: claimedAt,
+      leaseMs: 30_000,
+      candidateOrganizations: 1,
+    });
+    expect(claim?.callId).toBe(call.id);
+    await harness.dispatcher.acknowledgeDispatched(
+      tenant.orgId,
+      claim!.jobId,
+      claim!.leaseToken,
+      "provider-completion-replay",
+      new Date(claimedAt.getTime() + 1),
+    );
+
+    await expect(harness.dispatcher.reportCompletion(
+      tenant.orgId,
+      claim!.jobId,
+      "wrong-token",
+      { endedReason: "customer-ended-call" },
+      new Date(claimedAt.getTime() + 2),
+    )).rejects.toMatchObject({ code: "DISPATCH_LEASE_NOT_OWNED" });
+
+    const completions = await Promise.all(Array.from({ length: 8 }, (_, index) =>
+      harness!.dispatcher.reportCompletion(
+        tenant.orgId,
+        claim!.jobId,
+        claim!.leaseToken,
+        { endedReason: "customer-ended-call" },
+        new Date(claimedAt.getTime() + index + 3),
+      )));
+    expect(completions).toEqual(Array.from({ length: 8 }, () => ({
+      state: "completed",
+      endedReason: "customer-ended-call",
+    })));
+
+    const state = await dispatcherState(harness, call.id);
+    expect(state.call.status).toBe("ended");
+    expect(state.call.ended_reason).toBe("customer-ended-call");
+    expect(state.job.state).toBe("completed");
+    expect(state.attempts[0].state).toBe("completed");
+    expect(state.leases[0].release_reason).toBe("call_ended");
+    expect(await allocationUsage(harness, tenant.orgId)).toMatchObject({ active_lease_count: 0, actual: 0 });
+
+    const facts = await harness.sql<{ dispatch_events: number; audits: number }[]>`
+      SELECT
+        (SELECT count(*)::int FROM outbox_events
+          WHERE aggregate_id = ${call.id} AND event_type = 'call.dispatch.completed') AS dispatch_events,
+        (SELECT count(*)::int FROM audit_events
+          WHERE resource_id = ${call.id} AND action = 'call.dispatch.completed') AS audits
+    `;
+    expect(facts[0]).toEqual({ dispatch_events: 1, audits: 1 });
+
+    await expect(harness.dispatcher.reportCompletion(
+      tenant.orgId,
+      claim!.jobId,
+      claim!.leaseToken,
+      { endedReason: "provider-ended-call" },
+      new Date(claimedAt.getTime() + 20),
+    )).rejects.toMatchObject({ code: "DISPATCH_COMPLETION_CONFLICT" });
+  });
+
+  it("linearizes cancellation against worker completion and releases capacity once", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "completion-cancel-race");
+    await setConcurrencyLimit(harness, tenant.orgId, 1);
+
+    for (let index = 0; index < 8; index += 1) {
+      const call = await createWebCall(harness, tenant);
+      const claimedAt = new Date(Date.now() + 5_000 + (index * 100));
+      const claim = await harness.dispatcher.claimNext(`worker.lifecycle-race-${index}`, {
+        now: claimedAt,
+        leaseMs: 30_000,
+        candidateOrganizations: 1,
+      });
+      expect(claim?.callId).toBe(call.id);
+      await harness.dispatcher.acknowledgeDispatched(
+        tenant.orgId,
+        claim!.jobId,
+        claim!.leaseToken,
+        `provider-race-${index}`,
+        new Date(claimedAt.getTime() + 1),
+      );
+
+      const [cancelled, completed] = await Promise.allSettled([
+        harness.dispatcher.cancelCall(
+          tenant.orgId,
+          call.id,
+          { actorType: "user", actorId: "usr_race", reason: "test.cancel_completion_race" },
+          new Date(claimedAt.getTime() + 2),
+        ),
+        harness.dispatcher.reportCompletion(
+          tenant.orgId,
+          claim!.jobId,
+          claim!.leaseToken,
+          { endedReason: "customer-ended-call" },
+          new Date(claimedAt.getTime() + 2),
+        ),
+      ]);
+      expect(cancelled.status).toBe("fulfilled");
+
+      const state = await dispatcherState(harness, call.id);
+      expect(state.call.status).toBe("ended");
+      expect(["cancelled", "completed"]).toContain(state.job.state);
+      expect(state.attempts[0].state).toBe(state.job.state);
+      expect(await allocationUsage(harness, tenant.orgId)).toMatchObject({ active_lease_count: 0, actual: 0 });
+      if (state.job.state === "completed") {
+        expect(completed.status).toBe("fulfilled");
+        expect(state.call.ended_reason).toBe("customer-ended-call");
+      } else {
+        expect(completed.status).toBe("rejected");
+        expect(state.call.ended_reason).toBe("cancelled");
+      }
+    }
+  });
+
+  it("rejects completion before dispatch acknowledgement without releasing the claim", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "completion-before-ack");
+    const call = await createWebCall(harness, tenant);
+    const claimedAt = new Date(Date.now() + 5_000);
+    const claim = await harness.dispatcher.claimNext("worker.lifecycle-before-ack", {
+      now: claimedAt,
+      leaseMs: 30_000,
+      candidateOrganizations: 1,
+    });
+    expect(claim?.callId).toBe(call.id);
+
+    await expect(harness.dispatcher.reportCompletion(
+      tenant.orgId,
+      claim!.jobId,
+      claim!.leaseToken,
+      { endedReason: "customer-ended-call" },
+      new Date(claimedAt.getTime() + 1),
+    )).rejects.toMatchObject({ code: "DISPATCH_NOT_ACKNOWLEDGED" });
+    expect(await allocationUsage(harness, tenant.orgId)).toMatchObject({ active_lease_count: 1, actual: 1 });
+
+    await harness.dispatcher.cancelCall(
+      tenant.orgId,
+      call.id,
+      { actorType: "system", reason: "test.completion_before_ack_cleanup" },
+      new Date(claimedAt.getTime() + 2),
+    );
+  });
 });
