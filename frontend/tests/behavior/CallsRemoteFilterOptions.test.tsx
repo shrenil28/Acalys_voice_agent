@@ -83,14 +83,20 @@ describe("Calls remote selected-option hydration", () => {
   });
 
   it("drops old-organization cached labels immediately and ignores stale hydration", async () => {
-    let resolveStale: ((value: Array<{ id: string; label: string }>) => void) | undefined;
+    let resolveOldHydration: ((value: Array<{ id: string; label: string }>) => void) | undefined;
+    mocks.list.mockImplementation(async () => ({
+      items: mocks.organizationId === "org_a"
+        ? [{ id: "sqd_shared", label: "Org A Selected Squad" }]
+        : [],
+      hasMore: false,
+    }));
     mocks.hydrate
-      .mockResolvedValueOnce([{ id: "sqd_shared", label: "Org A Selected Squad" }])
-      .mockImplementationOnce(() => new Promise((resolve) => { resolveStale = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveOldHydration = resolve; }))
       .mockResolvedValueOnce([]);
 
     const view = render(<Harness selected={["sqd_shared"]} />);
     await waitFor(() => expect(screen.getByTestId("selected-labels")).toHaveTextContent("Org A Selected Squad"));
+    await waitFor(() => expect(mocks.hydrate).toHaveBeenCalledTimes(1));
 
     mocks.organizationId = "org_b";
     view.rerender(<Harness selected={["sqd_shared"]} />);
@@ -99,7 +105,7 @@ describe("Calls remote selected-option hydration", () => {
 
     await waitFor(() => expect(mocks.hydrate).toHaveBeenCalledTimes(2));
     await act(async () => {
-      resolveStale?.([{ id: "sqd_shared", label: "Org A Stale Secret" }]);
+      resolveOldHydration?.([{ id: "sqd_shared", label: "Org A Stale Secret" }]);
       await Promise.resolve();
     });
     expect(screen.getByTestId("selected-labels")).not.toHaveTextContent("Org A Stale Secret");
