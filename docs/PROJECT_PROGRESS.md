@@ -9,16 +9,15 @@ The existing Acalys frontend is a product/UI specification and its visual identi
 ## Current orchestration state
 
 - Canonical repository: `shrenil28/Acalys_voice_agent`
-- Accepted branch: `main`
-- Last accepted slice: **Phase 1B.1A — Calls/Squad real-browser acceptance completion**
-- Current local candidate slice: **Phase 1B.2.1 — dispatcher claim/admission hardening**
-- Current candidate branch: `phase/1B.2.1-dispatch-claim`
-- Candidate acceptance: **local validation passed; canonical PR/CI acceptance pending**
-- Next planned slice: **Phase 1B.2.2 — dispatcher lease lifecycle**
+- Canonical branch: `main` (the repository intentionally maintains one branch)
+- Fresh root checkpoint: `704f7d5596196ae56a48af77dbd6fa302d7078d6`
+- Last accepted slice: **Phase 1B.2.1 — dispatcher claim/admission hardening**
+- Canonical acceptance: GitHub Actions run `32647952231` passed every job on the exact fresh-root SHA
+- Current slice: **Phase 1B.2.2 — dispatcher lease lifecycle**
 
 ## Immediate next action
 
-Package the Phase 1B.2.1 source on a dedicated branch/PR without including unrelated frontend work. Run the full clean CI matrix on the exact PR head. Only after that checkpoint is accepted should implementation advance to Phase 1B.2.2.
+Implement Phase 1B.2.2 depth-first on `main`, beginning with separation of expired claim ownership from dispatched runtime-capacity ownership.
 
 Local Phase 1B.2.1 evidence on 23 August 2026:
 

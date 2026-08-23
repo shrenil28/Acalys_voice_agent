@@ -303,7 +303,15 @@ export class CallDispatcherService {
       callId: callConcurrencyLeases.callId,
       jobId: callConcurrencyLeases.jobId,
       attemptId: callConcurrencyLeases.attemptId,
-    }).from(callConcurrencyLeases).where(and(isNull(callConcurrencyLeases.releasedAt), lte(callConcurrencyLeases.expiresAt, now)))
+    }).from(callConcurrencyLeases)
+      .innerJoin(callDispatchJobs, and(
+        eq(callDispatchJobs.id, callConcurrencyLeases.jobId),
+        eq(callDispatchJobs.orgId, callConcurrencyLeases.orgId),
+        eq(callDispatchJobs.callId, callConcurrencyLeases.callId),
+        eq(callDispatchJobs.activeAttemptId, callConcurrencyLeases.attemptId),
+        eq(callDispatchJobs.state, "leased"),
+      ))
+      .where(and(isNull(callConcurrencyLeases.releasedAt), lte(callConcurrencyLeases.expiresAt, now)))
       .orderBy(asc(callConcurrencyLeases.expiresAt), asc(callConcurrencyLeases.id)).limit(limit);
 
     let recovered = 0;
@@ -317,7 +325,10 @@ export class CallDispatcherService {
         const [attempt] = await tx.select().from(callDispatchAttempts).where(eq(callDispatchAttempts.id, candidate.attemptId)).limit(1).for("update");
         const [lease] = await tx.select().from(callConcurrencyLeases).where(eq(callConcurrencyLeases.id, candidate.id)).limit(1).for("update");
         if (!attempt || !lease || lease.releasedAt || lease.expiresAt > now) return "ignored" as const;
-        if (!(["leased", "dispatched"] as const).includes(job.state as "leased" | "dispatched") || !(["leased", "dispatched"] as const).includes(attempt.state as "leased" | "dispatched")) return "ignored" as const;
+        // Claim expiry reclaims only work that never crossed the dispatch acknowledgement
+        // boundary. A dispatched Call owns runtime capacity until terminal Call semantics release
+        // it; the expired worker token merely loses authority through lockOwnershipTx.
+        if (job.state !== "leased" || attempt.state !== "leased") return "ignored" as const;
 
         await this.releaseLeaseTx(tx, lease, "lease_expired", now);
         const code = "worker_lease_expired";
