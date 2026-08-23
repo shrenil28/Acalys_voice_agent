@@ -51,13 +51,13 @@ async function sessionInfo(page: Page) {
   });
 }
 
-type BrowserApiResult<T = any> = {
+type BrowserApiResult<T = unknown> = {
   status: number;
   body: T;
   etag: string | null;
 };
 
-async function browserApi<T = any>(
+async function browserApi<T = unknown>(
   page: Page,
   method: string,
   route: string,
