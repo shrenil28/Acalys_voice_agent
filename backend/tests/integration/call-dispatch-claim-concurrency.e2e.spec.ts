@@ -116,7 +116,7 @@ async function waitForBlockedQuery(db: Database, marker: string): Promise<void> 
       ) AS blocked
     `;
     if (rows[0]?.blocked) return;
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
   }
   throw new Error(`query did not block on the controlled lock: ${marker}`);
 }
@@ -130,7 +130,7 @@ async function waitForAdvisoryWaiter(db: Database): Promise<void> {
       ) AS blocked
     `;
     if (rows[0]?.blocked) return;
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
   }
   throw new Error("claim did not reach the controlled advisory-lock barrier");
 }
@@ -267,8 +267,6 @@ describe.sequential("Phase 1B.2.1 concurrent claim admission", () => {
     expect(held).toBeTruthy();
     const waitingCalls = fixture.calls.filter((call) => call.id !== held!.callId);
 
-    // Limit-decrease wins: one active lease makes limit=1 legal. A second direct admission waits
-    // on the allocation row, then fails with the database capacity SQLSTATE after the decrease commits.
     let releaseLimit!: () => void;
     let limitLocked!: () => void;
     const limitRelease = new Promise<void>((resolve) => { releaseLimit = resolve; });
@@ -297,8 +295,6 @@ describe.sequential("Phase 1B.2.1 concurrent claim admission", () => {
     const firstJobAfter = await jobFor(db, waitingCalls[0]!.id);
     expect(firstJobAfter).toMatchObject({ state: "pending", attemptCount: 0, activeAttemptId: null });
 
-    // Admission wins: restore limit=2, let the second lease commit while holding the allocation
-    // row, then the concurrent limit=1 update must fail rather than commit an over-capacity state.
     await db.db.update(organizationConcurrencyLimits).set({ concurrencyLimit: 2 })
       .where(eq(organizationConcurrencyLimits.orgId, fixture.orgId));
     const secondWaitingJob = await jobFor(db, waitingCalls[1]!.id);
