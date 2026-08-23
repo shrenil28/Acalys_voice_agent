@@ -19,7 +19,7 @@ This file records implemented production behavior, not the number of visible scr
 - Durable Call control-plane records, state history, scheduling, batch creation and query/filter foundations.
 - Dispatch jobs/attempts, leases, retry/dead-letter logic and tenant-aware concurrency foundations.
 - Phase 1B.2.1 dispatcher claim/admission hardening: authoritative schedule eligibility, commit-linearized runtime/attempt/job/capacity admission, serialized capacity-limit races, bounded tenant fairness, provider-neutral idempotency, one-way lease-token persistence, direct-SQL lifecycle guards, rollback injection and realistic query-plan evidence.
-- Phase 1B.2.2 in progress: expired pre-dispatch claims are reclaimable exactly once, while an expired claim token on acknowledged/dispatched work no longer releases runtime capacity or requeues the Call.
+- Phase 1B.2.2 in progress: expired pre-dispatch claims are reclaimable exactly once; an expired claim token on acknowledged/dispatched work no longer releases runtime capacity or requeues the Call; exact dispatch acknowledgements are concurrent-replay safe, emit one event, conflict on payload drift and have PostgreSQL-immutable provider identity/timestamps.
 - Dashboard Calls/Logs frontend integration foundation.
 
 ## Frontend surfaces present but not yet production-backed end-to-end
@@ -42,18 +42,17 @@ These screens are product specifications, not evidence that their domains are co
 
 ## Next depth-first sequence
 
-1. Accept Phase 1B.2.1 on a canonical PR/CI head.
-2. Implement Phase 1B.2.2 dispatcher heartbeat/expiry/reclaim/retry/completion/cancellation/capacity-release semantics.
-3. Introduce the provider-neutral `CallTransportProvider` boundary.
-4. Finish dashboard Assistant/Tool/API-key domain integration.
-5. Complete outbox delivery, durable generic job/event infrastructure and webhooks.
-6. Provider resources, credentials, model/transcriber/voice catalogues.
-7. Files + object storage + Knowledge Bases.
-8. Complete Assistant runtime configuration.
-9. Complete executable Tool platform.
-10. LiveKit realtime voice runtime.
-11. Phone/SIP/telephony execution.
-12. Continue the remaining constitution roadmap through public developer platform and production hardening.
+1. Complete Phase 1B.2.2 dispatcher heartbeat/expiry/reclaim/retry/completion/cancellation/capacity-release semantics.
+2. Introduce the provider-neutral `CallTransportProvider` boundary.
+3. Finish dashboard Assistant/Tool/API-key domain integration.
+4. Complete outbox delivery, durable generic job/event infrastructure and webhooks.
+5. Provider resources, credentials, model/transcriber/voice catalogues.
+6. Files + object storage + Knowledge Bases.
+7. Complete Assistant runtime configuration.
+8. Complete executable Tool platform.
+9. LiveKit realtime voice runtime.
+10. Phone/SIP/telephony execution.
+11. Continue the remaining constitution roadmap through public developer platform and production hardening.
 
 ## Phase 1A checkpoint — dashboard authentication/session bootstrap
 

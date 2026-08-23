@@ -11,23 +11,23 @@ The existing Acalys frontend is a product/UI specification and its visual identi
 - Canonical repository: `shrenil28/Acalys_voice_agent`
 - Canonical branch: `main` (the repository intentionally maintains one branch)
 - Fresh root checkpoint: `704f7d5596196ae56a48af77dbd6fa302d7078d6`
-- Last accepted slice: **Phase 1B.2.1 — dispatcher claim/admission hardening**
-- Canonical acceptance: GitHub Actions run `32647952231` passed every job on the exact fresh-root SHA
-- Current slice: **Phase 1B.2.2 — dispatcher lease lifecycle**
+- Last accepted checkpoint: **Phase 1B.2.2 — claim-expiry/runtime-capacity separation** at `5e4d1ba62ead7bc1ae3950524b7114381ed49446`
+- Canonical acceptance: GitHub Actions run `32648641623` passed every job on that exact `main` SHA
+- Current micro-slice: **Phase 1B.2.2 — idempotent dispatch acknowledgement authority**
 
 ## Immediate next action
 
-Implement Phase 1B.2.2 depth-first on `main`, beginning with separation of expired claim ownership from dispatched runtime-capacity ownership.
+Canonically accept immutable, retry-safe dispatch acknowledgement, then continue Phase 1B.2.2 depth-first through completion/cancellation races and terminal capacity release.
 
-Local Phase 1B.2.1 evidence on 23 August 2026:
+Local current-micro-slice evidence on 23 August 2026:
 
 - backend TypeScript typecheck passed;
 - backend lint and production build passed;
 - backend unit suite passed: 227/227;
 - backend contract suite passed: 20/20;
-- full backend real-PostgreSQL/Redis integration suite passed: 188/188;
-- focused real-PostgreSQL dispatcher suites passed: 45/45;
-- query-plan guardrails passed against a 3,000-Call, three-tenant fixture after removing a pathological 1.5-million-row nested-loop plan;
+- full backend real-PostgreSQL/Redis integration suite passed: 192/192;
+- focused Phase 1B.2.2 lifecycle suite passed: 4/4;
+- concurrent exact acknowledgement replay, single-event emission, null/non-null payload conflicts and direct-SQL acknowledgement tampering are covered;
 - frontend browser, container and clean-install CI remains unverified for this local working tree.
 
 ## Near-term roadmap boundary

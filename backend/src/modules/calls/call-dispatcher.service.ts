@@ -30,6 +30,13 @@ type CallRow = typeof calls.$inferSelect;
 const WORKER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
 const LEASE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
+function containsAsciiControlCharacter(value: string): boolean {
+  return Array.from(value).some((character) => {
+    const codePoint = character.codePointAt(0) ?? 0;
+    return codePoint < 32 || codePoint === 127;
+  });
+}
+
 export type ClaimFaultPoint =
   | "after_runtime_resolution"
   | "after_call_transition"
@@ -202,8 +209,13 @@ export class CallDispatcherService {
   }
 
   async acknowledgeDispatched(orgId: string, jobId: string, leaseToken: string, providerDispatchId?: string, now = new Date()): Promise<{ state: "dispatched"; providerDispatchId: string | null }> {
-    if (providerDispatchId && (providerDispatchId.length > 512 || /[\r\n\0]/.test(providerDispatchId))) {
-      throw Errors.validation({ providerDispatchId: "providerDispatchId is invalid." });
+    const normalizedProviderDispatchId = providerDispatchId ?? null;
+    if (normalizedProviderDispatchId !== null && (
+      normalizedProviderDispatchId.length === 0
+      || normalizedProviderDispatchId.length > 512
+      || containsAsciiControlCharacter(normalizedProviderDispatchId)
+    )) {
+      throw Errors.validation({ providerDispatchId: "providerDispatchId must be 1-512 characters without control characters." });
     }
     return this.database.db.transaction(async (tx) => {
       const [job] = await tx.select().from(callDispatchJobs).where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, jobId))).limit(1).for("update");
@@ -212,7 +224,10 @@ export class CallDispatcherService {
 
       if (job.state === "dispatched") {
         if (ownership.attempt.state !== "dispatched") throw new ApiError(409, "DISPATCH_STATE_CORRUPT", "Dispatch job and attempt state disagree.");
-        if (providerDispatchId && ownership.attempt.providerDispatchId && providerDispatchId !== ownership.attempt.providerDispatchId) {
+        // At-least-once acknowledgement replay is safe only for the exact payload that won the
+        // first commit. Null is an authoritative value too: a later retry cannot silently attach
+        // or remove a provider execution identity.
+        if (normalizedProviderDispatchId !== ownership.attempt.providerDispatchId) {
           throw Errors.conflict("DISPATCH_ACK_CONFLICT", "The same lease already acknowledged a different provider dispatch id.");
         }
         return { state: "dispatched", providerDispatchId: ownership.attempt.providerDispatchId };
@@ -223,7 +238,7 @@ export class CallDispatcherService {
 
       await tx.update(callDispatchAttempts).set({
         state: "dispatched",
-        providerDispatchId: providerDispatchId ?? null,
+        providerDispatchId: normalizedProviderDispatchId,
         dispatchedAt: now,
         updatedAt: now,
       }).where(eq(callDispatchAttempts.id, ownership.attempt.id));
@@ -233,7 +248,7 @@ export class CallDispatcherService {
         attemptId: ownership.attempt.id,
         attempt: ownership.attempt.sequence,
       }, now);
-      return { state: "dispatched", providerDispatchId: providerDispatchId ?? null };
+      return { state: "dispatched", providerDispatchId: normalizedProviderDispatchId };
     });
   }
 

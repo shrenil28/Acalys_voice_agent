@@ -107,4 +107,99 @@ describe.sequential("Phase 1B.2.2 dispatcher lease lifecycle", () => {
 
     await harness.dispatcher.cancelCall(tenant.orgId, call.id, { actorType: "system", reason: "test.reaper_cleanup" }, new Date(afterClaimExpiry.getTime() + 1));
   });
+
+  it("linearizes concurrent exact acknowledgements and freezes the winning provider identity", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "ack-linearization");
+    const call = await createWebCall(harness, tenant);
+    const claimedAt = new Date(Date.now() + 5_000);
+    const claim = await harness.dispatcher.claimNext("worker.lifecycle-ack", {
+      now: claimedAt,
+      leaseMs: 30_000,
+      candidateOrganizations: 1,
+    });
+    expect(claim?.callId).toBe(call.id);
+
+    const acknowledgements = await Promise.all(Array.from({ length: 8 }, (_, index) =>
+      harness!.dispatcher.acknowledgeDispatched(
+        tenant.orgId,
+        claim!.jobId,
+        claim!.leaseToken,
+        "provider-execution-immutable",
+        new Date(claimedAt.getTime() + index + 1),
+      )));
+    expect(acknowledgements).toEqual(Array.from({ length: 8 }, () => ({
+      state: "dispatched",
+      providerDispatchId: "provider-execution-immutable",
+    })));
+
+    const events = await harness.sql<{ count: number }[]>`
+      SELECT count(*)::int AS count
+      FROM outbox_events
+      WHERE aggregate_id = ${call.id}
+        AND event_type = 'call.dispatch.acknowledged'
+    `;
+    expect(events[0]?.count).toBe(1);
+
+    await expect(harness.dispatcher.acknowledgeDispatched(
+      tenant.orgId,
+      claim!.jobId,
+      claim!.leaseToken,
+      undefined,
+      new Date(claimedAt.getTime() + 20),
+    )).rejects.toMatchObject({ code: "DISPATCH_ACK_CONFLICT" });
+
+    await expect(harness.sql`
+      UPDATE call_dispatch_attempts
+      SET provider_dispatch_id = 'sql-forged-provider-id', updated_at = now()
+      WHERE id = ${claim!.attemptId}
+    `).rejects.toMatchObject({ code: "23514" });
+    await expect(harness.sql`
+      UPDATE call_dispatch_jobs
+      SET dispatched_at = dispatched_at + interval '1 second', updated_at = now()
+      WHERE id = ${claim!.jobId}
+    `).rejects.toMatchObject({ code: "23514" });
+
+    await harness.dispatcher.cancelCall(
+      tenant.orgId,
+      call.id,
+      { actorType: "system", reason: "test.ack_linearization_cleanup" },
+      new Date(claimedAt.getTime() + 21),
+    );
+  });
+
+  it("treats an acknowledged null provider identity as immutable replay input", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "ack-null-identity");
+    const call = await createWebCall(harness, tenant);
+    const claimedAt = new Date(Date.now() + 5_000);
+    const claim = await harness.dispatcher.claimNext("worker.lifecycle-ack-null", {
+      now: claimedAt,
+      leaseMs: 30_000,
+      candidateOrganizations: 1,
+    });
+    expect(claim?.callId).toBe(call.id);
+
+    await expect(harness.dispatcher.acknowledgeDispatched(
+      tenant.orgId,
+      claim!.jobId,
+      claim!.leaseToken,
+      undefined,
+      new Date(claimedAt.getTime() + 1),
+    )).resolves.toEqual({ state: "dispatched", providerDispatchId: null });
+    await expect(harness.dispatcher.acknowledgeDispatched(
+      tenant.orgId,
+      claim!.jobId,
+      claim!.leaseToken,
+      "late-provider-identity",
+      new Date(claimedAt.getTime() + 2),
+    )).rejects.toMatchObject({ code: "DISPATCH_ACK_CONFLICT" });
+
+    await harness.dispatcher.cancelCall(
+      tenant.orgId,
+      call.id,
+      { actorType: "system", reason: "test.ack_null_cleanup" },
+      new Date(claimedAt.getTime() + 3),
+    );
+  });
 });
