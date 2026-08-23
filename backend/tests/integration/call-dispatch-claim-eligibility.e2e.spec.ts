@@ -201,15 +201,25 @@ describe.sequential("Phase 1B.2.1 dispatch eligibility and runtime admission", (
     expect(new Set(claims.map((claim) => claim?.callId))).toEqual(new Set([web.id, outbound.id]));
 
     const inboundCallId = "call_inbound_dispatch_tamper";
-    await db.client`
-      INSERT INTO calls (
-        id, org_id, created_by_actor_type, type, status, assistant_id, target_kind,
-        customer, assistant_overrides, cost_micros, created_at, updated_at
-      ) VALUES (
-        ${inboundCallId}, ${orgId}, 'system', 'inboundPhoneCall', 'ended', ${assistantId}, 'assistant',
-        ${db.client.json({ number: "+14155554002" })}, ${db.client.json({})}, 0, now(), now()
-      )
-    `;
+    await db.client.begin(async (tx) => {
+      await tx`
+        INSERT INTO calls (
+          id, org_id, created_by_actor_type, type, status, assistant_id, target_kind,
+          customer, assistant_overrides, cost_micros, created_at, updated_at
+        ) VALUES (
+          ${inboundCallId}, ${orgId}, 'system', 'inboundPhoneCall', 'scheduled', ${assistantId}, 'assistant',
+          ${JSON.stringify({ number: "+14155554002" })}::jsonb, '{}'::jsonb, 0, now(), now()
+        )
+      `;
+      await tx`
+        INSERT INTO call_state_transitions (
+          id, org_id, call_id, sequence, from_status, to_status, reason, actor_type, created_at
+        ) VALUES (
+          'callst_inbound_dispatch_tamper', ${orgId}, ${inboundCallId}, 1, NULL, 'scheduled',
+          'test.fixture', 'system', now()
+        )
+      `;
+    });
     await expect(db.client`
       INSERT INTO call_dispatch_jobs (
         id, org_id, call_id, state, next_eligible_at, attempt_count, max_attempts,
@@ -219,6 +229,7 @@ describe.sequential("Phase 1B.2.1 dispatch eligibility and runtime admission", (
         'transport-idem-inbound-tamper', now(), now()
       )
     `).rejects.toMatchObject({ code: "23514" });
+    await db.client`DELETE FROM calls WHERE id = ${inboundCallId}`;
 
     for (const claim of claims) await cancelOpen(dispatcher, db, orgId, claim!.callId, new Date(now.getTime() + 10));
   });

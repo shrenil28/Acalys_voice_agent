@@ -163,18 +163,20 @@ async function fabricateLease(
 ) {
   const attemptId = newId("callDispatchAttempt");
   const leaseId = newId("callConcurrencyLease");
+  const nowSql = input.now.toISOString();
+  const expiresAtSql = new Date(input.now.getTime() + 60_000).toISOString();
   await tx`
     INSERT INTO call_dispatch_attempts (
       id, org_id, job_id, call_id, sequence, state, worker_id, lease_token_hash,
       lease_started_at, lease_expires_at, created_at, updated_at
     ) VALUES (
       ${attemptId}, ${input.orgId}, ${input.jobId}, ${input.callId}, 1, 'leased', ${input.workerId}, ${input.tokenHash},
-      ${input.now}, ${new Date(input.now.getTime() + 60_000)}, ${input.now}, ${input.now}
+      ${nowSql}, ${expiresAtSql}, ${nowSql}, ${nowSql}
     )
   `;
   await tx`
     UPDATE call_dispatch_jobs SET
-      state = 'leased', attempt_count = 1, active_attempt_id = ${attemptId}, leased_at = ${input.now}, updated_at = ${input.now}
+      state = 'leased', attempt_count = 1, active_attempt_id = ${attemptId}, leased_at = ${nowSql}, updated_at = ${nowSql}
     WHERE id = ${input.jobId}
   `;
   if (input.marker) {
@@ -183,7 +185,7 @@ async function fabricateLease(
       acquired_at, expires_at, last_heartbeat_at, created_at, updated_at
     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$8,$8,$8)`, [
       leaseId, input.orgId, input.jobId, attemptId, input.callId, input.workerId, input.tokenHash,
-      input.now, new Date(input.now.getTime() + 60_000),
+      nowSql, expiresAtSql,
     ]);
   } else {
     await tx`
@@ -192,7 +194,7 @@ async function fabricateLease(
         acquired_at, expires_at, last_heartbeat_at, created_at, updated_at
       ) VALUES (
         ${leaseId}, ${input.orgId}, ${input.jobId}, ${attemptId}, ${input.callId}, ${input.workerId}, ${input.tokenHash},
-        ${input.now}, ${new Date(input.now.getTime() + 60_000)}, ${input.now}, ${input.now}, ${input.now}
+        ${nowSql}, ${expiresAtSql}, ${nowSql}, ${nowSql}, ${nowSql}
       )
     `;
   }
@@ -372,7 +374,7 @@ describe.sequential("Phase 1B.2.1 concurrent claim admission", () => {
     }
     const available = await createOrgWithCalls(app, db, "sat-available", 3);
     const allOrgIds = [...saturated.map((fixture) => fixture.orgId), available.orgId];
-    const farFuture = new Date("2999-01-01T00:00:00.000Z");
+    const farFuture = "2999-01-01T00:00:00.000Z";
     const seedNow = new Date(Date.now() + 5_000);
 
     for (const fixture of saturated) {

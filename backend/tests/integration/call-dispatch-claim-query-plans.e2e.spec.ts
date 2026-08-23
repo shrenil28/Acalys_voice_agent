@@ -60,7 +60,7 @@ describe.sequential("Phase 1B.2.1 dispatcher PostgreSQL query plans", () => {
   let orgId = "";
   let assistantId = "";
   const phoneNumberId = "pn_dispatch_plan";
-  const eligibilityAt = new Date("2035-01-01T00:00:00.000Z");
+  const eligibilityAt = "2035-01-01T00:00:00.000Z";
 
   beforeAll(async () => {
     await recreateTestDatabase();

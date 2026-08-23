@@ -139,6 +139,8 @@ describe.sequential("Phase 1B.2.1 adversarial dispatcher SQL invariants", () => 
     const unattachedAttemptCall = await createWeb(app, localCookie, localAssistantId);
     const unattachedJob = await jobFor(db, unattachedAttemptCall.id);
     const now = new Date(Date.now() + 1_000);
+    const nowSql = now.toISOString();
+    const expiresAtSql = new Date(now.getTime() + 30_000).toISOString();
     await expect(db.client.begin(async (tx) => {
       await tx`
         INSERT INTO call_dispatch_attempts (
@@ -146,7 +148,7 @@ describe.sequential("Phase 1B.2.1 adversarial dispatcher SQL invariants", () => 
           lease_started_at, lease_expires_at, created_at, updated_at
         ) VALUES (
           ${newId("callDispatchAttempt")}, ${localOrgId}, ${unattachedJob.id}, ${unattachedAttemptCall.id}, 1,
-          'leased', 'sql-unattached', ${sha256Hex("sql-unattached")}, ${now}, ${new Date(now.getTime() + 30_000)}, ${now}, ${now}
+          'leased', 'sql-unattached', ${sha256Hex("sql-unattached")}, ${nowSql}, ${expiresAtSql}, ${nowSql}, ${nowSql}
         )
       `;
     })).rejects.toMatchObject({ code: "23514" });
@@ -160,13 +162,15 @@ describe.sequential("Phase 1B.2.1 adversarial dispatcher SQL invariants", () => 
     const pending = await createWeb(app, localCookie, localAssistantId);
     const pendingJob = await jobFor(db, pending.id);
     const now = new Date(Date.now() + 2_000);
+    const nowSql = now.toISOString();
+    const expiresAtSql = new Date(now.getTime() + 60_000).toISOString();
     await expect(db.client`
       INSERT INTO call_dispatch_attempts (
         id, org_id, job_id, call_id, sequence, state, worker_id,
         failure_code, failure_message, completed_at, created_at, updated_at
       ) VALUES (
         ${newId("callDispatchAttempt")}, ${localOrgId}, ${pendingJob.id}, ${pending.id}, 2,
-        'dead_letter', 'sql-skipped', 'bad', 'bad', ${now}, ${now}, ${now}
+        'dead_letter', 'sql-skipped', 'bad', 'bad', ${nowSql}, ${nowSql}, ${nowSql}
       )
     `).rejects.toMatchObject({ code: "23514" });
 
@@ -185,11 +189,11 @@ describe.sequential("Phase 1B.2.1 adversarial dispatcher SQL invariants", () => 
           lease_started_at, lease_expires_at, created_at, updated_at
         ) VALUES (
           ${secondAttempt}, ${localOrgId}, ${claimed!.jobId}, ${claimed!.callId}, 2,
-          'leased', 'sql-duplicate-active', ${tokenHash}, ${now}, ${new Date(now.getTime() + 60_000)}, ${now}, ${now}
+          'leased', 'sql-duplicate-active', ${tokenHash}, ${nowSql}, ${expiresAtSql}, ${nowSql}, ${nowSql}
         )
       `;
       await tx`
-        UPDATE call_dispatch_jobs SET attempt_count = 2, active_attempt_id = ${secondAttempt}, updated_at = ${now}
+        UPDATE call_dispatch_jobs SET attempt_count = 2, active_attempt_id = ${secondAttempt}, updated_at = ${nowSql}
         WHERE id = ${claimed!.jobId}
       `;
       await tx`
@@ -198,7 +202,7 @@ describe.sequential("Phase 1B.2.1 adversarial dispatcher SQL invariants", () => 
           acquired_at, expires_at, last_heartbeat_at, created_at, updated_at
         ) VALUES (
           ${newId("callConcurrencyLease")}, ${localOrgId}, ${claimed!.jobId}, ${secondAttempt}, ${claimed!.callId},
-          'sql-duplicate-active', ${tokenHash}, ${now}, ${new Date(now.getTime() + 60_000)}, ${now}, ${now}, ${now}
+          'sql-duplicate-active', ${tokenHash}, ${nowSql}, ${expiresAtSql}, ${nowSql}, ${nowSql}, ${nowSql}
         )
       `;
     })).rejects.toMatchObject({ code: "23505" });
@@ -261,15 +265,25 @@ describe.sequential("Phase 1B.2.1 adversarial dispatcher SQL invariants", () => 
 
   it("does not let an attacker fabricate an inbound dispatch job", async () => {
     const inboundId = "call_sql_inbound_invariant";
-    await db.client`
-      INSERT INTO calls (
-        id, org_id, created_by_actor_type, type, status, assistant_id, target_kind,
-        customer, assistant_overrides, cost_micros, created_at, updated_at
-      ) VALUES (
-        ${inboundId}, ${localOrgId}, 'system', 'inboundPhoneCall', 'ended', ${localAssistantId}, 'assistant',
-        '{"number":"+14155557002"}'::jsonb, '{}'::jsonb, 0, now(), now()
-      )
-    `;
+    await db.client.begin(async (tx) => {
+      await tx`
+        INSERT INTO calls (
+          id, org_id, created_by_actor_type, type, status, assistant_id, target_kind,
+          customer, assistant_overrides, cost_micros, created_at, updated_at
+        ) VALUES (
+          ${inboundId}, ${localOrgId}, 'system', 'inboundPhoneCall', 'scheduled', ${localAssistantId}, 'assistant',
+          '{"number":"+14155557002"}'::jsonb, '{}'::jsonb, 0, now(), now()
+        )
+      `;
+      await tx`
+        INSERT INTO call_state_transitions (
+          id, org_id, call_id, sequence, from_status, to_status, reason, actor_type, created_at
+        ) VALUES (
+          'callst_sql_inbound_invariant', ${localOrgId}, ${inboundId}, 1, NULL, 'scheduled',
+          'test.fixture', 'system', now()
+        )
+      `;
+    });
     await expect(db.client`
       INSERT INTO call_dispatch_jobs (
         id, org_id, call_id, state, next_eligible_at, attempt_count, max_attempts,
@@ -279,5 +293,6 @@ describe.sequential("Phase 1B.2.1 adversarial dispatcher SQL invariants", () => 
         'generic-transport-inbound-forbidden', now(), now()
       )
     `).rejects.toMatchObject({ code: "23514" });
+    await db.client`DELETE FROM calls WHERE id = ${inboundId}`;
   });
 });
