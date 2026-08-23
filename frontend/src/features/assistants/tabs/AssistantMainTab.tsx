@@ -436,14 +436,16 @@ function SystemPromptPanel({
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [prevIsComposerOpen, setPrevIsComposerOpen] = useState(isComposerOpen);
   const [generateOpen, setGenerateOpen] = useState(isComposerOpen ?? false);
   const [editInstruction, setEditInstruction] = useState("");
 
-  useEffect(() => {
+  if (isComposerOpen !== prevIsComposerOpen) {
+    setPrevIsComposerOpen(isComposerOpen);
     if (isComposerOpen) {
       setGenerateOpen(true);
     }
-  }, [isComposerOpen]);
+  }
 
   // Ctrl+I opens the same search the magnifier does, per the header's own hint.
   useEffect(() => {
