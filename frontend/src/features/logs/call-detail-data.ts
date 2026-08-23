@@ -32,12 +32,19 @@ export function dashboardCallToLogRow(call: DashboardCall): CallLogRow {
     endedReason: call.endedReason ?? "completed",
     customerPhone: call.customer?.number ?? "-",
     assistantPhone: call.phoneNumber ?? "-",
-    owner: {
-      id: call.assistantId,
-      name: call.assistantName || "Assistant",
-      version: call.assistantVersion ?? "v1",
-      kind: "assistant",
-    },
+    owner: call.squadId
+      ? {
+          id: call.squadId,
+          name: call.squadName ?? call.squadId,
+          version: "—",
+          kind: "squad",
+        }
+      : {
+          id: call.assistantId,
+          name: call.assistantName || "Assistant",
+          version: call.resolvedAssistantVersion ?? call.assistantVersion ?? "v1",
+          kind: "assistant",
+        },
   };
 }
 
@@ -448,7 +455,7 @@ function buildWaveform(row: CallLogRow, transcript: TranscriptTurn[], rand: () =
     const turns = transcript.filter((turn) => turn.role === role);
     return Array.from({ length: WAVE_SAMPLES }, (_, index) => {
       const at = start + (index / WAVE_SAMPLES) * totalMs;
-      const turn = turns.find((candidate) => at >= candidate.at && at <= candidate.endAt);
+      const turn = turns.find((candidate) => at >= turn.at && at <= candidate.endAt);
       if (!turn) return rand() * 0.02;
       // A syllable-ish envelope so the lane reads as speech rather than noise.
       const progress = (at - turn.at) / Math.max(1, turn.endAt - turn.at);
