@@ -227,13 +227,13 @@ describe.sequential("durable Call dispatcher", () => {
     expect(await dispatcher.claimNext("worker-too-early", { now: new Date(Date.parse(failure.nextEligibleAt!) - 1) })).toBeNull();
 
     now = new Date(Date.parse(failure.nextEligibleAt!) + 1);
-    const second = await dispatcher.claimNext("worker-retry-2", { now, leaseMs: 5_000 });
+    const second = await dispatcher.claimNext("worker-retry-2", { now, leaseMs: 1_000 });
     expect(second).toBeTruthy();
     expect(second!.attempt).toBe(2);
     expect(second!.providerIdempotencyKey).toBe(first!.providerIdempotencyKey);
 
-    const recoveryAt = new Date(Date.parse(second!.leaseExpiresAt) + 1);
-    const recovered = await dispatcher.recoverExpired({ now: recoveryAt });
+    const recoveryAt = await expireOwnershipLease(db, second!.attemptId);
+    const recovered = await dispatcher.recoverExpired({ now: new Date(recoveryAt.getTime() - 60_000) });
     expect(recovered.recovered).toBeGreaterThanOrEqual(1);
     const third = await dispatcher.claimNext("worker-retry-3", { now: new Date(recoveryAt.getTime() + 120_000), leaseMs: 5_000 });
     expect(third?.attempt).toBe(3);

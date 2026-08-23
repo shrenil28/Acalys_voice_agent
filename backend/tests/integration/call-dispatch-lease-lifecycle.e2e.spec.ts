@@ -25,7 +25,7 @@ describe.sequential("Phase 1B.2.2 dispatcher lease lifecycle", () => {
     await setConcurrencyLimit(harness, tenant.orgId, 1);
     const running = await createWebCall(harness, tenant);
     const waiting = await createWebCall(harness, tenant);
-    const claimedAt = new Date(Date.now() + 5_000);
+    const claimedAt = new Date();
     const claim = await harness.dispatcher.claimNext("worker.lifecycle-dispatched", {
       now: claimedAt,
       leaseMs: 1_000,
@@ -40,7 +40,8 @@ describe.sequential("Phase 1B.2.2 dispatcher lease lifecycle", () => {
       "provider-lifecycle-1",
       new Date(claimedAt.getTime() + 1),
     );
-    const afterClaimExpiry = new Date(Date.parse(claim!.leaseExpiresAt) + 1);
+    const expiredAt = await expireOwnershipLease(harness, claim!.attemptId);
+    const afterClaimExpiry = new Date(expiredAt.getTime() + 1);
     expect(await harness.dispatcher.recoverExpired({ now: afterClaimExpiry })).toEqual({ recovered: 0, deadLettered: 0 });
 
     const dispatched = await dispatcherState(harness, running.id);
@@ -82,7 +83,7 @@ describe.sequential("Phase 1B.2.2 dispatcher lease lifecycle", () => {
     harness = await createDispatcherHarness();
     const tenant = await createTenant(harness, "double-reaper");
     const call = await createWebCall(harness, tenant);
-    const claimedAt = new Date(Date.now() + 5_000);
+    const claimedAt = new Date();
     const claim = await harness.dispatcher.claimNext("worker.lifecycle-crash", {
       now: claimedAt,
       leaseMs: 1_000,
@@ -90,10 +91,11 @@ describe.sequential("Phase 1B.2.2 dispatcher lease lifecycle", () => {
     });
     expect(claim?.callId).toBe(call.id);
 
-    const afterClaimExpiry = new Date(Date.parse(claim!.leaseExpiresAt) + 1);
+    await expireOwnershipLease(harness, claim!.attemptId);
+    const staleCallerTime = new Date("2000-01-01T00:00:00.000Z");
     const outcomes = await Promise.all([
-      harness.dispatcher.recoverExpired({ now: afterClaimExpiry }),
-      harness.dispatcher.recoverExpired({ now: afterClaimExpiry }),
+      harness.dispatcher.recoverExpired({ now: staleCallerTime }),
+      harness.dispatcher.recoverExpired({ now: staleCallerTime }),
     ]);
     expect(outcomes.reduce((sum, outcome) => sum + outcome.recovered, 0)).toBe(1);
     expect(outcomes.reduce((sum, outcome) => sum + outcome.deadLettered, 0)).toBe(0);
@@ -104,9 +106,9 @@ describe.sequential("Phase 1B.2.2 dispatcher lease lifecycle", () => {
     expect(recovered.attempts[0].state).toBe("expired");
     expect(recovered.leases[0].released_at).not.toBeNull();
     expect(recovered.allocation.active_lease_count).toBe(0);
-    expect(await harness.dispatcher.recoverExpired({ now: afterClaimExpiry })).toEqual({ recovered: 0, deadLettered: 0 });
+    expect(await harness.dispatcher.recoverExpired({ now: staleCallerTime })).toEqual({ recovered: 0, deadLettered: 0 });
 
-    await harness.dispatcher.cancelCall(tenant.orgId, call.id, { actorType: "system", reason: "test.reaper_cleanup" }, new Date(afterClaimExpiry.getTime() + 1));
+    await harness.dispatcher.cancelCall(tenant.orgId, call.id, { actorType: "system", reason: "test.reaper_cleanup" }, new Date());
   });
 
   it("linearizes concurrent exact acknowledgements and freezes the winning provider identity", async () => {

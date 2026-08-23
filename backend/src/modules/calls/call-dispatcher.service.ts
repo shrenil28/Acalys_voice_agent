@@ -1,5 +1,5 @@
 import { Injectable, Logger } from "@nestjs/common";
-import { and, asc, eq, isNull, lte, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
 import {
   auditEvents,
@@ -505,7 +505,8 @@ export class CallDispatcherService {
   }
 
   async recoverExpired(options: { now?: Date; limit?: number } = {}): Promise<{ recovered: number; deadLettered: number }> {
-    const now = options.now ?? new Date();
+    const requestedNow = options.now ?? new Date();
+    if (!Number.isFinite(requestedNow.getTime())) throw Errors.validation({ now: "now must be a valid timestamp." });
     const limit = Math.max(1, Math.min(1000, options.limit ?? 100));
     const rows = await this.database.db.select({
       id: callConcurrencyLeases.id,
@@ -521,7 +522,10 @@ export class CallDispatcherService {
         eq(callDispatchJobs.activeAttemptId, callConcurrencyLeases.attemptId),
         eq(callDispatchJobs.state, "leased"),
       ))
-      .where(and(isNull(callConcurrencyLeases.releasedAt), lte(callConcurrencyLeases.expiresAt, now)))
+      .where(and(
+        isNull(callConcurrencyLeases.releasedAt),
+        sql`${callConcurrencyLeases.expiresAt} <= clock_timestamp()`,
+      ))
       .orderBy(asc(callConcurrencyLeases.expiresAt), asc(callConcurrencyLeases.id)).limit(limit);
 
     let recovered = 0;
@@ -534,51 +538,56 @@ export class CallDispatcherService {
         if (!job || job.activeAttemptId !== candidate.attemptId) return "ignored" as const;
         const [attempt] = await tx.select().from(callDispatchAttempts).where(eq(callDispatchAttempts.id, candidate.attemptId)).limit(1).for("update");
         const [lease] = await tx.select().from(callConcurrencyLeases).where(eq(callConcurrencyLeases.id, candidate.id)).limit(1).for("update");
-        if (!attempt || !lease || lease.releasedAt || lease.expiresAt > now) return "ignored" as const;
+        if (!attempt || !lease || lease.releasedAt) return "ignored" as const;
+        const authorityNow = await this.databaseAuthorityNowTx(tx);
+        if (!attempt.leaseExpiresAt) {
+          throw new ApiError(409, "DISPATCH_STATE_CORRUPT", "A leased dispatcher attempt has no ownership expiry.");
+        }
+        if (lease.expiresAt > authorityNow || attempt.leaseExpiresAt > authorityNow) return "ignored" as const;
         // Claim expiry reclaims only work that never crossed the dispatch acknowledgement
         // boundary. A dispatched Call owns runtime capacity until terminal Call semantics release
         // it; the expired worker token merely loses authority through lockOwnershipTx.
         if (job.state !== "leased" || attempt.state !== "leased") return "ignored" as const;
 
-        await this.releaseLeaseTx(tx, lease, "lease_expired", now);
+        await this.releaseLeaseTx(tx, lease, "lease_expired", authorityNow);
         const code = "worker_lease_expired";
         const message = "Worker lease expired before dispatcher ownership was cleanly released.";
 
         if (call.status === "ended") {
-          await tx.update(callDispatchAttempts).set({ state: "completed", completedAt: now, updatedAt: now }).where(eq(callDispatchAttempts.id, attempt.id));
-          await tx.update(callDispatchJobs).set({ state: "completed", completedAt: now, updatedAt: now }).where(eq(callDispatchJobs.id, job.id));
+          await tx.update(callDispatchAttempts).set({ state: "completed", completedAt: authorityNow, updatedAt: authorityNow }).where(eq(callDispatchAttempts.id, attempt.id));
+          await tx.update(callDispatchJobs).set({ state: "completed", completedAt: authorityNow, updatedAt: authorityNow }).where(eq(callDispatchJobs.id, job.id));
           await this.appendDispatchEventTx(tx, candidate.orgId, "call.dispatch.completed", call.id, {
             jobId: job.id, attemptId: attempt.id, attempt: attempt.sequence, reason: "call_already_ended",
-          }, now);
+          }, authorityNow);
           return "recovered" as const;
         }
 
         if (attempt.sequence >= job.maxAttempts) {
-          await tx.update(callDispatchAttempts).set({ state: "dead_letter", failureCode: code, failureMessage: message, failureCause: "max_attempts_exhausted", retryNextEligibleAt: null, completedAt: now, updatedAt: now }).where(eq(callDispatchAttempts.id, attempt.id));
-          await tx.update(callDispatchJobs).set({ state: "dead_letter", lastFailureCode: code, lastFailureMessage: message, deadLetteredAt: now, updatedAt: now }).where(eq(callDispatchJobs.id, job.id));
-          await this.callService.transitionTx(tx, candidate.orgId, call.id, "ended", { actorType: "system", reason: "dispatch.lease_expired.max_attempts", endedReason: code, now });
-          await this.appendDispatchEventTx(tx, candidate.orgId, "call.dispatch.dead_lettered", call.id, { jobId: job.id, attemptId: attempt.id, attempt: attempt.sequence, failureCode: code }, now);
-          await this.appendAuditTx(tx, candidate.orgId, "call.dispatch.dead_lettered", call.id, { jobId: job.id, failureCode: code }, now);
+          await tx.update(callDispatchAttempts).set({ state: "dead_letter", failureCode: code, failureMessage: message, failureCause: "max_attempts_exhausted", retryNextEligibleAt: null, completedAt: authorityNow, updatedAt: authorityNow }).where(eq(callDispatchAttempts.id, attempt.id));
+          await tx.update(callDispatchJobs).set({ state: "dead_letter", lastFailureCode: code, lastFailureMessage: message, deadLetteredAt: authorityNow, updatedAt: authorityNow }).where(eq(callDispatchJobs.id, job.id));
+          await this.callService.transitionTx(tx, candidate.orgId, call.id, "ended", { actorType: "system", reason: "dispatch.lease_expired.max_attempts", endedReason: code, now: authorityNow });
+          await this.appendDispatchEventTx(tx, candidate.orgId, "call.dispatch.dead_lettered", call.id, { jobId: job.id, attemptId: attempt.id, attempt: attempt.sequence, failureCode: code }, authorityNow);
+          await this.appendAuditTx(tx, candidate.orgId, "call.dispatch.dead_lettered", call.id, { jobId: job.id, failureCode: code }, authorityNow);
           return "dead_letter" as const;
         }
 
-        const nextEligibleAt = new Date(now.getTime() + computeRetryDelayMs(attempt.sequence));
+        const nextEligibleAt = new Date(authorityNow.getTime() + computeRetryDelayMs(attempt.sequence));
         const scheduleExpired = call.scheduleLatestAt !== null && nextEligibleAt > call.scheduleLatestAt;
         if (scheduleExpired) {
           const scheduleCode = "schedule_window_expired";
-          await tx.update(callDispatchAttempts).set({ state: "dead_letter", failureCode: scheduleCode, failureMessage: "The call schedule window ended before retry capacity became available.", failureCause: "schedule_window_expired", retryNextEligibleAt: null, completedAt: now, updatedAt: now }).where(eq(callDispatchAttempts.id, attempt.id));
-          await tx.update(callDispatchJobs).set({ state: "dead_letter", lastFailureCode: scheduleCode, lastFailureMessage: "The call schedule window ended before retry capacity became available.", deadLetteredAt: now, updatedAt: now }).where(eq(callDispatchJobs.id, job.id));
-          await this.callService.transitionTx(tx, candidate.orgId, call.id, "ended", { actorType: "system", reason: "dispatch.schedule_window_expired", endedReason: scheduleCode, now });
+          await tx.update(callDispatchAttempts).set({ state: "dead_letter", failureCode: scheduleCode, failureMessage: "The call schedule window ended before retry capacity became available.", failureCause: "schedule_window_expired", retryNextEligibleAt: null, completedAt: authorityNow, updatedAt: authorityNow }).where(eq(callDispatchAttempts.id, attempt.id));
+          await tx.update(callDispatchJobs).set({ state: "dead_letter", lastFailureCode: scheduleCode, lastFailureMessage: "The call schedule window ended before retry capacity became available.", deadLetteredAt: authorityNow, updatedAt: authorityNow }).where(eq(callDispatchJobs.id, job.id));
+          await this.callService.transitionTx(tx, candidate.orgId, call.id, "ended", { actorType: "system", reason: "dispatch.schedule_window_expired", endedReason: scheduleCode, now: authorityNow });
           await this.appendDispatchEventTx(tx, candidate.orgId, "call.dispatch.dead_lettered", call.id, {
             jobId: job.id, attemptId: attempt.id, attempt: attempt.sequence, failureCode: scheduleCode,
-          }, now);
-          await this.appendAuditTx(tx, candidate.orgId, "call.dispatch.dead_lettered", call.id, { jobId: job.id, failureCode: scheduleCode }, now);
+          }, authorityNow);
+          await this.appendAuditTx(tx, candidate.orgId, "call.dispatch.dead_lettered", call.id, { jobId: job.id, failureCode: scheduleCode }, authorityNow);
           return "dead_letter" as const;
         }
 
-        await tx.update(callDispatchAttempts).set({ state: "expired", failureCode: code, failureMessage: message, failureCause: "worker_lease_expired", retryNextEligibleAt: nextEligibleAt, completedAt: now, updatedAt: now }).where(eq(callDispatchAttempts.id, attempt.id));
-        await tx.update(callDispatchJobs).set({ state: "retry_wait", nextEligibleAt, lastFailureCode: code, lastFailureMessage: message, updatedAt: now }).where(eq(callDispatchJobs.id, job.id));
-        await this.appendDispatchEventTx(tx, candidate.orgId, "call.dispatch.lease_expired", call.id, { jobId: job.id, attemptId: attempt.id, attempt: attempt.sequence, nextEligibleAt: nextEligibleAt.toISOString() }, now);
+        await tx.update(callDispatchAttempts).set({ state: "expired", failureCode: code, failureMessage: message, failureCause: "worker_lease_expired", retryNextEligibleAt: nextEligibleAt, completedAt: authorityNow, updatedAt: authorityNow }).where(eq(callDispatchAttempts.id, attempt.id));
+        await tx.update(callDispatchJobs).set({ state: "retry_wait", nextEligibleAt, lastFailureCode: code, lastFailureMessage: message, updatedAt: authorityNow }).where(eq(callDispatchJobs.id, job.id));
+        await this.appendDispatchEventTx(tx, candidate.orgId, "call.dispatch.lease_expired", call.id, { jobId: job.id, attemptId: attempt.id, attempt: attempt.sequence, nextEligibleAt: nextEligibleAt.toISOString() }, authorityNow);
         return "recovered" as const;
       });
       if (outcome === "recovered") recovered += 1;
@@ -909,10 +918,7 @@ export class CallDispatcherService {
     }
     // Read the authoritative clock only after every ownership row is locked. A request that began
     // before expiry but waited behind another transaction must not retain stale worker authority.
-    const clockRows = await tx.execute(sql`SELECT clock_timestamp() AS authority_now`);
-    const clockRow = (clockRows.rows?.[0] ?? clockRows[0]) as { authority_now?: Date | string } | undefined;
-    if (!clockRow?.authority_now) throw new Error("PostgreSQL did not return dispatcher authority time.");
-    const authorityNow = clockRow.authority_now instanceof Date ? clockRow.authority_now : new Date(clockRow.authority_now);
+    const authorityNow = await this.databaseAuthorityNowTx(tx);
     if (lease.expiresAt <= authorityNow || attempt.leaseExpiresAt <= authorityNow) {
       throw new ApiError(409, "DISPATCH_LEASE_EXPIRED", "The dispatcher lease has expired or been released.");
     }
@@ -921,6 +927,15 @@ export class CallDispatcherService {
       throw new ApiError(409, "DISPATCH_LEASE_NOT_OWNED", "The supplied lease token does not own this dispatcher attempt.");
     }
     return { attempt, lease, authorityNow };
+  }
+
+  private async databaseAuthorityNowTx(tx: any): Promise<Date> {
+    const clockRows = await tx.execute(sql`SELECT clock_timestamp() AS authority_now`);
+    const clockRow = (clockRows.rows?.[0] ?? clockRows[0]) as { authority_now?: Date | string } | undefined;
+    if (!clockRow?.authority_now) throw new Error("PostgreSQL did not return dispatcher authority time.");
+    const authorityNow = clockRow.authority_now instanceof Date ? clockRow.authority_now : new Date(clockRow.authority_now);
+    if (!Number.isFinite(authorityNow.getTime())) throw new Error("PostgreSQL returned an invalid dispatcher authority time.");
+    return authorityNow;
   }
 
   private assertAttemptToken(attempt: DispatchAttemptRow, leaseTokenRaw: string): void {

@@ -22,10 +22,10 @@ Make PostgreSQL wall-clock time authoritative for worker ownership expiry and he
 Local current-micro-slice evidence on 23 August 2026:
 
 - ACK-versus-failure boundary authority is canonically accepted at `8a5453ea6b0a06b6af7166d087cc96bf3302f79b` via GitHub Actions run `32653775519`;
-- ownership APIs read PostgreSQL `clock_timestamp()` only after the job/attempt/capacity-lease ownership rows are locked;
+- ownership and recovery paths read PostgreSQL `clock_timestamp()` only after the relevant job/attempt/capacity-lease ownership rows are locked;
 - heartbeat extension is anchored to database time and cannot resurrect a lease that expires before commit;
 - ACK, failure and completion ignore stale/future caller timestamps for ownership decisions while preserving existing validation contracts;
-- focused dispatcher database-clock/failure/lifecycle integration passed 33/33;
+- focused dispatcher database-clock/failure/lifecycle integration passed 34/34;
 - backend lint/typecheck/build, unit 231/231 and contract 20/20 passed; canonical CI remains pending for this working tree.
 
 ## Near-term roadmap boundary

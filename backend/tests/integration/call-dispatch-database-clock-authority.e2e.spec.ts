@@ -9,6 +9,7 @@ import {
   createTenant,
   createWebCall,
   dispatcherState,
+  expireOwnershipLease,
   setConcurrencyLimit,
 } from "../helpers/dispatcher-phase1b21.js";
 
@@ -308,6 +309,41 @@ describe.sequential("Phase 1B.2.2 dispatcher PostgreSQL clock ownership authorit
       SELECT next_eligible_at <= clock_timestamp() + interval '10 seconds' AS database_bounded
       FROM call_dispatch_jobs
       WHERE id = ${claimed.claim.jobId}
+    `;
+    expect(timing).toEqual([{ database_bounded: true }]);
+  });
+
+  it("uses PostgreSQL time instead of caller time when reaping expired ownership", async () => {
+    harness = await createDispatcherHarness();
+    const claimed = await createClaim(harness, "recovery-clock-authority", 1_000);
+
+    await expect(harness.dispatcher.recoverExpired({ now: FUTURE_CALLER_TIME })).resolves.toEqual({
+      recovered: 0,
+      deadLettered: 0,
+    });
+    let state = await dispatcherState(harness, claimed.call.id);
+    expect(state.job.state).toBe("leased");
+    expect(state.attempts[0].state).toBe("leased");
+    expect(state.leases[0].released_at).toBeNull();
+
+    await expireOwnershipLease(harness, claimed.claim.attemptId);
+    await expect(harness.dispatcher.recoverExpired({ now: STALE_CALLER_TIME })).resolves.toEqual({
+      recovered: 1,
+      deadLettered: 0,
+    });
+
+    state = await dispatcherState(harness, claimed.call.id);
+    expect(state.job.state).toBe("retry_wait");
+    expect(state.attempts[0].state).toBe("expired");
+    expect(state.leases[0].release_reason).toBe("lease_expired");
+    expect(await allocationUsage(harness, claimed.tenant.orgId)).toMatchObject({ active_lease_count: 0, actual: 0 });
+    const timing = await harness.sql<{ database_bounded: boolean }[]>`
+      SELECT
+        attempt.completed_at <= clock_timestamp() + interval '10 seconds'
+        AND job.next_eligible_at <= clock_timestamp() + interval '10 seconds' AS database_bounded
+      FROM call_dispatch_attempts attempt
+      JOIN call_dispatch_jobs job ON job.id = attempt.job_id
+      WHERE attempt.id = ${claimed.claim.attemptId}
     `;
     expect(timing).toEqual([{ database_bounded: true }]);
   });
