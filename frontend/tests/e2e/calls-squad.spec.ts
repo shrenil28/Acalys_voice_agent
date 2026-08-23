@@ -260,6 +260,11 @@ test.describe.serial("production Calls/Squad dashboard stack", () => {
     secondPrimaryCall = (await createWebCall(page, { squadId: primarySquad })).id;
     unrelatedCall = (await createWebCall(page, { squadId: otherSquad })).id;
     deletedHistoricalCall = (await createWebCall(page, { squadId: deletedSquad })).id;
+    await createWebCall(page, { squadId: slowSquad });
+    for (let index = 1; index <= 30; index += 1) {
+      const suffix = String(index).padStart(2, "0");
+      await createWebCall(page, { squadId: `sqd_opt_${fixtureToken}_${suffix}` });
+    }
     for (let index = 0; index < 9; index += 1) {
       await createWebCall(page, { assistantId: assistantA });
     }
