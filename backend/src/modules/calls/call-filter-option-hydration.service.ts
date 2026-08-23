@@ -24,15 +24,23 @@ export class CallFilterOptionHydrationService {
 
   private async assistants(orgId: string, ids: string[]): Promise<CallFilterOption[]> {
     const rows = await this.database.db.select({
-      id: assistants.id,
+      id: calls.assistantId,
       name: assistants.name,
       deletedAt: assistants.deletedAt,
-    }).from(assistants).where(and(eq(assistants.orgId, orgId), inArray(assistants.id, ids)));
-    const byId = new Map(rows.map((row) => [row.id, {
+    }).from(calls)
+      .innerJoin(assistants, and(eq(assistants.id, calls.assistantId), eq(assistants.orgId, calls.orgId)))
+      .where(and(
+        eq(calls.orgId, orgId),
+        eq(calls.targetKind, "assistant"),
+        inArray(calls.assistantId, ids),
+      ))
+      .groupBy(calls.assistantId, assistants.name, assistants.deletedAt);
+    const options = rows.map((row) => ({
       id: row.id,
       label: row.name || row.id,
       deleted: row.deletedAt !== null,
-    } satisfies CallFilterOption]));
+    } satisfies CallFilterOption));
+    const byId = new Map(options.map((option) => [option.id, option]));
     return ids.flatMap((id) => {
       const option = byId.get(id);
       return option ? [option] : [];
@@ -41,15 +49,25 @@ export class CallFilterOptionHydrationService {
 
   private async squads(orgId: string, ids: string[]): Promise<CallFilterOption[]> {
     const rows = await this.database.db.select({
-      id: squads.id,
+      id: calls.squadId,
       name: squads.name,
       deletedAt: squads.deletedAt,
-    }).from(squads).where(and(eq(squads.orgId, orgId), inArray(squads.id, ids)));
-    const byId = new Map(rows.map((row) => [row.id, {
-      id: row.id,
-      label: row.name || row.id,
-      deleted: row.deletedAt !== null,
-    } satisfies CallFilterOption]));
+    }).from(calls)
+      .innerJoin(squads, and(eq(squads.id, calls.squadId), eq(squads.orgId, calls.orgId)))
+      .where(and(
+        eq(calls.orgId, orgId),
+        eq(calls.targetKind, "squad"),
+        isNotNull(calls.squadId),
+        inArray(calls.squadId, ids),
+      ))
+      .groupBy(calls.squadId, squads.name, squads.deletedAt);
+    const options = rows.filter((row): row is typeof row & { id: string } => row.id !== null)
+      .map((row) => ({
+        id: row.id,
+        label: row.name || row.id,
+        deleted: row.deletedAt !== null,
+      } satisfies CallFilterOption));
+    const byId = new Map(options.map((option) => [option.id, option]));
     return ids.flatMap((id) => {
       const option = byId.get(id);
       return option ? [option] : [];
@@ -58,17 +76,26 @@ export class CallFilterOptionHydrationService {
 
   private async phoneNumbers(orgId: string, ids: string[]): Promise<CallFilterOption[]> {
     const rows = await this.database.db.select({
-      id: phoneNumbers.id,
+      id: calls.phoneNumberId,
       number: phoneNumbers.number,
       sipUri: phoneNumbers.sipUri,
       name: phoneNumbers.name,
       deletedAt: phoneNumbers.deletedAt,
-    }).from(phoneNumbers).where(and(eq(phoneNumbers.orgId, orgId), inArray(phoneNumbers.id, ids)));
-    const byId = new Map(rows.map((row) => [row.id, {
-      id: row.id,
-      label: row.number ?? row.sipUri ?? row.name ?? row.id,
-      deleted: row.deletedAt !== null,
-    } satisfies CallFilterOption]));
+    }).from(calls)
+      .innerJoin(phoneNumbers, and(eq(phoneNumbers.id, calls.phoneNumberId), eq(phoneNumbers.orgId, calls.orgId)))
+      .where(and(
+        eq(calls.orgId, orgId),
+        isNotNull(calls.phoneNumberId),
+        inArray(calls.phoneNumberId, ids),
+      ))
+      .groupBy(calls.phoneNumberId, phoneNumbers.number, phoneNumbers.sipUri, phoneNumbers.name, phoneNumbers.deletedAt);
+    const options = rows.filter((row): row is typeof row & { id: string } => row.id !== null)
+      .map((row) => ({
+        id: row.id,
+        label: row.number ?? row.sipUri ?? row.name ?? row.id,
+        deleted: row.deletedAt !== null,
+      } satisfies CallFilterOption));
+    const byId = new Map(options.map((option) => [option.id, option]));
     return ids.flatMap((id) => {
       const option = byId.get(id);
       return option ? [option] : [];

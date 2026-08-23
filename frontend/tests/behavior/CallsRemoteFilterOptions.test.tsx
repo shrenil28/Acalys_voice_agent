@@ -113,6 +113,15 @@ describe("Calls remote selected-option hydration", () => {
     expect(selectedLabels()).not.toContain("Foreign Secret Squad");
   });
 
+  it("does not learn a same-org unused resource label when Calls-domain hydration omits it", async () => {
+    mocks.hydrate.mockResolvedValue([]);
+
+    render(<Harness selected={["sqd_same_org_unused"]} />);
+    await waitFor(() => expect(mocks.hydrate).toHaveBeenCalled());
+    expect(selectedLabels()).toContain("sqd_same_org_unused");
+    expect(selectedLabels()).not.toContain("Unused Local Squad");
+  });
+
   it("drops old-organization cached labels immediately and ignores stale hydration", async () => {
     let resolveOldHydration: ((value: Array<{ id: string; label: string }>) => void) | undefined;
     mocks.list.mockImplementation(async () => ({

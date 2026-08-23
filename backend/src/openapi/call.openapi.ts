@@ -203,7 +203,7 @@ export const CALL_PATHS: Record<string, any> = {
     get: {
       tags: ["Dashboard Calls"],
       summary: "Hydrate selected Calls filter option labels",
-      description: "Dashboard-only batch hydration for selected remote filter IDs. The query is tenant-scoped, returns only resources visible in the authenticated organization, preserves soft-deleted resource labels, silently omits unknown/foreign IDs, and is intentionally separate from search pagination.",
+      description: "Dashboard-only batch hydration for selected remote filter IDs that are part of the authenticated organization's Calls-log option domain. Assistant, Squad and Phone Number labels are returned only when the requested value is referenced by a Call in that organization using the same filter semantics as the Calls log; soft-deleted referenced resources remain hydratable for historical Calls. Unknown IDs, foreign resources, and same-organization resources never referenced by a Call are silently omitted without disclosure. This endpoint is intentionally separate from search pagination.",
       security: dashboardSecurity,
       parameters: [
         { in: "query", name: "kind", required: true, schema: { type: "string", enum: ["assistant", "squad", "phoneNumber", "endedReason"] } },
@@ -211,7 +211,7 @@ export const CALL_PATHS: Record<string, any> = {
           in: "query",
           name: "ids",
           required: true,
-          description: "Selected IDs to hydrate. Values are trimmed, deduplicated, normalized and bounded to 100.",
+          description: "Selected Calls-log option IDs to hydrate. Values are trimmed, deduplicated, normalized and bounded to 100.",
           schema: { type: "array", minItems: 1, maxItems: 100, items: { type: "string", minLength: 1, maxLength: 256 } },
           style: "form",
           explode: true,
@@ -219,7 +219,7 @@ export const CALL_PATHS: Record<string, any> = {
       ],
       responses: {
         "200": {
-          description: "Authoritative labels for selected IDs visible in the authenticated organization. Unknown and foreign IDs are omitted without disclosure.",
+          description: "Authoritative labels for selected IDs inside the authenticated organization's Calls-log option domain. Unknown, foreign and non-Call-visible values are omitted without disclosure.",
           content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/CallFilterOption" } } } },
         },
         "401": errorResponse("Dashboard session missing or expired"),
