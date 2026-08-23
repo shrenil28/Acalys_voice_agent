@@ -156,7 +156,7 @@ export function useRemoteCallOptions(kind: CallFilterOptionKind, selected: strin
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
-  const [cacheRevision, setCacheRevision] = useState(0);
+  const [, setCacheRevision] = useState(0);
   const cache = useRef(new Map<string, CallFilterOption>());
   const cacheScope = useRef<string | null>(scope);
   const itemsScope = useRef<string | null>(null);
@@ -206,7 +206,6 @@ export function useRemoteCallOptions(kind: CallFilterOptionKind, selected: strin
     () => [...new Set(selected.map((id) => id.trim()).filter(Boolean))].sort(),
     [selected],
   );
-  const selectedIdentity = selectedIds.join("\u0000");
 
   useEffect(() => {
     if (!scope || selectedIds.length === 0) return;
@@ -227,7 +226,7 @@ export function useRemoteCallOptions(kind: CallFilterOptionKind, selected: strin
         // Search-option errors stay independent and continue to use the normal Retry UI.
       });
     return () => controller.abort();
-  }, [kind, scope, selectedIdentity]);
+  }, [kind, scope, selectedIds]);
 
   const loadMore = useCallback(async () => {
     if (!scope || itemsScope.current !== scope || !nextCursor || loading) return;
@@ -265,9 +264,8 @@ export function useRemoteCallOptions(kind: CallFilterOptionKind, selected: strin
 
   useEffect(() => () => loadMoreController.current?.abort(), []);
 
-  const selectedOptions = useMemo(
-    () => selectedIds.map((id) => displayOption(cache.current.get(id) ?? { id, label: id })),
-    [selectedIds, cacheRevision, scope],
+  const selectedOptions = selectedIds.map((id) =>
+    displayOption(cache.current.get(id) ?? { id, label: id }),
   );
   const visibleItems = itemsScope.current === scope ? items : [];
   return {
