@@ -438,7 +438,7 @@ test.describe.serial("production Calls/Squad dashboard stack", () => {
     await restoreResponsePromise;
     await expect(callRow(page, primaryCall)).toBeVisible();
 
-    await callRow(page, primaryCall).click({ position: { x: 220, y: 20 } });
+    await callRow(page, primaryCall).getByTitle(primaryCall).click();
     await expect(page.getByRole("dialog", { name: "Call details" })).toBeVisible();
     await expect.poll(() => new URL(page.url()).searchParams.get("call")).toBe(primaryCall);
     expect(new URL(page.url()).searchParams.get("squads")).toBe(primarySquad);
