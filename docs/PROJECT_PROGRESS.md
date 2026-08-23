@@ -11,22 +11,22 @@ The existing Acalys frontend is a product/UI specification and its visual identi
 - Canonical repository: `shrenil28/Acalys_voice_agent`
 - Canonical branch: `main` (the repository intentionally maintains one branch)
 - Fresh root checkpoint: `704f7d5596196ae56a48af77dbd6fa302d7078d6`
-- Last accepted checkpoint: **Phase 1B.2.2 — idempotent failure and retry/dead-letter authority** at `938a879e9e2fc0f6f16f8f5f6db1fb331227612a`
-- Canonical acceptance: GitHub Actions run `32652463109` passed every job on that exact `main` SHA
-- Current micro-slice: **Phase 1B.2.2 — dispatch ACK-versus-failure boundary authority**
+- Last accepted checkpoint: **Phase 1B.2.2 — dispatch ACK-versus-failure boundary authority** at `8a5453ea6b0a06b6af7166d087cc96bf3302f79b`
+- Canonical acceptance: GitHub Actions run `32653775519` passed every job on that exact `main` SHA
+- Current micro-slice: **Phase 1B.2.2 — dispatcher PostgreSQL clock ownership authority**
 
 ## Immediate next action
 
-Prevent an acknowledged provider execution from being converted into retry/dead-letter work, then continue the final recovery/operational-authority closure before introducing `CallTransportProvider`.
+Make PostgreSQL wall-clock time authoritative for worker ownership expiry and heartbeat extension, including requests that cross expiry while waiting on row locks, then continue the final recovery/operational-authority closure before introducing `CallTransportProvider`.
 
 Local current-micro-slice evidence on 23 August 2026:
 
-- canonical failure/retry authority is accepted at `938a879e9e2fc0f6f16f8f5f6db1fb331227612a`;
-- closure audit found one immediate P1: `reportFailure` can currently follow dispatch ACK and release runtime capacity;
-- service and database guards now reject ACK-to-retry/dead-letter conversion;
-- focused ACK/failure and lease lifecycle suites passed: 13/13, including eight concurrent races and coherent SQL forgeries;
-- backend lint/typecheck/build, unit 227/227 and contract 20/20 passed;
-- final full PostgreSQL/Redis integration passed 207/207; canonical CI remains pending.
+- ACK-versus-failure boundary authority is canonically accepted at `8a5453ea6b0a06b6af7166d087cc96bf3302f79b` via GitHub Actions run `32653775519`;
+- ownership APIs read PostgreSQL `clock_timestamp()` only after the job/attempt/capacity-lease ownership rows are locked;
+- heartbeat extension is anchored to database time and cannot resurrect a lease that expires before commit;
+- ACK, failure and completion ignore stale/future caller timestamps for ownership decisions while preserving existing validation contracts;
+- focused dispatcher database-clock/failure/lifecycle integration passed 33/33;
+- backend lint/typecheck/build, unit 231/231 and contract 20/20 passed; canonical CI remains pending for this working tree.
 
 ## Near-term roadmap boundary
 

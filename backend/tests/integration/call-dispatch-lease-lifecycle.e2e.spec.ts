@@ -7,6 +7,7 @@ import {
   createTenant,
   createWebCall,
   dispatcherState,
+  expireOwnershipLease,
   setConcurrencyLimit,
 } from "../helpers/dispatcher-phase1b21.js";
 
@@ -416,10 +417,10 @@ describe.sequential("Phase 1B.2.2 dispatcher lease lifecycle", () => {
     harness = await createDispatcherHarness();
     const tenant = await createTenant(harness, "heartbeat-authority");
     const call = await createWebCall(harness, tenant);
-    const claimedAt = new Date(Date.now() + 5_000);
+    const claimedAt = new Date();
     const claim = await harness.dispatcher.claimNext("worker.lifecycle-heartbeat-authority", {
       now: claimedAt,
-      leaseMs: 30_000,
+      leaseMs: 2_000,
       candidateOrganizations: 1,
     });
     expect(claim?.callId).toBe(call.id);
@@ -436,7 +437,7 @@ describe.sequential("Phase 1B.2.2 dispatcher lease lifecycle", () => {
       tenant.orgId,
       claim!.jobId,
       claim!.leaseToken,
-      60_000,
+      2_500,
       firstHeartbeatAt,
     );
     const delayed = await harness.dispatcher.heartbeat(
@@ -449,7 +450,9 @@ describe.sequential("Phase 1B.2.2 dispatcher lease lifecycle", () => {
     expect(delayed).toEqual(extended);
 
     const state = await dispatcherState(harness, call.id);
-    expect(new Date(state.leases[0].last_heartbeat_at).toISOString()).toBe(firstHeartbeatAt.toISOString());
+    const authoritativeHeartbeatAt = new Date(state.leases[0].last_heartbeat_at);
+    expect(authoritativeHeartbeatAt.getTime()).toBeLessThan(firstHeartbeatAt.getTime());
+    expect(authoritativeHeartbeatAt.getTime()).toBeGreaterThanOrEqual(claimedAt.getTime() - 5_000);
     expect(new Date(state.leases[0].expires_at).toISOString()).toBe(extended.leaseExpiresAt);
     expect(new Date(state.attempts[0].lease_expires_at).toISOString()).toBe(extended.leaseExpiresAt);
     await expect(harness.sql.begin(async (tx) => {
@@ -465,19 +468,20 @@ describe.sequential("Phase 1B.2.2 dispatcher lease lifecycle", () => {
       WHERE attempt_id = ${claim!.attemptId}
     `).rejects.toMatchObject({ code: "23514" });
 
+    const expiredAt = await expireOwnershipLease(harness, claim!.attemptId);
     await expect(harness.dispatcher.heartbeat(
       tenant.orgId,
       claim!.jobId,
       claim!.leaseToken,
       30_000,
-      new Date(Date.parse(extended.leaseExpiresAt) + 1),
+      new Date(expiredAt.getTime() - 60_000),
     )).rejects.toMatchObject({ code: "DISPATCH_LEASE_EXPIRED" });
     expect(await allocationUsage(harness, tenant.orgId)).toMatchObject({ active_lease_count: 1, actual: 1 });
     await harness.dispatcher.cancelCall(
       tenant.orgId,
       call.id,
       { actorType: "system", reason: "test.heartbeat_authority_cleanup" },
-      new Date(Date.parse(extended.leaseExpiresAt) + 2),
+      new Date(expiredAt.getTime() + 1),
     );
   });
 });

@@ -22,7 +22,7 @@ describe.sequential("Phase 1B.2.2 dispatcher failure authority", () => {
     harness = await createDispatcherHarness();
     const tenant = await createTenant(harness, "failure-replay");
     const call = await createWebCall(harness, tenant);
-    const claimedAt = new Date(Date.now() + 5_000);
+    const claimedAt = new Date(Date.now() + 100);
     const claim = await harness.dispatcher.claimNext("worker.failure-replay", {
       now: claimedAt,
       leaseMs: 30_000,
@@ -229,12 +229,12 @@ describe.sequential("Phase 1B.2.2 dispatcher failure authority", () => {
   it("canonicalizes schedule-expired retry causality while preserving the reported payload", async () => {
     harness = await createDispatcherHarness();
     const tenant = await createTenant(harness, "failure-schedule-cause");
-    const claimedAt = new Date(Date.now() + 5_000);
+    const claimedAt = new Date(Date.now() + 100);
     const call = await createScheduledCall(
       harness,
       tenant,
       claimedAt,
-      new Date(claimedAt.getTime() + 100),
+      new Date(claimedAt.getTime() + 500),
     );
     const claim = await harness.dispatcher.claimNext("worker.failure-schedule-cause", {
       now: claimedAt,

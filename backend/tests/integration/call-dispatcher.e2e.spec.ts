@@ -80,6 +80,22 @@ async function jobFor(db: Database, callId: string) {
   return job!;
 }
 
+async function expireOwnershipLease(db: Database, attemptId: string): Promise<Date> {
+  const rows = await db.client<{ expires_at: string }[]>`
+    SELECT expires_at::text AS expires_at
+    FROM call_concurrency_leases
+    WHERE attempt_id = ${attemptId}
+  `;
+  const expiresAt = rows[0]?.expires_at;
+  if (!expiresAt) throw new Error("dispatcher ownership lease was not found");
+  await db.client`
+    SELECT pg_sleep(
+      GREATEST(EXTRACT(EPOCH FROM (${expiresAt}::timestamptz - clock_timestamp())), 0) + 0.025
+    )
+  `;
+  return new Date(expiresAt);
+}
+
 describe.sequential("durable Call dispatcher", () => {
   let app: NestFastifyApplication;
   let db: Database;
@@ -155,31 +171,32 @@ describe.sequential("durable Call dispatcher", () => {
 
   it("heartbeats only the exact unexpired token and never shortens a lease", async () => {
     const call = await createWeb(app, cookie, assistantId);
-    const now = new Date(Date.now() + 1000);
-    const claim = await dispatcher.claimNext("worker-heartbeat", { now, leaseMs: 30_000 });
+    const now = new Date();
+    const claim = await dispatcher.claimNext("worker-heartbeat", { now, leaseMs: 2_000 });
     expect(claim?.callId).toBe(call.id);
 
-    await expect(dispatcher.heartbeat(orgId, claim!.jobId, "wrong-token", 30_000, new Date(now.getTime() + 1000)))
+    await expect(dispatcher.heartbeat(orgId, claim!.jobId, "wrong-token", 2_000, new Date(now.getTime() + 1000)))
       .rejects.toMatchObject({ code: "DISPATCH_LEASE_NOT_OWNED" });
     const unchanged = await dispatcher.heartbeat(orgId, claim!.jobId, claim!.leaseToken, 1_000, new Date(now.getTime() + 1000));
     expect(Date.parse(unchanged.leaseExpiresAt)).toBe(Date.parse(claim!.leaseExpiresAt));
-    const extended = await dispatcher.heartbeat(orgId, claim!.jobId, claim!.leaseToken, 60_000, new Date(now.getTime() + 2000));
+    const extended = await dispatcher.heartbeat(orgId, claim!.jobId, claim!.leaseToken, 2_500, new Date(now.getTime() + 2000));
     expect(Date.parse(extended.leaseExpiresAt)).toBeGreaterThan(Date.parse(claim!.leaseExpiresAt));
     const [attemptAfterHeartbeat] = await db.db.select().from(callDispatchAttempts).where(eq(callDispatchAttempts.id, claim!.attemptId)).limit(1);
     expect(attemptAfterHeartbeat?.leaseExpiresAt?.toISOString()).toBe(extended.leaseExpiresAt);
     await expect(db.db.update(callDispatchAttempts).set({ leaseExpiresAt: new Date(Date.parse(claim!.leaseExpiresAt) - 1) }).where(eq(callDispatchAttempts.id, claim!.attemptId)))
       .rejects.toThrow();
-    await expect(dispatcher.heartbeat(orgId, claim!.jobId, claim!.leaseToken, 30_000, new Date(Date.parse(extended.leaseExpiresAt) + 1)))
+    const expiredAt = await expireOwnershipLease(db, claim!.attemptId);
+    await expect(dispatcher.heartbeat(orgId, claim!.jobId, claim!.leaseToken, 30_000, new Date(expiredAt.getTime() - 60_000)))
       .rejects.toMatchObject({ code: "DISPATCH_LEASE_EXPIRED" });
-    const recoveredAt = new Date(Date.parse(extended.leaseExpiresAt) + 2);
+    const recoveredAt = new Date(expiredAt.getTime() + 1);
     await dispatcher.recoverExpired({ now: recoveredAt });
     await dispatcher.cancelCall(orgId, call.id, { actorType: "system", reason: "test.heartbeat_cleanup" }, new Date(recoveredAt.getTime() + 1));
   });
 
   it("acknowledges at-least-once with the same valid token but rejects wrong/stale ownership and conflicting provider ids", async () => {
     const call = await createWeb(app, cookie, assistantId);
-    const now = new Date(Date.now() + 1000);
-    const claim = await dispatcher.claimNext("worker-ack", { now, leaseMs: 10_000 });
+    const now = new Date();
+    const claim = await dispatcher.claimNext("worker-ack", { now, leaseMs: 1_500 });
     expect(claim?.callId).toBe(call.id);
     await expect(dispatcher.acknowledgeDispatched(orgId, claim!.jobId, "wrong-token", "provider-1", now)).rejects.toMatchObject({ code: "DISPATCH_LEASE_NOT_OWNED" });
 
@@ -188,9 +205,10 @@ describe.sequential("durable Call dispatcher", () => {
     expect(first).toEqual(duplicate);
     await expect(dispatcher.acknowledgeDispatched(orgId, claim!.jobId, claim!.leaseToken, "provider-2", new Date(now.getTime() + 3)))
       .rejects.toMatchObject({ code: "DISPATCH_ACK_CONFLICT" });
-    await expect(dispatcher.acknowledgeDispatched(orgId, claim!.jobId, claim!.leaseToken, "provider-1", new Date(Date.parse(claim!.leaseExpiresAt) + 1)))
+    const expiredAt = await expireOwnershipLease(db, claim!.attemptId);
+    await expect(dispatcher.acknowledgeDispatched(orgId, claim!.jobId, claim!.leaseToken, "provider-1", new Date(expiredAt.getTime() - 60_000)))
       .rejects.toMatchObject({ code: "DISPATCH_LEASE_EXPIRED" });
-    const recoveredAt = new Date(Date.parse(claim!.leaseExpiresAt) + 2);
+    const recoveredAt = new Date(expiredAt.getTime() + 1);
     await dispatcher.recoverExpired({ now: recoveredAt });
     await dispatcher.cancelCall(orgId, call.id, { actorType: "system", reason: "test.ack_cleanup" }, new Date(recoveredAt.getTime() + 1));
   });

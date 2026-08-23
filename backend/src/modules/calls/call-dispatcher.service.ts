@@ -37,6 +37,12 @@ function containsAsciiControlCharacter(value: string): boolean {
   });
 }
 
+function isPostgresConstraint(error: unknown, code: string, constraints: readonly string[]): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const target = "cause" in error && (error as any).cause ? (error as any).cause : error;
+  return target.code === code && constraints.includes(target.constraint_name);
+}
+
 export type ClaimFaultPoint =
   | "after_runtime_resolution"
   | "after_call_transition"
@@ -189,25 +195,36 @@ export class CallDispatcherService {
   async heartbeat(orgId: string, jobId: string, leaseToken: string, extensionMs = DEFAULT_LEASE_MS, now = new Date()): Promise<{ leaseExpiresAt: string }> {
     const extension = this.validateLeaseMs(extensionMs);
     if (!Number.isFinite(now.getTime())) throw Errors.validation({ now: "now must be a valid timestamp." });
-    return this.database.db.transaction(async (tx) => {
-      const [job] = await tx.select().from(callDispatchJobs).where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, jobId))).limit(1).for("update");
-      if (!job) throw Errors.notFound("call_dispatch_job");
-      const ownership = await this.lockOwnershipTx(tx, job, leaseToken, now);
-      const requested = new Date(now.getTime() + extension);
-      const nextExpiry = requested > ownership.lease.expiresAt ? requested : ownership.lease.expiresAt;
-      const nextHeartbeatAt = now > ownership.lease.lastHeartbeatAt ? now : ownership.lease.lastHeartbeatAt;
-      const [lease] = await tx.update(callConcurrencyLeases).set({
-        expiresAt: nextExpiry,
-        lastHeartbeatAt: nextHeartbeatAt,
-        updatedAt: nextHeartbeatAt,
-      }).where(eq(callConcurrencyLeases.id, ownership.lease.id)).returning();
-      if (!lease) throw new ApiError(409, "DISPATCH_LEASE_STALE", "The dispatcher lease is no longer current.");
-      await tx.update(callDispatchAttempts).set({
-        leaseExpiresAt: nextExpiry,
-        updatedAt: nextHeartbeatAt > ownership.attempt.updatedAt ? nextHeartbeatAt : ownership.attempt.updatedAt,
-      }).where(eq(callDispatchAttempts.id, ownership.attempt.id));
-      return { leaseExpiresAt: lease.expiresAt.toISOString() };
-    });
+    try {
+      return await this.database.db.transaction(async (tx) => {
+        const [job] = await tx.select().from(callDispatchJobs).where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, jobId))).limit(1).for("update");
+        if (!job) throw Errors.notFound("call_dispatch_job");
+        const ownership = await this.lockOwnershipTx(tx, job, leaseToken);
+        const authorityNow = ownership.authorityNow;
+        const requested = new Date(authorityNow.getTime() + extension);
+        const nextExpiry = requested > ownership.lease.expiresAt ? requested : ownership.lease.expiresAt;
+        const nextHeartbeatAt = authorityNow > ownership.lease.lastHeartbeatAt ? authorityNow : ownership.lease.lastHeartbeatAt;
+        const [lease] = await tx.update(callConcurrencyLeases).set({
+          expiresAt: nextExpiry,
+          lastHeartbeatAt: nextHeartbeatAt,
+          updatedAt: nextHeartbeatAt,
+        }).where(eq(callConcurrencyLeases.id, ownership.lease.id)).returning();
+        if (!lease) throw new ApiError(409, "DISPATCH_LEASE_STALE", "The dispatcher lease is no longer current.");
+        await tx.update(callDispatchAttempts).set({
+          leaseExpiresAt: nextExpiry,
+          updatedAt: nextHeartbeatAt > ownership.attempt.updatedAt ? nextHeartbeatAt : ownership.attempt.updatedAt,
+        }).where(eq(callDispatchAttempts.id, ownership.attempt.id));
+        return { leaseExpiresAt: lease.expiresAt.toISOString() };
+      });
+    } catch (error) {
+      if (isPostgresConstraint(error, "23514", [
+        "call_dispatch_attempts_expired_lease_renewal_chk",
+        "call_concurrency_leases_expired_lease_renewal_chk",
+      ])) {
+        throw new ApiError(409, "DISPATCH_LEASE_EXPIRED", "The dispatcher lease expired before the heartbeat committed.");
+      }
+      throw error;
+    }
   }
 
   async acknowledgeDispatched(orgId: string, jobId: string, leaseToken: string, providerDispatchId?: string, now = new Date()): Promise<{ state: "dispatched"; providerDispatchId: string | null }> {
@@ -222,7 +239,8 @@ export class CallDispatcherService {
     return this.database.db.transaction(async (tx) => {
       const [job] = await tx.select().from(callDispatchJobs).where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, jobId))).limit(1).for("update");
       if (!job) throw Errors.notFound("call_dispatch_job");
-      const ownership = await this.lockOwnershipTx(tx, job, leaseToken, now);
+      const ownership = await this.lockOwnershipTx(tx, job, leaseToken);
+      const authorityNow = ownership.authorityNow;
 
       if (job.state === "dispatched") {
         if (ownership.attempt.state !== "dispatched") throw new ApiError(409, "DISPATCH_STATE_CORRUPT", "Dispatch job and attempt state disagree.");
@@ -241,15 +259,15 @@ export class CallDispatcherService {
       await tx.update(callDispatchAttempts).set({
         state: "dispatched",
         providerDispatchId: normalizedProviderDispatchId,
-        dispatchedAt: now,
-        updatedAt: now,
+        dispatchedAt: authorityNow,
+        updatedAt: authorityNow,
       }).where(eq(callDispatchAttempts.id, ownership.attempt.id));
-      await tx.update(callDispatchJobs).set({ state: "dispatched", dispatchedAt: now, updatedAt: now }).where(eq(callDispatchJobs.id, job.id));
+      await tx.update(callDispatchJobs).set({ state: "dispatched", dispatchedAt: authorityNow, updatedAt: authorityNow }).where(eq(callDispatchJobs.id, job.id));
       await this.appendDispatchEventTx(tx, orgId, "call.dispatch.acknowledged", job.callId, {
         jobId: job.id,
         attemptId: ownership.attempt.id,
         attempt: ownership.attempt.sequence,
-      }, now);
+      }, authorityNow);
       return { state: "dispatched", providerDispatchId: normalizedProviderDispatchId };
     });
   }
@@ -344,11 +362,15 @@ export class CallDispatcherService {
       if (call.status === "ended" || job.state === "cancelled" || job.state === "completed") {
         throw new ApiError(409, "DISPATCH_LEASE_STALE", "The dispatcher lease lost the terminal Call race.");
       }
-      const ownership = await this.lockOwnershipTx(tx, job, validatedLeaseToken, now);
-      await this.releaseLeaseTx(tx, ownership.lease, `failure:${code}`, now);
+      const ownership = await this.lockOwnershipTx(tx, job, validatedLeaseToken);
+      const authorityNow = ownership.authorityNow;
+      await this.releaseLeaseTx(tx, ownership.lease, `failure:${code}`, authorityNow);
 
       const delayMs = computeRetryDelayMs(ownership.attempt.sequence);
-      const nextEligibleAt = new Date(now.getTime() + delayMs);
+      const backoffEligibleAt = new Date(authorityNow.getTime() + delayMs);
+      const nextEligibleAt = call.scheduleEarliestAt !== null && backoffEligibleAt < call.scheduleEarliestAt
+        ? call.scheduleEarliestAt
+        : backoffEligibleAt;
       const scheduleExpired = call.scheduleLatestAt !== null && nextEligibleAt > call.scheduleLatestAt;
       const failureCause = !input.retryable
         ? "worker_non_retryable"
@@ -368,15 +390,15 @@ export class CallDispatcherService {
           state: "retry_wait", failureCode: effectiveCode, failureMessage: effectiveMessage,
           reportedFailureCode: code, reportedFailureMessage: message, reportedRetryable: input.retryable,
           failureCause,
-          retryNextEligibleAt: nextEligibleAt, completedAt: now, updatedAt: now,
+          retryNextEligibleAt: nextEligibleAt, completedAt: authorityNow, updatedAt: authorityNow,
         }).where(eq(callDispatchAttempts.id, ownership.attempt.id));
         await tx.update(callDispatchJobs).set({
-          state: "retry_wait", nextEligibleAt, lastFailureCode: effectiveCode, lastFailureMessage: effectiveMessage, updatedAt: now,
+          state: "retry_wait", nextEligibleAt, lastFailureCode: effectiveCode, lastFailureMessage: effectiveMessage, updatedAt: authorityNow,
         }).where(eq(callDispatchJobs.id, job.id));
         await this.appendDispatchEventTx(tx, orgId, "call.dispatch.retry_scheduled", call.id, {
           jobId: job.id, attemptId: ownership.attempt.id, attempt: ownership.attempt.sequence,
           failureCode: effectiveCode, nextEligibleAt: nextEligibleAt.toISOString(),
-        }, now);
+        }, authorityNow);
         return { state: "retry_wait", nextEligibleAt: nextEligibleAt.toISOString() };
       }
 
@@ -384,27 +406,27 @@ export class CallDispatcherService {
         state: "dead_letter", failureCode: effectiveCode, failureMessage: effectiveMessage,
         reportedFailureCode: code, reportedFailureMessage: message, reportedRetryable: input.retryable,
         failureCause,
-        retryNextEligibleAt: null, completedAt: now, updatedAt: now,
+        retryNextEligibleAt: null, completedAt: authorityNow, updatedAt: authorityNow,
       }).where(eq(callDispatchAttempts.id, ownership.attempt.id));
       await tx.update(callDispatchJobs).set({
-        state: "dead_letter", lastFailureCode: effectiveCode, lastFailureMessage: effectiveMessage, deadLetteredAt: now, updatedAt: now,
+        state: "dead_letter", lastFailureCode: effectiveCode, lastFailureMessage: effectiveMessage, deadLetteredAt: authorityNow, updatedAt: authorityNow,
       }).where(eq(callDispatchJobs.id, job.id));
       await this.callService.transitionTx(tx, orgId, call.id, "ended", {
         actorType: "system",
         reason: failureCause === "schedule_window_expired" ? "dispatch.schedule_window_expired" : "dispatch.dead_letter",
         endedReason: effectiveCode,
-        now,
+        now: authorityNow,
       });
       await this.appendDispatchEventTx(tx, orgId, "call.dispatch.dead_lettered", call.id, {
         jobId: job.id, attemptId: ownership.attempt.id, attempt: ownership.attempt.sequence,
         failureCode: effectiveCode,
         reportedFailureCode: code,
-      }, now);
+      }, authorityNow);
       await this.appendAuditTx(tx, orgId, "call.dispatch.dead_lettered", call.id, {
         jobId: job.id,
         failureCode: effectiveCode,
         reportedFailureCode: code,
-      }, now);
+      }, authorityNow);
       return { state: "dead_letter" };
     });
   }
@@ -452,7 +474,8 @@ export class CallDispatcherService {
       if (call.status === "ended" || job.state === "cancelled" || job.state === "dead_letter") {
         throw new ApiError(409, "DISPATCH_LEASE_STALE", "The dispatcher lease lost the terminal Call race.");
       }
-      const ownership = await this.lockOwnershipTx(tx, job, leaseToken, now);
+      const ownership = await this.lockOwnershipTx(tx, job, leaseToken);
+      const authorityNow = ownership.authorityNow;
       if (job.state !== "dispatched" || ownership.attempt.state !== "dispatched") {
         throw Errors.conflict("DISPATCH_NOT_ACKNOWLEDGED", "A Call cannot complete before dispatch acknowledgement commits.");
       }
@@ -462,7 +485,7 @@ export class CallDispatcherService {
         actorId: ownership.attempt.workerId,
         reason: "dispatch.completed",
         endedReason,
-        now,
+        now: authorityNow,
       });
       // The Call terminal trigger atomically marks the attempt/job completed and releases capacity
       // before either event can commit. Exact terminal replay returns above without duplicating it.
@@ -471,12 +494,12 @@ export class CallDispatcherService {
         attemptId: ownership.attempt.id,
         attempt: ownership.attempt.sequence,
         endedReason,
-      }, now);
+      }, authorityNow);
       await this.appendAuditTx(tx, orgId, "call.dispatch.completed", call.id, {
         jobId: job.id,
         attemptId: ownership.attempt.id,
         endedReason,
-      }, now, "worker", ownership.attempt.workerId);
+      }, authorityNow, "worker", ownership.attempt.workerId);
       return { state: "completed", endedReason };
     });
   }
@@ -867,7 +890,7 @@ export class CallDispatcherService {
     await this.appendAuditTx(tx, call.orgId, "call.dispatch.dead_lettered", call.id, { jobId: job.id, failureCode: code }, now);
   }
 
-  private async lockOwnershipTx(tx: any, job: DispatchJobRow, leaseTokenRaw: string, now: Date): Promise<{ attempt: DispatchAttemptRow; lease: ConcurrencyLeaseRow }> {
+  private async lockOwnershipTx(tx: any, job: DispatchJobRow, leaseTokenRaw: string): Promise<{ attempt: DispatchAttemptRow; lease: ConcurrencyLeaseRow; authorityNow: Date }> {
     const leaseToken = this.validateLeaseToken(leaseTokenRaw);
     if (!job.activeAttemptId || !(["leased", "dispatched"] as const).includes(job.state as "leased" | "dispatched")) {
       throw new ApiError(409, "DISPATCH_LEASE_STALE", "The dispatcher lease is no longer current.");
@@ -884,14 +907,20 @@ export class CallDispatcherService {
     ) {
       throw new ApiError(409, "DISPATCH_STATE_CORRUPT", "Dispatcher attempt and capacity lease ownership disagree.");
     }
-    if (lease.expiresAt <= now || attempt.leaseExpiresAt <= now) {
+    // Read the authoritative clock only after every ownership row is locked. A request that began
+    // before expiry but waited behind another transaction must not retain stale worker authority.
+    const clockRows = await tx.execute(sql`SELECT clock_timestamp() AS authority_now`);
+    const clockRow = (clockRows.rows?.[0] ?? clockRows[0]) as { authority_now?: Date | string } | undefined;
+    if (!clockRow?.authority_now) throw new Error("PostgreSQL did not return dispatcher authority time.");
+    const authorityNow = clockRow.authority_now instanceof Date ? clockRow.authority_now : new Date(clockRow.authority_now);
+    if (lease.expiresAt <= authorityNow || attempt.leaseExpiresAt <= authorityNow) {
       throw new ApiError(409, "DISPATCH_LEASE_EXPIRED", "The dispatcher lease has expired or been released.");
     }
     const suppliedHash = sha256Hex(leaseToken);
     if (!constantTimeEqual(lease.leaseTokenHash, suppliedHash) || !constantTimeEqual(attempt.leaseTokenHash ?? "", suppliedHash)) {
       throw new ApiError(409, "DISPATCH_LEASE_NOT_OWNED", "The supplied lease token does not own this dispatcher attempt.");
     }
-    return { attempt, lease };
+    return { attempt, lease, authorityNow };
   }
 
   private assertAttemptToken(attempt: DispatchAttemptRow, leaseTokenRaw: string): void {

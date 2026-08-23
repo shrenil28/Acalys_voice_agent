@@ -48,6 +48,22 @@ export async function closeDispatcherHarness(harness: DispatcherHarness | undefi
   await harness.app.close();
 }
 
+export async function expireOwnershipLease(harness: DispatcherHarness, attemptId: string): Promise<Date> {
+  const rows = await harness.sql<{ expires_at: string }[]>`
+    SELECT expires_at::text AS expires_at
+    FROM call_concurrency_leases
+    WHERE attempt_id = ${attemptId}
+  `;
+  const expiresAt = rows[0]?.expires_at;
+  if (!expiresAt) throw new Error("dispatcher ownership lease was not found");
+  await harness.sql`
+    SELECT pg_sleep(
+      GREATEST(EXTRACT(EPOCH FROM (${expiresAt}::timestamptz - clock_timestamp())), 0) + 0.025
+    )
+  `;
+  return new Date(expiresAt);
+}
+
 export async function createTenant(
   harness: DispatcherHarness,
   suffix: string,

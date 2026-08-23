@@ -13,6 +13,10 @@ const assistantDraftContractSql = await readFile(new URL("../../migrations/0010_
 const callsSql = await readFile(new URL("../../migrations/0011_calls_core.sql", import.meta.url), "utf8");
 const authSessionsSql = await readFile(new URL("../../migrations/0014_auth_sessions_hardening.sql", import.meta.url), "utf8");
 const dispatchClaimHardeningSql = await readFile(new URL("../../migrations/0016_dispatch_claim_hardening.sql", import.meta.url), "utf8");
+const dispatchDatabaseClockAuthoritySql = await readFile(
+  new URL("../../migrations/0021_dispatch_database_clock_authority.sql", import.meta.url),
+  "utf8",
+);
 
 describe("foundation migration invariants", () => {
   it.each([
@@ -378,5 +382,47 @@ describe("Phase 1B.2.1 dispatcher claim hardening migration invariants", () => {
 
   it("keeps exhausted attempts out of nonterminal pending/retry states", () => {
     expect(dispatchClaimHardeningSql).toContain("attempt-exhausted dispatch work cannot remain pending or retry-wait");
+  });
+});
+
+describe("Phase 1B.2.2 dispatcher database-clock authority migration invariants", () => {
+  it("is a forward migration that leaves transaction ownership to the migration runner", () => {
+    expect(dispatchDatabaseClockAuthoritySql).not.toMatch(/^\s*(BEGIN|COMMIT|ROLLBACK)\s*;/im);
+    expect(dispatchDatabaseClockAuthoritySql).toContain(
+      "CREATE OR REPLACE FUNCTION enforce_dispatch_attempt_lease_renewal()",
+    );
+    expect(dispatchDatabaseClockAuthoritySql).toContain(
+      "CREATE OR REPLACE FUNCTION enforce_dispatch_capacity_lease_renewal()",
+    );
+    expect(dispatchDatabaseClockAuthoritySql).not.toMatch(/\b(DROP|CREATE)\s+TRIGGER\b/i);
+  });
+
+  it("evaluates expiry from the PostgreSQL wall clock inside each row-lock trigger invocation", () => {
+    expect(dispatchDatabaseClockAuthoritySql.match(/authority_now timestamptz := clock_timestamp\(\)/g)).toHaveLength(2);
+    expect(dispatchDatabaseClockAuthoritySql).not.toContain("statement_timestamp()");
+    expect(dispatchDatabaseClockAuthoritySql).toMatch(
+      /OLD\.lease_expires_at <= authority_now[\s\S]*OLD\.expires_at <= authority_now/i,
+    );
+  });
+
+  it("publishes stable, distinct SQLSTATE constraint contracts for expired renewals", () => {
+    expect(dispatchDatabaseClockAuthoritySql.match(/ERRCODE = '23514'/g)).toHaveLength(3);
+    expect(dispatchDatabaseClockAuthoritySql).toContain(
+      "CONSTRAINT = 'call_dispatch_attempts_expired_lease_renewal_chk'",
+    );
+    expect(dispatchDatabaseClockAuthoritySql).toContain(
+      "DETAIL = 'dispatch_clock_authority=postgresql; lease_kind=attempt; operation=renew'",
+    );
+    expect(dispatchDatabaseClockAuthoritySql).toContain(
+      "CONSTRAINT = 'call_concurrency_leases_expired_lease_renewal_chk'",
+    );
+    expect(dispatchDatabaseClockAuthoritySql).toContain(
+      "DETAIL = 'dispatch_clock_authority=postgresql; lease_kind=capacity; operation=renew'",
+    );
+  });
+
+  it("preserves the deferred attempt/capacity expiry consistency authority", () => {
+    expect(dispatchDatabaseClockAuthoritySql).toContain("enforce_dispatch_lease_expiry_consistency()");
+    expect(dispatchDatabaseClockAuthoritySql).not.toMatch(/DROP\s+(FUNCTION|TRIGGER).*lease_expiry_consistency/i);
   });
 });
