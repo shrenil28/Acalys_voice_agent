@@ -124,7 +124,7 @@ jobs:
       - name: Build
         run: npm run build
 
-  playwright-auth-e2e:
+  playwright-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     services:
@@ -202,7 +202,7 @@ jobs:
       - name: Install Chromium
         working-directory: frontend
         run: npx playwright install --with-deps chromium
-      - name: Real auth/session Playwright E2E
+      - name: Full-stack Playwright E2E
         run: bash scripts/run-auth-e2e.sh
       - name: Verify Playwright emitted no credential-bearing media
         if: always()
@@ -294,7 +294,7 @@ jobs:
   containers:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [repository-hygiene, frontend, backend, playwright-auth-e2e, production-boot-gateway-smoke]
+    needs: [repository-hygiene, frontend, backend, playwright-e2e, production-boot-gateway-smoke]
     steps:
       - uses: actions/checkout@v4
       - name: Build backend image
