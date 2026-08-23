@@ -2,10 +2,13 @@ import { Module } from "@nestjs/common";
 import { AssistantModule } from "../assistants/assistant.module.js";
 import { AuthModule } from "../auth/auth.module.js";
 import { ApiKeyModule } from "../api-keys/api-key.module.js";
+import { StubCallTransportProvider } from "./adapters/stub-call-transport-provider.js";
 import { DashboardCallFilterOptionHydrationController } from "./call-filter-option-hydration.controller.js";
 import { CallFilterOptionHydrationService } from "./call-filter-option-hydration.service.js";
 import { DashboardCallController, DashboardCallLogsController, PublicCallController } from "./call.controller.js";
+import { CallDispatchOrchestratorService } from "./call-dispatch-orchestrator.service.js";
 import { CallDispatcherService } from "./call-dispatcher.service.js";
+import { CALL_TRANSPORT_PROVIDER, type CallTransportProvider } from "./call-transport-provider.js";
 import { CallQueryService } from "./call-query.service.js";
 import { CallService } from "./call.service.js";
 
@@ -17,7 +20,19 @@ import { CallService } from "./call.service.js";
     DashboardCallLogsController,
     DashboardCallFilterOptionHydrationController,
   ],
-  providers: [CallService, CallQueryService, CallDispatcherService, CallFilterOptionHydrationService],
-  exports: [CallService, CallQueryService, CallDispatcherService],
+  providers: [
+    CallService,
+    CallQueryService,
+    CallDispatcherService,
+    CallFilterOptionHydrationService,
+    { provide: CALL_TRANSPORT_PROVIDER, useFactory: () => new StubCallTransportProvider() },
+    {
+      provide: CallDispatchOrchestratorService,
+      inject: [CallDispatcherService, CALL_TRANSPORT_PROVIDER],
+      useFactory: (dispatcher: CallDispatcherService, transport: CallTransportProvider) =>
+        new CallDispatchOrchestratorService(dispatcher, transport),
+    },
+  ],
+  exports: [CallService, CallQueryService, CallDispatcherService, CallDispatchOrchestratorService, CALL_TRANSPORT_PROVIDER],
 })
 export class CallModule {}

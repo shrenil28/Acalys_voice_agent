@@ -245,16 +245,38 @@ export class CallDispatcherService {
 
   async recordTransportDispatchIntent(orgId: string, jobId: string, leaseToken: string, now = new Date()): Promise<void> {
     if (!Number.isFinite(now.getTime())) throw Errors.validation({ now: "now must be a valid timestamp." });
-    await this.database.db.transaction(async (tx) => {
-      const [job] = await tx.select().from(callDispatchJobs).where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, jobId))).limit(1).for("update");
-      if (!job) throw Errors.notFound("call_dispatch_job");
-      const ownership = await this.lockOwnershipTx(tx, job, leaseToken);
-      if (ownership.attempt.transportDispatchAttemptedAt) return;
-      await tx.update(callDispatchAttempts).set({
-        transportDispatchAttemptedAt: ownership.authorityNow,
-        updatedAt: ownership.authorityNow,
-      }).where(eq(callDispatchAttempts.id, ownership.attempt.id));
-    });
+    try {
+      await this.database.db.transaction(async (tx) => {
+        const [job] = await tx.select().from(callDispatchJobs).where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, jobId))).limit(1).for("update");
+        if (!job) throw Errors.notFound("call_dispatch_job");
+        const ownership = await this.lockOwnershipTx(tx, job, leaseToken);
+        if (ownership.attempt.transportDispatchAttemptedAt) return;
+        await tx.update(callDispatchAttempts).set({
+          transportDispatchAttemptedAt: ownership.authorityNow,
+          updatedAt: ownership.authorityNow,
+        }).where(eq(callDispatchAttempts.id, ownership.attempt.id));
+      });
+    } catch (error) {
+      if (isPostgresConstraint(error, "23514", [
+        "call_dispatch_attempts_transport_intent_immutable_chk",
+        "call_dispatch_attempts_transport_intent_leased_chk",
+      ])) {
+        throw new ApiError(409, "DISPATCH_LEASE_STALE", "The dispatcher lease is no longer in a state that accepts transport dispatch intent.");
+      }
+      throw error;
+    }
+  }
+
+  async getPrecedingAttemptTransportState(orgId: string, jobId: string, sequence: number): Promise<{ transportDispatchAttempted: boolean; state: string } | null> {
+    if (sequence <= 1) return null;
+    const [row] = await this.database.db.select({
+      state: callDispatchAttempts.state,
+      transportDispatchAttemptedAt: callDispatchAttempts.transportDispatchAttemptedAt,
+    }).from(callDispatchAttempts)
+      .where(and(eq(callDispatchAttempts.orgId, orgId), eq(callDispatchAttempts.jobId, jobId), eq(callDispatchAttempts.sequence, sequence - 1)))
+      .limit(1);
+    if (!row) return null;
+    return { transportDispatchAttempted: row.transportDispatchAttemptedAt !== null, state: row.state };
   }
 
   async acknowledgeDispatched(orgId: string, jobId: string, leaseToken: string, providerDispatchId?: string, now = new Date()): Promise<{ state: "dispatched"; providerDispatchId: string | null }> {
