@@ -351,4 +351,133 @@ describe.sequential("Phase 1B.2.2 dispatcher lease lifecycle", () => {
       new Date(claimedAt.getTime() + 2),
     );
   });
+
+  it("rejects raw-SQL resurrection of an expired lease and permanently revokes the old token", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "lost-lease-resurrection");
+    const call = await createWebCall(harness, tenant);
+    const claimedAt = new Date(Date.now() + 1_000);
+    const first = await harness.dispatcher.claimNext("worker.lifecycle-expired-owner", {
+      now: claimedAt,
+      leaseMs: 1_000,
+      candidateOrganizations: 1,
+    });
+    expect(first?.callId).toBe(call.id);
+
+    const expiredAt = new Date(Date.parse(first!.leaseExpiresAt) + 1);
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, Math.max(0, expiredAt.getTime() - Date.now()));
+    });
+    const forgedExpiry = new Date(expiredAt.getTime() + 60_000).toISOString();
+    await expect(harness.sql`
+      UPDATE call_concurrency_leases
+      SET expires_at = ${forgedExpiry}, last_heartbeat_at = now(), updated_at = now()
+      WHERE attempt_id = ${first!.attemptId}
+    `).rejects.toMatchObject({ code: "23514" });
+    await expect(harness.sql`
+      UPDATE call_dispatch_attempts
+      SET lease_expires_at = ${forgedExpiry}, updated_at = now()
+      WHERE id = ${first!.attemptId}
+    `).rejects.toMatchObject({ code: "23514" });
+    await expect(harness.dispatcher.heartbeat(
+      tenant.orgId,
+      first!.jobId,
+      first!.leaseToken,
+      30_000,
+      expiredAt,
+    )).rejects.toMatchObject({ code: "DISPATCH_LEASE_EXPIRED" });
+
+    expect(await harness.dispatcher.recoverExpired({ now: expiredAt })).toEqual({ recovered: 1, deadLettered: 0 });
+    const recovered = await dispatcherState(harness, call.id);
+    const secondAt = new Date(recovered.job.next_eligible_at);
+    const second = await harness.dispatcher.claimNext("worker.lifecycle-new-owner", {
+      now: secondAt,
+      leaseMs: 30_000,
+      candidateOrganizations: 1,
+    });
+    expect(second).toMatchObject({ callId: call.id, attempt: 2 });
+    await expect(harness.dispatcher.heartbeat(
+      tenant.orgId,
+      second!.jobId,
+      first!.leaseToken,
+      30_000,
+      new Date(secondAt.getTime() + 1),
+    )).rejects.toMatchObject({ code: "DISPATCH_LEASE_NOT_OWNED" });
+
+    await harness.dispatcher.cancelCall(
+      tenant.orgId,
+      call.id,
+      { actorType: "system", reason: "test.lost_lease_cleanup" },
+      new Date(secondAt.getTime() + 2),
+    );
+  });
+
+  it("keeps delayed heartbeat evidence monotonic and requires attempt/lease expiry agreement", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "heartbeat-authority");
+    const call = await createWebCall(harness, tenant);
+    const claimedAt = new Date(Date.now() + 5_000);
+    const claim = await harness.dispatcher.claimNext("worker.lifecycle-heartbeat-authority", {
+      now: claimedAt,
+      leaseMs: 30_000,
+      candidateOrganizations: 1,
+    });
+    expect(claim?.callId).toBe(call.id);
+    await harness.dispatcher.acknowledgeDispatched(
+      tenant.orgId,
+      claim!.jobId,
+      claim!.leaseToken,
+      "provider-heartbeat-authority",
+      new Date(claimedAt.getTime() + 1),
+    );
+
+    const firstHeartbeatAt = new Date(claimedAt.getTime() + 10_000);
+    const extended = await harness.dispatcher.heartbeat(
+      tenant.orgId,
+      claim!.jobId,
+      claim!.leaseToken,
+      60_000,
+      firstHeartbeatAt,
+    );
+    const delayed = await harness.dispatcher.heartbeat(
+      tenant.orgId,
+      claim!.jobId,
+      claim!.leaseToken,
+      1_000,
+      new Date(firstHeartbeatAt.getTime() - 5_000),
+    );
+    expect(delayed).toEqual(extended);
+
+    const state = await dispatcherState(harness, call.id);
+    expect(new Date(state.leases[0].last_heartbeat_at).toISOString()).toBe(firstHeartbeatAt.toISOString());
+    expect(new Date(state.leases[0].expires_at).toISOString()).toBe(extended.leaseExpiresAt);
+    expect(new Date(state.attempts[0].lease_expires_at).toISOString()).toBe(extended.leaseExpiresAt);
+    await expect(harness.sql.begin(async (tx) => {
+      await tx`
+        UPDATE call_concurrency_leases
+        SET expires_at = expires_at + interval '1 second', updated_at = now()
+        WHERE attempt_id = ${claim!.attemptId}
+      `;
+    })).rejects.toMatchObject({ code: "23514" });
+    await expect(harness.sql`
+      UPDATE call_concurrency_leases
+      SET last_heartbeat_at = acquired_at - interval '1 second', updated_at = now()
+      WHERE attempt_id = ${claim!.attemptId}
+    `).rejects.toMatchObject({ code: "23514" });
+
+    await expect(harness.dispatcher.heartbeat(
+      tenant.orgId,
+      claim!.jobId,
+      claim!.leaseToken,
+      30_000,
+      new Date(Date.parse(extended.leaseExpiresAt) + 1),
+    )).rejects.toMatchObject({ code: "DISPATCH_LEASE_EXPIRED" });
+    expect(await allocationUsage(harness, tenant.orgId)).toMatchObject({ active_lease_count: 1, actual: 1 });
+    await harness.dispatcher.cancelCall(
+      tenant.orgId,
+      call.id,
+      { actorType: "system", reason: "test.heartbeat_authority_cleanup" },
+      new Date(Date.parse(extended.leaseExpiresAt) + 2),
+    );
+  });
 });

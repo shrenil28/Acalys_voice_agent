@@ -188,21 +188,23 @@ export class CallDispatcherService {
 
   async heartbeat(orgId: string, jobId: string, leaseToken: string, extensionMs = DEFAULT_LEASE_MS, now = new Date()): Promise<{ leaseExpiresAt: string }> {
     const extension = this.validateLeaseMs(extensionMs);
+    if (!Number.isFinite(now.getTime())) throw Errors.validation({ now: "now must be a valid timestamp." });
     return this.database.db.transaction(async (tx) => {
       const [job] = await tx.select().from(callDispatchJobs).where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, jobId))).limit(1).for("update");
       if (!job) throw Errors.notFound("call_dispatch_job");
       const ownership = await this.lockOwnershipTx(tx, job, leaseToken, now);
       const requested = new Date(now.getTime() + extension);
       const nextExpiry = requested > ownership.lease.expiresAt ? requested : ownership.lease.expiresAt;
+      const nextHeartbeatAt = now > ownership.lease.lastHeartbeatAt ? now : ownership.lease.lastHeartbeatAt;
       const [lease] = await tx.update(callConcurrencyLeases).set({
         expiresAt: nextExpiry,
-        lastHeartbeatAt: now,
-        updatedAt: now,
+        lastHeartbeatAt: nextHeartbeatAt,
+        updatedAt: nextHeartbeatAt,
       }).where(eq(callConcurrencyLeases.id, ownership.lease.id)).returning();
       if (!lease) throw new ApiError(409, "DISPATCH_LEASE_STALE", "The dispatcher lease is no longer current.");
       await tx.update(callDispatchAttempts).set({
         leaseExpiresAt: nextExpiry,
-        updatedAt: now,
+        updatedAt: nextHeartbeatAt > ownership.attempt.updatedAt ? nextHeartbeatAt : ownership.attempt.updatedAt,
       }).where(eq(callDispatchAttempts.id, ownership.attempt.id));
       return { leaseExpiresAt: lease.expiresAt.toISOString() };
     });
@@ -774,7 +776,18 @@ export class CallDispatcherService {
     const [attempt] = await tx.select().from(callDispatchAttempts).where(and(eq(callDispatchAttempts.jobId, job.id), eq(callDispatchAttempts.id, job.activeAttemptId))).limit(1).for("update");
     if (!attempt) throw new ApiError(409, "DISPATCH_LEASE_STALE", "The dispatcher attempt is no longer current.");
     const [lease] = await tx.select().from(callConcurrencyLeases).where(and(eq(callConcurrencyLeases.jobId, job.id), eq(callConcurrencyLeases.attemptId, attempt.id))).limit(1).for("update");
-    if (!lease || lease.releasedAt || lease.expiresAt <= now) throw new ApiError(409, "DISPATCH_LEASE_EXPIRED", "The dispatcher lease has expired or been released.");
+    if (!lease || lease.releasedAt) throw new ApiError(409, "DISPATCH_LEASE_EXPIRED", "The dispatcher lease has expired or been released.");
+    if (
+      !attempt.leaseExpiresAt
+      || attempt.workerId !== lease.workerId
+      || attempt.leaseTokenHash !== lease.leaseTokenHash
+      || attempt.leaseExpiresAt.getTime() !== lease.expiresAt.getTime()
+    ) {
+      throw new ApiError(409, "DISPATCH_STATE_CORRUPT", "Dispatcher attempt and capacity lease ownership disagree.");
+    }
+    if (lease.expiresAt <= now || attempt.leaseExpiresAt <= now) {
+      throw new ApiError(409, "DISPATCH_LEASE_EXPIRED", "The dispatcher lease has expired or been released.");
+    }
     const suppliedHash = sha256Hex(leaseToken);
     if (!constantTimeEqual(lease.leaseTokenHash, suppliedHash) || !constantTimeEqual(attempt.leaseTokenHash ?? "", suppliedHash)) {
       throw new ApiError(409, "DISPATCH_LEASE_NOT_OWNED", "The supplied lease token does not own this dispatcher attempt.");
