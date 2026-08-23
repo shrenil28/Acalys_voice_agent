@@ -199,6 +199,36 @@ export const CALL_PATHS: Record<string, any> = {
       },
     },
   },
+  "/dashboard/v1/logs/calls/filter-options/selected": {
+    get: {
+      tags: ["Dashboard Calls"],
+      summary: "Hydrate selected Calls filter option labels",
+      description: "Dashboard-only batch hydration for selected remote filter IDs. The query is tenant-scoped, returns only resources visible in the authenticated organization, preserves soft-deleted resource labels, silently omits unknown/foreign IDs, and is intentionally separate from search pagination.",
+      security: dashboardSecurity,
+      parameters: [
+        { in: "query", name: "kind", required: true, schema: { type: "string", enum: ["assistant", "squad", "phoneNumber", "endedReason"] } },
+        {
+          in: "query",
+          name: "ids",
+          required: true,
+          description: "Selected IDs to hydrate. Values are trimmed, deduplicated, normalized and bounded to 100.",
+          schema: { type: "array", minItems: 1, maxItems: 100, items: { type: "string", minLength: 1, maxLength: 256 } },
+          style: "form",
+          explode: true,
+        },
+      ],
+      responses: {
+        "200": {
+          description: "Authoritative labels for selected IDs visible in the authenticated organization. Unknown and foreign IDs are omitted without disclosure.",
+          content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/CallFilterOption" } } } },
+        },
+        "401": errorResponse("Dashboard session missing or expired"),
+        "403": errorResponse("Insufficient role"),
+        "422": errorResponse("Invalid kind, missing/empty IDs, too many IDs, or unknown query fields"),
+        "429": rateLimitResponse,
+      },
+    },
+  },
 };
 
 export const CALL_SCHEMAS: Record<string, any> = {
