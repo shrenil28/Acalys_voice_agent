@@ -27,6 +27,7 @@ const PREFIX = {
   callDispatchJob: "calldj",
   callDispatchAttempt: "callda",
   callConcurrencyLease: "callcl",
+  durableJob: "djob",
 } as const;
 
 export type IdKind = keyof typeof PREFIX;

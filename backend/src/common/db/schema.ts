@@ -888,6 +888,36 @@ export const outboxEvents = pgTable(
   (table) => [index("outbox_events_pending_idx").on(table.state, table.availableAt)],
 );
 
+export const durableJobStateEnum = pgEnum("durable_job_state", ["pending", "leased", "retry_wait", "succeeded", "dead_letter", "cancelled"]);
+
+export const durableJobs = pgTable(
+  "durable_jobs",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+    state: durableJobStateEnum("state").notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(5),
+    nextEligibleAt: timestamp("next_eligible_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    workerId: text("worker_id"),
+    leaseTokenHash: text("lease_token_hash"),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, mode: "date" }),
+    lastErrorCode: text("last_error_code"),
+    lastErrorMessage: text("last_error_message"),
+    result: jsonb("result").$type<Record<string, unknown>>(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    completedAt: timestamp("completed_at", { withTimezone: true, mode: "date" }),
+  },
+  (table) => [
+    index("durable_jobs_claim_idx").on(table.kind, table.state, table.nextEligibleAt, table.id),
+    index("durable_jobs_lease_recovery_idx").on(table.leaseExpiresAt),
+    index("durable_jobs_org_kind_idx").on(table.orgId, table.kind, table.createdAt),
+  ],
+);
+
 export const idempotencyKeys = pgTable(
   "idempotency_keys",
   {
