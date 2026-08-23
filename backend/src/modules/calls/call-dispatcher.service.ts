@@ -102,7 +102,7 @@ export function computeRetryDelayMs(
   const exponent = Math.max(0, Math.min(30, attempt - 1));
   const bounded = Math.min(maxMs, baseMs * 2 ** exponent);
   const jitter = bounded * jitterRatio * ((random() * 2) - 1);
-  return Math.max(0, Math.round(bounded + jitter));
+  return Math.min(maxMs, Math.max(0, Math.round(bounded + jitter)));
 }
 
 @Injectable()
@@ -264,49 +264,138 @@ export class CallDispatcherService {
     if (!preliminary[0]) throw Errors.notFound("call_dispatch_job");
     const code = sanitizeDispatchFailureCode(input.code);
     const message = sanitizeDispatchFailureMessage(input.message ?? code);
+    if (!Number.isFinite(now.getTime())) throw Errors.validation({ now: "now must be a valid timestamp." });
+    const validatedLeaseToken = this.validateLeaseToken(leaseToken);
+    const suppliedTokenHash = sha256Hex(validatedLeaseToken);
 
     return this.database.db.transaction(async (tx) => {
       const [call] = await tx.select().from(calls).where(and(eq(calls.orgId, orgId), eq(calls.id, preliminary[0]!.callId))).limit(1).for("update");
       if (!call) throw Errors.notFound("call");
       const [job] = await tx.select().from(callDispatchJobs).where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, jobId))).limit(1).for("update");
       if (!job) throw Errors.notFound("call_dispatch_job");
-      const ownership = await this.lockOwnershipTx(tx, job, leaseToken, now);
+
+      const [tokenAttempt] = await tx.select().from(callDispatchAttempts)
+        .where(and(eq(callDispatchAttempts.jobId, job.id), eq(callDispatchAttempts.leaseTokenHash, suppliedTokenHash)))
+        .limit(1).for("update");
+      if (!tokenAttempt) {
+        throw new ApiError(409, "DISPATCH_LEASE_NOT_OWNED", "The supplied lease token does not own a dispatcher attempt.");
+      }
+      this.assertAttemptToken(tokenAttempt, validatedLeaseToken);
+      const [attemptLease] = await tx.select().from(callConcurrencyLeases)
+        .where(and(eq(callConcurrencyLeases.jobId, job.id), eq(callConcurrencyLeases.attemptId, tokenAttempt.id)))
+        .limit(1).for("update");
+
+      const hasCommittedWorkerReport = tokenAttempt.reportedFailureCode !== null
+        || tokenAttempt.reportedFailureMessage !== null
+        || tokenAttempt.reportedRetryable !== null;
+      if (hasCommittedWorkerReport) {
+        if (
+          tokenAttempt.reportedFailureCode === null
+          || tokenAttempt.reportedFailureMessage === null
+          || tokenAttempt.reportedRetryable === null
+          || tokenAttempt.failureCause === null
+          || !tokenAttempt.completedAt
+          || !attemptLease?.releasedAt
+          || attemptLease.releaseReason !== `failure:${tokenAttempt.reportedFailureCode}`
+        ) {
+          throw new ApiError(409, "DISPATCH_STATE_CORRUPT", "The committed dispatcher failure outcome is incomplete.");
+        }
+        if (tokenAttempt.state === "cancelled" || tokenAttempt.state === "completed") {
+          throw new ApiError(409, "DISPATCH_LEASE_STALE", "The dispatcher failure outcome was superseded by a terminal Call outcome.");
+        }
+        if (tokenAttempt.state !== "retry_wait" && tokenAttempt.state !== "dead_letter") {
+          throw new ApiError(409, "DISPATCH_STATE_CORRUPT", "The committed dispatcher failure state is invalid.");
+        }
+        if (
+          tokenAttempt.reportedFailureCode !== code
+          || tokenAttempt.reportedFailureMessage !== message
+          || tokenAttempt.reportedRetryable !== input.retryable
+        ) {
+          throw Errors.conflict("DISPATCH_FAILURE_CONFLICT", "The same dispatch attempt already reported a different failure payload.");
+        }
+        if (tokenAttempt.state === "retry_wait") {
+          if (!tokenAttempt.retryNextEligibleAt) {
+            throw new ApiError(409, "DISPATCH_STATE_CORRUPT", "The committed retry outcome has no eligibility timestamp.");
+          }
+          return { state: "retry_wait", nextEligibleAt: tokenAttempt.retryNextEligibleAt.toISOString() };
+        }
+        if (tokenAttempt.retryNextEligibleAt !== null) {
+          throw new ApiError(409, "DISPATCH_STATE_CORRUPT", "The committed dead-letter outcome contains retry eligibility.");
+        }
+        return { state: "dead_letter" };
+      }
+
+      if (tokenAttempt.state === "expired" || (attemptLease?.releasedAt && attemptLease.releaseReason === "lease_expired")) {
+        throw new ApiError(409, "DISPATCH_LEASE_EXPIRED", "The dispatcher lease expired before this failure committed.");
+      }
+      if (tokenAttempt.id !== job.activeAttemptId) {
+        throw new ApiError(409, "DISPATCH_LEASE_STALE", "The dispatcher attempt is no longer current.");
+      }
+
+      if (call.status === "ended" || job.state === "cancelled" || job.state === "completed") {
+        throw new ApiError(409, "DISPATCH_LEASE_STALE", "The dispatcher lease lost the terminal Call race.");
+      }
+      const ownership = await this.lockOwnershipTx(tx, job, validatedLeaseToken, now);
       await this.releaseLeaseTx(tx, ownership.lease, `failure:${code}`, now);
 
       const delayMs = computeRetryDelayMs(ownership.attempt.sequence);
       const nextEligibleAt = new Date(now.getTime() + delayMs);
       const scheduleExpired = call.scheduleLatestAt !== null && nextEligibleAt > call.scheduleLatestAt;
-      const dead = !input.retryable || ownership.attempt.sequence >= job.maxAttempts || scheduleExpired;
+      const failureCause = !input.retryable
+        ? "worker_non_retryable"
+        : ownership.attempt.sequence >= job.maxAttempts
+          ? "max_attempts_exhausted"
+          : scheduleExpired
+            ? "schedule_window_expired"
+            : "worker_retryable";
+      const dead = failureCause !== "worker_retryable";
+      const effectiveCode = failureCause === "schedule_window_expired" ? "schedule_window_expired" : code;
+      const effectiveMessage = failureCause === "schedule_window_expired"
+        ? "The call schedule window ended before the reported failure could be retried."
+        : message;
 
       if (!dead) {
         await tx.update(callDispatchAttempts).set({
-          state: "retry_wait", failureCode: code, failureMessage: message, completedAt: now, updatedAt: now,
+          state: "retry_wait", failureCode: effectiveCode, failureMessage: effectiveMessage,
+          reportedFailureCode: code, reportedFailureMessage: message, reportedRetryable: input.retryable,
+          failureCause,
+          retryNextEligibleAt: nextEligibleAt, completedAt: now, updatedAt: now,
         }).where(eq(callDispatchAttempts.id, ownership.attempt.id));
         await tx.update(callDispatchJobs).set({
-          state: "retry_wait", nextEligibleAt, lastFailureCode: code, lastFailureMessage: message, updatedAt: now,
+          state: "retry_wait", nextEligibleAt, lastFailureCode: effectiveCode, lastFailureMessage: effectiveMessage, updatedAt: now,
         }).where(eq(callDispatchJobs.id, job.id));
         await this.appendDispatchEventTx(tx, orgId, "call.dispatch.retry_scheduled", call.id, {
           jobId: job.id, attemptId: ownership.attempt.id, attempt: ownership.attempt.sequence,
-          failureCode: code, nextEligibleAt: nextEligibleAt.toISOString(),
+          failureCode: effectiveCode, nextEligibleAt: nextEligibleAt.toISOString(),
         }, now);
         return { state: "retry_wait", nextEligibleAt: nextEligibleAt.toISOString() };
       }
 
       await tx.update(callDispatchAttempts).set({
-        state: "dead_letter", failureCode: code, failureMessage: message, completedAt: now, updatedAt: now,
+        state: "dead_letter", failureCode: effectiveCode, failureMessage: effectiveMessage,
+        reportedFailureCode: code, reportedFailureMessage: message, reportedRetryable: input.retryable,
+        failureCause,
+        retryNextEligibleAt: null, completedAt: now, updatedAt: now,
       }).where(eq(callDispatchAttempts.id, ownership.attempt.id));
       await tx.update(callDispatchJobs).set({
-        state: "dead_letter", lastFailureCode: code, lastFailureMessage: message, deadLetteredAt: now, updatedAt: now,
+        state: "dead_letter", lastFailureCode: effectiveCode, lastFailureMessage: effectiveMessage, deadLetteredAt: now, updatedAt: now,
       }).where(eq(callDispatchJobs.id, job.id));
-      if (call.status !== "ended") {
-        await this.callService.transitionTx(tx, orgId, call.id, "ended", {
-          actorType: "system", reason: "dispatch.dead_letter", endedReason: code, now,
-        });
-      }
+      await this.callService.transitionTx(tx, orgId, call.id, "ended", {
+        actorType: "system",
+        reason: failureCause === "schedule_window_expired" ? "dispatch.schedule_window_expired" : "dispatch.dead_letter",
+        endedReason: effectiveCode,
+        now,
+      });
       await this.appendDispatchEventTx(tx, orgId, "call.dispatch.dead_lettered", call.id, {
-        jobId: job.id, attemptId: ownership.attempt.id, attempt: ownership.attempt.sequence, failureCode: code,
+        jobId: job.id, attemptId: ownership.attempt.id, attempt: ownership.attempt.sequence,
+        failureCode: effectiveCode,
+        reportedFailureCode: code,
       }, now);
-      await this.appendAuditTx(tx, orgId, "call.dispatch.dead_lettered", call.id, { jobId: job.id, failureCode: code }, now);
+      await this.appendAuditTx(tx, orgId, "call.dispatch.dead_lettered", call.id, {
+        jobId: job.id,
+        failureCode: effectiveCode,
+        reportedFailureCode: code,
+      }, now);
       return { state: "dead_letter" };
     });
   }
@@ -433,7 +522,7 @@ export class CallDispatcherService {
         }
 
         if (attempt.sequence >= job.maxAttempts) {
-          await tx.update(callDispatchAttempts).set({ state: "dead_letter", failureCode: code, failureMessage: message, completedAt: now, updatedAt: now }).where(eq(callDispatchAttempts.id, attempt.id));
+          await tx.update(callDispatchAttempts).set({ state: "dead_letter", failureCode: code, failureMessage: message, failureCause: "max_attempts_exhausted", retryNextEligibleAt: null, completedAt: now, updatedAt: now }).where(eq(callDispatchAttempts.id, attempt.id));
           await tx.update(callDispatchJobs).set({ state: "dead_letter", lastFailureCode: code, lastFailureMessage: message, deadLetteredAt: now, updatedAt: now }).where(eq(callDispatchJobs.id, job.id));
           await this.callService.transitionTx(tx, candidate.orgId, call.id, "ended", { actorType: "system", reason: "dispatch.lease_expired.max_attempts", endedReason: code, now });
           await this.appendDispatchEventTx(tx, candidate.orgId, "call.dispatch.dead_lettered", call.id, { jobId: job.id, attemptId: attempt.id, attempt: attempt.sequence, failureCode: code }, now);
@@ -445,7 +534,7 @@ export class CallDispatcherService {
         const scheduleExpired = call.scheduleLatestAt !== null && nextEligibleAt > call.scheduleLatestAt;
         if (scheduleExpired) {
           const scheduleCode = "schedule_window_expired";
-          await tx.update(callDispatchAttempts).set({ state: "dead_letter", failureCode: scheduleCode, failureMessage: "The call schedule window ended before retry capacity became available.", completedAt: now, updatedAt: now }).where(eq(callDispatchAttempts.id, attempt.id));
+          await tx.update(callDispatchAttempts).set({ state: "dead_letter", failureCode: scheduleCode, failureMessage: "The call schedule window ended before retry capacity became available.", failureCause: "schedule_window_expired", retryNextEligibleAt: null, completedAt: now, updatedAt: now }).where(eq(callDispatchAttempts.id, attempt.id));
           await tx.update(callDispatchJobs).set({ state: "dead_letter", lastFailureCode: scheduleCode, lastFailureMessage: "The call schedule window ended before retry capacity became available.", deadLetteredAt: now, updatedAt: now }).where(eq(callDispatchJobs.id, job.id));
           await this.callService.transitionTx(tx, candidate.orgId, call.id, "ended", { actorType: "system", reason: "dispatch.schedule_window_expired", endedReason: scheduleCode, now });
           await this.appendDispatchEventTx(tx, candidate.orgId, "call.dispatch.dead_lettered", call.id, {
@@ -455,7 +544,7 @@ export class CallDispatcherService {
           return "dead_letter" as const;
         }
 
-        await tx.update(callDispatchAttempts).set({ state: "expired", failureCode: code, failureMessage: message, completedAt: now, updatedAt: now }).where(eq(callDispatchAttempts.id, attempt.id));
+        await tx.update(callDispatchAttempts).set({ state: "expired", failureCode: code, failureMessage: message, failureCause: "worker_lease_expired", retryNextEligibleAt: nextEligibleAt, completedAt: now, updatedAt: now }).where(eq(callDispatchAttempts.id, attempt.id));
         await tx.update(callDispatchJobs).set({ state: "retry_wait", nextEligibleAt, lastFailureCode: code, lastFailureMessage: message, updatedAt: now }).where(eq(callDispatchJobs.id, job.id));
         await this.appendDispatchEventTx(tx, candidate.orgId, "call.dispatch.lease_expired", call.id, { jobId: job.id, attemptId: attempt.id, attempt: attempt.sequence, nextEligibleAt: nextEligibleAt.toISOString() }, now);
         return "recovered" as const;
@@ -750,7 +839,8 @@ export class CallDispatcherService {
     const attemptId = newId("callDispatchAttempt");
     await tx.insert(callDispatchAttempts).values({
       id: attemptId, orgId: call.orgId, jobId: job.id, callId: call.id, sequence,
-      state: "dead_letter", workerId, failureCode: code, failureMessage: message, completedAt: now,
+      state: "dead_letter", workerId, failureCode: code, failureMessage: message,
+      failureCause: "runtime_resolution_failure", retryNextEligibleAt: null, completedAt: now,
       createdAt: now, updatedAt: now,
     });
     await tx.update(callDispatchJobs).set({

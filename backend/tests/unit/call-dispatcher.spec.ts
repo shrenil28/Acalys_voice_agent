@@ -12,6 +12,7 @@ describe("Call dispatcher pure safety helpers", () => {
     expect(computeRetryDelayMs(20, { random: () => 0.5 })).toBe(60000);
     expect(computeRetryDelayMs(3, { baseMs: 1000, maxMs: 10000, jitterRatio: 0.2, random: () => 0 })).toBe(3200);
     expect(computeRetryDelayMs(3, { baseMs: 1000, maxMs: 10000, jitterRatio: 0.2, random: () => 1 })).toBe(4800);
+    expect(computeRetryDelayMs(20, { maxMs: 60000, jitterRatio: 0.2, random: () => 1 })).toBe(60000);
   });
 
   it("sanitizes credential-bearing worker/provider errors before persistence", () => {

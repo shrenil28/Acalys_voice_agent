@@ -11,28 +11,26 @@ The existing Acalys frontend is a product/UI specification and its visual identi
 - Canonical repository: `shrenil28/Acalys_voice_agent`
 - Canonical branch: `main` (the repository intentionally maintains one branch)
 - Fresh root checkpoint: `704f7d5596196ae56a48af77dbd6fa302d7078d6`
-- Last accepted checkpoint: **Phase 1B.2.2 — completion/cancellation terminal race semantics** at `891091c3e8b4887d2331feee8fccc8622b9b0dcf`
-- Canonical acceptance: GitHub Actions run `32650176487` passed every job on that exact `main` SHA
-- Current micro-slice: **Phase 1B.2.2 — heartbeat and lost-lease authority**
+- Last accepted checkpoint: **Phase 1B.2.2 — heartbeat and lost-lease authority** at `9b6f6e47322558a339c4a93fbdbcf380d2f336d6`
+- Canonical acceptance: GitHub Actions run `32651360009` passed every job on that exact `main` SHA
+- Current micro-slice: **Phase 1B.2.2 — idempotent failure and retry/dead-letter authority**
 
 ## Immediate next action
 
-Canonically accept monotonic heartbeat evidence, inseparable attempt/capacity lease authority and permanent rejection of expired-owner renewal; then continue Phase 1B.2.2 through the remaining retry/dead-letter boundaries.
+Make worker failure acknowledgement exactly replayable from immutable attempt history, enforce database-owned retry/dead-letter outcomes, and canonicalize schedule-expiry causality.
 
 Local current-micro-slice evidence on 23 August 2026:
 
-- backend lint and TypeScript typecheck passed;
-- backend production build passed;
-- backend unit suite passed: 227/227;
-- backend contract suite passed: 20/20;
-- full backend real-PostgreSQL/Redis integration suite passed: 197/197;
-- focused Phase 1B.2.2 lifecycle suite passed: 9/9;
-- frontend structure 2/2, behavior 38/38, lint, typecheck and production build passed;
-- delayed heartbeats cannot regress durable heartbeat evidence;
-- runtime ownership checks require the attempt and capacity lease to agree on worker, token hash and exact expiry;
-- direct SQL cannot renew either half of an expired lease or commit a one-sided ownership mutation;
-- stale tokens remain revoked after recovery and reassignment;
-- browser, container and clean-install canonical CI acceptance remains pending for this working tree.
+- parallel adversarial audit, migration implementation and focused test design completed;
+- backend lint, typecheck and production build passed;
+- backend unit 227/227 and contract 20/20 passed;
+- focused failure-authority suite passed: 6/6;
+- dispatcher retry/eligibility/lease regression suites passed: 31/31;
+- full real-PostgreSQL/Redis integration suite passed on the final migration: 203/203;
+- retry jitter respects the final configured maximum;
+- worker failure replay is owned by immutable token-addressed attempt history and survives later claims;
+- original worker payload is separated from the effective retry/dead-letter cause, including canonical schedule-window expiry;
+- canonical CI acceptance remains pending for this working tree.
 
 ## Near-term roadmap boundary
 
