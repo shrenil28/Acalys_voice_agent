@@ -258,7 +258,6 @@ test.describe.serial("production Calls/Squad dashboard stack", () => {
 
     primaryCall = (await createWebCall(page, { squadId: primarySquad })).id;
     secondPrimaryCall = (await createWebCall(page, { squadId: primarySquad })).id;
-    unrelatedCall = (await createWebCall(page, { squadId: otherSquad })).id;
     deletedHistoricalCall = (await createWebCall(page, { squadId: deletedSquad })).id;
     await createWebCall(page, { squadId: slowSquad });
     for (let index = 1; index <= 30; index += 1) {
@@ -268,6 +267,9 @@ test.describe.serial("production Calls/Squad dashboard stack", () => {
     for (let index = 0; index < 9; index += 1) {
       await createWebCall(page, { assistantId: assistantA });
     }
+    // Keep the unrelated saved-Squad Call newest so the browser can deterministically
+    // prove that removing/rewinding the Squad filter returns the broader first page.
+    unrelatedCall = (await createWebCall(page, { squadId: otherSquad })).id;
     softDeleteSquad(orgA, deletedSquad);
 
     const foreignContext = await browser.newContext({ ignoreHTTPSErrors: true });
@@ -375,6 +377,12 @@ test.describe.serial("production Calls/Squad dashboard stack", () => {
     await otherSearch;
     await expect(page.getByRole("button", { name: primarySquadName, exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Squads", exact: true })).toContainText("Squads (1)");
+
+    const broadenedCalls = callsResponse(page, (url) => !url.searchParams.has("squadIds") && !url.searchParams.has("cursor"));
+    await page.getByRole("button", { name: primarySquadName, exact: true }).click();
+    expect((await broadenedCalls).status()).toBe(200);
+    await expect.poll(() => new URL(page.url()).searchParams.get("squads")).toBeNull();
+    await expect(callRow(page, unrelatedCall)).toBeVisible();
   });
 
   test("resets cursor pagination, composes Squad with Call ID, preserves detail deep links, and blocks foreign tenant data", async () => {
