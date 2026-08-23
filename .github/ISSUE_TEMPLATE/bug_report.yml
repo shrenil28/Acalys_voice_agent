@@ -1,0 +1,35 @@
+name: Bug report
+description: Report incorrect Acalys behavior or a regression
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Observed behavior
+      description: What happened? Include the affected resource IDs only if they contain no sensitive data.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Minimal steps, request shape, or UI flow using synthetic/non-sensitive data.
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impact and scope
+      description: Tenant isolation, billing, call runtime, data loss, latency, or other impact if known.
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: Request ID, call/run ID, logs with secrets redacted, browser/OS, or relevant version information.

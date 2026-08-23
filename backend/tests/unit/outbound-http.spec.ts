@@ -1,0 +1,52 @@
+import { describe, expect, it } from "vitest";
+import { isForbiddenLiteralHost, isPublicHttpsUrl, isSafeHttpFieldName, isSafeHttpFieldValue } from "../../src/common/security/outbound-http.js";
+
+describe("outbound HTTP store/publish-time safety", () => {
+  it("accepts normal public HTTPS endpoints", () => {
+    expect(isPublicHttpsUrl("https://api.example.com/v1/tool?x=1")).toBe(true);
+    expect(isPublicHttpsUrl("https://203.0.114.10/path")).toBe(true);
+  });
+
+  it.each([
+    "http://api.example.com",
+    "https://user:pass@api.example.com",
+    "https://api.example.com/path#secret",
+    "https://localhost/x",
+    "https://service.local/x",
+    "https://127.0.0.1/x",
+    "https://10.0.0.1/x",
+    "https://100.64.0.1/x",
+    "https://169.254.169.254/latest/meta-data",
+    "https://172.16.0.1/x",
+    "https://192.168.1.1/x",
+    "https://192.0.2.2/x",
+    "https://198.18.0.1/x",
+    "https://198.51.100.9/x",
+    "https://203.0.113.9/x",
+    "https://224.0.0.1/x",
+    "https://[::1]/x",
+    "https://[fc00::1]/x",
+    "https://[fe80::1]/x",
+    "https://[2001:db8::1]/x",
+  ])("rejects non-public or structurally unsafe URL %s", (url) => {
+    expect(isPublicHttpsUrl(url)).toBe(false);
+  });
+
+  it("rejects special literal hosts independently of URL parsing", () => {
+    expect(isForbiddenLiteralHost("localhost")).toBe(true);
+    expect(isForbiddenLiteralHost("127.0.0.1")).toBe(true);
+    expect(isForbiddenLiteralHost("8.8.8.8")).toBe(false);
+  });
+
+  it("enforces header names and prevents CRLF/NUL injection", () => {
+    for (const name of ["Authorization", "X-Acalys-Signature", "x_trace.id", "X+Vendor"]) {
+      expect(isSafeHttpFieldName(name)).toBe(true);
+    }
+    for (const name of ["", "Bad Header", "Bad:Header", "Bad\r\nInjected", "ümlaut"]) {
+      expect(isSafeHttpFieldName(name)).toBe(false);
+    }
+    expect(isSafeHttpFieldValue("Bearer abc.def-123")).toBe(true);
+    expect(isSafeHttpFieldValue("hello\r\nX-Injected: yes")).toBe(false);
+    expect(isSafeHttpFieldValue("bad\0value")).toBe(false);
+  });
+});

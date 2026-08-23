@@ -1,0 +1,31 @@
+import { Module } from "@nestjs/common";
+import { DatabaseModule } from "./common/db/database.module.js";
+import { SecurityModule } from "./common/security/security.module.js";
+import { RedisModule } from "./common/redis/redis.module.js";
+import { ApiKeyModule } from "./modules/api-keys/api-key.module.js";
+import { AssistantFolderModule } from "./modules/assistant-folders/folder.module.js";
+import { AssistantModule } from "./modules/assistants/assistant.module.js";
+import { AuthModule } from "./modules/auth/auth.module.js";
+import { HealthModule } from "./modules/health/health.module.js";
+import { CredentialModule } from "./modules/credentials/credential.module.js";
+import { ProviderCatalogModule } from "./modules/provider-catalog/provider-catalog.module.js";
+import { ToolModule } from "./modules/tools/tool.module.js";
+import { CallModule } from "./modules/calls/call.module.js";
+
+@Module({
+  imports: [
+    DatabaseModule,
+    RedisModule,
+    SecurityModule,
+    HealthModule,
+    AuthModule,
+    ApiKeyModule,
+    AssistantFolderModule,
+    AssistantModule,
+    CredentialModule,
+    ProviderCatalogModule,
+    ToolModule,
+    CallModule,
+  ],
+})
+export class AppModule {}

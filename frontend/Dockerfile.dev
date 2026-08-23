@@ -1,0 +1,9 @@
+ARG NODE_VERSION=24.19.0
+FROM node:${NODE_VERSION}-bookworm-slim
+WORKDIR /app
+ENV NODE_ENV=development \
+    NEXT_TELEMETRY_DISABLED=1
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
+EXPOSE 3000
+CMD ["npm", "run", "dev"]

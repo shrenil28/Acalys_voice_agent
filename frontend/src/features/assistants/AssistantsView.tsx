@@ -1,0 +1,394 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { X } from "lucide-react";
+import { cn } from "@/lib/utils";
+import type { AcalysAssistant } from "@/types/acalys-assistant";
+import { useAssistants } from "@/features/assistants/use-assistants";
+import { AssistantsListPanel, type Assistant as ListAssistant } from "@/features/assistants/AssistantsListPanel";
+import { AssistantEditorHeader } from "@/features/assistants/AssistantEditorHeader";
+import { AssistantEditorTabs, type AssistantEditorTabId } from "@/features/assistants/AssistantEditorTabs";
+import { AssistantsEmptyState } from "./AssistantsEmptyState";
+import { assistantProvidersLabel } from "./assistant-templates";
+
+import { AssistantMainTab } from "./tabs/AssistantMainTab";
+import { AssistantLogsTab } from "./tabs/AssistantLogsTab";
+import { AssistantToolsTab, UnsavedChangesDialog, type AttachedTool } from "./tabs/AssistantToolsTab";
+import { AssistantAnalysisTab, CreateStructuredOutputDrawer } from "./tabs/AssistantAnalysisTab";
+import { AssistantAdvancedTab } from "./tabs/AssistantAdvancedTab";
+
+import { TranscriberSettingsPanel } from "./TranscriberSettingsPanel";
+import { ModelSettingsPanel } from "./ModelSettingsPanel";
+import { VoiceSettingsPanel } from "./VoiceSettingsPanel";
+import { ActiveCallModal } from "./ActiveCallModal";
+import {
+  ChatPanel,
+  ComposerPanel,
+  ConfigurationPanel,
+  EditVersionModal,
+  VariablesPopover,
+  VersionHistoryPanel,
+  type AssistantVersion,
+  type MoreAction,
+  type TalkAction,
+} from "./AssistantHeaderPanels";
+
+function toListAssistant(assistant: AcalysAssistant): ListAssistant {
+  return {
+    id: assistant.id,
+    name: assistant.name,
+    providers: assistantProvidersLabel(assistant),
+    version: assistant.version,
+    folderId: assistant.folderId ?? null,
+  };
+}
+
+export function AssistantsView() {
+  const requestedAssistantId = useSearchParams().get("assistant") ?? undefined;
+
+  const {
+    assistants,
+    hydrated,
+    selectedId,
+    setSelectedId,
+    selectedAssistant,
+    activeTab,
+    setActiveTab,
+    activeConfigDrawerSection,
+    setActiveConfigDrawerSection,
+    updateAssistant,
+    updateModelConfig,
+    updateVoiceConfig,
+    updateTranscriberConfig,
+    createAssistant,
+    createAssistantFromTemplate,
+    duplicateAssistant,
+    deleteAssistant,
+    reorderAssistants,
+    isCallActive,
+    setIsCallActive,
+    isComposerOpen,
+    setIsComposerOpen,
+  } = useAssistants(requestedAssistantId);
+
+  const [isListPanelCollapsed, setIsListPanelCollapsed] = useState(false);
+  const [attachedTools, setAttachedTools] = useState<AttachedTool[]>([]);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [pendingAssistantId, setPendingAssistantId] = useState<string | null>(null);
+  const [isStructuredOutputOpen, setIsStructuredOutputOpen] = useState(false);
+  const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
+  const [headerPanel, setHeaderPanel] = useState<
+    "configuration" | "version-history" | "composer" | "chat" | null
+  >(null);
+  const [showVariables, setShowVariables] = useState(false);
+  const [editingVersion, setEditingVersion] = useState<AssistantVersion | null>(null);
+  const [versions, setVersions] = useState<AssistantVersion[]>([
+    {
+      id: "v1",
+      label: "v1",
+      name: "Untitled version",
+      description: "",
+      published: "August 16, 2026 19:18 GMT+5:30",
+      current: true,
+    },
+  ]);
+
+  useEffect(() => {
+    const compact = window.matchMedia("(max-width: 1199px)");
+    const collapseForCompactLayout = () => {
+      if (compact.matches) setIsListPanelCollapsed(true);
+    };
+    collapseForCompactLayout();
+    compact.addEventListener("change", collapseForCompactLayout);
+    return () => compact.removeEventListener("change", collapseForCompactLayout);
+  }, []);
+
+  if (!hydrated) {
+    return <div className="h-screen w-full bg-background" aria-label="Loading Assistants" />;
+  }
+
+  if (!selectedAssistant) {
+    return (
+      <div className="flex h-screen w-full flex-col overflow-hidden bg-background font-sans text-foreground">
+        <header className="flex h-[52px] shrink-0 items-center border-b border-border px-5">
+          <h1 className="text-[15px] font-semibold text-foreground">Assistants</h1>
+        </header>
+        <AssistantsEmptyState
+          onCreateScratch={() => {
+            createAssistant();
+          }}
+          onCreateTemplate={(templateId) => {
+            createAssistantFromTemplate(templateId);
+          }}
+        />
+      </div>
+    );
+  }
+
+  const openAssistant = (id: string) => {
+    setSelectedId(id);
+    setAttachedTools([]);
+    setHasUnsavedChanges(false);
+  };
+
+  const handleSelectAssistantFromList = (assistant: ListAssistant) => {
+    if (hasUnsavedChanges && assistant.id !== selectedAssistant.id) {
+      setPendingAssistantId(assistant.id);
+      return;
+    }
+    openAssistant(assistant.id);
+  };
+
+  const handleRenameAssistant = (newName: string) => {
+    const trimmed = newName.trim();
+    if (!trimmed) return;
+    updateAssistant(selectedAssistant.id, { name: trimmed });
+  };
+
+  const handleMoreAction = (action: MoreAction) => {
+    if (action === "configuration" || action === "version-history") {
+      setHeaderPanel(action);
+      return;
+    }
+    if (action === "duplicate") {
+      const duplicated = duplicateAssistant(selectedAssistant.id);
+      if (duplicated) {
+        setAttachedTools([]);
+        setHasUnsavedChanges(false);
+        setHeaderPanel(null);
+      }
+      return;
+    }
+    if (action === "delete") {
+      setIsDeleteModalOpen(true);
+    }
+  };
+
+  const handleTalkAction = (action: TalkAction) => {
+    if (action === "chat") setHeaderPanel("chat");
+    else if (action === "variables") setShowVariables(true);
+    else navigator.clipboard?.writeText(window.location.href);
+  };
+
+  const listAssistants = assistants.map(toListAssistant);
+
+  return (
+    <div className="relative flex h-screen w-full overflow-hidden bg-background font-sans text-foreground">
+      {!isListPanelCollapsed ? (
+        <div className="absolute inset-y-0 left-0 z-40 h-full shadow-2xl xl:static xl:z-auto xl:shadow-none">
+          <AssistantsListPanel
+            assistants={listAssistants}
+            selectedId={selectedId}
+            onSelectAssistant={(assistant) => {
+              handleSelectAssistantFromList(assistant);
+              if (window.matchMedia("(max-width: 1199px)").matches) setIsListPanelCollapsed(true);
+            }}
+            onCreateAssistant={() => toListAssistant(createAssistant())}
+            onCreateAssistantFromTemplate={(templateId) => toListAssistant(createAssistantFromTemplate(templateId))}
+            onMoveAssistant={(assistantId, folderId) => updateAssistant(assistantId, { folderId })}
+            onReorderAssistants={reorderAssistants}
+          />
+        </div>
+      ) : null}
+
+      <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden border-l border-border bg-background">
+        <div className="shrink-0 border-b border-border">
+          <AssistantEditorHeader
+            assistant={{
+              id: selectedAssistant.id,
+              name: selectedAssistant.name,
+              version: selectedAssistant.version,
+            }}
+            onRename={handleRenameAssistant}
+            onToggleListPanel={() => setIsListPanelCollapsed((collapsed) => !collapsed)}
+            onStartCall={() => setIsCallActive(true)}
+            onMoreAction={handleMoreAction}
+            onTalkAction={handleTalkAction}
+            onViewFullHistory={() => setHeaderPanel("version-history")}
+            onOpenComposer={() => {
+              setActiveTab("assistant");
+              setIsComposerOpen(true);
+            }}
+            versions={versions}
+          />
+        </div>
+
+        <div className="shrink-0 border-b border-border bg-card px-4">
+          <AssistantEditorTabs
+            activeTab={activeTab}
+            onTabChange={(tab: AssistantEditorTabId) => setActiveTab(tab)}
+          />
+        </div>
+
+        <div
+          className={cn(
+            "hide-scrollbar flex-1 overflow-y-auto",
+            activeTab === "logs" ? "w-full" : "mx-auto w-full max-w-[1280px] p-4 md:p-6",
+          )}
+        >
+          {activeTab === "assistant" ? (
+            <AssistantMainTab
+              assistant={selectedAssistant}
+              onUpdateModel={(updates) => updateModelConfig(selectedAssistant.id, updates)}
+              onSelectConfigSection={(section) => setActiveConfigDrawerSection(section)}
+              onOpenComposer={() => setIsComposerOpen(true)}
+              isComposerOpen={isComposerOpen}
+              onCloseComposer={() => setIsComposerOpen(false)}
+              onAddFile={(file) =>
+                updateAssistant(selectedAssistant.id, {
+                  files: [...selectedAssistant.files, file],
+                })
+              }
+            />
+          ) : null}
+
+          {activeTab === "logs" ? <AssistantLogsTab assistantId={selectedAssistant.id} /> : null}
+
+          {activeTab === "tools" ? (
+            <AssistantToolsTab
+              assistantId={selectedAssistant.id}
+              attached={attachedTools}
+              onAttachedChange={setAttachedTools}
+              onDirty={() => setHasUnsavedChanges(true)}
+            />
+          ) : null}
+
+          {activeTab === "analysis" ? (
+            <AssistantAnalysisTab onAddField={() => setIsStructuredOutputOpen(true)} />
+          ) : null}
+
+          {activeTab === "advanced" ? (
+            <AssistantAdvancedTab assistantId={selectedAssistant.id} />
+          ) : null}
+        </div>
+      </div>
+
+      <TranscriberSettingsPanel
+        open={activeConfigDrawerSection === "transcriber"}
+        onClose={() => setActiveConfigDrawerSection(null)}
+        onModelChange={(model) => updateTranscriberConfig(selectedAssistant.id, { model: model.name })}
+      />
+
+      <ModelSettingsPanel
+        open={activeConfigDrawerSection === "model"}
+        onClose={() => setActiveConfigDrawerSection(null)}
+        onModelChange={(model) => updateModelConfig(selectedAssistant.id, { model: model.name })}
+      />
+
+      <VoiceSettingsPanel
+        open={activeConfigDrawerSection === "voice"}
+        onClose={() => setActiveConfigDrawerSection(null)}
+        onVoiceChange={(voice) => updateVoiceConfig(selectedAssistant.id, { voiceId: voice.id, name: voice.name })}
+      />
+
+      {isStructuredOutputOpen ? (
+        <CreateStructuredOutputDrawer
+          assistants={[{ id: selectedAssistant.id, name: selectedAssistant.name }]}
+          currentAssistantId={selectedAssistant.id}
+          onClose={() => setIsStructuredOutputOpen(false)}
+        />
+      ) : null}
+
+      {pendingAssistantId ? (
+        <UnsavedChangesDialog
+          onStay={() => setPendingAssistantId(null)}
+          onLeave={() => {
+            openAssistant(pendingAssistantId);
+            setPendingAssistantId(null);
+          }}
+        />
+      ) : null}
+
+      {headerPanel === "configuration" ? (
+        <ConfigurationPanel config={selectedAssistant} onClose={() => setHeaderPanel(null)} />
+      ) : null}
+
+      {headerPanel === "version-history" ? (
+        <VersionHistoryPanel
+          versions={versions}
+          onClose={() => setHeaderPanel(null)}
+          onEdit={(version) => setEditingVersion(version)}
+        />
+      ) : null}
+
+      {headerPanel === "composer" ? (
+        <ComposerPanel subject={selectedAssistant.name} onClose={() => setHeaderPanel(null)} />
+      ) : null}
+
+      {headerPanel === "chat" ? (
+        <ChatPanel
+          firstMessage={selectedAssistant.model.firstMessage ?? "Hello! How may I help you today?"}
+          onClose={() => setHeaderPanel(null)}
+        />
+      ) : null}
+
+      {editingVersion ? (
+        <EditVersionModal
+          version={editingVersion}
+          onClose={() => setEditingVersion(null)}
+          onSave={(name, description) => {
+            setVersions((current) => current.map((version) => (
+              version.id === editingVersion.id ? { ...version, name, description } : version
+            )));
+            setEditingVersion(null);
+          }}
+        />
+      ) : null}
+
+      {showVariables ? <VariablesPopover onClose={() => setShowVariables(false)} /> : null}
+
+      <ActiveCallModal
+        isOpen={isCallActive}
+        assistant={selectedAssistant}
+        onClose={() => setIsCallActive(false)}
+      />
+
+      {isDeleteModalOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
+          <div className="flex w-full max-w-md flex-col gap-4 rounded-xl border border-zinc-800 bg-zinc-900/95 p-6 shadow-2xl animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="text-base font-semibold text-white">Delete Assistant</h3>
+                <p className="mt-1 text-xs text-zinc-400">
+                  Delete <span className="font-medium text-white">{selectedAssistant.name}</span>? This removes the Assistant from this workspace.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsDeleteModalOpen(false)}
+                className="rounded-md p-1 text-zinc-400 transition-colors hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setIsDeleteModalOpen(false)}
+                className="cursor-pointer rounded-lg bg-zinc-800 px-4 py-2 text-xs font-medium text-zinc-300 transition-colors hover:bg-zinc-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  deleteAssistant(selectedAssistant.id);
+                  setAttachedTools([]);
+                  setHasUnsavedChanges(false);
+                  setPendingAssistantId(null);
+                  setHeaderPanel(null);
+                  setActiveConfigDrawerSection(null);
+                  setIsDeleteModalOpen(false);
+                }}
+                className="cursor-pointer rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-rose-500"
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
