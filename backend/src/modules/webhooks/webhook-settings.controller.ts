@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, Patch, Post, Query, Res, UseGuards } from "@nestjs/common";
+import { Body, Controller, Get, Header, HttpCode, Patch, Post, Query, Res, UseGuards } from "@nestjs/common";
 import { ApiTags } from "@nestjs/swagger";
 import type { FastifyReply } from "fastify";
 import { CurrentPrincipal, CurrentRequestId, RequirePermissions, type Principal } from "../../common/http/request-context.js";
@@ -29,10 +29,11 @@ export class WebhookSettingsController {
   }
 
   @Post("rotate-secret")
-  @HttpCode(204)
+  @HttpCode(200)
+  @Header("Cache-Control", "no-store")
   @RequirePermissions("org:write")
   async rotateSecret(@CurrentPrincipal() principal: Principal, @CurrentRequestId() requestId: string) {
-    await this.settings.rotateSigningSecret(principal.orgId, principal.userId, requestId);
+    return this.settings.rotateSigningSecret(principal.orgId, principal.userId, requestId);
   }
 }
 

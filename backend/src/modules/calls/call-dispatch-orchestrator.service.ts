@@ -87,7 +87,11 @@ export class CallDispatchOrchestratorService implements OnModuleDestroy {
     // fully settles, so a slow tick can never overlap the next one on this instance.
     this.timer = setTimeout(() => {
       this.runOnce(workerId)
-        .catch((error) => this.logger.error({ event: "orchestrator_tick_failed", component: "call_dispatch_orchestrator", message: String(error) }))
+        .catch((error) => this.logger.error({
+          event: "orchestrator_tick_failed",
+          component: "call_dispatch_orchestrator",
+          errorName: error instanceof Error ? error.name : typeof error,
+        }))
         .finally(() => this.scheduleNext(workerId, this.config.pollIntervalMs));
     }, delayMs);
   }

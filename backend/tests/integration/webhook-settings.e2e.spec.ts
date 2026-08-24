@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import { afterEach, describe, expect, it } from "vitest";
 import { Database } from "../../src/common/db/database.js";
@@ -141,6 +142,10 @@ describe.sequential("Phase 2 organization webhook settings", () => {
       payload: { defaultServerUrl: "https://hooks.example.com/acalys" },
     });
     expect(writeAsBilling.statusCode).toBe(403);
+    const rotateAsBilling = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: "/dashboard/v1/organization/webhook-settings/rotate-secret", headers: { cookie: billingCookie },
+    });
+    expect(rotateAsBilling.statusCode).toBe(403);
 
     // admin holds both.
     const readAsAdmin = await app.getHttpAdapter().getInstance().inject({
@@ -153,6 +158,12 @@ describe.sequential("Phase 2 organization webhook settings", () => {
       payload: { defaultServerUrl: "https://hooks.example.com/acalys" },
     });
     expect(writeAsAdmin.statusCode).toBe(200);
+    const rotateAsAdmin = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: "/dashboard/v1/organization/webhook-settings/rotate-secret", headers: { cookie: adminCookie },
+    });
+    expect(rotateAsAdmin.statusCode).toBe(200);
+    expect(rotateAsAdmin.headers["cache-control"]).toContain("no-store");
+    expect(json<any>(rotateAsAdmin).signingSecret).toMatch(/^[A-Za-z0-9_-]{43}$/);
   });
 
   it("rotates the signing secret so subsequent deliveries sign with a different secret", async () => {
@@ -176,13 +187,25 @@ describe.sequential("Phase 2 organization webhook settings", () => {
     const rotate = await app.getHttpAdapter().getInstance().inject({
       method: "POST", url: "/dashboard/v1/organization/webhook-settings/rotate-secret", headers: { cookie: owner.cookie },
     });
-    expect(rotate.statusCode).toBe(204);
+    expect(rotate.statusCode).toBe(200);
+    expect(rotate.headers["cache-control"]).toContain("no-store");
+    const rotated = json<{ signingSecret: string }>(rotate);
+    expect(rotated.signingSecret).toMatch(/^[A-Za-z0-9_-]{43}$/);
 
     await db.db.insert(outboxEvents).values({ id: "evt-rotate-2", orgId, eventType: "test.rotate", aggregateType: "test", aggregateId: "b", payload: {} });
     await publisher.runOnce("worker-rotate-1");
-    const secondSignature = sender.calls[1]!.headers["x-acalys-signature"];
+    const secondCall = sender.calls[1]!;
+    const secondSignature = secondCall.headers["x-acalys-signature"];
 
     expect(firstSignature).not.toBe(secondSignature);
+    const [, timestamp, signature] = /^t=(\d+),v1=([0-9a-f]+)$/.exec(secondSignature!) ?? [];
+    expect(timestamp).toBeTruthy();
+    expect(signature).toBe(createHmac("sha256", rotated.signingSecret).update(`${timestamp}.${secondCall.body}`).digest("hex"));
+
+    const read = await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: "/dashboard/v1/organization/webhook-settings", headers: { cookie: owner.cookie },
+    });
+    expect(json<any>(read).signingSecret).toBeUndefined();
   });
 
   it("lists deliveries newest-first, paginates by cursor, and rejects a tampered cursor", async () => {

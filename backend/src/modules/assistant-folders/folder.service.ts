@@ -1,6 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
+import { isPostgresConstraint } from "../../common/db/postgres-error.js";
 import { assistantFolderOrderKey, assistantOrderKey, assistantRelocationKey, lockTextKeys } from "../../common/db/advisory-lock.js";
 import { assistantFolders, assistants, auditEvents, outboxEvents } from "../../common/db/schema.js";
 import { Errors } from "../../common/errors/api-error.js";
@@ -73,8 +74,8 @@ export class AssistantFolderService {
         });
         await this.appendEvents(tx, orgId, principal, requestId, "assistant_folder.created", id, { name });
       });
-    } catch (error: any) {
-      if (error?.code === "23505" || error?.cause?.code === "23505" || String(error?.message).includes("23505") || String(error).includes("assistant_folders_org_name_uidx")) {
+    } catch (error) {
+      if (isPostgresConstraint(error, "23505", "assistant_folders_org_name_uidx")) {
         throw Errors.conflict("FOLDER_NAME_EXISTS", "A folder with this name already exists.");
       }
       throw error;
@@ -93,8 +94,8 @@ export class AssistantFolderService {
         if (!rows.length) throw Errors.notFound("assistant_folder");
         await this.appendEvents(tx, orgId, principal, requestId, "assistant_folder.renamed", id, { name });
       });
-    } catch (error: any) {
-      if (error?.code === "23505" || error?.cause?.code === "23505" || String(error?.message).includes("23505") || String(error).includes("assistant_folders_org_name_uidx")) {
+    } catch (error) {
+      if (isPostgresConstraint(error, "23505", "assistant_folders_org_name_uidx")) {
         throw Errors.conflict("FOLDER_NAME_EXISTS", "A folder with this name already exists.");
       }
       throw error;

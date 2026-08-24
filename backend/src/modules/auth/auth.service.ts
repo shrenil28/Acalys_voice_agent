@@ -1,7 +1,9 @@
 import { Inject, Injectable } from "@nestjs/common";
 import argon2 from "argon2";
-import { and, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { coerceDatabaseDate, databaseAuthorityNow } from "../../common/db/authority-time.js";
 import { Database } from "../../common/db/database.js";
+import { isPostgresConstraint } from "../../common/db/postgres-error.js";
 import {
   auditEvents,
   organizationMemberships,
@@ -143,7 +145,7 @@ export class AuthService {
     const sessionId = newId("session");
     const sessionToken = randomToken(32);
     const tokenHash = sha256(sessionToken);
-    const now = new Date();
+    const now = await databaseAuthorityNow(this.database.db);
     const expiresAt = new Date(now.getTime() + env().SESSION_TTL_SECONDS * 1_000);
     const slug = slugify(input.organizationName, orgId);
 
@@ -252,7 +254,7 @@ export class AuthService {
 
     const sessionId = newId("session");
     const sessionToken = randomToken(32);
-    const now = new Date();
+    const now = await databaseAuthorityNow(this.database.db);
     const expiresAt = new Date(now.getTime() + env().SESSION_TTL_SECONDS * 1_000);
 
     let committed: {
@@ -381,6 +383,7 @@ export class AuthService {
         orgDeletedAt: organizations.deletedAt,
         expiresAt: sessions.expiresAt,
         lastSeenAt: sessions.lastSeenAt,
+        authorityNow: sql<Date>`clock_timestamp()`,
       })
       .from(sessions)
       .innerJoin(users, eq(users.id, sessions.userId))
@@ -399,17 +402,24 @@ export class AuthService {
       throw Errors.unauthorized("Your session is invalid or has expired.");
     }
 
-    const now = new Date();
+    // Computed SQL expressions are not decoded through the column timestamp mapper by
+    // postgres-js/Drizzle, so clock_timestamp() can arrive as an ISO string at runtime.
+    const now = coerceDatabaseDate(session.authorityNow);
     const expiration = expiryReason(session.lastSeenAt, session.expiresAt, now);
     if (session.disabledAt || session.orgDeletedAt || expiration) {
-      if (expiration) await this.revokeSessionById(session.sessionId, expiration, now);
+      if (expiration) await this.revokeExpiredSessionById(session.sessionId, expiration);
       throw Errors.unauthorized("Your session is invalid or has expired.");
     }
 
     if (session.lastSeenAt.getTime() <= now.getTime() - env().SESSION_TOUCH_INTERVAL_SECONDS * 1_000) {
       await this.database.db.update(sessions)
-        .set({ lastSeenAt: now, updatedAt: now })
-        .where(and(eq(sessions.id, session.sessionId), eq(sessions.state, "active")));
+        .set({ lastSeenAt: sql`LEAST(clock_timestamp(), ${sessions.expiresAt})`, updatedAt: sql`clock_timestamp()` })
+        .where(and(
+          eq(sessions.id, session.sessionId),
+          eq(sessions.state, "active"),
+          sql`${sessions.expiresAt} > clock_timestamp()`,
+          sql`${sessions.lastSeenAt} > clock_timestamp() - make_interval(secs => ${env().SESSION_IDLE_TTL_SECONDS})`,
+        ));
     }
 
     return principalFor(session.sessionId, session.userId, session.orgId, session.role);
@@ -425,8 +435,8 @@ export class AuthService {
       .limit(1);
     if (!row) return;
 
-    const now = new Date();
     await this.database.db.transaction(async (tx) => {
+      const now = await databaseAuthorityNow(tx);
       const revoked = await tx.update(sessions)
         .set({ state: "revoked", revokedAt: now, revokedReason: "logout", updatedAt: now })
         .where(and(eq(sessions.id, row.id), eq(sessions.state, "active")))
@@ -448,9 +458,9 @@ export class AuthService {
 
   async logoutAll(principal: Principal, requestId?: string): Promise<number> {
     const userId = requireSessionUser(principal);
-    const now = new Date();
     return this.database.db.transaction(async (tx) => {
       await tx.execute(sql`select id from users where id = ${userId} for update`);
+      const now = await databaseAuthorityNow(tx);
       const revoked = await tx.update(sessions)
         .set({ state: "revoked", revokedAt: now, revokedReason: "logout_all", updatedAt: now })
         .where(and(eq(sessions.userId, userId), eq(sessions.state, "active")))
@@ -476,8 +486,6 @@ export class AuthService {
 
   async listSessions(principal: Principal): Promise<SessionSummary[]> {
     const userId = requireSessionUser(principal);
-    const now = new Date();
-    const idleCutoff = new Date(now.getTime() - env().SESSION_IDLE_TTL_SECONDS * 1_000);
     const rows = await this.database.db
       .select({
         id: sessions.id,
@@ -499,8 +507,8 @@ export class AuthService {
       .where(and(
         eq(sessions.userId, userId),
         eq(sessions.state, "active"),
-        gt(sessions.expiresAt, now),
-        gt(sessions.lastSeenAt, idleCutoff),
+        sql`${sessions.expiresAt} > clock_timestamp()`,
+        sql`${sessions.lastSeenAt} > clock_timestamp() - make_interval(secs => ${env().SESSION_IDLE_TTL_SECONDS})`,
         isNull(organizations.deletedAt),
       ))
       .orderBy(desc(sessions.lastSeenAt), desc(sessions.createdAt), sessions.id);
@@ -527,8 +535,8 @@ export class AuthService {
       .limit(1);
     if (!target) throw Errors.notFound("session");
 
-    const now = new Date();
     await this.database.db.transaction(async (tx) => {
+      const now = await databaseAuthorityNow(tx);
       const revoked = await tx.update(sessions)
         .set({ state: "revoked", revokedAt: now, revokedReason: "user_session_management", updatedAt: now })
         .where(and(eq(sessions.id, sessionId), eq(sessions.userId, userId), eq(sessions.state, "active")))
@@ -558,10 +566,10 @@ export class AuthService {
 
     const sessionId = newId("session");
     const sessionToken = randomToken(32);
-    const now = new Date();
 
     let committed: {
       expiresAt: Date;
+      rotationAt: Date;
       membership: { orgId: string; role: OrgRole; orgName: string; orgSlug: string };
       organizations: OrganizationSummary[];
       user: SessionContext["user"];
@@ -583,12 +591,33 @@ export class AuthService {
           .for("update");
         if (!lockedUser || lockedUser.disabledAt) throw Errors.unauthorized("Your account is no longer active.");
 
-        const old = await tx.update(sessions)
-          .set({ state: "revoked", revokedAt: now, revokedReason: "organization_switch", updatedAt: now })
-          .where(and(eq(sessions.id, currentSessionId), eq(sessions.userId, userId), eq(sessions.state, "active")))
-          .returning({ id: sessions.id, expiresAt: sessions.expiresAt, lastSeenAt: sessions.lastSeenAt });
-        if (old.length === 0) throw Errors.unauthorized("Your session is no longer active.");
-        if (sessionIsExpired(old[0]!.lastSeenAt, old[0]!.expiresAt, now)) {
+        const [lockedSession] = await tx
+          .select({ expiresAt: sessions.expiresAt, lastSeenAt: sessions.lastSeenAt })
+          .from(sessions)
+          .innerJoin(
+            organizationMemberships,
+            and(
+              eq(organizationMemberships.orgId, sessions.orgId),
+              eq(organizationMemberships.userId, sessions.userId),
+            ),
+          )
+          .innerJoin(organizations, eq(organizations.id, sessions.orgId))
+          .where(and(
+            eq(sessions.id, currentSessionId),
+            eq(sessions.userId, userId),
+            eq(sessions.orgId, principal.orgId),
+            eq(sessions.state, "active"),
+            isNull(organizations.deletedAt),
+          ))
+          .limit(1)
+          .for("update");
+        if (!lockedSession) throw Errors.unauthorized("Your session is no longer active.");
+
+        // PostgreSQL is the authority clock and is sampled only after the session row lock.
+        // A host timestamp captured before lock acquisition can be stale by the time this
+        // transaction is allowed to rotate the credential.
+        const rotationAt = await databaseAuthorityNow(tx);
+        if (sessionIsExpired(lockedSession.lastSeenAt, lockedSession.expiresAt, rotationAt)) {
           throw Errors.unauthorized("Your session has expired.");
         }
 
@@ -610,8 +639,12 @@ export class AuthService {
           .for("share");
         if (!lockedMembership) throw Errors.forbidden("You are not a member of that organization.");
 
-        const expiresAt = old[0]!.expiresAt;
-        if (expiresAt <= now) throw Errors.unauthorized("Your session has expired.");
+        const expiresAt = lockedSession.expiresAt;
+        const old = await tx.update(sessions)
+          .set({ state: "revoked", revokedAt: rotationAt, revokedReason: "organization_switch", updatedAt: rotationAt })
+          .where(and(eq(sessions.id, currentSessionId), eq(sessions.userId, userId), eq(sessions.state, "active")))
+          .returning({ id: sessions.id });
+        if (old.length !== 1) throw Errors.unauthorized("Your session is no longer active.");
 
         await tx.insert(sessions).values({
           id: sessionId,
@@ -621,12 +654,12 @@ export class AuthService {
           ipHash: hashIp(meta.ip),
           userAgent: sanitizeUserAgent(meta.userAgent),
           expiresAt,
-          lastSeenAt: now,
-          createdAt: now,
-          updatedAt: now,
+          lastSeenAt: rotationAt,
+          createdAt: rotationAt,
+          updatedAt: rotationAt,
         });
 
-        const automaticallyRevoked = await this.trimActiveSessions(tx as any, userId, sessionId, now);
+        const automaticallyRevoked = await this.trimActiveSessions(tx as any, userId, sessionId, rotationAt);
         await tx.insert(auditEvents).values([
           {
             id: newId("audit"),
@@ -666,6 +699,7 @@ export class AuthService {
         const organizationList = await this.listOrganizationMemberships(tx as any, userId);
         return {
           expiresAt,
+          rotationAt,
           membership: lockedMembership,
           organizations: organizationList,
           user: {
@@ -677,7 +711,7 @@ export class AuthService {
         };
       });
     } catch (error) {
-      if (isPostgresCode(error, "23503")) {
+      if (isPostgresConstraint(error, "23503", "auth_sessions_membership_fk")) {
         throw Errors.forbidden("You are not a member of that organization.");
       }
       throw error;
@@ -700,7 +734,7 @@ export class AuthService {
       session: {
         id: sessionId,
         expiresAt: committed.expiresAt.toISOString(),
-        idleExpiresAt: idleExpiry(now, committed.expiresAt).toISOString(),
+        idleExpiresAt: idleExpiry(committed.rotationAt, committed.expiresAt).toISOString(),
       },
     };
   }
@@ -759,7 +793,7 @@ export class AuthService {
 
       // Capture time after the row lock was acquired. A timestamp taken before waiting for a
       // concurrent transaction could authorize a session that expired while this transaction was blocked.
-      const rotationAt = new Date();
+      const rotationAt = await databaseAuthorityNow(tx);
       if (!lockedSession) throw Errors.unauthorized("Your session is no longer active.");
       if (sessionIsExpired(lockedSession.lastSeenAt, lockedSession.expiresAt, rotationAt)) {
         throw Errors.unauthorized("Your session has expired.");
@@ -881,27 +915,27 @@ export class AuthService {
   }
 
   async revokeExpiredSessions(): Promise<number> {
-    const now = new Date();
-    const idleCutoff = new Date(now.getTime() - env().SESSION_IDLE_TTL_SECONDS * 1_000);
     const rows = await this.database.db.update(sessions)
       .set({
         state: "revoked",
-        revokedAt: now,
-        revokedReason: sql`CASE WHEN ${sessions.expiresAt} <= ${now.toISOString()} THEN 'absolute_expired' ELSE 'idle_expired' END`,
-        updatedAt: now,
+        revokedAt: sql`clock_timestamp()`,
+        revokedReason: sql`CASE WHEN ${sessions.expiresAt} <= clock_timestamp() THEN 'absolute_expired' ELSE 'idle_expired' END`,
+        updatedAt: sql`clock_timestamp()`,
       })
       .where(and(
         eq(sessions.state, "active"),
-        sql`(${sessions.expiresAt} <= ${now.toISOString()} OR ${sessions.lastSeenAt} <= ${idleCutoff.toISOString()})`,
+        sql`(${sessions.expiresAt} <= clock_timestamp() OR ${sessions.lastSeenAt} <= clock_timestamp() - make_interval(secs => ${env().SESSION_IDLE_TTL_SECONDS}))`,
       ))
       .returning({ id: sessions.id });
     return rows.length;
   }
 
   async purgeRevokedSessions(): Promise<number> {
-    const cutoff = new Date(Date.now() - env().SESSION_REVOKED_RETENTION_DAYS * 86_400_000);
     const rows = await this.database.db.delete(sessions)
-      .where(and(eq(sessions.state, "revoked"), sql`${sessions.revokedAt} < ${cutoff.toISOString()}`))
+      .where(and(
+        eq(sessions.state, "revoked"),
+        sql`${sessions.revokedAt} < clock_timestamp() - make_interval(days => ${env().SESSION_REVOKED_RETENTION_DAYS})`,
+      ))
       .returning({ id: sessions.id });
     return rows.length;
   }
@@ -925,6 +959,7 @@ export class AuthService {
         role: organizationMemberships.role,
         expiresAt: sessions.expiresAt,
         lastSeenAt: sessions.lastSeenAt,
+        authorityNow: sql<Date>`clock_timestamp()`,
       })
       .from(users)
       .innerJoin(
@@ -936,10 +971,10 @@ export class AuthService {
       .where(and(eq(users.id, userId), eq(sessions.state, "active"), isNull(users.disabledAt), isNull(organizations.deletedAt)))
       .limit(1);
     if (!row) throw Errors.unauthorized();
-    const now = new Date();
+    const now = row.authorityNow;
     const expiration = expiryReason(row.lastSeenAt, row.expiresAt, now);
     if (expiration) {
-      await this.revokeSessionById(sessionId, expiration, now);
+      await this.revokeExpiredSessionById(sessionId, expiration);
       throw Errors.unauthorized("Your session is invalid or has expired.");
     }
 
@@ -973,10 +1008,21 @@ export class AuthService {
       .orderBy(organizationMemberships.createdAt, organizations.id);
   }
 
-  private async revokeSessionById(sessionId: string, reason: SessionRevocationReason, now: Date): Promise<void> {
+  private async revokeExpiredSessionById(
+    sessionId: string,
+    reason: "idle_expired" | "absolute_expired",
+  ): Promise<void> {
+    const stillExpired = reason === "absolute_expired"
+      ? sql`${sessions.expiresAt} <= clock_timestamp()`
+      : sql`${sessions.lastSeenAt} <= clock_timestamp() - make_interval(secs => ${env().SESSION_IDLE_TTL_SECONDS})`;
     await this.database.db.update(sessions)
-      .set({ state: "revoked", revokedAt: now, revokedReason: reason, updatedAt: now })
-      .where(and(eq(sessions.id, sessionId), eq(sessions.state, "active")));
+      .set({
+        state: "revoked",
+        revokedAt: sql`clock_timestamp()`,
+        revokedReason: reason,
+        updatedAt: sql`clock_timestamp()`,
+      })
+      .where(and(eq(sessions.id, sessionId), eq(sessions.state, "active"), stillExpired));
   }
 
   private async trimActiveSessions(
@@ -1028,16 +1074,4 @@ function requireSessionUser(principal: Principal): string {
 function requireSessionId(principal: Principal): string {
   if (principal.authType !== "session" || !principal.sessionId) throw Errors.unauthorized();
   return principal.sessionId;
-}
-
-function isPostgresCode(error: unknown, code: string): boolean {
-  if (typeof error !== "object" || error === null) return false;
-  const target = ("cause" in error && (error as any).cause) ? (error as any).cause : error;
-  return target.code === code;
-}
-
-function isPostgresConstraint(error: unknown, code: string, constraint: string): boolean {
-  if (typeof error !== "object" || error === null) return false;
-  const target = ("cause" in error && (error as any).cause) ? (error as any).cause : error;
-  return target.code === code && target.constraint_name === constraint;
 }

@@ -7,6 +7,7 @@ import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { newId } from "../../common/security/ids.js";
 import { organizationSigningSecretAad } from "./webhook-signing.js";
+import { webhookUrlDescriptor } from "./webhook-url.js";
 
 type WebhookDeliveryRow = typeof webhookDeliveries.$inferSelect;
 
@@ -69,19 +70,19 @@ export class WebhookSettingsService {
 
   async updateDefaultServerUrl(orgId: string, userId: string | undefined, defaultServerUrl: string, requestId?: string): Promise<{ defaultServerUrl: string }> {
     await this.database.db.transaction(async (tx) => {
-      const [updated] = await tx.update(organizations).set({ defaultServerUrl, updatedAt: new Date() })
+      const [updated] = await tx.update(organizations).set({ defaultServerUrl, updatedAt: sql`clock_timestamp()` })
         .where(eq(organizations.id, orgId)).returning({ id: organizations.id });
       if (!updated) throw Errors.notFound("organization");
       await tx.insert(auditEvents).values({
         id: newId("audit"), orgId, actorType: "user", actorId: userId ?? null,
         action: "organization.webhook_settings.updated", resourceType: "organization", resourceId: orgId, requestId,
-        metadata: { defaultServerUrl: defaultServerUrl || null },
+        metadata: { endpoint: defaultServerUrl ? webhookUrlDescriptor(defaultServerUrl) : null, configured: defaultServerUrl.length > 0 },
       });
     });
     return { defaultServerUrl };
   }
 
-  async rotateSigningSecret(orgId: string, userId: string | undefined, requestId?: string): Promise<void> {
+  async rotateSigningSecret(orgId: string, userId: string | undefined, requestId?: string): Promise<{ signingSecret: string }> {
     const plaintext = randomBytes(32).toString("base64url");
     const encrypted = this.encryption.encrypt(plaintext, organizationSigningSecretAad(orgId));
     await this.database.db.transaction(async (tx) => {
@@ -90,7 +91,7 @@ export class WebhookSettingsService {
         webhookSigningSecretIv: encrypted.iv,
         webhookSigningSecretTag: encrypted.tag,
         webhookSigningSecretKeyVersion: encrypted.keyVersion,
-        updatedAt: new Date(),
+        updatedAt: sql`clock_timestamp()`,
       }).where(eq(organizations.id, orgId)).returning({ id: organizations.id });
       if (!updated) throw Errors.notFound("organization");
       // Deliberately no plaintext in this metadata -- rotation is auditable, the secret never is.
@@ -99,6 +100,9 @@ export class WebhookSettingsService {
         action: "organization.webhook_settings.secret_rotated", resourceType: "organization", resourceId: orgId, requestId, metadata: {},
       });
     });
+    // One-time disclosure: the receiver needs the material to verify signatures. It is never
+    // persisted outside the encrypted organization columns and never returned by GET settings.
+    return { signingSecret: plaintext };
   }
 
   async listDeliveries(orgId: string, query: { cursor?: string; limit: number }): Promise<{ items: WebhookDeliveryListItem[]; nextCursor?: string; totalCount: number }> {

@@ -2,6 +2,7 @@ import { Injectable } from "@nestjs/common";
 import { and, desc, eq, isNull } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { Database } from "../../common/db/database.js";
+import { isPostgresConstraint } from "../../common/db/postgres-error.js";
 import { auditEvents, organizationCredentials, outboxEvents, toolDrafts, tools } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { newId } from "../../common/security/ids.js";
@@ -94,8 +95,8 @@ export class CredentialService {
           payload: { id, name: input.name },
         });
       });
-    } catch (error: any) {
-      if (error?.code === "23505" || error?.cause?.code === "23505" || String(error?.message).includes("23505") || String(error).includes("organization_credentials_org_name_uidx")) {
+    } catch (error) {
+      if (isPostgresConstraint(error, "23505", "organization_credentials_org_name_uidx")) {
         throw Errors.conflict("CREDENTIAL_NAME_EXISTS", "An active credential with this name already exists.");
       }
       throw error;

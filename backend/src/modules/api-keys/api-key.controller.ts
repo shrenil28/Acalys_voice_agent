@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, UseGuards } from "@nestjs/common";
+import { Body, Controller, Delete, Get, Header, HttpCode, Param, Patch, Post, UseGuards } from "@nestjs/common";
 import { ApiTags } from "@nestjs/swagger";
 import { CurrentPrincipal, CurrentRequestId, RequirePermissions, type Principal } from "../../common/http/request-context.js";
 import { PermissionGuard } from "../../common/security/permission.guard.js";
@@ -21,6 +21,7 @@ export class ApiKeyController {
   }
 
   @Post()
+  @Header("Cache-Control", "no-store")
   @RequirePermissions("api_key:write")
   create(@Body() body: unknown, @CurrentPrincipal() principal: Principal, @CurrentRequestId() requestId: string) {
     const input = parseWith(CreateApiKeySchema, body);

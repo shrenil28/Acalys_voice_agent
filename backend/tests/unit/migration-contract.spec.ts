@@ -17,6 +17,7 @@ const dispatchDatabaseClockAuthoritySql = await readFile(
   new URL("../../migrations/0021_dispatch_database_clock_authority.sql", import.meta.url),
   "utf8",
 );
+const currentScopeHardeningSql = await readFile(new URL("../../migrations/0026_current_scope_hardening.sql", import.meta.url), "utf8");
 
 describe("foundation migration invariants", () => {
   it.each([
@@ -424,5 +425,50 @@ describe("Phase 1B.2.2 dispatcher database-clock authority migration invariants"
   it("preserves the deferred attempt/capacity expiry consistency authority", () => {
     expect(dispatchDatabaseClockAuthoritySql).toContain("enforce_dispatch_lease_expiry_consistency()");
     expect(dispatchDatabaseClockAuthoritySql).not.toMatch(/DROP\s+(FUNCTION|TRIGGER).*lease_expiry_consistency/i);
+  });
+});
+
+
+describe("current implemented-scope hardening migration invariants", () => {
+  it("is a forward migration owned by the migration runner and does not rewrite older files", () => {
+    expect(currentScopeHardeningSql).not.toMatch(/^\s*(BEGIN|COMMIT|ROLLBACK)\s*;/im);
+    expect(currentScopeHardeningSql).toContain("Current-scope production hardening");
+  });
+
+  it("serializes active soft-delete relationships at the database boundary", () => {
+    expect(currentScopeHardeningSql).toMatch(/FROM assistant_folders[\s\S]*deleted_at IS NULL[\s\S]*FOR SHARE/i);
+    expect(currentScopeHardeningSql).toMatch(/FROM assistants[\s\S]*deleted_at IS NULL[\s\S]*FOR SHARE/i);
+  });
+
+  it("makes session, API-key, and idempotency security lifecycles terminal or write-once", () => {
+    expect(currentScopeHardeningSql).toContain("revoked auth sessions are immutable");
+    expect(currentScopeHardeningSql).toContain("auth session identity and absolute lifetime are immutable");
+    expect(currentScopeHardeningSql).toContain("revoked api keys are immutable");
+    expect(currentScopeHardeningSql).toContain("api key identity and secret material are immutable");
+    expect(currentScopeHardeningSql).toContain("idempotency reservation identity is immutable");
+    expect(currentScopeHardeningSql).toContain("idempotency response body is write-once");
+  });
+
+  it("fences outbox ownership by a claim generation and consumes attempts at claim time", () => {
+    expect(currentScopeHardeningSql).toContain("ADD COLUMN claim_generation bigint NOT NULL DEFAULT 0");
+    expect(currentScopeHardeningSql).toContain("claim_generation = attempts");
+    expect(currentScopeHardeningSql).toContain("NEW.attempts := OLD.attempts + 1");
+    expect(currentScopeHardeningSql).toContain("NEW.claim_generation := OLD.claim_generation + 1");
+    expect(currentScopeHardeningSql).toContain("outbox_events_initial_lease_future_chk");
+    expect(currentScopeHardeningSql).toContain("terminal outbox events are immutable");
+  });
+
+  it("normalizes historical outbox attempts from append-only delivery evidence without double-counting a processing attempt", () => {
+    expect(currentScopeHardeningSql).toContain("LEFT JOIN webhook_deliveries");
+    expect(currentScopeHardeningSql).toContain("COALESCE(max(d.attempt), 0)");
+    expect(currentScopeHardeningSql).toMatch(/o\.attempts \+ CASE WHEN o\.state = 'processing' THEN 1 ELSE 0 END/i);
+  });
+
+  it("makes durable-job execution intent immutable and lease acquisition budgeted/live", () => {
+    expect(currentScopeHardeningSql).toContain("durable job identity and execution intent are immutable");
+    expect(currentScopeHardeningSql).toContain("durable_jobs_claim_budget_chk");
+    expect(currentScopeHardeningSql).toContain("durable_jobs_initial_lease_future_chk");
+    expect(currentScopeHardeningSql).toContain("durable job claim must increment attempts exactly once");
+    expect(currentScopeHardeningSql).toContain("terminal durable jobs are immutable");
   });
 });

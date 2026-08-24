@@ -1,6 +1,8 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { databaseAuthorityNow } from "../../common/db/authority-time.js";
 import { Database } from "../../common/db/database.js";
+import { isPostgresConstraint } from "../../common/db/postgres-error.js";
 import {
   auditEvents,
   callConcurrencyLeases,
@@ -12,6 +14,7 @@ import {
   outboxEvents,
 } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
+import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js";
 import { constantTimeEqual, randomToken, sha256Hex } from "../../common/security/hashing.js";
 import { newId } from "../../common/security/ids.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
@@ -37,11 +40,6 @@ function containsAsciiControlCharacter(value: string): boolean {
   });
 }
 
-function isPostgresConstraint(error: unknown, code: string, constraints: readonly string[]): boolean {
-  if (typeof error !== "object" || error === null) return false;
-  const target = "cause" in error && (error as any).cause ? (error as any).cause : error;
-  return target.code === code && constraints.includes(target.constraint_name);
-}
 
 export type ClaimFaultPoint =
   | "after_runtime_resolution"
@@ -90,14 +88,7 @@ export type DispatchClaim = {
 };
 
 export function sanitizeDispatchFailureMessage(input: unknown): string {
-  const raw = input instanceof Error ? input.message : String(input ?? "dispatch failed");
-  return raw
-    .replace(/[\r\n\0]+/g, " ")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+\-/=]+/gi, "Bearer [REDACTED]")
-    .replace(/\b(authorization|proxy-authorization|x-api-key|api-key|token|secret|password|credential)\s*[:=]\s*([^\s,;]+)/gi, "$1=[REDACTED]")
-    .replace(/:\/\/([^/@\s:]+):([^/@\s]+)@/g, "://[REDACTED]@")
-    .replace(/([?&](?:access_token|api_key|apikey|token|secret|password|credential|key)=)[^&#\s]+/gi, "$1[REDACTED]")
-    .slice(0, FAILURE_MESSAGE_LIMIT);
+  return sanitizeDiagnosticMessage(input, { fallback: "dispatch failed", limit: FAILURE_MESSAGE_LIMIT });
 }
 
 export function sanitizeDispatchFailureCode(input: unknown): string {
@@ -595,7 +586,7 @@ export class CallDispatcherService {
         const [attempt] = await tx.select().from(callDispatchAttempts).where(eq(callDispatchAttempts.id, candidate.attemptId)).limit(1).for("update");
         const [lease] = await tx.select().from(callConcurrencyLeases).where(eq(callConcurrencyLeases.id, candidate.id)).limit(1).for("update");
         if (!attempt || !lease || lease.releasedAt) return "ignored" as const;
-        const authorityNow = await this.databaseAuthorityNowTx(tx);
+        const authorityNow = await databaseAuthorityNow(tx);
         if (!attempt.leaseExpiresAt) {
           throw new ApiError(409, "DISPATCH_STATE_CORRUPT", "A leased dispatcher attempt has no ownership expiry.");
         }
@@ -730,21 +721,21 @@ export class CallDispatcherService {
       `);
       const locked = lockedRows[0] as { call_id?: string; job_id?: string } | undefined;
       if (!locked?.call_id || !locked.job_id) {
-        await this.advanceFairnessTx(tx, orgId, await this.databaseAuthorityNowTx(tx));
+        await this.advanceFairnessTx(tx, orgId, await databaseAuthorityNow(tx));
         return { kind: "fairness_candidate_skipped" };
       }
 
       const [call] = await tx.select().from(calls).where(and(eq(calls.orgId, orgId), eq(calls.id, locked.call_id))).limit(1);
       const [job] = await tx.select().from(callDispatchJobs).where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, locked.job_id))).limit(1);
       if (!call || !job) {
-        await this.advanceFairnessTx(tx, orgId, await this.databaseAuthorityNowTx(tx));
+        await this.advanceFairnessTx(tx, orgId, await databaseAuthorityNow(tx));
         return { kind: "fairness_candidate_skipped" };
       }
 
       // Candidate discovery is only an optimization. Admission is re-decided from PostgreSQL
       // time after the exact Call/job rows are locked, so a caller clock cannot make work early,
       // stale, or expired while this transaction waits on authoritative state.
-      const admissionAuthorityNow = await this.databaseAuthorityNowTx(tx);
+      const admissionAuthorityNow = await databaseAuthorityNow(tx);
 
       // Re-check every mutable/authoritative eligibility fact while the exact Call/job rows are
       // locked. Candidate discovery is an optimization, never the admission authority.
@@ -853,7 +844,7 @@ export class CallDispatcherService {
       // Re-read PostgreSQL time immediately before minting ownership. Runtime resolution can take
       // long enough to cross a schedule boundary, and ownership duration must start at the real
       // acquisition point rather than the earlier admission check.
-      const leaseAuthorityNow = await this.databaseAuthorityNowTx(tx);
+      const leaseAuthorityNow = await databaseAuthorityNow(tx);
       if (call.scheduleEarliestAt !== null && leaseAuthorityNow < call.scheduleEarliestAt) {
         // Runtime resolution was created in this transaction. Abort rather than committing a
         // snapshot for work that no longer reaches ownership acquisition.
@@ -1020,7 +1011,7 @@ export class CallDispatcherService {
     }
     // Read the authoritative clock only after every ownership row is locked. A request that began
     // before expiry but waited behind another transaction must not retain stale worker authority.
-    const authorityNow = await this.databaseAuthorityNowTx(tx);
+    const authorityNow = await databaseAuthorityNow(tx);
     if (lease.expiresAt <= authorityNow || attempt.leaseExpiresAt <= authorityNow) {
       throw new ApiError(409, "DISPATCH_LEASE_EXPIRED", "The dispatcher lease has expired or been released.");
     }
@@ -1029,15 +1020,6 @@ export class CallDispatcherService {
       throw new ApiError(409, "DISPATCH_LEASE_NOT_OWNED", "The supplied lease token does not own this dispatcher attempt.");
     }
     return { attempt, lease, authorityNow };
-  }
-
-  private async databaseAuthorityNowTx(tx: any): Promise<Date> {
-    const clockRows = await tx.execute(sql`SELECT clock_timestamp() AS authority_now`);
-    const clockRow = (clockRows.rows?.[0] ?? clockRows[0]) as { authority_now?: Date | string } | undefined;
-    if (!clockRow?.authority_now) throw new Error("PostgreSQL did not return dispatcher authority time.");
-    const authorityNow = clockRow.authority_now instanceof Date ? clockRow.authority_now : new Date(clockRow.authority_now);
-    if (!Number.isFinite(authorityNow.getTime())) throw new Error("PostgreSQL returned an invalid dispatcher authority time.");
-    return authorityNow;
   }
 
   private assertAttemptToken(attempt: DispatchAttemptRow, leaseTokenRaw: string): void {

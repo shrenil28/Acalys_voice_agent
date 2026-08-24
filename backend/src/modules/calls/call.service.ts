@@ -1,5 +1,6 @@
 import { Injectable } from "@nestjs/common";
-import { and, eq, gt, inArray, isNull, lt, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { databaseAuthorityNow } from "../../common/db/authority-time.js";
 import { Database } from "../../common/db/database.js";
 import {
   auditEvents,
@@ -67,22 +68,21 @@ export class CallService {
       if (replay) return replay;
     }
 
-    const now = new Date();
     const isWeb = input.transport?.type === "web";
     const customers = isWeb ? [undefined] : (input.customers ?? [input.customer!]);
     const batchId = customers.length > 1 ? newId("callBatch") : null;
-    if (input.schedulePlan && new Date(input.schedulePlan.earliestAt) <= now) {
-      throw Errors.validation({ schedulePlan: "schedulePlan.earliestAt must be in the future." });
-    }
-
     try {
       return await this.database.db.transaction(async (tx) => {
+        const now = await databaseAuthorityNow(tx);
+        if (input.schedulePlan && new Date(input.schedulePlan.earliestAt) <= now) {
+          throw Errors.validation({ schedulePlan: "schedulePlan.earliestAt must be in the future." });
+        }
         if (idempotencyKey) {
           await tx.delete(idempotencyKeys).where(and(
             eq(idempotencyKeys.orgId, orgId),
             eq(idempotencyKeys.route, idempotencyRoute),
             eq(idempotencyKeys.key, idempotencyKey),
-            lt(idempotencyKeys.expiresAt, now),
+            sql`${idempotencyKeys.expiresAt} <= clock_timestamp()`,
           ));
           const reserved = await tx.insert(idempotencyKeys).values({
             id: newId("idempotency"),
@@ -466,12 +466,11 @@ export class CallService {
     hash: string,
     race = false,
   ): Promise<CallEntity | CallEntity[] | undefined> {
-    const now = new Date();
     const [row] = await this.database.db.select().from(idempotencyKeys).where(and(
       eq(idempotencyKeys.orgId, orgId),
       eq(idempotencyKeys.route, route),
       eq(idempotencyKeys.key, key),
-      gt(idempotencyKeys.expiresAt, now),
+      sql`${idempotencyKeys.expiresAt} > clock_timestamp()`,
     )).limit(1);
     if (!row) return undefined;
     if (row.requestHash !== hash) {
