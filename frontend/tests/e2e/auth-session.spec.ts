@@ -100,6 +100,42 @@ function sql(statement: string) {
   execFileSync("psql", [DATABASE_URL, "-v", "ON_ERROR_STOP=1", "-c", statement], { stdio: "pipe" });
 }
 
+const PG_INTERVAL = /^[0-9]+ (minutes?|hours?)$/;
+
+/**
+ * Construct a session fixture that already looks old, without rewriting a live
+ * session's history. `auth_sessions` is PostgreSQL-lifecycle-enforced: identity
+ * and absolute lifetime (created_at/expires_at) are immutable and last_seen_at
+ * can only move forward, so an UPDATE that backdates them is correctly rejected
+ * ("auth session identity and absolute lifetime are immutable"). This instead
+ * atomically replaces the row -- same id/token_hash so the browser's existing
+ * cookie stays valid -- with one whose timestamps were already old when it was
+ * created, which the lifecycle trigger only constrains going forward from.
+ */
+function ageSession(id: string, options: { createdAgo: string; lastSeenAgo: string; expiresAgo?: string; expiresIn?: string }) {
+  const { createdAgo, lastSeenAgo, expiresAgo, expiresIn } = options;
+  for (const value of [createdAgo, lastSeenAgo, expiresAgo, expiresIn]) {
+    if (value !== undefined && !PG_INTERVAL.test(value)) throw new Error(`Invalid interval literal: ${value}`);
+  }
+  if ((expiresAgo === undefined) === (expiresIn === undefined)) {
+    throw new Error("ageSession requires exactly one of expiresAgo/expiresIn");
+  }
+  const expiresAt = expiresAgo !== undefined ? `now() - interval '${expiresAgo}'` : `now() + interval '${expiresIn}'`;
+  sql(`
+    WITH old AS (
+      DELETE FROM auth_sessions WHERE id = '${id}' RETURNING *
+    )
+    INSERT INTO auth_sessions (id, token_hash, user_id, org_id, state, ip_hash, user_agent, expires_at, last_seen_at, revoked_at, created_at, updated_at)
+    SELECT id, token_hash, user_id, org_id, state, ip_hash, user_agent,
+           ${expiresAt},
+           now() - interval '${lastSeenAgo}',
+           revoked_at,
+           now() - interval '${createdAgo}',
+           now()
+    FROM old
+  `);
+}
+
 function safeSessionId(value: unknown): string {
   if (typeof value !== "string" || !/^sess_[0-9a-hjkmnp-tv-z]{26}$/.test(value)) throw new Error("Invalid session id returned by server");
   return value;
@@ -217,7 +253,7 @@ test.describe.serial("production auth/session stack", () => {
     await signup(page, "absolute-expiry");
     const current = await sessionInfo(page);
     const id = safeSessionId(current.body.session.id);
-    sql(`UPDATE auth_sessions SET created_at = now() - interval '2 hours', last_seen_at = now() - interval '90 minutes', expires_at = now() - interval '60 minutes', updated_at = now() WHERE id = '${id}'`);
+    ageSession(id, { createdAgo: "2 hours", lastSeenAgo: "90 minutes", expiresAgo: "60 minutes" });
     await page.reload();
     await expectStableLogin(page);
   });
@@ -226,7 +262,7 @@ test.describe.serial("production auth/session stack", () => {
     await signup(page, "idle-expiry");
     const current = await sessionInfo(page);
     const id = safeSessionId(current.body.session.id);
-    sql(`UPDATE auth_sessions SET created_at = now() - interval '2 hours', last_seen_at = now() - interval '20 minutes', expires_at = now() + interval '1 hour', updated_at = now() WHERE id = '${id}'`);
+    ageSession(id, { createdAgo: "2 hours", lastSeenAgo: "20 minutes", expiresIn: "1 hour" });
     await page.reload();
     await expectStableLogin(page);
   });
