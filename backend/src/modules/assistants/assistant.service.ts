@@ -9,13 +9,13 @@ import {
   inArray,
   isNull,
   lt,
-  lte,
   or,
   sql,
   type SQL,
 } from "drizzle-orm";
 import { z } from "zod";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
+import { databaseAuthorityNow } from "../../common/db/authority-time.js";
 import { Database } from "../../common/db/database.js";
 import { assistantOrderKey, assistantRelocationKey, lockTextKeys } from "../../common/db/advisory-lock.js";
 import {
@@ -240,7 +240,6 @@ export class AssistantService {
     }
 
     const id = newId("assistant");
-    const now = new Date();
     const transcriber = TranscriberConfigSchema.parse({ ...DEFAULT_TRANSCRIBER, ...input.transcriber });
     const model = ModelConfigSchema.parse({ ...DEFAULT_MODEL, ...input.model });
     const voice = VoiceConfigSchema.parse({ ...DEFAULT_VOICE, ...input.voice });
@@ -254,12 +253,13 @@ export class AssistantService {
 
     try {
       await this.database.db.transaction(async (tx) => {
+        const now = await databaseAuthorityNow(tx);
         if (idem) {
           await tx.delete(idempotencyKeys).where(and(
             eq(idempotencyKeys.orgId, orgId),
             eq(idempotencyKeys.route, idem.route),
             eq(idempotencyKeys.key, idem.key),
-            lte(idempotencyKeys.expiresAt, now),
+            sql`${idempotencyKeys.expiresAt} <= clock_timestamp()`,
           ));
           const reserved = await tx.insert(idempotencyKeys).values({
             id: newId("idempotency"),
@@ -1141,7 +1141,7 @@ export class AssistantService {
   private async assertFolder(tx: any, orgId: string, folderId: string) {
     const [folder] = await tx.select({ id: assistantFolders.id }).from(assistantFolders)
       .where(and(eq(assistantFolders.id, folderId), eq(assistantFolders.orgId, orgId), isNull(assistantFolders.deletedAt)))
-      .limit(1);
+      .limit(1).for("share");
     if (!folder) throw Errors.notFound("assistant_folder");
   }
 
@@ -1282,7 +1282,7 @@ export class AssistantService {
       eq(idempotencyKeys.orgId, orgId),
       eq(idempotencyKeys.route, route),
       eq(idempotencyKeys.key, key),
-      gt(idempotencyKeys.expiresAt, new Date()),
+      sql`${idempotencyKeys.expiresAt} > clock_timestamp()`,
     )).limit(1);
     if (!row) return undefined;
     if (row.requestHash !== hash) {

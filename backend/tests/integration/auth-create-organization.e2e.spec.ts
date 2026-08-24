@@ -62,6 +62,23 @@ async function activeSessions(database: Database, userId: string) {
     .where(and(eq(sessions.userId, userId), eq(sessions.state, "active")));
 }
 
+async function replaceSessionTimesForFixture(
+  database: Database,
+  sessionId: string,
+  overrides: { createdAt?: Date; lastSeenAt?: Date; expiresAt?: Date },
+): Promise<void> {
+  await database.db.transaction(async (tx) => {
+    const [row] = await tx.select().from(sessions).where(eq(sessions.id, sessionId)).limit(1).for("update");
+    if (!row) throw new Error("session fixture disappeared");
+    await tx.delete(sessions).where(eq(sessions.id, sessionId));
+    await tx.insert(sessions).values({
+      ...row,
+      ...overrides,
+      updatedAt: overrides.lastSeenAt ?? row.updatedAt,
+    });
+  });
+}
+
 describe.sequential("organization creation session rotation", () => {
   let app: NestFastifyApplication;
   let database: Database;
@@ -101,12 +118,11 @@ describe.sequential("organization creation session rotation", () => {
   it("fails closed when absolute expiry occurs after guard authentication but before the transaction", async () => {
     const created = await fresh("absolute-race");
     const now = Date.now();
-    await database.db.update(sessions).set({
+    await replaceSessionTimesForFixture(database, created.body.session.id, {
       createdAt: new Date(now - 7_200_000),
       lastSeenAt: new Date(now - 3_700_000),
       expiresAt: new Date(now - 3_600_000),
-      updatedAt: new Date(),
-    }).where(eq(sessions.id, created.body.session.id));
+    });
 
     await expect(auth.createOrganization(created.principal, "Must Not Exist Absolute", {})).rejects.toMatchObject({ statusCode: 401, code: "UNAUTHENTICATED" });
     expect(await countNamedOrganizations(database, "Must Not Exist Absolute")).toBe(0);
@@ -116,11 +132,10 @@ describe.sequential("organization creation session rotation", () => {
   it("fails closed when idle expiry occurs after guard authentication but before the transaction", async () => {
     const created = await fresh("idle-race");
     const now = Date.now();
-    await database.db.update(sessions).set({
+    await replaceSessionTimesForFixture(database, created.body.session.id, {
       createdAt: new Date(now - 7_200_000),
       lastSeenAt: new Date(now - 1_800_000),
-      updatedAt: new Date(),
-    }).where(eq(sessions.id, created.body.session.id));
+    });
 
     await expect(auth.createOrganization(created.principal, "Must Not Exist Idle", {})).rejects.toMatchObject({ statusCode: 401, code: "UNAUTHENTICATED" });
     expect(await countNamedOrganizations(database, "Must Not Exist Idle")).toBe(0);
@@ -237,7 +252,41 @@ describe.sequential("organization creation session rotation", () => {
     expect(await countNamedOrganizations(database, "Cross Wired Workspace")).toBe(0);
 
     await expect(database.db.update(sessions).set({ orgId: second.body.organization.id }).where(eq(sessions.id, first.body.session.id)))
-      .rejects.toSatisfy((error: any) => error.code === "23503" || error.cause?.code === "23503");
+      .rejects.toSatisfy((error: any) => error.code === "23514" || error.cause?.code === "23514");
+  });
+
+  it("enforces session identity/lifetime immutability, monotonic activity, and terminal revocation in PostgreSQL", async () => {
+    const created = await fresh("session-lifecycle");
+    const [row] = await database.db.select().from(sessions).where(eq(sessions.id, created.body.session.id)).limit(1);
+    expect(row).toBeTruthy();
+
+    await expect(database.db.update(sessions).set({ tokenHash: "A".repeat(43) }).where(eq(sessions.id, created.body.session.id)))
+      .rejects.toSatisfy((error: any) => error.code === "23514" || error.cause?.code === "23514");
+    await expect(database.db.update(sessions).set({ expiresAt: new Date(row!.expiresAt.getTime() + 60_000) }).where(eq(sessions.id, created.body.session.id)))
+      .rejects.toSatisfy((error: any) => error.code === "23514" || error.cause?.code === "23514");
+    await expect(database.db.update(sessions).set({ lastSeenAt: new Date(row!.lastSeenAt.getTime() - 1) }).where(eq(sessions.id, created.body.session.id)))
+      .rejects.toSatisfy((error: any) => error.code === "23514" || error.cause?.code === "23514");
+
+    const revokedAt = new Date(Math.max(Date.now(), row!.createdAt.getTime()));
+    await database.db.update(sessions).set({ state: "revoked", revokedAt, revokedReason: "logout", updatedAt: revokedAt })
+      .where(eq(sessions.id, created.body.session.id));
+    await expect(database.db.update(sessions).set({ state: "active", revokedAt: null, revokedReason: null }).where(eq(sessions.id, created.body.session.id)))
+      .rejects.toSatisfy((error: any) => error.code === "23514" || error.cause?.code === "23514");
+  });
+
+  it("does not let a stale expiry observation revoke a session whose activity was refreshed before the update", async () => {
+    const created = await fresh("stale-expiry-revocation");
+    const now = Date.now();
+    await replaceSessionTimesForFixture(database, created.body.session.id, {
+      createdAt: new Date(now - 8 * 86_400_000),
+      lastSeenAt: new Date(now - 7 * 86_400_000),
+    });
+    await database.db.update(sessions).set({ lastSeenAt: sql`clock_timestamp()`, updatedAt: sql`clock_timestamp()` })
+      .where(eq(sessions.id, created.body.session.id));
+
+    await (auth as any).revokeExpiredSessionById(created.body.session.id, "idle_expired");
+    const [row] = await database.db.select({ state: sessions.state }).from(sessions).where(eq(sessions.id, created.body.session.id));
+    expect(row?.state).toBe("active");
   });
 
   it("derives tenancy exclusively from the authenticated session and rejects caller-supplied identities", async () => {

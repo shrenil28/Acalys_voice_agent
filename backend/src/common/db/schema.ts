@@ -878,6 +878,7 @@ export const outboxEvents = pgTable(
     payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
     state: outboxStateEnum("state").notNull().default("pending"),
     attempts: integer("attempts").notNull().default(0),
+    claimGeneration: bigint("claim_generation", { mode: "number" }).notNull().default(0),
     availableAt: timestamp("available_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
     publishedAt: timestamp("published_at", { withTimezone: true, mode: "date" }),
     lastError: text("last_error"),

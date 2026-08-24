@@ -167,8 +167,16 @@ describe.sequential("Phase 2 generic durable job engine", () => {
     const orgId = await createOrg(harness, "invariants");
     const { jobId } = await harness.jobs.enqueue(orgId, "test.kind", {});
 
+    await expect(harness.sql`UPDATE durable_jobs SET payload = '{"forged":true}'::jsonb WHERE id = ${jobId}`).rejects.toMatchObject({ code: "23514" });
+    await expect(harness.sql`UPDATE durable_jobs SET max_attempts = 99 WHERE id = ${jobId}`).rejects.toMatchObject({ code: "23514" });
+    await expect(harness.sql`UPDATE durable_jobs SET attempts = 4 WHERE id = ${jobId}`).rejects.toMatchObject({ code: "23514" });
     await expect(harness.sql`UPDATE durable_jobs SET state = 'leased' WHERE id = ${jobId}`).rejects.toMatchObject({ code: "23514" });
     await expect(harness.sql`UPDATE durable_jobs SET state = 'succeeded' WHERE id = ${jobId}`).rejects.toMatchObject({ code: "23514" });
+    await expect(harness.sql`
+      UPDATE durable_jobs
+      SET state = 'leased', attempts = 1, worker_id = 'stale-worker', lease_token_hash = repeat('a', 64), lease_expires_at = clock_timestamp() - interval '1 second'
+      WHERE id = ${jobId}
+    `).rejects.toMatchObject({ code: "23514", constraint_name: "durable_jobs_initial_lease_future_chk" });
 
     const claim = await harness.jobs.claimNext("test.kind", "worker-1");
     await expect(harness.sql`
@@ -178,6 +186,21 @@ describe.sequential("Phase 2 generic durable job engine", () => {
     await harness.jobs.reportSuccess(orgId, jobId, claim!.leaseToken);
     await expect(harness.sql`UPDATE durable_jobs SET last_error_code = 'x' WHERE id = ${jobId}`).rejects.toMatchObject({ code: "23514" });
     await expect(harness.sql`UPDATE durable_jobs SET attempts = 0 WHERE id = ${jobId}`).rejects.toMatchObject({ code: "23514" });
+  });
+
+  it("rejects a new lease once the durable attempt budget is already exhausted", async () => {
+    harness = await createHarness();
+    const orgId = await createOrg(harness, "claim-budget");
+    await harness.sql`
+      INSERT INTO durable_jobs (id, org_id, kind, payload, state, attempts, max_attempts)
+      VALUES ('djob-exhausted-fixture', ${orgId}, 'test.kind', '{}'::jsonb, 'pending', 1, 1)
+    `;
+    expect(await harness.jobs.claimNext("test.kind", "worker-claim-budget")).toBeNull();
+    await expect(harness.sql`
+      UPDATE durable_jobs
+      SET state = 'leased', attempts = 2, worker_id = 'worker-1', lease_token_hash = repeat('a', 64), lease_expires_at = clock_timestamp() + interval '1 minute'
+      WHERE id = 'djob-exhausted-fixture'
+    `).rejects.toMatchObject({ code: "23514", constraint_name: "durable_jobs_claim_budget_chk" });
   });
 
   it("rejects renewing an already-expired lease at the trigger level even under a forged direct-SQL timestamp", async () => {

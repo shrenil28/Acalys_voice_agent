@@ -1,10 +1,12 @@
 import { Injectable } from "@nestjs/common";
-import { and, desc, eq, gt, isNull, or } from "drizzle-orm";
+import { and, desc, eq, isNull, or, sql } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
+import { databaseAuthorityNow } from "../../common/db/authority-time.js";
 import { apiKeys, assistants, auditEvents } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import type { Principal } from "../../common/http/request-context.js";
 import { constantTimeEqual, randomToken, sha256 } from "../../common/security/hashing.js";
+import { normalizeAllowedOrigins, normalizeAllowedOrigin } from "./api-key-origin-policy.js";
 import { newId } from "../../common/security/ids.js";
 import type { z } from "zod";
 import type { CreateApiKeySchema, PatchApiKeySchema } from "./api-key.schemas.js";
@@ -57,9 +59,14 @@ export class ApiKeyService {
     const prefix = `ak_live_${publicPart}`;
     const token = `${prefix}_${secret}`;
     const expiresAt = input.expiresAt === null || input.expiresAt === undefined ? null : new Date(input.expiresAt);
-    if (expiresAt && expiresAt <= new Date()) throw Errors.validation({ expiresAt: "expiresAt must be in the future." });
 
     await this.database.db.transaction(async (tx) => {
+      if (expiresAt) {
+        const authorityNow = await databaseAuthorityNow(tx);
+        if (expiresAt <= authorityNow) {
+          throw Errors.validation({ expiresAt: "expiresAt must be in the future." });
+        }
+      }
       await tx.insert(apiKeys).values({
         id,
         orgId,
@@ -68,7 +75,7 @@ export class ApiKeyService {
         prefix,
         secretHash: sha256(secret),
         scopes: [...new Set(input.scopes)],
-        allowedOrigins: [...new Set(input.allowedOrigins)],
+        allowedOrigins: normalizeAllowedOrigins(input.allowedOrigins),
         allowedAssistants: [...new Set(input.allowedAssistants)],
         expiresAt,
       });
@@ -100,16 +107,21 @@ export class ApiKeyService {
       }
     }
     const expiresAt = input.expiresAt === undefined ? undefined : input.expiresAt === null ? null : new Date(input.expiresAt);
-    if (expiresAt && expiresAt <= new Date()) throw Errors.validation({ expiresAt: "expiresAt must be in the future." });
     let updated: typeof apiKeys.$inferSelect | undefined;
     await this.database.db.transaction(async (tx) => {
+      if (expiresAt) {
+        const authorityNow = await databaseAuthorityNow(tx);
+        if (expiresAt <= authorityNow) {
+          throw Errors.validation({ expiresAt: "expiresAt must be in the future." });
+        }
+      }
       const [row] = await tx.update(apiKeys).set({
         ...(input.name !== undefined ? { name: input.name } : {}),
         ...(input.scopes !== undefined ? { scopes: [...new Set(input.scopes)] } : {}),
-        ...(input.allowedOrigins !== undefined ? { allowedOrigins: [...new Set(input.allowedOrigins)] } : {}),
+        ...(input.allowedOrigins !== undefined ? { allowedOrigins: normalizeAllowedOrigins(input.allowedOrigins) } : {}),
         ...(input.allowedAssistants !== undefined ? { allowedAssistants: [...new Set(input.allowedAssistants)] } : {}),
         ...(expiresAt !== undefined ? { expiresAt } : {}),
-        updatedAt: new Date(),
+        updatedAt: sql`clock_timestamp()`,
       }).where(and(eq(apiKeys.id, id), eq(apiKeys.orgId, orgId), isNull(apiKeys.revokedAt))).returning();
       if (!row) throw Errors.notFound("api_key");
       updated = row;
@@ -124,8 +136,8 @@ export class ApiKeyService {
   }
 
   async revoke(orgId: string, id: string, userId: string | undefined, requestId?: string) {
-    const now = new Date();
     await this.database.db.transaction(async (tx) => {
+      const now = await databaseAuthorityNow(tx);
       const [row] = await tx.update(apiKeys)
         .set({ revokedAt: now, updatedAt: now })
         .where(and(eq(apiKeys.id, id), eq(apiKeys.orgId, orgId), isNull(apiKeys.revokedAt)))
@@ -143,24 +155,31 @@ export class ApiKeyService {
     if (!match) throw Errors.unauthorized("A valid Acalys API key is required.");
     const prefix = match[1]!;
     const secret = match[2]!;
-    const now = new Date();
     const [row] = await this.database.db.select().from(apiKeys)
       .where(and(
         eq(apiKeys.prefix, prefix),
         isNull(apiKeys.revokedAt),
-        or(isNull(apiKeys.expiresAt), gt(apiKeys.expiresAt, now)),
+        or(isNull(apiKeys.expiresAt), sql`${apiKeys.expiresAt} > clock_timestamp()`),
       )).limit(1);
     if (!row || !constantTimeEqual(row.secretHash, sha256(secret))) {
       throw Errors.unauthorized("A valid Acalys API key is required.");
     }
 
-    if (origin && row.allowedOrigins.length > 0 && !row.allowedOrigins.includes("*") && !row.allowedOrigins.includes(origin)) {
-      throw new ApiError(403, "ORIGIN_NOT_ALLOWED", "This API key cannot be used from this origin.");
+    if (row.allowedOrigins.length > 0 && !row.allowedOrigins.includes("*")) {
+      const normalizedOrigin = origin ? normalizeAllowedOrigin(origin) : null;
+      if (!normalizedOrigin || !row.allowedOrigins.includes(normalizedOrigin)) {
+        throw new ApiError(403, "ORIGIN_NOT_ALLOWED", "This API key cannot be used from this origin.");
+      }
     }
 
-    if (!row.lastUsedAt || row.lastUsedAt.getTime() < Date.now() - 5 * 60_000) {
-      void this.database.db.update(apiKeys).set({ lastUsedAt: now, updatedAt: now }).where(eq(apiKeys.id, row.id)).catch(() => undefined);
-    }
+    void this.database.client`
+      UPDATE api_keys
+      SET last_used_at = clock_timestamp(), updated_at = GREATEST(updated_at, clock_timestamp())
+      WHERE id = ${row.id}
+        AND revoked_at IS NULL
+        AND (expires_at IS NULL OR expires_at > clock_timestamp())
+        AND (last_used_at IS NULL OR last_used_at < clock_timestamp() - interval '5 minutes')
+    `.catch(() => undefined);
 
     return {
       authType: "apiKey",

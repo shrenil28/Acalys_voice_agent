@@ -34,7 +34,10 @@ export class SessionReaperService implements OnApplicationBootstrap, OnApplicati
       // Expiration itself is still enforced synchronously by SessionAuthGuard. A failed sweep is
       // therefore a housekeeping/observability failure, not an authorization bypass; retry on the
       // next interval rather than crashing an otherwise healthy API replica.
-      this.logger.error("Failed to reap expired browser sessions", error instanceof Error ? error.stack : undefined);
+      this.logger.error({
+        event: "session_reaper_failed",
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
     } finally {
       this.running = false;
     }

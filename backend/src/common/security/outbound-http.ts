@@ -40,11 +40,17 @@ export function isForbiddenLiteralHost(hostname: string): boolean {
     const segments = host.split(":");
     const first = Number.parseInt(segments[0] || "0", 16);
     const second = Number.parseInt(segments[1] || "0", 16);
-    return (first >= 0xfc00 && first <= 0xfdff) // unique-local
-      || (first >= 0xfe80 && first <= 0xfebf)   // link-local
-      || (first >= 0xff00 && first <= 0xffff)   // multicast
+    const third = Number.parseInt(segments[2] || "0", 16);
+    // Fail closed to globally-routable unicast space (2000::/3), then reject
+    // special-purpose ranges that live inside it. This deliberately prefers a
+    // false negative over letting an unusual transition/tunnel address reach
+    // internal infrastructure.
+    if (first < 0x2000 || first > 0x3fff) return true;
+    return (first === 0x2001 && second <= 0x01ff) // IANA IPv6 special-purpose 2001::/23
+      || (first === 0x2001 && second === 0x0002 && third === 0x0000) // explicit benchmark guard (covered by /23)
       || (first === 0x2001 && second === 0x0db8) // documentation
-      || (first === 0x0100 && second === 0);     // discard-only 100::/64
+      || first === 0x2002 // 6to4 transition space
+      || (first === 0x3fff && second <= 0x0fff); // documentation 3fff::/20
   }
 
   return false;
@@ -58,6 +64,7 @@ export function isPublicHttpsUrl(value: string): boolean {
       && url.password === ""
       && url.hash === ""
       && url.hostname.length > 0
+      && (url.port === "" || Number(url.port) > 0)
       && !isForbiddenLiteralHost(url.hostname);
   } catch {
     return false;
@@ -77,7 +84,7 @@ export type ResolvedPublicHttpsUrl = {
 
 export async function resolvePublicHttpsAddresses(value: string): Promise<ResolvedPublicHttpsUrl> {
   if (!isPublicHttpsUrl(value)) throw new Error("URL failed the store-time public-HTTPS check.");
-  const hostname = new URL(value).hostname;
+  const hostname = new URL(value).hostname.replace(/^\[|\]$/g, "");
   const records = await dns.promises.lookup(hostname, { all: true, verbatim: true });
   if (records.length === 0) throw new Error("DNS resolution returned no addresses.");
   for (const record of records) {

@@ -1,6 +1,7 @@
 import { Injectable } from "@nestjs/common";
-import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
+import { databaseAuthorityNow } from "../../common/db/authority-time.js";
 import { Database } from "../../common/db/database.js";
 import {
   assistantDraftToolBindings,
@@ -248,15 +249,21 @@ export class ToolService {
     }
 
     const id = newId("tool");
-    const now = new Date();
     const document = stabilizeDocumentIds(defaultToolDocument());
     try {
       await this.database.db.transaction(async (tx) => {
+        const now = await databaseAuthorityNow(tx);
         if (idem) {
+          await tx.delete(idempotencyKeys).where(and(
+            eq(idempotencyKeys.orgId, orgId),
+            eq(idempotencyKeys.route, idem.route),
+            eq(idempotencyKeys.key, idem.key),
+            sql`${idempotencyKeys.expiresAt} <= clock_timestamp()`,
+          ));
           const reserved = await tx.insert(idempotencyKeys).values({
             id: newId("idempotency"), orgId, key: idem.key, route: idem.route, requestHash: idem.hash,
             resourceType: "tool", resourceId: id, responseStatus: 201,
-            lockedUntil: new Date(Date.now() + 60_000), expiresAt: new Date(Date.now() + 24 * 60 * 60_000),
+            lockedUntil: new Date(now.getTime() + 60_000), expiresAt: new Date(now.getTime() + 24 * 60 * 60_000),
           }).onConflictDoNothing().returning({ id: idempotencyKeys.id });
           if (!reserved.length) throw new ApiError(409, "IDEMPOTENCY_RACE", "Another request is using this Idempotency-Key.");
         }
@@ -280,7 +287,7 @@ export class ToolService {
         await this.appendEvents(tx, context, orgId, "tool.created", id, { name: input.name, apiType: input.apiType });
       });
     } catch (error) {
-      if (idem && ((error instanceof ApiError && error.code === "IDEMPOTENCY_RACE") || this.isUniqueViolation(error))) {
+      if (idem && error instanceof ApiError && error.code === "IDEMPOTENCY_RACE") {
         const replay = await this.findIdempotentTool(orgId, idem.key, idem.route, idem.hash, context.principal);
         if (replay) return replay;
         throw Errors.conflict("IDEMPOTENCY_IN_PROGRESS", "A request with this Idempotency-Key is already in progress.");
@@ -688,7 +695,8 @@ export class ToolService {
       .map((destination) => destination.assistantId))];
     if (!ids.length) return;
     const owned = await tx.select({ id: assistants.id }).from(assistants)
-      .where(and(eq(assistants.orgId, orgId), isNull(assistants.deletedAt), inArray(assistants.id, ids)));
+      .where(and(eq(assistants.orgId, orgId), isNull(assistants.deletedAt), inArray(assistants.id, ids)))
+      .for("share");
     const found = new Set(owned.map((row: { id: string }) => row.id));
     const missing = ids.filter((assistantId) => !found.has(assistantId));
     if (missing.length) throw Errors.notFound("assistant");
@@ -709,7 +717,7 @@ export class ToolService {
     principal?: Principal,
   ): Promise<ToolWithRevision | undefined> {
     const [row] = await this.database.db.select().from(idempotencyKeys).where(and(
-      eq(idempotencyKeys.orgId, orgId), eq(idempotencyKeys.route, route), eq(idempotencyKeys.key, key), gt(idempotencyKeys.expiresAt, new Date()),
+      eq(idempotencyKeys.orgId, orgId), eq(idempotencyKeys.route, route), eq(idempotencyKeys.key, key), sql`${idempotencyKeys.expiresAt} > clock_timestamp()`,
     )).limit(1);
     if (!row) return undefined;
     if (row.requestHash !== hash) throw Errors.conflict("IDEMPOTENCY_KEY_REUSED", "This Idempotency-Key was already used with a different request.", { route });
@@ -723,11 +731,6 @@ export class ToolService {
     throw Errors.conflict("IDEMPOTENCY_IN_PROGRESS", "A request with this Idempotency-Key is already in progress.");
   }
 
-  private isUniqueViolation(error: unknown): boolean {
-    if (typeof error !== "object" || error === null) return false;
-    const e = error as any;
-    return e.code === "23505" || e.cause?.code === "23505" || String(e.message).includes("23505");
-  }
 
   private async appendEvents(tx: any, context: WriteContext, orgId: string, eventType: string, toolId: string, metadata: Record<string, unknown>) {
     const actorType = context.principal.authType === "apiKey" ? "api_key" : "user";

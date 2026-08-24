@@ -1,12 +1,19 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { Inject, Injectable, Logger, type OnModuleDestroy } from "@nestjs/common";
-import { and, eq, isNull, lte, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { EncryptionService } from "../../common/crypto/encryption.service.js";
+import { databaseAuthorityNow } from "../../common/db/authority-time.js";
 import { Database } from "../../common/db/database.js";
 import { organizations, outboxEvents, webhookDeliveries } from "../../common/db/schema.js";
-import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { newId } from "../../common/security/ids.js";
-import { WEBHOOK_SENDER, type WebhookSender } from "./webhook-sender.js";
+import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js";
+import { WEBHOOK_SENDER, type WebhookDeliveryResult, type WebhookSender } from "./webhook-sender.js";
 import { organizationSigningSecretAad } from "./webhook-signing.js";
+import { webhookUrlDescriptor } from "./webhook-url.js";
+
+const WORKER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
+const STALE_SAFETY_MS = 5_000;
+const FAILURE_REASON_LIMIT = 1000;
 
 function computeBackoffMs(attempt: number): number {
   const baseMs = 2_000;
@@ -14,6 +21,10 @@ function computeBackoffMs(attempt: number): number {
   const bounded = Math.min(maxMs, baseMs * 2 ** Math.max(0, Math.min(30, attempt - 1)));
   const jitter = bounded * 0.2 * ((Math.random() * 2) - 1);
   return Math.min(maxMs, Math.max(0, Math.round(bounded + jitter)));
+}
+
+function sanitizeFailureReason(value: unknown, fallback = "webhook delivery failed"): string {
+  return sanitizeDiagnosticMessage(value, { fallback, limit: FAILURE_REASON_LIMIT });
 }
 
 export type PublisherConfig = {
@@ -29,6 +40,7 @@ export function defaultPublisherConfig(): PublisherConfig {
 }
 
 type OutboxRow = typeof outboxEvents.$inferSelect;
+type DeliveryOutcome = "delivered" | "retried" | "dead_lettered" | "skipped" | "stale";
 
 @Injectable()
 export class OutboxPublisherService implements OnModuleDestroy {
@@ -41,13 +53,20 @@ export class OutboxPublisherService implements OnModuleDestroy {
     private readonly encryption: EncryptionService,
     @Inject(WEBHOOK_SENDER) private readonly sender: WebhookSender,
     private readonly config: PublisherConfig = defaultPublisherConfig(),
-  ) {}
+  ) {
+    if (!Number.isFinite(config.pollIntervalMs) || config.pollIntervalMs < 50 || config.pollIntervalMs > 10 * 60_000) throw new Error("publisher pollIntervalMs must be 50ms-10m");
+    if (!Number.isInteger(config.batchSize) || config.batchSize < 1 || config.batchSize > 1000) throw new Error("publisher batchSize must be 1-1000");
+    if (!Number.isInteger(config.maxAttempts) || config.maxAttempts < 1 || config.maxAttempts > 100) throw new Error("publisher maxAttempts must be 1-100");
+    if (!Number.isFinite(config.leaseMs) || config.leaseMs < 1_000 || config.leaseMs > 10 * 60_000) throw new Error("publisher leaseMs must be 1s-10m");
+    if (!Number.isFinite(config.deliveryTimeoutMs) || config.deliveryTimeoutMs < 1 || config.deliveryTimeoutMs > 5 * 60_000) throw new Error("publisher deliveryTimeoutMs must be 1ms-5m");
+  }
 
   onModuleDestroy(): void {
     this.stop();
   }
 
   start(workerId: string): void {
+    this.validateWorkerId(workerId);
     this.stopped = false;
     this.scheduleNext(workerId, 0);
   }
@@ -62,51 +81,300 @@ export class OutboxPublisherService implements OnModuleDestroy {
     if (this.stopped) return;
     this.timer = setTimeout(() => {
       this.runOnce(workerId)
-        .catch((error) => this.logger.error({ event: "outbox_publisher_tick_failed", component: "outbox_publisher", message: String(error) }))
+        .catch((error) => this.logger.error({
+          event: "outbox_publisher_tick_failed",
+          component: "outbox_publisher",
+          errorName: error instanceof Error ? error.name : typeof error,
+        }))
         .finally(() => this.scheduleNext(workerId, this.config.pollIntervalMs));
     }, delayMs);
   }
 
-  async runOnce(workerId: string): Promise<{ delivered: number; retried: number; deadLettered: number; skipped: number }> {
+  async runOnce(workerIdRaw: string): Promise<{ delivered: number; retried: number; deadLettered: number; skipped: number }> {
+    const workerId = this.validateWorkerId(workerIdRaw);
     await this.recoverExpiredLeases();
-    const claimed = await this.claimBatch(workerId);
+
     let delivered = 0;
     let retried = 0;
-    let deadLettered = 0;
-    let skipped = 0;
-    for (const row of claimed) {
-      const outcome = await this.deliverOne(row);
+    const exhausted = await this.finalizeExhaustedPending();
+    let deadLettered = exhausted.deadLettered;
+    let skipped = exhausted.skipped;
+
+    // Claim one row immediately before processing it. Claiming a whole batch up front while
+    // sending sequentially lets later leases expire before their network call even begins.
+    for (let index = 0; index < this.config.batchSize; index += 1) {
+      const row = await this.claimOne(workerId);
+      if (!row) break;
+      const outcome = await this.deliverOne(row).catch(async (error): Promise<DeliveryOutcome> => {
+        const reason = `internal webhook delivery failure (${error instanceof Error ? error.name : typeof error})`;
+        const [org] = await this.database.db.select({ defaultServerUrl: organizations.defaultServerUrl })
+          .from(organizations).where(eq(organizations.id, row.orgId)).limit(1);
+        if (!org) return "stale";
+        if (!org.defaultServerUrl) return this.finalizeSkipped(row);
+        return this.finalizeFailure(row, org.defaultServerUrl, true, reason);
+      });
       if (outcome === "delivered") delivered += 1;
       else if (outcome === "retried") retried += 1;
       else if (outcome === "dead_lettered") deadLettered += 1;
-      else skipped += 1;
+      else if (outcome === "skipped") skipped += 1;
+      // A stale completion is intentionally not counted as the successor owns final state.
     }
+
     return { delivered, retried, deadLettered, skipped };
   }
 
-  private async recoverExpiredLeases(): Promise<void> {
-    await this.database.db.update(outboxEvents).set({
-      state: "pending",
-      workerId: null,
-      leaseExpiresAt: null,
-    }).where(and(eq(outboxEvents.state, "processing"), lte(outboxEvents.leaseExpiresAt, sql`now()`)));
+  private async finalizeExhaustedPending(): Promise<{ deadLettered: number; skipped: number }> {
+    const reason = "webhook delivery attempt budget exhausted before claim";
+    return this.database.db.transaction(async (tx) => {
+      const candidates = await tx.execute(sql`
+        SELECT o.id, o.org_id, o.event_type, o.attempts, o.claim_generation,
+               org.default_server_url
+        FROM outbox_events o
+        LEFT JOIN organizations org ON org.id = o.org_id
+        WHERE o.state = 'pending' AND o.attempts >= ${this.config.maxAttempts}
+        ORDER BY o.available_at ASC, o.id ASC
+        LIMIT ${this.config.batchSize}
+        FOR UPDATE OF o SKIP LOCKED
+      `);
+
+      let deadLettered = 0;
+      let skipped = 0;
+      for (const raw of candidates as unknown as Array<Record<string, unknown>>) {
+        const id = String(raw.id);
+        const orgId = String(raw.org_id);
+        const eventType = String(raw.event_type);
+        const attempt = Number(raw.attempts);
+        const generation = Number(raw.claim_generation);
+        if (!Number.isSafeInteger(attempt) || attempt < 1 || generation !== attempt) {
+          throw new Error("Exhausted outbox event has an invalid ownership generation.");
+        }
+
+        const configuredUrl = typeof raw.default_server_url === "string" && raw.default_server_url.length > 0
+          ? raw.default_server_url
+          : undefined;
+        const [recorded] = await tx.select().from(webhookDeliveries).where(and(
+          eq(webhookDeliveries.outboxEventId, id),
+          eq(webhookDeliveries.attempt, attempt),
+        )).orderBy(desc(webhookDeliveries.createdAt), desc(webhookDeliveries.id)).limit(1);
+
+        // A legacy partial commit may already prove a definitive outcome for this attempt.
+        // Preserve that evidence rather than fabricating a second row.
+        if (recorded?.outcome === "delivered" || recorded?.outcome === "skipped") {
+          const [updated] = await tx.update(outboxEvents).set({
+            state: "published",
+            publishedAt: recorded.createdAt,
+            lastError: null,
+            workerId: null,
+            leaseExpiresAt: null,
+          }).where(and(
+            eq(outboxEvents.id, id),
+            eq(outboxEvents.state, "pending"),
+            eq(outboxEvents.claimGeneration, generation),
+          )).returning({ id: outboxEvents.id });
+          if (updated) skipped += 1;
+          continue;
+        }
+
+        const terminalReason = recorded
+          ? sanitizeFailureReason(recorded.reason, reason)
+          : reason;
+        if (!recorded) {
+          await tx.insert(webhookDeliveries).values({
+            id: newId("webhookDelivery"),
+            orgId,
+            outboxEventId: id,
+            eventType,
+            url: configuredUrl ? webhookUrlDescriptor(configuredUrl) : null,
+            attempt,
+            outcome: configuredUrl ? "failed" : "skipped",
+            retryable: configuredUrl ? false : null,
+            reason: terminalReason,
+          });
+          if (!configuredUrl) {
+            const [updated] = await tx.update(outboxEvents).set({
+              state: "published",
+              publishedAt: sql`clock_timestamp()`,
+              lastError: null,
+              workerId: null,
+              leaseExpiresAt: null,
+            }).where(and(
+              eq(outboxEvents.id, id),
+              eq(outboxEvents.state, "pending"),
+              eq(outboxEvents.claimGeneration, generation),
+            )).returning({ id: outboxEvents.id });
+            if (updated) skipped += 1;
+            continue;
+          }
+        }
+
+        const [updated] = await tx.update(outboxEvents).set({
+          state: "failed",
+          lastError: terminalReason,
+          workerId: null,
+          leaseExpiresAt: null,
+        }).where(and(
+          eq(outboxEvents.id, id),
+          eq(outboxEvents.state, "pending"),
+          eq(outboxEvents.claimGeneration, generation),
+        )).returning({ id: outboxEvents.id });
+        if (updated) deadLettered += 1;
+      }
+      return { deadLettered, skipped };
+    });
   }
 
-  private async claimBatch(workerId: string): Promise<OutboxRow[]> {
+  private async recoverExpiredLeases(): Promise<void> {
+    await this.database.db.transaction(async (tx) => {
+      const candidates = await tx.execute(sql`
+        SELECT o.id, o.org_id, o.event_type, o.attempts, o.claim_generation,
+               org.default_server_url
+        FROM outbox_events o
+        LEFT JOIN organizations org ON org.id = o.org_id
+        WHERE o.state = 'processing' AND o.lease_expires_at <= clock_timestamp()
+        ORDER BY o.lease_expires_at ASC, o.id ASC
+        LIMIT ${this.config.batchSize}
+        FOR UPDATE OF o SKIP LOCKED
+      `);
+      if (candidates.length === 0) return;
+      const authorityNow = await databaseAuthorityNow(tx);
+
+      for (const raw of candidates as unknown as Array<Record<string, unknown>>) {
+        const id = String(raw.id);
+        const orgId = String(raw.org_id);
+        const eventType = String(raw.event_type);
+        const attempt = Number(raw.attempts);
+        const generation = Number(raw.claim_generation);
+        const configuredUrl = typeof raw.default_server_url === "string" && raw.default_server_url.length > 0
+          ? raw.default_server_url
+          : undefined;
+
+        // Upgrade repair: the pre-fencing publisher wrote failed delivery history before it
+        // updated outbox state. A crash between those statements leaves a processing row whose
+        // definitive attempt is already recorded. Reuse that evidence instead of fabricating a
+        // second history row for the same attempt. Fresh fenced publishers cannot create this
+        // shape because state + history commit atomically.
+        const [recorded] = await tx.select().from(webhookDeliveries).where(and(
+          eq(webhookDeliveries.outboxEventId, id),
+          eq(webhookDeliveries.attempt, attempt),
+        )).orderBy(desc(webhookDeliveries.createdAt), desc(webhookDeliveries.id)).limit(1);
+        if (recorded) {
+          if (recorded.outcome === "delivered" || recorded.outcome === "skipped") {
+            await tx.update(outboxEvents).set({
+              state: "published",
+              publishedAt: recorded.createdAt,
+              lastError: null,
+              workerId: null,
+              leaseExpiresAt: null,
+            }).where(and(
+              eq(outboxEvents.id, id),
+              eq(outboxEvents.state, "processing"),
+              eq(outboxEvents.claimGeneration, generation),
+            ));
+            continue;
+          }
+
+          const recordedReason = sanitizeFailureReason(recorded.reason, "recorded webhook delivery failed");
+          const deadLetter = recorded.retryable === false || attempt >= this.config.maxAttempts;
+          await tx.update(outboxEvents).set(deadLetter ? {
+            state: "failed" as const,
+            lastError: recordedReason,
+            workerId: null,
+            leaseExpiresAt: null,
+          } : {
+            state: "pending" as const,
+            lastError: recordedReason,
+            availableAt: new Date(authorityNow.getTime() + computeBackoffMs(attempt)),
+            workerId: null,
+            leaseExpiresAt: null,
+          }).where(and(
+            eq(outboxEvents.id, id),
+            eq(outboxEvents.state, "processing"),
+            eq(outboxEvents.claimGeneration, generation),
+          ));
+          continue;
+        }
+
+        const reason = "worker lease expired before delivery completion; external outcome is unknown";
+        await tx.insert(webhookDeliveries).values({
+          id: newId("webhookDelivery"),
+          orgId,
+          outboxEventId: id,
+          eventType,
+          url: configuredUrl ? webhookUrlDescriptor(configuredUrl) : null,
+          attempt,
+          outcome: configuredUrl ? "failed" : "skipped",
+          retryable: configuredUrl ? true : null,
+          reason: configuredUrl ? reason : "worker lease expired before no-destination processing completed",
+        });
+
+        if (!configuredUrl) {
+          await tx.update(outboxEvents).set({
+            state: "published",
+            publishedAt: authorityNow,
+            lastError: null,
+            workerId: null,
+            leaseExpiresAt: null,
+          }).where(and(
+            eq(outboxEvents.id, id),
+            eq(outboxEvents.state, "processing"),
+            eq(outboxEvents.claimGeneration, generation),
+          ));
+          continue;
+        }
+
+        if (attempt >= this.config.maxAttempts) {
+          await tx.update(outboxEvents).set({
+            state: "failed",
+            lastError: reason,
+            workerId: null,
+            leaseExpiresAt: null,
+          }).where(and(
+            eq(outboxEvents.id, id),
+            eq(outboxEvents.state, "processing"),
+            eq(outboxEvents.claimGeneration, generation),
+          ));
+        } else {
+          await tx.update(outboxEvents).set({
+            state: "pending",
+            lastError: reason,
+            availableAt: new Date(authorityNow.getTime() + computeBackoffMs(attempt)),
+            workerId: null,
+            leaseExpiresAt: null,
+          }).where(and(
+            eq(outboxEvents.id, id),
+            eq(outboxEvents.state, "processing"),
+            eq(outboxEvents.claimGeneration, generation),
+          ));
+        }
+      }
+    });
+  }
+
+  private async claimOne(workerId: string): Promise<OutboxRow | null> {
+    const leaseSeconds = this.config.leaseMs / 1000;
     const rows = await this.database.client`
       WITH claimed AS (
-        SELECT id FROM outbox_events
-        WHERE state = 'pending' AND available_at <= now()
+        SELECT id
+        FROM outbox_events
+        WHERE state = 'pending' AND available_at <= clock_timestamp() AND attempts < ${this.config.maxAttempts}
         ORDER BY available_at ASC, id ASC
-        LIMIT ${this.config.batchSize}
+        LIMIT 1
         FOR UPDATE SKIP LOCKED
       )
-      UPDATE outbox_events
-      SET state = 'processing', worker_id = ${workerId}, lease_expires_at = now() + make_interval(secs => ${this.config.leaseMs / 1000})
-      WHERE id IN (SELECT id FROM claimed)
-      RETURNING *
+      UPDATE outbox_events o
+      SET state = 'processing',
+          worker_id = ${workerId},
+          lease_expires_at = clock_timestamp() + make_interval(secs => ${leaseSeconds})
+      FROM claimed
+      WHERE o.id = claimed.id
+      RETURNING o.*
     ` as unknown as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
+    const row = rows[0];
+    return row ? this.deserializeOutboxRow(row) : null;
+  }
+
+  private deserializeOutboxRow(row: Record<string, unknown>): OutboxRow {
+    return {
       id: row.id as string,
       orgId: row.org_id as string,
       eventType: row.event_type as string,
@@ -114,114 +382,205 @@ export class OutboxPublisherService implements OnModuleDestroy {
       aggregateId: row.aggregate_id as string,
       payload: row.payload as Record<string, unknown>,
       state: row.state as OutboxRow["state"],
-      attempts: row.attempts as number,
+      attempts: Number(row.attempts),
+      claimGeneration: Number(row.claim_generation),
       availableAt: new Date(row.available_at as string),
       publishedAt: row.published_at ? new Date(row.published_at as string) : null,
       lastError: row.last_error as string | null,
       workerId: row.worker_id as string | null,
       leaseExpiresAt: row.lease_expires_at ? new Date(row.lease_expires_at as string) : null,
       createdAt: new Date(row.created_at as string),
-    }));
+    };
   }
 
-  private async deliverOne(row: OutboxRow): Promise<"delivered" | "retried" | "dead_lettered" | "skipped"> {
+  private async renewForDelivery(row: OutboxRow): Promise<Date | null> {
+    return this.database.db.transaction(async (tx) => {
+      const [locked] = await tx.select().from(outboxEvents).where(and(
+        eq(outboxEvents.id, row.id),
+        eq(outboxEvents.state, "processing"),
+        eq(outboxEvents.workerId, row.workerId!),
+        eq(outboxEvents.claimGeneration, row.claimGeneration),
+      )).limit(1).for("update");
+      if (!locked?.leaseExpiresAt) return null;
+      const authorityNow = await databaseAuthorityNow(tx);
+      if (locked.leaseExpiresAt <= authorityNow) return null;
+
+      const minimumCoverageMs = Math.max(this.config.leaseMs, this.config.deliveryTimeoutMs + STALE_SAFETY_MS);
+      const desired = new Date(authorityNow.getTime() + minimumCoverageMs);
+      if (desired > locked.leaseExpiresAt) {
+        await tx.update(outboxEvents).set({ leaseExpiresAt: desired }).where(and(
+          eq(outboxEvents.id, row.id),
+          eq(outboxEvents.state, "processing"),
+          eq(outboxEvents.workerId, row.workerId!),
+          eq(outboxEvents.claimGeneration, row.claimGeneration),
+        ));
+      }
+      return authorityNow;
+    });
+  }
+
+  private async deliverOne(row: OutboxRow): Promise<DeliveryOutcome> {
     const [org] = await this.database.db.select().from(organizations).where(eq(organizations.id, row.orgId)).limit(1);
-    if (!org || !org.defaultServerUrl) {
-      // Nothing configured to deliver to. Not a failure -- this event was validly processed.
-      await this.database.db.update(outboxEvents).set({
-        state: "published", publishedAt: new Date(), workerId: null, leaseExpiresAt: null,
-      }).where(eq(outboxEvents.id, row.id));
-      await this.database.db.insert(webhookDeliveries).values({
-        id: newId("webhookDelivery"), orgId: row.orgId, outboxEventId: row.id, eventType: row.eventType,
-        attempt: row.attempts + 1, outcome: "skipped", reason: "no default_server_url configured for this organization",
-      });
-      return "skipped";
+    if (!org) return "stale";
+
+    if (!org.defaultServerUrl) {
+      return this.finalizeSkipped(row);
     }
 
     const secret = await this.getOrCreateSigningSecret(org.id);
-    const body = JSON.stringify({ id: row.id, type: row.eventType, aggregateType: row.aggregateType, aggregateId: row.aggregateId, payload: row.payload, createdAt: row.createdAt.toISOString() });
-    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const authorityNow = await this.renewForDelivery(row);
+    if (!authorityNow) return "stale";
+
+    const body = JSON.stringify({
+      id: row.id,
+      type: row.eventType,
+      aggregateType: row.aggregateType,
+      aggregateId: row.aggregateId,
+      payload: row.payload,
+      createdAt: row.createdAt.toISOString(),
+    });
+    const timestamp = Math.floor(authorityNow.getTime() / 1000).toString();
     const signature = createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex");
 
-    const result = await this.sender.send({
-      url: org.defaultServerUrl,
-      body,
-      headers: {
-        "content-type": "application/json",
-        "x-acalys-event-id": row.id,
-        "x-acalys-timestamp": timestamp,
-        "x-acalys-signature": `t=${timestamp},v1=${signature}`,
-      },
-      timeoutMs: this.config.deliveryTimeoutMs,
-    });
-
-    const attemptNumber = row.attempts + 1;
+    let result: WebhookDeliveryResult;
+    try {
+      result = await this.sender.send({
+        url: org.defaultServerUrl,
+        body,
+        headers: {
+          "content-type": "application/json",
+          "x-acalys-event-id": row.id,
+          "x-acalys-timestamp": timestamp,
+          "x-acalys-signature": `t=${timestamp},v1=${signature}`,
+        },
+        timeoutMs: this.config.deliveryTimeoutMs,
+      });
+    } catch (error) {
+      // A thrown transport exception may occur after the peer received bytes. Treat it as
+      // retryable/ambiguous without persisting the raw exception text.
+      return this.finalizeFailure(
+        row,
+        org.defaultServerUrl,
+        true,
+        `webhook transport returned no definitive result (${error instanceof Error ? error.name : typeof error})`,
+      );
+    }
 
     if (result.outcome === "delivered") {
-      await this.database.db.update(outboxEvents).set({
-        state: "published", publishedAt: new Date(), lastError: null, workerId: null, leaseExpiresAt: null,
-      }).where(eq(outboxEvents.id, row.id));
-      await this.database.db.insert(webhookDeliveries).values({
+      return this.finalizeDelivered(row, org.defaultServerUrl, result.statusCode);
+    }
+    return this.finalizeFailure(row, org.defaultServerUrl, result.retryable, result.reason);
+  }
+
+  private async finalizeSkipped(row: OutboxRow): Promise<DeliveryOutcome> {
+    return this.database.db.transaction(async (tx) => {
+      const authorityNow = await databaseAuthorityNow(tx);
+      const [updated] = await tx.update(outboxEvents).set({
+        state: "published",
+        publishedAt: authorityNow,
+        lastError: null,
+        workerId: null,
+        leaseExpiresAt: null,
+      }).where(this.ownershipWhere(row)).returning({ id: outboxEvents.id });
+      if (!updated) return "stale";
+
+      await tx.insert(webhookDeliveries).values({
         id: newId("webhookDelivery"), orgId: row.orgId, outboxEventId: row.id, eventType: row.eventType,
-        url: org.defaultServerUrl, attempt: attemptNumber, outcome: "delivered", statusCode: result.statusCode,
+        attempt: row.attempts, outcome: "skipped", reason: "no default_server_url configured for this organization",
+      });
+      return "skipped";
+    });
+  }
+
+  private async finalizeDelivered(row: OutboxRow, url: string, statusCode: number): Promise<DeliveryOutcome> {
+    return this.database.db.transaction(async (tx) => {
+      const authorityNow = await databaseAuthorityNow(tx);
+      const [updated] = await tx.update(outboxEvents).set({
+        state: "published",
+        publishedAt: authorityNow,
+        lastError: null,
+        workerId: null,
+        leaseExpiresAt: null,
+      }).where(this.ownershipWhere(row)).returning({ id: outboxEvents.id });
+
+      if (!updated) return "stale";
+      await tx.insert(webhookDeliveries).values({
+        id: newId("webhookDelivery"), orgId: row.orgId, outboxEventId: row.id, eventType: row.eventType,
+        url: webhookUrlDescriptor(url), attempt: row.attempts, outcome: "delivered", statusCode,
       });
       return "delivered";
-    }
-
-    const errorMessage = result.reason.slice(0, 1000);
-    await this.database.db.insert(webhookDeliveries).values({
-      id: newId("webhookDelivery"), orgId: row.orgId, outboxEventId: row.id, eventType: row.eventType,
-      url: org.defaultServerUrl, attempt: attemptNumber, outcome: "failed", retryable: result.retryable, reason: errorMessage,
     });
+  }
 
-    if (!result.retryable || attemptNumber >= this.config.maxAttempts) {
-      await this.database.db.update(outboxEvents).set({
-        state: "failed", attempts: attemptNumber, lastError: errorMessage, workerId: null, leaseExpiresAt: null,
-      }).where(eq(outboxEvents.id, row.id));
-      return "dead_lettered";
-    }
+  private async finalizeFailure(row: OutboxRow, url: string | undefined, retryable: boolean, rawReason: unknown): Promise<DeliveryOutcome> {
+    const reason = sanitizeFailureReason(rawReason);
+    return this.database.db.transaction(async (tx) => {
+      const authorityNow = await databaseAuthorityNow(tx);
+      const deadLetter = !retryable || row.attempts >= this.config.maxAttempts;
+      const [updated] = await tx.update(outboxEvents).set(deadLetter ? {
+        state: "failed" as const,
+        lastError: reason,
+        workerId: null,
+        leaseExpiresAt: null,
+      } : {
+        state: "pending" as const,
+        lastError: reason,
+        availableAt: new Date(authorityNow.getTime() + computeBackoffMs(row.attempts)),
+        workerId: null,
+        leaseExpiresAt: null,
+      }).where(this.ownershipWhere(row)).returning({ id: outboxEvents.id });
+      if (!updated) return "stale";
 
-    const nextAvailableAt = new Date(Date.now() + computeBackoffMs(attemptNumber));
-    await this.database.db.update(outboxEvents).set({
-      state: "pending", attempts: attemptNumber, lastError: errorMessage, availableAt: nextAvailableAt, workerId: null, leaseExpiresAt: null,
-    }).where(eq(outboxEvents.id, row.id));
-    return "retried";
+      await tx.insert(webhookDeliveries).values({
+        id: newId("webhookDelivery"), orgId: row.orgId, outboxEventId: row.id, eventType: row.eventType,
+        url: url ? webhookUrlDescriptor(url) : null,
+        attempt: row.attempts,
+        outcome: url ? "failed" : "skipped",
+        retryable: url ? retryable : null,
+        reason,
+      });
+      return deadLetter ? "dead_lettered" : "retried";
+    });
+  }
+
+  private ownershipWhere(row: OutboxRow) {
+    return and(
+      eq(outboxEvents.id, row.id),
+      eq(outboxEvents.state, "processing"),
+      eq(outboxEvents.workerId, row.workerId!),
+      eq(outboxEvents.claimGeneration, row.claimGeneration),
+      sql`${outboxEvents.leaseExpiresAt} > clock_timestamp()`,
+    );
   }
 
   private async getOrCreateSigningSecret(orgId: string): Promise<string> {
-    const [org] = await this.database.db.select().from(organizations).where(eq(organizations.id, orgId)).limit(1);
-    if (!org) throw new Error("organization not found");
-    if (org.webhookSigningSecretCiphertext && org.webhookSigningSecretIv && org.webhookSigningSecretTag && org.webhookSigningSecretKeyVersion) {
-      return this.encryption.decrypt({
-        ciphertext: org.webhookSigningSecretCiphertext,
-        iv: org.webhookSigningSecretIv,
-        tag: org.webhookSigningSecretTag,
-        keyVersion: org.webhookSigningSecretKeyVersion,
-      }, organizationSigningSecretAad(orgId));
-    }
+    return this.database.db.transaction(async (tx) => {
+      const [org] = await tx.select().from(organizations).where(eq(organizations.id, orgId)).limit(1).for("update");
+      if (!org) throw new Error("organization not found");
+      if (org.webhookSigningSecretCiphertext && org.webhookSigningSecretIv && org.webhookSigningSecretTag && org.webhookSigningSecretKeyVersion) {
+        return this.encryption.decrypt({
+          ciphertext: org.webhookSigningSecretCiphertext,
+          iv: org.webhookSigningSecretIv,
+          tag: org.webhookSigningSecretTag,
+          keyVersion: org.webhookSigningSecretKeyVersion,
+        }, organizationSigningSecretAad(orgId));
+      }
 
-    const plaintext = randomBytes(32).toString("base64url");
-    const encrypted = this.encryption.encrypt(plaintext, organizationSigningSecretAad(orgId));
-    await this.database.db.update(organizations).set({
-      webhookSigningSecretCiphertext: encrypted.ciphertext,
-      webhookSigningSecretIv: encrypted.iv,
-      webhookSigningSecretTag: encrypted.tag,
-      webhookSigningSecretKeyVersion: encrypted.keyVersion,
-    }).where(and(eq(organizations.id, orgId), isNull(organizations.webhookSigningSecretCiphertext)));
+      const plaintext = randomBytes(32).toString("base64url");
+      const encrypted = this.encryption.encrypt(plaintext, organizationSigningSecretAad(orgId));
+      await tx.update(organizations).set({
+        webhookSigningSecretCiphertext: encrypted.ciphertext,
+        webhookSigningSecretIv: encrypted.iv,
+        webhookSigningSecretTag: encrypted.tag,
+        webhookSigningSecretKeyVersion: encrypted.keyVersion,
+      }).where(and(eq(organizations.id, orgId), isNull(organizations.webhookSigningSecretCiphertext)));
+      return plaintext;
+    });
+  }
 
-    // Re-read rather than trust the locally generated plaintext: a concurrent caller's guarded
-    // UPDATE may have won the race and persisted a different secret. Only the persisted value is
-    // ever correct to sign with -- returning an unpersisted one would sign with a secret a
-    // receiver can never verify against.
-    const [refreshed] = await this.database.db.select().from(organizations).where(eq(organizations.id, orgId)).limit(1);
-    if (!refreshed?.webhookSigningSecretCiphertext || !refreshed.webhookSigningSecretIv || !refreshed.webhookSigningSecretTag || !refreshed.webhookSigningSecretKeyVersion) {
-      throw new Error("organization webhook signing secret was not persisted");
-    }
-    return this.encryption.decrypt({
-      ciphertext: refreshed.webhookSigningSecretCiphertext,
-      iv: refreshed.webhookSigningSecretIv,
-      tag: refreshed.webhookSigningSecretTag,
-      keyVersion: refreshed.webhookSigningSecretKeyVersion,
-    }, organizationSigningSecretAad(orgId));
+  private validateWorkerId(value: string): string {
+    const workerId = typeof value === "string" ? value.trim() : "";
+    if (!WORKER_ID_PATTERN.test(workerId)) throw new Error("outbox workerId is invalid");
+    return workerId;
   }
 }

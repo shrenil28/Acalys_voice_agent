@@ -886,7 +886,8 @@ export class ToolVersionService {
       .map((destination) => destination.assistantId))];
     if (!ids.length) return;
     const rows = await tx.select({ id: assistants.id }).from(assistants)
-      .where(and(eq(assistants.orgId, orgId), isNull(assistants.deletedAt), inArray(assistants.id, ids)));
+      .where(and(eq(assistants.orgId, orgId), isNull(assistants.deletedAt), inArray(assistants.id, ids)))
+      .for("share");
     if (rows.length === ids.length) return;
     if (historical) {
       throw Errors.conflict("TOOL_VERSION_DEPENDENCY_MISSING", "This historical tool version references an assistant that is no longer active.", { dependency: "assistant" });

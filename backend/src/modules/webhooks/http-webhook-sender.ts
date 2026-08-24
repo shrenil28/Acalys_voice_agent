@@ -17,9 +17,18 @@ export class HttpWebhookSender implements WebhookSender {
 
     return new Promise((resolve) => {
       const body = Buffer.from(input.body, "utf8");
+      let settled = false;
+      let deadline: NodeJS.Timeout | undefined;
+      const finish = (result: WebhookDeliveryResult) => {
+        if (settled) return;
+        settled = true;
+        if (deadline) clearTimeout(deadline);
+        resolve(result);
+      };
+
       const req = httpsRequest({
-        hostname: url.hostname,
-        port: 443,
+        hostname: resolved.hostname,
+        port: url.port ? Number(url.port) : 443,
         path: `${url.pathname}${url.search}`,
         method: "POST",
         // Pin the actual TCP connection to the address validated above. A fresh DNS lookup here
@@ -31,17 +40,24 @@ export class HttpWebhookSender implements WebhookSender {
         res.resume();
         const status = res.statusCode ?? 0;
         if (status >= 200 && status < 300) {
-          resolve({ outcome: "delivered", statusCode: status });
+          finish({ outcome: "delivered", statusCode: status });
         } else if (status >= 300 && status < 400) {
-          resolve({ outcome: "failed", retryable: false, reason: `redirect response ${status} is not followed` });
+          finish({ outcome: "failed", retryable: false, reason: `redirect response ${status} is not followed` });
         } else if (status >= 500 || status === 429) {
-          resolve({ outcome: "failed", retryable: true, reason: `endpoint responded ${status}` });
+          finish({ outcome: "failed", retryable: true, reason: `endpoint responded ${status}` });
         } else {
-          resolve({ outcome: "failed", retryable: false, reason: `endpoint responded ${status}` });
+          finish({ outcome: "failed", retryable: false, reason: `endpoint responded ${status}` });
         }
       });
+      // Node's request timeout is an inactivity timeout, not a hard wall-clock deadline. A peer
+      // can otherwise keep a connection alive long enough to outlive the ownership lease.
+      deadline = setTimeout(() => req.destroy(new Error("webhook delivery deadline exceeded")), input.timeoutMs);
       req.on("timeout", () => req.destroy(new Error("webhook delivery timed out")));
-      req.on("error", (error) => resolve({ outcome: "failed", retryable: true, reason: error.message }));
+      req.on("error", (error) => finish({
+        outcome: "failed",
+        retryable: true,
+        reason: `transport error (${error.name || "Error"})`,
+      }));
       req.write(body);
       req.end();
     });

@@ -96,6 +96,16 @@ describe.sequential("dashboard authentication sessions", () => {
     expect(setCookie).not.toContain("Secure");
   });
 
+  it("accepts the newly issued session when PostgreSQL returns authority time as a computed value", async () => {
+    const response = await app.getHttpAdapter().getInstance().inject({
+      method: "GET",
+      url: "/dashboard/v1/auth/session",
+      headers: { cookie },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(json<SessionInfo>(response).session.id).toMatch(/^sess_/);
+  });
+
   it("normalizes email identity and keeps invalid-login responses generic", async () => {
     const duplicate = await app.getHttpAdapter().getInstance().inject({
       method: "POST",
@@ -476,6 +486,7 @@ describe.sequential("dashboard authentication sessions", () => {
     expect(retentionSessionId).not.toBe("");
     const now = Date.now();
     const recentSessionId = newId("session");
+    const oldSessionId = newId("session");
     await database.db.insert(sessions).values({
       id: recentSessionId,
       tokenHash: sha256("recent-revoked-retention-token"),
@@ -490,18 +501,22 @@ describe.sequential("dashboard authentication sessions", () => {
       updatedAt: new Date(now - 1 * 86_400_000),
     });
 
-    await database.db.update(sessions)
-      .set({
-        createdAt: new Date(now - 110 * 86_400_000),
-        lastSeenAt: new Date(now - 105 * 86_400_000),
-        expiresAt: new Date(now - 100 * 86_400_000),
-        revokedAt: new Date(now - 95 * 86_400_000),
-        updatedAt: new Date(now - 95 * 86_400_000),
-      })
-      .where(eq(sessions.id, retentionSessionId));
+    await database.db.insert(sessions).values({
+      id: oldSessionId,
+      tokenHash: sha256("old-revoked-retention-token"),
+      userId,
+      orgId: primaryOrgId,
+      state: "revoked",
+      revokedReason: "logout",
+      createdAt: new Date(now - 110 * 86_400_000),
+      lastSeenAt: new Date(now - 105 * 86_400_000),
+      expiresAt: new Date(now - 100 * 86_400_000),
+      revokedAt: new Date(now - 95 * 86_400_000),
+      updatedAt: new Date(now - 95 * 86_400_000),
+    });
 
     expect(await authService.purgeRevokedSessions()).toBeGreaterThanOrEqual(1);
-    const oldRemaining = await database.db.select({ id: sessions.id }).from(sessions).where(eq(sessions.id, retentionSessionId));
+    const oldRemaining = await database.db.select({ id: sessions.id }).from(sessions).where(eq(sessions.id, oldSessionId));
     const recentRemaining = await database.db.select({ id: sessions.id }).from(sessions).where(eq(sessions.id, recentSessionId));
     expect(oldRemaining).toHaveLength(0);
     expect(recentRemaining).toHaveLength(1);
@@ -529,19 +544,21 @@ describe.sequential("dashboard authentication sessions", () => {
   });
 
   it("absolute expiry fails closed independently of recent activity", async () => {
-    const current = await app.getHttpAdapter().getInstance().inject({
-      method: "GET", url: "/dashboard/v1/auth/session", headers: { cookie },
-    });
-    const sessionId = json<SessionInfo>(current).session.id;
+    const sessionId = newId("session");
+    const token = "absolute-expired-session-token";
     const now = Date.now();
-    await database.db.update(sessions)
-      .set({
-        createdAt: new Date(now - 10_800_000),
-        expiresAt: new Date(now - 3_600_000),
-        lastSeenAt: new Date(now - 5_400_000),
-        updatedAt: new Date(),
-      })
-      .where(eq(sessions.id, sessionId));
+    await database.db.insert(sessions).values({
+      id: sessionId,
+      tokenHash: sha256(token),
+      userId,
+      orgId: primaryOrgId,
+      state: "active",
+      createdAt: new Date(now - 10_800_000),
+      expiresAt: new Date(now - 3_600_000),
+      lastSeenAt: new Date(now - 5_400_000),
+      updatedAt: new Date(),
+    });
+    cookie = `acalys_session=${token}`;
 
     const expired = await app.getHttpAdapter().getInstance().inject({
       method: "GET", url: "/dashboard/v1/auth/session", headers: { cookie },
@@ -556,18 +573,21 @@ describe.sequential("dashboard authentication sessions", () => {
   });
 
   it("idle-expired sessions fail closed, are revoked durably, and do not mutate the browser cookie", async () => {
-    const current = await app.getHttpAdapter().getInstance().inject({
-      method: "GET", url: "/dashboard/v1/auth/session", headers: { cookie },
-    });
-    const sessionId = json<SessionInfo>(current).session.id;
+    const sessionId = newId("session");
+    const token = "idle-expired-session-token";
     const now = Date.now();
-    await database.db.update(sessions)
-      .set({
-        createdAt: new Date(now - 7_200_000),
-        lastSeenAt: new Date(now - 3_600_000),
-        updatedAt: new Date(),
-      })
-      .where(eq(sessions.id, sessionId));
+    await database.db.insert(sessions).values({
+      id: sessionId,
+      tokenHash: sha256(token),
+      userId,
+      orgId: primaryOrgId,
+      state: "active",
+      createdAt: new Date(now - 7_200_000),
+      expiresAt: new Date(now + 3_600_000),
+      lastSeenAt: new Date(now - 3_600_000),
+      updatedAt: new Date(),
+    });
+    cookie = `acalys_session=${token}`;
 
     const expired = await app.getHttpAdapter().getInstance().inject({
       method: "GET", url: "/dashboard/v1/auth/session", headers: { cookie },

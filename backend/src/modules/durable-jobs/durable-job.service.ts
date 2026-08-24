@@ -1,10 +1,13 @@
 import { Injectable } from "@nestjs/common";
 import { and, asc, eq, sql } from "drizzle-orm";
+import { databaseAuthorityNow } from "../../common/db/authority-time.js";
 import { Database } from "../../common/db/database.js";
+import { isPostgresConstraint } from "../../common/db/postgres-error.js";
 import { durableJobs } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { constantTimeEqual, randomToken, sha256Hex } from "../../common/security/hashing.js";
 import { newId } from "../../common/security/ids.js";
+import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js";
 
 const DEFAULT_LEASE_MS = 30_000;
 const MIN_LEASE_MS = 1_000;
@@ -54,7 +57,7 @@ export class DurableJobService {
     const id = newId("durableJob");
     await this.database.db.insert(durableJobs).values({
       id, orgId, kind, payload, maxAttempts,
-      nextEligibleAt: options.availableAt ?? new Date(),
+      ...(options.availableAt ? { nextEligibleAt: options.availableAt } : {}),
     });
     return { jobId: id };
   }
@@ -70,6 +73,7 @@ export class DurableJobService {
         CROSS JOIN authority
         WHERE (${kind}::text IS NULL OR kind = ${kind})
           AND state IN ('pending', 'retry_wait')
+          AND attempts < max_attempts
           AND next_eligible_at <= authority.now
         ORDER BY next_eligible_at ASC, id ASC
         FOR UPDATE SKIP LOCKED
@@ -81,7 +85,7 @@ export class DurableJobService {
       const [job] = await tx.select().from(durableJobs).where(eq(durableJobs.id, locked.id)).limit(1);
       if (!job) return null;
 
-      const authorityNow = await this.databaseAuthorityNowTx(tx);
+      const authorityNow = await databaseAuthorityNow(tx);
       const leaseToken = randomToken(32);
       const leaseTokenHash = sha256Hex(leaseToken);
       const leaseExpiresAt = new Date(authorityNow.getTime() + leaseMs);
@@ -159,7 +163,7 @@ export class DurableJobService {
       const [job] = await tx.select().from(durableJobs).where(and(eq(durableJobs.orgId, orgId), eq(durableJobs.id, jobId))).limit(1).for("update");
       if (!job) throw Errors.notFound("durable_job");
       if (job.state === "succeeded" || job.state === "dead_letter" || job.state === "cancelled") return;
-      const authorityNow = await this.databaseAuthorityNowTx(tx);
+      const authorityNow = await databaseAuthorityNow(tx);
       await tx.update(durableJobs).set({
         state: "cancelled", workerId: null, leaseTokenHash: null, leaseExpiresAt: null,
         completedAt: authorityNow, updatedAt: authorityNow,
@@ -169,19 +173,21 @@ export class DurableJobService {
 
   async recoverExpired(options: { limit?: number } = {}): Promise<{ recovered: number; deadLettered: number }> {
     const limit = Math.max(1, Math.min(1000, options.limit ?? 100));
-    const rows = await this.database.db.select({ id: durableJobs.id }).from(durableJobs)
-      .where(and(eq(durableJobs.state, "leased"), sql`${durableJobs.leaseExpiresAt} <= clock_timestamp()`))
-      .orderBy(asc(durableJobs.leaseExpiresAt), asc(durableJobs.id)).limit(limit)
-      .for("update", { skipLocked: true });
+    return this.database.db.transaction(async (tx) => {
+      // SKIP LOCKED only distributes work while the row locks remain owned by this same
+      // transaction. Selecting outside the repairing transaction would release the locks
+      // immediately and make the work-distribution guarantee illusory.
+      const rows = await tx.select().from(durableJobs)
+        .where(and(eq(durableJobs.state, "leased"), sql`${durableJobs.leaseExpiresAt} <= clock_timestamp()`))
+        .orderBy(asc(durableJobs.leaseExpiresAt), asc(durableJobs.id)).limit(limit)
+        .for("update", { skipLocked: true });
 
-    let recovered = 0;
-    let deadLettered = 0;
-    for (const candidate of rows) {
-      const outcome = await this.database.db.transaction(async (tx) => {
-        const [job] = await tx.select().from(durableJobs).where(eq(durableJobs.id, candidate.id)).limit(1).for("update");
-        if (!job || job.state !== "leased" || !job.leaseExpiresAt) return "ignored" as const;
-        const authorityNow = await this.databaseAuthorityNowTx(tx);
-        if (job.leaseExpiresAt > authorityNow) return "ignored" as const;
+      let recovered = 0;
+      let deadLettered = 0;
+      for (const job of rows) {
+        if (job.state !== "leased" || !job.leaseExpiresAt) continue;
+        const authorityNow = await databaseAuthorityNow(tx);
+        if (job.leaseExpiresAt > authorityNow) continue;
 
         const code = "worker_lease_expired";
         const message = "Worker lease expired before the durable job was cleanly reported.";
@@ -191,19 +197,18 @@ export class DurableJobService {
             workerId: null, leaseTokenHash: null, leaseExpiresAt: null,
             completedAt: authorityNow, updatedAt: authorityNow,
           }).where(eq(durableJobs.id, job.id));
-          return "dead_letter" as const;
+          deadLettered += 1;
+          continue;
         }
         const nextEligibleAt = new Date(authorityNow.getTime() + computeDurableJobBackoffMs(job.attempts));
         await tx.update(durableJobs).set({
           state: "retry_wait", nextEligibleAt, lastErrorCode: code, lastErrorMessage: message,
           workerId: null, leaseTokenHash: null, leaseExpiresAt: null, updatedAt: authorityNow,
         }).where(eq(durableJobs.id, job.id));
-        return "recovered" as const;
-      });
-      if (outcome === "recovered") recovered += 1;
-      if (outcome === "dead_letter") deadLettered += 1;
-    }
-    return { recovered, deadLettered };
+        recovered += 1;
+      }
+      return { recovered, deadLettered };
+    });
   }
 
   private async lockOwnershipTx(tx: any, orgId: string, jobId: string, leaseTokenRaw: string): Promise<{ job: DurableJobRow; authorityNow: Date }> {
@@ -213,7 +218,7 @@ export class DurableJobService {
     if (job.state !== "leased" || !job.leaseTokenHash || !job.leaseExpiresAt) {
       throw new ApiError(409, "DURABLE_JOB_LEASE_STALE", "The durable job lease is no longer current.");
     }
-    const authorityNow = await this.databaseAuthorityNowTx(tx);
+    const authorityNow = await databaseAuthorityNow(tx);
     if (job.leaseExpiresAt <= authorityNow) {
       throw new ApiError(409, "DURABLE_JOB_LEASE_EXPIRED", "The durable job lease has expired.");
     }
@@ -222,15 +227,6 @@ export class DurableJobService {
       throw new ApiError(409, "DURABLE_JOB_LEASE_NOT_OWNED", "The supplied lease token does not own this durable job.");
     }
     return { job, authorityNow };
-  }
-
-  private async databaseAuthorityNowTx(tx: any): Promise<Date> {
-    const clockRows = await tx.execute(sql`SELECT clock_timestamp() AS authority_now`);
-    const clockRow = (clockRows.rows?.[0] ?? clockRows[0]) as { authority_now?: Date | string } | undefined;
-    if (!clockRow?.authority_now) throw new Error("PostgreSQL did not return durable job authority time.");
-    const authorityNow = clockRow.authority_now instanceof Date ? clockRow.authority_now : new Date(clockRow.authority_now);
-    if (!Number.isFinite(authorityNow.getTime())) throw new Error("PostgreSQL returned an invalid durable job authority time.");
-    return authorityNow;
   }
 
   private validateWorkerId(value: string): string {
@@ -256,18 +252,11 @@ export class DurableJobService {
   }
 }
 
-function isPostgresConstraint(error: unknown, code: string, constraints: readonly string[]): boolean {
-  if (typeof error !== "object" || error === null) return false;
-  const target = "cause" in error && (error as any).cause ? (error as any).cause : error;
-  return target.code === code && constraints.includes(target.constraint_name);
-}
-
 function sanitizeCode(input: unknown): string {
   const normalized = String(input ?? "job_failure").trim().replace(/[^A-Za-z0-9._:-]+/g, "_").slice(0, 128);
   return normalized || "job_failure";
 }
 
 function sanitizeMessage(input: unknown): string {
-  const raw = input instanceof Error ? input.message : String(input ?? "job failed");
-  return raw.replace(/[\r\n\0]+/g, " ").slice(0, 1000);
+  return sanitizeDiagnosticMessage(input, { fallback: "job failed", limit: 1000 });
 }

@@ -181,6 +181,7 @@ describe.sequential("auth + assistants production vertical slice", () => {
       payload: { name: "Restricted", scopes: ["assistant:read", "assistant:write"], allowedOrigins: [], allowedAssistants: [allowed.id] },
     });
     expect(keyResponse.statusCode).toBe(201);
+    expect(keyResponse.headers["cache-control"]).toContain("no-store");
     const key = json<any>(keyResponse);
     expect(key.token).toMatch(/^ak_live_/);
 
@@ -196,6 +197,42 @@ describe.sequential("auth + assistants production vertical slice", () => {
 
     const restrictedCreate = await app.getHttpAdapter().getInstance().inject({ method: "POST", url: "/assistant", headers: { authorization: `Bearer ${key.token}` }, payload: { name: "Outside allowlist" } });
     expect(restrictedCreate.statusCode).toBe(403);
+  });
+
+  it("enforces configured API-key origins fail-closed and stores canonical browser origins", async () => {
+    const login = await app.getHttpAdapter().getInstance().inject({ method: "POST", url: "/dashboard/v1/auth/login", payload: { email: "owner-a@example.com", password: "correct-horse-battery-staple" } });
+    const cookie = sessionCookie(login.headers["set-cookie"]);
+
+    const created = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: "/dashboard/v1/api-keys", headers: { cookie },
+      payload: { name: "Origin Restricted", scopes: ["assistant:read"], allowedOrigins: ["https://Example.COM:443"], allowedAssistants: [] },
+    });
+    expect(created.statusCode).toBe(201);
+    const key = json<any>(created);
+    expect(key.allowedOrigins).toEqual(["https://example.com"]);
+
+    const matching = await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: "/assistant", headers: { authorization: `Bearer ${key.token}`, origin: "https://example.com" },
+    });
+    expect(matching.statusCode).toBe(200);
+
+    const missing = await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: "/assistant", headers: { authorization: `Bearer ${key.token}` },
+    });
+    expect(missing.statusCode).toBe(403);
+    expect(json<any>(missing).error.code).toBe("ORIGIN_NOT_ALLOWED");
+
+    const wrong = await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: "/assistant", headers: { authorization: `Bearer ${key.token}`, origin: "https://attacker.example" },
+    });
+    expect(wrong.statusCode).toBe(403);
+    expect(json<any>(wrong).error.code).toBe("ORIGIN_NOT_ALLOWED");
+
+    const malformed = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: "/dashboard/v1/api-keys", headers: { cookie },
+      payload: { name: "Malformed Origin", scopes: ["assistant:read"], allowedOrigins: ["https://example.com/path"], allowedAssistants: [] },
+    });
+    expect(malformed.statusCode).toBe(422);
   });
 
   it("rejects nonsensical self-reorder targets without mutating the assistant", async () => {

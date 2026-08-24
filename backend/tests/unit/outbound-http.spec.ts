@@ -34,9 +34,18 @@ describe("outbound HTTP store/publish-time safety", () => {
     "https://[::1]/x",
     "https://[fc00::1]/x",
     "https://[fe80::1]/x",
+    "https://[2001:2::1]/x",
+    "https://[2001:20::1]/x",
+    "https://[2001:1ff::1]/x",
     "https://[2001:db8::1]/x",
+    "https://[3fff::1]/x",
+    "https://example.com:0/x",
   ])("rejects non-public or structurally unsafe URL %s", (url) => {
     expect(isPublicHttpsUrl(url)).toBe(false);
+  });
+
+  it("accepts ordinary globally-routable IPv6 literals", () => {
+    expect(isPublicHttpsUrl("https://[2606:4700:4700::1111]/dns-query")).toBe(true);
   });
 
   it("rejects special literal hosts independently of URL parsing", () => {
@@ -75,5 +84,13 @@ describe("resolvePublicHttpsAddresses", () => {
     spy.mockResolvedValue([{ address: "93.184.216.34", family: 4 }] as any);
     const resolved = await resolvePublicHttpsAddresses("https://internal.example.com/webhook");
     expect(resolved.records).toEqual([{ address: "93.184.216.34", family: 4 }]);
+    expect(spy).toHaveBeenLastCalledWith("internal.example.com", { all: true, verbatim: true });
+  });
+
+  it("passes a bracket-free IPv6 hostname to DNS resolution", async () => {
+    const spy = vi.spyOn(dns.promises, "lookup").mockResolvedValue([{ address: "2606:4700:4700::1111", family: 6 }] as any);
+    const resolved = await resolvePublicHttpsAddresses("https://[2606:4700:4700::1111]/hook");
+    expect(resolved.hostname).toBe("2606:4700:4700::1111");
+    expect(spy).toHaveBeenCalledWith("2606:4700:4700::1111", { all: true, verbatim: true });
   });
 });
