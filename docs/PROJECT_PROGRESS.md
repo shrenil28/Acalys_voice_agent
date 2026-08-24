@@ -11,13 +11,21 @@ The existing Acalys frontend is a product/UI specification and its visual identi
 - Canonical repository: `shrenil28/Acalys_voice_agent`
 - Canonical branch: `main` (the repository intentionally maintains one branch)
 - Fresh root checkpoint: `704f7d5596196ae56a48af77dbd6fa302d7078d6`
-- Last accepted checkpoint: **Phase 1B.2.2 — dispatch ACK-versus-failure boundary authority** at `8a5453ea6b0a06b6af7166d087cc96bf3302f79b`
-- Canonical acceptance: GitHub Actions run `32653775519` passed every job on that exact `main` SHA
-- Current micro-slice: **Phase 2 — org webhook settings API + delivery log (locally complete, canonical CI pending)**
+- Last accepted checkpoint: **Current-scope production hardening** (auth/API-keys/idempotency/outbox-webhooks/durable-jobs DB-owned invariants + SSRF/redaction/info-disclosure fixes) at `41fd76e25b36efc96eb5bc750c00e66a7f3ffc92`
+- Canonical acceptance: GitHub Actions run `32775337320` passed every job (`backend`, `frontend`, `playwright-e2e`, `production-boot-gateway-smoke`, `repository-hygiene`, `containers`) on that exact `main` SHA
+- This checkpoint also retroactively closes canonical CI acceptance for Phase 1B.2.2A/1B.2.2B and Phase 2 (outbox publisher, durable job engine, webhook settings+delivery-log), which were carried as "locally complete, canonical CI pending" through several prior entries — all of that code rode along unchanged to this green run.
+- Current micro-slice: **none in progress** — this checkpoint closed out the pending-CI backlog; next slice not yet started.
 
 ## Immediate next action
 
-Phase 1B.2.2A, Phase 1B.2.2B, and the Phase 2 outbox publisher / durable job engine / webhook settings+delivery-log are all locally implemented and verified. Next: open a PR, obtain canonical GitHub Actions acceptance, then continue Phase 2 (per-Assistant/Phone-Number webhook overrides, event-type subscriptions, delivery replay) or move toward Phase 3 (credentials/provider resources), ahead of any real LiveKit/SIP provider work.
+The pending-CI backlog (Phase 1B.2.2A/B, Phase 2 outbox/durable-jobs/webhook-settings, current-scope hardening) is now canonically accepted. Two directions remain open per the near-term roadmap boundary below: continue Phase 2 (per-Assistant/Phone-Number webhook overrides, event-type subscriptions, delivery replay) or move to Phase 3 (credentials/provider resources, model/transcriber/voice catalogues), ahead of any real LiveKit/SIP provider work. Decide which before starting either — do not guess.
+
+Canonical CI acceptance evidence on 25 August 2026:
+
+- Current-scope production hardening checkpoint (see `docs/CHECKPOINT_LEDGER.md` for the full ledger entry) reviewed, independently reproduced end-to-end on Node 24.19/PostgreSQL 18/Redis rather than taken on its own bundled audit doc's word, merged, and pushed through to canonical GitHub Actions acceptance (run `32775337320`, every job green);
+- three real bugs were caught and fixed only because the process didn't stop at local-green: (1) the hardening pass's own exception-filter change had silently dropped error messages/stacks from internal-error server logs instead of reusing the redaction helper it introduced for that purpose; (2) a transitive `js-yaml` high-severity Dependabot DoS advisory surfaced on push, fixed by bumping `@nestjs/swagger` to 11.4.7; (3) canonical CI's `playwright-e2e` job failed on two E2E fixtures that predated migration `0026`'s new session-lifecycle trigger and tried to backdate an existing session's now-immutable `created_at`/`expires_at` via UPDATE — fixed by reconstructing the fixture row pre-aged via DELETE+INSERT instead, verified 16/16 locally against the exact CI setup before pushing;
+- a fourth, genuinely pre-existing bug (unrelated to the hardening pass, dating to migration `0019`) then surfaced on the *next* canonical CI run: `cancelCall` unconditionally overwrote a `retry_wait` dispatch attempt's already-committed, trigger-immutable `completedAt`, which `call-dispatch-ack-failure-authority.e2e.spec.ts`'s ack-vs-failure race test happened to hit for the first time on that run; fixed to preserve the attempt's existing `completedAt`, verified with 8 consecutive full local reruns (64 race trials, zero failures) before the final push landed clean;
+- this also retroactively carries Phase 1B.2.2A/1B.2.2B and Phase 2 (outbox publisher, durable job engine, webhook settings+delivery-log) to canonical CI acceptance, since none of that code changed in this checkpoint and it rode along to the same green run.
 
 Local current-micro-slice evidence on 24 August 2026:
 
@@ -37,10 +45,10 @@ Local current-micro-slice evidence on 24 August 2026:
 After the foundational frontend/backend connection slices are accepted, the known control-plane boundary remains:
 
 1. Calls querying/filtering complete end-to-end.
-2. ~~Durable dispatcher eligibility/capacity/fairness/heartbeats/retries/reclaim/cancellation/dead-letter/security/direct-SQL gates.~~ Locally complete as of Phase 1B.2.2A; canonical CI acceptance pending.
-3. ~~Provider-neutral `CallTransportProvider` (`dispatch` / `cancel` / `getStatus`).~~ Locally complete as of Phase 1B.2.2B; canonical CI acceptance pending.
-4. Transactional outbox publisher / webhook platform: org-default delivery, settings API, secret rotation, and delivery log locally complete (Phase 2 slices 1+3); per-Assistant/Phone-Number overrides, event-type subscriptions, and delivery replay still open.
-5. ~~Generic durable job state machine.~~ Locally complete as of Phase 2 slice 2 (no consumer yet); canonical CI acceptance pending.
+2. ~~Durable dispatcher eligibility/capacity/fairness/heartbeats/retries/reclaim/cancellation/dead-letter/security/direct-SQL gates.~~ Complete as of Phase 1B.2.2A; canonical CI acceptance confirmed 25 August 2026 (run `32775337320`).
+3. ~~Provider-neutral `CallTransportProvider` (`dispatch` / `cancel` / `getStatus`).~~ Complete as of Phase 1B.2.2B; canonical CI acceptance confirmed 25 August 2026 (run `32775337320`).
+4. Transactional outbox publisher / webhook platform: org-default delivery, settings API, secret rotation, delivery log, and current-scope hardening (DB-owned ownership fencing, SSRF DNS-pinning, secret-rotation disclosure) complete and canonically CI-accepted 25 August 2026 (run `32775337320`); per-Assistant/Phone-Number overrides, event-type subscriptions, and delivery replay still open.
+5. ~~Generic durable job state machine.~~ Complete as of Phase 2 slice 2 (no consumer yet); canonical CI acceptance confirmed 25 August 2026 (run `32775337320`).
 6. LiveKit runtime sessions and web-call tokens.
 7. SIP/PSTN/telephony adapters.
 
