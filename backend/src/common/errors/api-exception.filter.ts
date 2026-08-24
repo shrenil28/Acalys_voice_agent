@@ -1,8 +1,11 @@
 import { ArgumentsHost, Catch, HttpException, type ExceptionFilter } from "@nestjs/common";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { ZodError } from "zod";
+import { sanitizeDiagnosticMessage } from "../security/diagnostics.js";
 import { asEdgeRateLimitFailure } from "../security/rate-limit.js";
 import { ApiError } from "./api-error.js";
+
+const INTERNAL_LOG_MESSAGE_LIMIT = 500;
 
 @Catch()
 export class ApiExceptionFilter implements ExceptionFilter {
@@ -20,7 +23,13 @@ export class ApiExceptionFilter implements ExceptionFilter {
         void reply.header("retry-after", String(Math.ceil(retryAfterSeconds)));
       }
       if (isInternal) {
-        request.log.error({ requestId, code: exception.code, statusCode: exception.statusCode, errorName: exception.name }, "Internal API error");
+        request.log.error({
+          requestId,
+          code: exception.code,
+          statusCode: exception.statusCode,
+          errorName: exception.name,
+          message: sanitizeDiagnosticMessage(exception, { limit: INTERNAL_LOG_MESSAGE_LIMIT }),
+        }, "Internal API error");
       }
       void reply.status(exception.statusCode).send({
         error: {
@@ -80,7 +89,12 @@ export class ApiExceptionFilter implements ExceptionFilter {
             ? String((response as { message: unknown }).message)
             : exception.message;
       if (isInternal) {
-        request.log.error({ requestId, statusCode, errorName: exception.name }, "Internal HTTP exception");
+        request.log.error({
+          requestId,
+          statusCode,
+          errorName: exception.name,
+          message: sanitizeDiagnosticMessage(exception, { limit: INTERNAL_LOG_MESSAGE_LIMIT }),
+        }, "Internal HTTP exception");
       }
       void reply.status(statusCode).send({
         error: {
@@ -93,7 +107,11 @@ export class ApiExceptionFilter implements ExceptionFilter {
       return;
     }
 
-    request.log.error({ requestId, errorName: exception instanceof Error ? exception.name : typeof exception }, "Unhandled request error");
+    request.log.error({
+      requestId,
+      errorName: exception instanceof Error ? exception.name : typeof exception,
+      message: sanitizeDiagnosticMessage(exception, { limit: INTERNAL_LOG_MESSAGE_LIMIT }),
+    }, "Unhandled request error");
     void reply.status(500).send({
       error: {
         code: "INTERNAL_ERROR",
