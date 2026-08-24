@@ -14,16 +14,16 @@ The existing Acalys frontend is a product/UI specification and its visual identi
 - Last accepted checkpoint: **Current-scope production hardening** (auth/API-keys/idempotency/outbox-webhooks/durable-jobs DB-owned invariants + SSRF/redaction/info-disclosure fixes) at `41fd76e25b36efc96eb5bc750c00e66a7f3ffc92`
 - Canonical acceptance: GitHub Actions run `32775337320` passed every job (`backend`, `frontend`, `playwright-e2e`, `production-boot-gateway-smoke`, `repository-hygiene`, `containers`) on that exact `main` SHA
 - This checkpoint also retroactively closes canonical CI acceptance for Phase 1B.2.2A/1B.2.2B and Phase 2 (outbox publisher, durable job engine, webhook settings+delivery-log), which were carried as "locally complete, canonical CI pending" through several prior entries — all of that code rode along unchanged to this green run.
-- Current micro-slice: **Phase 2C.2 — webhook delivery replay** (locally complete, canonical CI pending). Phase 2C.1 was canonically accepted at `ad8f631b4af70ab34198343a3cf4cc8fb7750a5a` via GitHub Actions run `32783913999`.
+- Current micro-slice: **none in progress** — Phase 2C.2 (webhook delivery replay) is canonically accepted at `cc704523a3cc492be1f8ef72a089d58dcf5fcb90` via GitHub Actions run `32788298102` (every job green, first attempt). Next slice not yet started.
 
 ## Immediate next action
 
-Phase 2C.2 (webhook delivery replay) is locally complete and verified; obtain canonical GitHub Actions acceptance, then continue the agreed webhook sequence:
+Phase 2C.2 is canonically accepted (run `32788298102`). Continue the agreed webhook sequence:
 
 ```text
 Phase 2C.1  Platform event catalog + org event subscriptions   <- ACCEPTED
         v
-Phase 2C.2  Webhook delivery replay                            <- locally complete
+Phase 2C.2  Webhook delivery replay                            <- ACCEPTED
         v
 Phase 2C.3  Assistant destination overrides + routing precedence  <- next
         v
@@ -74,7 +74,7 @@ After the foundational frontend/backend connection slices are accepted, the know
 1. Calls querying/filtering complete end-to-end.
 2. ~~Durable dispatcher eligibility/capacity/fairness/heartbeats/retries/reclaim/cancellation/dead-letter/security/direct-SQL gates.~~ Complete as of Phase 1B.2.2A; canonical CI acceptance confirmed 25 August 2026 (run `32775337320`).
 3. ~~Provider-neutral `CallTransportProvider` (`dispatch` / `cancel` / `getStatus`).~~ Complete as of Phase 1B.2.2B; canonical CI acceptance confirmed 25 August 2026 (run `32775337320`).
-4. Transactional outbox publisher / webhook platform: org-default delivery, settings API, secret rotation, delivery log, and current-scope hardening (DB-owned ownership fencing, SSRF DNS-pinning, secret-rotation disclosure) complete and canonically CI-accepted 25 August 2026 (run `32775337320`). Event-type subscriptions plus the platform event catalog complete and canonically CI-accepted as of Phase 2C.1 (run `32783913999`). Delivery replay (2C.2) and per-Assistant destination overrides with routing precedence (2C.3) still open; per-Phone-Number overrides remain blocked on the unimplemented Phone Numbers domain.
+4. Transactional outbox publisher / webhook platform: org-default delivery, settings API, secret rotation, delivery log, and current-scope hardening (DB-owned ownership fencing, SSRF DNS-pinning, secret-rotation disclosure) complete and canonically CI-accepted 25 August 2026 (run `32775337320`). Event-type subscriptions plus the platform event catalog complete and canonically CI-accepted as of Phase 2C.1 (run `32783913999`). Delivery replay complete and canonically CI-accepted as of Phase 2C.2 (run `32788298102`). Per-Assistant destination overrides with routing precedence (2C.3) still open; per-Phone-Number overrides remain blocked on the unimplemented Phone Numbers domain.
 5. ~~Generic durable job state machine.~~ Complete as of Phase 2 slice 2 (no consumer yet); canonical CI acceptance confirmed 25 August 2026 (run `32775337320`).
 6. LiveKit runtime sessions and web-call tokens.
 7. SIP/PSTN/telephony adapters.
