@@ -888,6 +888,29 @@ export const outboxEvents = pgTable(
   (table) => [index("outbox_events_pending_idx").on(table.state, table.availableAt)],
 );
 
+export const webhookDeliveryOutcomeEnum = pgEnum("webhook_delivery_outcome", ["delivered", "failed", "skipped"]);
+
+export const webhookDeliveries = pgTable(
+  "webhook_deliveries",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    outboxEventId: text("outbox_event_id").notNull().references(() => outboxEvents.id, { onDelete: "cascade" }),
+    eventType: text("event_type").notNull(),
+    url: text("url"),
+    attempt: integer("attempt").notNull(),
+    outcome: webhookDeliveryOutcomeEnum("outcome").notNull(),
+    statusCode: integer("status_code"),
+    retryable: boolean("retryable"),
+    reason: text("reason"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("webhook_deliveries_org_created_idx").on(table.orgId, table.createdAt, table.id),
+    index("webhook_deliveries_outbox_event_idx").on(table.outboxEventId),
+  ],
+);
+
 export const durableJobStateEnum = pgEnum("durable_job_state", ["pending", "leased", "retry_wait", "succeeded", "dead_letter", "cancelled"]);
 
 export const durableJobs = pgTable(

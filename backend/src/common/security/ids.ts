@@ -28,6 +28,7 @@ const PREFIX = {
   callDispatchAttempt: "callda",
   callConcurrencyLease: "callcl",
   durableJob: "djob",
+  webhookDelivery: "whd",
 } as const;
 
 export type IdKind = keyof typeof PREFIX;

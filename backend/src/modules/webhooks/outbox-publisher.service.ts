@@ -2,9 +2,11 @@ import { createHmac, randomBytes } from "node:crypto";
 import { Inject, Injectable, Logger, type OnModuleDestroy } from "@nestjs/common";
 import { and, eq, isNull, lte, sql } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
-import { organizations, outboxEvents } from "../../common/db/schema.js";
+import { organizations, outboxEvents, webhookDeliveries } from "../../common/db/schema.js";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
+import { newId } from "../../common/security/ids.js";
 import { WEBHOOK_SENDER, type WebhookSender } from "./webhook-sender.js";
+import { organizationSigningSecretAad } from "./webhook-signing.js";
 
 function computeBackoffMs(attempt: number): number {
   const baseMs = 2_000;
@@ -12,10 +14,6 @@ function computeBackoffMs(attempt: number): number {
   const bounded = Math.min(maxMs, baseMs * 2 ** Math.max(0, Math.min(30, attempt - 1)));
   const jitter = bounded * 0.2 * ((Math.random() * 2) - 1);
   return Math.min(maxMs, Math.max(0, Math.round(bounded + jitter)));
-}
-
-function organizationSigningSecretAad(orgId: string): string {
-  return `organization_webhook_signing_secret:${orgId}`;
 }
 
 export type PublisherConfig = {
@@ -133,6 +131,10 @@ export class OutboxPublisherService implements OnModuleDestroy {
       await this.database.db.update(outboxEvents).set({
         state: "published", publishedAt: new Date(), workerId: null, leaseExpiresAt: null,
       }).where(eq(outboxEvents.id, row.id));
+      await this.database.db.insert(webhookDeliveries).values({
+        id: newId("webhookDelivery"), orgId: row.orgId, outboxEventId: row.id, eventType: row.eventType,
+        attempt: row.attempts + 1, outcome: "skipped", reason: "no default_server_url configured for this organization",
+      });
       return "skipped";
     }
 
@@ -153,25 +155,35 @@ export class OutboxPublisherService implements OnModuleDestroy {
       timeoutMs: this.config.deliveryTimeoutMs,
     });
 
+    const attemptNumber = row.attempts + 1;
+
     if (result.outcome === "delivered") {
       await this.database.db.update(outboxEvents).set({
         state: "published", publishedAt: new Date(), lastError: null, workerId: null, leaseExpiresAt: null,
       }).where(eq(outboxEvents.id, row.id));
+      await this.database.db.insert(webhookDeliveries).values({
+        id: newId("webhookDelivery"), orgId: row.orgId, outboxEventId: row.id, eventType: row.eventType,
+        url: org.defaultServerUrl, attempt: attemptNumber, outcome: "delivered", statusCode: result.statusCode,
+      });
       return "delivered";
     }
 
-    const attempts = row.attempts + 1;
     const errorMessage = result.reason.slice(0, 1000);
-    if (!result.retryable || attempts >= this.config.maxAttempts) {
+    await this.database.db.insert(webhookDeliveries).values({
+      id: newId("webhookDelivery"), orgId: row.orgId, outboxEventId: row.id, eventType: row.eventType,
+      url: org.defaultServerUrl, attempt: attemptNumber, outcome: "failed", retryable: result.retryable, reason: errorMessage,
+    });
+
+    if (!result.retryable || attemptNumber >= this.config.maxAttempts) {
       await this.database.db.update(outboxEvents).set({
-        state: "failed", attempts, lastError: errorMessage, workerId: null, leaseExpiresAt: null,
+        state: "failed", attempts: attemptNumber, lastError: errorMessage, workerId: null, leaseExpiresAt: null,
       }).where(eq(outboxEvents.id, row.id));
       return "dead_lettered";
     }
 
-    const nextAvailableAt = new Date(Date.now() + computeBackoffMs(attempts));
+    const nextAvailableAt = new Date(Date.now() + computeBackoffMs(attemptNumber));
     await this.database.db.update(outboxEvents).set({
-      state: "pending", attempts, lastError: errorMessage, availableAt: nextAvailableAt, workerId: null, leaseExpiresAt: null,
+      state: "pending", attempts: attemptNumber, lastError: errorMessage, availableAt: nextAvailableAt, workerId: null, leaseExpiresAt: null,
     }).where(eq(outboxEvents.id, row.id));
     return "retried";
   }
