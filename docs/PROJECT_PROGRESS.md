@@ -14,11 +14,27 @@ The existing Acalys frontend is a product/UI specification and its visual identi
 - Last accepted checkpoint: **Current-scope production hardening** (auth/API-keys/idempotency/outbox-webhooks/durable-jobs DB-owned invariants + SSRF/redaction/info-disclosure fixes) at `41fd76e25b36efc96eb5bc750c00e66a7f3ffc92`
 - Canonical acceptance: GitHub Actions run `32775337320` passed every job (`backend`, `frontend`, `playwright-e2e`, `production-boot-gateway-smoke`, `repository-hygiene`, `containers`) on that exact `main` SHA
 - This checkpoint also retroactively closes canonical CI acceptance for Phase 1B.2.2A/1B.2.2B and Phase 2 (outbox publisher, durable job engine, webhook settings+delivery-log), which were carried as "locally complete, canonical CI pending" through several prior entries — all of that code rode along unchanged to this green run.
-- Current micro-slice: **none in progress** — this checkpoint closed out the pending-CI backlog; next slice not yet started.
+- Current micro-slice: **Phase 2C.1 — Acalys platform event catalog + organization event subscriptions** (locally complete, canonical CI pending).
 
 ## Immediate next action
 
-The pending-CI backlog (Phase 1B.2.2A/B, Phase 2 outbox/durable-jobs/webhook-settings, current-scope hardening) is now canonically accepted. Two directions remain open per the near-term roadmap boundary below: continue Phase 2 (per-Assistant/Phone-Number webhook overrides, event-type subscriptions, delivery replay) or move to Phase 3 (credentials/provider resources, model/transcriber/voice catalogues), ahead of any real LiveKit/SIP provider work. Decide which before starting either — do not guess.
+Phase 2C.1 (platform event catalog + organization event subscriptions) is locally complete and verified; obtain canonical GitHub Actions acceptance, then continue the agreed webhook sequence:
+
+```text
+Phase 2C.1  Platform event catalog + org event subscriptions   <- locally complete
+        v
+Phase 2C.2  Webhook delivery replay
+        v
+Phase 2C.3  Assistant destination overrides + routing precedence
+        v
+Phase 3     Credentials / provider resources / voice library
+```
+
+Subscriptions came first deliberately: the catalog, delivery-time filtering and machine-readable reason codes are primitives that both replay and later destination-specific configuration consume.
+
+**Per-Phone-Number webhook overrides are blocked, not deferred by preference:** Phone Numbers has no backend domain yet (see `docs/IMPLEMENTATION_STATUS.md`), so an override cannot be built against a resource type that does not exist server-side. It re-enters scope when Phone Numbers itself is implemented.
+
+**Acalys platform events are not Vapi `serverMessages`.** Vapi server messages (`end-of-call-report`, `tool-calls`, `status-update`, `hang`, ...) are per-Assistant *runtime* messages with Tool -> Assistant -> Phone Number -> Organization destination precedence, already stubbed in `frontend/src/features/assistants/tabs/AssistantAdvancedTab.tsx`. They are a separate contract to be implemented at the Assistant/runtime boundary using the real Vapi taxonomy. Do not conflate the two or retrofit these control-plane event names onto that surface.
 
 Canonical CI acceptance evidence on 25 August 2026:
 
@@ -47,7 +63,7 @@ After the foundational frontend/backend connection slices are accepted, the know
 1. Calls querying/filtering complete end-to-end.
 2. ~~Durable dispatcher eligibility/capacity/fairness/heartbeats/retries/reclaim/cancellation/dead-letter/security/direct-SQL gates.~~ Complete as of Phase 1B.2.2A; canonical CI acceptance confirmed 25 August 2026 (run `32775337320`).
 3. ~~Provider-neutral `CallTransportProvider` (`dispatch` / `cancel` / `getStatus`).~~ Complete as of Phase 1B.2.2B; canonical CI acceptance confirmed 25 August 2026 (run `32775337320`).
-4. Transactional outbox publisher / webhook platform: org-default delivery, settings API, secret rotation, delivery log, and current-scope hardening (DB-owned ownership fencing, SSRF DNS-pinning, secret-rotation disclosure) complete and canonically CI-accepted 25 August 2026 (run `32775337320`); per-Assistant/Phone-Number overrides, event-type subscriptions, and delivery replay still open.
+4. Transactional outbox publisher / webhook platform: org-default delivery, settings API, secret rotation, delivery log, and current-scope hardening (DB-owned ownership fencing, SSRF DNS-pinning, secret-rotation disclosure) complete and canonically CI-accepted 25 August 2026 (run `32775337320`). Event-type subscriptions plus the platform event catalog complete as of Phase 2C.1 (canonical CI pending). Delivery replay (2C.2) and per-Assistant destination overrides with routing precedence (2C.3) still open; per-Phone-Number overrides remain blocked on the unimplemented Phone Numbers domain.
 5. ~~Generic durable job state machine.~~ Complete as of Phase 2 slice 2 (no consumer yet); canonical CI acceptance confirmed 25 August 2026 (run `32775337320`).
 6. LiveKit runtime sessions and web-call tokens.
 7. SIP/PSTN/telephony adapters.
