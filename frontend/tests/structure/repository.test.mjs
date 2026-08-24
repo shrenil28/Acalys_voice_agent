@@ -91,3 +91,21 @@ test("dashboard gateway preserves session cookies without exposing runtime callb
   assert.match(gateway, /CROSS_ORIGIN_MUTATION_REJECTED/);
   assert.match(gateway, /cache-control", "no-store, private"/);
 });
+
+test("dashboard API clients do not include the gateway path prefix", async () => {
+  // The same-origin gateway builds `${INTERNAL_BASE}/dashboard/v1/${path}`, so a client
+  // path that also carries /dashboard/v1 produces a doubled path and a runtime 404.
+  // Mocked component tests cannot catch this, so assert it structurally.
+  const dir = path.join(root, "src/lib/api");
+  const offenders = [];
+  for (const name of await readdir(dir)) {
+    if (!name.endsWith(".ts")) continue;
+    const source = await readFile(path.join(dir, name), "utf8");
+    for (const line of source.split("\n")) {
+      // Ignore explanatory comments; only flag actual request paths.
+      if (line.trimStart().startsWith("//") || line.trimStart().startsWith("*")) continue;
+      if (/["'`]\/dashboard\/v1\//.test(line)) offenders.push(`${name}: ${line.trim()}`);
+    }
+  }
+  assert.deepEqual(offenders, [], "API client paths must be relative to the gateway");
+});

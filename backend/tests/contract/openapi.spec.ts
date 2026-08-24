@@ -373,4 +373,48 @@ describe("phase-one OpenAPI contract", () => {
     // Deprecation is expressible, because a published event type is public contract.
     expect(definition.properties.deprecated).toBeDefined();
   });
+
+  it("documents replay as an asynchronous, idempotent, non-mutating operation", () => {
+    const create = PHASE1_OPENAPI.paths?.["/dashboard/v1/organization/webhook-replays"]?.post as any;
+    expect(create).toBeDefined();
+    expect(create.security).toEqual([{ DashboardSession: [] }]);
+    // 202, never 200: the replay is accepted here and delivered later. Documenting 200
+    // would tell clients the webhook already succeeded.
+    expect(create.responses?.["202"]).toBeDefined();
+    expect(create.responses?.["200"]).toBeUndefined();
+    // A foreign identifier must document 404, not 403, so the contract itself does not
+    // invite an implementation that confirms another organization's resources exist.
+    expect(create.responses?.["404"]).toBeDefined();
+    expect(create.responses?.["403"]).toBeDefined();
+    expect(create.responses?.["409"]).toBeDefined();
+    expect(create.responses?.["422"]).toBeDefined();
+    expect(create.parameters?.some((parameter: any) => parameter.name === "Idempotency-Key")).toBe(true);
+    // The historical-vs-current split is the whole point of the feature and must be stated.
+    expect(create.description).toMatch(/current/i);
+    expect(create.description).toMatch(/never modified|immutable/i);
+  });
+
+  it("describes replay state and machine-readable outcomes rather than prose", () => {
+    const replay = (PHASE1_OPENAPI.components?.schemas as any)?.WebhookReplayRequest;
+    expect(replay.properties.state.enum).toEqual(["pending", "processing", "succeeded", "failed", "skipped"]);
+    // A skip is not an HTTP failure; the contract has to say so.
+    expect(replay.properties.state.description).toMatch(/no HTTP request/i);
+    expect(replay.properties.resultCode.description).toMatch(/event_not_subscribed/);
+    expect(replay.required).toContain("outboxEventId");
+    expect(replay.required).toContain("resultCode");
+
+    const request = (PHASE1_OPENAPI.components?.schemas as any)?.CreateWebhookReplayRequest;
+    expect(request.additionalProperties).toBe(false);
+    expect(request.minProperties).toBe(1);
+    expect(request.properties.outboxEventId).toBeDefined();
+    expect(request.properties.sourceDeliveryId).toBeDefined();
+  });
+
+  it("exposes replay provenance on the replay listing and one-by-id route", () => {
+    expect(PHASE1_OPENAPI.paths?.["/dashboard/v1/organization/webhook-replays"]?.get).toBeDefined();
+    const one = PHASE1_OPENAPI.paths?.["/dashboard/v1/organization/webhook-replays/{replayId}"]?.get as any;
+    expect(one).toBeDefined();
+    expect(one.parameters?.[0]?.name).toBe("replayId");
+    expect(one.responses?.["404"]).toBeDefined();
+  });
 });

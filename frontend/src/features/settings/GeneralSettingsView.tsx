@@ -13,6 +13,7 @@ import { Check, Copy, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Toggle } from "../assistants/panel-primitives";
 import { WebhookEventSubscriptions } from "./WebhookEventSubscriptions";
+import { WebhookDeliveryLog } from "./WebhookDeliveryLog";
 import { Field, SETTINGS_INPUT, SettingsCard, SettingsHeader } from "./SettingsShell";
 import {
   AuthorizationBlock,
@@ -176,6 +177,13 @@ export function GeneralSettingsView() {
             description="Which platform events Acalys delivers to your Server URL. Selecting nothing means every event, including ones added later."
           >
             <WebhookEventSubscriptions />
+          </SettingsCard>
+
+          <SettingsCard
+            title="Webhook Deliveries"
+            description="Recent delivery attempts, grouped by event. Replaying re-sends the original event to your current Server URL; it never changes past attempts."
+          >
+            <WebhookDeliveryLog />
           </SettingsCard>
 
           <SettingsCard

@@ -26,3 +26,24 @@ export const ListWebhookDeliveriesQuerySchema = z.object({
 }).strict();
 
 export type ListWebhookDeliveriesQuery = z.infer<typeof ListWebhookDeliveriesQuerySchema>;
+
+/**
+ * Replay targets either a historical delivery attempt or the event directly. Supplying both
+ * is allowed and cross-checked server-side; supplying neither is rejected.
+ */
+export const CreateWebhookReplaySchema = z.object({
+  outboxEventId: z.string().trim().min(1).max(160).optional(),
+  sourceDeliveryId: z.string().trim().min(1).max(160).optional(),
+  reason: z.string().trim().min(1).max(500).optional(),
+}).strict().refine((value) => value.outboxEventId !== undefined || value.sourceDeliveryId !== undefined, {
+  message: "Provide outboxEventId or sourceDeliveryId.",
+});
+
+export type CreateWebhookReplayInput = z.infer<typeof CreateWebhookReplaySchema>;
+
+export const ListWebhookReplaysQuerySchema = z.object({
+  cursor: z.string().trim().min(1).max(4096).optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+}).strict();
+
+export type ListWebhookReplaysQuery = z.infer<typeof ListWebhookReplaysQuerySchema>;

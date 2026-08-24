@@ -21,7 +21,8 @@ export type WebhookSettings = {
   availableEventTypes: WebhookEventTypeDefinition[];
 };
 
-const PATH = "/dashboard/v1/organization/webhook-settings";
+// The same-origin gateway prepends /dashboard/v1, so client paths must NOT include it.
+const PATH = "/organization/webhook-settings";
 
 export async function fetchWebhookSettings(signal?: AbortSignal): Promise<WebhookSettings> {
   return api.get<WebhookSettings>(PATH, signal ? { signal } : {});

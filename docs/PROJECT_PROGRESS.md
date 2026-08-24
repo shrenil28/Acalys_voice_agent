@@ -14,23 +14,34 @@ The existing Acalys frontend is a product/UI specification and its visual identi
 - Last accepted checkpoint: **Current-scope production hardening** (auth/API-keys/idempotency/outbox-webhooks/durable-jobs DB-owned invariants + SSRF/redaction/info-disclosure fixes) at `41fd76e25b36efc96eb5bc750c00e66a7f3ffc92`
 - Canonical acceptance: GitHub Actions run `32775337320` passed every job (`backend`, `frontend`, `playwright-e2e`, `production-boot-gateway-smoke`, `repository-hygiene`, `containers`) on that exact `main` SHA
 - This checkpoint also retroactively closes canonical CI acceptance for Phase 1B.2.2A/1B.2.2B and Phase 2 (outbox publisher, durable job engine, webhook settings+delivery-log), which were carried as "locally complete, canonical CI pending" through several prior entries — all of that code rode along unchanged to this green run.
-- Current micro-slice: **none in progress** — Phase 2C.1 (platform event catalog + organization event subscriptions) is canonically accepted at `ad8f631b4af70ab34198343a3cf4cc8fb7750a5a` via GitHub Actions run `32783913999` (every job green, first attempt). Next slice not yet started.
+- Current micro-slice: **Phase 2C.2 — webhook delivery replay** (locally complete, canonical CI pending). Phase 2C.1 was canonically accepted at `ad8f631b4af70ab34198343a3cf4cc8fb7750a5a` via GitHub Actions run `32783913999`.
 
 ## Immediate next action
 
-Phase 2C.1 is canonically accepted (run `32783913999`). Continue the agreed webhook sequence:
+Phase 2C.2 (webhook delivery replay) is locally complete and verified; obtain canonical GitHub Actions acceptance, then continue the agreed webhook sequence:
 
 ```text
 Phase 2C.1  Platform event catalog + org event subscriptions   <- ACCEPTED
         v
-Phase 2C.2  Webhook delivery replay                            <- next
+Phase 2C.2  Webhook delivery replay                            <- locally complete
         v
-Phase 2C.3  Assistant destination overrides + routing precedence
+Phase 2C.3  Assistant destination overrides + routing precedence  <- next
         v
 Phase 3     Credentials / provider resources / voice library
 ```
 
-Subscriptions came first deliberately: the catalog, delivery-time filtering and machine-readable reason codes are primitives that both replay and later destination-specific configuration consume.
+Subscriptions came first deliberately: the catalog, delivery-time filtering and machine-readable reason codes are primitives that both replay and later destination-specific configuration consume. Replay proved that out -- it consumed the 2C.1 reason codes and subscription evaluator directly rather than needing its own.
+
+**Replay ownership model** (the load-bearing decision of 2C.2, documented in migration `0028`):
+
+```text
+webhook_replay_requests   = domain / audit truth (who replayed what, why, outcome)
+outbox_events replay row  = execution scheduling (reuses the existing publisher's
+                            lease, fencing, retry, backoff and crash recovery)
+webhook_deliveries        = per-attempt network truth (0026 triggers UNCHANGED)
+```
+
+The replay executes through a NEW outbox row rather than its own claim/lease queue because migration `0026` binds every delivery row to its parent outbox row's current attempt generation. Hanging replay deliveries off the ORIGINAL event row would have required relaxing that binding -- the strongest invariant the hardening checkpoint added. A separate execution row keeps every one of those triggers untouched and adds no second generic queue system.
 
 **Per-Phone-Number webhook overrides are blocked, not deferred by preference:** Phone Numbers has no backend domain yet (see `docs/IMPLEMENTATION_STATUS.md`), so an override cannot be built against a resource type that does not exist server-side. It re-enters scope when Phone Numbers itself is implemented.
 

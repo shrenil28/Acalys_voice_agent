@@ -83,6 +83,60 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       },
     },
 
+    "/dashboard/v1/organization/webhook-replays": {
+      post: {
+        tags: ["Organization Webhook Settings"],
+        summary: "Replay a historical webhook event",
+        description:
+          "Creates a NEW delivery execution of the same immutable event. The original event and all historical delivery records are never modified. The historical payload and event identity are re-sent exactly as recorded, but destination, subscription, event-catalog visibility and SSRF checks are re-evaluated against CURRENT configuration at execution time -- which is what makes the 'fix the configuration, then replay' workflow work. Accepts an Idempotency-Key so a lost response or double submission cannot create two replays.",
+        security: [{ DashboardSession: [] }],
+        parameters: [{
+          name: "Idempotency-Key", in: "header", required: false,
+          schema: { type: "string", minLength: 1, maxLength: 255 },
+          description: "Collapses accidental duplicates. The same key with a different request body is a 409.",
+        }],
+        requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/CreateWebhookReplayRequest" } } } },
+        responses: {
+          "202": {
+            description: "Replay durably accepted and queued. Delivery has NOT happened yet -- poll the replay resource for its outcome.",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/WebhookReplayRequest" } } },
+          },
+          "403": errorResponse("Missing org:write"),
+          "404": errorResponse("The event or delivery does not exist in this organization. Returned rather than 403 so the response cannot confirm a foreign resource exists."),
+          "409": errorResponse("The Idempotency-Key was already used with a different request, or a concurrent request holds it."),
+          "422": errorResponse("Validation failed, or the event can never be delivered. details.reasonCode is event_not_deliverable for an internal event type, or event_not_registered when this Acalys version does not recognize it."),
+        },
+      },
+      get: {
+        tags: ["Organization Webhook Settings"], summary: "List replay requests",
+        security: [{ DashboardSession: [] }],
+        parameters: [
+          { name: "cursor", in: "query", required: false, schema: { type: "string", maxLength: 4096 } },
+          { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100, default: 20 } },
+        ],
+        responses: {
+          "200": {
+            description: "Replay requests, newest first. Keyset paginated via x-next-cursor / x-has-more.",
+            content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/WebhookReplayRequest" } } } },
+          },
+          "400": errorResponse("Invalid pagination cursor"),
+          "403": errorResponse("Missing org:read"),
+        },
+      },
+    },
+    "/dashboard/v1/organization/webhook-replays/{replayId}": {
+      get: {
+        tags: ["Organization Webhook Settings"], summary: "Read one replay request",
+        security: [{ DashboardSession: [] }],
+        parameters: [{ name: "replayId", in: "path", required: true, schema: { type: "string" } }],
+        responses: {
+          "200": { description: "The replay request", content: { "application/json": { schema: { $ref: "#/components/schemas/WebhookReplayRequest" } } } },
+          "403": errorResponse("Missing org:read"),
+          "404": errorResponse("Not found in this organization"),
+        },
+      },
+    },
+
     "/dashboard/v1/auth/signup": {
       post: {
         tags: ["Dashboard Auth"], summary: "Create owner, organization, membership and session atomically",
@@ -331,6 +385,8 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       WebhookEventTypeDefinition: { type: "object", additionalProperties: false, required: ["type", "domain", "label", "description"], properties: { type: { type: "string", example: "call.status.updated", description: "Stable public event identifier." }, domain: { type: "string", enum: ["assistants", "assistant_folders", "tools", "credentials", "calls"], description: "Grouping for display. Clients must read this rather than parsing the type string." }, label: { type: "string" }, description: { type: "string" }, deprecated: { type: "object", additionalProperties: false, required: ["since"], properties: { since: { type: "string" }, replacedBy: { type: "string" } }, description: "Present when the event is retired. It keeps being delivered." } }, description: "A customer-subscribable platform event. Internal events (for example call.dispatch.*) are never listed here." },
       WebhookSettings: { type: "object", additionalProperties: false, required: ["defaultServerUrl", "hasSigningSecret", "subscribedEventTypes", "subscriptionMode", "availableEventTypes"], properties: { defaultServerUrl: { type: "string", description: "Empty string when no destination is configured." }, hasSigningSecret: { type: "boolean", description: "Whether a signing secret exists. The secret itself is only ever returned once, by rotate-secret." }, subscribedEventTypes: { type: "array", items: { type: "string" }, description: "Explicit allowlist, deduplicated and in canonical catalog order. Empty means all customer-visible events." }, subscriptionMode: { type: "string", enum: ["all", "allowlist"], description: "Stated explicitly so clients never infer that an empty allowlist means 'all'." }, availableEventTypes: { type: "array", items: { $ref: "#/components/schemas/WebhookEventTypeDefinition" }, description: "The full customer-subscribable catalog, so clients never hardcode event types." } } },
       UpdateWebhookSettingsRequest: { type: "object", additionalProperties: false, minProperties: 1, properties: { defaultServerUrl: { type: "string", maxLength: 2048, description: "Public HTTPS URL without embedded credentials or a fragment. Empty string clears the destination." }, subscribedEventTypes: { type: "array", maxItems: 200, items: { type: "string", minLength: 1, maxLength: 128 }, description: "Allowlist of customer-visible event types. Empty array means all customer-visible events. Unknown or internal event types are rejected with 422." } } },
+      CreateWebhookReplayRequest: { type: "object", additionalProperties: false, minProperties: 1, properties: { outboxEventId: { type: "string", minLength: 1, maxLength: 160, description: "The original event to replay. Must not be a replay execution row." }, sourceDeliveryId: { type: "string", minLength: 1, maxLength: 160, description: "A historical delivery attempt to replay from; resolves to the original event it belongs to. May be an attempt from an earlier replay." }, reason: { type: "string", minLength: 1, maxLength: 500, description: "Operator note recorded in the audit trail." } }, description: "Supply outboxEventId, sourceDeliveryId, or both (cross-checked server-side). Supplying neither is a 422." },
+      WebhookReplayRequest: { type: "object", additionalProperties: false, required: ["id", "outboxEventId", "eventType", "sourceDeliveryId", "requestedByUserId", "requestReason", "state", "resultCode", "resultDetail", "createdAt", "startedAt", "completedAt"], properties: { id: { type: "string" }, outboxEventId: { type: "string", description: "The original event replayed. Always the root event, never a replay execution." }, eventType: { type: "string" }, sourceDeliveryId: { type: "string", nullable: true }, requestedByUserId: { type: "string", nullable: true }, requestReason: { type: "string", nullable: true }, state: { type: "string", enum: ["pending", "processing", "succeeded", "failed", "skipped"], description: "Asynchronous. 'skipped' means current policy declined delivery (for example the event is no longer subscribed) -- no HTTP request was made." }, resultCode: { type: "string", nullable: true, description: "Machine-readable outcome: delivered, delivery_failed, no_destination, event_not_subscribed, event_not_deliverable, event_not_registered." }, resultDetail: { type: "string", nullable: true }, createdAt: { type: "string", format: "date-time" }, startedAt: { type: "string", format: "date-time", nullable: true }, completedAt: { type: "string", format: "date-time", nullable: true } } },
       CreateAssistantVersionRequest: { type: "object", additionalProperties: false, properties: { name: { type: "string", minLength: 1, maxLength: 120 }, description: { type: "string", maxLength: 4000 } } },
       PatchAssistantVersionRequest: { type: "object", additionalProperties: false, minProperties: 1, properties: { name: { type: "string", minLength: 1, maxLength: 120 }, description: { type: "string", maxLength: 4000 } } },
       PublishAssistantDraftRequest: { type: "object", additionalProperties: false, properties: { name: { type: "string", minLength: 1, maxLength: 120, description: "Optional immutable version name." }, description: { type: "string", maxLength: 4000 }, reviewToken: { type: "string", minLength: 1, maxLength: 1024, description: "Opaque precondition returned by GET /dashboard/v1/assistants/{id}/draft/diff. Include for normal Publish; omit intentionally for Quick Publish." } } },

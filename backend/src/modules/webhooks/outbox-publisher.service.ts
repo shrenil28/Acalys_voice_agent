@@ -1,10 +1,10 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { Inject, Injectable, Logger, type OnModuleDestroy } from "@nestjs/common";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { databaseAuthorityNow } from "../../common/db/authority-time.js";
 import { Database } from "../../common/db/database.js";
-import { organizations, outboxEvents, webhookDeliveries } from "../../common/db/schema.js";
+import { organizations, outboxEvents, webhookDeliveries, webhookReplayRequests } from "../../common/db/schema.js";
 import { newId } from "../../common/security/ids.js";
 import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js";
 import { WEBHOOK_SENDER, type WebhookDeliveryResult, type WebhookSender } from "./webhook-sender.js";
@@ -412,6 +412,8 @@ export class OutboxPublisherService implements OnModuleDestroy {
       workerId: row.worker_id as string | null,
       leaseExpiresAt: row.lease_expires_at ? new Date(row.lease_expires_at as string) : null,
       createdAt: new Date(row.created_at as string),
+      replayOfEventId: (row.replay_of_event_id as string | null) ?? null,
+      replayRequestId: (row.replay_request_id as string | null) ?? null,
     };
   }
 
@@ -467,8 +469,13 @@ export class OutboxPublisherService implements OnModuleDestroy {
     const authorityNow = await this.renewForDelivery(row);
     if (!authorityNow) return "stale";
 
+    // A replay re-sends the SAME logical event, so the envelope reports the ORIGINAL event
+    // id and occurrence time, not the execution row's. Receivers that deduplicate on event
+    // id therefore treat it as the same event -- which it is -- while the replay headers
+    // below still let a receiver recognize a deliberate re-delivery.
+    const logicalEventId = row.replayOfEventId ?? row.id;
     const body = JSON.stringify({
-      id: row.id,
+      id: logicalEventId,
       type: row.eventType,
       aggregateType: row.aggregateType,
       aggregateId: row.aggregateId,
@@ -485,9 +492,12 @@ export class OutboxPublisherService implements OnModuleDestroy {
         body,
         headers: {
           "content-type": "application/json",
-          "x-acalys-event-id": row.id,
+          "x-acalys-event-id": logicalEventId,
           "x-acalys-timestamp": timestamp,
           "x-acalys-signature": `t=${timestamp},v1=${signature}`,
+          // Present only on a replay, so a receiver can distinguish a deliberate
+          // re-delivery from the original without changing the event's identity.
+          ...(row.replayRequestId ? { "x-acalys-replay-id": row.replayRequestId } : {}),
         },
         timeoutMs: this.config.deliveryTimeoutMs,
       });
@@ -515,6 +525,49 @@ export class OutboxPublisherService implements OnModuleDestroy {
    * later instead of reverse-engineering prose. It is recorded as a `skipped` outcome --
    * never as a failed request -- because no HTTP attempt occurred.
    */
+
+  /**
+   * Advance the linked replay request in the SAME transaction that terminalizes its
+   * execution row, so the operator-facing record can never drift from what actually
+   * happened. A no-op for ordinary (non-replay) events.
+   *
+   * Guarded by the current state so a stale writer cannot reopen a terminal request; the
+   * database lifecycle trigger is the second line of defence.
+   */
+  private async settleReplayRequestTx(
+    tx: any,
+    row: OutboxRow,
+    state: "succeeded" | "failed" | "skipped",
+    resultCode: string | null,
+    resultDetail: string | null,
+    authorityNow: Date,
+  ): Promise<void> {
+    if (!row.replayRequestId) return;
+    await tx.update(webhookReplayRequests).set({
+      state,
+      resultCode,
+      resultDetail,
+      startedAt: sql`COALESCE(${webhookReplayRequests.startedAt}, clock_timestamp())`,
+      completedAt: authorityNow,
+    }).where(and(
+      eq(webhookReplayRequests.id, row.replayRequestId),
+      inArray(webhookReplayRequests.state, ["pending", "processing"]),
+    ));
+  }
+
+
+  /** Record that a replay has begun executing, without settling it. */
+  private async markReplayProcessingTx(tx: any, row: OutboxRow, authorityNow: Date): Promise<void> {
+    if (!row.replayRequestId) return;
+    await tx.update(webhookReplayRequests).set({
+      state: "processing",
+      startedAt: sql`COALESCE(${webhookReplayRequests.startedAt}, clock_timestamp())`,
+    }).where(and(
+      eq(webhookReplayRequests.id, row.replayRequestId),
+      eq(webhookReplayRequests.state, "pending"),
+    ));
+  }
+
   private async finalizeSkipped(
     row: OutboxRow,
     reason: WebhookSkipReason = WEBHOOK_SKIP_REASONS.noDestination,
@@ -535,6 +588,7 @@ export class OutboxPublisherService implements OnModuleDestroy {
         id: newId("webhookDelivery"), orgId: row.orgId, outboxEventId: row.id, eventType: row.eventType,
         attempt: row.attempts, outcome: "skipped", reasonCode: reason, reason: detail,
       });
+      await this.settleReplayRequestTx(tx, row, "skipped", reason, detail, authorityNow);
       return "skipped";
     });
   }
@@ -555,6 +609,7 @@ export class OutboxPublisherService implements OnModuleDestroy {
         id: newId("webhookDelivery"), orgId: row.orgId, outboxEventId: row.id, eventType: row.eventType,
         url: webhookUrlDescriptor(url), attempt: row.attempts, outcome: "delivered", statusCode,
       });
+      await this.settleReplayRequestTx(tx, row, "succeeded", "delivered", `endpoint responded ${statusCode}`, authorityNow);
       return "delivered";
     });
   }
@@ -600,6 +655,13 @@ export class OutboxPublisherService implements OnModuleDestroy {
         reasonCode: url ? null : nonAttemptReasonCode,
         reason,
       });
+      // Only a terminal outcome settles the replay: a retryable attempt leaves the request
+      // in flight so the operator sees it is still being worked, not that it failed.
+      if (deadLetter) {
+        await this.settleReplayRequestTx(tx, row, url ? "failed" : "skipped", url ? "delivery_failed" : nonAttemptReasonCode, reason, authorityNow);
+      } else {
+        await this.markReplayProcessingTx(tx, row, authorityNow);
+      }
       return deadLetter ? "dead_lettered" : "retried";
     });
   }

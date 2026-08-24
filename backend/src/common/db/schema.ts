@@ -888,6 +888,10 @@ export const outboxEvents = pgTable(
     availableAt: timestamp("available_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
     publishedAt: timestamp("published_at", { withTimezone: true, mode: "date" }),
     lastError: text("last_error"),
+    // Set together on a replay EXECUTION row: the original event being replayed and the
+    // request that authorized it. Both null on an original event. See migration 0028.
+    replayOfEventId: text("replay_of_event_id"),
+    replayRequestId: text("replay_request_id"),
     workerId: text("worker_id"),
     leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, mode: "date" }),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
@@ -896,6 +900,14 @@ export const outboxEvents = pgTable(
 );
 
 export const webhookDeliveryOutcomeEnum = pgEnum("webhook_delivery_outcome", ["delivered", "failed", "skipped"]);
+
+export const webhookReplayStateEnum = pgEnum("webhook_replay_state", [
+  "pending",
+  "processing",
+  "succeeded",
+  "failed",
+  "skipped",
+]);
 
 export const webhookDeliveries = pgTable(
   "webhook_deliveries",
@@ -969,5 +981,30 @@ export const idempotencyKeys = pgTable(
   (table) => [
     uniqueIndex("idempotency_keys_scope_uidx").on(table.orgId, table.route, table.key),
     index("idempotency_keys_expiry_idx").on(table.expiresAt),
+  ],
+);
+
+export const webhookReplayRequests = pgTable(
+  "webhook_replay_requests",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    /** Always the ORIGINAL event; a replay execution row can never be the target. */
+    outboxEventId: text("outbox_event_id").notNull().references(() => outboxEvents.id, { onDelete: "cascade" }),
+    /** The historical attempt that motivated this replay, when the operator started from one. */
+    sourceDeliveryId: text("source_delivery_id").references(() => webhookDeliveries.id, { onDelete: "set null" }),
+    requestedByUserId: text("requested_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    requestReason: text("request_reason"),
+    state: webhookReplayStateEnum("state").notNull().default("pending"),
+    /** Machine-readable outcome, reusing the 2C.1 reason-code vocabulary. */
+    resultCode: text("result_code"),
+    resultDetail: text("result_detail"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }),
+    completedAt: timestamp("completed_at", { withTimezone: true, mode: "date" }),
+  },
+  (table) => [
+    index("webhook_replay_requests_org_created_idx").on(table.orgId, table.createdAt, table.id),
+    index("webhook_replay_requests_event_idx").on(table.outboxEventId),
   ],
 );

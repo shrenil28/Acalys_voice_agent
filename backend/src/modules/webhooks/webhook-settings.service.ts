@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { Injectable } from "@nestjs/common";
 import { and, desc, eq, lt, or, sql } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
-import { auditEvents, organizations, webhookDeliveries } from "../../common/db/schema.js";
+import { auditEvents, organizations, outboxEvents, webhookDeliveries } from "../../common/db/schema.js";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { newId } from "../../common/security/ids.js";
@@ -32,13 +32,28 @@ export type WebhookDeliveryListItem = {
   reasonCode: string | null;
   reason: string | null;
   createdAt: string;
+  /** True when this attempt came from an operator-requested replay rather than the original delivery. */
+  isReplay: boolean;
+  /** The replay that produced this attempt, when it is a replay. */
+  replayRequestId: string | null;
+  /**
+   * The event this attempt belongs to. For a replay attempt this is the ORIGINAL event, so
+   * every attempt of one logical event groups together regardless of how it was executed.
+   */
+  eventId: string;
 };
 
-function serializeDelivery(row: WebhookDeliveryRow): WebhookDeliveryListItem {
+function serializeDelivery(
+  row: WebhookDeliveryRow,
+  replay: { replayOfEventId: string | null; replayRequestId: string | null } = { replayOfEventId: null, replayRequestId: null },
+): WebhookDeliveryListItem {
   return {
     id: row.id, outboxEventId: row.outboxEventId, eventType: row.eventType, url: row.url,
     attempt: row.attempt, outcome: row.outcome, statusCode: row.statusCode, retryable: row.retryable,
     reasonCode: row.reasonCode, reason: row.reason, createdAt: row.createdAt.toISOString(),
+    isReplay: replay.replayRequestId !== null,
+    replayRequestId: replay.replayRequestId,
+    eventId: replay.replayOfEventId ?? row.outboxEventId,
   };
 }
 
@@ -202,7 +217,13 @@ export class WebhookSettingsService {
         )
       : undefined;
 
-    const rows = await this.database.db.select().from(webhookDeliveries)
+    // One join rather than a per-row lookup: replay provenance lives on the execution row,
+    // so an attempt can report the ORIGINAL event it belongs to without denormalizing (and
+    // risking drift) into the append-only delivery history.
+    const rows = await this.database.db
+      .select({ delivery: webhookDeliveries, replayOfEventId: outboxEvents.replayOfEventId, replayRequestId: outboxEvents.replayRequestId })
+      .from(webhookDeliveries)
+      .innerJoin(outboxEvents, eq(outboxEvents.id, webhookDeliveries.outboxEventId))
       .where(cursorCondition ? and(eq(webhookDeliveries.orgId, orgId), cursorCondition) : eq(webhookDeliveries.orgId, orgId))
       .orderBy(desc(webhookDeliveries.createdAt), desc(webhookDeliveries.id))
       .limit(query.limit + 1);
@@ -214,8 +235,8 @@ export class WebhookSettingsService {
     const totalCount = countRows[0]?.count ?? 0;
 
     return {
-      items: page.map(serializeDelivery),
-      nextCursor: hasMore ? encodeCursor(page[page.length - 1]!) : undefined,
+      items: page.map((row) => serializeDelivery(row.delivery, row)),
+      nextCursor: hasMore ? encodeCursor(page[page.length - 1]!.delivery) : undefined,
       totalCount,
     };
   }
