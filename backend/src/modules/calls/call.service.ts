@@ -10,7 +10,6 @@ import {
   callStateTransitions,
   idempotencyKeys,
   organizationConcurrencyLimits,
-  outboxEvents,
   phoneNumbers,
   squads,
 } from "../../common/db/schema.js";
@@ -25,6 +24,7 @@ import { assertCallTransition } from "./call-state-machine.js";
 import { serializeCall } from "./call.presenter.js";
 import type { CreateCallInput } from "./call.schemas.js";
 import type { CallEntity, CallStatus, SubscriptionLimits } from "./call.types.js";
+import { emitPlatformEvent, emitPlatformEvents } from "../../common/events/outbox-emitter.js";
 
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60_000;
 const DEFAULT_MAX_DISPATCH_ATTEMPTS = 8;
@@ -170,11 +170,9 @@ export class CallService {
           metadata: {},
           createdAt: now,
         })));
-        await tx.insert(outboxEvents).values(plans.map(({ callId }) => ({
-          id: newId("event"),
+        await emitPlatformEvents(tx, plans.map(({ callId }) => ({
           orgId,
-          eventType: input.schedulePlan ? "call.scheduled" : "call.queued",
-          aggregateType: "call",
+          type: input.schedulePlan ? ("call.scheduled" as const) : ("call.queued" as const),
           aggregateId: callId,
           payload: {
             callId,
@@ -324,11 +322,9 @@ export class CallService {
       metadata: {},
       createdAt: now,
     });
-    await tx.insert(outboxEvents).values({
-      id: newId("event"),
+    await emitPlatformEvent(tx, {
       orgId,
-      eventType: "call.status.updated",
-      aggregateType: "call",
+      type: "call.status.updated",
       aggregateId: id,
       payload: { callId: id, fromStatus: row.status, toStatus },
       createdAt: now,

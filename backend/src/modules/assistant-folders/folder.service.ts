@@ -3,10 +3,12 @@ import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
 import { isPostgresConstraint } from "../../common/db/postgres-error.js";
 import { assistantFolderOrderKey, assistantOrderKey, assistantRelocationKey, lockTextKeys } from "../../common/db/advisory-lock.js";
-import { assistantFolders, assistants, auditEvents, outboxEvents } from "../../common/db/schema.js";
+import { assistantFolders, assistants, auditEvents } from "../../common/db/schema.js";
 import { Errors } from "../../common/errors/api-error.js";
 import type { Principal } from "../../common/http/request-context.js";
 import { newId } from "../../common/security/ids.js";
+import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
+import type { PlatformEventType } from "../../common/events/event-catalog.js";
 
 function normalizeName(name: string): string {
   return name.trim().normalize("NFKC").toLocaleLowerCase("en-US");
@@ -169,11 +171,9 @@ export class AssistantFolderService {
           requestId,
           metadata: { folderId: null, reason: "folder_deleted", deletedFolderId: id },
         });
-        await tx.insert(outboxEvents).values({
-          id: newId("event"),
+        await emitPlatformEvent(tx, {
           orgId,
-          eventType: "assistant.moved",
-          aggregateType: "assistant",
+          type: "assistant.moved",
           aggregateId: assistant.id,
           payload: { id: assistant.id, folderId: null, reason: "folder_deleted", deletedFolderId: id },
         });
@@ -211,7 +211,7 @@ export class AssistantFolderService {
     orgId: string,
     principal: Principal,
     requestId: string | undefined,
-    eventType: string,
+    eventType: PlatformEventType,
     resourceId: string,
     metadata: Record<string, unknown>,
   ) {
@@ -227,11 +227,9 @@ export class AssistantFolderService {
       requestId,
       metadata,
     });
-    await tx.insert(outboxEvents).values({
-      id: newId("event"),
+    await emitPlatformEvent(tx, {
       orgId,
-      eventType,
-      aggregateType: "assistant_folder",
+      type: eventType,
       aggregateId: resourceId,
       payload: { id: resourceId, ...metadata },
     });

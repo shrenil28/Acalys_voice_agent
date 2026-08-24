@@ -3,10 +3,11 @@ import { and, desc, eq, isNull } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { Database } from "../../common/db/database.js";
 import { isPostgresConstraint } from "../../common/db/postgres-error.js";
-import { auditEvents, organizationCredentials, outboxEvents, toolDrafts, tools } from "../../common/db/schema.js";
+import { auditEvents, organizationCredentials, toolDrafts, tools } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { newId } from "../../common/security/ids.js";
 import type { CreateCredentialInput } from "./credential.schemas.js";
+import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 
 function normalizeCredentialName(value: string): string {
   return value.trim().normalize("NFKC").toLowerCase();
@@ -86,11 +87,9 @@ export class CredentialService {
           requestId,
           metadata: { name: input.name, tokenOrigin: new URL(input.tokenUrl).origin, hasScope: input.scope.length > 0 },
         });
-        await tx.insert(outboxEvents).values({
-          id: newId("event"),
+        await emitPlatformEvent(tx, {
           orgId,
-          eventType: "credential.created",
-          aggregateType: "credential",
+          type: "credential.created",
           aggregateId: id,
           payload: { id, name: input.name },
         });
@@ -161,11 +160,9 @@ export class CredentialService {
         requestId,
         metadata: { name: credential.name },
       });
-      await tx.insert(outboxEvents).values({
-        id: newId("event"),
+      await emitPlatformEvent(tx, {
         orgId,
-        eventType: "credential.deleted",
-        aggregateType: "credential",
+        type: "credential.deleted",
         aggregateId: id,
         payload: { id },
       });

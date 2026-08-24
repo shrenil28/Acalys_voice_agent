@@ -25,7 +25,7 @@ export class WebhookSettingsController {
   @RequirePermissions("org:write")
   update(@Body() body: unknown, @CurrentPrincipal() principal: Principal, @CurrentRequestId() requestId: string) {
     const input = parseWith(UpdateWebhookSettingsSchema, body);
-    return this.settings.updateDefaultServerUrl(principal.orgId, principal.userId, input.defaultServerUrl, requestId);
+    return this.settings.updateSettings(principal.orgId, principal.userId, input, requestId);
   }
 
   @Post("rotate-secret")

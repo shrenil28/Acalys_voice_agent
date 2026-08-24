@@ -8,6 +8,14 @@ import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { newId } from "../../common/security/ids.js";
 import { organizationSigningSecretAad } from "./webhook-signing.js";
 import { webhookUrlDescriptor } from "./webhook-url.js";
+import {
+  InvalidSubscriptionError,
+  availableEventTypes,
+  normalizeSubscribedEventTypes,
+  sanitizeStoredSubscriptions,
+  subscriptionMode,
+  type SubscriptionMode,
+} from "./webhook-subscription-policy.js";
 
 type WebhookDeliveryRow = typeof webhookDeliveries.$inferSelect;
 
@@ -20,6 +28,8 @@ export type WebhookDeliveryListItem = {
   outcome: WebhookDeliveryRow["outcome"];
   statusCode: number | null;
   retryable: boolean | null;
+  /** Stable machine-readable outcome code; `reason` is the human-readable detail. */
+  reasonCode: string | null;
   reason: string | null;
   createdAt: string;
 };
@@ -28,9 +38,18 @@ function serializeDelivery(row: WebhookDeliveryRow): WebhookDeliveryListItem {
   return {
     id: row.id, outboxEventId: row.outboxEventId, eventType: row.eventType, url: row.url,
     attempt: row.attempt, outcome: row.outcome, statusCode: row.statusCode, retryable: row.retryable,
-    reason: row.reason, createdAt: row.createdAt.toISOString(),
+    reasonCode: row.reasonCode, reason: row.reason, createdAt: row.createdAt.toISOString(),
   };
 }
+
+export type WebhookSettingsView = {
+  defaultServerUrl: string;
+  hasSigningSecret: boolean;
+  subscribedEventTypes: string[];
+  /** "all" when the allowlist is empty. Explicit so clients never infer it. */
+  subscriptionMode: SubscriptionMode;
+  availableEventTypes: ReturnType<typeof availableEventTypes>;
+};
 
 type DeliveryCursor = { c: string; i: string };
 
@@ -59,27 +78,96 @@ function decodeCursor(raw: string): DeliveryCursor {
 export class WebhookSettingsService {
   constructor(private readonly database: Database, private readonly encryption: EncryptionService) {}
 
-  async getSettings(orgId: string): Promise<{ defaultServerUrl: string; hasSigningSecret: boolean }> {
+  async getSettings(orgId: string): Promise<WebhookSettingsView> {
     const [org] = await this.database.db.select({
       defaultServerUrl: organizations.defaultServerUrl,
       webhookSigningSecretCiphertext: organizations.webhookSigningSecretCiphertext,
+      webhookSubscribedEventTypes: organizations.webhookSubscribedEventTypes,
     }).from(organizations).where(eq(organizations.id, orgId)).limit(1);
     if (!org) throw Errors.notFound("organization");
-    return { defaultServerUrl: org.defaultServerUrl, hasSigningSecret: org.webhookSigningSecretCiphertext !== null };
+
+    const subscribedEventTypes = sanitizeStoredSubscriptions(org.webhookSubscribedEventTypes);
+    return {
+      defaultServerUrl: org.defaultServerUrl,
+      hasSigningSecret: org.webhookSigningSecretCiphertext !== null,
+      subscribedEventTypes,
+      // Stated explicitly so a client never has to infer that an empty list means "all".
+      subscriptionMode: subscriptionMode(subscribedEventTypes),
+      // Served from the catalog so the dashboard never hardcodes event types, and so
+      // internal events can never appear in the subscription UI.
+      availableEventTypes: availableEventTypes(),
+    };
   }
 
-  async updateDefaultServerUrl(orgId: string, userId: string | undefined, defaultServerUrl: string, requestId?: string): Promise<{ defaultServerUrl: string }> {
+  /**
+   * Update the destination, the event subscription, or both.
+   *
+   * Both fields are optional and independently updatable, so an absent field is left
+   * untouched rather than reset. The whole change is one transaction with its audit row.
+   */
+  async updateSettings(
+    orgId: string,
+    userId: string | undefined,
+    input: { defaultServerUrl?: string; subscribedEventTypes?: string[] },
+    requestId?: string,
+  ): Promise<WebhookSettingsView> {
+    // Validate before opening the transaction so a rejected request never takes a row lock.
+    let normalizedSubscriptions: string[] | undefined;
+    if (input.subscribedEventTypes !== undefined) {
+      try {
+        normalizedSubscriptions = normalizeSubscribedEventTypes(input.subscribedEventTypes);
+      } catch (error) {
+        if (error instanceof InvalidSubscriptionError) {
+          throw Errors.validation({ subscribedEventTypes: error.message, invalidEventTypes: error.invalidEventTypes });
+        }
+        throw error;
+      }
+    }
+
     await this.database.db.transaction(async (tx) => {
-      const [updated] = await tx.update(organizations).set({ defaultServerUrl, updatedAt: sql`clock_timestamp()` })
-        .where(eq(organizations.id, orgId)).returning({ id: organizations.id });
+      // Lock and read the prior state so the audit record can show the actual transition
+      // rather than only the requested value.
+      const [current] = await tx.select({
+        defaultServerUrl: organizations.defaultServerUrl,
+        webhookSubscribedEventTypes: organizations.webhookSubscribedEventTypes,
+      }).from(organizations).where(eq(organizations.id, orgId)).limit(1).for("update");
+      if (!current) throw Errors.notFound("organization");
+
+      const [updated] = await tx.update(organizations).set({
+        ...(input.defaultServerUrl !== undefined ? { defaultServerUrl: input.defaultServerUrl } : {}),
+        ...(normalizedSubscriptions !== undefined ? { webhookSubscribedEventTypes: normalizedSubscriptions } : {}),
+        updatedAt: sql`clock_timestamp()`,
+      }).where(eq(organizations.id, orgId)).returning({ id: organizations.id });
       if (!updated) throw Errors.notFound("organization");
+
+      const previousSubscriptions = sanitizeStoredSubscriptions(current.webhookSubscribedEventTypes);
+      // Changing where events go, or which events go there, is an integration-security
+      // change. Record who did it and the exact transition -- never the raw URL, only a
+      // non-secret descriptor, matching how this action already audited the destination.
       await tx.insert(auditEvents).values({
         id: newId("audit"), orgId, actorType: "user", actorId: userId ?? null,
         action: "organization.webhook_settings.updated", resourceType: "organization", resourceId: orgId, requestId,
-        metadata: { endpoint: defaultServerUrl ? webhookUrlDescriptor(defaultServerUrl) : null, configured: defaultServerUrl.length > 0 },
+        metadata: {
+          ...(input.defaultServerUrl !== undefined
+            ? {
+                endpoint: input.defaultServerUrl ? webhookUrlDescriptor(input.defaultServerUrl) : null,
+                configured: input.defaultServerUrl.length > 0,
+                previousEndpoint: current.defaultServerUrl ? webhookUrlDescriptor(current.defaultServerUrl) : null,
+              }
+            : {}),
+          ...(normalizedSubscriptions !== undefined
+            ? {
+                previousSubscriptionMode: subscriptionMode(previousSubscriptions),
+                subscriptionMode: subscriptionMode(normalizedSubscriptions),
+                previousSubscribedEventTypes: previousSubscriptions,
+                subscribedEventTypes: normalizedSubscriptions,
+              }
+            : {}),
+        },
       });
     });
-    return { defaultServerUrl };
+
+    return this.getSettings(orgId);
   }
 
   async rotateSigningSecret(orgId: string, userId: string | undefined, requestId?: string): Promise<{ signingSecret: string }> {

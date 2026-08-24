@@ -16,7 +16,6 @@ import {
   assistants,
   assistantVersions,
   auditEvents,
-  outboxEvents,
 } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import type { Principal } from "../../common/http/request-context.js";
@@ -38,6 +37,8 @@ import type { AssistantWithRevision } from "./assistant.types.js";
 import { AssistantToolBindingService } from "./assistant-tool-binding.service.js";
 import { assistantDraftSecretAad, assistantSecretAad } from "./assistant-secret-aad.js";
 import { assistantVersionSnapshotHash, verifyAssistantVersionSnapshot } from "./assistant-version-integrity.js";
+import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
+import type { PlatformEventType } from "../../common/events/event-catalog.js";
 
 type WriteContext = {
   principal: Principal;
@@ -1291,7 +1292,7 @@ export class AssistantVersionService {
     tx: any,
     context: WriteContext,
     orgId: string,
-    eventType: string,
+    eventType: PlatformEventType,
     assistantId: string,
     metadata: Record<string, unknown>,
   ): Promise<void> {
@@ -1307,11 +1308,9 @@ export class AssistantVersionService {
       requestId: context.requestId,
       metadata,
     });
-    await tx.insert(outboxEvents).values({
-      id: newId("event"),
+    await emitPlatformEvent(tx, {
       orgId,
-      eventType,
-      aggregateType: "assistant",
+      type: eventType,
       aggregateId: assistantId,
       payload: { id: assistantId, ...metadata },
     });

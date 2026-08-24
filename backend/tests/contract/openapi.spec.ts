@@ -338,4 +338,39 @@ describe("phase-one OpenAPI contract", () => {
     expect(dashboardCall?.allOf?.[1]?.additionalProperties).toBeUndefined();
   });
 
+
+  it("documents webhook settings including the all-vs-allowlist semantic and 422 contract", () => {
+    const get = PHASE1_OPENAPI.paths?.["/dashboard/v1/organization/webhook-settings"]?.get as any;
+    const patch = PHASE1_OPENAPI.paths?.["/dashboard/v1/organization/webhook-settings"]?.patch as any;
+    expect(get).toBeDefined();
+    expect(patch).toBeDefined();
+    expect(get.security).toEqual([{ DashboardSession: [] }]);
+    expect(patch.security).toEqual([{ DashboardSession: [] }]);
+    // Unknown / internal event types must be a documented 422, not an undocumented 500.
+    expect(patch.responses?.["422"]).toBeDefined();
+    expect(patch.responses?.["403"]).toBeDefined();
+
+    const settings = (PHASE1_OPENAPI.components?.schemas as any)?.WebhookSettings;
+    expect(settings.required).toContain("subscriptionMode");
+    expect(settings.required).toContain("availableEventTypes");
+    expect(settings.properties.subscriptionMode.enum).toEqual(["all", "allowlist"]);
+    // The empty-means-all rule is the single most misreadable part of this contract, so it
+    // must be stated in the document rather than left for a client to infer.
+    expect(settings.properties.subscribedEventTypes.description).toMatch(/empty means all/i);
+
+    const request = (PHASE1_OPENAPI.components?.schemas as any)?.UpdateWebhookSettingsRequest;
+    expect(request.minProperties).toBe(1);
+    expect(request.additionalProperties).toBe(false);
+    expect(request.properties.subscribedEventTypes.maxItems).toBe(200);
+  });
+
+  it("describes the event catalog without letting clients hardcode or see internal events", () => {
+    const definition = (PHASE1_OPENAPI.components?.schemas as any)?.WebhookEventTypeDefinition;
+    expect(definition.required).toEqual(["type", "domain", "label", "description"]);
+    // A domain field exists precisely so clients never parse the dotted type string.
+    expect(definition.properties.domain.enum).toContain("calls");
+    expect(definition.description).toMatch(/internal events/i);
+    // Deprecation is expressible, because a published event type is public contract.
+    expect(definition.properties.deprecated).toBeDefined();
+  });
 });

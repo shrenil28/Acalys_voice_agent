@@ -10,6 +10,13 @@ import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js"
 import { WEBHOOK_SENDER, type WebhookDeliveryResult, type WebhookSender } from "./webhook-sender.js";
 import { organizationSigningSecretAad } from "./webhook-signing.js";
 import { webhookUrlDescriptor } from "./webhook-url.js";
+import {
+  WEBHOOK_SKIP_REASONS,
+  decideWebhookDelivery,
+  sanitizeStoredSubscriptions,
+  webhookSkipDetail,
+  type WebhookSkipReason,
+} from "./webhook-subscription-policy.js";
 
 const WORKER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
 const STALE_SAFETY_MS = 5_000;
@@ -107,10 +114,21 @@ export class OutboxPublisherService implements OnModuleDestroy {
       if (!row) break;
       const outcome = await this.deliverOne(row).catch(async (error): Promise<DeliveryOutcome> => {
         const reason = `internal webhook delivery failure (${error instanceof Error ? error.name : typeof error})`;
-        const [org] = await this.database.db.select({ defaultServerUrl: organizations.defaultServerUrl })
-          .from(organizations).where(eq(organizations.id, row.orgId)).limit(1);
+        const [org] = await this.database.db.select({
+          defaultServerUrl: organizations.defaultServerUrl,
+          webhookSubscribedEventTypes: organizations.webhookSubscribedEventTypes,
+        }).from(organizations).where(eq(organizations.id, row.orgId)).limit(1);
         if (!org) return "stale";
-        if (!org.defaultServerUrl) return this.finalizeSkipped(row);
+        // Re-decide through the same evaluator rather than looking at the destination alone.
+        // Recording an undeliverable event as a failed request would both misreport an HTTP
+        // attempt that never happened and schedule retries for something that must never ship.
+        const decision = decideWebhookDelivery({
+          eventType: row.eventType,
+          destinationUrl: org.defaultServerUrl,
+          subscribedEventTypes: sanitizeStoredSubscriptions(org.webhookSubscribedEventTypes),
+        });
+        if (decision.action === "defer") return this.finalizeFailure(row, undefined, true, decision.detail, decision.reason);
+        if (decision.action === "skip") return this.finalizeSkipped(row, decision.reason, decision.detail);
         return this.finalizeFailure(row, org.defaultServerUrl, true, reason);
       });
       if (outcome === "delivered") delivered += 1;
@@ -188,6 +206,9 @@ export class OutboxPublisherService implements OnModuleDestroy {
             attempt,
             outcome: configuredUrl ? "failed" : "skipped",
             retryable: configuredUrl ? false : null,
+            // A skipped row must always carry a machine-readable code. Reaching here with no
+            // destination means the event was never attempted for that reason.
+            reasonCode: configuredUrl ? null : WEBHOOK_SKIP_REASONS.noDestination,
             reason: terminalReason,
           });
           if (!configuredUrl) {
@@ -304,6 +325,7 @@ export class OutboxPublisherService implements OnModuleDestroy {
           attempt,
           outcome: configuredUrl ? "failed" : "skipped",
           retryable: configuredUrl ? true : null,
+          reasonCode: configuredUrl ? null : WEBHOOK_SKIP_REASONS.noDestination,
           reason: configuredUrl ? reason : "worker lease expired before no-destination processing completed",
         });
 
@@ -423,8 +445,22 @@ export class OutboxPublisherService implements OnModuleDestroy {
     const [org] = await this.database.db.select().from(organizations).where(eq(organizations.id, row.orgId)).limit(1);
     if (!org) return "stale";
 
-    if (!org.defaultServerUrl) {
-      return this.finalizeSkipped(row);
+    // The subscription policy read here is authoritative for THIS attempt. It is sampled
+    // before any network call and no transaction is held across the HTTP request, so a
+    // concurrent settings change simply applies from the next attempt onward.
+    const decision = decideWebhookDelivery({
+      eventType: row.eventType,
+      destinationUrl: org.defaultServerUrl,
+      subscribedEventTypes: sanitizeStoredSubscriptions(org.webhookSubscribedEventTypes),
+    });
+    if (decision.action === "defer") {
+      // Retryable and never terminal: a newer worker may recognize this type. The existing
+      // attempt budget still dead-letters a genuinely corrupt row, which is visible, rather
+      // than silently marking it handled.
+      return this.finalizeFailure(row, undefined, true, decision.detail, decision.reason);
+    }
+    if (decision.action === "skip") {
+      return this.finalizeSkipped(row, decision.reason, decision.detail);
     }
 
     const secret = await this.getOrCreateSigningSecret(org.id);
@@ -472,7 +508,18 @@ export class OutboxPublisherService implements OnModuleDestroy {
     return this.finalizeFailure(row, org.defaultServerUrl, result.retryable, result.reason);
   }
 
-  private async finalizeSkipped(row: OutboxRow): Promise<DeliveryOutcome> {
+  /**
+   * Terminalize an event that will never be attempted over the network.
+   *
+   * The reason is a machine-readable code so delivery replay can apply a precise policy
+   * later instead of reverse-engineering prose. It is recorded as a `skipped` outcome --
+   * never as a failed request -- because no HTTP attempt occurred.
+   */
+  private async finalizeSkipped(
+    row: OutboxRow,
+    reason: WebhookSkipReason = WEBHOOK_SKIP_REASONS.noDestination,
+    detail: string = webhookSkipDetail(WEBHOOK_SKIP_REASONS.noDestination),
+  ): Promise<DeliveryOutcome> {
     return this.database.db.transaction(async (tx) => {
       const authorityNow = await databaseAuthorityNow(tx);
       const [updated] = await tx.update(outboxEvents).set({
@@ -486,7 +533,7 @@ export class OutboxPublisherService implements OnModuleDestroy {
 
       await tx.insert(webhookDeliveries).values({
         id: newId("webhookDelivery"), orgId: row.orgId, outboxEventId: row.id, eventType: row.eventType,
-        attempt: row.attempts, outcome: "skipped", reason: "no default_server_url configured for this organization",
+        attempt: row.attempts, outcome: "skipped", reasonCode: reason, reason: detail,
       });
       return "skipped";
     });
@@ -512,7 +559,20 @@ export class OutboxPublisherService implements OnModuleDestroy {
     });
   }
 
-  private async finalizeFailure(row: OutboxRow, url: string | undefined, retryable: boolean, rawReason: unknown): Promise<DeliveryOutcome> {
+  /**
+   * Record a non-terminal (or budget-exhausted) outcome for the current attempt.
+   *
+   * With no `url` no HTTP request was made, so history records `skipped` and must carry a
+   * machine-readable code. The outbox state -- pending vs failed -- is what distinguishes
+   * "will be retried" from "terminal", not the history outcome.
+   */
+  private async finalizeFailure(
+    row: OutboxRow,
+    url: string | undefined,
+    retryable: boolean,
+    rawReason: unknown,
+    nonAttemptReasonCode: WebhookSkipReason = WEBHOOK_SKIP_REASONS.noDestination,
+  ): Promise<DeliveryOutcome> {
     const reason = sanitizeFailureReason(rawReason);
     return this.database.db.transaction(async (tx) => {
       const authorityNow = await databaseAuthorityNow(tx);
@@ -537,6 +597,7 @@ export class OutboxPublisherService implements OnModuleDestroy {
         attempt: row.attempts,
         outcome: url ? "failed" : "skipped",
         retryable: url ? retryable : null,
+        reasonCode: url ? null : nonAttemptReasonCode,
         reason,
       });
       return deadLetter ? "dead_lettered" : "retried";

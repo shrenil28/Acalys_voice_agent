@@ -12,6 +12,7 @@ import { useState } from "react";
 import { Check, Copy, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Toggle } from "../assistants/panel-primitives";
+import { WebhookEventSubscriptions } from "./WebhookEventSubscriptions";
 import { Field, SETTINGS_INPUT, SettingsCard, SettingsHeader } from "./SettingsShell";
 import {
   AuthorizationBlock,
@@ -168,6 +169,13 @@ export function GeneralSettingsView() {
                 label="Auto Transcriber Fallback for New Assistants"
               />
             </div>
+          </SettingsCard>
+
+          <SettingsCard
+            title="Webhook Events"
+            description="Which platform events Acalys delivers to your Server URL. Selecting nothing means every event, including ones added later."
+          >
+            <WebhookEventSubscriptions />
           </SettingsCard>
 
           <SettingsCard

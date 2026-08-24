@@ -10,7 +10,6 @@ import {
   auditEvents,
   idempotencyKeys,
   organizationCredentials,
-  outboxEvents,
   toolDraftHttpHeaders,
   toolDrafts,
   toolHttpHeaders,
@@ -30,6 +29,8 @@ import {
   type PatchToolInput,
   type ToolDocument,
 } from "./tool.schemas.js";
+import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
+import type { PlatformEventType } from "../../common/events/event-catalog.js";
 
 type WriteContext = { principal: Principal; requestId?: string };
 type ToolRow = typeof tools.$inferSelect;
@@ -732,15 +733,15 @@ export class ToolService {
   }
 
 
-  private async appendEvents(tx: any, context: WriteContext, orgId: string, eventType: string, toolId: string, metadata: Record<string, unknown>) {
+  private async appendEvents(tx: any, context: WriteContext, orgId: string, eventType: PlatformEventType, toolId: string, metadata: Record<string, unknown>) {
     const actorType = context.principal.authType === "apiKey" ? "api_key" : "user";
     const actorId = context.principal.userId ?? context.principal.apiKeyId ?? context.principal.actorId;
     await tx.insert(auditEvents).values({
       id: newId("audit"), orgId, actorType, actorId, action: eventType,
       resourceType: "tool", resourceId: toolId, requestId: context.requestId, metadata,
     });
-    await tx.insert(outboxEvents).values({
-      id: newId("event"), orgId, eventType, aggregateType: "tool", aggregateId: toolId,
+    await emitPlatformEvent(tx, {
+      orgId, type: eventType, aggregateId: toolId,
       payload: { id: toolId, ...metadata },
     });
   }

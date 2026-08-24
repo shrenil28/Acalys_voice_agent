@@ -11,7 +11,6 @@ import {
   assistantDrafts,
   assistantToolBindings,
   auditEvents,
-  outboxEvents,
   toolVersions,
 } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
@@ -30,6 +29,7 @@ import type { PublicAssistantDraftEntity } from "./assistant-draft.types.js";
 import { AssistantToolBindingService } from "./assistant-tool-binding.service.js";
 import { AssistantVersionService } from "./assistant-version.service.js";
 import { splitPublicAssistantInput, type PublicAssistantToolRefInput } from "./public-assistant.schemas.js";
+import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 
 export type AssistantDraftWriteContext = {
   principal: Principal;
@@ -259,11 +259,9 @@ export class AssistantDraftService {
         requestId: context.requestId,
         metadata: eventMetadata,
       });
-      await tx.insert(outboxEvents).values({
-        id: newId("event"),
+      await emitPlatformEvent(tx, {
         orgId,
-        eventType: "assistant.draft.created",
-        aggregateType: "assistant",
+        type: "assistant.draft.created",
         aggregateId: assistantId,
         payload: { assistantId, ...eventMetadata },
       });

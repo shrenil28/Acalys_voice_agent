@@ -11,7 +11,6 @@ import {
   assistantToolBindings,
   assistants,
   auditEvents,
-  outboxEvents,
   tools,
   toolVersions,
 } from "../../common/db/schema.js";
@@ -23,6 +22,8 @@ import type { AssistantToolBindingInput } from "./assistant-tool-binding.schemas
 import type { PublicAssistantToolRefInput } from "./public-assistant.schemas.js";
 import type { PublicAssistantToolRef } from "./public-assistant.types.js";
 import type { AssistantToolBindingEntity } from "./assistant-tool-binding.types.js";
+import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
+import type { PlatformEventType } from "../../common/events/event-catalog.js";
 
 type WriteContext = { principal: Principal; requestId?: string };
 type AssistantRow = typeof assistants.$inferSelect;
@@ -441,7 +442,7 @@ export class AssistantToolBindingService {
     tx: any,
     context: WriteContext,
     orgId: string,
-    action: string,
+    action: PlatformEventType,
     assistantId: string,
     metadata: Record<string, unknown>,
   ) {
@@ -457,11 +458,9 @@ export class AssistantToolBindingService {
       requestId: context.requestId,
       metadata,
     });
-    await tx.insert(outboxEvents).values({
-      id: newId("event"),
+    await emitPlatformEvent(tx, {
       orgId,
-      eventType: action,
-      aggregateType: "assistant",
+      type: action,
       aggregateId: assistantId,
       payload: { assistantId, ...metadata },
     });

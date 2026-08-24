@@ -11,7 +11,6 @@ import {
   callRuntimeResolutions,
   calls,
   organizationConcurrencyLimits,
-  outboxEvents,
 } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js";
@@ -19,6 +18,8 @@ import { constantTimeEqual, randomToken, sha256Hex } from "../../common/security
 import { newId } from "../../common/security/ids.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
 import { CallService } from "./call.service.js";
+import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
+import type { PlatformEventType } from "../../common/events/event-catalog.js";
 
 const DEFAULT_LEASE_MS = 30_000;
 const MAX_LEASE_EXTENSION_MS = 5 * 60_000;
@@ -1043,13 +1044,10 @@ export class CallDispatcherService {
       .where(and(eq(callConcurrencyLeases.id, lease.id), isNull(callConcurrencyLeases.releasedAt)));
   }
 
-  private async appendDispatchEventTx(tx: any, orgId: string, eventType: string, callId: string, payload: Record<string, unknown>, now: Date): Promise<void> {
-    await tx.insert(outboxEvents).values({
-      id: newId("event"), orgId, eventType, aggregateType: "call", aggregateId: callId,
-      // Deliberately only identifiers/numbers/safe failure codes. Lease tokens and failure messages
-      // are never copied into the outbox.
-      payload: { callId, ...payload }, createdAt: now,
-    });
+  private async appendDispatchEventTx(tx: any, orgId: string, eventType: PlatformEventType, callId: string, payload: Record<string, unknown>, now: Date): Promise<void> {
+    // Deliberately only identifiers/numbers/safe failure codes. Lease tokens and failure messages
+    // are never copied into the outbox.
+    await emitPlatformEvent(tx, { orgId, type: eventType, aggregateId: callId, payload: { callId, ...payload }, createdAt: now });
   }
 
   private async appendAuditTx(tx: any, orgId: string, action: string, callId: string, metadata: Record<string, unknown>, now: Date, actorType = "system", actorId?: string): Promise<void> {

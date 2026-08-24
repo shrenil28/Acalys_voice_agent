@@ -65,7 +65,7 @@ async function createOrg(harness: Harness, suffix: string, defaultServerUrl = ""
 
 async function insertEvent(harness: Harness, orgId: string, id: string): Promise<void> {
   await harness.database.db.insert(outboxEvents).values({
-    id, orgId, eventType: "test.event", aggregateType: "test", aggregateId: "agg-1", payload: { hello: "world" },
+    id, orgId, eventType: "assistant.created", aggregateType: "test", aggregateId: "agg-1", payload: { hello: "world" },
   });
 }
 
@@ -354,7 +354,7 @@ describe.sequential("Phase 2 outbox publisher", () => {
     await harness.sql.begin(async (tx) => {
       await tx`
         INSERT INTO webhook_deliveries (id, org_id, outbox_event_id, event_type, url, attempt, outcome, retryable, reason)
-        VALUES ('whd-core-retry', ${orgId}, ${"evt-core-1"}, 'test.event', 'https://example.com/hooks', 1, 'failed', true, 'fixture retry evidence')
+        VALUES ('whd-core-retry', ${orgId}, ${"evt-core-1"}, 'assistant.created', 'https://example.com/hooks', 1, 'failed', true, 'fixture retry evidence')
       `;
       await tx`
         UPDATE outbox_events
@@ -385,8 +385,8 @@ describe.sequential("Phase 2 outbox publisher", () => {
 
     await harness.sql.begin(async (tx) => {
       await tx`
-        INSERT INTO webhook_deliveries (id, org_id, outbox_event_id, event_type, attempt, outcome, reason)
-        VALUES ('whd-core-terminal', ${orgId}, ${"evt-core-1"}, 'test.event', 2, 'skipped', 'fixture terminal evidence')
+        INSERT INTO webhook_deliveries (id, org_id, outbox_event_id, event_type, attempt, outcome, reason_code, reason)
+        VALUES ('whd-core-terminal', ${orgId}, ${"evt-core-1"}, 'assistant.created', 2, 'skipped', 'no_destination', 'fixture terminal evidence')
       `;
       await tx`
         UPDATE outbox_events
@@ -410,20 +410,20 @@ describe.sequential("Phase 2 outbox publisher", () => {
 
     await expect(harness.sql`
       INSERT INTO webhook_deliveries (id, org_id, outbox_event_id, event_type, url, attempt, outcome, retryable, reason)
-      VALUES ('whd-cross-tenant', ${orgB}, ${"evt-history-parent"}, 'test.event', 'https://example.net/hooks', 1, 'failed', true, 'x')
+      VALUES ('whd-cross-tenant', ${orgB}, ${"evt-history-parent"}, 'assistant.created', 'https://example.net/hooks', 1, 'failed', true, 'x')
     `).rejects.toMatchObject({ code: "23514", constraint_name: "webhook_deliveries_parent_identity_chk" });
 
     await harness.sql`
       INSERT INTO webhook_deliveries (id, org_id, outbox_event_id, event_type, url, attempt, outcome, retryable, reason)
-      VALUES ('whd-valid-once', ${orgA}, ${"evt-history-parent"}, 'test.event', 'https://example.com/hooks', 1, 'failed', true, 'legacy recorded failure')
+      VALUES ('whd-valid-once', ${orgA}, ${"evt-history-parent"}, 'assistant.created', 'https://example.com/hooks', 1, 'failed', true, 'legacy recorded failure')
     `;
     await expect(harness.sql`
       INSERT INTO webhook_deliveries (id, org_id, outbox_event_id, event_type, url, attempt, outcome, retryable, reason)
-      VALUES ('whd-duplicate', ${orgA}, ${"evt-history-parent"}, 'test.event', 'https://example.com/hooks', 1, 'failed', true, 'duplicate')
+      VALUES ('whd-duplicate', ${orgA}, ${"evt-history-parent"}, 'assistant.created', 'https://example.com/hooks', 1, 'failed', true, 'duplicate')
     `).rejects.toMatchObject({ code: "23514", constraint_name: "webhook_deliveries_attempt_unique_chk" });
     await expect(harness.sql`
       INSERT INTO webhook_deliveries (id, org_id, outbox_event_id, event_type, url, attempt, outcome, retryable, reason)
-      VALUES ('whd-future-attempt', ${orgA}, ${"evt-history-parent"}, 'test.event', 'https://example.com/hooks', 2, 'failed', true, 'future')
+      VALUES ('whd-future-attempt', ${orgA}, ${"evt-history-parent"}, 'assistant.created', 'https://example.com/hooks', 2, 'failed', true, 'future')
     `).rejects.toMatchObject({ code: "23514", constraint_name: "webhook_deliveries_attempt_generation_chk" });
   });
 
@@ -437,7 +437,7 @@ describe.sequential("Phase 2 outbox publisher", () => {
     `;
     await harness.sql`
       INSERT INTO webhook_deliveries (id, org_id, outbox_event_id, event_type, url, attempt, outcome, retryable, reason)
-      VALUES ('whd-legacy-partial', ${orgId}, ${"evt-legacy-partial"}, 'test.event', 'https://example.com/hooks', 1, 'failed', true, 'legacy failure')
+      VALUES ('whd-legacy-partial', ${orgId}, ${"evt-legacy-partial"}, 'assistant.created', 'https://example.com/hooks', 1, 'failed', true, 'legacy failure')
     `;
     await harness.sql`SELECT pg_sleep(0.08)`;
 

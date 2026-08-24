@@ -2,15 +2,21 @@ import { z } from "zod";
 import { isPublicHttpsUrl } from "../../common/security/outbound-http.js";
 
 export const UpdateWebhookSettingsSchema = z.object({
-  // An explicit empty string clears the destination -- distinct from omitting the field, which
-  // this endpoint doesn't support anyway since it's the only writable field today.
+  // An explicit empty string clears the destination. Now optional, because the endpoint has
+  // a second independently-updatable field and a caller may change either alone.
   defaultServerUrl: z.union([
     z.literal(""),
     z.string().trim().min(1).max(2048).refine(isPublicHttpsUrl, {
       message: "defaultServerUrl must be a public HTTPS URL without embedded credentials or a fragment.",
     }),
-  ]),
-}).strict();
+  ]).optional(),
+  // An empty array means "all customer-visible events", matching the storage semantic.
+  // Membership is validated against the catalog in the service so the error can name every
+  // offending entry; the bound here mirrors the database constraint.
+  subscribedEventTypes: z.array(z.string().trim().min(1).max(128)).max(200).optional(),
+}).strict().refine((value) => value.defaultServerUrl !== undefined || value.subscribedEventTypes !== undefined, {
+  message: "Provide defaultServerUrl, subscribedEventTypes, or both.",
+});
 
 export type UpdateWebhookSettingsInput = z.infer<typeof UpdateWebhookSettingsSchema>;
 

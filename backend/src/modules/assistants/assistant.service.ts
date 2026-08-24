@@ -31,7 +31,6 @@ import {
   assistantSecrets,
   assistants,
   auditEvents,
-  outboxEvents,
   idempotencyKeys,
   type AdvancedConfigStored,
 } from "../../common/db/schema.js";
@@ -62,6 +61,8 @@ import type { AssistantEntity, AssistantTool, AssistantWithRevision } from "./as
 import { AssistantToolBindingService } from "./assistant-tool-binding.service.js";
 import type { PublicAssistantToolRefInput } from "./public-assistant.schemas.js";
 import { assistantDraftSecretAad, assistantSecretAad } from "./assistant-secret-aad.js";
+import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
+import type { PlatformEventType } from "../../common/events/event-catalog.js";
 
 const CursorSchema = z.object({
   position: z.number().int().min(0),
@@ -1309,7 +1310,7 @@ export class AssistantService {
     tx: any,
     context: WriteContext,
     orgId: string,
-    eventType: string,
+    eventType: PlatformEventType,
     assistantId: string,
     metadata: Record<string, unknown>,
   ) {
@@ -1325,11 +1326,9 @@ export class AssistantService {
       requestId: context.requestId,
       metadata,
     });
-    await tx.insert(outboxEvents).values({
-      id: newId("event"),
+    await emitPlatformEvent(tx, {
       orgId,
-      eventType,
-      aggregateType: "assistant",
+      type: eventType,
       aggregateId: assistantId,
       payload: { id: assistantId, ...metadata },
     });

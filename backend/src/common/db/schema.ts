@@ -57,6 +57,12 @@ export const organizations = pgTable(
     webhookSigningSecretIv: text("webhook_signing_secret_iv"),
     webhookSigningSecretTag: text("webhook_signing_secret_tag"),
     webhookSigningSecretKeyVersion: integer("webhook_signing_secret_key_version"),
+    // Empty array means "all customer-visible events" (backward compatible). Stored
+    // normalized: deduplicated, in canonical catalog order. See migration 0027.
+    webhookSubscribedEventTypes: jsonb("webhook_subscribed_event_types")
+      .$type<string[]>()
+      .notNull()
+      .default([]),
     deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
     ...timestamps,
   },
@@ -903,6 +909,8 @@ export const webhookDeliveries = pgTable(
     outcome: webhookDeliveryOutcomeEnum("outcome").notNull(),
     statusCode: integer("status_code"),
     retryable: boolean("retryable"),
+    // Stable machine-readable outcome code; `reason` carries the human-readable detail.
+    reasonCode: text("reason_code"),
     reason: text("reason"),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
   },
