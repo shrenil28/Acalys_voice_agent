@@ -671,7 +671,14 @@ export class CallDispatcherService {
       }
       if (lease) await this.releaseLeaseTx(tx, lease, "cancelled", now);
       if (attempt && (attempt.state === "leased" || attempt.state === "dispatched" || attempt.state === "retry_wait")) {
-        await tx.update(callDispatchAttempts).set({ state: "cancelled", completedAt: now, updatedAt: now }).where(eq(callDispatchAttempts.id, attempt.id));
+        // A retry_wait attempt already committed its failure report/outcome, including
+        // completedAt -- enforce_dispatch_attempt_failure_authority makes that tuple immutable
+        // once set. Only leased/dispatched attempts are reaching completedAt for the first time
+        // here; a retry_wait attempt keeps its existing value so this cancellation doesn't race
+        // the earlier committed failure report and get rejected as a forged rewrite.
+        await tx.update(callDispatchAttempts)
+          .set({ state: "cancelled", completedAt: attempt.completedAt ?? now, updatedAt: now })
+          .where(eq(callDispatchAttempts.id, attempt.id));
       }
       if (job.state !== "cancelled") {
         await tx.update(callDispatchJobs).set({ state: "cancelled", cancelledAt: now, updatedAt: now }).where(eq(callDispatchJobs.id, job.id));
