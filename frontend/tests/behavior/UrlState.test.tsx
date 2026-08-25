@@ -145,6 +145,15 @@ describe("URL view state", () => {
     expect(written()).toBe("/logs?statuses=ended%2Cqueued");
   });
 
+  it("passes an unvalidated list straight through, which is why callers must supply an allowlist", () => {
+    // Without `allowed` the hook cannot know what is valid, so it returns what it was given.
+    // Pinned so the contract is explicit: any caller whose values reach a query must pass an
+    // allowlist, and the Calls panel does for its types and statuses.
+    at("statuses=queued,not-a-status");
+    render(<ListProbe />);
+    expect(screen.getByTestId("value").textContent).toBe("queued|not-a-status");
+  });
+
   it("drops an unknown list entry rather than passing it to a query", () => {
     at("statuses=queued,dropped-table");
     render(<ListProbe allowed={["queued", "ended"]} />);

@@ -109,3 +109,27 @@ test("dashboard API clients do not include the gateway path prefix", async () =>
   }
   assert.deepEqual(offenders, [], "API client paths must be relative to the gateway");
 });
+
+test("customer PII stays out of the URL", async () => {
+  // A customer's phone number in the query string leaks through shared links, browser
+  // history and referrers -- sensitive data exposure rather than a convenience trade. Every
+  // other Calls filter is on the URL so a reload keeps the view; this one deliberately is
+  // not, and that asymmetry is easy to "tidy up" by someone who does not know why.
+  const panel = await readFile(
+    path.join(root, "src/features/logs/CallsLogsPanel.tsx"),
+    "utf8",
+  );
+  assert.doesNotMatch(panel, /useUrl\w*\(\s*["']customerPhone["']/);
+  assert.match(panel, /const \[customerPhone, setCustomerPhone\] = useState\(""\)/);
+});
+
+test("URL filter values that reach a server query are allowlisted", async () => {
+  // `useUrlList` only rejects unknown entries when told what the known ones are. Without it
+  // `?types=invalid` mapped to undefined and `?statuses=invalid` was sent to the API.
+  const panel = await readFile(
+    path.join(root, "src/features/logs/CallsLogsPanel.tsx"),
+    "utf8",
+  );
+  assert.match(panel, /useUrlList<CallLogType>\("types", CALL_LOG_TYPES\)/);
+  assert.match(panel, /useUrlList<ApiCallStatus>\("statuses", CALL_STATUS_IDS\)/);
+});
