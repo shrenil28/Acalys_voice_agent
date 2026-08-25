@@ -11,11 +11,11 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
 import { Download, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { ComposerIcon } from "@/components/dashboard/icons";
 import { LOG_TABS, type LogTab } from "@/types/acalys-logs";
+import { useUrlTab } from "@/lib/use-url-tab";
 import { CallsLogsPanel } from "./CallsLogsPanel";
 import { ChatLogsPanel } from "./ChatLogsPanel";
 import { SessionsLogsPanel } from "./SessionsLogsPanel";
@@ -43,15 +43,14 @@ function useFreshness(refreshedAt: number): string {
 }
 
 export function LogsView() {
-  const searchParams = useSearchParams();
-  const tabParam = searchParams.get("tab");
-  const [internalTab, setInternalTab] = useState<LogTab>("Calls");
+  // The tab lives on the URL, so a reload comes back on the tab that was being read rather
+  // than resetting to the default. It was already READ from here; clicking a tab only ever
+  // set local state, so the parameter was never written and the reload had nothing to find.
+  const [tab, setTab] = useUrlTab<LogTab>("tab", LOG_TABS, "Calls");
   const [refreshedAt, setRefreshedAt] = useState(() => Date.now());
   /** Bumping this remounts the panel, which re-runs its query. */
   const [reloadKey, setReloadKey] = useState(0);
   const freshness = useFreshness(refreshedAt);
-
-  const tab = tabParam && LOG_TABS.includes(tabParam as LogTab) ? (tabParam as LogTab) : internalTab;
 
   const refresh = () => {
     setRefreshedAt(Date.now());
@@ -103,7 +102,7 @@ export function LogsView() {
           <button
             key={name}
             type="button"
-            onClick={() => setInternalTab(name)}
+            onClick={() => setTab(name)}
             className={cn(
               "-mb-px cursor-pointer border-b-2 pb-2.5 pt-1 text-sm transition-colors",
               tab === name

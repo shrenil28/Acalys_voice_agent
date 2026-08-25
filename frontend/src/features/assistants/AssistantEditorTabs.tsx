@@ -6,7 +6,13 @@ import { cn } from "@/lib/utils";
 
 const ICONS_BASE = "/assets/assistants/icons";
 
-export type AssistantEditorTabId = "assistant" | "logs" | "tools" | "analysis" | "advanced";
+/**
+ * The tab ids, as a value rather than only a type, so the URL can be validated against the
+ * same list the tab strip renders. A separate literal list would be free to drift.
+ */
+export const ASSISTANT_EDITOR_TAB_IDS = ["assistant", "logs", "tools", "analysis", "advanced"] as const;
+
+export type AssistantEditorTabId = (typeof ASSISTANT_EDITOR_TAB_IDS)[number];
 
 type TabDefinition = { id: AssistantEditorTabId; label: string; icon: string };
 

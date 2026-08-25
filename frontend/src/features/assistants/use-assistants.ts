@@ -8,6 +8,8 @@ import {
   type DashboardAssistant,
 } from "@/lib/api/assistants";
 import type { AcalysAssistant, AssistantCallLog, ConfigCardSection } from "@/types/acalys-assistant";
+import { ASSISTANT_EDITOR_TAB_IDS, type AssistantEditorTabId } from "@/features/assistants/AssistantEditorTabs";
+import { useUrlTab } from "@/lib/use-url-tab";
 import {
   createAssistantFromTemplate as buildAssistantFromTemplate,
   createScratchAssistant,
@@ -400,7 +402,14 @@ export function useAssistants(initialSelectedId?: string) {
     };
   }, [reloadToken]);
 
-  const [activeTab, setActiveTab] = useState<"assistant" | "logs" | "tools" | "analysis" | "advanced">("assistant");
+  // On the URL, so reloading the editor returns to the tab that was open instead of dropping
+  // back to Assistant. It sits alongside the `assistant` parameter this page already uses to
+  // say which Assistant is open, so a reload restores both halves of the view.
+  const [activeTab, setActiveTab] = useUrlTab<AssistantEditorTabId>(
+    "tab",
+    ASSISTANT_EDITOR_TAB_IDS,
+    "assistant",
+  );
   const [activeConfigDrawerSection, setActiveConfigDrawerSection] = useState<ConfigCardSection | null>(null);
   const [isCallActive, setIsCallActive] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
