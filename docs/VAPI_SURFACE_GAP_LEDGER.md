@@ -50,7 +50,7 @@ Legend: ✅ implemented · ⚠️ partial · 🔌 backend exists, UI unwired · 
 | Assistants | ✅ deep (drafts, versions, diff, restore, publish, tool bindings, Runtime Server) | ⚠️ partial — Advanced tab mostly inert apart from Webhook Server + platform events | A |
 | Calls | ✅ dispatcher, state machine, capacity, logs, filters | ✅ logs/detail wired | ⚠️ C for real calls |
 | Tools | ✅ full domain + versions + encrypted headers | 🔌 not wired | **A** |
-| API keys | ✅ full domain, scoping, origin policy | 🔌 not wired | **A** |
+| API keys | ✅ full domain, scoping, origin policy, audit | ❌ **mints fake keys in localStorage** — see finding below | **A**, but needs a UI-model decision |
 | Credentials | ✅ domain (OAuth2, encrypted secret, rotation, soft delete) | 🔌 not wired | **A** |
 | Providers | ✅ `provider_catalog_entries` + `/catalog/providers` | 🔌 partially used | A |
 | Webhooks (platform) | ✅ outbox, subscriptions, delivery log, replay, per-Assistant routing | ✅ wired | — |
@@ -120,6 +120,44 @@ Squads is in the same shape and is smaller still: table and schema exist and are
 Call filtering, with only the controller/service layer absent.
 
 **Kind C** is a genuine project, not a micro-slice, and should be scoped deliberately.
+
+---
+
+## Finding: the API Keys page mints fake credentials
+
+Investigated as the first candidate wiring slice. It is worse than inert.
+
+`frontend/src/features/api-keys/use-api-keys.ts` generates keys locally with
+`crypto.randomUUID()` and persists them to `localStorage`. It also seeds a private/public
+pair on first visit. Nothing reaches the backend. A user can reveal and copy a token that
+authenticates nothing, on a page whose entire purpose is issuing credentials.
+
+The backend (`dashboard/v1/api-keys`) is complete and tested: list, create, patch, revoke,
+with `api_key:read`/`api_key:write` permissions, scope validation, allowed-origin
+normalization, assistant-allowlist ownership checks, expiry validated against database time,
+and audit events.
+
+**Wiring it is not a pure wiring task**, because the UI model contradicts the backend model
+in two ways that cannot both be true:
+
+| UI assumes | Backend does | Consequence |
+|---|---|---|
+| Every key's token is revealable and copyable at any time | Returns the token **once**, at creation; only `prefix` is stored | "Reveal token" cannot work for an existing key. Preserving the button means preserving a lie. |
+| Keys are "private" or "public" | Keys carry a `scopes[]` array (`assistant:read`, `call:write`, …) plus origin and assistant allowlists | The two-section layout has nothing to bind to |
+
+A correct implementation shows the full token exactly once on creation and the `prefix`
+thereafter — which is what the backend was built for, and the only model that is honest
+about a secret it deliberately cannot re-read.
+
+That is a visible change to a Vapi-shaped surface, on a security page, and Vapi's own API
+key documentation could not be reached to confirm their model (both
+`/api-reference/api-keys/create` and `/api-reference/authentication` returned Page Not
+Found on 2026-08-25). Designing it on an assumption would violate the verify-then-design
+rule this repository works by, so it is left for explicit direction rather than guessed at.
+
+**Whatever is decided, the current behaviour should not survive it**: a page that issues
+credential-shaped strings which authenticate nothing is the most misleading instance of the
+inert-surface defect found anywhere in the dashboard.
 
 ---
 
