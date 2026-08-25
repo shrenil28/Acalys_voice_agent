@@ -15,7 +15,7 @@ import { Download, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { ComposerIcon } from "@/components/dashboard/icons";
 import { LOG_TABS, type LogTab } from "@/types/acalys-logs";
-import { useUrlTab } from "@/lib/use-url-tab";
+import { useUrlTab } from "@/lib/url-state";
 import { CallsLogsPanel } from "./CallsLogsPanel";
 import { ChatLogsPanel } from "./ChatLogsPanel";
 import { SessionsLogsPanel } from "./SessionsLogsPanel";

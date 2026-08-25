@@ -9,7 +9,7 @@ import {
 } from "@/lib/api/assistants";
 import type { AcalysAssistant, AssistantCallLog, ConfigCardSection } from "@/types/acalys-assistant";
 import { ASSISTANT_EDITOR_TAB_IDS, type AssistantEditorTabId } from "@/features/assistants/AssistantEditorTabs";
-import { useUrlTab } from "@/lib/use-url-tab";
+import { useUrlTab } from "@/lib/url-state";
 import {
   createAssistantFromTemplate as buildAssistantFromTemplate,
   createScratchAssistant,

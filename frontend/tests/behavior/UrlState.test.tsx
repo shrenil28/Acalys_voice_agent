@@ -1,0 +1,206 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  useUrlList,
+  useUrlListWithDefault,
+  useUrlNumber,
+  useUrlString,
+  useUrlTab,
+} from "@/lib/url-state";
+
+/**
+ * These hooks carry the filter and tab state for every list view, so the details that are
+ * easy to get wrong are pinned here: that a default is written as the ABSENCE of its
+ * parameter, that an explicitly empty selection is distinguishable from an absent one, that
+ * unrelated URL state survives a write, and that a hand-edited value cannot smuggle an
+ * unknown entry into a query.
+ */
+
+const navigation = vi.hoisted(() => ({
+  search: new URLSearchParams(),
+  replace: vi.fn(),
+  pathname: "/logs",
+}));
+
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ replace: navigation.replace, push: vi.fn(), refresh: vi.fn() }),
+  usePathname: () => navigation.pathname,
+  useSearchParams: () => navigation.search,
+}));
+
+function at(query: string) {
+  navigation.search = new URLSearchParams(query);
+}
+
+/** The URL the hook navigated to, or null when it never wrote. */
+function written(): string | null {
+  const call = navigation.replace.mock.calls.at(-1);
+  return call ? (call[0] as string) : null;
+}
+
+const TABS = ["Calls", "Chat", "Webhooks"] as const;
+
+function TabProbe() {
+  const [tab, setTab] = useUrlTab("tab", TABS, "Calls");
+  return (
+    <div>
+      <span data-testid="value">{tab}</span>
+      <button type="button" onClick={() => setTab("Webhooks")}>go webhooks</button>
+      <button type="button" onClick={() => setTab("Calls")}>go calls</button>
+    </div>
+  );
+}
+
+function ListProbe({ allowed }: { allowed?: readonly string[] }) {
+  const [value, setValue] = useUrlList("statuses", allowed);
+  return (
+    <div>
+      <span data-testid="value">{value.join("|")}</span>
+      <button type="button" onClick={() => setValue(["queued", "ended"])}>select</button>
+      <button type="button" onClick={() => setValue([])}>clear</button>
+    </div>
+  );
+}
+
+function DefaultedListProbe() {
+  const [value, setValue] = useUrlListWithDefault("cols", ["id", "cost"]);
+  return (
+    <div>
+      <span data-testid="value">{value.join("|")}</span>
+      <span data-testid="count">{value.length}</span>
+      <button type="button" onClick={() => setValue([])}>deselect all</button>
+      <button type="button" onClick={() => setValue(["id", "cost"])}>restore defaults</button>
+    </div>
+  );
+}
+
+function StringProbe() {
+  const [value, setValue] = useUrlString("q");
+  return (
+    <div>
+      <span data-testid="value">{value}</span>
+      <button type="button" onClick={() => setValue("riley")}>search</button>
+      <button type="button" onClick={() => setValue("")}>clear</button>
+    </div>
+  );
+}
+
+function NumberProbe() {
+  const [value, setValue] = useUrlNumber("size", 25, [25, 50, 100]);
+  return (
+    <div>
+      <span data-testid="value">{value}</span>
+      <button type="button" onClick={() => setValue(50)}>fifty</button>
+    </div>
+  );
+}
+
+beforeEach(() => {
+  navigation.replace.mockClear();
+  at("");
+});
+
+describe("URL view state", () => {
+  it("reads a tab from the URL and writes the non-default one back", () => {
+    at("tab=Webhooks");
+    render(<TabProbe />);
+    expect(screen.getByTestId("value").textContent).toBe("Webhooks");
+
+    fireEvent.click(screen.getByText("go calls"));
+    // The default is the absence of the parameter, so a clean URL and the default view are
+    // the same thing rather than two states that happen to render alike.
+    expect(written()).toBe("/logs");
+  });
+
+  it("falls back instead of rendering nothing when the parameter is not a real tab", () => {
+    at("tab=NotATab");
+    render(<TabProbe />);
+    expect(screen.getByTestId("value").textContent).toBe("Calls");
+  });
+
+  it("preserves unrelated URL state when writing", () => {
+    at("call=call_123&tab=Chat");
+    render(<TabProbe />);
+    fireEvent.click(screen.getByText("go webhooks"));
+    const url = written() ?? "";
+    // The open call must survive a tab change; a write that replaced the whole query string
+    // would silently close the detail panel.
+    expect(url).toContain("call=call_123");
+    expect(url).toContain("tab=Webhooks");
+  });
+
+  it("normalises a list so the same selection always produces the same URL", () => {
+    render(<ListProbe />);
+    fireEvent.click(screen.getByText("select"));
+    expect(written()).toBe("/logs?statuses=ended%2Cqueued");
+  });
+
+  it("drops an unknown list entry rather than passing it to a query", () => {
+    at("statuses=queued,dropped-table");
+    render(<ListProbe allowed={["queued", "ended"]} />);
+    expect(screen.getByTestId("value").textContent).toBe("queued");
+  });
+
+  it("clears a list by removing its parameter", () => {
+    at("statuses=queued");
+    render(<ListProbe />);
+    fireEvent.click(screen.getByText("clear"));
+    expect(written()).toBe("/logs");
+  });
+
+  it("distinguishes a deselected list from an absent one when the default is non-empty", () => {
+    render(<DefaultedListProbe />);
+    // Absent means the default, not empty.
+    expect(screen.getByTestId("value").textContent).toBe("id|cost");
+
+    fireEvent.click(screen.getByText("deselect all"));
+    // Written explicitly: an absent parameter would read back as the default and silently
+    // undo the deselection on the next load.
+    expect(written()).toBe("/logs?cols=none");
+  });
+
+  it("reads an explicitly empty selection back as empty", () => {
+    at("cols=none");
+    render(<DefaultedListProbe />);
+    expect(screen.getByTestId("count").textContent).toBe("0");
+  });
+
+  it("drops the parameter when a defaulted list returns to its default, in any order", () => {
+    at("cols=none");
+    render(<DefaultedListProbe />);
+    fireEvent.click(screen.getByText("restore defaults"));
+    expect(written()).toBe("/logs");
+  });
+
+  it("writes search text to the URL", () => {
+    render(<StringProbe />);
+    fireEvent.click(screen.getByText("search"));
+    expect(written()).toBe("/logs?q=riley");
+  });
+
+  it("clears search text by removing the parameter", () => {
+    at("q=riley");
+    render(<StringProbe />);
+    expect(screen.getByTestId("value").textContent).toBe("riley");
+    fireEvent.click(screen.getByText("clear"));
+    expect(written()).toBe("/logs");
+  });
+
+  it("falls back for a number outside the offered sizes", () => {
+    at("size=9999");
+    render(<NumberProbe />);
+    expect(screen.getByTestId("value").textContent).toBe("25");
+  });
+
+  it("falls back for a number that does not parse", () => {
+    at("size=notanumber");
+    render(<NumberProbe />);
+    expect(screen.getByTestId("value").textContent).toBe("25");
+  });
+
+  it("writes a non-default number and omits the default", () => {
+    render(<NumberProbe />);
+    fireEvent.click(screen.getByText("fifty"));
+    expect(written()).toBe("/logs?size=50");
+  });
+});

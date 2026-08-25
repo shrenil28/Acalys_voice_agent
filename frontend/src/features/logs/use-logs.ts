@@ -7,6 +7,8 @@
  */
 
 import { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { useUrlBatch, useUrlList, useUrlListWithDefault, useUrlTab } from "@/lib/url-state";
 import {
   RANGE_PRESETS,
   formatRangeLabel,
@@ -49,6 +51,9 @@ function liveRange(preset: RangePresetKey, nowMs: number): DateRange {
   }
 }
 
+/** The preset keys, as a value, so the URL is validated against the list the picker offers. */
+const RANGE_PRESET_KEYS = [...RANGE_PRESETS.map((p) => p.key), "custom"] as RangePresetKey[];
+
 export function useLogFilters({
   defaultPreset = "7d",
   defaultActiveFilters,
@@ -60,17 +65,34 @@ export function useLogFilters({
   defaultColumns: string[];
   clock?: "fixture" | "real";
 }) {
+  const searchParams = useSearchParams();
   const [nowMs, setNowMs] = useState(() => Date.now());
   const resolvePreset = (preset: RangePresetKey, at = nowMs) =>
     clock === "real" ? liveRange(preset, at) : resolveRange(preset);
 
-  const [preset, setPreset] = useState<RangePresetKey>(defaultPreset);
-  const [customParts, setCustomParts] = useState<CustomRangeParts>(() =>
-    partsFromRange(clock === "real" ? liveRange(defaultPreset, Date.now()) : resolveRange(defaultPreset)),
-  );
-  const [owners, setOwners] = useState<string[]>([]);
-  const [activeFilters, setActiveFilters] = useState<string[]>(defaultActiveFilters);
-  const [columns, setColumns] = useState<string[]>(defaultColumns);
+  // All of this lives on the URL, so reloading a Logs tab returns the view that was being
+  // read rather than resetting to the defaults.
+  const [preset, setPreset] = useUrlTab<RangePresetKey>("range", RANGE_PRESET_KEYS, defaultPreset);
+  const writeParams = useUrlBatch();
+  const [owners, setOwners] = useUrlList("owners");
+  const [activeFilters, setActiveFilters] = useUrlListWithDefault("filters", defaultActiveFilters);
+  const [columns, setColumns] = useUrlListWithDefault("cols", defaultColumns);
+
+  // A custom range is stored as its resolved bounds rather than as the four form fields, so
+  // the URL carries the range itself and the picker's inputs are derived from it.
+  const customFrom = searchParams.get("from");
+  const customTo = searchParams.get("to");
+  const customParts = useMemo<CustomRangeParts>(() => {
+    if (customFrom && customTo) {
+      const start = Date.parse(customFrom);
+      const end = Date.parse(customTo);
+      if (Number.isFinite(start) && Number.isFinite(end)) {
+        return partsFromRange({ start: customFrom, end: customTo });
+      }
+    }
+    // Seeds the picker's inputs before a custom range has been chosen.
+    return partsFromRange(clock === "real" ? liveRange(defaultPreset, Date.now()) : resolveRange(defaultPreset));
+  }, [customFrom, customTo, clock, defaultPreset]);
 
   useEffect(() => {
     if (clock !== "real") return;
@@ -100,17 +122,21 @@ export function useLogFilters({
       ? { min: toDayInput(REAL_ALL_TIME_START), max: toDayInput(nowMs) }
       : undefined,
     applyCustomRange: (parts: CustomRangeParts) => {
-      setCustomParts(parts);
-      setPreset("custom");
+      // One navigation, not three: written separately, each write would read the params from
+      // before the previous one committed and the earlier values would be dropped.
+      const bounds = rangeFromParts(parts);
+      writeParams({ range: "custom", from: bounds.start, to: bounds.end });
     },
     owners,
     setOwners,
     activeFilters,
     toggleFilter: (name: string) =>
-      setActiveFilters((prev) => (prev.includes(name) ? prev.filter((f) => f !== name) : [...prev, name])),
+      setActiveFilters(
+        activeFilters.includes(name) ? activeFilters.filter((f) => f !== name) : [...activeFilters, name],
+      ),
     columns,
     toggleColumn: (name: string) =>
-      setColumns((prev) => (prev.includes(name) ? prev.filter((c) => c !== name) : [...prev, name])),
+      setColumns(columns.includes(name) ? columns.filter((c) => c !== name) : [...columns, name]),
   };
 }
 
