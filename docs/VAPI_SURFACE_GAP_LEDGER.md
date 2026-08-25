@@ -50,7 +50,7 @@ Legend: ✅ implemented · ⚠️ partial · 🔌 backend exists, UI unwired · 
 | Assistants | ✅ deep (drafts, versions, diff, restore, publish, tool bindings, Runtime Server) | ⚠️ partial — Advanced tab mostly inert apart from Webhook Server + platform events | A |
 | Calls | ✅ dispatcher, state machine, capacity, logs, filters | ✅ logs/detail wired | ⚠️ C for real calls |
 | Tools | ✅ full domain + versions + encrypted headers | 🔌 not wired | **A** |
-| API keys | ✅ full domain, scoping, origin policy, audit | ❌ **mints fake keys in localStorage** — see finding below | **A**, but needs a UI-model decision |
+| API keys | ✅ full domain, scoping, origin policy, audit | ✅ **wired** — real keys, one-time disclosure, revoke | — |
 | Credentials | ✅ domain (OAuth2, encrypted secret, rotation, soft delete) | 🔌 not wired | **A** |
 | Providers | ✅ `provider_catalog_entries` + `/catalog/providers` | 🔌 partially used | A |
 | Webhooks (platform) | ✅ outbox, subscriptions, delivery log, replay, per-Assistant routing | ✅ wired | — |
@@ -123,9 +123,12 @@ Call filtering, with only the controller/service layer absent.
 
 ---
 
-## Finding: the API Keys page mints fake credentials
+## Finding (CLOSED): the API Keys page minted fake credentials
 
-Investigated as the first candidate wiring slice. It is worse than inert.
+Investigated as the first candidate wiring slice, and fixed. Recorded because the reasoning
+matters for the remaining wiring gaps.
+
+It was worse than inert.
 
 `frontend/src/features/api-keys/use-api-keys.ts` generates keys locally with
 `crypto.randomUUID()` and persists them to `localStorage`. It also seeds a private/public
@@ -155,9 +158,16 @@ key documentation could not be reached to confirm their model (both
 Found on 2026-08-25). Designing it on an assumption would violate the verify-then-design
 rule this repository works by, so it is left for explicit direction rather than guessed at.
 
-**Whatever is decided, the current behaviour should not survive it**: a page that issues
-credential-shaped strings which authenticate nothing is the most misleading instance of the
-inert-surface defect found anywhere in the dashboard.
+**Resolved** by wiring the real resource and changing only what the one-time-secret model
+forces: the full secret appears once, immediately after creation and only for that session;
+every other card shows `prefix`; revoked keys stay listed so their audit history remains
+explicable. The two-section layout is kept and driven by a real security property — a key is
+presented as "public" only when it cannot mutate anything.
+
+The Playwright coverage does not stop at "a row appeared": it reveals the issued secret and
+authenticates with it against the public Bearer API, then proves a tampered secret and a
+revoked key are both rejected. That is the assertion the localStorage implementation could
+never have passed, and the reason component tests alone were not enough here.
 
 ---
 

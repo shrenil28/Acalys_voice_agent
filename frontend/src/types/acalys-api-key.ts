@@ -1,13 +1,17 @@
 /**
- * API keys — the tokens that reach the Acalys API.
+ * API key dialog input.
  *
- * Two scopes with different rules: private keys are server-side, public keys
- * are handed to browsers and so also carry the transient-assistant switch.
- * This legacy client model is temporary until the existing server-owned API-key
- * resource is wired into the dashboard. Production keys are server-generated and
- * disclosed only once; they must never be persisted in browser storage.
+ * The server-owned resource lives in `@/lib/api/api-keys` (`OrganizationApiKey`). What
+ * remains here is only what the create dialog collects before anything is sent.
+ *
+ * There is deliberately NO client `ApiKey` type carrying a `token`. The server discloses a
+ * key's secret exactly once, in the creation response, and stores only its `prefix`. A type
+ * with a persistent `token` describes something the server cannot provide, and the previous
+ * one led to keys being minted with `crypto.randomUUID()` and persisted to `localStorage` --
+ * credential-shaped strings that authenticated nothing.
  */
 
+/** How the dashboard groups keys: "private" is server-side, "public" is browser-facing. */
 export type ApiKeyScope = "private" | "public";
 
 export type ApiKeyDraft = {
@@ -17,16 +21,8 @@ export type ApiKeyDraft = {
   allowedOrigins: string[];
   /** Assistant ids; empty means every assistant is allowed. */
   allowedAssistants: string[];
-  /** Public keys only — private keys ignore it. */
+  /** Public keys only -- private keys ignore it. */
   transientAssistants: boolean;
-};
-
-export type ApiKey = ApiKeyDraft & {
-  id: string;
-  token: string;
-  createdAt: string;
-  /** Seeded keys are the account's originals and show the generic card title. */
-  seeded?: boolean;
 };
 
 export function emptyApiKeyDraft(scope: ApiKeyScope): ApiKeyDraft {
@@ -37,10 +33,4 @@ export function emptyApiKeyDraft(scope: ApiKeyScope): ApiKeyDraft {
     allowedAssistants: [],
     transientAssistants: true,
   };
-}
-
-/** The card title: a named key uses its name, the seeded pair uses the scope. */
-export function apiKeyTitle(key: ApiKey): string {
-  if (key.name.trim() !== "") return key.name;
-  return key.scope === "private" ? "Private Key" : "Public Key";
 }

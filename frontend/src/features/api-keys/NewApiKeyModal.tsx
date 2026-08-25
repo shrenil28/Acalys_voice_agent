@@ -28,9 +28,15 @@ export function NewApiKeyModal({
 }: {
   scope: ApiKeyScope;
   onClose: () => void;
-  onCreate: (draft: ApiKeyDraft) => void;
+  /**
+   * Creation now reaches the server, so it is asynchronous and can fail. The dialog stays
+   * open on failure with the user's input intact, rather than closing over an error.
+   */
+  onCreate: (draft: ApiKeyDraft) => Promise<unknown>;
 }) {
   const [draft, setDraft] = useState<ApiKeyDraft>(() => emptyApiKeyDraft(scope));
+  const [creating, setCreating] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
   const [originDraft, setOriginDraft] = useState("");
 
   useEffect(() => {
@@ -180,16 +186,28 @@ export function NewApiKeyModal({
             </div>
           ) : null}
 
+          {failure ? (
+            <p className="mt-4 text-sm text-rose-300" role="alert">{failure}</p>
+          ) : null}
+
           <button
             type="button"
-            disabled={!named}
+            disabled={!named || creating}
             onClick={() => {
-              onCreate(draft);
-              onClose();
+              setFailure(null);
+              setCreating(true);
+              void onCreate(draft)
+                .then(() => onClose())
+                .catch((error: unknown) => {
+                  // Kept open with the input intact: the key was not created, and closing
+                  // would leave the user unsure whether it had been.
+                  setFailure(error instanceof Error ? error.message : "Could not create the key.");
+                })
+                .finally(() => setCreating(false));
             }}
             className="mt-5 h-11 w-full cursor-pointer rounded-md bg-teal-600 text-sm font-semibold text-white transition-colors hover:bg-teal-500 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            Create {label} Token
+            {creating ? "Creating…" : `Create ${label} Token`}
           </button>
         </div>
       </div>

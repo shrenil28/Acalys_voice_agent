@@ -15,8 +15,9 @@ import { cn } from "@/lib/utils";
 import { ComposerIcon } from "@/components/dashboard/icons";
 import { NewApiKeyModal } from "./NewApiKeyModal";
 import { METRICS_ASSISTANTS } from "../metrics/metrics-data";
-import { useApiKeys } from "@/features/api-keys/use-api-keys";
-import { apiKeyTitle, type ApiKey, type ApiKeyScope } from "@/types/acalys-api-key";
+import { scopeOf, useApiKeys } from "@/features/api-keys/use-api-keys";
+import type { OrganizationApiKey } from "@/lib/api/api-keys";
+import type { ApiKeyScope } from "@/types/acalys-api-key";
 
 const SECTIONS: { scope: ApiKeyScope; title: string; subtitle: string }[] = [
   { scope: "private", title: "Private API Keys", subtitle: "Server-side API access" },
@@ -24,7 +25,7 @@ const SECTIONS: { scope: ApiKeyScope; title: string; subtitle: string }[] = [
 ];
 
 export function ApiKeysView() {
-  const { keys, hydrated, createKey, deleteKey } = useApiKeys();
+  const { keys, status, createKey, revokeKey, reload, secretFor } = useApiKeys();
   const [adding, setAdding] = useState<ApiKeyScope | null>(null);
 
   return (
@@ -48,9 +49,22 @@ export function ApiKeysView() {
         </Link>
       </div>
 
-      {/* Nothing renders until storage is read, so the seeded pair can't flash. */}
-      {!hydrated ? (
+      {status.kind === "loading" ? (
         <div className="grow" />
+      ) : status.kind === "error" ? (
+        <div className="grow px-4 py-6">
+          <div className="mx-auto w-full max-w-[895px] rounded-lg border border-zinc-800 px-4 py-8 text-center" role="alert">
+            <p className="text-sm text-white">Could not load API keys</p>
+            <p className="mt-1 text-sm text-white/45">{status.message}</p>
+            <button
+              type="button"
+              onClick={reload}
+              className="mt-3 inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-zinc-800 bg-neutral-900 px-3.5 text-sm text-white transition-colors hover:bg-zinc-800"
+            >
+              Retry
+            </button>
+          </div>
+        </div>
       ) : (
         <div className="hide-scrollbar grow overflow-y-auto px-4 py-6">
           <div className="mx-auto w-full max-w-[895px] space-y-8">
@@ -76,9 +90,14 @@ export function ApiKeysView() {
 
                 <div className="mt-3 space-y-3">
                   {keys
-                    .filter((key) => key.scope === section.scope)
+                    .filter((key) => scopeOf(key) === section.scope)
                     .map((key) => (
-                      <KeyCard key={key.id} apiKey={key} onDelete={() => deleteKey(key.id)} />
+                      <KeyCard
+                        key={key.id}
+                        apiKey={key}
+                        secret={secretFor(key.id)}
+                        onRevoke={() => void revokeKey(key.id)}
+                      />
                     ))}
                 </div>
               </section>
@@ -86,6 +105,10 @@ export function ApiKeysView() {
           </div>
         </div>
       )}
+
+      {status.kind === "failed" ? (
+        <p className="px-4 pb-4 text-center text-sm text-rose-300" role="alert">{status.message}</p>
+      ) : null}
 
       {adding ? (
         <NewApiKeyModal
@@ -98,17 +121,34 @@ export function ApiKeysView() {
   );
 }
 
-function KeyCard({ apiKey, onDelete }: { apiKey: ApiKey; onDelete: () => void }) {
+/**
+ * One key.
+ *
+ * The secret is shown only when this session created the key: the server discloses it once
+ * and stores only `prefix`, so there is nothing to reveal for a key that already existed.
+ * The old always-revealable token was possible only because the page was inventing keys
+ * locally. Everything else about the card is unchanged.
+ */
+function KeyCard({
+  apiKey,
+  secret,
+  onRevoke,
+}: {
+  apiKey: OrganizationApiKey;
+  secret: string | undefined;
+  onRevoke: () => void;
+}) {
   const [revealed, setRevealed] = useState(false);
   const [copied, setCopied] = useState(false);
+  const revoked = apiKey.revokedAt !== null;
 
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(apiKey.token);
+      await navigator.clipboard.writeText(secret ?? apiKey.prefix);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1600);
     } catch {
-      // Clipboard access can be denied; the reveal button still shows the token.
+      // Clipboard access can be denied; the value is still selectable on screen.
     }
   };
 
@@ -119,15 +159,12 @@ function KeyCard({ apiKey, onDelete }: { apiKey: ApiKey; onDelete: () => void })
           .map((id) => METRICS_ASSISTANTS.find((a) => a.id === id)?.name ?? "Unknown")
           .join(", ");
 
-  // The seeded public key shows its summary; a private key only once restricted.
-  const showSummary =
-    apiKey.scope === "public" ||
-    apiKey.allowedOrigins.length > 0 ||
-    apiKey.allowedAssistants.length > 0;
-
   return (
-    <div className="rounded-lg border border-zinc-800 bg-neutral-900/60 p-4">
-      <h3 className="text-sm font-semibold text-white">{apiKeyTitle(apiKey)}</h3>
+    <div className={cn("rounded-lg border border-zinc-800 bg-neutral-900/60 p-4", revoked && "opacity-60")}>
+      <h3 className="text-sm font-semibold text-white">
+        {apiKey.name}
+        {revoked ? <span className="ml-2 text-xs font-normal text-white/45">Revoked</span> : null}
+      </h3>
 
       <div className="mt-3 flex items-center gap-3 border-b border-zinc-800/70 pb-3">
         <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-800/80 text-white/70">
@@ -135,50 +172,50 @@ function KeyCard({ apiKey, onDelete }: { apiKey: ApiKey; onDelete: () => void })
         </span>
 
         <span className="min-w-0 flex-1">
-          {revealed ? (
-            <span className="block truncate font-mono text-sm text-white/85">{apiKey.token}</span>
+          {secret && revealed ? (
+            <span className="block truncate font-mono text-sm text-white/85">{secret}</span>
           ) : (
-            <span aria-label="Hidden token" className="block truncate text-sm tracking-[0.25em] text-white/45">
-              {"•".repeat(30)}
-            </span>
+            <span className="block truncate font-mono text-sm text-white/45">{apiKey.prefix}…</span>
           )}
         </span>
 
         <span className="flex shrink-0 items-center gap-1">
-          <IconButton
-            label={revealed ? "Hide token" : "Reveal token"}
-            onClick={() => setRevealed((v) => !v)}
-          >
-            {revealed ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-          </IconButton>
-          <IconButton label={copied ? "Copied" : "Copy token"} onClick={copy}>
+          {secret ? (
+            <IconButton
+              label={revealed ? "Hide key" : "Reveal key"}
+              onClick={() => setRevealed((v) => !v)}
+            >
+              {revealed ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+            </IconButton>
+          ) : null}
+          <IconButton label={copied ? "Copied" : secret ? "Copy key" : "Copy key prefix"} onClick={copy}>
             {copied ? <Check className="h-4 w-4 text-teal-400" /> : <Copy className="h-4 w-4" />}
           </IconButton>
-          <IconButton label={`Delete ${apiKeyTitle(apiKey)}`} onClick={onDelete} danger>
-            <Trash2 className="h-4 w-4" />
-          </IconButton>
+          {revoked ? null : (
+            <IconButton label={`Revoke ${apiKey.name}`} onClick={onRevoke} danger>
+              <Trash2 className="h-4 w-4" />
+            </IconButton>
+          )}
         </span>
       </div>
 
-      {showSummary ? (
-        <dl className="mt-3 space-y-1.5 text-sm">
-          <SummaryRow
-            label="Origins"
-            value={
-              apiKey.allowedOrigins.length === 0
-                ? "All domains allowed"
-                : apiKey.allowedOrigins.join(", ")
-            }
-          />
-          <SummaryRow label="Assistants" value={assistantNames} />
-          {apiKey.scope === "public" ? (
-            <SummaryRow
-              label="Transient Assistants"
-              value={apiKey.transientAssistants ? "Allowed" : "Not allowed"}
-            />
-          ) : null}
-        </dl>
+      {secret ? (
+        <p className="mt-3 text-xs text-teal-300" role="status">
+          Copy this key now. It is shown only once and cannot be retrieved again.
+        </p>
       ) : null}
+
+      <dl className="mt-3 space-y-1.5 text-sm">
+        <SummaryRow
+          label="Origins"
+          value={apiKey.allowedOrigins.length === 0 ? "All domains allowed" : apiKey.allowedOrigins.join(", ")}
+        />
+        <SummaryRow label="Assistants" value={assistantNames} />
+        <SummaryRow
+          label="Last used"
+          value={apiKey.lastUsedAt ? new Date(apiKey.lastUsedAt).toLocaleString() : "Never used"}
+        />
+      </dl>
     </div>
   );
 }
