@@ -171,6 +171,75 @@ never have passed, and the reason component tests alone were not enough here.
 
 ---
 
+## Phase 3A.1 research: providers and credentials
+
+Retrieved from docs.vapi.ai on 2026-08-25, before any design work. What could NOT be verified
+is recorded as such rather than filled in by assumption.
+
+### Verified
+
+| Question | Finding |
+|---|---|
+| Are credentials provider-specific? | Yes. Vapi calls them **provider keys**, tied to a named provider. |
+| Which categories can hold keys? | **transcriber, model, voice, cloud/storage** (recording storage: S3, GCP, R2). Telephony is notably absent from that list. |
+| Are keys validated? | Yes — "once your API key is validated, you won't be charged when using that provider through Vapi". |
+| Where are they managed? | Dashboard only, under an **Integrations** tab. |
+| Is there a public credentials API? | **No.** The API reference index has no Credentials or Keys resource group. |
+| What is a "Provider Resource"? | **Not credentials.** It wraps provider-HOSTED assets, currently only `pronunciation-dictionary`, for `cartesia` and `11labs`. It carries `provider`, `resourceName`, `resourceId`, `resource` — no secret and no credential reference. |
+
+The last row corrects this ledger's earlier line describing Provider Resources as "credential
+and integration management", which came from a one-line index summary rather than the
+endpoint schema.
+
+### Could NOT be verified from public documentation
+
+- the field shape of a credential per provider (API key only? region? account id? OAuth?);
+- whether an Assistant references a key by explicit `credentialId` or implicitly by provider;
+- whether a secret is ever readable after creation;
+- rotation semantics, or whether rotation exists at all;
+- credential scopes or capability restrictions.
+
+These are exactly the decisions Phase 3A.1 must make, and Vapi's public surface does not
+constrain them. Acalys should therefore design them on its own security reasoning, which is
+what the parity rule already says: capability is the floor, architecture is ours.
+
+### Where Acalys already stands
+
+Inspected before designing, per the "do not over-generalize" guardrail.
+
+**The provider registry substantially exists.** `provider_catalog_entries` has carried
+`kind`, `provider_key`, `display_name`, `enabled`, `sort_order` and a `capabilities` JSON
+column since migration 0003, seeded with **27 providers across 4 kinds** — transcriber (5),
+model (6), voice (9), phone (7) — and served at `GET /dashboard/v1/catalog/providers`.
+`ModelConfig.provider` and `TranscriberConfig.provider` are already typed unions.
+
+Acalys is therefore **ahead of Vapi's public surface** here: it exposes provider metadata as
+an API, which Vapi does not.
+
+**The credential domain is the actual gap.** `organization_credentials` supports exactly ONE
+shape — OAuth2 client-credentials (`tokenUrl`, `clientId`, encrypted `clientSecret`, `scope`)
+— and carries:
+
+- **no provider identity**, so an ElevenLabs key and an LLM key are indistinguishable;
+- **no capability or kind**, so any credential id is attachable anywhere a credential is
+  accepted — precisely what 3A.1 exists to prevent;
+- **no rotation**; the API is create / list / delete only, though the row already has a
+  `secret_rotated_at` column anticipating it.
+
+It is referenced today by `tools.credential_id` and `assistants.runtime_server_credential_id`.
+
+Most of the 27 seeded providers authenticate with a bare API key, not OAuth2 client
+credentials, so the single existing credential kind cannot express what the registry already
+advertises.
+
+### What 3A.1 therefore is
+
+Not a universal provider framework. The registry exists; the work is to give credentials a
+typed provider and capability model, add the missing rotation lifecycle, and make the
+Runtime Server picker offer only eligible credentials.
+
+---
+
 ## A caution worth carrying
 
 Phase 2C.4's first acceptance shipped an OpenAPI document still advertising
