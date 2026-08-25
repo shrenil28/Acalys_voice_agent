@@ -33,6 +33,7 @@ export type DashboardAssistant = {
   analysis: Record<string, unknown>;
   advanced: Record<string, unknown>;
   platformWebhookUrl: string;
+  runtimeServer: RuntimeServerConfig;
   files: { id: string; name: string; size: string }[];
 };
 
@@ -88,4 +89,87 @@ export async function createAssistant(input: { name?: string } = {}): Promise<Da
 
 export async function deleteAssistant(assistantId: string): Promise<void> {
   await api.delete<void>(`/assistants/${encodeURIComponent(assistantId)}`);
+}
+
+/**
+ * Acalys Runtime Server configuration for an Assistant.
+ *
+ * Distinct from `platformWebhookUrl`: this is where the future voice runtime posts live-call
+ * runtime messages, and it is VERSIONED Assistant behaviour, so a PATCH lands in the
+ * caller's draft and only takes effect on publish.
+ *
+ * Header values are write-only. Reads always return "" because the stored value is
+ * encrypted and never echoed, so an empty value on save means "keep the stored value";
+ * removing a header means dropping it from the list.
+ */
+export type RuntimeServerHeader = { name: string; value: string };
+
+export type RuntimeServerConfig = {
+  url: string;
+  timeoutSeconds: number;
+  messages: string[];
+  credentialId: string | null;
+  headers: RuntimeServerHeader[];
+  retryPolicy: {
+    strategy: "fixed" | "exponential";
+    maxRetries: number;
+    baseDelaySeconds: number;
+    maxDelaySeconds: number;
+    nonRetryableStatusCodes: number[];
+  };
+  networkPolicy: { staticEgressEnabled: boolean };
+  encryptionPolicy: { encryptedPaths: string[] };
+};
+
+/** A partial patch; omitted sections keep their stored values. */
+export type RuntimeServerPatch = {
+  url?: string;
+  timeoutSeconds?: number;
+  messages?: string[];
+  credentialId?: string | null;
+  headers?: RuntimeServerHeader[];
+  retryPolicy?: Partial<RuntimeServerConfig["retryPolicy"]>;
+  networkPolicy?: Partial<RuntimeServerConfig["networkPolicy"]>;
+  encryptionPolicy?: Partial<RuntimeServerConfig["encryptionPolicy"]>;
+};
+
+export type AssistantRuntimeServer = {
+  id: string;
+  name: string;
+  runtimeServer: RuntimeServerConfig;
+};
+
+export type RuntimeServerWithRevision = {
+  assistant: AssistantRuntimeServer;
+  revision?: string;
+};
+
+export async function fetchAssistantRuntimeServer(
+  assistantId: string,
+  signal?: AbortSignal,
+): Promise<RuntimeServerWithRevision> {
+  const response = await api.getMeta<AssistantRuntimeServer>(
+    path(assistantId),
+    signal ? { signal } : {},
+  );
+  return { assistant: response.data, ...(response.etag ? { revision: response.etag } : {}) };
+}
+
+/**
+ * Save Runtime Server changes into the caller's draft.
+ *
+ * The revision is sent as If-Match so a stale editor gets a precondition failure rather than
+ * silently overwriting a concurrent edit.
+ */
+export async function updateAssistantRuntimeServer(
+  assistantId: string,
+  runtimeServer: RuntimeServerPatch,
+  revision?: string,
+): Promise<RuntimeServerWithRevision> {
+  const response = await api.patchMeta<AssistantRuntimeServer>(
+    path(assistantId),
+    { runtimeServer },
+    revision,
+  );
+  return { assistant: response.data, ...(response.etag ? { revision: response.etag } : {}) };
 }

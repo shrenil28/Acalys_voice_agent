@@ -45,6 +45,8 @@ import { STT_LANGUAGES, STT_MODELS, STT_PROVIDERS } from "../TranscriberSettings
 import { COUNTRIES } from "../countries";
 import { VOICE_MODELS, VOICE_PROVIDERS } from "../VoiceSettingsPanel";
 import { AssistantPlatformWebhook } from "../AssistantPlatformWebhook";
+import { useRuntimeServer } from "../use-runtime-server";
+import type { RuntimeServerHeader } from "@/lib/api/assistants";
 
 /* ------------------------------------------------------------------ */
 /* Section list                                                        */
@@ -906,6 +908,77 @@ function TranscriberFallbackEntry({
 
 /* ------------------------------------------------------------------ */
 
+/**
+ * Save controls for the Runtime Server card.
+ *
+ * Saving writes to the caller's DRAFT: Runtime Server configuration is versioned Assistant
+ * behaviour, so it does not affect live calls until the Assistant is published. Saying so
+ * here is the difference between a control that looks applied and one that is.
+ */
+function RuntimeServerSaveBar({ runtime }: { runtime: ReturnType<typeof useRuntimeServer> }) {
+  const { status, dirty, save, reset, reload } = runtime;
+  const busy = status.kind === "loading" || status.kind === "saving";
+
+  if (status.kind === "error") {
+    return (
+      <div className="rounded-md border border-input px-4 py-4 text-center" role="alert">
+        <p className="text-sm text-foreground">Could not load Runtime Server settings</p>
+        <p className="mt-1 text-sm text-muted-foreground">{status.message}</p>
+        <button
+          type="button"
+          onClick={reload}
+          className="mt-3 inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-input bg-background px-3.5 text-sm text-foreground transition-colors hover:bg-accent"
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="border-t border-input pt-4">
+      {status.kind === "saveFailed" ? (
+        <p className="mb-3 text-sm text-rose-300" role="alert">
+          {status.conflict
+            ? "This Assistant changed somewhere else. Reload to see the current settings before saving."
+            : status.message}
+          {status.conflict ? (
+            <button type="button" onClick={reload} className="ml-2 cursor-pointer underline">
+              Reload
+            </button>
+          ) : null}
+        </p>
+      ) : null}
+
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-xs text-muted-foreground">
+          {status.kind === "saved"
+            ? "Saved to your draft. Publish the Assistant to make it live."
+            : "Changes are saved to your draft and take effect when you publish."}
+        </p>
+        <div className="flex shrink-0 items-center gap-3">
+          <button
+            type="button"
+            disabled={!dirty || busy}
+            onClick={reset}
+            className="h-9 cursor-pointer rounded-md px-4 text-sm text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Reset
+          </button>
+          <button
+            type="button"
+            disabled={!dirty || busy}
+            onClick={() => void save()}
+            className="flex h-9 cursor-pointer items-center gap-2 rounded-md bg-teal-600 px-5 text-sm font-medium text-white transition-colors hover:bg-teal-500 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {status.kind === "saving" ? "Saving…" : "Save"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function AssistantAdvancedTab({ assistantId }: { assistantId: string }) {
   const [openSections, setOpenSections] = useState<string[]>([]);
   const [voiceFallbacks, setVoiceFallbacks] = useState<VoiceFallback[]>([]);
@@ -913,12 +986,15 @@ export function AssistantAdvancedTab({ assistantId }: { assistantId: string }) {
   const [hipaa, setHipaa] = useState(false);
   const [zdr, setZdr] = useState(false);
 
-  // Webhook Server
-  const [serverUrl, setServerUrl] = useState("");
-  const [serverTimeout, setServerTimeout] = useState(20);
+  // Webhook Server -- server-backed. These controls previously held local state that was
+  // discarded on unmount; they now read and write the Assistant's draft through the API.
+  const runtime = useRuntimeServer(assistantId);
+  const serverUrl = runtime.config?.url ?? "";
+  const setServerUrl = (value: string) => runtime.update({ url: value });
+  const serverTimeout = runtime.config?.timeoutSeconds ?? 20;
+  const setServerTimeout = (value: number) => runtime.update({ timeoutSeconds: Math.round(value) });
   const [credential, setCredential] = useState(CREDENTIAL_OPTIONS[0]);
-  const [headers, setHeaders] = useState<{ id: string; name: string; value: string }[]>([]);
-  const [staticIps, setStaticIps] = useState(false);
+  const headers: RuntimeServerHeader[] = runtime.config?.headers ?? [];
 
   // Start Speaking Plan
   const [waitSeconds, setWaitSeconds] = useState(0.4);
@@ -1193,9 +1269,8 @@ export function AssistantAdvancedTab({ assistantId }: { assistantId: string }) {
             trailing={
               <button
                 type="button"
-                onClick={() =>
-                  setHeaders((prev) => [...prev, { id: crypto.randomUUID(), name: "", value: "" }])
-                }
+                onClick={() => runtime.update({ headers: [...headers, { name: "", value: "" }] })}
+                disabled={!runtime.config}
                 className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-800 bg-black/30 px-3 py-1.5 text-sm text-white transition-colors hover:bg-zinc-800/60"
               >
                 <Plus className="h-4 w-4" />
@@ -1211,13 +1286,13 @@ export function AssistantAdvancedTab({ assistantId }: { assistantId: string }) {
             ) : (
               <div className="space-y-2">
                 {headers.map((h, i) => (
-                  <div key={h.id} className="flex items-center gap-2">
+                  <div key={i} className="flex items-center gap-2">
                     <input
                       value={h.name}
                       onChange={(e) =>
-                        setHeaders((prev) =>
-                          prev.map((x) => (x.id === h.id ? { ...x, name: e.target.value } : x)),
-                        )
+                        runtime.update({
+                          headers: headers.map((x, j) => (j === i ? { ...x, name: e.target.value } : x)),
+                        })
                       }
                       placeholder="Header Name"
                       aria-label={`Header ${i + 1} name`}
@@ -1226,18 +1301,19 @@ export function AssistantAdvancedTab({ assistantId }: { assistantId: string }) {
                     <input
                       value={h.value}
                       onChange={(e) =>
-                        setHeaders((prev) =>
-                          prev.map((x) => (x.id === h.id ? { ...x, value: e.target.value } : x)),
-                        )
+                        runtime.update({
+                          headers: headers.map((x, j) => (j === i ? { ...x, value: e.target.value } : x)),
+                        })
                       }
-                      placeholder="Value"
+                      type="password"
+                      placeholder={h.name && !h.value ? "Saved — leave blank to keep" : "Value"}
                       aria-label={`Header ${i + 1} value`}
                       className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-black px-3 py-2 text-sm text-white outline-none placeholder:text-white/40 focus-visible:border-teal-500"
                     />
                     <button
                       type="button"
                       aria-label={`Delete header ${i + 1}`}
-                      onClick={() => setHeaders((prev) => prev.filter((x) => x.id !== h.id))}
+                      onClick={() => runtime.update({ headers: headers.filter((_, j) => j !== i) })}
                       className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-white/50 transition-colors hover:bg-red-500/10 hover:text-red-400"
                     >
                       <Trash2 className="h-4 w-4" />
@@ -1251,9 +1327,15 @@ export function AssistantAdvancedTab({ assistantId }: { assistantId: string }) {
           <Field
             icon={<Network className="h-4 w-4" />}
             title="Static IP Addresses"
-            description="Route webhook requests through static IPs (167.150.224.0/23) for firewall whitelisting."
-            trailing={<Toggle on={staticIps} onChange={setStaticIps} label="Static IP Addresses" />}
+            description="Not available yet. Acalys does not operate a fixed egress range, so enabling this would promise a firewall guarantee it cannot keep."
+            trailing={
+              <span className="shrink-0 rounded-md border border-input px-2 py-1 text-xs text-muted-foreground">
+                Unavailable
+              </span>
+            }
           />
+
+          <RuntimeServerSaveBar runtime={runtime} />
         </div>
       </SectionCard>
 
