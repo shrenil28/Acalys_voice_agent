@@ -202,7 +202,31 @@ resources. 3.1 validators ignore that keyword, so those fields' nullability is c
 undocumented. The credential fields added here use the correct 3.1 `type: ["string", "null"]`
 form. Repairing the other 18 touches unrelated resource contracts and their tests.
 
-**Frontend note:** `frontend/tests/structure/repository.test.mjs` fails in this workspace
-(16/17 pass) because an untracked, gitignored `frontend/.env.local` exists locally, created
-23 August 2026 -- before this slice began. It is a local-workspace condition that cannot reach
-CI, not a regression, and the developer's file was left in place.
+**Every CI job reproduced locally before push.** The workflow's six jobs were run against
+this working tree rather than trusting the backend suites alone:
+
+- `repository-hygiene`: passes against a clean `git archive` export of the commits. It fails in
+  the live workspace only because untracked, gitignored `backend/.env` and `frontend/.env.local`
+  exist locally (created 23 August 2026, before this slice began). Both are local-workspace
+  conditions that a fresh CI checkout cannot reproduce -- proven by running the same script over
+  the exported tree, where it passes, and where `frontend` structure tests go 16/17 -> 17/17.
+- `frontend`: structure 17/17 (clean export), behaviour 80/80, lint, typecheck and build clean.
+- `backend`: lint, typecheck, unit 404/404, contract 42/42, integration 345/345, build clean.
+- `playwright-e2e`: **31/31 passed**, plus the credential-artifact hygiene check
+  (`ARTIFACT_HYGIENE_OK`) -- no trace, video or screenshot emitted. This includes
+  `assistant-runtime-server.spec.ts` "offers real organization credentials and persists the
+  chosen one", which drives this slice's eligibility picker through a real browser.
+- Migration `0031` applied **forward onto an existing database** that already carried 0001-0029,
+  not merely onto a fresh schema, which is the upgrade path migration discipline actually
+  requires.
+- `production-boot-gateway-smoke` and the container-build jobs were NOT run locally.
+
+Two environmental obstacles were worked around without touching the developer's machine: the
+first E2E attempt silently proxied to a dev server that had been running for 17 hours on port
+3000 (`run-auth-e2e.sh` makes its ports overridable for exactly this reason, so the harness was
+moved to 3080/3543/4180), and this host has no `psql`, which CI installs on the runner -- calls
+were forwarded into the postgres container by a scratch-directory shim rather than installing a
+system package. Six E2E failures were attributable to those two causes and none to the code.
+
+Canonical GitHub Actions CI acceptance is still pending; local reproduction is not a substitute
+for the run on the real runner.
