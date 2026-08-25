@@ -11,6 +11,9 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { CALL_LOG_TYPES, type CallLogRow, type CallLogType } from "@/types/acalys-logs";
 import { useAuth } from "@/features/auth/AuthProvider";
 import { useLogFilters } from "@/features/logs/use-logs";
+import { useUrlDebouncedString, useUrlList, useUrlNumber } from "@/lib/url-state";
+import { ROWS_PER_PAGE_VALUES } from "./log-primitives";
+import { useUrlSort } from "@/features/logs/use-url-sort";
 import { shortenId } from "@/lib/seeded-random";
 import {
   getDashboardCall,
@@ -72,6 +75,9 @@ const CALL_STATUS_OPTIONS: Array<{ id: ApiCallStatus; label: string }> = [
   { id: "forwarding", label: "Forwarding" },
   { id: "ended", label: "Ended" },
 ];
+
+/** The status ids, for validating what arrives on the URL against what the filter offers. */
+const CALL_STATUS_IDS = CALL_STATUS_OPTIONS.map((option) => option.id);
 
 function callToRow(call: DashboardCall): CallLogRow {
   return {
@@ -304,14 +310,24 @@ export function CallsLogsPanel() {
   const pathname = usePathname();
   const searchParams = useSearchParams();
 
-  const [callId, setCallId] = useState("");
+  // On the URL, so a reload returns the filtered view rather than an unfiltered one. The two
+  // text filters debounce before writing, so typing does not put a navigation between each
+  // character.
+  const [callId, setCallId] = useUrlDebouncedString("callId");
+  // Deliberately NOT on the URL. A customer's phone number in the query string leaks through
+  // shared links, browser history and referrers -- sensitive data exposure (CWE-598) rather
+  // than a convenience trade. It is the one filter that does not survive a reload, and that
+  // is the correct trade for PII.
   const [customerPhone, setCustomerPhone] = useState("");
-  const [phoneNumbers, setPhoneNumbers] = useState<string[]>([]);
-  const [types, setTypes] = useState<string[]>([]);
-  const [reasons, setReasons] = useState<string[]>([]);
-  const [statuses, setStatuses] = useState<ApiCallStatus[]>([]);
-  const [sort, setSort] = useState<LogSort | null>(null);
-  const [pageSize, setPageSize] = useState(25);
+  const [phoneNumbers, setPhoneNumbers] = useUrlList("phoneNumbers");
+  // Allowlisted: these values are put straight into the Calls query, so `?types=invalid`
+  // would otherwise map to undefined and `?statuses=invalid` would reach the API. The
+  // allowlist exists on the hook for exactly this and was going unused here.
+  const [types, setTypes] = useUrlList<CallLogType>("types", CALL_LOG_TYPES);
+  const [reasons, setReasons] = useUrlList("reasons");
+  const [statuses, setStatuses] = useUrlList<ApiCallStatus>("statuses", CALL_STATUS_IDS);
+  const [sort, setSort] = useUrlSort("sort");
+  const [pageSize, setPageSize] = useUrlNumber("size", 25, ROWS_PER_PAGE_VALUES);
   const [pageState, setPageState] = useState<{ identity: string; cursor?: string; history: Array<string | undefined> }>({ identity: "", history: [] });
   const [rawRows, setRawRows] = useState<DashboardCall[]>([]);
   const [nextCursor, setNextCursor] = useState<string | undefined>();
@@ -352,7 +368,7 @@ export function CallsLogsPanel() {
     if (active("Assistants") && filters.owners.length) query.assistantIds = filters.owners;
     if (active("Squads") && squads.length) query.squadIds = squads;
     if (active("Phone Numbers") && phoneNumbers.length) query.phoneNumberIds = phoneNumbers;
-    if (active("Call Types") && types.length) query.types = types.map((type) => LOG_TYPE_TO_API[type as CallLogType]);
+    if (active("Call Types") && types.length) query.types = types.map((type) => LOG_TYPE_TO_API[type]);
     if (active("Customer Phone Number") && debouncedCustomerPhone) query.customerPhone = debouncedCustomerPhone;
     if (active("Ended Reason") && reasons.length) query.endedReasons = reasons;
     if (active("Call Status") && statuses.length) query.statuses = statuses;
@@ -527,7 +543,7 @@ export function CallsLogsPanel() {
             label="Call Types"
             options={CALL_LOG_TYPES.map((type) => ({ id: type, label: type }))}
             selected={types}
-            onChange={setTypes}
+            onChange={(next) => setTypes(next as CallLogType[])}
           />
         );
       case "Customer Phone Number":

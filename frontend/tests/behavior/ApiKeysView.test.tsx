@@ -53,12 +53,16 @@ describe("API keys view", () => {
     setItem.mockRestore();
   });
 
-  it("shows only the public prefix for a key it did not just create", async () => {
-    // The server stores only the prefix, so there is no secret to reveal.
+  it("masks a key it did not just create, and offers no way to reveal it", async () => {
+    // The server stores only a hash, so there is no secret to reveal. The card shows the
+    // masked placeholder rather than any part of the key, and the reveal control is absent
+    // rather than present-and-useless.
     mocks.listApiKeys.mockResolvedValue([key()]);
     render(<ApiKeysView />);
-    await waitFor(() => expect(screen.queryByText(/ak_live_0123456789abcdef/)).not.toBeNull());
+    await waitFor(() => expect(screen.queryByLabelText("Hidden key")).not.toBeNull());
     expect(screen.queryByLabelText("Reveal key")).toBeNull();
+    // Nothing key-shaped reaches the DOM for a key whose secret the server cannot re-read.
+    expect(screen.queryByText(/ak_live_0123456789abcdef/)).toBeNull();
   });
 
   it("discloses the secret once after creation and says it cannot be retrieved again", async () => {

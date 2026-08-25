@@ -395,6 +395,8 @@ export function EmptyState({ title, body, icon }: { title: string; body?: string
 }
 
 export const ROWS_PER_PAGE = ["10", "25", "50", "100"];
+/** The same options as numbers, so a page size read from the URL can be validated. */
+export const ROWS_PER_PAGE_VALUES = ROWS_PER_PAGE.map(Number);
 
 /** The footer's rows-per-page select. */
 export function RowsPerPageSelect({

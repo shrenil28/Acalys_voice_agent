@@ -1326,6 +1326,98 @@ export class AssistantService {
     return this.get(orgId, id, context.principal);
   }
 
+  /**
+   * Set the display order of every Assistant in one folder.
+   *
+   * Scoped to a folder because `position` is only meaningful within one: the index and the
+   * advisory lock are both keyed on (organization, folder), and ordering ids from two folders
+   * together would make position ambiguous.
+   *
+   * The caller sends the complete ordering and it is applied in one transaction. Reordering by
+   * a sequence of single moves would be one request per Assistant and could stop halfway,
+   * leaving a list in an order nobody asked for.
+   *
+   * The set must match the folder's active Assistants exactly. A partial list would leave the
+   * omitted ones holding stale positions and colliding with the new ones, and accepting an id
+   * from another organization or folder is how a reorder becomes a cross-tenant read.
+   */
+  async reorder(
+    orgId: string,
+    folderId: string | null,
+    assistantIds: string[],
+    context: WriteContext,
+  ): Promise<void> {
+    await this.database.db.transaction(async (tx) => {
+      // Same key the move path takes, so a reorder and a move into this folder serialize
+      // rather than interleaving into overlapping positions.
+      await lockTextKeys(tx, [assistantOrderKey(orgId, folderId)]);
+      if (folderId) await this.assertFolder(tx, orgId, folderId);
+
+      const current = await tx.select({ id: assistants.id }).from(assistants)
+        .where(and(
+          eq(assistants.orgId, orgId),
+          folderId === null ? isNull(assistants.folderId) : eq(assistants.folderId, folderId),
+          isNull(assistants.deletedAt),
+        ))
+        .orderBy(asc(assistants.position), asc(assistants.createdAt));
+      const currentIds = current.map((row) => row.id);
+
+      if (assistantIds.length !== currentIds.length || new Set(assistantIds).size !== assistantIds.length) {
+        throw Errors.validation({
+          assistantIds: "assistantIds must contain every active Assistant in this folder exactly once.",
+        });
+      }
+      const known = new Set(currentIds);
+      if (assistantIds.some((id) => !known.has(id))) {
+        // Deliberately the same message whether the id is unknown, deleted, or another
+        // organization's: a distinguishable error would confirm that an id exists elsewhere.
+        throw Errors.validation({
+          assistantIds: "One or more Assistants do not belong to this folder.",
+        });
+      }
+
+      // One statement, not one UPDATE per Assistant. A loop is N round trips held inside the
+      // transaction -- and therefore N times the window in which the folder's advisory lock
+      // is held -- for a list that can hold hundreds. `WITH ORDINALITY` carries the caller's
+      // order into the position, and `now()` keeps the timestamp on the database clock like
+      // every other write here.
+      const orderedValues = sql.join(
+        assistantIds.map((assistantId, position) => sql`(${assistantId}::text, ${position}::int)`),
+        sql`, `,
+      );
+      await tx.execute(sql`
+        UPDATE assistants AS a
+        SET position = ordered.position, updated_at = now()
+        FROM (VALUES ${orderedValues}) AS ordered(id, position)
+        WHERE a.id = ordered.id AND a.org_id = ${orgId}
+      `);
+
+      // Emitted directly rather than through `appendEvents`, which types its event as
+      // assistant-routed and would need one event per Assistant. A reorder is a single
+      // organization-scoped change to presentation, exactly as folder reordering is, so it is
+      // recorded once against the collection and is registered internal-only -- display order
+      // is not something to wake a customer's webhook endpoint for.
+      const who = actor(context);
+      await tx.insert(auditEvents).values({
+        id: newId("audit"),
+        orgId,
+        actorType: who.actorType,
+        actorId: who.actorId,
+        action: "assistant.reordered",
+        resourceType: "assistant_folder",
+        resourceId: folderId ?? "root",
+        requestId: context.requestId,
+        metadata: { folderId, assistantIds },
+      });
+      await emitPlatformEvent(tx, {
+        orgId,
+        type: "assistant.reordered",
+        aggregateId: folderId ?? "root",
+        payload: { folderId, assistantIds },
+      });
+    });
+  }
+
   private async moveWithinTransaction(tx: any, orgId: string, id: string, folderId: string | null, beforeAssistantId: string | null) {
     const [current] = await tx.select({ folderId: assistants.folderId }).from(assistants)
       .where(and(eq(assistants.id, id), eq(assistants.orgId, orgId), isNull(assistants.deletedAt)))

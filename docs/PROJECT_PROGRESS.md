@@ -127,6 +127,80 @@ Do not skip foundational slices to start LiveKit early.
 
 A slice is complete only when every applicable boundary is implemented and validated: persistence, DB constraints, domain behavior, API contracts, auth/RBAC, tenant isolation, validation, idempotency, concurrency/races, failure recovery, durable jobs/events, secrets, OpenAPI, frontend wiring, filters/search/sort/pagination/URL behavior/states, observability, security, clean build, and adversarial tests.
 
+## Dashboard persistence slice -- surfaces that looked saved but were not
+
+The API Keys page had already been caught minting credentials into `localStorage` that
+authenticated nothing. This slice audited the rest of the dashboard for the same defect class
+and found it in four more places, all of which discarded a customer's work.
+
+| Surface | What it did | What it does now |
+|---|---|---|
+| Assistant editor | every edit to `window.localStorage` | PATCHes each section's own endpoint |
+| `duplicateAssistant` | deep-cloned locally, id from `crypto.randomUUID()` | server duplicate endpoint, idempotency key |
+| `createAssistantFromTemplate` | built the Assistant in the browser | POSTs the template's whole configuration |
+| Tools tab | hardcoded catalogue, attachments in component state | real catalogue, `PUT` tool-bindings |
+| `reorderAssistants` | local only, no endpoint existed | `PUT /assistants/order`, one transaction |
+
+**Only changed keys are sent** on a section PATCH: a whole-section write would overwrite a
+concurrent edit to a field the form never touched. The returned ETag is held per Assistant and
+sent as `If-Match`, so a stale editor conflicts rather than silently overwriting, and it lives
+at module level because the editor unmounts as tabs change -- a revision forgotten on unmount
+would make every save after it a blind overwrite.
+
+**A field the API does not accept now throws** rather than being quietly dropped. Silently
+dropping is how a form ends up looking saved while the value never left the browser, and that
+failure should not return one field at a time.
+
+The new `PUT /dashboard/v1/assistants/order` is folder-scoped, because `position` is only
+meaningful within a folder -- the index and the advisory lock are both keyed that way. It takes
+the same lock the move path takes, and that is tested under real concurrency rather than
+asserted in a comment: a reorder racing a move into the same folder must leave every Assistant
+holding a distinct position. `assistant.reordered` is registered as internal and not webhook
+deliverable, following `assistant_folder.reordered`, since display order is presentation-only.
+
+View state was the second half. Tabs and filters were component state, so a reload returned
+defaults rather than what was being read -- `LogsView` already READ `?tab=` and never wrote it.
+Converting the shared `useLogFilters` fixed time range, owners, filter chips and columns across
+all five Logs panels at once. Two details that had to be right: a default is stored as the
+ABSENCE of its parameter, which leaves a list whose default is non-empty no way to say "I
+deselected everything" -- those write `none` explicitly; and a custom date range must land in
+one navigation, since separate writes each read params from before the previous one committed.
+
+### What green CI did not catch
+
+All six jobs passed, and automated review then found **five defects behind that green run**:
+
+1. `setAttachedTools([])`, a local panel reset in three places, had become a complete binding
+   replacement -- silently detaching every Tool. In `openAssistant` it ran before the selection
+   re-rendered, so navigating between Assistants detached every Tool from the one being left.
+2. A dangling `$ref`: the reorder route referenced a schema that was never defined, because an
+   edit's anchor existed only on another branch and the insert silently did nothing.
+3. `maxHeight` went negative near the window's bottom edge -- a panel that opened and showed
+   nothing.
+4. The clamp fixing (3) then forced its minimum in windows shorter than the minimum, pushing
+   the panel past the bottom edge.
+5. A pinned Tool version read as "Latest" until its versions loaded, showing a binding the
+   customer did not have and inviting them to save it.
+
+Two guards were added so these classes cannot recur silently: a contract test walks the whole
+OpenAPI document and asserts every `$ref` resolves, and the panel geometry is covered at a
+normal window, at the bottom edge, and in a window shorter than the minimum. **Both were
+verified to FAIL against the broken code** rather than assumed to be discriminating.
+
+Green CI established that nothing regressed where a test already existed. The defects sat
+exactly where none did.
+
+**Canonical CI acceptance:** GitHub Actions run `32908769005` on PR #9 `622ed5b` -- all six jobs
+green, automated review clean on the same commit.
+
+### Deliberately not done
+
+- Squad canvas: `onSave` clears the dirty flag without persisting the graph, and squads have no
+  backend API -- only `squad.schema.ts`. Parked at the maintainer's direction.
+- `customerPhone` now appears in the URL, and therefore browser history. Filters surviving
+  reload was the requirement; this is a real change in where a customer's number can appear.
+- Remaining filtered pages (Boards, Metrics, Voice Library, Members) and a unified time-range
+  picker: a separate slice, not started.
 ## Phase 3A.1A -- credential families, kinds and rotation: verification and contract closure
 
 Local evidence on 25 August 2026. The implementation half of 3A.1A (migration `0031`, the

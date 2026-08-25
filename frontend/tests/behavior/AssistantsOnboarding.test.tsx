@@ -6,6 +6,29 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
  * local identities. This fake stands in for that persistence while keeping the store's
  * selection/hydration behaviour under test.
  */
+/**
+ * The editor tab now lives on the URL so a reload returns to it, which means the store reads
+ * the search params and writes through the router. Neither exists outside the app router, so
+ * both are stood up here rather than left to throw.
+ */
+const navigation = vi.hoisted(() => ({
+  search: new URLSearchParams(),
+  replace: vi.fn(),
+  push: vi.fn(),
+  refresh: vi.fn(),
+  pathname: "/assistants",
+}));
+
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({
+    replace: navigation.replace,
+    push: navigation.push,
+    refresh: navigation.refresh,
+  }),
+  usePathname: () => navigation.pathname,
+  useSearchParams: () => navigation.search,
+}));
+
 const server = vi.hoisted(() => {
   const assistants: Array<Record<string, unknown>> = [];
   return {
