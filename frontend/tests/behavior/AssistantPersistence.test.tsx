@@ -18,6 +18,7 @@ const api = vi.hoisted(() => ({
   patchAssistant: vi.fn(),
   patchAssistantSection: vi.fn(),
   duplicateAssistant: vi.fn(),
+  fetchAssistantRevision: vi.fn(),
 }));
 
 vi.mock("@/lib/api/assistants", async () => {
@@ -73,6 +74,8 @@ beforeEach(() => {
   api.listAssistants.mockResolvedValue([serverAssistant()]);
   api.patchAssistant.mockImplementation(async () => ({ assistant: serverAssistant(), revision: 'W/"2"' }));
   api.patchAssistantSection.mockImplementation(async () => ({ assistant: serverAssistant(), revision: 'W/"2"' }));
+  // The list endpoint returns Assistants without ETags, so the first save reads the revision.
+  api.fetchAssistantRevision.mockResolvedValue('W/"1"');
 });
 
 describe("Assistant editor persistence", () => {
@@ -104,18 +107,27 @@ describe("Assistant editor persistence", () => {
     expect(body).toEqual(updates);
   });
 
-  it("sends the revision as If-Match, and adopts the one the server returns", async () => {
-    api.patchAssistantSection.mockResolvedValueOnce({ assistant: serverAssistant(), revision: 'W/"7"' });
+  it("never saves without a revision, fetching one when none is known", async () => {
+    // A distinct id, because revisions are cached per Assistant for the lifetime of the
+    // module -- which is the point of them -- so this has to be one nothing has saved yet.
+    const fresh = `asst_fresh_${Math.random().toString(36).slice(2, 10)}`;
+    api.listAssistants.mockResolvedValue([serverAssistant({ id: fresh })]);
+    api.patchAssistantSection.mockResolvedValueOnce({ assistant: serverAssistant({ id: fresh }), revision: 'W/"7"' });
     const { result } = await mounted();
 
-    act(() => result.current.updateModelConfig("asst_1", { temperature: 0.1 }));
+    act(() => result.current.updateModelConfig(fresh, { temperature: 0.1 }));
     await waitFor(() => expect(api.patchAssistantSection).toHaveBeenCalledTimes(1));
+    // A reload leaves no revision known, and a PATCH without If-Match is applied
+    // unconditionally -- the blind overwrite the revision exists to prevent. So the first
+    // save reads one rather than going out bare.
+    expect(api.fetchAssistantRevision).toHaveBeenCalledWith(fresh);
+    expect(api.patchAssistantSection.mock.calls[0]![3]).toBe('W/"1"');
 
-    act(() => result.current.updateModelConfig("asst_1", { temperature: 0.3 }));
+    act(() => result.current.updateModelConfig(fresh, { temperature: 0.3 }));
     await waitFor(() => expect(api.patchAssistantSection).toHaveBeenCalledTimes(2));
-    // The second save carries the revision the first one returned, so a stale editor
-    // conflicts instead of silently overwriting.
+    // The second save carries what the first returned, and does not re-fetch.
     expect(api.patchAssistantSection.mock.calls[1]![3]).toBe('W/"7"');
+    expect(api.fetchAssistantRevision).toHaveBeenCalledTimes(1);
   });
 
   it("rolls the editor back and reports the failure when the server rejects a save", async () => {
@@ -138,7 +150,7 @@ describe("Assistant editor persistence", () => {
     ).toThrow(/does not accept it/);
   });
 
-  it("drops server-owned fields quietly, since only the server assigns them", async () => {
+  it("drops server-owned fields from the request AND from the local cache", async () => {
     const { result } = await mounted();
     act(() =>
       result.current.updateAssistant("asst_1", {
@@ -150,6 +162,14 @@ describe("Assistant editor persistence", () => {
     );
     await waitFor(() => expect(api.patchAssistant).toHaveBeenCalledTimes(1));
     expect(api.patchAssistant.mock.calls[0]![1]).toEqual({ name: "Kept" });
+
+    // The optimistic apply used to spread the raw updates, so a forged id or another
+    // organization's orgId landed in the cache even though the request was clean, and
+    // nothing on the success path repaired it.
+    const cached = result.current.assistants.find((assistant) => assistant.name === "Kept");
+    expect(cached?.id).toBe("asst_1");
+    expect(cached?.orgId).toBe("org_1");
+    expect(result.current.assistants.some((a) => a.id === "asst_forged")).toBe(false);
   });
 
   it("creates a template Assistant server-side, carrying its whole configuration", async () => {

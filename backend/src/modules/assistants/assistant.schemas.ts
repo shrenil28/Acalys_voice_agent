@@ -109,7 +109,12 @@ export const CreateAssistantSchema = z.object({
  */
 export const ReorderAssistantsSchema = z.object({
   folderId: z.string().trim().min(1).max(100).nullable().default(null),
-  assistantIds: z.array(z.string().trim().min(1).max(100)).max(500),
+  // Generous rather than tight: the request must carry EVERY active Assistant in the folder,
+  // and nothing caps how many a folder may hold, so a low limit would make a large folder
+  // impossible to reorder at all rather than merely slow. Still bounded, because an unbounded
+  // array is a request-size and memory concern, and the update itself is one set-based
+  // statement rather than one per row.
+  assistantIds: z.array(z.string().trim().min(1).max(100)).max(2_000),
 }).strict();
 
 export type ReorderAssistantsInput = z.infer<typeof ReorderAssistantsSchema>;

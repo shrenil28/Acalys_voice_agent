@@ -1376,12 +1376,21 @@ export class AssistantService {
         });
       }
 
-      const now = new Date();
-      for (let position = 0; position < assistantIds.length; position += 1) {
-        await tx.update(assistants)
-          .set({ position, updatedAt: now })
-          .where(and(eq(assistants.id, assistantIds[position]!), eq(assistants.orgId, orgId)));
-      }
+      // One statement, not one UPDATE per Assistant. A loop is N round trips held inside the
+      // transaction -- and therefore N times the window in which the folder's advisory lock
+      // is held -- for a list that can hold hundreds. `WITH ORDINALITY` carries the caller's
+      // order into the position, and `now()` keeps the timestamp on the database clock like
+      // every other write here.
+      const orderedValues = sql.join(
+        assistantIds.map((assistantId, position) => sql`(${assistantId}::text, ${position}::int)`),
+        sql`, `,
+      );
+      await tx.execute(sql`
+        UPDATE assistants AS a
+        SET position = ordered.position, updated_at = now()
+        FROM (VALUES ${orderedValues}) AS ordered(id, position)
+        WHERE a.id = ordered.id AND a.org_id = ${orgId}
+      `);
 
       // Emitted directly rather than through `appendEvents`, which types its event as
       // assistant-routed and would need one event per Assistant. A reorder is a single

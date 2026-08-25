@@ -228,6 +228,19 @@ function withRevision(response: { data: DashboardAssistant; etag?: string }): As
 }
 
 /**
+ * The Assistant's current revision, read from the ETag on a plain GET.
+ *
+ * The list endpoint returns entities without their ETags, so after a reload nothing knows a
+ * revision and a save would go out without If-Match -- which the server treats as "no opinion"
+ * and applies unconditionally. That is precisely the blind overwrite the revision exists to
+ * prevent, so a revision is fetched before the first save rather than skipped.
+ */
+export async function fetchAssistantRevision(assistantId: string): Promise<string | undefined> {
+  const response = await api.getMeta<DashboardAssistant>(path(assistantId));
+  return response.etag;
+}
+
+/**
  * Save top-level Assistant fields (name, version, folder) into the caller's draft.
  *
  * The revision goes out as If-Match, so an editor working from stale state gets a precondition

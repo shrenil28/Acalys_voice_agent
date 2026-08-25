@@ -5,6 +5,7 @@ import {
   createAssistant as createAssistantRequest,
   duplicateAssistant as duplicateAssistantRequest,
   reorderAssistants as reorderAssistantsRequest,
+  fetchAssistantRevision,
   patchAssistant,
   patchAssistantSection,
   type AssistantSaveResult,
@@ -519,7 +520,16 @@ export function useAssistants(initialSelectedId?: string) {
       const before = readStoredAssistants();
       publishAssistants(before.map((item) => (item.id === id ? apply(item) : item)));
       try {
-        const result = await send(assistantRevisions.get(id));
+        // Fail closed on an unknown revision. The list endpoint returns Assistants without
+        // their ETags, so after a reload nothing here knows one, and a save without If-Match
+        // is applied unconditionally by the server -- a blind overwrite of whatever landed in
+        // between. One GET before the first save is what makes the protection real.
+        let revision = assistantRevisions.get(id);
+        if (!revision) {
+          revision = await fetchAssistantRevision(id);
+          if (revision) assistantRevisions.set(id, revision);
+        }
+        const result = await send(revision);
         if (result.revision) assistantRevisions.set(id, result.revision);
         setSaveError(null);
       } catch (error) {
@@ -535,7 +545,10 @@ export function useAssistants(initialSelectedId?: string) {
     if (Object.keys(body).length === 0) return;
     void persist(
       id,
-      (item) => ({ ...item, ...updates, updatedAt: new Date().toISOString() }),
+      // The same filtered body is applied locally. Spreading the raw updates would write a
+      // server-owned field -- a forged id, another organization's orgId -- into the cache,
+      // and nothing on the success path repairs it.
+      (item) => ({ ...item, ...body, updatedAt: new Date().toISOString() }),
       (revision) => patchAssistant(id, body, revision),
     );
   }, [persist]);
