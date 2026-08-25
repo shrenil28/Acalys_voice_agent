@@ -14,7 +14,7 @@ The existing Acalys frontend is a product/UI specification and its visual identi
 - Last accepted checkpoint: **Current-scope production hardening** (auth/API-keys/idempotency/outbox-webhooks/durable-jobs DB-owned invariants + SSRF/redaction/info-disclosure fixes) at `41fd76e25b36efc96eb5bc750c00e66a7f3ffc92`
 - Canonical acceptance: GitHub Actions run `32775337320` passed every job (`backend`, `frontend`, `playwright-e2e`, `production-boot-gateway-smoke`, `repository-hygiene`, `containers`) on that exact `main` SHA
 - This checkpoint also retroactively closes canonical CI acceptance for Phase 1B.2.2A/1B.2.2B and Phase 2 (outbox publisher, durable job engine, webhook settings+delivery-log), which were carried as "locally complete, canonical CI pending" through several prior entries — all of that code rode along unchanged to this green run.
-- Current micro-slice: **none in progress** — Phase 2C.4 is canonically accepted at `0a89700` via GitHub Actions run `32848054398` (every job green, first attempt).
+- Current micro-slice: **none in progress** — Phase 2C.4 is canonically accepted at `0a89700` (run `32848054398`), with its OpenAPI contract closure accepted at `7f24866` (run `32853476617`). Both runs were green on every job, first attempt.
 
 ## Immediate next action
 
