@@ -245,6 +245,36 @@ describe.sequential("credential families, kinds and rotation", () => {
     expect(JSON.stringify(auditRows[0]?.metadata)).not.toContain("first-secret");
   });
 
+  it("stamps a rotation from the database clock, not the API process's", async () => {
+    // `secret_rotated_at` is written at creation by a column DEFAULT of now(). If a rotation
+    // were stamped from a second clock, the two writes would be ordered by whichever machine
+    // was ahead, and the column could report a rotation as happening BEFORE the creation it
+    // follows. Bounding the value by readings taken from PostgreSQL itself is what pins where
+    // the timestamp came from.
+    const created = json<any>(await createCredential(oauth2Payload("Database Clock", "before")));
+
+    const [before] = await sql<{ at: Date }[]>`SELECT now() AS at`;
+    const response = await inject({
+      method: "POST",
+      url: `/dashboard/v1/credentials/${created.id}/rotate`,
+      headers: { cookie },
+      payload: { secret: "after" },
+    });
+    expect(response.statusCode).toBe(200);
+    const [after] = await sql<{ at: Date }[]>`SELECT now() AS at`;
+
+    const stored = await secretColumns(created.id);
+    expect(stored.secret_rotated_at.getTime()).toBeGreaterThanOrEqual(before!.at.getTime());
+    expect(stored.secret_rotated_at.getTime()).toBeLessThanOrEqual(after!.at.getTime());
+
+    // The user-visible invariant this protects: a credential's rotation never predates it.
+    const [row] = await sql<{ created_at: Date; updated_at: Date }[]>`
+      SELECT created_at, updated_at FROM organization_credentials WHERE id = ${created.id}
+    `;
+    expect(stored.secret_rotated_at.getTime()).toBeGreaterThan(row!.created_at.getTime());
+    expect(row!.updated_at.getTime()).toBeGreaterThanOrEqual(before!.at.getTime());
+  });
+
   it("does not let one organization rotate another's credential, or reveal that it exists", async () => {
     const victim = json<any>(await createCredential(oauth2Payload("Victim Credential", "victim-secret")));
     const other = await signup("credential-kinds-other@example.com", "Other Kinds Org");
