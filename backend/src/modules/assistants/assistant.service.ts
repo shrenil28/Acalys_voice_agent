@@ -72,6 +72,7 @@ import {
   toStoredRuntimeServerConfig,
 } from "./runtime-server.schemas.js";
 import { organizationCredentials } from "../../common/db/schema.js";
+import { hasCapability } from "../credentials/credential-policy.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import type { AssistantScopedEventType } from "../../common/events/event-catalog.js";
 
@@ -1440,7 +1441,12 @@ export class AssistantService {
 
   private async assertRuntimeServerCredentialUsable(tx: any, orgId: string, credentialId: string | null) {
     if (credentialId === null) return;
-    const [credential] = await tx.select({ id: organizationCredentials.id }).from(organizationCredentials)
+    const [credential] = await tx.select({
+      id: organizationCredentials.id,
+      family: organizationCredentials.family,
+      providerKey: organizationCredentials.providerKey,
+      kind: organizationCredentials.kind,
+    }).from(organizationCredentials)
       .where(and(
         eq(organizationCredentials.id, credentialId),
         eq(organizationCredentials.orgId, orgId),
@@ -1448,6 +1454,20 @@ export class AssistantService {
       ))
       .limit(1).for("share");
     if (!credential) throw Errors.notFound("credential");
+
+    // Existing but not eligible. A third-party provider key cannot authenticate an arbitrary
+    // outbound request to the customer's own server, so attaching one would produce a
+    // Runtime Server that silently fails to authenticate at delivery time. Rejected here
+    // rather than relying on the picker to omit it, because the picker is advisory and this
+    // is the boundary that actually decides.
+    if (!hasCapability(
+      { family: credential.family, providerKey: credential.providerKey, kind: credential.kind },
+      "runtime_server_auth",
+    )) {
+      throw Errors.validation({
+        credentialId: "This credential cannot authenticate Runtime Server requests.",
+      });
+    }
   }
 
   private async hydrate(rows: AssistantRow[], principal?: Principal): Promise<AssistantEntity[]> {

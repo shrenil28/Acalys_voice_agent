@@ -1,11 +1,13 @@
-import { Body, Controller, Delete, Get, HttpCode, Param, Post, UseGuards } from "@nestjs/common";
+import { Body, Controller, Delete, Get, Header, HttpCode, Param, Post, Query, UseGuards } from "@nestjs/common";
 import { ApiTags } from "@nestjs/swagger";
 import { CurrentPrincipal, CurrentRequestId, RequirePermissions, type Principal } from "../../common/http/request-context.js";
 import { DashboardOriginGuard } from "../../common/security/dashboard-origin.guard.js";
 import { PermissionGuard } from "../../common/security/permission.guard.js";
 import { parseWith } from "../../common/validation/zod.js";
 import { SessionAuthGuard } from "../auth/session-auth.guard.js";
-import { CreateCredentialSchema } from "./credential.schemas.js";
+import { Errors } from "../../common/errors/api-error.js";
+import { CreateCredentialSchema, RotateCredentialSchema } from "./credential.schemas.js";
+import { CREDENTIAL_CAPABILITIES, type CredentialCapability } from "./credential-policy.js";
 import { CredentialService } from "./credential.service.js";
 
 @ApiTags("Credentials")
@@ -14,10 +16,23 @@ import { CredentialService } from "./credential.service.js";
 export class CredentialController {
   constructor(private readonly credentials: CredentialService) {}
 
+  /**
+   * List credentials, optionally only those able to satisfy a capability.
+   *
+   * The filter exists so a picker asks the server "what may authenticate this?" rather than
+   * fetching everything and deciding in the browser. Frontend filtering would be advisory:
+   * the server is what actually enforces the attachment.
+   */
   @Get()
   @RequirePermissions("credential:read")
-  list(@CurrentPrincipal() principal: Principal) {
-    return this.credentials.list(principal.orgId);
+  list(@CurrentPrincipal() principal: Principal, @Query("capability") capability?: string) {
+    if (capability === undefined) return this.credentials.list(principal.orgId);
+    if (!(CREDENTIAL_CAPABILITIES as readonly string[]).includes(capability)) {
+      // An unknown capability is rejected rather than ignored. Silently returning the full
+      // list would hand a caller everything precisely when it asked to be restricted.
+      throw Errors.validation({ capability: "Unknown credential capability." });
+    }
+    return this.credentials.listWithCapability(principal.orgId, capability as CredentialCapability);
   }
 
   @Post()
@@ -27,6 +42,31 @@ export class CredentialController {
       principal.orgId,
       principal.userId,
       parseWith(CreateCredentialSchema, body),
+      requestId,
+    );
+  }
+
+  /**
+   * Replace a credential's secret.
+   *
+   * `no-store` because the response describes a credential whose secret was just changed;
+   * it carries no secret, but a cached copy of credential state is not useful and an
+   * intermediary holding it is pure downside.
+   */
+  @Post(":id/rotate")
+  @Header("Cache-Control", "no-store")
+  @RequirePermissions("credential:write")
+  rotate(
+    @Param("id") id: string,
+    @Body() body: unknown,
+    @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string,
+  ) {
+    return this.credentials.rotate(
+      principal.orgId,
+      id,
+      parseWith(RotateCredentialSchema, body),
+      principal.userId,
       requestId,
     );
   }
