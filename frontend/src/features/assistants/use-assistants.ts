@@ -3,6 +3,10 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import {
   createAssistant as createAssistantRequest,
+  duplicateAssistant as duplicateAssistantRequest,
+  patchAssistant,
+  patchAssistantSection,
+  type AssistantSaveResult,
   deleteAssistant as deleteAssistantRequest,
   listAssistants,
   type DashboardAssistant,
@@ -329,8 +333,70 @@ function fromServer(assistant: DashboardAssistant, fallback: AcalysAssistant): A
     ...(assistant.model ? { model: assistant.model as AcalysAssistant["model"] } : {}),
     ...(assistant.voice ? { voice: assistant.voice as AcalysAssistant["voice"] } : {}),
     ...(assistant.analysis ? { analysis: assistant.analysis as AcalysAssistant["analysis"] } : {}),
+    // Without this the Advanced section was saved but never read back, so a reload showed the
+    // local default over whatever the server actually held.
+    ...(assistant.advanced ? { advanced: assistant.advanced as AcalysAssistant["advanced"] } : {}),
     ...(assistant.files ? { files: assistant.files } : {}),
   };
+}
+
+/**
+ * The latest ETag per Assistant, sent back as If-Match on the next save.
+ *
+ * Module-level rather than component state because the editor unmounts and remounts as tabs
+ * change, and a revision forgotten on unmount would turn every save after it into a blind
+ * overwrite of whatever landed in between.
+ */
+const assistantRevisions = new Map<string, string>();
+
+/**
+ * Every field the Assistant PATCH endpoint accepts.
+ *
+ * This mirrors the server's schema exactly. It is a list rather than "send whatever the caller
+ * passed" because that schema is strict: one server-owned field in the body and the whole
+ * request is rejected, so a rename would fail because `createdAt` came along with it.
+ */
+const PATCHABLE_FIELDS = [
+  "name",
+  "version",
+  "folderId",
+  "transcriber",
+  "model",
+  "voice",
+  "tools",
+  "analysis",
+  "advanced",
+  "platformWebhookUrl",
+  "files",
+] as const;
+
+/**
+ * Fields the server owns. A caller may hold them on its local copy, but they are identity and
+ * audit values that only the server assigns, so they are dropped deliberately.
+ */
+const SERVER_OWNED_FIELDS = ["id", "orgId", "createdAt", "updatedAt"] as const;
+
+/**
+ * The request body for a top-level Assistant edit.
+ *
+ * Anything neither patchable nor server-owned throws rather than being quietly dropped. A
+ * field that silently vanishes on its way to the API is exactly how a form ends up looking
+ * saved while the value never left the browser -- the failure this whole change exists to
+ * remove, and it should not be reintroduced one field at a time.
+ */
+function patchableUpdates(updates: Partial<AcalysAssistant>): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+  for (const field of Object.keys(updates)) {
+    if ((PATCHABLE_FIELDS as readonly string[]).includes(field)) {
+      body[field] = updates[field as keyof AcalysAssistant];
+      continue;
+    }
+    if ((SERVER_OWNED_FIELDS as readonly string[]).includes(field)) continue;
+    throw new Error(
+      `Cannot save Assistant field "${field}": the API does not accept it. Add it to the server schema and to PATCHABLE_FIELDS, or route it through its own endpoint.`,
+    );
+  }
+  return body;
 }
 
 function subscribeAssistants(listener: () => void) {
@@ -428,53 +494,90 @@ export function useAssistants(initialSelectedId?: string) {
     setSelection({ observedInitialId: initialSelectedId, requestedId: id });
   }, [initialSelectedId]);
 
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  /**
+   * Apply an edit locally, then persist it.
+   *
+   * Edits used to be written to browser storage and nothing else, so a customer's Assistant
+   * configuration never reached the API that already stores it -- it lived in one browser and
+   * was invisible to the runtime, to other members of the organization, and to every other
+   * device.
+   *
+   * The local write stays, but only as an optimistic view: the editor reacts immediately, and
+   * if the server rejects the change it is rolled back rather than left showing a value that
+   * was never stored. The revision goes out as If-Match, so an editor working from stale state
+   * gets a conflict instead of silently overwriting a concurrent change.
+   */
+  const persist = useCallback(
+    async (
+      id: string,
+      apply: (assistant: AcalysAssistant) => AcalysAssistant,
+      send: (revision?: string) => Promise<AssistantSaveResult>,
+    ) => {
+      const before = readStoredAssistants();
+      publishAssistants(before.map((item) => (item.id === id ? apply(item) : item)));
+      try {
+        const result = await send(assistantRevisions.get(id));
+        if (result.revision) assistantRevisions.set(id, result.revision);
+        setSaveError(null);
+      } catch (error) {
+        publishAssistants(before);
+        setSaveError(error instanceof Error ? error.message : "Could not save the Assistant.");
+      }
+    },
+    [],
+  );
+
   const updateAssistant = useCallback((id: string, updates: Partial<AcalysAssistant>) => {
-    publishAssistants(readStoredAssistants().map((item) => (
-      item.id === id
-        ? { ...item, ...updates, updatedAt: new Date().toISOString() }
-        : item
-    )));
-  }, []);
+    const body = patchableUpdates(updates);
+    if (Object.keys(body).length === 0) return;
+    void persist(
+      id,
+      (item) => ({ ...item, ...updates, updatedAt: new Date().toISOString() }),
+      (revision) => patchAssistant(id, body, revision),
+    );
+  }, [persist]);
 
   const updateModelConfig = useCallback((id: string, updates: Partial<AcalysAssistant["model"]>) => {
-    publishAssistants(readStoredAssistants().map((item) => (
-      item.id === id
-        ? { ...item, model: { ...item.model, ...updates }, updatedAt: new Date().toISOString() }
-        : item
-    )));
-  }, []);
+    void persist(
+      id,
+      (item) => ({ ...item, model: { ...item.model, ...updates }, updatedAt: new Date().toISOString() }),
+      (revision) => patchAssistantSection(id, "model", updates as Record<string, unknown>, revision),
+    );
+  }, [persist]);
 
   const updateVoiceConfig = useCallback((id: string, updates: Partial<AcalysAssistant["voice"]>) => {
-    publishAssistants(readStoredAssistants().map((item) => (
-      item.id === id
-        ? { ...item, voice: { ...item.voice, ...updates }, updatedAt: new Date().toISOString() }
-        : item
-    )));
-  }, []);
+    void persist(
+      id,
+      (item) => ({ ...item, voice: { ...item.voice, ...updates }, updatedAt: new Date().toISOString() }),
+      (revision) => patchAssistantSection(id, "voice", updates as Record<string, unknown>, revision),
+    );
+  }, [persist]);
 
   const updateTranscriberConfig = useCallback((id: string, updates: Partial<AcalysAssistant["transcriber"]>) => {
-    publishAssistants(readStoredAssistants().map((item) => (
-      item.id === id
-        ? { ...item, transcriber: { ...item.transcriber, ...updates }, updatedAt: new Date().toISOString() }
-        : item
-    )));
-  }, []);
+    void persist(
+      id,
+      (item) => ({ ...item, transcriber: { ...item.transcriber, ...updates }, updatedAt: new Date().toISOString() }),
+      (revision) => patchAssistantSection(id, "transcriber", updates as Record<string, unknown>, revision),
+    );
+  }, [persist]);
 
   const updateAnalysisConfig = useCallback((id: string, updates: Partial<AcalysAssistant["analysis"]>) => {
-    publishAssistants(readStoredAssistants().map((item) => (
-      item.id === id
-        ? { ...item, analysis: { ...item.analysis, ...updates }, updatedAt: new Date().toISOString() }
-        : item
-    )));
-  }, []);
+    void persist(
+      id,
+      (item) => ({ ...item, analysis: { ...item.analysis, ...updates }, updatedAt: new Date().toISOString() }),
+      (revision) => patchAssistantSection(id, "analysis", updates as Record<string, unknown>, revision),
+    );
+  }, [persist]);
 
   const updateAdvancedConfig = useCallback((id: string, updates: Partial<AcalysAssistant["advanced"]>) => {
-    publishAssistants(readStoredAssistants().map((item) => (
-      item.id === id
-        ? { ...item, advanced: { ...item.advanced, ...updates }, updatedAt: new Date().toISOString() }
-        : item
-    )));
-  }, []);
+    void persist(
+      id,
+      (item) => ({ ...item, advanced: { ...item.advanced, ...updates }, updatedAt: new Date().toISOString() }),
+      (revision) => patchAssistantSection(id, "advanced", updates as Record<string, unknown>, revision),
+    );
+  }, [persist]);
 
   const createAssistant = useCallback(async () => {
     const current = readStoredAssistants();
@@ -488,26 +591,40 @@ export function useAssistants(initialSelectedId?: string) {
     return assistant;
   }, [initialSelectedId]);
 
-  const createAssistantFromTemplate = useCallback((templateId: AssistantTemplateId) => {
-    const assistant = buildAssistantFromTemplate(templateId);
+  const createAssistantFromTemplate = useCallback(async (templateId: AssistantTemplateId) => {
+    const draft = buildAssistantFromTemplate(templateId);
+    // The template's whole configuration goes in the create request. Creating it bare and
+    // patching afterwards would leave the stored Assistant briefly unlike the template, and
+    // not like it at all if the follow-up never landed.
+    const created = await createAssistantRequest({
+      name: draft.name,
+      version: draft.version,
+      transcriber: draft.transcriber,
+      model: draft.model,
+      voice: draft.voice,
+      tools: draft.tools,
+      analysis: draft.analysis,
+      advanced: draft.advanced,
+      files: draft.files,
+    });
+    // The server's identity, not a locally invented one: an id that exists only in this
+    // browser would 404 on every later request for it.
+    const assistant = fromServer(created, draft);
     publishAssistants([assistant, ...readStoredAssistants()]);
     setSelection({ observedInitialId: initialSelectedId, requestedId: assistant.id });
     return assistant;
   }, [initialSelectedId]);
 
-  const duplicateAssistant = useCallback((id: string) => {
+  const duplicateAssistant = useCallback(async (id: string) => {
     const current = readStoredAssistants();
     const target = current.find((assistant) => assistant.id === id);
     if (!target) return undefined;
-    const now = new Date().toISOString();
-    const duplicated: AcalysAssistant = {
-      ...structuredClone(target),
-      id: crypto.randomUUID(),
-      name: `${target.name} (Copy)`,
-      version: "v1",
-      createdAt: now,
-      updatedAt: now,
-    };
+    // Copied by the server from what it stores, rather than assembled here from what this
+    // browser happens to have loaded, and given a real identity instead of a randomUUID()
+    // that exists nowhere else. The idempotency key makes a retry after a lost response
+    // return the original copy instead of making a second one.
+    const created = await duplicateAssistantRequest(id, crypto.randomUUID());
+    const duplicated = fromServer(created, target);
     publishAssistants([duplicated, ...current]);
     setSelection({ observedInitialId: initialSelectedId, requestedId: duplicated.id });
     return duplicated;
@@ -534,6 +651,7 @@ export function useAssistants(initialSelectedId?: string) {
     assistants,
     hydrated,
     loadError,
+    saveError,
     reloadAssistants: () => setReloadToken((token) => token + 1),
     selectedId,
     setSelectedId,

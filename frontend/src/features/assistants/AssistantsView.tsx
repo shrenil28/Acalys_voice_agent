@@ -119,7 +119,7 @@ export function AssistantsView() {
             createAssistant();
           }}
           onCreateTemplate={(templateId) => {
-            createAssistantFromTemplate(templateId);
+            void createAssistantFromTemplate(templateId);
           }}
         />
       </div>
@@ -146,13 +146,15 @@ export function AssistantsView() {
     updateAssistant(selectedAssistant.id, { name: trimmed });
   };
 
-  const handleMoreAction = (action: MoreAction) => {
+  const handleMoreAction = async (action: MoreAction) => {
     if (action === "configuration" || action === "version-history") {
       setHeaderPanel(action);
       return;
     }
     if (action === "duplicate") {
-      const duplicated = duplicateAssistant(selectedAssistant.id);
+      // Awaited: the copy is made by the server now, so the panel must not reset until the
+      // duplicate actually exists.
+      const duplicated = await duplicateAssistant(selectedAssistant.id);
       if (duplicated) {
         setAttachedTools([]);
         setHasUnsavedChanges(false);
