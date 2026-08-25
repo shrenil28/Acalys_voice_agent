@@ -136,12 +136,18 @@ export function useUrlDebouncedString(
   const [seen, setSeen] = useState(committed);
 
   // Adjusted during render rather than in an effect. This reacts to an external value
-  // changing, and doing it in an effect would render the stale text once before correcting
-  // it. Guarded by `seen`, so it only fires when the committed value actually moved and
-  // never overwrites what is currently being typed.
+  // changing, and doing it in an effect would render the stale text once before correcting it.
   if (committed !== seen) {
+    // Adopt the committed value ONLY when nothing has been typed since the last sync.
+    //
+    // The commit lands one render after the debounce fires, and the box is still live in
+    // between. Adopting unconditionally overwrote the newer draft with the value on its way
+    // out: type "ril", pause, type "e", and the URL's "ril" replaced "rile". The next effect
+    // then saw draft === committed and never wrote the missing character, so it was simply
+    // lost from a search box mid-keystroke.
+    const untouchedSinceLastSync = draft === seen;
     setSeen(committed);
-    setDraft(committed);
+    if (untouchedSinceLastSync) setDraft(committed);
   }
 
   useEffect(() => {

@@ -237,6 +237,37 @@ describe("URL view state", () => {
     }
   });
 
+  it("does not lose a keystroke typed while the previous value was being committed", () => {
+    // The commit lands a render after the debounce fires, and the box stays live in between.
+    // Adopting the committed value unconditionally overwrote the newer draft with the value
+    // on its way out, and the next effect then saw draft === committed and never wrote the
+    // missing character -- a keystroke silently dropped from a search box.
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(<DebouncedProbe />);
+      const box = () => screen.getByLabelText("search") as HTMLInputElement;
+
+      fireEvent.change(box(), { target: { value: "ril" } });
+      vi.advanceTimersByTime(300);
+      expect(written()).toBe("/logs?q=ril");
+
+      // The user keeps typing before the committed value reaches the hook.
+      fireEvent.change(box(), { target: { value: "rile" } });
+
+      // The URL now reports the older value, as it would after the replace resolves.
+      at("q=ril");
+      rerender(<DebouncedProbe />);
+
+      // The newer keystroke survives...
+      expect(box().value).toBe("rile");
+      // ...and is what eventually reaches the URL.
+      vi.advanceTimersByTime(300);
+      expect(written()).toBe("/logs?q=rile");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("starts a search box from the URL so a reload keeps the filter", () => {
     at("q=riley");
     render(<DebouncedProbe />);
