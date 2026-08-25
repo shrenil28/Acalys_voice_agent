@@ -126,3 +126,83 @@ Do not skip foundational slices to start LiveKit early.
 ## Completion standard
 
 A slice is complete only when every applicable boundary is implemented and validated: persistence, DB constraints, domain behavior, API contracts, auth/RBAC, tenant isolation, validation, idempotency, concurrency/races, failure recovery, durable jobs/events, secrets, OpenAPI, frontend wiring, filters/search/sort/pagination/URL behavior/states, observability, security, clean build, and adversarial tests.
+
+## Phase 3A.1A -- credential families, kinds and rotation: verification and contract closure
+
+Local evidence on 25 August 2026. The implementation half of 3A.1A (migration `0031`, the
+capability policy, rotation under a row lock, Runtime Server eligibility enforcement, and the
+removal of plaintext secrets from browser storage) was already committed. This entry records
+closing the half that decides whether a slice is actually finished.
+
+**Two real defects surfaced, both found by the new tests rather than by reading the code:**
+
+1. `POST /dashboard/v1/credentials/{id}/rotate` returned **201**. Rotation creates nothing --
+   the entire point is that the credential id is unchanged, so there is no Location to offer
+   and a 201 tells a client a new credential exists. Now 200, fixed at the controller rather
+   than by relaxing the test to accept whatever the framework happened to return.
+
+2. **The OpenAPI document was describing an API that no longer existed.** It documented
+   credentials as OAuth2-only: `tokenUrl`/`clientId`/`scope` required and non-null, no `hmac`
+   or `bearer` variant, no `family`/`kind`/`capabilities`/`encryptionEnabled`, no capability
+   query parameter, and no rotate path at all -- while the runtime accepted three kinds and
+   returned nulls for two of the three OAuth2 fields. Under "OpenAPI is executable truth" that
+   is a defect, not a documentation chore.
+
+**What the database is now actually tested to enforce** (`credential-families-rotation.e2e.spec.ts`,
+17 tests, a large part of it writing directly to PostgreSQL past every service, Zod schema and
+guard, because a constraint only matters if something attempts to violate it):
+
+```text
+family = 'provider'    AND provider_key = 'custom-http'   -> 23514
+family = 'server_auth' AND provider_key = 'openai'        -> 23514
+kind   = 'basic'                                          -> 23514
+kind   = 'oauth2'      AND token_url IS NULL / '   '      -> 23514
+kind   = 'hmac'        AND scope = ''                     -> 23514
+kind   = 'bearer'      AND token_url IS NOT NULL          -> 23514
+family = 'provider'    AND provider_key not in catalogue  -> 23514 (trigger)
+UPDATE ... SET family = 'provider'                        -> 23514 (trigger fires on UPDATE too)
+```
+
+Plus: a provider-family credential inserted by direct SQL is listed but carries no
+capabilities, is absent from the `runtime_server_auth` picker, and is **rejected at the
+Assistant attachment boundary** -- the picker is advisory, the attachment is what decides.
+
+Rotation is covered for identity preservation (id, name, kind, createdAt unchanged, so nothing
+referencing the credential needs re-pointing), ciphertext actually replaced rather than only a
+timestamp moved, cross-tenant rotation returning 404 with a response indistinguishable from a
+non-existent id so the pair cannot be used as an existence oracle, `credential:write` required
+rather than `credential:read`, and no secret reaching the audit row.
+
+Two concurrency tests, since the row lock exists for a reason: eight simultaneous rotations
+must not leave ciphertext from one encryption beside another's IV or tag (undecryptable, not
+merely stale), and rotate-versus-delete must be deterministic -- deletion wins the row, and a
+rotation either committed first or observed the committed deletion and reported 404 without
+writing a secret onto a deleted row.
+
+**Query-plan evidence** for the eligibility path the migration added an index for, at
+400,010 credentials across 2,000 organizations on PostgreSQL 18:
+
+```text
+Bitmap Index Scan on organization_credentials_org_family_kind_idx
+  Index Cond: (org_id = ... AND family = 'server_auth')
+  Buffers: shared hit=3        Execution Time: 0.310 ms
+```
+
+No sequential scan. Nothing is decrypted to answer eligibility, which is the whole reason
+family and kind are plain indexed columns rather than something derived from secret contents.
+
+**Executed locally:** backend lint clean, typecheck clean, build OK, 404/404 unit (7 new
+migration-contract assertions for `0031`), 42/42 contract (6 new credential assertions),
+345/345 integration across 39 files. Canonical GitHub Actions CI has not been run for this
+working tree.
+
+**Known open contract defect, deliberately left to its own slice:** `phase1-openapi.ts`
+declares `openapi: "3.1.0"` but uses OpenAPI 3.0's `nullable: true` in 18 places for other
+resources. 3.1 validators ignore that keyword, so those fields' nullability is currently
+undocumented. The credential fields added here use the correct 3.1 `type: ["string", "null"]`
+form. Repairing the other 18 touches unrelated resource contracts and their tests.
+
+**Frontend note:** `frontend/tests/structure/repository.test.mjs` fails in this workspace
+(16/17 pass) because an untracked, gitignored `frontend/.env.local` exists locally, created
+23 August 2026 -- before this slice began. It is a local-workspace condition that cannot reach
+CI, not a regression, and the developer's file was left in place.
