@@ -13,11 +13,14 @@ import { cn } from "@/lib/utils";
 import { FilterSelect } from "@/components/dashboard/FilterSelect";
 import { CREDENTIAL_AUTH_TYPES } from "./integrations-data";
 import { SETTINGS_INPUT } from "./SettingsShell";
-import { useSettings } from "@/features/settings/use-settings";
+import { useServerCredentials } from "./use-credentials";
+import type { CreateCredentialInput } from "@/lib/api/credentials";
 
 export function ServerConfigModal({ onClose }: { onClose: () => void }) {
-  const { settings, addCredential, deleteCredential } = useSettings();
+  const { credentials, status, create, remove, reload } = useServerCredentials();
   const [adding, setAdding] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   const [authType, setAuthType] = useState("oauth2");
   const [name, setName] = useState("");
@@ -35,15 +38,43 @@ export function ServerConfigModal({ onClose }: { onClose: () => void }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  /**
+   * Build the request for the chosen authentication type.
+   *
+   * Only the fields that type actually collects are sent. The one secret input is reused
+   * across types in the form -- it is labelled Client Secret, Signing Secret or Token -- so
+   * this is where that single control becomes the correct field for the request.
+   */
+  const buildInput = (): CreateCredentialInput => {
+    if (authType === "hmac") {
+      return { kind: "hmac", name, signingSecret: clientSecret, encryptionEnabled: encryption };
+    }
+    if (authType === "bearer") {
+      return { kind: "bearer", name, token: clientSecret, encryptionEnabled: encryption };
+    }
+    return { kind: "oauth2", name, tokenUrl, clientId, clientSecret, scope, encryptionEnabled: encryption };
+  };
+
   const save = () => {
-    addCredential({ authType, name, tokenUrl, clientId, clientSecret, scope, encryption });
-    setAdding(false);
-    setName("");
-    setTokenUrl("");
-    setClientId("");
-    setClientSecret("");
-    setScope("");
-    setEncryption(false);
+    setFailure(null);
+    setSaving(true);
+    void create(buildInput())
+      .then(() => {
+        setAdding(false);
+        setName("");
+        setTokenUrl("");
+        setClientId("");
+        setClientSecret("");
+        setScope("");
+        setEncryption(false);
+      })
+      .catch((error: unknown) => {
+        // The dialog stays open with the input intact. Closing over a failure would leave
+        // the user unsure whether the credential exists, and the secret they typed is not
+        // recoverable from anywhere if the form is discarded.
+        setFailure(error instanceof Error ? error.message : "Could not save the credential.");
+      })
+      .finally(() => setSaving(false));
   };
 
   return (
@@ -76,9 +107,27 @@ export function ServerConfigModal({ onClose }: { onClose: () => void }) {
         </div>
 
         <div className="hide-scrollbar flex-1 overflow-y-auto px-6 pb-6">
-          {settings.credentials.length > 0 ? (
+          {status.kind === "error" ? (
+            <div className="mb-4 rounded-lg border border-zinc-800 px-4 py-6 text-center" role="alert">
+              <p className="text-sm text-white">Could not load credentials</p>
+              <p className="mt-1 text-sm text-white/45">{status.message}</p>
+              <button
+                type="button"
+                onClick={reload}
+                className="mt-3 h-9 cursor-pointer rounded-md border border-zinc-700 px-4 text-sm text-white transition-colors hover:bg-zinc-800"
+              >
+                Retry
+              </button>
+            </div>
+          ) : null}
+
+          {status.kind === "failed" ? (
+            <p className="mb-4 text-sm text-rose-300" role="alert">{status.message}</p>
+          ) : null}
+
+          {credentials.length > 0 ? (
             <ul className="mb-4 space-y-2">
-              {settings.credentials.map((credential) => (
+              {credentials.map((credential) => (
                 <li
                   key={credential.id}
                   className="flex items-center gap-3 rounded-lg border border-zinc-800 bg-neutral-900 px-4 py-3"
@@ -88,14 +137,14 @@ export function ServerConfigModal({ onClose }: { onClose: () => void }) {
                       {credential.name || "Untitled credential"}
                     </span>
                     <span className="block truncate text-xs text-white/40">
-                      {CREDENTIAL_AUTH_TYPES.find((t) => t.id === credential.authType)?.label ??
-                        credential.authType}
+                      {CREDENTIAL_AUTH_TYPES.find((t) => t.id === credential.kind)?.label ??
+                        credential.kind}
                     </span>
                   </span>
                   <button
                     type="button"
                     aria-label={`Delete ${credential.name || "credential"}`}
-                    onClick={() => deleteCredential(credential.id)}
+                    onClick={() => void remove(credential.id)}
                     className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-white/40 transition-colors hover:bg-rose-500/10 hover:text-rose-300"
                   >
                     <Trash2 className="h-4 w-4" />
@@ -234,9 +283,14 @@ export function ServerConfigModal({ onClose }: { onClose: () => void }) {
                   </button>
                 </div>
 
+                {failure ? (
+                  <p className="mt-4 text-sm text-rose-300" role="alert">{failure}</p>
+                ) : null}
+
                 <div className="mt-6 flex items-center justify-end gap-3">
                   <button
                     type="button"
+                    disabled={saving}
                     onClick={() => setAdding(false)}
                     className="h-9 cursor-pointer rounded-md border border-zinc-700 px-4 text-sm font-medium text-white transition-colors hover:bg-zinc-800"
                   >
@@ -244,10 +298,11 @@ export function ServerConfigModal({ onClose }: { onClose: () => void }) {
                   </button>
                   <button
                     type="button"
+                    disabled={saving}
                     onClick={save}
-                    className="h-9 cursor-pointer rounded-md bg-teal-600 px-5 text-sm font-semibold text-white transition-colors hover:bg-teal-500"
+                    className="h-9 cursor-pointer rounded-md bg-teal-600 px-5 text-sm font-semibold text-white transition-colors hover:bg-teal-500 disabled:cursor-not-allowed disabled:opacity-40"
                   >
-                    Save
+                    {saving ? "Saving…" : "Save"}
                   </button>
                 </div>
               </div>

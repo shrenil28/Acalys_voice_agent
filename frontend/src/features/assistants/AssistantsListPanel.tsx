@@ -42,7 +42,7 @@ type AssistantsListPanelProps = {
   onCreateAssistant: () => Assistant | Promise<Assistant>;
   onCreateAssistantFromTemplate: (templateId: AssistantTemplateId) => Assistant | Promise<Assistant>;
   onMoveAssistant: (assistantId: string, folderId: string | null) => void;
-  onReorderAssistants: (orderedIds: string[]) => void;
+  onReorderAssistants: (orderedIds: string[], folderId: string | null) => void;
 };
 
 const MIN_PANEL_WIDTH = 220;
@@ -108,7 +108,7 @@ export function AssistantsListPanel({
   const [editingFolderName, setEditingFolderName] = useState("");
 
   const draggedIdRef = useRef<string | null>(null);
-  const pickedUpOriginalOrderRef = useRef<string[] | null>(null);
+  const pickedUpOriginalOrderRef = useRef<{ ids: string[]; folderId: string | null } | null>(null);
   const activeResizeCleanupRef = useRef<(() => void) | null>(null);
 
   const commitFolders = (change: (current: AssistantFolder[]) => AssistantFolder[]) => {
@@ -215,13 +215,27 @@ export function AssistantsListPanel({
 
   const reorder = (draggedId: string, targetId: string) => {
     if (draggedId === targetId) return;
-    const ids = assistants.map((assistant) => assistant.id);
+    const dragged = assistants.find((assistant) => assistant.id === draggedId);
+    const target = assistants.find((assistant) => assistant.id === targetId);
+    if (!dragged || !target) return;
+
+    // Ordering is per folder: `position` only means anything within one, and the endpoint
+    // expects every active Assistant in that folder exactly once. Sending the whole list was
+    // rejected outright as soon as any Assistant lived in a folder.
+    const folderId = dragged.folderId ?? null;
+    // Dropping onto a row in a different folder is a move, not a reorder, and is handled by
+    // the folder drop target rather than here.
+    if ((target.folderId ?? null) !== folderId) return;
+
+    const ids = assistants
+      .filter((assistant) => (assistant.folderId ?? null) === folderId)
+      .map((assistant) => assistant.id);
     const fromIndex = ids.indexOf(draggedId);
     const targetIndex = ids.indexOf(targetId);
     if (fromIndex < 0 || targetIndex < 0) return;
     ids.splice(fromIndex, 1);
     ids.splice(targetIndex, 0, draggedId);
-    onReorderAssistants(ids);
+    onReorderAssistants(ids, folderId);
   };
 
   const clearDragState = () => {
@@ -247,7 +261,15 @@ export function AssistantsListPanel({
         setPickedUpId(null);
         pickedUpOriginalOrderRef.current = null;
       } else if (pickedUpId === null) {
-        pickedUpOriginalOrderRef.current = assistants.map((item) => item.id);
+        {
+          const folderId = assistant.folderId ?? null;
+          pickedUpOriginalOrderRef.current = {
+            folderId,
+            ids: assistants
+              .filter((item) => (item.folderId ?? null) === folderId)
+              .map((item) => item.id),
+          };
+        }
         setPickedUpId(assistant.id);
       }
       return;
@@ -265,7 +287,12 @@ export function AssistantsListPanel({
     }
     if (event.key === "Escape") {
       event.preventDefault();
-      if (pickedUpOriginalOrderRef.current) onReorderAssistants(pickedUpOriginalOrderRef.current);
+      if (pickedUpOriginalOrderRef.current) {
+        onReorderAssistants(
+          pickedUpOriginalOrderRef.current.ids,
+          pickedUpOriginalOrderRef.current.folderId,
+        );
+      }
       setPickedUpId(null);
       pickedUpOriginalOrderRef.current = null;
     }

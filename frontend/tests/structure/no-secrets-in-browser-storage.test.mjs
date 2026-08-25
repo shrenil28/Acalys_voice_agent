@@ -1,0 +1,112 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+
+/**
+ * Browser storage is a secret exclusion zone.
+ *
+ * This exists because the rule was broken twice in this codebase, in different places and for
+ * different reasons:
+ *
+ *   - the API Keys page minted tokens with crypto.randomUUID() into localStorage;
+ *   - Server Configuration credentials were persisted through the settings store with
+ *     clientSecret as a plain string.
+ *
+ * Both looked reasonable in review, and neither was caught by a behaviour test: a component
+ * test asserts what a user sees, and storage is invisible to it. A structural rule is what
+ * keeps this from recurring a third time.
+ *
+ * The check is about the SHAPE of persisted data rather than a list of known files, because a
+ * new feature inventing its own store is exactly the case that must not slip through.
+ */
+
+const root = process.cwd();
+const SOURCE_ROOT = path.join(root, "src");
+const read = (file) => fs.readFileSync(file, "utf8");
+
+/**
+ * Strip comments before matching.
+ *
+ * These modules necessarily DISCUSS secrets -- explaining why they hold none, or naming the
+ * key they purge. Matching prose would flag the documentation of the rule as a violation of
+ * it, and the only way to pass would be to delete the explanation. The rule is about code.
+ */
+const code = (file) =>
+  read(file)
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/(^|[^:])\/\/.*$/gm, "$1");
+
+/** Field names that indicate secret material, whoever is storing it. */
+const SECRET_FIELD =
+  /\b(clientSecret|signingSecret|apiKey|apiSecret|accessToken|refreshToken|privateKey|bearerToken|secretKey|plaintextSecret)\b/;
+
+/**
+ * `token`, `secret` and `password` appear in innocent contexts (reloadToken, secretRotatedAt),
+ * so they are only flagged as an object KEY being assigned a value -- which is what
+ * persisting one actually looks like.
+ */
+const SECRET_KEY_ASSIGNMENT = /(^|[{,\s])(token|secret|password)\s*:/m;
+
+function sourceFiles(dir, found = []) {
+  for (const entry of fs.readdirSync(dir)) {
+    const full = path.join(dir, entry);
+    if (fs.statSync(full).isDirectory()) sourceFiles(full, found);
+    else if (/\.tsx?$/.test(full)) found.push(full);
+  }
+  return found;
+}
+
+test("no module mentions browser storage and a secret field name together", () => {
+  // The previous leak began as a type: CustomCredential carried clientSecret, and the storage
+  // call was written to match it. Deleting the type made the leak unrepresentable; this keeps
+  // it that way.
+  const offenders = sourceFiles(SOURCE_ROOT)
+    .filter((file) => {
+      const source = code(file);
+      return /\b(localStorage|sessionStorage)\b/.test(source) && SECRET_FIELD.test(source);
+    })
+    .map((file) => path.relative(SOURCE_ROOT, file));
+  assert.deepEqual(offenders, [], `secret field names alongside browser storage: ${offenders.join(", ")}`);
+});
+
+test("nothing shaped like a secret is written to browser storage", () => {
+  const offenders = sourceFiles(SOURCE_ROOT)
+    .filter((file) => /\b(localStorage|sessionStorage)\s*\.\s*setItem/.test(code(file)))
+    // The purge helper exists precisely to REMOVE persisted secrets, so it necessarily names
+    // the key it strips; it writes back a value with that key deleted.
+    .filter((file) => !file.endsWith("legacy-credential-storage.ts"))
+    .filter((file) => {
+      const source = code(file);
+      return SECRET_FIELD.test(source) || SECRET_KEY_ASSIGNMENT.test(source);
+    })
+    .map((file) => path.relative(SOURCE_ROOT, file));
+  assert.deepEqual(offenders, [], `secret-shaped writes to browser storage: ${offenders.join(", ")}`);
+});
+
+test("the settings store holds no credentials", () => {
+  // That store persists to localStorage, so credentials anywhere in its state is the exact
+  // prior defect.
+  const source = code(path.join(SOURCE_ROOT, "features/settings/use-settings.ts"));
+  // `credentialId` is a reference and is fine to persist -- it identifies a credential
+  // without being one. What must not exist is the collection or the secret-bearing type.
+  assert.doesNotMatch(source, /\bcredentials\s*:/);
+  assert.doesNotMatch(source, /CustomCredential/);
+});
+
+test("credential secrets left by the previous implementation are purged", () => {
+  // Not writing new secrets is only half the fix: anyone who used the old dialog already has
+  // one sitting in their browser.
+  const purge = code(path.join(SOURCE_ROOT, "features/settings/legacy-credential-storage.ts"));
+  assert.match(purge, /removeItem|setItem/);
+  const consumer = code(path.join(SOURCE_ROOT, "features/settings/use-credentials.ts"));
+  assert.match(consumer, /purgeLegacyCredentialStorage/);
+});
+
+test("recovered storage secrets are destroyed rather than uploaded", () => {
+  // Migrating them would turn an insecure browser cache into authoritative server state
+  // without the user asking, treating values of unknown provenance as trustworthy.
+  const purge = code(path.join(SOURCE_ROOT, "features/settings/legacy-credential-storage.ts"));
+  assert.doesNotMatch(purge, /\bfetch\b/);
+  assert.doesNotMatch(purge, /@\/lib\/api/);
+});

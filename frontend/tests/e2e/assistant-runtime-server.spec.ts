@@ -135,7 +135,12 @@ test.describe.serial("Assistant Runtime Server configuration", () => {
     await page.getByLabel("Server URL").fill("http://127.0.0.1/hooks");
     await page.getByRole("button", { name: "Save", exact: true }).click();
 
-    await expect(page.getByRole("alert")).toBeVisible({ timeout: 15_000 });
+    // Filtered to an alert that actually says something. Next's route announcer is an empty
+    // element that gains role="alert" once the app performs a client-side navigation, which
+    // the editor now does when it records the open tab on the URL -- so a bare getByRole
+    // matches two elements. Same reason auth-session.spec.ts filters its alert.
+    const editorAlert = page.getByRole("alert").filter({ hasText: /\S/ });
+    await expect(editorAlert).toBeVisible({ timeout: 15_000 });
     // Nothing unsafe reached storage, so a future sender never has to trust one.
     expect(query(`
       SELECT coalesce((SELECT runtime_server ->> 'url' FROM assistant_drafts

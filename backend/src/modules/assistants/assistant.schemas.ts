@@ -97,6 +97,28 @@ export const CreateAssistantSchema = z.object({
   files: z.array(FileBindingSchema).max(500).optional(),
 }).strict();
 
+/**
+ * Reorder Assistants within one folder.
+ *
+ * Scoped to a folder because `position` is only meaningful within one -- the index and the
+ * advisory lock are both keyed on (organization, folder). `null` is the root listing.
+ *
+ * The full ordering is sent rather than a move-one-at-a-time sequence, so the new order lands
+ * in a single transaction: a partial application would leave the list in an order the user
+ * never asked for.
+ */
+export const ReorderAssistantsSchema = z.object({
+  folderId: z.string().trim().min(1).max(100).nullable().default(null),
+  // Generous rather than tight: the request must carry EVERY active Assistant in the folder,
+  // and nothing caps how many a folder may hold, so a low limit would make a large folder
+  // impossible to reorder at all rather than merely slow. Still bounded, because an unbounded
+  // array is a request-size and memory concern, and the update itself is one set-based
+  // statement rather than one per row.
+  assistantIds: z.array(z.string().trim().min(1).max(100)).max(2_000),
+}).strict();
+
+export type ReorderAssistantsInput = z.infer<typeof ReorderAssistantsSchema>;
+
 export const PatchAssistantSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   version: z.string().trim().min(1).max(32).optional(),

@@ -1,5 +1,7 @@
 "use client";
 
+import { useServerCredentials } from "./use-credentials";
+
 /**
  * Settings → General Settings.
  *
@@ -26,6 +28,9 @@ import { useSettings } from "@/features/settings/use-settings";
 
 export function GeneralSettingsView() {
   const { settings, hydrated, patchOrg, setHideChannelPrompt } = useSettings();
+  const serverCredentials = useServerCredentials();
+  // Real credentials from the encrypted server-side store; the browser settings store
+  // deliberately no longer holds any.
   const org = settings.org;
   const [pendingChannel, setPendingChannel] = useState<string | null>(null);
   const [dontAsk, setDontAsk] = useState(false);
@@ -203,7 +208,7 @@ export function GeneralSettingsView() {
             </div>
 
             <AuthorizationBlock
-              credentials={settings.credentials}
+              credentials={serverCredentials.credentials}
               value={org.credentialId}
               onChange={(v) => patchOrg({ credentialId: v })}
             />

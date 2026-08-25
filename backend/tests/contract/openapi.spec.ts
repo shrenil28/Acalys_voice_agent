@@ -35,6 +35,7 @@ const REQUIRED_PATHS = [
   "/dashboard/v1/assistants/{id}/analysis",
   "/dashboard/v1/assistants/{id}/advanced",
   "/dashboard/v1/assistants/{id}/advanced/server-url-secret",
+  "/dashboard/v1/assistants/order",
   "/dashboard/v1/assistants/{id}/duplicate",
   "/dashboard/v1/assistants/{id}/move",
   "/dashboard/v1/assistants/{id}/publish",
@@ -127,6 +128,35 @@ describe("phase-one OpenAPI contract", () => {
     expect(patch?.properties?.serverUrlSecret?.writeOnly).toBe(true);
   });
 
+
+  it("resolves every $ref it declares", () => {
+    // A dangling $ref type-checks and renders, but generated clients and validators cannot
+    // resolve the contract -- the route documents a body nobody can read. Found once by
+    // review after CI was green, so it is enforced here rather than watched for.
+    const document = PHASE1_OPENAPI as any;
+    const refs = new Set<string>();
+    const walk = (node: unknown) => {
+      if (Array.isArray(node)) return node.forEach(walk);
+      if (!node || typeof node !== "object") return;
+      for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+        if (key === "$ref" && typeof value === "string") refs.add(value);
+        else walk(value);
+      }
+    };
+    walk(document);
+    expect(refs.size).toBeGreaterThan(0);
+
+    const missing = [...refs].filter((ref) => {
+      const path = ref.replace(/^#\//, "").split("/");
+      let cursor: any = document;
+      for (const segment of path) {
+        if (cursor == null || typeof cursor !== "object") return true;
+        cursor = cursor[segment];
+      }
+      return cursor === undefined;
+    });
+    expect(missing).toEqual([]);
+  });
 
   it("never documents custom credential clientSecret as readable output", () => {
     const credential = PHASE1_OPENAPI.components?.schemas?.Credential as any;

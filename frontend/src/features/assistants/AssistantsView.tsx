@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -14,7 +14,15 @@ import { assistantProvidersLabel } from "./assistant-templates";
 
 import { AssistantMainTab } from "./tabs/AssistantMainTab";
 import { AssistantLogsTab } from "./tabs/AssistantLogsTab";
-import { AssistantToolsTab, UnsavedChangesDialog, type AttachedTool } from "./tabs/AssistantToolsTab";
+import {
+  AssistantToolsTab,
+  LATEST_VERSION_ID,
+  UnsavedChangesDialog,
+  type AssistantTool,
+  type AttachedTool,
+  type ToolVersionOption,
+} from "./tabs/AssistantToolsTab";
+import { useAssistantTools } from "./use-assistant-tools";
 import { AssistantAnalysisTab, CreateStructuredOutputDrawer } from "./tabs/AssistantAnalysisTab";
 import { AssistantAdvancedTab } from "./tabs/AssistantAdvancedTab";
 
@@ -73,7 +81,55 @@ export function AssistantsView() {
   } = useAssistants(requestedAssistantId);
 
   const [isListPanelCollapsed, setIsListPanelCollapsed] = useState(false);
-  const [attachedTools, setAttachedTools] = useState<AttachedTool[]>([]);
+  // Tool attachments are server state, not component state. They were previously held here
+  // and thrown away on unmount, so attaching a Tool changed nothing the runtime would see.
+  const assistantTools = useAssistantTools(selectedAssistant?.id ?? null);
+
+  const toolCatalogue = useMemo<AssistantTool[]>(
+    () => assistantTools.catalogue.map((tool) => ({
+      id: tool.id,
+      name: tool.name,
+      type: tool.apiType,
+      description: tool.description,
+    })),
+    [assistantTools.catalogue],
+  );
+
+  const attachedTools = useMemo<AttachedTool[]>(
+    () => assistantTools.bindings.map((binding) => ({
+      id: binding.toolId,
+      // A `latest` binding is the reserved marker; a pinned one names the version it holds.
+      version: binding.versionMode === "latest" ? LATEST_VERSION_ID : binding.toolVersionId ?? LATEST_VERSION_ID,
+    })),
+    [assistantTools.bindings],
+  );
+
+  /**
+   * Real published versions, shaped for the picker. A Tool whose versions have not been
+   * fetched yet contributes nothing, so its menu shows only the follow-the-tool entry until
+   * the request lands.
+   */
+  const toolVersionOptions = useMemo<Record<string, ToolVersionOption[]>>(() => {
+    const options: Record<string, ToolVersionOption[]> = {};
+    for (const [toolId, versions] of Object.entries(assistantTools.versionsByTool)) {
+      options[toolId] = versions.map((version) => ({
+        id: version.id,
+        badge: version.label,
+        title: version.label,
+        subtitle: new Date(version.publishedAt).toLocaleString(),
+        label: version.label,
+      }));
+    }
+    return options;
+  }, [assistantTools.versionsByTool]);
+
+  const saveAttachedTools = useCallback((next: AttachedTool[]) => {
+    void assistantTools.save(next.map((entry) => (
+      entry.version === LATEST_VERSION_ID
+        ? { toolId: entry.id, versionMode: "latest" as const }
+        : { toolId: entry.id, versionMode: "pinned" as const, toolVersionId: entry.version }
+    )));
+  }, [assistantTools]);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [pendingAssistantId, setPendingAssistantId] = useState<string | null>(null);
   const [isStructuredOutputOpen, setIsStructuredOutputOpen] = useState(false);
@@ -119,7 +175,7 @@ export function AssistantsView() {
             createAssistant();
           }}
           onCreateTemplate={(templateId) => {
-            createAssistantFromTemplate(templateId);
+            void createAssistantFromTemplate(templateId);
           }}
         />
       </div>
@@ -128,7 +184,10 @@ export function AssistantsView() {
 
   const openAssistant = (id: string) => {
     setSelectedId(id);
-    setAttachedTools([]);
+    // No attachment reset here. These are server state, reloaded for whichever Assistant is
+    // selected; clearing them would have PUT an empty binding list -- and at this point the
+    // selection has not re-rendered yet, so it would have detached every Tool from the
+    // Assistant being navigated AWAY from.
     setHasUnsavedChanges(false);
   };
 
@@ -146,15 +205,16 @@ export function AssistantsView() {
     updateAssistant(selectedAssistant.id, { name: trimmed });
   };
 
-  const handleMoreAction = (action: MoreAction) => {
+  const handleMoreAction = async (action: MoreAction) => {
     if (action === "configuration" || action === "version-history") {
       setHeaderPanel(action);
       return;
     }
     if (action === "duplicate") {
-      const duplicated = duplicateAssistant(selectedAssistant.id);
+      // Awaited: the copy is made by the server now, so the panel must not reset until the
+      // duplicate actually exists.
+      const duplicated = await duplicateAssistant(selectedAssistant.id);
       if (duplicated) {
-        setAttachedTools([]);
         setHasUnsavedChanges(false);
         setHeaderPanel(null);
       }
@@ -248,8 +308,11 @@ export function AssistantsView() {
           {activeTab === "tools" ? (
             <AssistantToolsTab
               assistantId={selectedAssistant.id}
+              catalogue={toolCatalogue}
+              versionsByTool={toolVersionOptions}
+              onLoadVersions={assistantTools.loadVersions}
               attached={attachedTools}
-              onAttachedChange={setAttachedTools}
+              onAttachedChange={saveAttachedTools}
               onDirty={() => setHasUnsavedChanges(true)}
             />
           ) : null}
@@ -374,7 +437,6 @@ export function AssistantsView() {
                 type="button"
                 onClick={() => {
                   deleteAssistant(selectedAssistant.id);
-                  setAttachedTools([]);
                   setHasUnsavedChanges(false);
                   setPendingAssistantId(null);
                   setHeaderPanel(null);

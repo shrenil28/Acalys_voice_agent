@@ -5,10 +5,12 @@ import { Plus, Search, Check, ChevronDown, ChevronsUpDown, Copy, Trash2, Triangl
 import { cn } from "@/lib/utils";
 import { useDismiss } from "../panel-primitives";
 
-/* ------------------------------------------------------------------ */
-/* Mock catalogue — swapped for the real tools API later.              */
-/* ------------------------------------------------------------------ */
-
+/**
+ * A Tool as this tab renders it, mapped from the API's Tool resource.
+ *
+ * This used to be a hardcoded catalogue, so the tools on offer were not the organization's
+ * tools and attaching one changed nothing the server would ever see.
+ */
 export type AssistantTool = {
   id: string;
   name: string;
@@ -16,50 +18,22 @@ export type AssistantTool = {
   description: string;
 };
 
-const AVAILABLE_TOOLS: AssistantTool[] = [
-  {
-    id: "cb1d4d1e-ee6f-45c8-80cd-b6a29f0d5740",
-    name: "find_existing_appointment",
-    type: "Custom Tool",
-    description: "Find an existing appointment for a caller based on identity details.",
-  },
-  {
-    id: "131db8db-2a17-4f60-9c3e-4f0b2c9c81e3",
-    name: "book_appointment",
-    type: "Custom Tool",
-    description: "Book a new appointment for the caller at a confirmed time slot.",
-  },
-  {
-    id: "331f3123-9d4a-4d1e-9b77-6c2a5e8b73dd",
-    name: "check_appointment_availability",
-    type: "Custom Tool",
-    description: "Check which appointment slots are free for a given date range.",
-  },
-  {
-    id: "700d3f27-5c8e-42a9-8e14-9a7d6b3fb119",
-    name: "reschedule_appointment",
-    type: "Custom Tool",
-    description: "Move an existing appointment to a different time slot.",
-  },
-];
+/**
+ * One entry in the "Assign Tool Version" menu.
+ *
+ * `id` is either the reserved latest marker or a REAL published version id: a pinned binding
+ * must name a version the server knows, so an invented label would be rejected on save.
+ */
+export type ToolVersionOption = {
+  id: string;
+  badge: string;
+  title: string;
+  subtitle: string;
+  label: string;
+};
 
-/** Published versions offered in the "Assign Tool Version" menu. */
-const TOOL_VERSIONS = [
-  {
-    id: "current",
-    badge: "Current",
-    title: "Always use current version",
-    subtitle: "Dynamically update with tool",
-    label: "Latest",
-  },
-  {
-    id: "v1",
-    badge: "v1",
-    title: "Untitled version",
-    subtitle: "August 16, 2026 09:05 GMT+5:30",
-    label: "v1",
-  },
-];
+/** Reserved id for "follow the tool", stored as a `latest` binding rather than a version. */
+export const LATEST_VERSION_ID = "current";
 
 const VERSION_INFO =
   "Lock the assistant to a specific published version of this tool, or follow the latest version automatically.";
@@ -126,10 +100,12 @@ function InfoDot({ hint }: { hint: string }) {
 /* ------------------------------------------------------------------ */
 
 function AddToolMenu({
+  catalogue,
   attached,
   onToggle,
   onSelectAll,
 }: {
+  catalogue: AssistantTool[];
   attached: string[];
   onToggle: (id: string) => void;
   onSelectAll: () => void;
@@ -139,7 +115,7 @@ function AddToolMenu({
   const ref = useDismiss(open, () => setOpen(false));
 
   const q = query.trim().toLowerCase();
-  const rows = AVAILABLE_TOOLS.filter(
+  const rows = catalogue.filter(
     (t) => t.name.toLowerCase().includes(q) || t.type.toLowerCase().includes(q) || t.id.includes(q),
   );
   const allSelected = rows.length > 0 && rows.every((t) => attached.includes(t.id));
@@ -223,10 +199,29 @@ function AddToolMenu({
 
 /* ------------------------------------------------------------------ */
 
-function VersionSelect({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+function VersionSelect({
+  value,
+  options,
+  onOpen,
+  onChange,
+}: {
+  value: string;
+  options: ToolVersionOption[];
+  onOpen: () => void;
+  onChange: (v: string) => void;
+}) {
   const [open, setOpen] = useState(false);
   const ref = useDismiss(open, () => setOpen(false));
-  const selected = TOOL_VERSIONS.find((v) => v.id === value) ?? TOOL_VERSIONS[0];
+  // A pinned binding names a version id, and its versions are fetched only when this menu is
+  // first opened. Falling back to options[0] would display "Latest" for a pinned attachment
+  // until then -- showing the customer a binding they do not have, and inviting them to save
+  // it. The pinned id is shown as itself until its label arrives.
+  const known = options.find((v) => v.id === value);
+  const selected =
+    known ??
+    (value === LATEST_VERSION_ID
+      ? options[0]!
+      : { id: value, badge: "Pinned", title: "Pinned version", subtitle: "", label: shortId(value) });
 
   return (
     <div ref={ref} className="relative">
@@ -234,7 +229,10 @@ function VersionSelect({ value, onChange }: { value: string; onChange: (v: strin
         type="button"
         aria-label="Assign tool version"
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => {
+          if (!open) onOpen();
+          setOpen((v) => !v);
+        }}
         className="flex h-7 cursor-pointer items-center gap-1 rounded-md border border-zinc-700 bg-neutral-900 px-2.5 text-sm text-white transition-colors hover:bg-zinc-800"
       >
         {selected.label}
@@ -243,7 +241,7 @@ function VersionSelect({ value, onChange }: { value: string; onChange: (v: strin
 
       {open ? (
         <div className="absolute left-0 top-full z-50 mt-2 w-[384px] overflow-hidden rounded-lg border border-zinc-800 bg-neutral-900 py-2 shadow-2xl">
-          {TOOL_VERSIONS.map((v) => (
+          {options.map((v) => (
             <button
               key={v.id}
               type="button"
@@ -323,11 +321,20 @@ export type AttachedTool = { id: string; version: string };
  */
 export function AssistantToolsTab({
   assistantId,
+  catalogue,
+  versionsByTool,
+  onLoadVersions,
   attached,
   onAttachedChange,
   onDirty,
 }: {
   assistantId: string;
+  /** The organization's Tools, from the API. */
+  catalogue: AssistantTool[];
+  /** Real published versions per Tool. A pinned binding must name a version the server knows. */
+  versionsByTool: Record<string, ToolVersionOption[]>;
+  /** Asked to fetch one Tool's versions when its menu opens. */
+  onLoadVersions: (toolId: string) => void;
   attached: AttachedTool[];
   onAttachedChange: (next: AttachedTool[]) => void;
   /** Marks the assistant as having unpublished changes. */
@@ -350,20 +357,37 @@ export function AssistantToolsTab({
 
   const attachedIds = attached.map((a) => a.id);
 
+  /**
+   * The menu for one Tool: follow-the-tool first, then its real published versions.
+   *
+   * A Tool with no published version yet offers only the latest entry -- there is nothing to
+   * pin to, and offering a version that does not exist would fail on save.
+   */
+  const versionOptionsFor = (toolId: string): ToolVersionOption[] => [
+    {
+      id: LATEST_VERSION_ID,
+      badge: "Current",
+      title: "Always use current version",
+      subtitle: "Dynamically update with tool",
+      label: "Latest",
+    },
+    ...(versionsByTool[toolId] ?? []),
+  ];
+
   const toggleTool = (id: string) => {
     onAttachedChange(
       attached.some((a) => a.id === id)
         ? attached.filter((a) => a.id !== id)
-        : [...attached, { id, version: "current" }],
+        : [...attached, { id, version: LATEST_VERSION_ID }],
     );
     onDirty();
   };
 
   const selectAll = () => {
     onAttachedChange(
-      attached.length === AVAILABLE_TOOLS.length
+      attached.length === catalogue.length
         ? []
-        : AVAILABLE_TOOLS.map((t) => ({ id: t.id, version: "current" })),
+        : catalogue.map((t) => ({ id: t.id, version: LATEST_VERSION_ID })),
     );
     onDirty();
   };
@@ -371,7 +395,7 @@ export function AssistantToolsTab({
   const rows = useMemo(() => {
     const q = filter.trim().toLowerCase();
     const list = attached
-      .map((a) => ({ ...a, tool: AVAILABLE_TOOLS.find((t) => t.id === a.id) }))
+      .map((a) => ({ ...a, tool: catalogue.find((t) => t.id === a.id) }))
       .filter((r): r is AttachedTool & { tool: AssistantTool } => r.tool !== undefined)
       .filter((r) => r.tool.name.toLowerCase().includes(q) || r.tool.type.toLowerCase().includes(q));
 
@@ -381,7 +405,7 @@ export function AssistantToolsTab({
       const cmp = a.tool[key].localeCompare(b.tool[key]);
       return sort.dir === "asc" ? cmp : -cmp;
     });
-  }, [attached, filter, sort]);
+  }, [attached, catalogue, filter, sort]);
 
   const toggleSort = (column: string) =>
     setSort((prev) =>
@@ -413,7 +437,7 @@ export function AssistantToolsTab({
     <div className="flex h-full flex-col" data-assistant-id={assistantId}>
       {/* Toolbar */}
       <div className="flex items-center gap-3 px-4 pt-4">
-        <AddToolMenu attached={attachedIds} onToggle={toggleTool} onSelectAll={selectAll} />
+        <AddToolMenu catalogue={catalogue} attached={attachedIds} onToggle={toggleTool} onSelectAll={selectAll} />
 
         <div className="flex h-9 w-[290px] items-center gap-2 rounded-md border border-zinc-800 bg-neutral-900 px-3">
           <Search className="h-3.5 w-3.5 shrink-0 text-white/40" />
@@ -488,6 +512,8 @@ export function AssistantToolsTab({
             <div>
               <VersionSelect
                 value={row.version}
+                options={versionOptionsFor(row.id)}
+                onOpen={() => onLoadVersions(row.id)}
                 onChange={(v) => {
                   onAttachedChange(attached.map((a) => (a.id === row.id ? { ...a, version: v } : a)));
                   onDirty();

@@ -155,9 +155,21 @@ export const organizationCredentials = pgTable(
     deletedByUserId: text("deleted_by_user_id").references(() => users.id, { onDelete: "set null" }),
     name: text("name").notNull(),
     normalizedName: text("normalized_name").notNull(),
-    tokenUrl: text("token_url").notNull(),
-    clientId: text("client_id").notNull(),
-    scope: text("scope").notNull().default(""),
+    /**
+     * `server_auth` authenticates Acalys to the CUSTOMER's server (Runtime Server, Tools);
+     * `provider` authenticates Acalys to a third party. Capabilities are derived from
+     * family+provider+kind by credential-policy.ts and are never accepted from a caller.
+     */
+    family: text("family").$type<"server_auth" | "provider">().notNull().default("server_auth"),
+    /** Reserved synthetic `custom-http` for server_auth; otherwise a provider catalogue key. */
+    providerKey: text("provider_key").notNull().default("custom-http"),
+    kind: text("kind").$type<"oauth2" | "hmac" | "bearer">().notNull().default("oauth2"),
+    /** The Server Configuration dialog's "Enable Encryption" toggle. Non-secret config. */
+    encryptionEnabled: boolean("encryption_enabled").notNull().default(false),
+    /** OAuth2-only; null for HMAC and Bearer, which carry no endpoint configuration. */
+    tokenUrl: text("token_url"),
+    clientId: text("client_id"),
+    scope: text("scope"),
     clientSecretCiphertext: text("client_secret_ciphertext").notNull(),
     clientSecretIv: text("client_secret_iv").notNull(),
     clientSecretTag: text("client_secret_tag").notNull(),

@@ -83,8 +83,39 @@ export async function listAssistants(signal?: AbortSignal): Promise<DashboardAss
   return api.get<DashboardAssistant[]>("/assistants", signal ? { signal } : {});
 }
 
-export async function createAssistant(input: { name?: string } = {}): Promise<DashboardAssistant> {
+/**
+ * Create an Assistant.
+ *
+ * Accepts the full configuration, not just a name: a template carries a model, voice,
+ * transcriber and tools, and creating the Assistant bare and patching afterwards would leave
+ * a window where the stored Assistant is not the one the template describes -- and would fail
+ * to create it at all if the follow-up patch never landed.
+ */
+export async function createAssistant(
+  input: Record<string, unknown> = {},
+): Promise<DashboardAssistant> {
   return api.post<DashboardAssistant>("/assistants", input);
+}
+
+/**
+ * Duplicate an Assistant server-side.
+ *
+ * The copy is made by the server from the stored Assistant rather than assembled in the
+ * browser, so it carries exactly what was stored -- including anything the dashboard never
+ * loaded -- and gets a real server identity instead of a locally invented one.
+ *
+ * The idempotency key means a retry after a lost response returns the original copy rather
+ * than making a second one.
+ */
+export async function duplicateAssistant(
+  assistantId: string,
+  idempotencyKey: string,
+): Promise<DashboardAssistant> {
+  return api.postIdempotent<DashboardAssistant>(
+    `${path(assistantId)}/duplicate`,
+    {},
+    idempotencyKey,
+  );
 }
 
 export async function deleteAssistant(assistantId: string): Promise<void> {
@@ -172,4 +203,79 @@ export async function updateAssistantRuntimeServer(
     revision,
   );
   return { assistant: response.data, ...(response.etag ? { revision: response.etag } : {}) };
+}
+
+/* ------------------------------------------------------------------ */
+/* Editor persistence                                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The Assistant configuration sections the editor can save independently.
+ *
+ * Each has its own endpoint rather than being folded into one PATCH, so a change to the voice
+ * cannot carry a stale copy of the model along with it.
+ */
+export type AssistantConfigSection = "model" | "voice" | "transcriber" | "analysis" | "advanced";
+
+/** What a save returns: the server's view of the Assistant, and the revision to send next. */
+export type AssistantSaveResult = {
+  assistant: DashboardAssistant;
+  revision?: string;
+};
+
+function withRevision(response: { data: DashboardAssistant; etag?: string }): AssistantSaveResult {
+  return { assistant: response.data, ...(response.etag ? { revision: response.etag } : {}) };
+}
+
+/**
+ * The Assistant's current revision, read from the ETag on a plain GET.
+ *
+ * The list endpoint returns entities without their ETags, so after a reload nothing knows a
+ * revision and a save would go out without If-Match -- which the server treats as "no opinion"
+ * and applies unconditionally. That is precisely the blind overwrite the revision exists to
+ * prevent, so a revision is fetched before the first save rather than skipped.
+ */
+export async function fetchAssistantRevision(assistantId: string): Promise<string | undefined> {
+  const response = await api.getMeta<DashboardAssistant>(path(assistantId));
+  return response.etag;
+}
+
+/**
+ * Save top-level Assistant fields (name, version, folder) into the caller's draft.
+ *
+ * The revision goes out as If-Match, so an editor working from stale state gets a precondition
+ * failure instead of silently overwriting someone else's change.
+ */
+export async function patchAssistant(
+  assistantId: string,
+  updates: Record<string, unknown>,
+  revision?: string,
+): Promise<AssistantSaveResult> {
+  return withRevision(await api.patchMeta<DashboardAssistant>(path(assistantId), updates, revision));
+}
+
+/** Save one configuration section into the caller's draft. */
+export async function patchAssistantSection(
+  assistantId: string,
+  section: AssistantConfigSection,
+  updates: Record<string, unknown>,
+  revision?: string,
+): Promise<AssistantSaveResult> {
+  return withRevision(
+    await api.patchMeta<DashboardAssistant>(`${path(assistantId)}/${section}`, updates, revision),
+  );
+}
+
+/**
+ * Set the display order of every Assistant in one folder.
+ *
+ * The complete ordering is sent in one request rather than a move per Assistant: the new order
+ * lands in a single transaction, so a dropped request cannot leave the list half-reordered,
+ * and reordering a long list is not one round trip per row.
+ */
+export async function reorderAssistants(
+  assistantIds: string[],
+  folderId: string | null = null,
+): Promise<void> {
+  await api.put<{ ok: boolean }>("/assistants/order", { folderId, assistantIds });
 }

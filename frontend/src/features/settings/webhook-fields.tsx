@@ -11,7 +11,6 @@
 import { Globe, Lock, Network, PlusCircle, Timer, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { FilterSelect } from "@/components/dashboard/FilterSelect";
-import type { CustomCredential } from "@/features/settings/use-settings";
 
 export type HttpHeader = { id: string; key: string; value: string };
 
@@ -138,7 +137,12 @@ export function AuthorizationBlock({
   value,
   onChange,
 }: {
-  credentials: CustomCredential[];
+  /**
+   * Non-secret options only: an id and a display name. The picker has never needed anything
+   * else, and taking the full credential type is what let a secret-bearing object reach a
+   * component that only renders a dropdown.
+   */
+  credentials: { id: string; name: string }[];
   value: string;
   onChange: (value: string) => void;
 }) {

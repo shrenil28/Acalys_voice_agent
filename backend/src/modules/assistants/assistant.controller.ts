@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Put,
   Delete,
   Get,
   Headers,
@@ -35,6 +36,7 @@ import {
   CreateAssistantSchema,
   ModelConfigSchema,
   PatchAssistantSchema,
+  ReorderAssistantsSchema,
   TranscriberConfigSchema,
   VoiceConfigSchema,
   type PatchAssistantInput,
@@ -231,6 +233,30 @@ export class DashboardAssistantController {
     );
     reply.header("etag", revisionEtag(result.revision));
     return result.entity;
+  }
+
+  /**
+   * Reorder every Assistant in one folder.
+   *
+   * A PUT of the complete ordering rather than a sequence of single moves: the new order
+   * lands in one transaction, so a dropped request cannot leave the list half-reordered.
+   * Declared before the `:id` routes so "order" is never read as an Assistant id.
+   */
+  @Put("order")
+  @RequirePermissions("assistant:write")
+  async reorder(
+    @Body() body: unknown,
+    @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string,
+  ) {
+    const input = parseWith(ReorderAssistantsSchema, body);
+    await this.assistantsService.reorder(
+      principal.orgId,
+      input.folderId,
+      input.assistantIds,
+      { principal, requestId },
+    );
+    return { ok: true };
   }
 
   @Post(":id/duplicate")

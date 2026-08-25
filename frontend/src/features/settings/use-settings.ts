@@ -1,7 +1,10 @@
 "use client";
 
 /**
- * Settings store — organization, profile, members, and custom credentials.
+ * Settings store — organization, profile and members.
+ *
+ * Deliberately holds no credential: this persists to browser storage, and secret material
+ * must never be written there. Credentials live server-side in use-credentials.ts.
  *
  * One store rather than four: the settings pages are edited together and share
  * a single "has this account been set up" lifecycle, so they persist under one
@@ -37,23 +40,20 @@ export type Member = { id: string; email: string; name: string; role: string };
 
 export type Invitation = { id: string; email: string; role: string };
 
-export type CustomCredential = {
-  id: string;
-  authType: string;
-  name: string;
-  tokenUrl: string;
-  clientId: string;
-  clientSecret: string;
-  scope: string;
-  encryption: boolean;
-};
+/**
+ * Credentials are NOT stored here.
+ *
+ * This store persists to `localStorage`, and the credential type it used to hold carried
+ * `clientSecret` in plaintext. Server Configuration credentials now live in the encrypted
+ * server-side store (`use-credentials.ts`); the type is gone rather than merely unused, so
+ * the shape cannot be reintroduced by accident.
+ */
 
 export type SettingsState = {
   org: OrgSettings;
   profile: Profile;
   members: Member[];
   invitations: Invitation[];
-  credentials: CustomCredential[];
   /** Suppresses the channel-switch confirmation once dismissed. */
   hideChannelPrompt: boolean;
 };
@@ -79,7 +79,6 @@ function defaults(): SettingsState {
     profile: { firstName: "Dhruvil", lastName: "Patel", email },
     members: [{ id: "owner", email, name: "Dhruvil Patel", role: "admin" }],
     invitations: [],
-    credentials: [],
     hideChannelPrompt: false,
   };
 }
@@ -162,25 +161,6 @@ export function useSettings() {
     write({ ...current, invitations: current.invitations.filter((i) => i.id !== id) });
   }, []);
 
-  const addCredential = useCallback((credential: Omit<CustomCredential, "id">) => {
-    const current = read();
-    const saved = { ...credential, id: crypto.randomUUID() };
-    write({ ...current, credentials: [...current.credentials, saved] });
-    return saved;
-  }, []);
-
-  const deleteCredential = useCallback((id: string) => {
-    const current = read();
-    write({
-      ...current,
-      credentials: current.credentials.filter((c) => c.id !== id),
-      org:
-        current.org.credentialId === id
-          ? { ...current.org, credentialId: "none" }
-          : current.org,
-    });
-  }, []);
-
   return {
     settings,
     hydrated,
@@ -189,7 +169,5 @@ export function useSettings() {
     setHideChannelPrompt,
     invite,
     revokeInvitation,
-    addCredential,
-    deleteCredential,
   };
 }

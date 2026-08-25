@@ -1,5 +1,7 @@
 "use client";
 
+import { useServerCredentials } from "@/features/settings/use-credentials";
+
 /**
  * The New Campaign wizard. Presentation remains independent from the campaign
  * persistence/runtime layer so backend integration does not reshape the UI.
@@ -40,6 +42,9 @@ export function CampaignWizard() {
   const { numbers } = usePhoneNumbers();
   const { squads } = useSquads();
   const { settings } = useSettings();
+  const serverCredentials = useServerCredentials();
+  // Real credentials from the encrypted server-side store; the browser settings store
+  // deliberately no longer holds any.
   const { createCampaign } = useCampaigns();
 
   const orgLimit = settings.org.concurrencyLimit;
@@ -208,7 +213,7 @@ export function CampaignWizard() {
 
               <WebhookPanel
                 webhook={draft.webhook}
-                credentials={settings.credentials}
+                credentials={serverCredentials.credentials}
                 onChange={setWebhook}
               />
             </>
@@ -301,7 +306,8 @@ function WebhookPanel({
   onChange,
 }: {
   webhook: CampaignWebhook;
-  credentials: ReturnType<typeof useSettings>["settings"]["credentials"];
+  /** Non-secret picker options only. */
+  credentials: { id: string; name: string }[];
   onChange: <K extends keyof CampaignWebhook>(key: K, value: CampaignWebhook[K]) => void;
 }) {
   const [open, setOpen] = useState(false);

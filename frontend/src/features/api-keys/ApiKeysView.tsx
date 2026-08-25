@@ -159,6 +159,16 @@ function KeyCard({
           .map((id) => METRICS_ASSISTANTS.find((a) => a.id === id)?.name ?? "Unknown")
           .join(", ");
 
+  // Restriction summary appears when it has something to say: a public key, or a key that was
+  // actually restricted. An unrestricted private key showed no summary before, and printing
+  // three rows of "All domains allowed / All Assistants allowed / Never used" on every card is
+  // what made the list dense enough to be harder to scan than the version it replaced.
+  const showSummary =
+    scopeOf(apiKey) === "public" ||
+    apiKey.allowedOrigins.length > 0 ||
+    apiKey.allowedAssistants.length > 0 ||
+    apiKey.lastUsedAt !== null;
+
   return (
     <div className={cn("rounded-lg border border-zinc-800 bg-neutral-900/60 p-4", revoked && "opacity-60")}>
       <h3 className="text-sm font-semibold text-white">
@@ -175,7 +185,9 @@ function KeyCard({
           {secret && revealed ? (
             <span className="block truncate font-mono text-sm text-white/85">{secret}</span>
           ) : (
-            <span className="block truncate font-mono text-sm text-white/45">{apiKey.prefix}…</span>
+            <span aria-label="Hidden key" className="block truncate text-sm tracking-[0.25em] text-white/45">
+              {"•".repeat(30)}
+            </span>
           )}
         </span>
 
@@ -205,17 +217,19 @@ function KeyCard({
         </p>
       ) : null}
 
-      <dl className="mt-3 space-y-1.5 text-sm">
-        <SummaryRow
-          label="Origins"
-          value={apiKey.allowedOrigins.length === 0 ? "All domains allowed" : apiKey.allowedOrigins.join(", ")}
-        />
-        <SummaryRow label="Assistants" value={assistantNames} />
-        <SummaryRow
-          label="Last used"
-          value={apiKey.lastUsedAt ? new Date(apiKey.lastUsedAt).toLocaleString() : "Never used"}
-        />
-      </dl>
+      {showSummary ? (
+        <dl className="mt-3 space-y-1.5 text-sm">
+          <SummaryRow
+            label="Origins"
+            value={apiKey.allowedOrigins.length === 0 ? "All domains allowed" : apiKey.allowedOrigins.join(", ")}
+          />
+          <SummaryRow label="Assistants" value={assistantNames} />
+          <SummaryRow
+            label="Last used"
+            value={apiKey.lastUsedAt ? new Date(apiKey.lastUsedAt).toLocaleString() : "Never used"}
+          />
+        </dl>
+      ) : null}
     </div>
   );
 }
