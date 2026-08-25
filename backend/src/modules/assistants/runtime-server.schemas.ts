@@ -101,14 +101,16 @@ const HeaderSchema = z.object({
     .refine(isSafeHttpFieldValue, { message: "Header value contains characters that are not valid in an HTTP field value." }),
 }).strict();
 
-const RetryPolicySchema = z.object({
+const RetryPolicyObject = z.object({
   strategy: z.enum(["fixed", "exponential"]),
   maxRetries: z.number().int().min(0).max(10),
   baseDelaySeconds: z.number().int().min(1).max(60),
   /** Acalys addition: an exponential schedule with no ceiling is unbounded. */
   maxDelaySeconds: z.number().int().min(1).max(600),
   nonRetryableStatusCodes: z.array(z.number().int().min(100).max(599)).max(40),
-}).strict().superRefine((policy, ctx) => {
+}).strict();
+
+const RetryPolicySchema = RetryPolicyObject.superRefine((policy, ctx) => {
   if (policy.maxDelaySeconds < policy.baseDelaySeconds) {
     ctx.addIssue({
       code: "custom",
@@ -131,7 +133,7 @@ const EncryptionPolicySchema = z.object({
     }),
 }).strict();
 
-export const RuntimeServerConfigSchema = z.object({
+const RuntimeServerConfigObject = z.object({
   /** Empty means "no Runtime Server configured", which is a valid, explicit state. */
   url: z.union([
     z.literal(""),
@@ -148,7 +150,18 @@ export const RuntimeServerConfigSchema = z.object({
   retryPolicy: RetryPolicySchema,
   networkPolicy: NetworkPolicySchema,
   encryptionPolicy: EncryptionPolicySchema,
-}).strict().superRefine((config, ctx) => {
+}).strict();
+
+/**
+ * The full configuration, including the cross-field rules.
+ *
+ * Cross-field rules live here rather than on the patch schema because they can only be
+ * judged on a COMPLETE configuration: whether an Authorization header conflicts depends on
+ * whether a credential ends up attached, which a partial patch cannot know. The service
+ * merges a patch over stored state and validates the result with this schema, so the rules
+ * are enforced against what would actually be persisted.
+ */
+export const RuntimeServerConfigSchema = RuntimeServerConfigObject.superRefine((config, ctx) => {
   const seen = new Set<string>();
   config.headers.forEach((header, index) => {
     const key = header.name.toLowerCase();
@@ -182,6 +195,52 @@ export const RuntimeServerConfigSchema = z.object({
 export type RuntimeServerConfigInput = z.infer<typeof RuntimeServerConfigSchema>;
 
 /**
+ * A partial patch over stored configuration.
+ *
+ * Zod refuses `.partial()` on a schema carrying refinements, and rightly so: a partial
+ * value cannot satisfy a cross-field rule. Nested sections are made partial individually so
+ * that `{ retryPolicy: { maxRetries: 3 } }` means "change maxRetries", not "replace the
+ * whole retry policy and default everything else" -- the merge is explicit in
+ * `mergeRuntimeServerPatch` rather than emerging from object spreading.
+ */
+export const RuntimeServerConfigPatchSchema = z.object({
+  url: RuntimeServerConfigObject.shape.url.optional(),
+  timeoutSeconds: RuntimeServerConfigObject.shape.timeoutSeconds.optional(),
+  messages: RuntimeServerConfigObject.shape.messages.optional(),
+  credentialId: RuntimeServerConfigObject.shape.credentialId.optional(),
+  headers: RuntimeServerConfigObject.shape.headers.optional(),
+  retryPolicy: RetryPolicyObject.partial().optional(),
+  networkPolicy: NetworkPolicySchema.partial().optional(),
+  encryptionPolicy: EncryptionPolicySchema.partial().optional(),
+}).strict();
+
+export type RuntimeServerConfigPatch = z.infer<typeof RuntimeServerConfigPatchSchema>;
+
+/**
+ * Apply a patch to a current configuration, section by section.
+ *
+ * Every nested section is merged rather than replaced. Spreading the patch over the current
+ * value at the top level would silently drop sibling keys inside any nested object the
+ * caller touched, which is exactly the kind of accidental PATCH semantics that produces
+ * data loss nobody notices until a call is already in flight.
+ */
+export function mergeRuntimeServerPatch(
+  current: RuntimeServerConfigInput,
+  patch: RuntimeServerConfigPatch,
+): RuntimeServerConfigInput {
+  return {
+    url: patch.url ?? current.url,
+    timeoutSeconds: patch.timeoutSeconds ?? current.timeoutSeconds,
+    messages: patch.messages ?? current.messages,
+    credentialId: patch.credentialId !== undefined ? patch.credentialId : current.credentialId,
+    headers: patch.headers ?? current.headers,
+    retryPolicy: { ...current.retryPolicy, ...patch.retryPolicy },
+    networkPolicy: { ...current.networkPolicy, ...patch.networkPolicy },
+    encryptionPolicy: { ...current.encryptionPolicy, ...patch.encryptionPolicy },
+  };
+}
+
+/**
  * The stored, non-secret shape. Header values never appear here: only names and order.
  * This is what is written to `assistants.runtime_server` and frozen into version snapshots.
  */
@@ -189,7 +248,12 @@ export type RuntimeServerConfigStored = {
   url: string;
   timeoutSeconds: number;
   messages: RuntimeMessageType[];
-  credentialId: string | null;
+  /**
+   * NOTE: `credentialId` is deliberately absent. It lives in its own column so the database
+   * can enforce same-organization ownership with a composite foreign key and refuse to
+   * delete a credential still in use -- neither of which a key inside a JSON document can
+   * express. Reads recombine the two; see runtimeServerToInput.
+   */
   headerNames: string[];
   retryPolicy: {
     strategy: "fixed" | "exponential";
@@ -202,11 +266,72 @@ export type RuntimeServerConfigStored = {
   encryptionPolicy: { encryptedPaths: string[] };
 };
 
+/**
+ * The immutable-snapshot form: the stored configuration plus the credential identity that
+ * was attached when the version was published.
+ *
+ * `credentialId` appears here even though it is a separate column on the live tables. A
+ * snapshot is a historical record rather than a live reference, so it records what was
+ * configured; it is deliberately NOT re-attached on restore.
+ */
+export const RuntimeServerSnapshotSchema = z.object({
+  url: z.string().max(2_048),
+  timeoutSeconds: z.number().int(),
+  messages: z.array(z.string()),
+  credentialId: z.string().max(100).nullable(),
+  headerNames: z.array(z.string().max(MAX_HEADER_NAME_LENGTH)),
+  retryPolicy: RetryPolicyObject,
+  networkPolicy: NetworkPolicySchema,
+  encryptionPolicy: EncryptionPolicySchema,
+}).strict();
+
+export type RuntimeServerSnapshot = z.infer<typeof RuntimeServerSnapshotSchema>;
+
+/**
+ * Re-present a frozen snapshot as editable input, so a restore lands on validated current
+ * configuration rather than trusting historical bytes.
+ *
+ * Header values are empty and the credential is dropped: values live in current secret
+ * storage, and a credential revoked since publication must not be resurrected by a restore.
+ */
+export function runtimeServerSnapshotToInput(snapshot: RuntimeServerSnapshot): RuntimeServerConfigInput {
+  return {
+    url: snapshot.url,
+    timeoutSeconds: snapshot.timeoutSeconds,
+    // A snapshot may name a type that has since been retired from the catalogue. Dropping
+    // it is the deliberate compatibility behaviour: a subscription to a message that can no
+    // longer be emitted is dead configuration, and carrying it forward would fail
+    // validation and make the whole historical version unrestorable.
+    messages: snapshot.messages.filter(isRuntimeMessageType),
+    credentialId: null,
+    headers: snapshot.headerNames.map((name) => ({ name, value: "" })),
+    retryPolicy: { ...snapshot.retryPolicy, nonRetryableStatusCodes: [...snapshot.retryPolicy.nonRetryableStatusCodes] },
+    networkPolicy: { ...snapshot.networkPolicy },
+    encryptionPolicy: { encryptedPaths: [...snapshot.encryptionPolicy.encryptedPaths] },
+  };
+}
+
+/** Freeze live configuration plus its credential reference into the snapshot form. */
+export function toRuntimeServerSnapshot(
+  stored: RuntimeServerConfigStored,
+  credentialId: string | null,
+): RuntimeServerSnapshot {
+  return {
+    url: stored.url,
+    timeoutSeconds: stored.timeoutSeconds,
+    messages: [...stored.messages],
+    credentialId,
+    headerNames: [...stored.headerNames],
+    retryPolicy: { ...stored.retryPolicy, nonRetryableStatusCodes: [...stored.retryPolicy.nonRetryableStatusCodes] },
+    networkPolicy: { ...stored.networkPolicy },
+    encryptionPolicy: { encryptedPaths: [...stored.encryptionPolicy.encryptedPaths] },
+  };
+}
+
 export const DEFAULT_RUNTIME_SERVER: RuntimeServerConfigStored = {
   url: "",
   timeoutSeconds: DEFAULT_TIMEOUT_SECONDS,
   messages: [],
-  credentialId: null,
   headerNames: [],
   retryPolicy: {
     strategy: "fixed",
@@ -241,7 +366,6 @@ export function toStoredRuntimeServerConfig(input: RuntimeServerConfigInput): Ru
     url: input.url,
     timeoutSeconds: input.timeoutSeconds,
     messages: normalizeRuntimeMessageSelection(input.messages as RuntimeMessageType[]),
-    credentialId: input.credentialId,
     headerNames: input.headers.map((header) => header.name),
     retryPolicy: {
       strategy: input.retryPolicy.strategy,
@@ -253,6 +377,36 @@ export function toStoredRuntimeServerConfig(input: RuntimeServerConfigInput): Ru
     },
     networkPolicy: { staticEgressEnabled: input.networkPolicy.staticEgressEnabled },
     encryptionPolicy: { encryptedPaths: [...input.encryptionPolicy.encryptedPaths] },
+  };
+}
+
+/**
+ * Re-present a stored configuration as editable input.
+ *
+ * Header values are deliberately empty: they live encrypted in secret storage and are never
+ * echoed back, exactly as `serverUrlSecret` behaves. A caller that PATCHes without resending
+ * values is therefore saying "keep these header names", not "blank these values" -- the
+ * service resolves that against the stored ciphertext.
+ */
+export function runtimeServerToInput(
+  stored: RuntimeServerConfigStored,
+  credentialId: string | null,
+): RuntimeServerConfigInput {
+  return {
+    url: stored.url,
+    timeoutSeconds: stored.timeoutSeconds,
+    messages: [...stored.messages],
+    credentialId,
+    headers: stored.headerNames.map((name) => ({ name, value: "" })),
+    retryPolicy: {
+      strategy: stored.retryPolicy.strategy,
+      maxRetries: stored.retryPolicy.maxRetries,
+      baseDelaySeconds: stored.retryPolicy.baseDelaySeconds,
+      maxDelaySeconds: stored.retryPolicy.maxDelaySeconds,
+      nonRetryableStatusCodes: [...stored.retryPolicy.nonRetryableStatusCodes],
+    },
+    networkPolicy: { staticEgressEnabled: stored.networkPolicy.staticEgressEnabled },
+    encryptionPolicy: { encryptedPaths: [...stored.encryptionPolicy.encryptedPaths] },
   };
 }
 

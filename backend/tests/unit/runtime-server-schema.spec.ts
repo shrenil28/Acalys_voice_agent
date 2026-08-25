@@ -240,7 +240,13 @@ describe("legacy version upcast", () => {
       // snapshot), so restoring one into an editable draft re-presents names with empty
       // values. That conversion must land back on something the input schema accepts.
       const { headerNames, ...rest } = upcast;
-      const asInput = { ...rest, headers: headerNames.map((name) => ({ name, value: "" })) };
+      // credentialId is not part of the stored document -- it lives in its own column so
+      // the database can enforce same-org ownership -- so the two are recombined on read.
+      const asInput = {
+        ...rest,
+        credentialId: null,
+        headers: headerNames.map((name) => ({ name, value: "" })),
+      };
       expect(RuntimeServerConfigSchema.safeParse(asInput).success).toBe(true);
     }
   });

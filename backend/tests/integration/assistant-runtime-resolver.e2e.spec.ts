@@ -199,7 +199,11 @@ describe.sequential("Assistant runtime published-version resolver", () => {
   it("keeps unpublished secret replacement out of runtime and applies it only when the draft is published", async () => {
     const created = await createAssistant(app, ownerCookie, {
       name: "Runtime secret isolation",
-      advanced: { serverUrl: "https://example.com/hook", serverUrlSecret: "live-secret-v1" },
+      // The runtime destination moved out of `advanced` into the Runtime Server model; the
+      // signing secret deliberately stayed put, because it is current-config secret
+      // material rather than versioned configuration.
+      runtimeServer: { url: "https://example.com/hook" },
+      advanced: { serverUrlSecret: "live-secret-v1" },
     });
     const assistant = json<any>(created);
     const publishedV1 = await publishAssistant(app, ownerCookie, assistant.id, created.headers.etag as string);

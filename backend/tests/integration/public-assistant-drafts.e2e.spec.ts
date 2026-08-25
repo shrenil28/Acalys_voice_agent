@@ -148,7 +148,7 @@ describe.sequential("Public Assistant draft create contract", () => {
   it("never copies the shared server secret into a draft and encrypts an explicit replacement", async () => {
     const inheritedCreated = await createAssistant({
       name: "Inherited secret",
-      advanced: { serverUrl: "https://example.com/hook", serverUrlSecret: "production-secret" },
+      runtimeServer: { url: "https://example.com/hook" }, advanced: { serverUrlSecret: "production-secret" },
     });
     const inheritedAssistant = json<any>(inheritedCreated);
     const inheritedDraftResponse = await app.getHttpAdapter().getInstance().inject({

@@ -8,6 +8,7 @@ import {
   TranscriberConfigSchema,
   VoiceConfigSchema,
 } from "./assistant.schemas.js";
+import { RuntimeServerConfigPatchSchema } from "./runtime-server.schemas.js";
 
 const PublicToolIdSchema = z.string().trim().min(1).max(160);
 const PublicToolVersionLabelSchema = z.string().trim().regex(/^v[1-9]\d*$/, "Tool version must be a numbered published label such as v3.").max(64);
@@ -74,6 +75,12 @@ export const PublicCreateAssistantSchema = z.object({
   tools: z.array(ToolConfigSchema).max(100).optional(),
   analysis: AnalysisConfigSchema.partial().optional(),
   advanced: AdvancedConfigSchema.partial().optional(),
+  /**
+   * Runtime Server configuration is part of the Assistant resource on the public API too.
+   * Exposing it on the dashboard path alone would make the same resource mean different
+   * things depending on which client wrote it.
+   */
+  runtimeServer: RuntimeServerConfigPatchSchema.optional(),
   files: z.array(FileBindingSchema).max(500).optional(),
 }).strict();
 

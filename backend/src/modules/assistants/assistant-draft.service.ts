@@ -24,6 +24,12 @@ import {
   VoiceConfigSchema,
 } from "./assistant.schemas.js";
 import { assistantDraftSecretAad } from "./assistant-secret-aad.js";
+import {
+  runtimeServerSnapshotToInput,
+  toStoredRuntimeServerConfig,
+  upcastLegacyRuntimeServer,
+  type RuntimeServerSnapshot,
+} from "./runtime-server.schemas.js";
 import type { CreatePublicAssistantDraftInput } from "./assistant-draft.schemas.js";
 import type { PublicAssistantDraftEntity } from "./assistant-draft.types.js";
 import { AssistantToolBindingService } from "./assistant-tool-binding.service.js";
@@ -127,6 +133,19 @@ export class AssistantDraftService {
         nextAdvanced = stored;
       }
 
+      // A published version's Runtime Server configuration, upcast on read. Snapshots
+      // taken before this model existed carry the destination as `advanced.serverUrl` and
+      // nothing else; upcasting rather than failing is what keeps every historical version
+      // restorable into a coherent working draft.
+      // The snapshot form carries the credential IDENTITY alongside the configuration, but
+      // the live column stores configuration only -- the credential is its own column so the
+      // database can enforce same-org ownership. Converting through the input form strips it
+      // and revalidates, rather than writing snapshot bytes straight into the live document.
+      const snapshotRuntimeServer = (snapshot as { runtimeServer?: RuntimeServerSnapshot }).runtimeServer;
+      const nextRuntimeServer = snapshotRuntimeServer
+        ? toStoredRuntimeServerConfig(runtimeServerSnapshotToInput(snapshotRuntimeServer))
+        : upcastLegacyRuntimeServer((snapshot.advanced as { serverUrl?: unknown } | undefined)?.serverUrl);
+
       const inlineTools = (split.assistant.tools ?? snapshot.tools).map((tool) => ({
         id: newId("assistantDraftTool"),
         type: tool.type,
@@ -180,6 +199,12 @@ export class AssistantDraftService {
         voice: nextVoice,
         analysis: nextAnalysis,
         advanced: nextAdvanced,
+        runtimeServer: nextRuntimeServer,
+        // The credential reference is frozen in the snapshot, but a credential deleted
+        // since publication must not be silently reattached to a live draft; the caller
+        // reattaches deliberately. Restoring configuration must never resurrect a
+        // reference the organization has already revoked.
+        runtimeServerCredentialId: null,
         serverUrlSecretMode: replacementSecret ? "replace" : "inherit",
         toolBindingsInitialized: true,
         createdAt: now,

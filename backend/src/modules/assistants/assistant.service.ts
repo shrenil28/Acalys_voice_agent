@@ -61,6 +61,14 @@ import type { AssistantEntity, AssistantTool, AssistantWithRevision } from "./as
 import { AssistantToolBindingService } from "./assistant-tool-binding.service.js";
 import type { PublicAssistantToolRefInput } from "./public-assistant.schemas.js";
 import { assistantDraftSecretAad, assistantSecretAad } from "./assistant-secret-aad.js";
+import {
+  DEFAULT_RUNTIME_SERVER,
+  RuntimeServerConfigSchema,
+  mergeRuntimeServerPatch,
+  runtimeServerToInput,
+  toStoredRuntimeServerConfig,
+} from "./runtime-server.schemas.js";
+import { organizationCredentials } from "../../common/db/schema.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import type { AssistantScopedEventType } from "../../common/events/event-catalog.js";
 
@@ -304,6 +312,16 @@ export class AssistantService {
         .set({ position: sql`${assistants.position} + 1` })
         .where(folderCondition(orgId, input.folderId ?? null));
 
+      // Validated against the COMPLETE merged configuration, so a partial create payload is
+      // held to exactly the same cross-field rules a later PATCH would be.
+      const createRuntimeServerInput = RuntimeServerConfigSchema.parse(mergeRuntimeServerPatch(
+        runtimeServerToInput(DEFAULT_RUNTIME_SERVER, null),
+        input.runtimeServer ?? {},
+      ));
+      await this.assertRuntimeServerCredentialUsable(tx, orgId, createRuntimeServerInput.credentialId);
+      const createRuntimeServer = toStoredRuntimeServerConfig(createRuntimeServerInput);
+      const createRuntimeServerCredentialId = createRuntimeServerInput.credentialId;
+
       await tx.insert(assistants).values({
         id,
         orgId,
@@ -317,6 +335,11 @@ export class AssistantService {
         voice,
         analysis,
         advanced,
+        // A new Assistant starts with no Runtime Server destination. The default message
+        // subscription is what the dashboard offers once a destination is first set, not
+        // something a new Assistant silently carries.
+        runtimeServer: createRuntimeServer,
+        runtimeServerCredentialId: createRuntimeServerCredentialId,
         // Accepted at creation as well, so the schema never advertises a field the create
         // path would silently drop.
         ...(input.platformWebhookUrl !== undefined ? { platformWebhookUrl: input.platformWebhookUrl } : {}),
@@ -715,6 +738,10 @@ export class AssistantService {
       const currentVoice = draft?.voice ?? parent.voice;
       const currentAnalysis = draft?.analysis ?? parent.analysis;
       const currentAdvanced = draft?.advanced ?? parent.advanced;
+      const currentRuntimeServer = draft?.runtimeServer ?? parent.runtimeServer;
+      const currentRuntimeServerCredentialId = draft
+        ? draft.runtimeServerCredentialId
+        : parent.runtimeServerCredentialId;
       const currentSecretMode = draft?.serverUrlSecretMode ?? "inherit";
 
       const nextTranscriber = input.transcriber
@@ -740,6 +767,24 @@ export class AssistantService {
       }
       const nextSecretMode: AssistantDraftRow["serverUrlSecretMode"] = incomingSecret ? "replace" : currentSecretMode;
 
+      // Runtime Server configuration is versioned Assistant behaviour, so it is patched into
+      // the DRAFT here like every other configuration section -- never applied straight to
+      // the published Assistant. Header values are secret and are carried separately from
+      // the stored document, exactly as serverUrlSecret is.
+      let nextRuntimeServer = currentRuntimeServer;
+      let nextRuntimeServerCredentialId = currentRuntimeServerCredentialId;
+      let incomingHeaderValues: { name: string; value: string }[] | undefined;
+      if (input.runtimeServer) {
+        const parsed = RuntimeServerConfigSchema.parse(mergeRuntimeServerPatch(
+          runtimeServerToInput(currentRuntimeServer, currentRuntimeServerCredentialId),
+          input.runtimeServer,
+        ));
+        await this.assertRuntimeServerCredentialUsable(tx, orgId, parsed.credentialId);
+        incomingHeaderValues = parsed.headers.map((header) => ({ name: header.name, value: header.value }));
+        nextRuntimeServer = toStoredRuntimeServerConfig(parsed);
+        nextRuntimeServerCredentialId = parsed.credentialId;
+      }
+
       const existingToolIds = new Set(currentTools.map((tool: any) => tool.id));
       const nextTools = input.tools
         ? input.tools.map((tool) => ({
@@ -763,6 +808,7 @@ export class AssistantService {
       const currentComparable = {
         name: currentName, transcriber: currentTranscriber, model: currentModel, voice: currentVoice,
         analysis: currentAnalysis, advanced: currentAdvanced, secretMode: currentSecretMode,
+        runtimeServer: currentRuntimeServer, runtimeServerCredentialId: currentRuntimeServerCredentialId,
         tools: currentTools.map((tool: any) => ({
           id: tool.id, type: tool.type, name: tool.name, description: tool.description, enabled: tool.enabled,
           functionName: tool.functionName ?? null, destNumber: tool.destNumber ?? null, parameters: tool.parameters ?? null,
@@ -771,7 +817,9 @@ export class AssistantService {
       };
       const nextComparable = {
         name: input.name ?? currentName, transcriber: nextTranscriber, model: nextModel, voice: nextVoice,
-        analysis: nextAnalysis, advanced: nextAdvanced, secretMode: nextSecretMode, tools: nextTools, files: nextFiles,
+        analysis: nextAnalysis, advanced: nextAdvanced, secretMode: nextSecretMode,
+        runtimeServer: nextRuntimeServer, runtimeServerCredentialId: nextRuntimeServerCredentialId,
+        tools: nextTools, files: nextFiles,
       };
       const configurationChanged = incomingSecret !== undefined || canonicalJson(currentComparable) !== canonicalJson(nextComparable);
       const folderChanged = input.folderId !== undefined && (input.folderId ?? null) !== parent.folderId;
@@ -821,6 +869,8 @@ export class AssistantService {
           voice: nextVoice,
           analysis: nextAnalysis,
           advanced: nextAdvanced,
+          runtimeServer: nextRuntimeServer,
+          runtimeServerCredentialId: nextRuntimeServerCredentialId,
           serverUrlSecretMode: nextSecretMode,
           toolBindingsInitialized: true,
           revision: nextRevision,
@@ -843,6 +893,8 @@ export class AssistantService {
           voice: nextVoice,
           analysis: nextAnalysis,
           advanced: nextAdvanced,
+          runtimeServer: nextRuntimeServer,
+          runtimeServerCredentialId: nextRuntimeServerCredentialId,
           serverUrlSecretMode: nextSecretMode,
           toolBindingsInitialized: true,
           createdAt: now,
@@ -1074,6 +1126,8 @@ export class AssistantService {
           voice: parent.voice,
           analysis: parent.analysis,
           advanced: parent.advanced,
+          runtimeServer: parent.runtimeServer,
+          runtimeServerCredentialId: parent.runtimeServerCredentialId,
           serverUrlSecretMode: "clear",
           toolBindingsInitialized: true,
           createdAt: now,
@@ -1238,6 +1292,31 @@ export class AssistantService {
       .where(and(eq(assistantFolders.id, folderId), eq(assistantFolders.orgId, orgId), isNull(assistantFolders.deletedAt)))
       .limit(1).for("share");
     if (!folder) throw Errors.notFound("assistant_folder");
+  }
+
+  /**
+   * Confirm a Runtime Server credential may actually be used by this organization.
+   *
+   * The composite foreign key added in migration 0030 already makes a cross-organization
+   * reference impossible to persist, but a foreign key cannot express "not soft-deleted",
+   * and a raw FK violation would surface as a 500 rather than a usable validation error.
+   * The row is locked FOR SHARE so a concurrent delete cannot land between this check and
+   * the write that depends on it.
+   *
+   * Not-found is returned for a credential belonging to another organization as well as for
+   * one that does not exist, so the response cannot be used to probe which credential ids
+   * are real in someone else's tenant.
+   */
+  private async assertRuntimeServerCredentialUsable(tx: any, orgId: string, credentialId: string | null) {
+    if (credentialId === null) return;
+    const [credential] = await tx.select({ id: organizationCredentials.id }).from(organizationCredentials)
+      .where(and(
+        eq(organizationCredentials.id, credentialId),
+        eq(organizationCredentials.orgId, orgId),
+        isNull(organizationCredentials.deletedAt),
+      ))
+      .limit(1).for("share");
+    if (!credential) throw Errors.notFound("credential");
   }
 
   private async hydrate(rows: AssistantRow[], principal?: Principal): Promise<AssistantEntity[]> {

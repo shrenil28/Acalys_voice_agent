@@ -84,7 +84,7 @@ describe.sequential("auth + assistants production vertical slice", () => {
     });
     const cookie = sessionCookie(login.headers["set-cookie"]);
     const created = await createAssistant(app, cookie, {
-      advanced: { serverUrl: "https://example.com/webhook", serverUrlSecret: "never-echo-this" },
+      runtimeServer: { url: "https://example.com/webhook" }, advanced: { serverUrlSecret: "never-echo-this" },
     });
     const assistant = json<any>(created);
     expect(assistant.transcriber).toEqual({ provider: "deepgram", model: "Nova 3", language: "en-US" });
@@ -256,7 +256,7 @@ describe.sequential("auth + assistants production vertical slice", () => {
   it("requires the current revision when explicitly clearing an encrypted server secret", async () => {
     const login = await app.getHttpAdapter().getInstance().inject({ method: "POST", url: "/dashboard/v1/auth/login", payload: { email: "owner-a@example.com", password: "correct-horse-battery-staple" } });
     const cookie = sessionCookie(login.headers["set-cookie"]);
-    const created = await createAssistant(app, cookie, { advanced: { serverUrl: "https://example.com/hooks", serverUrlSecret: "rotate-me" } });
+    const created = await createAssistant(app, cookie, { runtimeServer: { url: "https://example.com/hooks" }, advanced: { serverUrlSecret: "rotate-me" } });
     const assistant = json<any>(created);
     const staleEtag = created.headers.etag as string;
 

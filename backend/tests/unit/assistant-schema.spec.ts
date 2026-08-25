@@ -25,8 +25,15 @@ describe("assistant API schemas", () => {
     expect(() => AdvancedConfigSchema.parse({ ...DEFAULT_ADVANCED, maxDurationSeconds: 86_401, serverUrlSecret: "" })).toThrow();
   });
 
-  it("allows empty server URL but rejects malformed remote URLs", () => {
-    expect(AdvancedConfigSchema.parse({ ...DEFAULT_ADVANCED, serverUrl: "", serverUrlSecret: "" }).serverUrl).toBe("");
-    expect(() => AdvancedConfigSchema.parse({ ...DEFAULT_ADVANCED, serverUrl: "not-a-url", serverUrlSecret: "" })).toThrow();
+  it("no longer owns the runtime destination, which moved to the Runtime Server model", () => {
+    // `advanced.serverUrl` was the runtime destination, validated only by a bare URL check
+    // that accepted http://, localhost and private addresses. It now lives in
+    // `runtimeServer.url` behind the public-HTTPS guard; see runtime-server-schema.spec.ts.
+    // Accepting it here again would recreate a second, weaker source of truth.
+    expect(() => AdvancedConfigSchema.parse({
+      ...DEFAULT_ADVANCED,
+      serverUrl: "https://runtime.example.com/hook",
+      serverUrlSecret: "",
+    })).toThrow();
   });
 });

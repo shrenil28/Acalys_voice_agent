@@ -229,7 +229,7 @@ describe.sequential("per-user Assistant drafts", () => {
   it("discards only the caller draft, rejects stale ETags, cascades draft secret material, and is retry-safe", async () => {
     const created = await createAssistant(app, ownerCookie, {
       name: "Discard base",
-      advanced: { serverUrl: "https://example.com/base", serverUrlSecret: "published-secret" },
+      runtimeServer: { url: "https://example.com/base" }, advanced: { serverUrlSecret: "published-secret" },
     });
     expect(created.statusCode).toBe(201);
     const assistant = json<any>(created);
@@ -306,7 +306,7 @@ describe.sequential("per-user Assistant drafts", () => {
   it("publishes only the caller draft, applies encrypted secret intent, and lets another stale-base draft become the next version", async () => {
     const created = await createAssistant(app, ownerCookie, {
       name: "Secret base",
-      advanced: { serverUrl: "https://example.com/hook", serverUrlSecret: "shared-secret" },
+      runtimeServer: { url: "https://example.com/hook" }, advanced: { serverUrlSecret: "shared-secret" },
     });
     expect(created.statusCode).toBe(201);
     const assistant = json<any>(created);
@@ -408,7 +408,7 @@ describe.sequential("per-user Assistant drafts", () => {
   it("keeps secret clear pending in the caller draft until Publish", async () => {
     const created = await createAssistant(app, ownerCookie, {
       name: "Clear secret",
-      advanced: { serverUrl: "https://example.com/hook", serverUrlSecret: "delete-on-publish" },
+      runtimeServer: { url: "https://example.com/hook" }, advanced: { serverUrlSecret: "delete-on-publish" },
     });
     const assistant = json<any>(created);
     const cleared = await app.getHttpAdapter().getInstance().inject({

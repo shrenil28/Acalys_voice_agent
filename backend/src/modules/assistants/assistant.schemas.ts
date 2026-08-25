@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { isPublicHttpsUrl } from "../../common/security/outbound-http.js";
+import { RuntimeServerConfigPatchSchema } from "./runtime-server.schemas.js";
 
 export const TranscriberConfigSchema = z.object({
   provider: z.enum(["deepgram", "assembly-ai", "whisper", "gladia", "speechmatics"]),
@@ -55,7 +56,6 @@ export const AdvancedConfigSchema = z.object({
   backgroundSound: z.enum(["off", "office", "cafe", "rain"]),
   recordingEnabled: z.boolean(),
   privacyMode: z.boolean(),
-  serverUrl: z.union([z.literal(""), z.string().url().max(2_048)]),
   serverUrlSecret: z.string().max(8_192),
 }).strict();
 
@@ -89,6 +89,11 @@ export const CreateAssistantSchema = z.object({
       message: "platformWebhookUrl must be a public HTTPS URL without embedded credentials or a fragment.",
     }),
   ]).optional(),
+  /**
+   * Runtime Server configuration accepted at creation as well, so the API never advertises
+   * a section the create path would silently drop. Any omitted piece takes its default.
+   */
+  runtimeServer: RuntimeServerConfigPatchSchema.optional(),
   files: z.array(FileBindingSchema).max(500).optional(),
 }).strict();
 
@@ -116,6 +121,16 @@ export const PatchAssistantSchema = z.object({
       message: "platformWebhookUrl must be a public HTTPS URL without embedded credentials or a fragment.",
     }),
   ]).optional(),
+  /**
+   * Acalys Runtime Server configuration -- where the FUTURE voice runtime posts live-call
+   * runtime messages for this Assistant. Versioned Assistant behaviour, so a PATCH lands in
+   * the caller's draft and only takes effect on publish. Deliberately separate from
+   * `platformWebhookUrl` above, which routes control-plane events using CURRENT config.
+   *
+   * Partial: any omitted section keeps its stored value. Header values are write-only and
+   * are never echoed back, so omitting a header's value means "keep the stored value".
+   */
+  runtimeServer: RuntimeServerConfigPatchSchema.optional(),
   files: z.array(FileBindingSchema).max(500).optional(),
 }).strict().refine((value) => Object.keys(value).length > 0, { message: "At least one field must be provided." });
 

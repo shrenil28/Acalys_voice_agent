@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { RuntimeServerSnapshotSchema } from "./runtime-server.schemas.js";
 import {
   AdvancedConfigSchema,
   AnalysisConfigSchema,
@@ -29,7 +30,25 @@ const AssistantVersionSnapshotBaseSchema = z.object({
   voice: VoiceConfigSchema,
   tools: z.array(ToolConfigSchema.omit({ id: true })).max(100),
   analysis: AnalysisConfigSchema,
-  advanced: AdvancedConfigSchema.omit({ serverUrlSecret: true }),
+  /**
+   * Historical snapshots published before the Runtime Server model existed carry the
+   * destination here as `advanced.serverUrl`. Immutable snapshots are never rewritten, so
+   * the schema must keep accepting that key or every pre-migration version would become
+   * unreadable, undiffable and unrestorable. It is accepted and ignored: the current
+   * destination is read from `runtimeServer`, and the legacy value is upcast on read.
+   */
+  advanced: AdvancedConfigSchema.omit({ serverUrlSecret: true })
+    .extend({ serverUrl: z.string().max(2_048).optional() }),
+  /**
+   * The Runtime Server configuration frozen at publish, plus the credential IDENTITY that
+   * was attached. The credential's secret is never copied here: the runtime resolves it
+   * live so rotation and revocation stay enforceable for a Call pinned to this version.
+   *
+   * Optional because snapshots published before this model existed do not carry it, and an
+   * immutable snapshot is never rewritten. Absent means "upcast from advanced.serverUrl",
+   * which is what keeps every historical version readable, diffable and restorable.
+   */
+  runtimeServer: RuntimeServerSnapshotSchema.optional(),
   files: z.array(FileBindingSchema).max(500),
 });
 

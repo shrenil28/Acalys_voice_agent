@@ -40,7 +40,6 @@ export const DEFAULT_ADVANCED: AdvancedConfigStored = {
   backgroundSound: "off",
   recordingEnabled: true,
   privacyMode: false,
-  serverUrl: "",
 };
 
 export const DEFAULT_TOOL = {

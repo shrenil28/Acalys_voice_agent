@@ -428,7 +428,7 @@ describe.sequential("assistant immutable versions", () => {
   it("restores historical Assistant versions by creating a new current version while preserving encrypted secrets", async () => {
     const created = await createAssistant(app, ownerCookie, {
       name: "Restore source",
-      advanced: { serverUrl: "https://example.com/hook", serverUrlSecret: "keep-this-secret" },
+      runtimeServer: { url: "https://example.com/hook" }, advanced: { serverUrlSecret: "keep-this-secret" },
       tools: [{ id: "browser-id", type: "endCall", name: "Original End", description: "Original", enabled: true }],
     });
     const original = json<any>(created);

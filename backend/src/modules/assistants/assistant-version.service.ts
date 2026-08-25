@@ -36,6 +36,12 @@ import { decodeAssistantPublishReview, encodeAssistantPublishReview } from "./as
 import type { AssistantWithRevision } from "./assistant.types.js";
 import { AssistantToolBindingService } from "./assistant-tool-binding.service.js";
 import { assistantDraftSecretAad, assistantSecretAad } from "./assistant-secret-aad.js";
+import {
+  runtimeServerSnapshotToInput,
+  toRuntimeServerSnapshot,
+  toStoredRuntimeServerConfig,
+  upcastLegacyRuntimeServer,
+} from "./runtime-server.schemas.js";
 import { assistantVersionSnapshotHash, verifyAssistantVersionSnapshot } from "./assistant-version-integrity.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import type { AssistantScopedEventType } from "../../common/events/event-catalog.js";
@@ -57,6 +63,8 @@ type EffectiveAssistantState = {
   voice: AssistantRow["voice"];
   analysis: AssistantRow["analysis"];
   advanced: AssistantRow["advanced"];
+  runtimeServer: AssistantRow["runtimeServer"];
+  runtimeServerCredentialId: string | null;
   tools: AssistantVersionSnapshot["tools"];
   toolIds: string[];
   files: AssistantVersionSnapshot["files"];
@@ -646,6 +654,8 @@ export class AssistantVersionService {
           voice: snapshot.voice,
           analysis: snapshot.analysis,
           advanced: snapshot.advanced,
+          runtimeServer: state.runtimeServer,
+          runtimeServerCredentialId: state.runtimeServerCredentialId,
         } : {}),
         publishedVersionId: versionId,
         publishedAt: now,
@@ -994,6 +1004,13 @@ export class AssistantVersionService {
         updatedAt: now,
       });
 
+      // Snapshots published before the Runtime Server model existed carry the destination as
+      // `advanced.serverUrl`; upcasting rather than failing is what keeps every historical
+      // version restorable into a coherent configuration.
+      const restoredRuntimeServer = restoredSnapshot.runtimeServer
+        ? toStoredRuntimeServerConfig(runtimeServerSnapshotToInput(restoredSnapshot.runtimeServer))
+        : upcastLegacyRuntimeServer((restoredSnapshot.advanced as { serverUrl?: unknown } | undefined)?.serverUrl);
+
       // Historical restore deliberately regenerates inline editor identities. Version snapshots
       // contain configuration, not live child-row IDs.
       await this.materializeState(tx, orgId, assistant, { ...callerState, toolIds: [] }, restoredSnapshot, now);
@@ -1005,6 +1022,11 @@ export class AssistantVersionService {
         voice: restoredSnapshot.voice,
         analysis: restoredSnapshot.analysis,
         advanced: restoredSnapshot.advanced,
+        runtimeServer: restoredRuntimeServer,
+        // A credential revoked since that version was published must not be silently
+        // reattached by a restore; the operator reattaches deliberately. Restoring
+        // configuration must never resurrect a reference the organization has revoked.
+        runtimeServerCredentialId: null,
         publishedVersionId: newVersionId,
         publishedAt: now,
         version: newLabel,
@@ -1101,6 +1123,10 @@ export class AssistantVersionService {
       voice: draft?.voice ?? assistant.voice,
       analysis: draft?.analysis ?? assistant.analysis,
       advanced: draft?.advanced ?? assistant.advanced,
+      runtimeServer: draft?.runtimeServer ?? assistant.runtimeServer,
+      runtimeServerCredentialId: draft
+        ? draft.runtimeServerCredentialId
+        : assistant.runtimeServerCredentialId,
       tools: toolRows.map((tool: any) => ({
         type: tool.type,
         name: tool.name,
@@ -1129,6 +1155,9 @@ export class AssistantVersionService {
       tools: state.tools,
       analysis: state.analysis,
       advanced: state.advanced,
+      // Publishing freezes the effective Runtime Server configuration. A later draft edit
+      // cannot reach back and change what a Call pinned to this version resolves.
+      runtimeServer: toRuntimeServerSnapshot(state.runtimeServer, state.runtimeServerCredentialId),
       files: state.files,
       reusableTools: state.reusableTools,
     });

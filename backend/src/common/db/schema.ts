@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import type { RuntimeServerConfigStored } from "../../modules/assistants/runtime-server.schemas.js";
 import {
   bigint,
   boolean,
@@ -228,7 +229,6 @@ export type AdvancedConfigStored = {
   backgroundSound: "off" | "office" | "cafe" | "rain";
   recordingEnabled: boolean;
   privacyMode: boolean;
-  serverUrl: string;
 };
 
 export const tools = pgTable(
@@ -415,6 +415,19 @@ export const assistants = pgTable(
      * the reserved Vapi runtime Server URL and is versioned into immutable snapshots.
      */
     platformWebhookUrl: text("platform_webhook_url").notNull().default(""),
+    /**
+     * Canonical non-secret Runtime Server configuration -- where the FUTURE voice runtime
+     * posts live-call runtime messages. Versioned Assistant behaviour, unlike
+     * `platformWebhookUrl` above, which routes control-plane events by CURRENT config.
+     * Header VALUES and the signing secret are never stored here; see assistantSecrets.
+     */
+    runtimeServer: jsonb("runtime_server").$type<RuntimeServerConfigStored>().notNull(),
+    /**
+     * A real column rather than a key inside `runtimeServer` so the database can own its
+     * integrity: a composite FK proves same-organization ownership and ON DELETE RESTRICT
+     * stops a credential being deleted while an Assistant still authenticates with it.
+     */
+    runtimeServerCredentialId: text("runtime_server_credential_id"),
     publishedVersionId: text("published_version_id"),
     publishedAt: timestamp("published_at", { withTimezone: true, mode: "date" }),
     deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
@@ -473,6 +486,8 @@ export const assistantDrafts = pgTable(
     voice: jsonb("voice").$type<VoiceConfig>().notNull(),
     analysis: jsonb("analysis").$type<AnalysisConfig>().notNull(),
     advanced: jsonb("advanced").$type<AdvancedConfigStored>().notNull(),
+    runtimeServer: jsonb("runtime_server").$type<RuntimeServerConfigStored>().notNull(),
+    runtimeServerCredentialId: text("runtime_server_credential_id"),
     serverUrlSecretMode: text("server_url_secret_mode").$type<"inherit" | "replace" | "clear">().notNull().default("inherit"),
     toolBindingsInitialized: boolean("tool_bindings_initialized").notNull().default(false),
     ...timestamps,
@@ -574,6 +589,9 @@ export const assistantDraftSecrets = pgTable(
     serverUrlSecretCiphertext: text("server_url_secret_ciphertext").notNull(),
     serverUrlSecretIv: text("server_url_secret_iv").notNull(),
     serverUrlSecretTag: text("server_url_secret_tag").notNull(),
+    runtimeServerHeadersCiphertext: text("runtime_server_headers_ciphertext"),
+    runtimeServerHeadersIv: text("runtime_server_headers_iv"),
+    runtimeServerHeadersTag: text("runtime_server_headers_tag"),
     keyVersion: integer("key_version").notNull().default(1),
     ...timestamps,
   },
@@ -607,6 +625,9 @@ export const assistantSecrets = pgTable(
     serverUrlSecretCiphertext: text("server_url_secret_ciphertext"),
     serverUrlSecretIv: text("server_url_secret_iv"),
     serverUrlSecretTag: text("server_url_secret_tag"),
+    runtimeServerHeadersCiphertext: text("runtime_server_headers_ciphertext"),
+    runtimeServerHeadersIv: text("runtime_server_headers_iv"),
+    runtimeServerHeadersTag: text("runtime_server_headers_tag"),
     keyVersion: integer("key_version").notNull().default(1),
     ...timestamps,
   },
