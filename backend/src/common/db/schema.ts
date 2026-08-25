@@ -589,13 +589,61 @@ export const assistantDraftSecrets = pgTable(
     serverUrlSecretCiphertext: text("server_url_secret_ciphertext").notNull(),
     serverUrlSecretIv: text("server_url_secret_iv").notNull(),
     serverUrlSecretTag: text("server_url_secret_tag").notNull(),
-    runtimeServerHeadersCiphertext: text("runtime_server_headers_ciphertext"),
-    runtimeServerHeadersIv: text("runtime_server_headers_iv"),
-    runtimeServerHeadersTag: text("runtime_server_headers_tag"),
     keyVersion: integer("key_version").notNull().default(1),
     ...timestamps,
   },
   (table) => [index("assistant_draft_secrets_org_assistant_idx").on(table.orgId, table.assistantId)],
+);
+
+/**
+ * Encrypted Runtime Server header VALUES for the published Assistant.
+ *
+ * Separate from `assistantSecrets` on purpose: that table exists to serve
+ * `serverUrlSecretMode`, and migration 0007 enforces that a draft-secret row exists if and
+ * only if the draft is in "replace" mode. Header values change independently of the signing
+ * secret, so storing them there would have meant weakening those invariants for an
+ * unrelated feature. `toolHttpHeaders` already models headers this way.
+ */
+export const assistantRuntimeServerHeaders = pgTable(
+  "assistant_runtime_server_headers",
+  {
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "cascade" }),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    valueCiphertext: text("value_ciphertext").notNull(),
+    valueIv: text("value_iv").notNull(),
+    valueTag: text("value_tag").notNull(),
+    keyVersion: integer("key_version").notNull().default(1),
+    position: integer("position").notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.assistantId, table.name] }),
+    uniqueIndex("assistant_runtime_server_headers_position_uidx").on(table.assistantId, table.position),
+    index("assistant_runtime_server_headers_org_idx").on(table.orgId, table.assistantId, table.position),
+  ],
+);
+
+/** The same, pending in a user's draft until publish. */
+export const assistantDraftRuntimeServerHeaders = pgTable(
+  "assistant_draft_runtime_server_headers",
+  {
+    draftId: text("draft_id").notNull().references(() => assistantDrafts.id, { onDelete: "cascade" }),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    valueCiphertext: text("value_ciphertext").notNull(),
+    valueIv: text("value_iv").notNull(),
+    valueTag: text("value_tag").notNull(),
+    keyVersion: integer("key_version").notNull().default(1),
+    position: integer("position").notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.draftId, table.name] }),
+    uniqueIndex("assistant_draft_runtime_server_headers_position_uidx").on(table.draftId, table.position),
+    index("assistant_draft_runtime_server_headers_org_idx").on(table.orgId, table.assistantId, table.position),
+  ],
 );
 
 export const assistantInlineTools = pgTable(
@@ -625,9 +673,6 @@ export const assistantSecrets = pgTable(
     serverUrlSecretCiphertext: text("server_url_secret_ciphertext"),
     serverUrlSecretIv: text("server_url_secret_iv"),
     serverUrlSecretTag: text("server_url_secret_tag"),
-    runtimeServerHeadersCiphertext: text("runtime_server_headers_ciphertext"),
-    runtimeServerHeadersIv: text("runtime_server_headers_iv"),
-    runtimeServerHeadersTag: text("runtime_server_headers_tag"),
     keyVersion: integer("key_version").notNull().default(1),
     ...timestamps,
   },

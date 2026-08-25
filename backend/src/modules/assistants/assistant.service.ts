@@ -21,7 +21,9 @@ import { assistantOrderKey, assistantRelocationKey, lockTextKeys } from "../../c
 import {
   assistantDraftFiles,
   assistantDraftInlineTools,
+  assistantDraftRuntimeServerHeaders,
   assistantDraftSecrets,
+  assistantRuntimeServerHeaders,
   assistantDraftToolBindings,
   assistantDrafts,
   assistantFiles,
@@ -65,6 +67,7 @@ import {
   DEFAULT_RUNTIME_SERVER,
   RuntimeServerConfigSchema,
   mergeRuntimeServerPatch,
+  presentRuntimeServer,
   runtimeServerToInput,
   toStoredRuntimeServerConfig,
 } from "./runtime-server.schemas.js";
@@ -965,6 +968,42 @@ export class AssistantService {
         });
       }
 
+      // Header VALUES are secret material, encrypted under the draft's AAD and never written
+      // into the configuration document. Resolved against what is already stored so a PATCH
+      // that omits a value means "keep the stored value" rather than blanking it -- values
+      // are write-only, so an unrelated save always round-trips them empty.
+      if (incomingHeaderValues !== undefined) {
+        const resolved = await this.resolveRuntimeServerHeaderValues(
+          tx, orgId, id, draft?.id, incomingHeaderValues,
+        );
+        await tx.delete(assistantDraftRuntimeServerHeaders)
+          .where(and(
+            eq(assistantDraftRuntimeServerHeaders.orgId, orgId),
+            eq(assistantDraftRuntimeServerHeaders.draftId, draftId),
+          ));
+        if (resolved.length) {
+          await tx.insert(assistantDraftRuntimeServerHeaders).values(resolved.map((header, position) => {
+            const encrypted = this.encryption.encrypt(
+              header.value,
+              assistantDraftSecretAad(orgId, id, draftId),
+            );
+            return {
+              draftId,
+              orgId,
+              assistantId: id,
+              name: header.name,
+              valueCiphertext: encrypted.ciphertext,
+              valueIv: encrypted.iv,
+              valueTag: encrypted.tag,
+              keyVersion: encrypted.keyVersion,
+              position,
+              createdAt: now,
+              updatedAt: now,
+            };
+          }));
+        }
+      }
+
       await this.appendEvents(tx, context, orgId, "assistant.draft.updated", id, {
         changedFields: Object.keys(input).filter((field) => field !== "folderId" && field !== "version"),
         draftId,
@@ -1307,6 +1346,68 @@ export class AssistantService {
    * one that does not exist, so the response cannot be used to probe which credential ids
    * are real in someone else's tenant.
    */
+  /**
+   * Work out the header values to store, given what the caller submitted.
+   *
+   * Header values are write-only: reads return "" because the stored value is encrypted and
+   * never echoed. A caller editing an unrelated setting therefore round-trips blank values,
+   * and treating those as "clear this header" would silently destroy working credentials on
+   * an unrelated save. An empty submitted value means KEEP the stored value; removing a
+   * header is expressed by dropping its name from the list, which is visible in the UI.
+   */
+  private async resolveRuntimeServerHeaderValues(
+    tx: any,
+    orgId: string,
+    assistantId: string,
+    draftId: string | undefined,
+    submitted: { name: string; value: string }[],
+  ): Promise<{ name: string; value: string }[]> {
+    const needsStored = submitted.some((header) => header.value === "");
+    const stored = needsStored
+      ? await this.readRuntimeServerHeaderValues(tx, orgId, assistantId, draftId)
+      : new Map<string, string>();
+    return submitted.map((header) => ({
+      name: header.name,
+      value: header.value !== "" ? header.value : (stored.get(header.name) ?? ""),
+    }));
+  }
+
+  /** Decrypt stored header values, preferring the caller's pending draft. */
+  private async readRuntimeServerHeaderValues(
+    tx: any,
+    orgId: string,
+    assistantId: string,
+    draftId: string | undefined,
+  ): Promise<Map<string, string>> {
+    const values = new Map<string, string>();
+    if (draftId) {
+      const rows = await tx.select().from(assistantDraftRuntimeServerHeaders)
+        .where(and(
+          eq(assistantDraftRuntimeServerHeaders.orgId, orgId),
+          eq(assistantDraftRuntimeServerHeaders.draftId, draftId),
+        ));
+      if (rows.length) {
+        for (const row of rows) {
+          values.set(row.name, this.encryption.decrypt({
+            ciphertext: row.valueCiphertext, iv: row.valueIv, tag: row.valueTag, keyVersion: row.keyVersion,
+          }, assistantDraftSecretAad(orgId, assistantId, draftId)));
+        }
+        return values;
+      }
+    }
+    const rows = await tx.select().from(assistantRuntimeServerHeaders)
+      .where(and(
+        eq(assistantRuntimeServerHeaders.orgId, orgId),
+        eq(assistantRuntimeServerHeaders.assistantId, assistantId),
+      ));
+    for (const row of rows) {
+      values.set(row.name, this.encryption.decrypt({
+        ciphertext: row.valueCiphertext, iv: row.valueIv, tag: row.valueTag, keyVersion: row.keyVersion,
+      }, assistantSecretAad(orgId, assistantId)));
+    }
+    return values;
+  }
+
   private async assertRuntimeServerCredentialUsable(tx: any, orgId: string, credentialId: string | null) {
     if (credentialId === null) return;
     const [credential] = await tx.select({ id: organizationCredentials.id }).from(organizationCredentials)
@@ -1403,6 +1504,18 @@ export class AssistantService {
         advanced: sanitizeAdvanced(draft?.advanced ?? row.advanced),
         // Always the live value: routing configuration is current, never drafted or versioned.
         platformWebhookUrl: row.platformWebhookUrl,
+        /**
+         * The EFFECTIVE Runtime Server configuration, preferring the caller's draft, so the
+         * editor shows what the caller is editing rather than what is published.
+         *
+         * Header values are presented empty. They are encrypted at rest and never echoed,
+         * exactly as `serverUrlSecret` behaves; a read that returned them would put live
+         * credentials into every list response and every browser cache.
+         */
+        runtimeServer: presentRuntimeServer(
+          draft?.runtimeServer ?? row.runtimeServer,
+          draft ? draft.runtimeServerCredentialId : row.runtimeServerCredentialId,
+        ),
         files: draft ? (draftFilesByDraft.get(draft.id) ?? []) : (parentFilesByAssistant.get(row.id) ?? []),
       };
     });
@@ -1420,7 +1533,10 @@ export class AssistantService {
       if (draft?.serverUrlSecretMode === "replace") {
         const [secret] = await this.database.db.select().from(assistantDraftSecrets)
           .where(and(eq(assistantDraftSecrets.orgId, orgId), eq(assistantDraftSecrets.draftId, draft.id))).limit(1);
-        if (!secret) {
+        // The row may now exist to carry only header values, so the signing-secret columns
+        // being absent is a genuine inconsistency with mode "replace", not merely a missing
+        // row. Both are the same failure from the caller's perspective.
+        if (!secret?.serverUrlSecretCiphertext || !secret.serverUrlSecretIv || !secret.serverUrlSecretTag) {
           throw new ApiError(500, "ASSISTANT_DRAFT_SECRET_MISSING", "Assistant draft secret mode is replace but ciphertext is missing.", { assistantId, draftId: draft.id });
         }
         return this.encryption.decrypt({

@@ -1,3 +1,4 @@
+import type { RuntimeServerConfigView } from "./runtime-server.schemas.js";
 import type {
   AdvancedConfigStored,
   AnalysisConfig,
@@ -37,6 +38,8 @@ export type AssistantEntity = {
    * not part of the versioned snapshot -- unlike advanced.serverUrl.
    */
   platformWebhookUrl: string;
+  /** Effective Runtime Server configuration; header values are always presented empty. */
+  runtimeServer: RuntimeServerConfigView;
   files: { id: string; name: string; size: string }[];
 };
 

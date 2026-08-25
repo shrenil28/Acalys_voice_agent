@@ -311,6 +311,24 @@ export function runtimeServerSnapshotToInput(snapshot: RuntimeServerSnapshot): R
   };
 }
 
+/**
+ * The API representation. Header values are always empty: they are write-only, so a read
+ * must never echo them back.
+ */
+export type RuntimeServerConfigView = Omit<RuntimeServerConfigInput, "headers"> & {
+  headers: { name: string; value: "" }[];
+};
+
+export function presentRuntimeServer(
+  stored: RuntimeServerConfigStored,
+  credentialId: string | null,
+): RuntimeServerConfigView {
+  return {
+    ...runtimeServerToInput(stored, credentialId),
+    headers: stored.headerNames.map((name) => ({ name, value: "" as const })),
+  };
+}
+
 /** Freeze live configuration plus its credential reference into the snapshot form. */
 export function toRuntimeServerSnapshot(
   stored: RuntimeServerConfigStored,

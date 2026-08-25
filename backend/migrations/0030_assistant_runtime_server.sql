@@ -117,49 +117,67 @@ ALTER TABLE assistant_drafts
 -- Encrypted header values
 -- ---------------------------------------------------------------------------
 --
--- Header values routinely carry API keys, so they are encrypted at rest exactly like the
--- existing serverUrlSecret rather than sitting in plaintext jsonb. They are stored as ONE
--- encrypted document per Assistant/draft instead of one row per header because they are
--- always read and written together, and a single ciphertext keeps the AAD binding simple.
+-- Header values routinely carry API keys, so they are encrypted at rest rather than sitting
+-- in plaintext jsonb.
 --
--- Deliberately NOT copied into version snapshots. Secret material stays current-config so
--- that rotating or revoking a value takes effect immediately, including for a Call pinned
--- to an older Assistant version. Freezing secret plaintext into every published version
--- would scatter live credentials across immutable history and make revocation unenforceable.
+-- They get their OWN tables rather than extra columns on assistant_secrets /
+-- assistant_draft_secrets. Those tables exist to serve `server_url_secret_mode`, and 0007
+-- enforces with two triggers that a draft-secret ROW exists if and only if the draft is in
+-- 'replace' mode. Header values have a different lifecycle -- they change without touching
+-- the signing secret -- so storing them there would have required weakening both of those
+-- invariants for an unrelated feature. `tool_http_headers` already establishes this shape.
+--
+-- Values are deliberately NOT copied into version snapshots. Secret material stays
+-- current-config so rotating or revoking a value takes effect immediately, including for a
+-- Call pinned to an older Assistant version.
 
-ALTER TABLE assistant_secrets
-  ADD COLUMN runtime_server_headers_ciphertext text,
-  ADD COLUMN runtime_server_headers_iv text,
-  ADD COLUMN runtime_server_headers_tag text;
+CREATE TABLE assistant_runtime_server_headers (
+  assistant_id text NOT NULL REFERENCES assistants (id) ON DELETE CASCADE,
+  org_id text NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+  name text NOT NULL,
+  value_ciphertext text NOT NULL,
+  value_iv text NOT NULL,
+  value_tag text NOT NULL,
+  key_version integer NOT NULL DEFAULT 1,
+  position integer NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (assistant_id, name)
+);
 
-ALTER TABLE assistant_draft_secrets
-  ADD COLUMN runtime_server_headers_ciphertext text,
-  ADD COLUMN runtime_server_headers_iv text,
-  ADD COLUMN runtime_server_headers_tag text;
+CREATE UNIQUE INDEX assistant_runtime_server_headers_position_uidx
+  ON assistant_runtime_server_headers (assistant_id, position);
+CREATE INDEX assistant_runtime_server_headers_org_idx
+  ON assistant_runtime_server_headers (org_id, assistant_id, position);
 
--- All three parts of an AES-GCM record are meaningless individually. Enforcing
--- all-or-nothing here stops a partial write from producing ciphertext that can never be
--- authenticated, which would surface as a decrypt failure at delivery time instead of at
--- write time.
-ALTER TABLE assistant_secrets
-  ADD CONSTRAINT assistant_secrets_runtime_headers_complete_chk CHECK (
-    (runtime_server_headers_ciphertext IS NULL
-      AND runtime_server_headers_iv IS NULL
-      AND runtime_server_headers_tag IS NULL)
-    OR (runtime_server_headers_ciphertext IS NOT NULL
-      AND runtime_server_headers_iv IS NOT NULL
-      AND runtime_server_headers_tag IS NOT NULL)
-  );
+CREATE TABLE assistant_draft_runtime_server_headers (
+  draft_id text NOT NULL REFERENCES assistant_drafts (id) ON DELETE CASCADE,
+  org_id text NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+  assistant_id text NOT NULL REFERENCES assistants (id) ON DELETE CASCADE,
+  name text NOT NULL,
+  value_ciphertext text NOT NULL,
+  value_iv text NOT NULL,
+  value_tag text NOT NULL,
+  key_version integer NOT NULL DEFAULT 1,
+  position integer NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (draft_id, name)
+);
 
-ALTER TABLE assistant_draft_secrets
-  ADD CONSTRAINT assistant_draft_secrets_runtime_headers_complete_chk CHECK (
-    (runtime_server_headers_ciphertext IS NULL
-      AND runtime_server_headers_iv IS NULL
-      AND runtime_server_headers_tag IS NULL)
-    OR (runtime_server_headers_ciphertext IS NOT NULL
-      AND runtime_server_headers_iv IS NOT NULL
-      AND runtime_server_headers_tag IS NOT NULL)
-  );
+CREATE UNIQUE INDEX assistant_draft_runtime_server_headers_position_uidx
+  ON assistant_draft_runtime_server_headers (draft_id, position);
+CREATE INDEX assistant_draft_runtime_server_headers_org_idx
+  ON assistant_draft_runtime_server_headers (org_id, assistant_id, position);
+
+-- Header names must be RFC 7230 tokens here as well as in the API, so a direct writer
+-- cannot store a name that would allow header injection at delivery time.
+ALTER TABLE assistant_runtime_server_headers
+  ADD CONSTRAINT assistant_runtime_server_headers_name_chk
+    CHECK (name ~ '^[!#$%&''*+\-.^_`|~0-9A-Za-z]+$' AND char_length(name) <= 128);
+ALTER TABLE assistant_draft_runtime_server_headers
+  ADD CONSTRAINT assistant_draft_runtime_server_headers_name_chk
+    CHECK (name ~ '^[!#$%&''*+\-.^_`|~0-9A-Za-z]+$' AND char_length(name) <= 128);
 
 -- ---------------------------------------------------------------------------
 -- Database-owned shape invariants

@@ -6,7 +6,9 @@ import { assistantVersionOrderKey, lockTextKeys } from "../../common/db/advisory
 import {
   assistantDraftFiles,
   assistantDraftInlineTools,
+  assistantDraftRuntimeServerHeaders,
   assistantDraftSecrets,
+  assistantRuntimeServerHeaders,
   assistantDraftToolBindings,
   assistantDrafts,
   assistantFiles,
@@ -1234,6 +1236,59 @@ export class AssistantVersionService {
     }
   }
 
+  /**
+   * Move a draft's pending Runtime Server header values into the Assistant's own header
+   * table at publish.
+   *
+   * Re-encrypted under the Assistant's AAD rather than copied as ciphertext: the additional
+   * authenticated data binds a record to the row that owns it, so moving bytes between
+   * scopes without re-encrypting would produce a record that cannot be authenticated where
+   * it now lives.
+   *
+   * Values are deliberately NOT written into the version snapshot. Secret material stays
+   * current-config so rotation and revocation take effect immediately, including for a Call
+   * pinned to an older Assistant version.
+   */
+  private async materializeDraftHeaderValues(
+    tx: any,
+    orgId: string,
+    assistantId: string,
+    draftId: string,
+    now: Date,
+  ): Promise<void> {
+    const rows = await tx.select().from(assistantDraftRuntimeServerHeaders)
+      .where(and(
+        eq(assistantDraftRuntimeServerHeaders.orgId, orgId),
+        eq(assistantDraftRuntimeServerHeaders.draftId, draftId),
+      ))
+      .orderBy(asc(assistantDraftRuntimeServerHeaders.position));
+
+    await tx.delete(assistantRuntimeServerHeaders).where(and(
+      eq(assistantRuntimeServerHeaders.orgId, orgId),
+      eq(assistantRuntimeServerHeaders.assistantId, assistantId),
+    ));
+    if (!rows.length) return;
+
+    await tx.insert(assistantRuntimeServerHeaders).values(rows.map((row: any, position: number) => {
+      const plaintext = this.encryption.decrypt({
+        ciphertext: row.valueCiphertext, iv: row.valueIv, tag: row.valueTag, keyVersion: row.keyVersion,
+      }, assistantDraftSecretAad(orgId, assistantId, draftId));
+      const encrypted = this.encryption.encrypt(plaintext, assistantSecretAad(orgId, assistantId));
+      return {
+        assistantId,
+        orgId,
+        name: row.name,
+        valueCiphertext: encrypted.ciphertext,
+        valueIv: encrypted.iv,
+        valueTag: encrypted.tag,
+        keyVersion: encrypted.keyVersion,
+        position,
+        createdAt: now,
+        updatedAt: now,
+      };
+    }));
+  }
+
   private async materializeDraftSecret(
     tx: any,
     orgId: string,
@@ -1241,8 +1296,18 @@ export class AssistantVersionService {
     state: EffectiveAssistantState,
     now: Date,
   ): Promise<void> {
-    if (!state.draft || state.secretMode === "inherit") return;
+    if (!state.draft) return;
+
+    // Header values are independent of the signing-secret mode: a draft can change headers
+    // without touching the signing secret, and "clear" refers to the signing secret alone.
+    // Handling them before the early return below is what stops a header edit from being
+    // silently dropped at publish whenever the signing secret was left untouched.
+    await this.materializeDraftHeaderValues(tx, orgId, assistantId, state.draft.id, now);
+
+    if (state.secretMode === "inherit") return;
     if (state.secretMode === "clear") {
+      // Header values live in their own table and are untouched by clearing the signing
+      // secret, so the original delete semantics are preserved exactly.
       await tx.delete(assistantSecrets).where(and(eq(assistantSecrets.orgId, orgId), eq(assistantSecrets.assistantId, assistantId)));
       return;
     }

@@ -41,4 +41,4 @@ process.env.AUTH_LOGIN_FAILURE_WINDOW_SECONDS = "600";
 process.env.AUTH_LOGIN_THROTTLE_KEY_SECRET = "test-login-throttle-secret-at-least-32-bytes";
 process.env.CREDENTIAL_MASTER_KEY_BASE64 = process.env.CREDENTIAL_MASTER_KEY_BASE64 ?? Buffer.alloc(32, 7).toString("base64");
 process.env.TRUST_PROXY_HOPS = "0";
-process.env.LOG_LEVEL = "silent";
+process.env.LOG_LEVEL = process.env.LOG_LEVEL ?? "silent";
