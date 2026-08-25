@@ -426,13 +426,16 @@ describe("phase-one OpenAPI contract", () => {
       expect(field.maxLength).toBe(2048);
       // The whole point of the separate field: it must never be confused with the reserved
       // Vapi runtime Server URL, and it must not be described as versioned/drafted config.
-      expect(field.description).toMatch(/advanced\.serverUrl/);
+      expect(field.description).toMatch(/runtimeServer/);
       expect(field.description).toMatch(/not drafted or versioned|not versioned/i);
       expect(field.description).toMatch(/organization default/i);
     }
 
-    // advanced.serverUrl stays untouched and separate.
-    expect(schemas.AdvancedConfigPatch.properties.serverUrl).toBeDefined();
+    // The runtime destination moved out of `advanced` into the Runtime Server model, so the
+    // spec must no longer advertise it there -- the API rejects it now. The two destinations
+    // stay on separate schemas so neither can be mistaken for the other.
+    expect(schemas.AdvancedConfigPatch.properties.serverUrl).toBeUndefined();
     expect(schemas.AdvancedConfigPatch.properties.platformWebhookUrl).toBeUndefined();
+    expect(schemas.AdvancedConfigPatch.properties.runtimeServer).toBeUndefined();
   });
 });
