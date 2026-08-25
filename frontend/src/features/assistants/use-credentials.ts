@@ -23,7 +23,13 @@ export function useCredentials() {
     const controller = new AbortController();
     const load = async () => {
       try {
-        const rows = await listCredentials(controller.signal);
+        // Only credentials that can authenticate an outbound Runtime Server request. The
+        // server does the filtering; narrowing here would make the list advisory while the
+        // real decision happened at save time.
+        const rows = await listCredentials({
+          capability: "runtime_server_auth",
+          signal: controller.signal,
+        });
         if (!disposed) setItems(rows);
       } catch (failure) {
         if (disposed || controller.signal.aborted) return;
