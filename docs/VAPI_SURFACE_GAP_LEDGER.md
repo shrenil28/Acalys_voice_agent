@@ -238,6 +238,56 @@ Not a universal provider framework. The registry exists; the work is to give cre
 typed provider and capability model, add the missing rotation lifecycle, and make the
 Runtime Server picker offer only eligible credentials.
 
+### The clone's Integrations surface, inspected
+
+`frontend/src/features/settings/IntegrationsView.tsx` is a searchable card catalogue across
+eight sections: Voice, Model, Transcriber, Tool, Phone Number, Cloud, Observability and
+**Server Configuration**.
+
+Only ONE card is interactive. `custom-credential` ("Server Configuration") opens
+`ServerConfigModal`; every other provider card renders as an inert `<div>` with no click
+handler. The file says why: *"Only the Server Configuration card opens something ... since
+that's the one flow the capture covers."*
+
+That is fidelity to what was captured from Vapi, not evidence about what Vapi's other cards
+do. **What happens when a Vapi user clicks the ElevenLabs card has not been observed**, and
+the connect dialog for provider API keys is therefore unspecified for us.
+
+### Two distinct credential families
+
+The clone's own structure separates them, and they should not be merged:
+
+| Family | Clone surface | Purpose | Backend today |
+|---|---|---|---|
+| **Server-auth credentials** | "Server Configuration" card → `ServerConfigModal` | Authenticate Acalys' outbound request TO the customer's server (Runtime Server, Tools) | `organization_credentials`, OAuth2 only |
+| **Provider credentials** | Voice/Model/Transcriber/… cards | Authenticate Acalys TO a third-party provider | none |
+
+`ServerConfigModal` already offers three auth types — **OAuth 2.0, HMAC, Bearer Token**
+(`CREDENTIAL_AUTH_TYPES`) — so the clone specifies which server-auth kinds exist. The backend
+implements only OAuth2, so two of the three visible choices cannot currently be saved at all.
+
+### The defect
+
+`ServerConfigModal` writes credentials through `use-settings`, which persists
+`SettingsState` to `localStorage` — and `CustomCredential` carries **`clientSecret: string`**.
+
+A customer's server signing secret is therefore stored in browser local storage in plaintext,
+readable by any script on the origin, surviving until storage is cleared, while a backend
+that encrypts credentials at rest with AES-GCM sits unused. This is the same inert-surface
+defect as the API Keys page, with a worse payload.
+
+### What this means for 3A.1 scope
+
+Fixing the observable, broken flow is unambiguous: Server Configuration credentials must go
+to the real encrypted backend, with the three kinds the clone already exposes.
+
+Building **provider** API-key credentials would require inventing the connect dialog that
+Vapi's provider cards open — which has not been observed. The rule for this phase is explicit
+that unobserved visible behaviour must not be invented, so the provider-credential *storage
+model* is prepared (provider identity, kind, capability) without fabricating a UI flow for it.
+When Vapi's provider connect dialog can actually be observed, the schema is ready and the
+work is UI wiring rather than another credential redesign.
+
 ---
 
 ## A caution worth carrying
