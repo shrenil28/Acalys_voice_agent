@@ -14,7 +14,7 @@ The existing Acalys frontend is a product/UI specification and its visual identi
 - Last accepted checkpoint: **Current-scope production hardening** (auth/API-keys/idempotency/outbox-webhooks/durable-jobs DB-owned invariants + SSRF/redaction/info-disclosure fixes) at `41fd76e25b36efc96eb5bc750c00e66a7f3ffc92`
 - Canonical acceptance: GitHub Actions run `32775337320` passed every job (`backend`, `frontend`, `playwright-e2e`, `production-boot-gateway-smoke`, `repository-hygiene`, `containers`) on that exact `main` SHA
 - This checkpoint also retroactively closes canonical CI acceptance for Phase 1B.2.2A/1B.2.2B and Phase 2 (outbox publisher, durable job engine, webhook settings+delivery-log), which were carried as "locally complete, canonical CI pending" through several prior entries — all of that code rode along unchanged to this green run.
-- Current micro-slice: **none in progress** — Phase 2C.3A is canonically accepted at `6f60ea0dadb619c8f3767127db31a4c83a4a8701` via GitHub Actions run `32795563975` (every job green, first attempt).
+- Current micro-slice: **Phase 2C.4 Assistant Runtime Server configuration foundation** — locally complete, canonical CI pending. Phase 2C.3A remains canonically accepted at `6f60ea0dadb619c8f3767127db31a4c83a4a8701` (run `32795563975`).
 
 ## Immediate next action
 
@@ -26,10 +26,51 @@ Phase 2C.1  Platform event catalog + org event subscriptions   <- ACCEPTED
 Phase 2C.2  Webhook delivery replay                            <- ACCEPTED
         v
 Phase 2C.3A Assistant destination override + routing resolver     <- ACCEPTED
-Phase 2C.3B Phone Number destination layer                        <- next (blocked on Phone Numbers backend)
+Phase 2C.4  Assistant Runtime Server configuration foundation     <- local, CI pending
+Phase 2C.3B Phone Number destination layer                        <- blocked on Phone Numbers backend
         v
 Phase 3     Credentials / provider resources / voice library
 ```
+
+## Two outbound systems, deliberately separate
+
+Acalys now has two outbound systems. They share low-level HTTP/SSRF primitives and nothing
+else. Collapsing them would be the single most damaging change anyone could make here.
+
+```text
+PLATFORM EVENTS                          RUNTIME MESSAGES
+common/events/event-catalog.ts           common/runtime/runtime-message-catalog.ts
+control-plane facts about a resource     live-call runtime truth
+"assistant.updated", "call.queued"       "runtime.call.status.updated"
+routed by CURRENT configuration          routed by the RESOLVED IMMUTABLE version
+assistants.platform_webhook_url          assistants.runtime_server
+delivered today                          NOT delivered -- no voice runtime yet
+```
+
+The catalogues already collided once on `call.status.updated`, and both will keep wanting
+`call.*` and `tool.*`, so every runtime message is namespaced under `runtime.` and a test
+enforces the namespaces stay disjoint.
+
+**Nothing may fabricate a runtime message from control-plane activity.** A Call becoming
+`dispatched` is not a runtime call-status event. Runtime messages must come from real
+runtime truth when the voice runtime exists.
+
+## Runtime Server: what is deferred, and why
+
+| Capability | Status | Blocking dependency |
+|---|---|---|
+| Runtime HTTP delivery | Deferred | No voice runtime exists |
+| Phone Number precedence layer | Blocked | No Phone Number backend domain |
+| Tool precedence layer | Deferred | No runtime Tool execution boundary |
+| Static egress addresses | Modelled, refuses to enable | Acalys operates no fixed egress range |
+| Encrypted request-body paths | Modelled, refuses to enable | Acalys has no payload encryption plan |
+
+None of these is faked. The last two are rejected at both the application and database
+layers rather than stored inert, so the API never returns a configuration implying an
+operational guarantee Acalys is not providing.
+
+See `docs/RUNTIME_SERVER_PARITY_LEDGER.md` for the full capability-by-capability record,
+including every intentional divergence from the reference platform and its reason.
 
 Subscriptions came first deliberately: the catalog, delivery-time filtering and machine-readable reason codes are primitives that both replay and later destination-specific configuration consume. Replay proved that out -- it consumed the 2C.1 reason codes and subscription evaluator directly rather than needing its own.
 

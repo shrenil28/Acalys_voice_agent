@@ -1004,6 +1004,36 @@ export class AssistantService {
         }
       }
 
+      // Runtime Server changes are separately auditable: they decide where live-call data
+      // will be sent, which is a security-relevant configuration change even while it sits
+      // in a draft. Only non-secret descriptors are recorded -- never the header values, the
+      // signing secret, or a full URL that could carry a token in its path or query.
+      if (input.runtimeServer) {
+        await tx.insert(auditEvents).values({
+          id: newId("audit"),
+          orgId,
+          actorType: context.principal.authType === "apiKey" ? "api_key" : "user",
+          actorId: context.principal.userId ?? context.principal.apiKeyId ?? context.principal.actorId,
+          action: "assistant.runtime_server.updated",
+          resourceType: "assistant",
+          resourceId: id,
+          requestId: context.requestId,
+          metadata: {
+            draftId,
+            configured: nextRuntimeServer.url.length > 0,
+            endpoint: nextRuntimeServer.url ? webhookUrlDescriptor(nextRuntimeServer.url) : null,
+            previousEndpoint: currentRuntimeServer.url ? webhookUrlDescriptor(currentRuntimeServer.url) : null,
+            timeoutSeconds: nextRuntimeServer.timeoutSeconds,
+            messageCount: nextRuntimeServer.messages.length,
+            // Names only: a header VALUE is secret material and must never enter the audit
+            // trail, which is read far more widely than the configuration itself.
+            headerNames: nextRuntimeServer.headerNames,
+            credentialAttached: nextRuntimeServerCredentialId !== null,
+            credentialChanged: nextRuntimeServerCredentialId !== currentRuntimeServerCredentialId,
+          },
+        });
+      }
+
       await this.appendEvents(tx, context, orgId, "assistant.draft.updated", id, {
         changedFields: Object.keys(input).filter((field) => field !== "folderId" && field !== "version"),
         draftId,

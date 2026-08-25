@@ -279,6 +279,43 @@ describe.sequential("Assistant Runtime Server configuration", () => {
     expect(String(live[0]?.c)).not.toContain("never-in-history");
   });
 
+  it("audits a Runtime Server change without recording any secret", async () => {
+    const assistant = (await createAssistant()).json() as any;
+    await patchAssistant(assistant.id, {
+      runtimeServer: { url: URL_A, headers: [{ name: "X-Api-Key", value: "audit-must-not-see-this" }] },
+    });
+
+    const events = await sql`
+      SELECT action, metadata FROM audit_events
+      WHERE resource_id = ${assistant.id} AND action = 'assistant.runtime_server.updated'
+    `;
+    expect(events).toHaveLength(1);
+    const metadata = events[0]?.metadata as any;
+    expect(metadata.configured).toBe(true);
+    // Header NAMES are recorded; values are not. The audit trail is read far more widely
+    // than the configuration itself.
+    expect(metadata.headerNames).toEqual(["X-Api-Key"]);
+    expect(JSON.stringify(metadata)).not.toContain("audit-must-not-see-this");
+  });
+
+  it("records only a safe URL descriptor, dropping query, fragment and credentials", async () => {
+    // Query strings and fragments are where tokens most often ride, and userinfo is rejected
+    // outright. The descriptor keeps origin + path so an operator can still tell two
+    // endpoints apart, matching how the platform-webhook destination is audited.
+    const assistant = (await createAssistant()).json() as any;
+    await patchAssistant(assistant.id, {
+      runtimeServer: { url: "https://runtime-a.example.com/hooks?token=secret-token-value" },
+    });
+    const events = await sql`
+      SELECT metadata FROM audit_events
+      WHERE resource_id = ${assistant.id} AND action = 'assistant.runtime_server.updated'
+    `;
+    const recorded = JSON.stringify(events[0]?.metadata);
+    expect(recorded).not.toContain("secret-token-value");
+    expect(recorded).not.toContain("?");
+    expect(recorded).toContain("https://runtime-a.example.com/hooks");
+  });
+
   it("keeps platform-event routing independent of Runtime Server configuration", async () => {
     // The two outbound systems must not move together: changing one must never change the
     // other's destination.
