@@ -36,6 +36,14 @@ export AUTH_LOGIN_THROTTLE_KEY_SECRET
 # left untouched and still runs with its production default throughout the E2E suite.
 export AUTH_SIGNUP_RATE_LIMIT_MAX="${AUTH_SIGNUP_RATE_LIMIT_MAX:-100}"
 export SESSION_COOKIE_NAME="${SESSION_COOKIE_NAME:-__Host-acalys_session}"
+# The expiry suites age a session by a fixed interval and then assert it is rejected, so they
+# only mean anything against short session lifetimes. Without these the backend defaults apply
+# (7-day idle TTL) and "idle-expired session returns to login" fails for a purely environmental
+# reason. These were previously set only in the CI workflow, which made a local run of this
+# script disagree with CI; they live here so both agree. CI still overrides them.
+export SESSION_TTL_SECONDS="${SESSION_TTL_SECONDS:-3600}"
+export SESSION_IDLE_TTL_SECONDS="${SESSION_IDLE_TTL_SECONDS:-900}"
+export SESSION_TOUCH_INTERVAL_SECONDS="${SESSION_TOUCH_INTERVAL_SECONDS:-60}"
 export PLAYWRIGHT_BASE_URL="$FRONTEND_URL"
 export ACALYS_E2E_BACKEND_URL="$BACKEND_URL"
 export ACALYS_E2E_BACKEND_DIR="$ROOT/backend"

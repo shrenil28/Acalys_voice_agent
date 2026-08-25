@@ -1104,6 +1104,7 @@ export function AssistantAdvancedTab({ assistantId }: { assistantId: string }) {
         </div>
       </SectionCard>
 
+
       <SectionCard
         title="Webhook Server"
         description="Configure a webhook server to connect tools and events to your assistant."
@@ -1124,14 +1125,6 @@ export function AssistantAdvancedTab({ assistantId }: { assistantId: string }) {
               aria-label="Server URL"
               className="w-full resize-y rounded-lg border border-zinc-800 bg-black/40 px-3 py-2.5 text-sm leading-5 text-white outline-none placeholder:text-white/40 focus-visible:border-teal-500"
             />
-          </Field>
-
-          <Field
-            icon={<Globe className="h-4 w-4" />}
-            title="Acalys platform events"
-            description="Where Acalys sends platform events about this Assistant, such as configuration and Call lifecycle updates. Separate from the Server URL above, which your live calls use."
-          >
-            <AssistantPlatformWebhook assistantId={assistantId} />
           </Field>
 
           <Field
@@ -1262,6 +1255,21 @@ export function AssistantAdvancedTab({ assistantId }: { assistantId: string }) {
             trailing={<Toggle on={staticIps} onChange={setStaticIps} label="Static IP Addresses" />}
           />
         </div>
+      </SectionCard>
+
+      {/*
+        Deliberately its own section rather than a field inside "Webhook Server" above.
+        That card mirrors the Vapi-compatible runtime Server URL, which handles live-call
+        messages. Platform events are a different contract -- control-plane facts about this
+        Assistant -- and nesting them together made the familiar field ambiguous.
+      */}
+      <SectionCard
+        title="Acalys platform events"
+        description="Where Acalys sends platform events about this Assistant, such as configuration and Call lifecycle updates. Separate from the Server URL used by live calls."
+        open={isOpen("Acalys platform events")}
+        onToggle={() => toggleSection("Acalys platform events")}
+      >
+        <AssistantPlatformWebhook assistantId={assistantId} />
       </SectionCard>
 
       <SectionCard

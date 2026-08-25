@@ -113,7 +113,8 @@ test.describe.serial("production Assistant webhook destination override", () => 
     await page.getByText("Editor Target").first().click();
 
     await page.getByRole("tab", { name: /advanced/i }).click();
-    await page.getByRole("button", { name: /webhook server/i }).click();
+    // Its own section, not nested inside the Vapi-shaped "Webhook Server" card.
+    await page.getByRole("button", { name: /acalys platform events/i }).click();
 
     const inherit = page.getByLabel("Use organization default");
     await expect(inherit).toBeVisible({ timeout: 15_000 });

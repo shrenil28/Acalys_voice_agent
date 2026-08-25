@@ -100,7 +100,7 @@ export function AssistantPlatformWebhook({
 
   if (status.kind === "loading" && !loaded) {
     return (
-      <div className="flex items-center gap-2 text-sm text-white/45" role="status">
+      <div className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
         <Loader2 className="h-4 w-4 animate-spin" />
         Loading webhook settings…
       </div>
@@ -109,17 +109,17 @@ export function AssistantPlatformWebhook({
 
   if (status.kind === "error") {
     return (
-      <div className="rounded-lg border border-zinc-800 px-4 py-4 text-center" role="alert">
+      <div className="rounded-md border border-input px-4 py-4 text-center" role="alert">
         <AlertCircle className="mx-auto h-5 w-5 text-white/40" />
-        <p className="mt-2 text-sm text-white">Could not load webhook settings</p>
-        <p className="mt-1 text-sm text-white/45">{status.message}</p>
+        <p className="mt-2 text-sm text-foreground">Could not load webhook settings</p>
+        <p className="mt-1 text-sm text-muted-foreground">{status.message}</p>
         <button
           type="button"
           onClick={() => {
             setStatus({ kind: "loading" });
             setReloadToken((token) => token + 1);
           }}
-          className="mt-3 inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-zinc-800 bg-neutral-900 px-3.5 text-sm text-white transition-colors hover:bg-zinc-800"
+          className="mt-3 inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-input bg-background px-3.5 text-sm text-foreground transition-colors hover:bg-accent"
         >
           <RefreshCw className="h-4 w-4" />
           Retry
@@ -135,8 +135,8 @@ export function AssistantPlatformWebhook({
 
         <label
           className={cn(
-            "flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 transition-colors",
-            mode === "organization" ? "border-teal-500/40 bg-teal-500/5" : "border-zinc-800 hover:bg-zinc-800/40",
+            "flex cursor-pointer items-start gap-3 rounded-md border px-3 py-2.5 transition-colors",
+            mode === "organization" ? "border-teal-500 bg-background" : "border-input bg-background hover:border-muted-foreground/40",
             !canEdit && "cursor-not-allowed opacity-60",
           )}
         >
@@ -150,8 +150,8 @@ export function AssistantPlatformWebhook({
             className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-teal-500"
           />
           <span className="min-w-0">
-            <span className="block text-sm text-white">Use organization default</span>
-            <span className="block text-xs text-white/45">
+            <span className="block text-sm text-foreground">Use organization default</span>
+            <span className="block text-xs text-muted-foreground">
               Platform events for this Assistant go to your organization&apos;s Server URL.
             </span>
           </span>
@@ -159,8 +159,8 @@ export function AssistantPlatformWebhook({
 
         <label
           className={cn(
-            "flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 transition-colors",
-            mode === "assistant" ? "border-teal-500/40 bg-teal-500/5" : "border-zinc-800 hover:bg-zinc-800/40",
+            "flex cursor-pointer items-start gap-3 rounded-md border px-3 py-2.5 transition-colors",
+            mode === "assistant" ? "border-teal-500 bg-background" : "border-input bg-background hover:border-muted-foreground/40",
             !canEdit && "cursor-not-allowed opacity-60",
           )}
         >
@@ -174,8 +174,8 @@ export function AssistantPlatformWebhook({
             className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-teal-500"
           />
           <span className="min-w-0 flex-1">
-            <span className="block text-sm text-white">Send this Assistant&apos;s events somewhere else</span>
-            <span className="block text-xs text-white/45">
+            <span className="block text-sm text-foreground">Send this Assistant&apos;s events somewhere else</span>
+            <span className="block text-xs text-muted-foreground">
               Only platform events about this Assistant are redirected.
             </span>
           </span>
@@ -189,7 +189,7 @@ export function AssistantPlatformWebhook({
             onChange={(event) => setUrl(event.target.value)}
             placeholder="https://hooks.example.com/assistant"
             aria-label="Assistant platform webhook URL"
-            className="mt-1 w-full rounded-lg border border-zinc-800 bg-black/40 px-3 py-2.5 text-sm text-white outline-none placeholder:text-white/40 focus-visible:border-teal-500"
+            className="mt-1 w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-teal-500"
           />
         ) : null}
       </fieldset>
@@ -215,9 +215,9 @@ export function AssistantPlatformWebhook({
       ) : null}
 
       {status.kind === "ready" && savedUrl ? (
-        <p className="mt-3 flex items-center gap-1.5 text-xs text-white/45" role="status">
+        <p className="mt-3 flex items-center gap-1.5 text-xs text-muted-foreground" role="status">
           <Check className="h-3.5 w-3.5 text-teal-400" />
-          Platform events for this Assistant currently go to <code className="text-white/60">{savedUrl}</code>
+          Platform events for this Assistant currently go to <code className="text-foreground/70">{savedUrl}</code>
         </p>
       ) : null}
 
@@ -230,7 +230,7 @@ export function AssistantPlatformWebhook({
               setUrl(savedUrl);
               setMode(savedUrl ? "assistant" : "organization");
             }}
-            className="h-9 cursor-pointer rounded-md px-4 text-sm text-white/80 transition-colors hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+            className="h-9 cursor-pointer rounded-md px-4 text-sm text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
           >
             Reset
           </button>
