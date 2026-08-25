@@ -62,7 +62,23 @@ import { AssistantToolBindingService } from "./assistant-tool-binding.service.js
 import type { PublicAssistantToolRefInput } from "./public-assistant.schemas.js";
 import { assistantDraftSecretAad, assistantSecretAad } from "./assistant-secret-aad.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
-import type { PlatformEventType } from "../../common/events/event-catalog.js";
+import type { AssistantScopedEventType } from "../../common/events/event-catalog.js";
+
+/**
+ * Non-secret endpoint descriptor for audit metadata.
+ *
+ * Kept local rather than imported from the webhooks module: the Assistant domain should not
+ * depend on the webhook delivery module just to describe a URL, and that cross-module import
+ * introduced a load-order cycle under the dev ESM loader.
+ */
+function webhookUrlDescriptor(value: string): string {
+  try {
+    const url = new URL(value);
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return "invalid-webhook-url";
+  }
+}
 
 const CursorSchema = z.object({
   position: z.number().int().min(0),
@@ -301,6 +317,9 @@ export class AssistantService {
         voice,
         analysis,
         advanced,
+        // Accepted at creation as well, so the schema never advertises a field the create
+        // path would silently drop.
+        ...(input.platformWebhookUrl !== undefined ? { platformWebhookUrl: input.platformWebhookUrl } : {}),
         createdAt: now,
         updatedAt: now,
       });
@@ -385,7 +404,18 @@ export class AssistantService {
       if (reusableTools !== undefined) {
         throw Errors.forbidden("Dashboard reusable Tool selections must be edited through the Assistant Tool binding draft endpoint.");
       }
-      await this.patchUserDraft(orgId, id, input, context, expectedRevision);
+      // The platform webhook destination is operational routing configuration, not draft
+      // content: it must take effect immediately, exactly like the organization's own
+      // destination. Publishing a version must never be what switches where events go, and
+      // an unpublished draft must never silently hold a live routing change. It is still
+      // applied under the Assistant's revision guard, so concurrent edits conflict normally.
+      const { platformWebhookUrl, ...draftInput } = input;
+      if (platformWebhookUrl !== undefined) {
+        await this.applyPlatformWebhookUrl(orgId, id, platformWebhookUrl, context, expectedRevision);
+      }
+      if (Object.keys(draftInput).length > 0) {
+        await this.patchUserDraft(orgId, id, draftInput, context, expectedRevision);
+      }
       return this.get(orgId, id, context.principal);
     }
 
@@ -465,6 +495,9 @@ export class AssistantService {
           ...(input.name !== undefined ? { name: input.name } : {}),
           ...(input.version !== undefined ? { version: input.version } : {}),
           ...(input.folderId !== undefined ? { folderId: input.folderId ?? null } : {}),
+          // Current routing configuration, updated through the same revision compare-and-swap
+          // as the rest of the Assistant, so a concurrent edit still conflicts correctly.
+          ...(input.platformWebhookUrl !== undefined ? { platformWebhookUrl: input.platformWebhookUrl } : {}),
           transcriber: nextTranscriber,
           model: nextModel,
           voice: nextVoice,
@@ -557,6 +590,67 @@ export class AssistantService {
     });
 
     return this.get(orgId, id);
+  }
+
+
+  /**
+   * Apply the Assistant-level platform webhook destination to the live Assistant row.
+   *
+   * Deliberately not drafted or versioned: this decides where platform events are delivered
+   * right now. It still honours If-Match/revision so a concurrent editor cannot silently
+   * lose the change, and it bumps the revision like any other Assistant mutation.
+   */
+  private async applyPlatformWebhookUrl(
+    orgId: string,
+    id: string,
+    platformWebhookUrl: string,
+    context: WriteContext,
+    expectedRevision?: number,
+  ): Promise<void> {
+    await this.database.db.transaction(async (tx) => {
+      const [current] = await tx.select().from(assistants)
+        .where(and(eq(assistants.id, id), eq(assistants.orgId, orgId), isNull(assistants.deletedAt)))
+        .limit(1).for("update");
+      // A foreign or missing Assistant reads as not-found so the response cannot confirm
+      // that another organization's Assistant exists.
+      if (!current) throw Errors.notFound("assistant");
+      if (expectedRevision !== undefined && current.revision !== expectedRevision) {
+        throw Errors.preconditionFailed({ expectedRevision, currentRevision: current.revision });
+      }
+      if (current.platformWebhookUrl === platformWebhookUrl) return;
+
+      const now = new Date();
+      const updated = await tx.update(assistants)
+        .set({ platformWebhookUrl, revision: current.revision + 1, updatedAt: now })
+        .where(and(
+          eq(assistants.id, id),
+          eq(assistants.orgId, orgId),
+          eq(assistants.revision, current.revision),
+          isNull(assistants.deletedAt),
+        ))
+        .returning({ revision: assistants.revision });
+      if (updated.length !== 1) {
+        throw Errors.preconditionFailed({ expectedRevision, currentRevision: current.revision });
+      }
+
+      // Auditable configuration change. Only a non-secret descriptor of the destination is
+      // recorded, matching how the organization destination is audited.
+      await tx.insert(auditEvents).values({
+        id: newId("audit"),
+        orgId,
+        actorType: context.principal.authType === "apiKey" ? "api_key" : "user",
+        actorId: context.principal.userId ?? context.principal.apiKeyId ?? context.principal.actorId,
+        action: "assistant.platform_webhook.updated",
+        resourceType: "assistant",
+        resourceId: id,
+        requestId: context.requestId,
+        metadata: {
+          configured: platformWebhookUrl.length > 0,
+          endpoint: platformWebhookUrl ? webhookUrlDescriptor(platformWebhookUrl) : null,
+          previousEndpoint: current.platformWebhookUrl ? webhookUrlDescriptor(current.platformWebhookUrl) : null,
+        },
+      });
+    });
   }
 
   private async patchUserDraft(
@@ -1228,6 +1322,8 @@ export class AssistantService {
         tools: draft ? (draftToolsByDraft.get(draft.id) ?? []) : (parentToolsByAssistant.get(row.id) ?? []),
         analysis: draft?.analysis ?? row.analysis,
         advanced: sanitizeAdvanced(draft?.advanced ?? row.advanced),
+        // Always the live value: routing configuration is current, never drafted or versioned.
+        platformWebhookUrl: row.platformWebhookUrl,
         files: draft ? (draftFilesByDraft.get(draft.id) ?? []) : (parentFilesByAssistant.get(row.id) ?? []),
       };
     });
@@ -1310,7 +1406,7 @@ export class AssistantService {
     tx: any,
     context: WriteContext,
     orgId: string,
-    eventType: PlatformEventType,
+    eventType: AssistantScopedEventType,
     assistantId: string,
     metadata: Record<string, unknown>,
   ) {
@@ -1330,6 +1426,8 @@ export class AssistantService {
       orgId,
       type: eventType,
       aggregateId: assistantId,
+      // The Assistant this event is about IS its authoritative routing identity.
+      routingAssistantId: assistantId,
       payload: { id: assistantId, ...metadata },
     });
   }

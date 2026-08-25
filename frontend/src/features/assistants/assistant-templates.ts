@@ -93,6 +93,7 @@ function baseAssistant(id: string, name: string, now: string): AcalysAssistant {
       serverUrl: "",
       serverUrlSecret: "",
     },
+    platformWebhookUrl: "",
     files: [],
   };
 }

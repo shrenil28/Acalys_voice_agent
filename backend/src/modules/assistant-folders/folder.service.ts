@@ -8,7 +8,7 @@ import { Errors } from "../../common/errors/api-error.js";
 import type { Principal } from "../../common/http/request-context.js";
 import { newId } from "../../common/security/ids.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
-import type { PlatformEventType } from "../../common/events/event-catalog.js";
+import type { OrganizationScopedEventType } from "../../common/events/event-catalog.js";
 
 function normalizeName(name: string): string {
   return name.trim().normalize("NFKC").toLocaleLowerCase("en-US");
@@ -175,6 +175,7 @@ export class AssistantFolderService {
           orgId,
           type: "assistant.moved",
           aggregateId: assistant.id,
+          routingAssistantId: assistant.id,
           payload: { id: assistant.id, folderId: null, reason: "folder_deleted", deletedFolderId: id },
         });
         position += 1;
@@ -211,7 +212,7 @@ export class AssistantFolderService {
     orgId: string,
     principal: Principal,
     requestId: string | undefined,
-    eventType: PlatformEventType,
+    eventType: OrganizationScopedEventType,
     resourceId: string,
     metadata: Record<string, unknown>,
   ) {

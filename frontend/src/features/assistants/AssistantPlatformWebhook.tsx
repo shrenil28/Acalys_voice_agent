@@ -1,0 +1,250 @@
+"use client";
+
+/**
+ * Assistant-level destination for Acalys PLATFORM webhook events.
+ *
+ * Deliberately separate from the Server URL field above it, which is the Vapi-compatible
+ * runtime Server URL for this Assistant's live call behaviour. These are different contracts
+ * and the UI must not blur them: this one only decides where platform events such as
+ * "assistant updated" or "call queued" are delivered.
+ *
+ * The choice is presented as an explicit either/or -- inherit the organization default, or
+ * send this Assistant's events somewhere else -- because an empty text box would otherwise
+ * read as "no webhook at all" when it actually means "use the organization's".
+ */
+
+import { useEffect, useRef, useState } from "react";
+import { AlertCircle, Check, Loader2, RefreshCw } from "lucide-react";
+import { cn } from "@/lib/utils";
+import {
+  fetchAssistantPlatformWebhook,
+  updateAssistantPlatformWebhook,
+} from "@/lib/api/assistants";
+
+type Status =
+  | { kind: "loading" }
+  | { kind: "error"; message: string }
+  | { kind: "ready" }
+  | { kind: "saving" }
+  | { kind: "saveFailed"; message: string; conflict: boolean };
+
+type Mode = "organization" | "assistant";
+
+export function AssistantPlatformWebhook({
+  assistantId,
+  canEdit = true,
+}: {
+  assistantId: string;
+  canEdit?: boolean;
+}) {
+  const [status, setStatus] = useState<Status>({ kind: "loading" });
+  const [mode, setMode] = useState<Mode>("organization");
+  const [url, setUrl] = useState("");
+  const [savedUrl, setSavedUrl] = useState("");
+  const [reloadToken, setReloadToken] = useState(0);
+  /** Whether the first load has landed, so the spinner is not driven by a ref read. */
+  const [loaded, setLoaded] = useState(false);
+  const revisionRef = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    let disposed = false;
+    const controller = new AbortController();
+
+    const load = async () => {
+      try {
+        const result = await fetchAssistantPlatformWebhook(assistantId, controller.signal);
+        if (disposed) return;
+        revisionRef.current = result.revision;
+        setSavedUrl(result.assistant.platformWebhookUrl);
+        setUrl(result.assistant.platformWebhookUrl);
+        setMode(result.assistant.platformWebhookUrl ? "assistant" : "organization");
+        setLoaded(true);
+        setStatus({ kind: "ready" });
+      } catch (error) {
+        if (disposed || controller.signal.aborted) return;
+        setStatus({
+          kind: "error",
+          message: error instanceof Error ? error.message : "Could not load webhook settings.",
+        });
+      }
+    };
+    void load();
+    return () => {
+      disposed = true;
+      controller.abort();
+    };
+  }, [assistantId, reloadToken]);
+
+  // What would actually be stored: choosing the organization clears the override.
+  const nextValue = mode === "assistant" ? url.trim() : "";
+  const dirty = nextValue !== savedUrl;
+  const busy = status.kind === "loading" || status.kind === "saving";
+
+  const save = async () => {
+    setStatus({ kind: "saving" });
+    try {
+      const result = await updateAssistantPlatformWebhook(assistantId, nextValue, revisionRef.current);
+      revisionRef.current = result.revision;
+      setSavedUrl(result.assistant.platformWebhookUrl);
+      setUrl(result.assistant.platformWebhookUrl);
+      setMode(result.assistant.platformWebhookUrl ? "assistant" : "organization");
+      setStatus({ kind: "ready" });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not save.";
+      // A precondition failure means someone else edited this Assistant meanwhile; the user
+      // needs to reload rather than retry blindly over the top of their change.
+      const conflict = (error as { status?: number })?.status === 412;
+      setStatus({ kind: "saveFailed", message, conflict });
+    }
+  };
+
+  if (status.kind === "loading" && !loaded) {
+    return (
+      <div className="flex items-center gap-2 text-sm text-white/45" role="status">
+        <Loader2 className="h-4 w-4 animate-spin" />
+        Loading webhook settings…
+      </div>
+    );
+  }
+
+  if (status.kind === "error") {
+    return (
+      <div className="rounded-lg border border-zinc-800 px-4 py-4 text-center" role="alert">
+        <AlertCircle className="mx-auto h-5 w-5 text-white/40" />
+        <p className="mt-2 text-sm text-white">Could not load webhook settings</p>
+        <p className="mt-1 text-sm text-white/45">{status.message}</p>
+        <button
+          type="button"
+          onClick={() => {
+            setStatus({ kind: "loading" });
+            setReloadToken((token) => token + 1);
+          }}
+          className="mt-3 inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-zinc-800 bg-neutral-900 px-3.5 text-sm text-white transition-colors hover:bg-zinc-800"
+        >
+          <RefreshCw className="h-4 w-4" />
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <fieldset disabled={!canEdit || busy} className="space-y-2">
+        <legend className="sr-only">Where to send platform events for this Assistant</legend>
+
+        <label
+          className={cn(
+            "flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 transition-colors",
+            mode === "organization" ? "border-teal-500/40 bg-teal-500/5" : "border-zinc-800 hover:bg-zinc-800/40",
+            !canEdit && "cursor-not-allowed opacity-60",
+          )}
+        >
+          <input
+            type="radio"
+            name={`platform-webhook-${assistantId}`}
+            checked={mode === "organization"}
+            disabled={!canEdit || busy}
+            onChange={() => setMode("organization")}
+            aria-label="Use organization default"
+            className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-teal-500"
+          />
+          <span className="min-w-0">
+            <span className="block text-sm text-white">Use organization default</span>
+            <span className="block text-xs text-white/45">
+              Platform events for this Assistant go to your organization&apos;s Server URL.
+            </span>
+          </span>
+        </label>
+
+        <label
+          className={cn(
+            "flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 transition-colors",
+            mode === "assistant" ? "border-teal-500/40 bg-teal-500/5" : "border-zinc-800 hover:bg-zinc-800/40",
+            !canEdit && "cursor-not-allowed opacity-60",
+          )}
+        >
+          <input
+            type="radio"
+            name={`platform-webhook-${assistantId}`}
+            checked={mode === "assistant"}
+            disabled={!canEdit || busy}
+            onChange={() => setMode("assistant")}
+            aria-label="Send this Assistant's events somewhere else"
+            className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-teal-500"
+          />
+          <span className="min-w-0 flex-1">
+            <span className="block text-sm text-white">Send this Assistant&apos;s events somewhere else</span>
+            <span className="block text-xs text-white/45">
+              Only platform events about this Assistant are redirected.
+            </span>
+          </span>
+        </label>
+
+        {mode === "assistant" ? (
+          <input
+            type="url"
+            value={url}
+            disabled={!canEdit || busy}
+            onChange={(event) => setUrl(event.target.value)}
+            placeholder="https://hooks.example.com/assistant"
+            aria-label="Assistant platform webhook URL"
+            className="mt-1 w-full rounded-lg border border-zinc-800 bg-black/40 px-3 py-2.5 text-sm text-white outline-none placeholder:text-white/40 focus-visible:border-teal-500"
+          />
+        ) : null}
+      </fieldset>
+
+      {status.kind === "saveFailed" ? (
+        <p className="mt-3 text-sm text-rose-300" role="alert">
+          {status.conflict
+            ? "This Assistant changed somewhere else. Reload to see the current settings before saving."
+            : status.message}
+          {status.conflict ? (
+            <button
+              type="button"
+              onClick={() => {
+                setStatus({ kind: "loading" });
+                setReloadToken((token) => token + 1);
+              }}
+              className="ml-2 cursor-pointer underline"
+            >
+              Reload
+            </button>
+          ) : null}
+        </p>
+      ) : null}
+
+      {status.kind === "ready" && savedUrl ? (
+        <p className="mt-3 flex items-center gap-1.5 text-xs text-white/45" role="status">
+          <Check className="h-3.5 w-3.5 text-teal-400" />
+          Platform events for this Assistant currently go to <code className="text-white/60">{savedUrl}</code>
+        </p>
+      ) : null}
+
+      {canEdit ? (
+        <div className="mt-4 flex items-center justify-end gap-3">
+          <button
+            type="button"
+            disabled={!dirty || busy}
+            onClick={() => {
+              setUrl(savedUrl);
+              setMode(savedUrl ? "assistant" : "organization");
+            }}
+            className="h-9 cursor-pointer rounded-md px-4 text-sm text-white/80 transition-colors hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Reset
+          </button>
+          <button
+            type="button"
+            disabled={!dirty || busy}
+            onClick={() => void save()}
+            className="flex h-9 cursor-pointer items-center gap-2 rounded-md bg-teal-600 px-5 text-sm font-medium text-white transition-colors hover:bg-teal-500 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {status.kind === "saving" ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+            Save
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}

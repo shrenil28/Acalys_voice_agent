@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isPublicHttpsUrl } from "../../common/security/outbound-http.js";
 
 export const TranscriberConfigSchema = z.object({
   provider: z.enum(["deepgram", "assembly-ai", "whisper", "gladia", "speechmatics"]),
@@ -74,6 +75,20 @@ export const CreateAssistantSchema = z.object({
   tools: z.array(ToolConfigSchema).max(100).optional(),
   analysis: AnalysisConfigSchema.partial().optional(),
   advanced: AdvancedConfigSchema.partial().optional(),
+  /**
+   * Optional Assistant-level destination for Acalys PLATFORM webhook events. Empty string
+   * clears the override and inherits the organization default.
+   *
+   * Deliberately NOT `advanced.serverUrl`, which is the reserved Vapi runtime Server URL.
+   * Validated with the same public-HTTPS guard the organization destination uses, so an
+   * authenticated admin cannot store a loopback/private/credential-bearing destination.
+   */
+  platformWebhookUrl: z.union([
+    z.literal(""),
+    z.string().trim().min(1).max(2_048).refine(isPublicHttpsUrl, {
+      message: "platformWebhookUrl must be a public HTTPS URL without embedded credentials or a fragment.",
+    }),
+  ]).optional(),
   files: z.array(FileBindingSchema).max(500).optional(),
 }).strict();
 
@@ -87,6 +102,20 @@ export const PatchAssistantSchema = z.object({
   tools: z.array(ToolConfigSchema).max(100).optional(),
   analysis: AnalysisConfigSchema.partial().optional(),
   advanced: AdvancedConfigSchema.partial().optional(),
+  /**
+   * Optional Assistant-level destination for Acalys PLATFORM webhook events. Empty string
+   * clears the override and inherits the organization default.
+   *
+   * Deliberately NOT `advanced.serverUrl`, which is the reserved Vapi runtime Server URL.
+   * Validated with the same public-HTTPS guard the organization destination uses, so an
+   * authenticated admin cannot store a loopback/private/credential-bearing destination.
+   */
+  platformWebhookUrl: z.union([
+    z.literal(""),
+    z.string().trim().min(1).max(2_048).refine(isPublicHttpsUrl, {
+      message: "platformWebhookUrl must be a public HTTPS URL without embedded credentials or a fragment.",
+    }),
+  ]).optional(),
   files: z.array(FileBindingSchema).max(500).optional(),
 }).strict().refine((value) => Object.keys(value).length > 0, { message: "At least one field must be provided." });
 

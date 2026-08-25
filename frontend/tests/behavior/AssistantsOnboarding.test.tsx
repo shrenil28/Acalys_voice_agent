@@ -1,5 +1,49 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+
+/**
+ * Assistants are persisted server-side, so the store talks to the API rather than inventing
+ * local identities. This fake stands in for that persistence while keeping the store's
+ * selection/hydration behaviour under test.
+ */
+const server = vi.hoisted(() => {
+  const assistants: Array<Record<string, unknown>> = [];
+  return {
+    assistants,
+    listAssistants: vi.fn(async () => assistants.map((item) => ({ ...item }))),
+    createAssistant: vi.fn(async ({ name }: { name?: string } = {}) => {
+      const created = {
+        id: `asst_server_${assistants.length + 1}`,
+        name: name ?? "New Assistant",
+        version: "v1",
+        orgId: "org_1",
+        folderId: null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        platformWebhookUrl: "",
+        files: [],
+      };
+      assistants.unshift(created);
+      return { ...created };
+    }),
+    deleteAssistant: vi.fn(async (id: string) => {
+      const index = assistants.findIndex((item) => item.id === id);
+      if (index >= 0) assistants.splice(index, 1);
+    }),
+    reset: () => { assistants.length = 0; },
+  };
+});
+
+vi.mock("@/lib/api/assistants", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/api/assistants")>("@/lib/api/assistants");
+  return {
+    ...actual,
+    listAssistants: server.listAssistants,
+    createAssistant: server.createAssistant,
+    deleteAssistant: server.deleteAssistant,
+  };
+});
+
 import { AssistantsEmptyState } from "@/features/assistants/AssistantsEmptyState";
 import { useAssistants } from "@/features/assistants/use-assistants";
 
@@ -29,6 +73,7 @@ function StoreHarness() {
 
 beforeEach(() => {
   window.localStorage.clear();
+  server.reset();
 });
 
 describe("Assistant first-run onboarding", () => {

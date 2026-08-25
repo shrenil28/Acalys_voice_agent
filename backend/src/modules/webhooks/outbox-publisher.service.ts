@@ -4,12 +4,13 @@ import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { databaseAuthorityNow } from "../../common/db/authority-time.js";
 import { Database } from "../../common/db/database.js";
-import { organizations, outboxEvents, webhookDeliveries, webhookReplayRequests } from "../../common/db/schema.js";
+import { assistants, organizations, outboxEvents, webhookDeliveries, webhookReplayRequests } from "../../common/db/schema.js";
 import { newId } from "../../common/security/ids.js";
 import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js";
 import { WEBHOOK_SENDER, type WebhookDeliveryResult, type WebhookSender } from "./webhook-sender.js";
 import { organizationSigningSecretAad } from "./webhook-signing.js";
 import { webhookUrlDescriptor } from "./webhook-url.js";
+import { resolveDestinationForEvent } from "./webhook-destination-resolver.js";
 import {
   WEBHOOK_SKIP_REASONS,
   decideWebhookDelivery,
@@ -47,6 +48,17 @@ export function defaultPublisherConfig(): PublisherConfig {
 }
 
 type OutboxRow = typeof outboxEvents.$inferSelect;
+
+/** Which configuration layer supplied a delivery's destination, recorded for operators. */
+type DestinationProvenance = { source: "assistant" | "organization"; resourceId: string };
+
+function destinationColumns(provenance?: DestinationProvenance) {
+  // Records the layer and its resource id only. The URL itself is never stored a second
+  // time -- the delivery row already keeps a sanitized origin+path descriptor.
+  return provenance
+    ? { destinationSource: provenance.source, destinationResourceId: provenance.resourceId }
+    : {};
+}
 type DeliveryOutcome = "delivered" | "retried" | "dead_lettered" | "skipped" | "stale";
 
 @Injectable()
@@ -115,21 +127,31 @@ export class OutboxPublisherService implements OnModuleDestroy {
       const outcome = await this.deliverOne(row).catch(async (error): Promise<DeliveryOutcome> => {
         const reason = `internal webhook delivery failure (${error instanceof Error ? error.name : typeof error})`;
         const [org] = await this.database.db.select({
-          defaultServerUrl: organizations.defaultServerUrl,
           webhookSubscribedEventTypes: organizations.webhookSubscribedEventTypes,
         }).from(organizations).where(eq(organizations.id, row.orgId)).limit(1);
         if (!org) return "stale";
-        // Re-decide through the same evaluator rather than looking at the destination alone.
-        // Recording an undeliverable event as a failed request would both misreport an HTTP
-        // attempt that never happened and schedule retries for something that must never ship.
+        // Re-decide through the same resolver and evaluator rather than looking at the
+        // organization destination alone. Recording an undeliverable event as a failed
+        // request would both misreport an HTTP attempt that never happened and schedule
+        // retries for something that must never ship.
+        const destination = await resolveDestinationForEvent(this.database.db, {
+          orgId: row.orgId,
+          eventType: row.eventType,
+          routingAssistantId: row.routingAssistantId,
+        });
         const decision = decideWebhookDelivery({
           eventType: row.eventType,
-          destinationUrl: org.defaultServerUrl,
+          destinationUrl: destination.kind === "resolved" ? destination.url : null,
           subscribedEventTypes: sanitizeStoredSubscriptions(org.webhookSubscribedEventTypes),
         });
         if (decision.action === "defer") return this.finalizeFailure(row, undefined, true, decision.detail, decision.reason);
         if (decision.action === "skip") return this.finalizeSkipped(row, decision.reason, decision.detail);
-        return this.finalizeFailure(row, org.defaultServerUrl, true, reason);
+        if (destination.kind !== "resolved") {
+          return this.finalizeSkipped(row, WEBHOOK_SKIP_REASONS.noDestination, webhookSkipDetail(WEBHOOK_SKIP_REASONS.noDestination));
+        }
+        return this.finalizeFailure(row, destination.url, true, reason, undefined, {
+          source: destination.source, resourceId: destination.sourceResourceId,
+        });
       });
       if (outcome === "delivered") delivered += 1;
       else if (outcome === "retried") retried += 1;
@@ -146,9 +168,11 @@ export class OutboxPublisherService implements OnModuleDestroy {
     return this.database.db.transaction(async (tx) => {
       const candidates = await tx.execute(sql`
         SELECT o.id, o.org_id, o.event_type, o.attempts, o.claim_generation,
-               org.default_server_url
+               COALESCE(NULLIF(a.platform_webhook_url, ''), org.default_server_url) AS default_server_url
         FROM outbox_events o
         LEFT JOIN organizations org ON org.id = o.org_id
+        LEFT JOIN assistants a
+          ON a.id = o.routing_assistant_id AND a.deleted_at IS NULL
         WHERE o.state = 'pending' AND o.attempts >= ${this.config.maxAttempts}
         ORDER BY o.available_at ASC, o.id ASC
         LIMIT ${this.config.batchSize}
@@ -248,9 +272,11 @@ export class OutboxPublisherService implements OnModuleDestroy {
     await this.database.db.transaction(async (tx) => {
       const candidates = await tx.execute(sql`
         SELECT o.id, o.org_id, o.event_type, o.attempts, o.claim_generation,
-               org.default_server_url
+               COALESCE(NULLIF(a.platform_webhook_url, ''), org.default_server_url) AS default_server_url
         FROM outbox_events o
         LEFT JOIN organizations org ON org.id = o.org_id
+        LEFT JOIN assistants a
+          ON a.id = o.routing_assistant_id AND a.deleted_at IS NULL
         WHERE o.state = 'processing' AND o.lease_expires_at <= clock_timestamp()
         ORDER BY o.lease_expires_at ASC, o.id ASC
         LIMIT ${this.config.batchSize}
@@ -412,6 +438,7 @@ export class OutboxPublisherService implements OnModuleDestroy {
       workerId: row.worker_id as string | null,
       leaseExpiresAt: row.lease_expires_at ? new Date(row.lease_expires_at as string) : null,
       createdAt: new Date(row.created_at as string),
+      routingAssistantId: (row.routing_assistant_id as string | null) ?? null,
       replayOfEventId: (row.replay_of_event_id as string | null) ?? null,
       replayRequestId: (row.replay_request_id as string | null) ?? null,
     };
@@ -447,12 +474,22 @@ export class OutboxPublisherService implements OnModuleDestroy {
     const [org] = await this.database.db.select().from(organizations).where(eq(organizations.id, row.orgId)).limit(1);
     if (!org) return "stale";
 
-    // The subscription policy read here is authoritative for THIS attempt. It is sampled
-    // before any network call and no transaction is held across the HTTP request, so a
-    // concurrent settings change simply applies from the next attempt onward.
+    // Destination and subscription are both resolved from CURRENT configuration at the point
+    // this attempt is prepared, before any network call and without holding a transaction
+    // across it. A concurrent Assistant/organization change therefore applies from the next
+    // attempt onward rather than mid-flight.
+    const destination = await resolveDestinationForEvent(this.database.db, {
+      orgId: row.orgId,
+      eventType: row.eventType,
+      routingAssistantId: row.routingAssistantId,
+    });
+    const destinationUrl = destination.kind === "resolved" ? destination.url : null;
+
+    // The destination layer never bypasses visibility or subscription filtering: an
+    // Assistant override changes WHERE a deliverable event goes, never WHETHER it goes.
     const decision = decideWebhookDelivery({
       eventType: row.eventType,
-      destinationUrl: org.defaultServerUrl,
+      destinationUrl,
       subscribedEventTypes: sanitizeStoredSubscriptions(org.webhookSubscribedEventTypes),
     });
     if (decision.action === "defer") {
@@ -464,6 +501,7 @@ export class OutboxPublisherService implements OnModuleDestroy {
     if (decision.action === "skip") {
       return this.finalizeSkipped(row, decision.reason, decision.detail);
     }
+    if (destination.kind !== "resolved") return this.finalizeSkipped(row, WEBHOOK_SKIP_REASONS.noDestination, webhookSkipDetail(WEBHOOK_SKIP_REASONS.noDestination));
 
     const secret = await this.getOrCreateSigningSecret(org.id);
     const authorityNow = await this.renewForDelivery(row);
@@ -488,7 +526,7 @@ export class OutboxPublisherService implements OnModuleDestroy {
     let result: WebhookDeliveryResult;
     try {
       result = await this.sender.send({
-        url: org.defaultServerUrl,
+        url: destination.url,
         body,
         headers: {
           "content-type": "application/json",
@@ -506,16 +544,19 @@ export class OutboxPublisherService implements OnModuleDestroy {
       // retryable/ambiguous without persisting the raw exception text.
       return this.finalizeFailure(
         row,
-        org.defaultServerUrl,
+        destination.url,
         true,
         `webhook transport returned no definitive result (${error instanceof Error ? error.name : typeof error})`,
+        undefined,
+        { source: destination.source, resourceId: destination.sourceResourceId },
       );
     }
 
+    const provenance = { source: destination.source, resourceId: destination.sourceResourceId };
     if (result.outcome === "delivered") {
-      return this.finalizeDelivered(row, org.defaultServerUrl, result.statusCode);
+      return this.finalizeDelivered(row, destination.url, result.statusCode, provenance);
     }
-    return this.finalizeFailure(row, org.defaultServerUrl, result.retryable, result.reason);
+    return this.finalizeFailure(row, destination.url, result.retryable, result.reason, undefined, provenance);
   }
 
   /**
@@ -593,7 +634,12 @@ export class OutboxPublisherService implements OnModuleDestroy {
     });
   }
 
-  private async finalizeDelivered(row: OutboxRow, url: string, statusCode: number): Promise<DeliveryOutcome> {
+  private async finalizeDelivered(
+    row: OutboxRow,
+    url: string,
+    statusCode: number,
+    provenance?: DestinationProvenance,
+  ): Promise<DeliveryOutcome> {
     return this.database.db.transaction(async (tx) => {
       const authorityNow = await databaseAuthorityNow(tx);
       const [updated] = await tx.update(outboxEvents).set({
@@ -608,6 +654,7 @@ export class OutboxPublisherService implements OnModuleDestroy {
       await tx.insert(webhookDeliveries).values({
         id: newId("webhookDelivery"), orgId: row.orgId, outboxEventId: row.id, eventType: row.eventType,
         url: webhookUrlDescriptor(url), attempt: row.attempts, outcome: "delivered", statusCode,
+        ...destinationColumns(provenance),
       });
       await this.settleReplayRequestTx(tx, row, "succeeded", "delivered", `endpoint responded ${statusCode}`, authorityNow);
       return "delivered";
@@ -627,6 +674,7 @@ export class OutboxPublisherService implements OnModuleDestroy {
     retryable: boolean,
     rawReason: unknown,
     nonAttemptReasonCode: WebhookSkipReason = WEBHOOK_SKIP_REASONS.noDestination,
+    provenance?: DestinationProvenance,
   ): Promise<DeliveryOutcome> {
     const reason = sanitizeFailureReason(rawReason);
     return this.database.db.transaction(async (tx) => {
@@ -654,6 +702,7 @@ export class OutboxPublisherService implements OnModuleDestroy {
         retryable: url ? retryable : null,
         reasonCode: url ? null : nonAttemptReasonCode,
         reason,
+        ...destinationColumns(provenance),
       });
       // Only a terminal outcome settles the replay: a retryable attempt leaves the request
       // in flight so the operator sees it is still being worked, not that it failed.

@@ -87,5 +87,10 @@ export type AcalysAssistant = {
   tools: ToolConfig[];
   analysis: AnalysisConfig;
   advanced: AdvancedConfig;
+  /**
+   * Assistant-level destination for Acalys PLATFORM webhook events; empty inherits the
+   * organization default. Distinct from advanced.serverUrl, the Vapi runtime Server URL.
+   */
+  platformWebhookUrl: string;
   files: { id: string; name: string; size: string }[];
 };

@@ -23,7 +23,7 @@ import type { PublicAssistantToolRefInput } from "./public-assistant.schemas.js"
 import type { PublicAssistantToolRef } from "./public-assistant.types.js";
 import type { AssistantToolBindingEntity } from "./assistant-tool-binding.types.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
-import type { PlatformEventType } from "../../common/events/event-catalog.js";
+import type { AssistantScopedEventType } from "../../common/events/event-catalog.js";
 
 type WriteContext = { principal: Principal; requestId?: string };
 type AssistantRow = typeof assistants.$inferSelect;
@@ -442,7 +442,7 @@ export class AssistantToolBindingService {
     tx: any,
     context: WriteContext,
     orgId: string,
-    action: PlatformEventType,
+    action: AssistantScopedEventType,
     assistantId: string,
     metadata: Record<string, unknown>,
   ) {
@@ -462,6 +462,7 @@ export class AssistantToolBindingService {
       orgId,
       type: action,
       aggregateId: assistantId,
+      routingAssistantId: assistantId,
       payload: { assistantId, ...metadata },
     });
   }

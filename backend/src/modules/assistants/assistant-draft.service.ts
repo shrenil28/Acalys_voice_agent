@@ -263,6 +263,7 @@ export class AssistantDraftService {
         orgId,
         type: "assistant.draft.created",
         aggregateId: assistantId,
+        routingAssistantId: assistantId,
         payload: { assistantId, ...eventMetadata },
       });
 

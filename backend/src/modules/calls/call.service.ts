@@ -174,6 +174,9 @@ export class CallService {
           orgId,
           type: input.schedulePlan ? ("call.scheduled" as const) : ("call.queued" as const),
           aggregateId: callId,
+          // A Call runs a specific Assistant, so that Assistant owns the routing decision.
+          // Taken from the resolved target, never from the payload.
+          routingAssistantId: assistantId,
           payload: {
             callId,
             targetKind: target.targetKind,
@@ -326,6 +329,8 @@ export class CallService {
       orgId,
       type: "call.status.updated",
       aggregateId: id,
+      // The locked Call row is the authority for which Assistant this Call belongs to.
+      routingAssistantId: row.assistantId,
       payload: { callId: id, fromStatus: row.status, toStatus },
       createdAt: now,
     });

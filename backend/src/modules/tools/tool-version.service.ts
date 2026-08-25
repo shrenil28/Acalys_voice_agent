@@ -39,7 +39,7 @@ import {
 } from "./tool-version.schemas.js";
 import type { ToolRuntimeVersion, ToolVersionDetail, ToolVersionSummary } from "./tool-version.types.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
-import type { PlatformEventType } from "../../common/events/event-catalog.js";
+import type { OrganizationScopedEventType } from "../../common/events/event-catalog.js";
 
 type WriteContext = { principal: Principal; requestId?: string };
 type ToolRow = typeof tools.$inferSelect;
@@ -947,7 +947,7 @@ export class ToolVersionService {
     tx: any,
     context: WriteContext,
     orgId: string,
-    eventType: PlatformEventType,
+    eventType: OrganizationScopedEventType,
     toolId: string,
     metadata: Record<string, unknown>,
   ): Promise<void> {

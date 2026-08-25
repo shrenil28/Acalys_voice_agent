@@ -38,7 +38,7 @@ import { AssistantToolBindingService } from "./assistant-tool-binding.service.js
 import { assistantDraftSecretAad, assistantSecretAad } from "./assistant-secret-aad.js";
 import { assistantVersionSnapshotHash, verifyAssistantVersionSnapshot } from "./assistant-version-integrity.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
-import type { PlatformEventType } from "../../common/events/event-catalog.js";
+import type { AssistantScopedEventType } from "../../common/events/event-catalog.js";
 
 type WriteContext = {
   principal: Principal;
@@ -1292,7 +1292,7 @@ export class AssistantVersionService {
     tx: any,
     context: WriteContext,
     orgId: string,
-    eventType: PlatformEventType,
+    eventType: AssistantScopedEventType,
     assistantId: string,
     metadata: Record<string, unknown>,
   ): Promise<void> {
@@ -1312,6 +1312,8 @@ export class AssistantVersionService {
       orgId,
       type: eventType,
       aggregateId: assistantId,
+      // The Assistant this event is about IS its authoritative routing identity.
+      routingAssistantId: assistantId,
       payload: { id: assistantId, ...metadata },
     });
   }

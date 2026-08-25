@@ -19,7 +19,7 @@ import { newId } from "../../common/security/ids.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
 import { CallService } from "./call.service.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
-import type { PlatformEventType } from "../../common/events/event-catalog.js";
+import type { OrganizationScopedEventType } from "../../common/events/event-catalog.js";
 
 const DEFAULT_LEASE_MS = 30_000;
 const MAX_LEASE_EXTENSION_MS = 5 * 60_000;
@@ -1044,7 +1044,7 @@ export class CallDispatcherService {
       .where(and(eq(callConcurrencyLeases.id, lease.id), isNull(callConcurrencyLeases.releasedAt)));
   }
 
-  private async appendDispatchEventTx(tx: any, orgId: string, eventType: PlatformEventType, callId: string, payload: Record<string, unknown>, now: Date): Promise<void> {
+  private async appendDispatchEventTx(tx: any, orgId: string, eventType: OrganizationScopedEventType, callId: string, payload: Record<string, unknown>, now: Date): Promise<void> {
     // Deliberately only identifiers/numbers/safe failure codes. Lease tokens and failure messages
     // are never copied into the outbox.
     await emitPlatformEvent(tx, { orgId, type: eventType, aggregateId: callId, payload: { callId, ...payload }, createdAt: now });

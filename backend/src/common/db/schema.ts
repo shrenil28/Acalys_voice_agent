@@ -409,6 +409,12 @@ export const assistants = pgTable(
     voice: jsonb("voice").$type<VoiceConfig>().notNull(),
     analysis: jsonb("analysis").$type<AnalysisConfig>().notNull(),
     advanced: jsonb("advanced").$type<AdvancedConfigStored>().notNull(),
+    /**
+     * Optional Assistant-level destination for PLATFORM webhook events. Empty means inherit
+     * the organization default. Deliberately separate from `advanced.serverUrl`, which is
+     * the reserved Vapi runtime Server URL and is versioned into immutable snapshots.
+     */
+    platformWebhookUrl: text("platform_webhook_url").notNull().default(""),
     publishedVersionId: text("published_version_id"),
     publishedAt: timestamp("published_at", { withTimezone: true, mode: "date" }),
     deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
@@ -888,6 +894,8 @@ export const outboxEvents = pgTable(
     availableAt: timestamp("available_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
     publishedAt: timestamp("published_at", { withTimezone: true, mode: "date" }),
     lastError: text("last_error"),
+    /** Authoritative Assistant routing identity. No FK: history survives Assistant deletion. */
+    routingAssistantId: text("routing_assistant_id"),
     // Set together on a replay EXECUTION row: the original event being replayed and the
     // request that authorized it. Both null on an original event. See migration 0028.
     replayOfEventId: text("replay_of_event_id"),
@@ -923,6 +931,9 @@ export const webhookDeliveries = pgTable(
     retryable: boolean("retryable"),
     // Stable machine-readable outcome code; `reason` carries the human-readable detail.
     reasonCode: text("reason_code"),
+    /** Which configuration layer supplied this attempt's destination. */
+    destinationSource: text("destination_source"),
+    destinationResourceId: text("destination_resource_id"),
     reason: text("reason"),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
   },

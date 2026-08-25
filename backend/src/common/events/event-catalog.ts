@@ -33,6 +33,25 @@ export type EventDomain =
 
 export type EventVisibility = "customer" | "internal";
 
+/**
+ * Which configuration layer may own this event's webhook destination.
+ *
+ * Declared per event rather than inferred from the type string: a prefix test like
+ * `type.startsWith("assistant.")` would silently mis-route the moment a new naming shape
+ * appears, and would say nothing about Call events that are Assistant-scoped despite not
+ * being named that way.
+ *
+ * "assistant" additionally makes authoritative Assistant routing context REQUIRED at
+ * emission (see the emitter), so routing can never be derived from payload contents.
+ */
+export type EventRoutingScope = "organization" | "assistant";
+
+/**
+ * Note on `call.dispatch.*`: those are internal dispatcher infrastructure and are never
+ * delivered, so they declare "organization" rather than threading an Assistant routing
+ * identity through the dispatcher for a destination that is never resolved.
+ */
+
 export type PlatformEventDefinition = {
   /** Stable wire identifier. Public contract when `webhookDeliverable` is true. */
   readonly type: string;
@@ -44,6 +63,11 @@ export type PlatformEventDefinition = {
   readonly description: string;
   /** Who this event is for. Explicit; never inferred from the name. */
   readonly visibility: EventVisibility;
+  /**
+   * Required on every entry, so an externally deliverable event can never have an
+   * undefined routing policy. Internal events still declare one for completeness.
+   */
+  readonly routingScope: EventRoutingScope;
   /**
    * Whether organizations may subscribe to this event and receive it over a webhook.
    * Must be false whenever `visibility` is "internal" (asserted by the catalog tests).
@@ -73,6 +97,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant_folder",
     label: "Folder created",
     description: "An Assistant folder was created.",
+    routingScope: "organization",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -82,6 +107,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant_folder",
     label: "Folder renamed",
     description: "An Assistant folder was renamed.",
+    routingScope: "organization",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -91,6 +117,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant_folder",
     label: "Folder deleted",
     description: "An Assistant folder was deleted. Assistants inside it are moved out, not deleted.",
+    routingScope: "organization",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -100,6 +127,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant_folder",
     label: "Folder reordered",
     description: "Dashboard display ordering changed. Presentation-only, so not delivered externally.",
+    routingScope: "organization",
     visibility: "internal",
     webhookDeliverable: false,
   },
@@ -111,6 +139,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant",
     label: "Assistant created",
     description: "A new Assistant was created.",
+    routingScope: "assistant",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -120,6 +149,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant",
     label: "Assistant updated",
     description: "An Assistant's configuration changed.",
+    routingScope: "assistant",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -129,6 +159,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant",
     label: "Assistant deleted",
     description: "An Assistant was soft-deleted.",
+    routingScope: "assistant",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -138,6 +169,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant",
     label: "Assistant moved",
     description: "An Assistant moved between folders or changed position.",
+    routingScope: "assistant",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -147,6 +179,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant",
     label: "Assistant secret cleared",
     description: "An Assistant's stored operational secret was cleared. Never carries secret material.",
+    routingScope: "assistant",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -156,6 +189,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant",
     label: "Assistant tool bindings updated",
     description: "The Tools bound to an Assistant, or their version pinning, changed.",
+    routingScope: "assistant",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -165,6 +199,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant",
     label: "Assistant version created",
     description: "An immutable Assistant version was created.",
+    routingScope: "assistant",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -174,6 +209,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant",
     label: "Assistant version published",
     description: "An Assistant version became the published version used at runtime.",
+    routingScope: "assistant",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -183,6 +219,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant",
     label: "Assistant version restored",
     description: "A historical Assistant version was restored.",
+    routingScope: "assistant",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -192,6 +229,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant",
     label: "Assistant version metadata updated",
     description: "An Assistant version's label or notes changed. The snapshot itself stays immutable.",
+    routingScope: "assistant",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -201,6 +239,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant",
     label: "Assistant draft created",
     description: "Per-user private draft state. Not delivered externally.",
+    routingScope: "assistant",
     visibility: "internal",
     webhookDeliverable: false,
   },
@@ -210,6 +249,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant",
     label: "Assistant draft updated",
     description: "Per-user private draft state. Not delivered externally.",
+    routingScope: "assistant",
     visibility: "internal",
     webhookDeliverable: false,
   },
@@ -219,6 +259,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant",
     label: "Assistant draft discarded",
     description: "Per-user private draft state. Not delivered externally.",
+    routingScope: "assistant",
     visibility: "internal",
     webhookDeliverable: false,
   },
@@ -228,6 +269,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "assistant",
     label: "Assistant draft secret cleared",
     description: "Per-user private draft state. Not delivered externally.",
+    routingScope: "assistant",
     visibility: "internal",
     webhookDeliverable: false,
   },
@@ -239,6 +281,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "tool",
     label: "Tool created",
     description: "A new reusable Tool was created.",
+    routingScope: "organization",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -248,6 +291,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "tool",
     label: "Tool updated",
     description: "A Tool's configuration changed.",
+    routingScope: "organization",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -257,6 +301,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "tool",
     label: "Tool deleted",
     description: "A Tool was soft-deleted.",
+    routingScope: "organization",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -266,6 +311,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "tool",
     label: "Tool version published",
     description: "A Tool version became the published version used by Latest bindings.",
+    routingScope: "organization",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -275,6 +321,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "tool",
     label: "Tool version metadata updated",
     description: "A Tool version's label or notes changed. The snapshot itself stays immutable.",
+    routingScope: "organization",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -284,6 +331,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "tool",
     label: "Tool version restored to draft",
     description: "A historical Tool version was restored into a working draft.",
+    routingScope: "organization",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -293,6 +341,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "tool",
     label: "Tool draft updated",
     description: "Per-user private draft state. Not delivered externally.",
+    routingScope: "organization",
     visibility: "internal",
     webhookDeliverable: false,
   },
@@ -304,6 +353,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "credential",
     label: "Credential created",
     description: "An organization credential was created. Never carries secret material.",
+    routingScope: "organization",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -313,6 +363,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "credential",
     label: "Credential deleted",
     description: "An organization credential was deleted.",
+    routingScope: "organization",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -324,6 +375,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "call",
     label: "Call queued",
     description: "A Call was accepted and queued for dispatch.",
+    routingScope: "assistant",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -333,6 +385,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "call",
     label: "Call scheduled",
     description: "A Call was accepted with a future schedule window.",
+    routingScope: "assistant",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -342,6 +395,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "call",
     label: "Call status updated",
     description: "A Call moved between lifecycle states. This is the authoritative customer-facing Call signal.",
+    routingScope: "assistant",
     visibility: "customer",
     webhookDeliverable: true,
   },
@@ -353,6 +407,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "call",
     label: "Dispatch lease acquired",
     description: "Internal dispatcher ownership mechanics.",
+    routingScope: "organization",
     visibility: "internal",
     webhookDeliverable: false,
   },
@@ -362,6 +417,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "call",
     label: "Dispatch acknowledged",
     description: "Internal dispatch boundary between Acalys and a transport provider.",
+    routingScope: "organization",
     visibility: "internal",
     webhookDeliverable: false,
   },
@@ -372,6 +428,7 @@ export const PLATFORM_EVENTS = [
     label: "Dispatch work completed",
     description:
       "Internal: the dispatcher finished its orchestration work. This is NOT 'the voice Call completed' -- customers observe that through call.status.updated.",
+    routingScope: "organization",
     visibility: "internal",
     webhookDeliverable: false,
   },
@@ -381,6 +438,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "call",
     label: "Dispatch retry scheduled",
     description: "Internal dispatcher retry/backoff mechanics.",
+    routingScope: "organization",
     visibility: "internal",
     webhookDeliverable: false,
   },
@@ -391,6 +449,7 @@ export const PLATFORM_EVENTS = [
     label: "Dispatch dead-lettered",
     description:
       "Internal: the dispatcher exhausted its attempt budget. The customer-facing consequence surfaces as a terminal call.status.updated.",
+    routingScope: "organization",
     visibility: "internal",
     webhookDeliverable: false,
   },
@@ -400,6 +459,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "call",
     label: "Dispatch lease expired",
     description: "Internal dispatcher crash-recovery mechanics.",
+    routingScope: "organization",
     visibility: "internal",
     webhookDeliverable: false,
   },
@@ -409,6 +469,7 @@ export const PLATFORM_EVENTS = [
     aggregateType: "call",
     label: "Dispatch cancelled",
     description: "Internal dispatcher cancellation mechanics.",
+    routingScope: "organization",
     visibility: "internal",
     webhookDeliverable: false,
   },
@@ -460,4 +521,31 @@ export function compareCanonicalEventOrder(a: string, b: string): number {
   const right = CANONICAL_ORDER.get(b);
   if (left === undefined || right === undefined) return a.localeCompare(b);
   return left - right;
+}
+
+/** Event types whose destination may be owned by an Assistant-level override. */
+export type AssistantScopedEventType = Extract<
+  (typeof PLATFORM_EVENTS)[number],
+  { routingScope: "assistant" }
+>["type"];
+
+/** Event types that always route at the organization layer. */
+export type OrganizationScopedEventType = Extract<
+  (typeof PLATFORM_EVENTS)[number],
+  { routingScope: "organization" }
+>["type"];
+
+export function eventRoutingScope(type: string): EventRoutingScope | undefined {
+  return BY_TYPE.get(type)?.routingScope;
+}
+
+/**
+ * Whether this event may consult an Assistant-level destination override.
+ *
+ * Takes `string` because the publisher reads the type back from a historical row. An
+ * unrecognized type is not Assistant-scoped, so routing falls back to the organization
+ * rather than guessing.
+ */
+export function isAssistantScopedEvent(type: string): boolean {
+  return BY_TYPE.get(type)?.routingScope === "assistant";
 }

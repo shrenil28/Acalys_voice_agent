@@ -8,8 +8,13 @@ FRONTEND_LOG="${ACALYS_E2E_FRONTEND_LOG:-/tmp/acalys-e2e-frontend.log}"
 TLS_LOG="${ACALYS_E2E_TLS_LOG:-/tmp/acalys-e2e-tls.log}"
 TLS_KEY="${ACALYS_E2E_TLS_KEY:-/tmp/acalys-e2e.key}"
 TLS_CERT="${ACALYS_E2E_TLS_CERT:-/tmp/acalys-e2e.crt}"
-BACKEND_URL="${ACALYS_E2E_BACKEND_URL:-http://127.0.0.1:4100}"
-FRONTEND_URL="${PLAYWRIGHT_BASE_URL:-https://localhost:3443}"
+# Ports are overridable so this harness can run alongside a developer's dev servers
+# instead of silently binding the same ports and testing the wrong stack.
+BACKEND_PORT="${ACALYS_E2E_BACKEND_PORT:-4100}"
+NEXT_PORT="${ACALYS_E2E_NEXT_PORT:-3000}"
+TLS_PORT="${ACALYS_E2E_TLS_PORT:-3443}"
+BACKEND_URL="${ACALYS_E2E_BACKEND_URL:-http://127.0.0.1:${BACKEND_PORT}}"
+FRONTEND_URL="${PLAYWRIGHT_BASE_URL:-https://localhost:${TLS_PORT}}"
 
 : "${DATABASE_URL:?DATABASE_URL is required}"
 : "${REDIS_URL:?REDIS_URL is required}"
@@ -21,8 +26,8 @@ SHARED_SECRET="$DASHBOARD_GATEWAY_SHARED_SECRET"
 
 export NODE_ENV=production
 export HOST=127.0.0.1
-export PORT=4100
-export DASHBOARD_ORIGIN="${DASHBOARD_ORIGIN:-https://localhost:3443}"
+export PORT="$BACKEND_PORT"
+export DASHBOARD_ORIGIN="${DASHBOARD_ORIGIN:-$FRONTEND_URL}"
 export DASHBOARD_GATEWAY_SHARED_SECRET="$SHARED_SECRET"
 export AUTH_LOGIN_THROTTLE_KEY_SECRET
 # The browser acceptance suite intentionally creates more than ten independent accounts through
@@ -36,7 +41,7 @@ export ACALYS_E2E_BACKEND_URL="$BACKEND_URL"
 export ACALYS_E2E_BACKEND_DIR="$ROOT/backend"
 export ACALYS_E2E_BACKEND_PID_FILE="$BACKEND_PID_FILE"
 export ACALYS_E2E_BACKEND_LOG="$BACKEND_LOG"
-export ACALYS_DASHBOARD_INTERNAL_URL="${ACALYS_DASHBOARD_INTERNAL_URL:-http://127.0.0.1:4100}"
+export ACALYS_DASHBOARD_INTERNAL_URL="${ACALYS_DASHBOARD_INTERNAL_URL:-http://127.0.0.1:${BACKEND_PORT}}"
 export ACALYS_DASHBOARD_PUBLIC_ORIGIN="${ACALYS_DASHBOARD_PUBLIC_ORIGIN:-$FRONTEND_URL}"
 export ACALYS_DASHBOARD_GATEWAY_SHARED_SECRET="$SHARED_SECRET"
 export ACALYS_TRUSTED_CLIENT_IP_SOURCE_HEADER=x-forwarded-for
@@ -109,11 +114,11 @@ printf '%s' "$backend_pid" >"$BACKEND_PID_FILE"
 
 (
   cd "$ROOT/frontend"
-  exec ./node_modules/.bin/next start -H 127.0.0.1 -p 3000
+  exec ./node_modules/.bin/next start -H 127.0.0.1 -p "$NEXT_PORT"
 ) >>"$FRONTEND_LOG" 2>&1 &
 frontend_pid=$!
 
-ACALYS_TLS_KEY="$TLS_KEY" ACALYS_TLS_CERT="$TLS_CERT" node "$ROOT/scripts/https-proxy.mjs" >>"$TLS_LOG" 2>&1 &
+ACALYS_TLS_KEY="$TLS_KEY" ACALYS_TLS_CERT="$TLS_CERT" ACALYS_TLS_PROXY_PORT="$TLS_PORT" ACALYS_TLS_UPSTREAM_PORT="$NEXT_PORT" node "$ROOT/scripts/https-proxy.mjs" >>"$TLS_LOG" 2>&1 &
 tls_pid=$!
 
 wait_http "$BACKEND_URL/livez" "Backend liveness"

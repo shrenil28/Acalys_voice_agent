@@ -417,4 +417,22 @@ describe("phase-one OpenAPI contract", () => {
     expect(one.parameters?.[0]?.name).toBe("replayId");
     expect(one.responses?.["404"]).toBeDefined();
   });
+
+  it("documents the Assistant platform webhook override as distinct from the Vapi runtime Server URL", () => {
+    const schemas = PHASE1_OPENAPI.components?.schemas as any;
+    for (const name of ["CreateAssistantRequest", "PatchAssistantRequest", "PublicCreateAssistantRequest", "PublicPatchAssistantRequest"]) {
+      const field = schemas[name].properties.platformWebhookUrl;
+      expect(field, `${name} must document platformWebhookUrl`).toBeDefined();
+      expect(field.maxLength).toBe(2048);
+      // The whole point of the separate field: it must never be confused with the reserved
+      // Vapi runtime Server URL, and it must not be described as versioned/drafted config.
+      expect(field.description).toMatch(/advanced\.serverUrl/);
+      expect(field.description).toMatch(/not drafted or versioned|not versioned/i);
+      expect(field.description).toMatch(/organization default/i);
+    }
+
+    // advanced.serverUrl stays untouched and separate.
+    expect(schemas.AdvancedConfigPatch.properties.serverUrl).toBeDefined();
+    expect(schemas.AdvancedConfigPatch.properties.platformWebhookUrl).toBeUndefined();
+  });
 });

@@ -14,18 +14,19 @@ The existing Acalys frontend is a product/UI specification and its visual identi
 - Last accepted checkpoint: **Current-scope production hardening** (auth/API-keys/idempotency/outbox-webhooks/durable-jobs DB-owned invariants + SSRF/redaction/info-disclosure fixes) at `41fd76e25b36efc96eb5bc750c00e66a7f3ffc92`
 - Canonical acceptance: GitHub Actions run `32775337320` passed every job (`backend`, `frontend`, `playwright-e2e`, `production-boot-gateway-smoke`, `repository-hygiene`, `containers`) on that exact `main` SHA
 - This checkpoint also retroactively closes canonical CI acceptance for Phase 1B.2.2A/1B.2.2B and Phase 2 (outbox publisher, durable job engine, webhook settings+delivery-log), which were carried as "locally complete, canonical CI pending" through several prior entries — all of that code rode along unchanged to this green run.
-- Current micro-slice: **none in progress** — Phase 2C.2 (webhook delivery replay) is canonically accepted at `cc704523a3cc492be1f8ef72a089d58dcf5fcb90` via GitHub Actions run `32788298102` (every job green, first attempt). Next slice not yet started.
+- Current micro-slice: **Phase 2C.3A — Assistant webhook destination override + routing resolver foundation** (locally complete, canonical CI pending). Phase 2C.2 was canonically accepted at `cc704523a3cc492be1f8ef72a089d58dcf5fcb90` via run `32788298102`.
 
 ## Immediate next action
 
-Phase 2C.2 is canonically accepted (run `32788298102`). Continue the agreed webhook sequence:
+Phase 2C.3A is locally complete and verified; obtain canonical GitHub Actions acceptance, then continue:
 
 ```text
 Phase 2C.1  Platform event catalog + org event subscriptions   <- ACCEPTED
         v
 Phase 2C.2  Webhook delivery replay                            <- ACCEPTED
         v
-Phase 2C.3  Assistant destination overrides + routing precedence  <- next
+Phase 2C.3A Assistant destination override + routing resolver     <- locally complete
+Phase 2C.3B Phone Number destination layer                        <- next (blocked on Phone Numbers backend)
         v
 Phase 3     Credentials / provider resources / voice library
 ```

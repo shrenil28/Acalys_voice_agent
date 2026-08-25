@@ -151,11 +151,13 @@ export class WebhookReplayService {
         await tx.execute(sql`
           INSERT INTO outbox_events (
             id, org_id, event_type, aggregate_type, aggregate_id, payload,
-            available_at, created_at, replay_of_event_id, replay_request_id
+            available_at, created_at, routing_assistant_id, replay_of_event_id, replay_request_id
           )
           SELECT ${newId("event")}, source.org_id, source.event_type, source.aggregate_type,
                  source.aggregate_id, source.payload, clock_timestamp(), source.created_at,
-                 source.id, ${replay.id}
+                 -- Carry the routing identity so a replay resolves through the same layer
+                 -- the original would today, against CURRENT configuration.
+                 source.routing_assistant_id, source.id, ${replay.id}
           FROM outbox_events source
           WHERE source.id = ${event.id}
         `);

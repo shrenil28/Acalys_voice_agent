@@ -1,6 +1,11 @@
 import { outboxEvents } from "../db/schema.js";
 import { newId } from "../security/ids.js";
-import { type PlatformEventType, platformEvent } from "./event-catalog.js";
+import {
+  type AssistantScopedEventType,
+  type OrganizationScopedEventType,
+  type PlatformEventType,
+  platformEvent,
+} from "./event-catalog.js";
 
 /**
  * The single writer for `outbox_events`.
@@ -13,9 +18,8 @@ import { type PlatformEventType, platformEvent } from "./event-catalog.js";
  * `aggregateType` is resolved from the catalog rather than passed in, so two call sites
  * can no longer disagree about the aggregate for the same event type.
  */
-export type PlatformEventInput = {
+type PlatformEventBase = {
   readonly orgId: string;
-  readonly type: PlatformEventType;
   readonly aggregateId: string;
   /**
    * Identifiers, enums and safe codes only. This payload is durable, is replayed, and for
@@ -27,15 +31,40 @@ export type PlatformEventInput = {
   readonly createdAt?: Date;
 };
 
+/**
+ * Emission input, discriminated on the event's routing scope.
+ *
+ * An Assistant-scoped event CANNOT be emitted without authoritative Assistant routing
+ * context -- it is a type error, not a runtime check. That is what keeps webhook routing
+ * from ever being derived by parsing an event payload: the routing identity is supplied by
+ * the emitting domain code, stored in its own column, and validated same-organization by
+ * the database.
+ *
+ * Organization-scoped events may not supply one at all, so an unrelated Assistant can never
+ * be attached to an event that has no legitimate Assistant context.
+ */
+export type PlatformEventInput =
+  | (PlatformEventBase & {
+      readonly type: AssistantScopedEventType;
+      readonly routingAssistantId: string;
+    })
+  | (PlatformEventBase & {
+      readonly type: OrganizationScopedEventType;
+      readonly routingAssistantId?: never;
+    });
+
 function toRow(input: PlatformEventInput) {
   return {
     id: newId("event"),
     orgId: input.orgId,
-    eventType: input.type,
-    aggregateType: platformEvent(input.type).aggregateType,
+    eventType: input.type as PlatformEventType,
+    aggregateType: platformEvent(input.type as PlatformEventType).aggregateType,
     aggregateId: input.aggregateId,
     payload: input.payload,
     ...(input.createdAt ? { createdAt: input.createdAt } : {}),
+    ...("routingAssistantId" in input && input.routingAssistantId
+      ? { routingAssistantId: input.routingAssistantId }
+      : {}),
   };
 }
 

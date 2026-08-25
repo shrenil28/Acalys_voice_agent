@@ -39,8 +39,8 @@ type AssistantsListPanelProps = {
   assistants: Assistant[];
   selectedId: string | null;
   onSelectAssistant: (assistant: Assistant) => void;
-  onCreateAssistant: () => Assistant;
-  onCreateAssistantFromTemplate: (templateId: AssistantTemplateId) => Assistant;
+  onCreateAssistant: () => Assistant | Promise<Assistant>;
+  onCreateAssistantFromTemplate: (templateId: AssistantTemplateId) => Assistant | Promise<Assistant>;
   onMoveAssistant: (assistantId: string, folderId: string | null) => void;
   onReorderAssistants: (orderedIds: string[]) => void;
 };
@@ -160,13 +160,15 @@ export function AssistantsListPanel({
     window.addEventListener("mouseup", handleUp);
   };
 
-  const createScratch = () => {
-    const assistant = onCreateAssistant();
+  const createScratch = async () => {
+    // Creation is persisted server-side, so this awaits the real Assistant before
+    // selecting it -- selecting a not-yet-created id would 404 on the next request.
+    const assistant = await onCreateAssistant();
     onSelectAssistant(assistant);
   };
 
-  const createFromTemplate = (templateId: AssistantTemplateId) => {
-    const assistant = onCreateAssistantFromTemplate(templateId);
+  const createFromTemplate = async (templateId: AssistantTemplateId) => {
+    const assistant = await onCreateAssistantFromTemplate(templateId);
     onSelectAssistant(assistant);
     setIsTemplatesMenuOpen(false);
   };

@@ -1,6 +1,12 @@
 "use client";
 
-import { useCallback, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import {
+  createAssistant as createAssistantRequest,
+  deleteAssistant as deleteAssistantRequest,
+  listAssistants,
+  type DashboardAssistant,
+} from "@/lib/api/assistants";
 import type { AcalysAssistant, AssistantCallLog, ConfigCardSection } from "@/types/acalys-assistant";
 import {
   createAssistantFromTemplate as buildAssistantFromTemplate,
@@ -95,6 +101,7 @@ Identity & Purpose You are Riley, an appointment scheduling voice assistant for 
       serverUrl: "https://api.wellnesspartners.com/acalys-webhook",
       serverUrlSecret: "",
     },
+    platformWebhookUrl: "",
     files: [
       { id: "file-1", name: "clinic_faq_2026.pdf", size: "1.2 MB" },
       { id: "file-2", name: "provider_schedule_rules.docx", size: "450 KB" },
@@ -151,6 +158,7 @@ Identity & Purpose You are Riley, an appointment scheduling voice assistant for 
       serverUrl: "https://example.com/acalys-webhook/support",
       serverUrlSecret: "",
     },
+    platformWebhookUrl: "",
     files: [],
   },
   {
@@ -196,6 +204,7 @@ Identity & Purpose You are Riley, an appointment scheduling voice assistant for 
       serverUrl: "",
       serverUrlSecret: "",
     },
+    platformWebhookUrl: "",
     files: [],
   },
 ];
@@ -295,6 +304,33 @@ function publishAssistants(next: AcalysAssistant[]) {
   for (const listener of assistantListeners) listener();
 }
 
+/**
+ * Map a server Assistant onto the editor's shape.
+ *
+ * The persisted resource is the authority for identity and the configuration it owns; the
+ * editor's remaining fixture-shaped sections keep their defaults until those surfaces are
+ * connected too. Local defaults fill only what the server does not yet return, so nothing
+ * silently invents server state.
+ */
+function fromServer(assistant: DashboardAssistant, fallback: AcalysAssistant): AcalysAssistant {
+  return {
+    ...fallback,
+    id: assistant.id,
+    name: assistant.name,
+    version: assistant.version,
+    orgId: assistant.orgId,
+    folderId: assistant.folderId ?? null,
+    createdAt: assistant.createdAt,
+    updatedAt: assistant.updatedAt,
+    platformWebhookUrl: assistant.platformWebhookUrl ?? "",
+    ...(assistant.transcriber ? { transcriber: assistant.transcriber as AcalysAssistant["transcriber"] } : {}),
+    ...(assistant.model ? { model: assistant.model as AcalysAssistant["model"] } : {}),
+    ...(assistant.voice ? { voice: assistant.voice as AcalysAssistant["voice"] } : {}),
+    ...(assistant.analysis ? { analysis: assistant.analysis as AcalysAssistant["analysis"] } : {}),
+    ...(assistant.files ? { files: assistant.files } : {}),
+  };
+}
+
 function subscribeAssistants(listener: () => void) {
   assistantListeners.add(listener);
   return () => assistantListeners.delete(listener);
@@ -329,10 +365,41 @@ export function useAssistants(initialSelectedId?: string) {
     hydratedClientSnapshot,
     hydratedServerSnapshot,
   );
+  const [reloadToken, setReloadToken] = useState(0);
   const [selection, setSelection] = useState<SelectionState>(() => ({
     observedInitialId: initialSelectedId,
     requestedId: initialSelectedId ?? null,
   }));
+  // Load the organization's real Assistants. The server is the source of truth for which
+  // Assistants exist; the local store remains the reactive cache the editor renders from.
+  const [loadError, setLoadError] = useState<string | null>(null);
+  useEffect(() => {
+    let disposed = false;
+    const controller = new AbortController();
+    const load = async () => {
+      try {
+        const remote = await listAssistants(controller.signal);
+        if (disposed) return;
+        const existing = new Map(readStoredAssistants().map((item) => [item.id, item]));
+        publishAssistants(remote.map((assistant) => fromServer(
+          assistant,
+          existing.get(assistant.id) ?? createScratchAssistant(1),
+        )));
+        setLoadError(null);
+      } catch (error) {
+        if (disposed || controller.signal.aborted) return;
+        // Surfaced rather than swallowed: an empty list must not be indistinguishable from
+        // a failed load, or a user could believe their Assistants were deleted.
+        setLoadError(error instanceof Error ? error.message : "Could not load Assistants.");
+      }
+    };
+    void load();
+    return () => {
+      disposed = true;
+      controller.abort();
+    };
+  }, [reloadToken]);
+
   const [activeTab, setActiveTab] = useState<"assistant" | "logs" | "tools" | "analysis" | "advanced">("assistant");
   const [activeConfigDrawerSection, setActiveConfigDrawerSection] = useState<ConfigCardSection | null>(null);
   const [isCallActive, setIsCallActive] = useState(false);
@@ -400,9 +467,13 @@ export function useAssistants(initialSelectedId?: string) {
     )));
   }, []);
 
-  const createAssistant = useCallback(() => {
+  const createAssistant = useCallback(async () => {
     const current = readStoredAssistants();
-    const assistant = createScratchAssistant(current.length + 1);
+    const draft = createScratchAssistant(current.length + 1);
+    // Persist first, then adopt the server's identity: a locally-invented id would not
+    // exist server-side and every later request for it would 404.
+    const created = await createAssistantRequest({ name: draft.name });
+    const assistant = fromServer(created, draft);
     publishAssistants([assistant, ...current]);
     setSelection({ observedInitialId: initialSelectedId, requestedId: assistant.id });
     return assistant;
@@ -433,7 +504,8 @@ export function useAssistants(initialSelectedId?: string) {
     return duplicated;
   }, [initialSelectedId]);
 
-  const deleteAssistant = useCallback((id: string) => {
+  const deleteAssistant = useCallback(async (id: string) => {
+    await deleteAssistantRequest(id);
     publishAssistants(readStoredAssistants().filter((assistant) => assistant.id !== id));
   }, []);
 
@@ -452,6 +524,8 @@ export function useAssistants(initialSelectedId?: string) {
   return {
     assistants,
     hydrated,
+    loadError,
+    reloadAssistants: () => setReloadToken((token) => token + 1),
     selectedId,
     setSelectedId,
     selectedAssistant,

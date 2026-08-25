@@ -6,6 +6,21 @@ import { asEdgeRateLimitFailure } from "../security/rate-limit.js";
 import { ApiError } from "./api-error.js";
 
 const INTERNAL_LOG_MESSAGE_LIMIT = 500;
+const INTERNAL_LOG_STACK_FRAMES = 8;
+
+/**
+ * A bounded, redacted stack for server-side logs only.
+ *
+ * The message alone is rarely enough to locate an unexpected 5xx, and this never reaches a
+ * client -- the response still carries only a generic message.
+ */
+function internalStack(exception: unknown): string | undefined {
+  if (!(exception instanceof Error) || !exception.stack) return undefined;
+  return sanitizeDiagnosticMessage(
+    exception.stack.split("\n").slice(0, INTERNAL_LOG_STACK_FRAMES).join(" | "),
+    { limit: 2000 },
+  );
+}
 
 @Catch()
 export class ApiExceptionFilter implements ExceptionFilter {
@@ -29,6 +44,7 @@ export class ApiExceptionFilter implements ExceptionFilter {
           statusCode: exception.statusCode,
           errorName: exception.name,
           message: sanitizeDiagnosticMessage(exception, { limit: INTERNAL_LOG_MESSAGE_LIMIT }),
+          stack: internalStack(exception),
         }, "Internal API error");
       }
       void reply.status(exception.statusCode).send({
@@ -94,6 +110,7 @@ export class ApiExceptionFilter implements ExceptionFilter {
           statusCode,
           errorName: exception.name,
           message: sanitizeDiagnosticMessage(exception, { limit: INTERNAL_LOG_MESSAGE_LIMIT }),
+          stack: internalStack(exception),
         }, "Internal HTTP exception");
       }
       void reply.status(statusCode).send({
@@ -111,6 +128,7 @@ export class ApiExceptionFilter implements ExceptionFilter {
       requestId,
       errorName: exception instanceof Error ? exception.name : typeof exception,
       message: sanitizeDiagnosticMessage(exception, { limit: INTERNAL_LOG_MESSAGE_LIMIT }),
+      stack: internalStack(exception),
     }, "Unhandled request error");
     void reply.status(500).send({
       error: {

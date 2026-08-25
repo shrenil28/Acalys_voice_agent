@@ -31,6 +31,12 @@ export type AssistantEntity = {
   tools: AssistantTool[];
   analysis: AnalysisConfig;
   advanced: AdvancedConfigStored & { serverUrlSecret: string };
+  /**
+   * Assistant-level destination for PLATFORM webhook events; empty inherits the
+   * organization default. Current configuration, so it is never taken from a draft and is
+   * not part of the versioned snapshot -- unlike advanced.serverUrl.
+   */
+  platformWebhookUrl: string;
   files: { id: string; name: string; size: string }[];
 };
 

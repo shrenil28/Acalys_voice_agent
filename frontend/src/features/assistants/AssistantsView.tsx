@@ -184,8 +184,8 @@ export function AssistantsView() {
               handleSelectAssistantFromList(assistant);
               if (window.matchMedia("(max-width: 1199px)").matches) setIsListPanelCollapsed(true);
             }}
-            onCreateAssistant={() => toListAssistant(createAssistant())}
-            onCreateAssistantFromTemplate={(templateId) => toListAssistant(createAssistantFromTemplate(templateId))}
+            onCreateAssistant={async () => toListAssistant(await createAssistant())}
+            onCreateAssistantFromTemplate={async (templateId) => toListAssistant(await createAssistantFromTemplate(templateId))}
             onMoveAssistant={(assistantId, folderId) => updateAssistant(assistantId, { folderId })}
             onReorderAssistants={reorderAssistants}
           />

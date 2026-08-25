@@ -250,6 +250,11 @@ function SquadCanvas({ squadId }: { squadId: string }) {
             // Without a ceiling a lone node fills the canvas at 2x.
             fitViewOptions={FIT_VIEW_OPTIONS}
             proOptions={{ hideAttribution: true }}
+            // React Flow scopes its dark tokens to `.react-flow.dark`, which it only adds
+            // via colorMode. The app's `dark` class lives on <html>, so without this the
+            // canvas keeps React Flow's light defaults and nodes render as white cards on
+            // the dark canvas. Acalys is dark-only, so this is pinned rather than derived.
+            colorMode="dark"
             className="bg-neutral-950"
           >
             <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="#27272a" />

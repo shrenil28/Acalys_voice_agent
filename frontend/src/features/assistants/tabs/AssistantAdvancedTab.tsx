@@ -44,6 +44,7 @@ import { Collapsible, Dropdown, Field, MiniSelect, Slider, Toggle, useDismiss } 
 import { STT_LANGUAGES, STT_MODELS, STT_PROVIDERS } from "../TranscriberSettingsPanel";
 import { COUNTRIES } from "../countries";
 import { VOICE_MODELS, VOICE_PROVIDERS } from "../VoiceSettingsPanel";
+import { AssistantPlatformWebhook } from "../AssistantPlatformWebhook";
 
 /* ------------------------------------------------------------------ */
 /* Section list                                                        */
@@ -1123,6 +1124,14 @@ export function AssistantAdvancedTab({ assistantId }: { assistantId: string }) {
               aria-label="Server URL"
               className="w-full resize-y rounded-lg border border-zinc-800 bg-black/40 px-3 py-2.5 text-sm leading-5 text-white outline-none placeholder:text-white/40 focus-visible:border-teal-500"
             />
+          </Field>
+
+          <Field
+            icon={<Globe className="h-4 w-4" />}
+            title="Acalys platform events"
+            description="Where Acalys sends platform events about this Assistant, such as configuration and Call lifecycle updates. Separate from the Server URL above, which your live calls use."
+          >
+            <AssistantPlatformWebhook assistantId={assistantId} />
           </Field>
 
           <Field
