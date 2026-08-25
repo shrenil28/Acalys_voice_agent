@@ -45,3 +45,8 @@ tmp/
 # them, so ignore them narrowly by name rather than committing generated files as source.
 /AGENTS.md
 /CLAUDE.md
+
+# Playwright run output. `.last-run.json` records the previous run's pass/fail and rewrites
+# itself on every execution, and failure artifacts (traces, screenshots) land beside it.
+# Committing either produces churn that says nothing about the source.
+/test-results/

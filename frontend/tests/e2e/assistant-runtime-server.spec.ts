@@ -143,6 +143,51 @@ test.describe.serial("Assistant Runtime Server configuration", () => {
     `)).toBe("");
   });
 
+  test("offers real organization credentials and persists the chosen one", async ({ page }) => {
+    // The picker previously offered a hardcoded ["No authentication"] list bound to local
+    // state, so a selection went nowhere. It must now list real credentials and store the
+    // choice against the Assistant, where a composite FK enforces same-org ownership.
+    await signup(page, "runtime-server-credential");
+    const assistantId = await createAssistant(page, "Auth Target");
+
+    const created = await page.evaluate(async () => {
+      const response = await fetch("/api/acalys/credentials", {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "Runtime Auth",
+          tokenUrl: "https://auth.example.com/oauth2/token",
+          clientId: "client-abc",
+          clientSecret: "shhh-not-in-the-dom",
+          scope: "runtime",
+        }),
+      });
+      return { status: response.status, body: await response.json().catch(() => ({})) };
+    });
+    expect(created.status).toBe(201);
+
+    await openRuntimeServerCard(page, "Auth Target");
+    await page.getByLabel("Server URL").fill(RUNTIME_URL);
+
+    const picker = page.getByLabel("Credential", { exact: true });
+    await expect(picker).toBeVisible({ timeout: 15_000 });
+    await picker.click();
+    // The dropdown renders options as buttons rather than role=option.
+    await page.getByRole("button", { name: "Runtime Auth" }).click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+
+    await expect
+      .poll(() => query(`
+        SELECT coalesce((SELECT runtime_server_credential_id FROM assistant_drafts
+          WHERE assistant_id = ${sqlLiteral(assistantId)}), '')
+      `), { timeout: 15_000 })
+      .toBe(created.body.id as string);
+
+    // The client secret must never reach the browser.
+    expect(await page.content()).not.toContain("shhh-not-in-the-dom");
+  });
+
   test("does not let one organization configure another organization's Assistant", async ({ page, browser }) => {
     await signup(page, "runtime-server-victim");
     const victimAssistant = await createAssistant(page, "Victim Runtime");

@@ -46,6 +46,7 @@ import { COUNTRIES } from "../countries";
 import { VOICE_MODELS, VOICE_PROVIDERS } from "../VoiceSettingsPanel";
 import { AssistantPlatformWebhook } from "../AssistantPlatformWebhook";
 import { useRuntimeServer } from "../use-runtime-server";
+import { useCredentials } from "../use-credentials";
 import type { RuntimeServerHeader } from "@/lib/api/assistants";
 
 /* ------------------------------------------------------------------ */
@@ -72,7 +73,8 @@ const FALLBACK_VOICES: Record<string, { id: string; name: string; tags: string[]
   ],
 };
 
-const CREDENTIAL_OPTIONS = ["No authentication"];
+/** The choice that means "send no Authorization header", distinct from any real credential. */
+const NO_CREDENTIAL = "";
 
 const SMART_ENDPOINTING = ["Off", "Acalys", "LiveKit"];
 
@@ -993,7 +995,10 @@ export function AssistantAdvancedTab({ assistantId }: { assistantId: string }) {
   const setServerUrl = (value: string) => runtime.update({ url: value });
   const serverTimeout = runtime.config?.timeoutSeconds ?? 20;
   const setServerTimeout = (value: number) => runtime.update({ timeoutSeconds: Math.round(value) });
-  const [credential, setCredential] = useState(CREDENTIAL_OPTIONS[0]);
+  // Real organization credentials, and the Assistant's current selection. Previously a
+  // hardcoded ["No authentication"] list bound to local state that went nowhere.
+  const credentials = useCredentials();
+  const credential = runtime.config?.credentialId ?? NO_CREDENTIAL;
   const headers: RuntimeServerHeader[] = runtime.config?.headers ?? [];
 
   // Start Speaking Plan
@@ -1240,16 +1245,22 @@ export function AssistantAdvancedTab({ assistantId }: { assistantId: string }) {
                 <Dropdown
                   ariaLabel="Credential"
                   value={credential}
-                  options={CREDENTIAL_OPTIONS.map((c) => ({ value: c, label: c }))}
-                  onChange={setCredential}
+                  options={[
+                    { value: NO_CREDENTIAL, label: "No authentication" },
+                    ...credentials.items.map((item: { id: string; name: string }) => ({ value: item.id, label: item.name })),
+                  ]}
+                  onChange={(value) => runtime.update({ credentialId: value === NO_CREDENTIAL ? null : value })}
                 />
               </div>
 
+              {credentials.items.length === 0 ? (
               <div className="flex flex-col items-center justify-center rounded-xl border border-zinc-800/80 bg-black/20 px-6 py-8">
                 <Lock className="h-6 w-6 text-zinc-600" strokeWidth={1.5} />
-                <p className="mt-3 text-sm font-semibold text-white">No custom credentials available</p>
+                <p className="mt-3 text-sm font-semibold text-white">
+                  {credentials.error ? "Could not load credentials" : "No custom credentials available"}
+                </p>
                 <p className="mt-1 text-xs text-white/50">
-                  Create a custom credential to authenticate your API requests.
+                  {credentials.error ?? "Create a custom credential to authenticate your API requests."}
                 </p>
                 <div className="mt-4">
                   <LinkButton>
@@ -1259,6 +1270,7 @@ export function AssistantAdvancedTab({ assistantId }: { assistantId: string }) {
                   </LinkButton>
                 </div>
               </div>
+              ) : null}
             </div>
           </Field>
 
