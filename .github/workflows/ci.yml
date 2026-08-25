@@ -203,6 +203,9 @@ jobs:
         working-directory: frontend
         run: npx playwright install --with-deps chromium
       - name: Full-stack Playwright E2E
+        # Both artifacts were built in the steps above; the harness would otherwise rebuild them.
+        env:
+          ACALYS_E2E_SKIP_BUILD: "1"
         run: bash scripts/run-auth-e2e.sh
       - name: Verify Playwright emitted no credential-bearing media
         if: always()

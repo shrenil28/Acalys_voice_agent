@@ -21,6 +21,72 @@ import {
   updateAssistantPlatformWebhook,
 } from "@/lib/api/assistants";
 
+/**
+ * One choice in the either/or.
+ *
+ * The control underneath is a real `<input type="radio">` so the group keeps native
+ * single-select semantics, keyboard arrow navigation and screen-reader behaviour. Only its
+ * painted appearance is replaced (`appearance-none`) with a square tick box, which is what
+ * the rest of the dashboard uses. The input keeps its box and stays hit-testable rather than
+ * being hidden, so clicking the tick itself still works.
+ */
+function ChoiceOption({
+  name,
+  label,
+  description,
+  selected,
+  disabled,
+  readOnly,
+  onSelect,
+}: {
+  name: string;
+  label: string;
+  description: string;
+  selected: boolean;
+  disabled: boolean;
+  readOnly: boolean;
+  onSelect: () => void;
+}) {
+  return (
+    <label
+      className={cn(
+        "flex items-start gap-3 rounded-md border px-3 py-2.5 transition-colors",
+        selected ? "border-teal-500 bg-background" : "border-input bg-background",
+        readOnly ? "cursor-not-allowed opacity-60" : "cursor-pointer",
+        !selected && !readOnly && "hover:border-muted-foreground/40",
+      )}
+    >
+      <span className="relative mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center">
+        <input
+          type="radio"
+          name={name}
+          checked={selected}
+          disabled={disabled}
+          onChange={onSelect}
+          aria-label={label}
+          className={cn(
+            "h-4 w-4 appearance-none rounded-[3px] border transition-colors outline-none",
+            "focus-visible:ring-2 focus-visible:ring-teal-500/60",
+            selected ? "border-teal-500 bg-teal-500" : "border-input bg-background",
+            readOnly ? "cursor-not-allowed" : "cursor-pointer",
+          )}
+        />
+        {selected ? (
+          <Check
+            aria-hidden="true"
+            strokeWidth={3}
+            className="pointer-events-none absolute h-3 w-3 text-white"
+          />
+        ) : null}
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block text-sm text-foreground">{label}</span>
+        <span className="block text-xs text-muted-foreground">{description}</span>
+      </span>
+    </label>
+  );
+}
+
 type Status =
   | { kind: "loading" }
   | { kind: "error"; message: string }
@@ -133,53 +199,25 @@ export function AssistantPlatformWebhook({
       <fieldset disabled={!canEdit || busy} className="space-y-2">
         <legend className="sr-only">Where to send platform events for this Assistant</legend>
 
-        <label
-          className={cn(
-            "flex cursor-pointer items-start gap-3 rounded-md border px-3 py-2.5 transition-colors",
-            mode === "organization" ? "border-teal-500 bg-background" : "border-input bg-background hover:border-muted-foreground/40",
-            !canEdit && "cursor-not-allowed opacity-60",
-          )}
-        >
-          <input
-            type="radio"
-            name={`platform-webhook-${assistantId}`}
-            checked={mode === "organization"}
-            disabled={!canEdit || busy}
-            onChange={() => setMode("organization")}
-            aria-label="Use organization default"
-            className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-teal-500"
-          />
-          <span className="min-w-0">
-            <span className="block text-sm text-foreground">Use organization default</span>
-            <span className="block text-xs text-muted-foreground">
-              Platform events for this Assistant go to your organization&apos;s Server URL.
-            </span>
-          </span>
-        </label>
+        <ChoiceOption
+          name={`platform-webhook-${assistantId}`}
+          label="Use organization default"
+          description="Platform events for this Assistant go to your organization's Server URL."
+          selected={mode === "organization"}
+          disabled={!canEdit || busy}
+          readOnly={!canEdit}
+          onSelect={() => setMode("organization")}
+        />
 
-        <label
-          className={cn(
-            "flex cursor-pointer items-start gap-3 rounded-md border px-3 py-2.5 transition-colors",
-            mode === "assistant" ? "border-teal-500 bg-background" : "border-input bg-background hover:border-muted-foreground/40",
-            !canEdit && "cursor-not-allowed opacity-60",
-          )}
-        >
-          <input
-            type="radio"
-            name={`platform-webhook-${assistantId}`}
-            checked={mode === "assistant"}
-            disabled={!canEdit || busy}
-            onChange={() => setMode("assistant")}
-            aria-label="Send this Assistant's events somewhere else"
-            className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-teal-500"
-          />
-          <span className="min-w-0 flex-1">
-            <span className="block text-sm text-foreground">Send this Assistant&apos;s events somewhere else</span>
-            <span className="block text-xs text-muted-foreground">
-              Only platform events about this Assistant are redirected.
-            </span>
-          </span>
-        </label>
+        <ChoiceOption
+          name={`platform-webhook-${assistantId}`}
+          label="Send this Assistant's events somewhere else"
+          description="Only platform events about this Assistant are redirected."
+          selected={mode === "assistant"}
+          disabled={!canEdit || busy}
+          readOnly={!canEdit}
+          onSelect={() => setMode("assistant")}
+        />
 
         {mode === "assistant" ? (
           <input

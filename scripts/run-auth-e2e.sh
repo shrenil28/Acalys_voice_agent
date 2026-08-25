@@ -108,6 +108,17 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# This harness serves prebuilt artifacts: the backend runs dist/main.js and the frontend runs
+# `next start` against .next. Neither command compiles anything, so without this the suite
+# silently exercises whatever was built last -- a stale bundle passes while the working tree is
+# broken, which is precisely the failure this browser suite exists to catch. CI builds both in
+# earlier steps and sets ACALYS_E2E_SKIP_BUILD=1 rather than paying for the build twice.
+if [[ "${ACALYS_E2E_SKIP_BUILD:-0}" != "1" ]]; then
+  echo "Building backend and frontend so the suite runs against the current working tree..."
+  (cd "$ROOT/backend" && npm run build >/dev/null)
+  (cd "$ROOT/frontend" && npm run build >/dev/null)
+fi
+
 openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
   -subj '/CN=localhost' \
   -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' \
