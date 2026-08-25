@@ -20,6 +20,14 @@ const PANEL_MAX_HEIGHT = 310;
 const PANEL_GAP = 4;
 /** Keeps the panel off the very bottom edge of the window. */
 const VIEWPORT_MARGIN = 8;
+/**
+ * The panel never shrinks below this.
+ *
+ * The room left below the trigger can be small or negative when the control sits near the
+ * bottom of the window. Using it directly produced a zero or negative height -- a panel that
+ * opens and shows nothing.
+ */
+const PANEL_MIN_HEIGHT = 160;
 
 /** Where the panel sits, in viewport coordinates, and how tall it may be there. */
 type PanelAnchor = { top: number; left: number; width: number; maxHeight: number };
@@ -72,12 +80,16 @@ export function MultiSelect({
     const measure = () => {
       const rect = triggerRef.current?.getBoundingClientRect();
       if (!rect) return;
-      setAnchor({
-        top: rect.bottom + PANEL_GAP,
-        left: rect.left,
-        width: rect.width,
-        maxHeight: Math.min(PANEL_MAX_HEIGHT, window.innerHeight - rect.bottom - PANEL_GAP - VIEWPORT_MARGIN),
-      });
+      const roomBelow = window.innerHeight - rect.bottom - PANEL_GAP - VIEWPORT_MARGIN;
+      const maxHeight = Math.min(PANEL_MAX_HEIGHT, Math.max(roomBelow, PANEL_MIN_HEIGHT));
+      // Opens downward from the trigger, as it should. Only when the window cannot fit that
+      // is it pulled up far enough to stay on screen -- otherwise the list would run off the
+      // bottom edge and the options past it could not be reached.
+      const top = Math.max(
+        VIEWPORT_MARGIN,
+        Math.min(rect.bottom + PANEL_GAP, window.innerHeight - VIEWPORT_MARGIN - maxHeight),
+      );
+      setAnchor({ top, left: rect.left, width: rect.width, maxHeight });
     };
     measure();
     window.addEventListener("resize", measure);

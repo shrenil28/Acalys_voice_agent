@@ -212,7 +212,16 @@ function VersionSelect({
 }) {
   const [open, setOpen] = useState(false);
   const ref = useDismiss(open, () => setOpen(false));
-  const selected = options.find((v) => v.id === value) ?? options[0]!;
+  // A pinned binding names a version id, and its versions are fetched only when this menu is
+  // first opened. Falling back to options[0] would display "Latest" for a pinned attachment
+  // until then -- showing the customer a binding they do not have, and inviting them to save
+  // it. The pinned id is shown as itself until its label arrives.
+  const known = options.find((v) => v.id === value);
+  const selected =
+    known ??
+    (value === LATEST_VERSION_ID
+      ? options[0]!
+      : { id: value, badge: "Pinned", title: "Pinned version", subtitle: "", label: shortId(value) });
 
   return (
     <div ref={ref} className="relative">

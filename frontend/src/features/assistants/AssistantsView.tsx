@@ -123,7 +123,7 @@ export function AssistantsView() {
     return options;
   }, [assistantTools.versionsByTool]);
 
-  const setAttachedTools = useCallback((next: AttachedTool[]) => {
+  const saveAttachedTools = useCallback((next: AttachedTool[]) => {
     void assistantTools.save(next.map((entry) => (
       entry.version === LATEST_VERSION_ID
         ? { toolId: entry.id, versionMode: "latest" as const }
@@ -184,7 +184,10 @@ export function AssistantsView() {
 
   const openAssistant = (id: string) => {
     setSelectedId(id);
-    setAttachedTools([]);
+    // No attachment reset here. These are server state, reloaded for whichever Assistant is
+    // selected; clearing them would have PUT an empty binding list -- and at this point the
+    // selection has not re-rendered yet, so it would have detached every Tool from the
+    // Assistant being navigated AWAY from.
     setHasUnsavedChanges(false);
   };
 
@@ -212,7 +215,6 @@ export function AssistantsView() {
       // duplicate actually exists.
       const duplicated = await duplicateAssistant(selectedAssistant.id);
       if (duplicated) {
-        setAttachedTools([]);
         setHasUnsavedChanges(false);
         setHeaderPanel(null);
       }
@@ -310,7 +312,7 @@ export function AssistantsView() {
               versionsByTool={toolVersionOptions}
               onLoadVersions={assistantTools.loadVersions}
               attached={attachedTools}
-              onAttachedChange={setAttachedTools}
+              onAttachedChange={saveAttachedTools}
               onDirty={() => setHasUnsavedChanges(true)}
             />
           ) : null}
@@ -435,7 +437,6 @@ export function AssistantsView() {
                 type="button"
                 onClick={() => {
                   deleteAssistant(selectedAssistant.id);
-                  setAttachedTools([]);
                   setHasUnsavedChanges(false);
                   setPendingAssistantId(null);
                   setHeaderPanel(null);

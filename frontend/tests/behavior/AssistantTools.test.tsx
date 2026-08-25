@@ -137,6 +137,19 @@ describe("Assistant tool attachments", () => {
     expect(result.current.loadError).toBeNull();
   });
 
+  it("treats an empty save as a real detach-everything, so callers must never use it as a reset", async () => {
+    // Regression guard. When attachments became server state, the panel-reset call sites that
+    // used to clear local state started PUTting an empty binding list -- silently detaching
+    // every Tool, and in one case from the Assistant being navigated away from. Those calls
+    // were removed; this pins what an empty save actually means so it stays obvious.
+    const { result } = await mounted();
+    await act(async () => {
+      await result.current.save([]);
+    });
+    expect(api.replaceAssistantToolBindings).toHaveBeenCalledTimes(1);
+    expect(api.replaceAssistantToolBindings.mock.calls[0]![1]).toEqual([]);
+  });
+
   it("surfaces a load failure instead of showing an empty tool list as if it were real", async () => {
     api.listTools.mockRejectedValueOnce(new Error("Network unreachable"));
     const { result } = await mounted();
