@@ -11,6 +11,9 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { CALL_LOG_TYPES, type CallLogRow, type CallLogType } from "@/types/acalys-logs";
 import { useAuth } from "@/features/auth/AuthProvider";
 import { useLogFilters } from "@/features/logs/use-logs";
+import { useUrlDebouncedString, useUrlList, useUrlNumber } from "@/lib/url-state";
+import { ROWS_PER_PAGE_VALUES } from "./log-primitives";
+import { useUrlSort } from "@/features/logs/use-url-sort";
 import { shortenId } from "@/lib/seeded-random";
 import {
   getDashboardCall,
@@ -304,14 +307,17 @@ export function CallsLogsPanel() {
   const pathname = usePathname();
   const searchParams = useSearchParams();
 
-  const [callId, setCallId] = useState("");
-  const [customerPhone, setCustomerPhone] = useState("");
-  const [phoneNumbers, setPhoneNumbers] = useState<string[]>([]);
-  const [types, setTypes] = useState<string[]>([]);
-  const [reasons, setReasons] = useState<string[]>([]);
-  const [statuses, setStatuses] = useState<ApiCallStatus[]>([]);
-  const [sort, setSort] = useState<LogSort | null>(null);
-  const [pageSize, setPageSize] = useState(25);
+  // On the URL, so a reload returns the filtered view rather than an unfiltered one. The two
+  // text filters debounce before writing, so typing does not put a navigation between each
+  // character.
+  const [callId, setCallId] = useUrlDebouncedString("callId");
+  const [customerPhone, setCustomerPhone] = useUrlDebouncedString("customerPhone");
+  const [phoneNumbers, setPhoneNumbers] = useUrlList("phoneNumbers");
+  const [types, setTypes] = useUrlList("types");
+  const [reasons, setReasons] = useUrlList("reasons");
+  const [statuses, setStatuses] = useUrlList<ApiCallStatus>("statuses");
+  const [sort, setSort] = useUrlSort("sort");
+  const [pageSize, setPageSize] = useUrlNumber("size", 25, ROWS_PER_PAGE_VALUES);
   const [pageState, setPageState] = useState<{ identity: string; cursor?: string; history: Array<string | undefined> }>({ identity: "", history: [] });
   const [rawRows, setRawRows] = useState<DashboardCall[]>([]);
   const [nextCursor, setNextCursor] = useState<string | undefined>();

@@ -17,7 +17,7 @@
  * of parameters that say "nothing is selected".
  */
 
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 
 /** One place that knows how to write a parameter, so every hook here behaves identically. */
@@ -115,6 +115,42 @@ export function useUrlList<T extends string = string>(
   );
 
   return [value, setValue] as const;
+}
+
+/**
+ * A search box whose value survives a reload without writing one URL per keystroke.
+ *
+ * The input stays responsive because typing updates local state; the URL catches up once
+ * typing pauses. Writing on every keystroke would put a navigation between each character.
+ *
+ * The committed value is also adopted back into the box when it changes underneath -- Back,
+ * Forward, or following a link with the parameter set -- but only when it really changed, so
+ * an in-flight edit is never clobbered by the value it is on its way to replacing.
+ */
+export function useUrlDebouncedString(
+  param: string,
+  delay = 250,
+): readonly [string, (next: string) => void] {
+  const [committed, setCommitted] = useUrlString(param);
+  const [draft, setDraft] = useState(committed);
+  const [seen, setSeen] = useState(committed);
+
+  // Adjusted during render rather than in an effect. This reacts to an external value
+  // changing, and doing it in an effect would render the stale text once before correcting
+  // it. Guarded by `seen`, so it only fires when the committed value actually moved and
+  // never overwrites what is currently being typed.
+  if (committed !== seen) {
+    setSeen(committed);
+    setDraft(committed);
+  }
+
+  useEffect(() => {
+    if (draft === committed) return;
+    const timer = window.setTimeout(() => setCommitted(draft), delay);
+    return () => window.clearTimeout(timer);
+  }, [draft, committed, delay, setCommitted]);
+
+  return [draft, setDraft] as const;
 }
 
 /**

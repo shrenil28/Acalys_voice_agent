@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  useUrlDebouncedString,
   useUrlList,
   useUrlListWithDefault,
   useUrlNumber,
@@ -81,6 +82,15 @@ function StringProbe() {
       <span data-testid="value">{value}</span>
       <button type="button" onClick={() => setValue("riley")}>search</button>
       <button type="button" onClick={() => setValue("")}>clear</button>
+    </div>
+  );
+}
+
+function DebouncedProbe() {
+  const [value, setValue] = useUrlDebouncedString("q", 250);
+  return (
+    <div>
+      <input aria-label="search" value={value} onChange={(e) => setValue(e.target.value)} />
     </div>
   );
 }
@@ -202,5 +212,34 @@ describe("URL view state", () => {
     render(<NumberProbe />);
     fireEvent.click(screen.getByText("fifty"));
     expect(written()).toBe("/logs?size=50");
+  });
+
+  it("keeps a search box responsive without writing a URL per keystroke", () => {
+    vi.useFakeTimers();
+    try {
+      render(<DebouncedProbe />);
+      const box = screen.getByLabelText("search") as HTMLInputElement;
+
+      fireEvent.change(box, { target: { value: "r" } });
+      fireEvent.change(box, { target: { value: "ri" } });
+      fireEvent.change(box, { target: { value: "ril" } });
+      // The box shows every keystroke immediately...
+      expect(box.value).toBe("ril");
+      // ...but nothing has been written yet, so typing does not put a navigation between
+      // each character.
+      expect(navigation.replace).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(300);
+      expect(written()).toBe("/logs?q=ril");
+      expect(navigation.replace).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("starts a search box from the URL so a reload keeps the filter", () => {
+    at("q=riley");
+    render(<DebouncedProbe />);
+    expect((screen.getByLabelText("search") as HTMLInputElement).value).toBe("riley");
   });
 });
