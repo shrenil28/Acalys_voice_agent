@@ -169,6 +169,50 @@ describe.sequential("Assistant ordering", () => {
     expect(await storedOrder(folder.id)).toEqual([moved]);
   });
 
+  it("serializes a reorder against a concurrent move into the same folder", async () => {
+    // The reorder takes the same (organization, folder) advisory lock the move path takes.
+    // Without it the two interleave: the move renumbers positions while the reorder is
+    // writing them, and the folder ends up with duplicate or gapped positions belonging to
+    // neither operation. Asserted rather than assumed, since the lock is invisible from
+    // outside until it is missing.
+    const folder = json<any>(await inject({
+      method: "POST", url: "/dashboard/v1/assistant-folders", headers: { cookie }, payload: { name: "Race" },
+    }));
+
+    const ids: string[] = [];
+    for (const name of ["One", "Two", "Three", "Four"]) {
+      const id = await createAssistant(name);
+      await inject({
+        method: "POST", url: `/dashboard/v1/assistants/${id}/move`, headers: { cookie },
+        payload: { folderId: folder.id },
+      });
+      ids.push(id);
+    }
+    const incoming = await createAssistant("Incoming");
+
+    const [reordered, moved] = await Promise.all([
+      reorder([...ids].reverse(), folder.id),
+      inject({
+        method: "POST", url: `/dashboard/v1/assistants/${incoming}/move`, headers: { cookie },
+        payload: { folderId: folder.id },
+      }),
+    ]);
+
+    // Whichever ran second observed the first's committed state; neither is corrupted.
+    expect([200, 422]).toContain(reordered.statusCode);
+    expect(moved.statusCode).toBe(200);
+
+    const positions = await sql<{ id: string; position: number }[]>`
+      SELECT id, position FROM assistants
+      WHERE org_id = ${orgId} AND folder_id = ${folder.id} AND deleted_at IS NULL
+      ORDER BY position ASC
+    `;
+    expect(positions).toHaveLength(5);
+    // The invariant the lock exists to hold: every Assistant in the folder has a distinct
+    // position. Interleaved writes produce collisions here.
+    expect(new Set(positions.map((row) => row.position)).size).toBe(positions.length);
+  });
+
   it("records the reorder once, as an internal event rather than a customer webhook", async () => {
     const current = await storedOrder(null);
     await reorder([...current].reverse());
