@@ -81,7 +81,15 @@ export function MultiSelect({
       const rect = triggerRef.current?.getBoundingClientRect();
       if (!rect) return;
       const roomBelow = window.innerHeight - rect.bottom - PANEL_GAP - VIEWPORT_MARGIN;
-      const maxHeight = Math.min(PANEL_MAX_HEIGHT, Math.max(roomBelow, PANEL_MIN_HEIGHT));
+      // The window itself is the hard limit. Raising a cramped panel to the minimum is right
+      // until the window is shorter than that minimum, where it would push the panel past the
+      // bottom edge and hide the options it was widened to show.
+      const availableViewport = Math.max(0, window.innerHeight - 2 * VIEWPORT_MARGIN);
+      const maxHeight = Math.min(
+        PANEL_MAX_HEIGHT,
+        availableViewport,
+        Math.max(roomBelow, Math.min(PANEL_MIN_HEIGHT, availableViewport)),
+      );
       // Opens downward from the trigger, as it should. Only when the window cannot fit that
       // is it pulled up far enough to stay on screen -- otherwise the list would run off the
       // bottom edge and the options past it could not be reached.

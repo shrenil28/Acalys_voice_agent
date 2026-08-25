@@ -54,6 +54,37 @@ describe("MultiSelect", () => {
     expect(panel.style.maxHeight).not.toBe("");
   });
 
+  it.each([
+    ["a normal window", 900, 400],
+    ["a control near the bottom edge", 900, 880],
+    ["a window shorter than the panel's minimum", 120, 60],
+  ])("never sizes the panel past the window: %s", (_case, innerHeight, triggerBottom) => {
+    const original = window.innerHeight;
+    Object.defineProperty(window, "innerHeight", { value: innerHeight, configurable: true });
+    vi.spyOn(HTMLButtonElement.prototype, "getBoundingClientRect").mockReturnValue({
+      top: triggerBottom - 40, bottom: triggerBottom, left: 20, right: 300, width: 280, height: 40, x: 20, y: triggerBottom - 40,
+      toJSON: () => ({}),
+    } as DOMRect);
+
+    try {
+      setup();
+      open();
+      const panel = screen.getByRole("listbox", { name: "Select Assistants options" });
+      const top = Number.parseFloat(panel.style.top);
+      const maxHeight = Number.parseFloat(panel.style.maxHeight);
+
+      // A negative or zero height is a panel that opens and shows nothing; a panel taller
+      // than the window hides the options below the fold, which is the bug it was widened
+      // to avoid in the first place.
+      expect(maxHeight).toBeGreaterThan(0);
+      expect(top).toBeGreaterThanOrEqual(0);
+      expect(top + maxHeight).toBeLessThanOrEqual(innerHeight);
+    } finally {
+      vi.restoreAllMocks();
+      Object.defineProperty(window, "innerHeight", { value: original, configurable: true });
+    }
+  });
+
   it("keeps the panel open when an option is clicked, and reports the selection", () => {
     // The regression the portal invites: the option is no longer a descendant of the
     // control, so a naive outside-click test closes the menu before the click registers.
