@@ -28,6 +28,11 @@ describe("platform event catalog", () => {
     const emitted = new Set<string>();
     for (const file of sourceFiles(SOURCE_ROOT)) {
       if (file.endsWith("event-catalog.ts")) continue;
+      // Acalys runtime messages are a separate outbound system with its own catalog and
+      // its own registration test. They are never written to outbox_events, so requiring
+      // them in the PLATFORM catalog would be asserting the opposite of the separation
+      // both catalogs are built to maintain.
+      if (file.endsWith("runtime-message-catalog.ts")) continue;
       const source = readFileSync(file, "utf8");
       for (const match of source.matchAll(/eventType:\s*"([a-z_]+\.[a-z_.]+)"/g)) {
         emitted.add(match[1]!);
@@ -37,7 +42,12 @@ describe("platform event catalog", () => {
       }
     }
 
-    const unregistered = [...emitted].filter((type) => !isPlatformEventType(type));
+    const unregistered = [...emitted]
+      // The `runtime.` namespace belongs to the runtime message catalog. Excluding it by
+      // namespace rather than only by filename keeps this guard correct once other files
+      // legitimately reference runtime message types.
+      .filter((type) => !type.startsWith("runtime."))
+      .filter((type) => !isPlatformEventType(type));
     expect(unregistered, "emitted event types missing from the catalog").toEqual([]);
   });
 
