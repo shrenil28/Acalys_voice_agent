@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import {
   createAssistant as createAssistantRequest,
   duplicateAssistant as duplicateAssistantRequest,
+  reorderAssistants as reorderAssistantsRequest,
   patchAssistant,
   patchAssistantSection,
   type AssistantSaveResult,
@@ -635,7 +636,7 @@ export function useAssistants(initialSelectedId?: string) {
     publishAssistants(readStoredAssistants().filter((assistant) => assistant.id !== id));
   }, []);
 
-  const reorderAssistants = useCallback((orderedIds: string[]) => {
+  const reorderLocally = useCallback((orderedIds: string[]) => {
     const current = readStoredAssistants();
     const byId = new Map(current.map((assistant) => [assistant.id, assistant]));
     const ordered = orderedIds.flatMap((id) => {
@@ -646,6 +647,18 @@ export function useAssistants(initialSelectedId?: string) {
     });
     publishAssistants([...ordered, ...byId.values()]);
   }, []);
+
+  const reorderAssistants = useCallback((orderedIds: string[], folderId: string | null = null) => {
+    // Shown immediately, then saved. The order used to be local only, so the list came back
+    // in creation order on the next load however it had been arranged.
+    reorderLocally(orderedIds);
+    void reorderAssistantsRequest(orderedIds, folderId).catch((error: unknown) => {
+      setSaveError(error instanceof Error ? error.message : "Could not save the Assistant order.");
+      // Reload rather than guess at the previous order: the server is what decides, and an
+      // invented rollback could differ from what it actually holds.
+      setReloadToken((token) => token + 1);
+    });
+  }, [reorderLocally]);
 
   return {
     assistants,

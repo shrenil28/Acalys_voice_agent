@@ -35,6 +35,7 @@ const REQUIRED_PATHS = [
   "/dashboard/v1/assistants/{id}/analysis",
   "/dashboard/v1/assistants/{id}/advanced",
   "/dashboard/v1/assistants/{id}/advanced/server-url-secret",
+  "/dashboard/v1/assistants/order",
   "/dashboard/v1/assistants/{id}/duplicate",
   "/dashboard/v1/assistants/{id}/move",
   "/dashboard/v1/assistants/{id}/publish",

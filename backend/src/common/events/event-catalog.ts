@@ -164,6 +164,16 @@ export const PLATFORM_EVENTS = [
     webhookDeliverable: true,
   },
   {
+    type: "assistant.reordered",
+    domain: "assistants",
+    aggregateType: "assistant",
+    label: "Assistants reordered",
+    description: "Dashboard display ordering changed within a folder. Presentation-only, so not delivered externally.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
     type: "assistant.moved",
     domain: "assistants",
     aggregateType: "assistant",

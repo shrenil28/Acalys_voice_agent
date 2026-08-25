@@ -252,3 +252,17 @@ export async function patchAssistantSection(
     await api.patchMeta<DashboardAssistant>(`${path(assistantId)}/${section}`, updates, revision),
   );
 }
+
+/**
+ * Set the display order of every Assistant in one folder.
+ *
+ * The complete ordering is sent in one request rather than a move per Assistant: the new order
+ * lands in a single transaction, so a dropped request cannot leave the list half-reordered,
+ * and reordering a long list is not one round trip per row.
+ */
+export async function reorderAssistants(
+  assistantIds: string[],
+  folderId: string | null = null,
+): Promise<void> {
+  await api.put<{ ok: boolean }>("/assistants/order", { folderId, assistantIds });
+}
