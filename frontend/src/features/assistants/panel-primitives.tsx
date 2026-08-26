@@ -530,7 +530,7 @@ export function PanelShell({
         <span
           className={cn(
             "absolute left-1/2 h-full w-px -translate-x-1/2 transition-all",
-            dragging ? "w-0.5 bg-teal-400 shadow-[0_0_8px_rgba(45,212,191,0.7)]" : "bg-transparent group-hover:w-0.5 group-hover:bg-teal-400/60",
+            dragging ? "w-0.5 bg-white/40" : "bg-transparent group-hover:w-0.5 group-hover:bg-white/20",
           )}
         />
       </div>

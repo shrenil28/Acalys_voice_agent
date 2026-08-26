@@ -197,7 +197,7 @@ export function ToolsListPanel({
         <span
           className={cn(
             "ml-auto block h-full w-px transition-colors",
-            dragging ? "bg-teal-400" : "bg-zinc-800 group-hover:bg-teal-400/60",
+            dragging ? "bg-white/35" : "bg-zinc-800 group-hover:bg-white/20",
           )}
         />
       </div>

@@ -477,7 +477,7 @@ function SidePanel({
         <div
           className={cn(
             "absolute left-0 top-1/2 h-16 w-1 -translate-y-1/2 rounded-r-md transition-colors",
-            dragging ? "bg-teal-500" : "bg-zinc-800",
+            dragging ? "bg-white/35" : "bg-zinc-800",
           )}
         />
       </div>

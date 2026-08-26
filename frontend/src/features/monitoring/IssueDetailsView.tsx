@@ -403,7 +403,7 @@ export function IssueDetailsView({ monitorId }: { monitorId: string }) {
           onPointerDown={() => setDragging(true)}
           className={cn(
             "hidden w-1 shrink-0 cursor-col-resize transition-colors lg:block",
-            dragging ? "bg-teal-500/60" : "bg-transparent hover:bg-teal-500/30",
+            dragging ? "bg-white/30" : "bg-transparent hover:bg-white/15",
           )}
         />
 
