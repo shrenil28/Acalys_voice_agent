@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { axisTicks, formatTick, type InsightSeries } from "./insight-data";
 import type { ChartType } from "@/types/acalys-board";
 
@@ -126,6 +126,7 @@ function CartesianChart({ chart, series }: { chart: ChartType; series: InsightSe
   const clipId = useId();
   const hostRef = useRef<HTMLDivElement>(null);
   const [dimensions, setDimensions] = useState({ width: 600, height: 220 });
+  const [tooltip, setTooltip] = useState<{ index: number; x: number; y: number } | null>(null);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -168,13 +169,24 @@ function CartesianChart({ chart, series }: { chart: ChartType; series: InsightSe
   // before thirty dates fit across it.
   const labelEvery = Math.max(1, Math.ceil(count / 6));
 
+  const moveTooltip = (index: number, event: ReactPointerEvent<SVGRectElement>) => {
+    const host = hostRef.current?.getBoundingClientRect();
+    if (!host) return;
+    setTooltip({
+      index,
+      x: Math.min(host.width - 90, Math.max(90, event.clientX - host.left)),
+      y: Math.min(host.height - 72, Math.max(12, event.clientY - host.top + 12)),
+    });
+  };
+
   return (
-    <div ref={hostRef} className="flex h-full min-h-0 flex-col">
+    <div ref={hostRef} className="relative flex h-full min-h-0 flex-col">
       <svg
         viewBox={`0 0 ${width} ${height}`}
         className="h-full w-full"
         role="img"
         aria-label="Insight chart"
+        onPointerLeave={() => setTooltip(null)}
       >
         <defs>
           <clipPath id={clipId}>
@@ -221,9 +233,7 @@ function CartesianChart({ chart, series }: { chart: ChartType; series: InsightSe
                       width={barWidth}
                       height={PAD.top + plotHeight - y(value)}
                       fill={SERIES_COLORS[seriesIndex % SERIES_COLORS.length]}
-                    >
-                      <title>{`${point.label} · ${series.seriesNames[seriesIndex] ?? ""} · ${formatTick(value)}`}</title>
-                    </rect>
+                    />
                   );
                 }),
               )
@@ -268,7 +278,51 @@ function CartesianChart({ chart, series }: { chart: ChartType; series: InsightSe
             </text>
           ) : null,
         )}
+
+        {/* One transparent hit area per date makes hovering work over gaps and
+            reports every series, rather than only the individual bar under the pointer. */}
+        {series.points.map((point, index) => (
+          <rect
+            key={`hit-${point.label}-${index}`}
+            x={PAD.left + slot * index}
+            y={PAD.top}
+            width={slot}
+            height={plotHeight}
+            fill="transparent"
+            onPointerEnter={(event) => moveTooltip(index, event)}
+            onPointerMove={(event) => moveTooltip(index, event)}
+          />
+        ))}
       </svg>
+
+      {tooltip && series.points[tooltip.index] ? (
+        <div
+          role="tooltip"
+          className="pointer-events-none absolute z-20 min-w-32 -translate-x-1/2 rounded-md border border-zinc-700 bg-neutral-950/95 px-3 py-2 text-xs text-white shadow-xl"
+          style={{
+            left: tooltip.x,
+            top: tooltip.y,
+          }}
+        >
+          <p className="mb-1.5 font-medium text-white">{series.points[tooltip.index].label}</p>
+          <div className="space-y-1">
+            {series.seriesNames.map((name, seriesIndex) => (
+              <div key={name} className="flex items-center justify-between gap-4">
+                <span className="flex min-w-0 items-center gap-1.5 text-white/60">
+                  <span
+                    className="h-2 w-2 shrink-0 rounded-full"
+                    style={{ background: SERIES_COLORS[seriesIndex % SERIES_COLORS.length] }}
+                  />
+                  <span className="truncate">{name}</span>
+                </span>
+                <span className="font-medium tabular-nums text-white">
+                  {formatTick(series.points[tooltip.index].values[seriesIndex] ?? 0)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
 
       {series.seriesNames.length > 1 ? (
         <div className="shrink-0 px-4 pb-2">
