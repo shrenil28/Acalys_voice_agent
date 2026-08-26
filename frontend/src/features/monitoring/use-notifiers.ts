@@ -7,7 +7,35 @@
  */
 
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import { sanitizeStoredEntry, stripSecretBearing } from "@/lib/secret-safe-storage";
+import {
+  persisted,
+  persistedArray,
+  persistedObject,
+  sanitizeForStorage,
+  sanitizeStoredEntry,
+} from "@/lib/secret-safe-storage";
+
+/**
+ * Exactly what this store may put in browser storage.
+ *
+ * Declared rather than inferred, so a field added to `Notifier` without being added here is
+ * NOT persisted. For storage that must never hold secrets, an unforeseen field failing closed
+ * is the safe direction -- persisting whatever happens to be on the object is how an
+ * Authorization header's value got here in the first place.
+ */
+const PERSISTABLE_NOTIFIERS = persistedArray(
+  persistedObject({
+    id: persisted,
+    kind: persisted,
+    // The delivery destination. Not a secret, and losing it would break delivery.
+    value: persisted,
+    name: persisted,
+    timeoutSeconds: persisted,
+    authType: persisted,
+    // Header records may persist; the values they carry are still scrubbed by name after.
+    headers: persistedArray(persistedObject({ id: persisted, key: persisted, value: persisted })),
+  }),
+);
 
 const STORAGE_KEY = "acalys.notifiers.v1";
 
@@ -108,7 +136,14 @@ function write(next: Notifier[]) {
   cache = next;
   // Sanitized on the way out too, so a header carrying a token cannot be persisted at all.
   // The in-memory list keeps what the user typed for this session; only storage is stripped.
-  const { value, removed } = stripSecretBearing(next);
+  const { value, removed, undeclared } = sanitizeForStorage(next, PERSISTABLE_NOTIFIERS);
+  if (undeclared.length > 0 && process.env.NODE_ENV !== "production") {
+    // A field silently not persisted is a bug in the declaration above, and finding it in
+    // development beats finding it as a notifier setting that does not survive a reload.
+    console.error(
+      `Notifier fields not persisted because they are not declared persistable: ${undeclared.join(", ")}`,
+    );
+  }
   if (removed.length > 0 && process.env.NODE_ENV !== "production") {
     console.error(
       `Refusing to persist secret-bearing notifier fields to browser storage: ${removed.join(", ")}`,
