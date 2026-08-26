@@ -180,6 +180,28 @@ describe("notifier delivery headers", () => {
   });
 });
 
+describe("Assistant configuration", () => {
+  it("strips an Assistant's server URL secret", () => {
+    // `advanced.serverUrlSecret` is credential material by name. Nothing populates it today
+    // -- the editor sends secrets through a write-only endpoint -- but the field is persisted
+    // with the Assistant, so the store was one UI wiring away from leaking it silently.
+    const { value, removed } = stripSecretBearing([
+      {
+        id: "asst_1",
+        name: "Riley",
+        advanced: { serverUrl: "https://runtime.example.com/hooks", serverUrlSecret: "assistant-secret-leak" },
+      },
+    ]);
+
+    const serialized = JSON.stringify(value);
+    expect(serialized).not.toContain("assistant-secret-leak");
+    expect(removed).toContain("[0].advanced.serverUrlSecret");
+    // The destination is configuration, not a secret, and must survive.
+    expect(serialized).toContain("https://runtime.example.com/hooks");
+    expect(value).toMatchObject([{ id: "asst_1", name: "Riley" }]);
+  });
+});
+
 describe("false positives the header rule must not cause", () => {
   it("blanks the value when ANY name field is sensitive, not just the first one present", () => {
     // Taking the first string field meant a benign `key` shadowed a sensitive `header`, and

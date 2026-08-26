@@ -21,6 +21,7 @@ import {
   createScratchAssistant,
   type AssistantTemplateId,
 } from "./assistant-templates";
+import { sanitizeStoredEntry, stripSecretBearing } from "@/lib/secret-safe-storage";
 
 /**
  * Legacy fixture data used by still-fixture-backed surfaces such as eval previews.
@@ -303,14 +304,48 @@ function readStoredAssistants(): AcalysAssistant[] {
   }
 
   if (cachedStorageValue === raw) return cachedAssistants;
-  cachedStorageValue = raw;
-  cachedAssistants = parseStoredAssistants(raw);
+
+  // Sanitized before parsing, through the same boundary the settings and notifier stores use.
+  // An Assistant carries `advanced.serverUrlSecret`, which is credential material by name, and
+  // the shape is one UI wiring away from holding a real value -- at which point this store
+  // would have leaked it to browser storage with nobody noticing.
+  let clean = raw;
+  if (raw !== null) {
+    const action = sanitizeStoredEntry(raw);
+    if (action.kind === "remove") {
+      clean = null;
+      try {
+        window.localStorage.removeItem(STORAGE_KEY);
+      } catch {
+        // A cleanup that cannot be written is still applied in memory below.
+      }
+    } else if (action.kind === "rewrite") {
+      clean = action.raw;
+      try {
+        window.localStorage.setItem(STORAGE_KEY, action.raw);
+      } catch {
+        // Full or read-only storage. The sanitized value is still what this session uses;
+        // letting this throw would discard every Assistant over a failed cleanup write.
+      }
+    }
+  }
+
+  cachedStorageValue = clean;
+  cachedAssistants = parseStoredAssistants(clean);
   return cachedAssistants;
 }
 
 function publishAssistants(next: AcalysAssistant[]) {
   cachedAssistants = next;
-  const raw = JSON.stringify(next);
+  // The in-memory list keeps what the editor is working with; only what reaches storage is
+  // stripped. Secret material belongs in the encrypted server-side store, never here.
+  const { value, removed } = stripSecretBearing(next);
+  if (removed.length > 0 && process.env.NODE_ENV !== "production") {
+    console.error(
+      `Refusing to persist secret-bearing Assistant fields to browser storage: ${removed.join(", ")}`,
+    );
+  }
+  const raw = JSON.stringify(value);
   cachedStorageValue = raw;
   try {
     window.localStorage.setItem(STORAGE_KEY, raw);
