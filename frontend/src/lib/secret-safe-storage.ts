@@ -150,8 +150,17 @@ export function isSecretBearingKey(key: string): boolean {
 export type SanitizeResult = {
   /** The value with secret-bearing properties removed, at any depth. */
   value: unknown;
-  /** Dotted paths of everything removed, for tests and diagnostics. Never the values. */
+  /** Dotted paths of secret material removed. Never the values themselves. */
   removed: string[];
+  /**
+   * Dotted paths of unsafe keys dropped that are NOT secrets -- prototype-polluting names.
+   *
+   * Kept separate from `removed` so diagnostics stay honest about what was a secret, but
+   * still counted when deciding whether stored data has to be rewritten. Reporting nothing
+   * for them made `sanitizeStoredEntry` answer "keep", so the read path went on parsing the
+   * ORIGINAL string and the polluting key survived everything this guard exists to stop.
+   */
+  droppedUnsafeKeys: string[];
 };
 
 /**
@@ -164,15 +173,19 @@ export type SanitizeResult = {
 export function stripSecretBearing(input: unknown, path = ""): SanitizeResult {
   if (Array.isArray(input)) {
     const removed: string[] = [];
+    const droppedUnsafeKeys: string[] = [];
     const value = input.map((entry, index) => {
       const result = stripSecretBearing(entry, `${path}[${index}]`);
       removed.push(...result.removed);
+      droppedUnsafeKeys.push(...result.droppedUnsafeKeys);
       return result.value;
     });
-    return { value, removed };
+    return { value, removed, droppedUnsafeKeys };
   }
 
-  if (input === null || typeof input !== "object") return { value: input, removed: [] };
+  if (input === null || typeof input !== "object") {
+    return { value: input, removed: [], droppedUnsafeKeys: [] };
+  }
 
   const record = input as Record<string, unknown>;
 
@@ -207,11 +220,14 @@ export function stripSecretBearing(input: unknown, path = ""): SanitizeResult {
     "value" in record && applicableNames.some((candidate) => isSensitiveHeaderName(candidate));
 
   const removed: string[] = [];
+  const droppedUnsafeKeys: string[] = [];
   const value: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(record)) {
     const here = path ? `${path}.${key}` : key;
     if (POLLUTING_KEYS.has(key)) {
-      // Not reported as a removed secret -- it is not one -- but never copied either.
+      // Not a secret, so not reported as one -- but still recorded, because stored data
+      // containing it has to be rewritten rather than left as it is.
+      droppedUnsafeKeys.push(here);
       continue;
     }
     if (isSensitiveHeaderRecord && key === "value") {
@@ -229,9 +245,10 @@ export function stripSecretBearing(input: unknown, path = ""): SanitizeResult {
     }
     const result = stripSecretBearing(entry, here);
     removed.push(...result.removed);
+    droppedUnsafeKeys.push(...result.droppedUnsafeKeys);
     value[key] = result.value;
   }
-  return { value, removed };
+  return { value, removed, droppedUnsafeKeys };
 }
 
 /** What the read boundary should do with a stored entry. */
@@ -258,8 +275,9 @@ export function sanitizeStoredEntry(raw: string): StoredEntryAction {
     return { kind: "remove" };
   }
 
-  const { value, removed } = stripSecretBearing(parsed);
-  if (removed.length === 0) return { kind: "keep" };
+  const { value, removed, droppedUnsafeKeys } = stripSecretBearing(parsed);
+  // Either kind of change means the stored form is not what should be read back.
+  if (removed.length === 0 && droppedUnsafeKeys.length === 0) return { kind: "keep" };
 
   // Only once sanitizing has emptied the entry is removing it the right answer.
   const isEmptyObject =

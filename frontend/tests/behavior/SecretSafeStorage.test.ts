@@ -261,6 +261,31 @@ describe("policy semantics that must hold for the boundary to be trustworthy", (
     });
   });
 
+  it("rewrites stored data that contains a polluting key, rather than leaving it in place", () => {
+    // The guard rebuilt a clean object but reported nothing removed, so `sanitizeStoredEntry`
+    // answered "keep" and every read path went on parsing the ORIGINAL string -- the
+    // polluting key surviving everything the guard exists to stop. Asserted through the
+    // storage action, not just the rebuild, because that is where the decision is made.
+    // A literal string, because `{ __proto__: ... }` in an object literal SETS the prototype
+    // rather than creating an own property, so JSON.stringify would emit nothing at all.
+    const raw = '{"__proto__":{"polluted":"yes"},"org":{"name":"Acme"}}';
+    const action = sanitizeStoredEntry(raw);
+    expect(action.kind).toBe("rewrite");
+    if (action.kind !== "rewrite") throw new Error("expected a rewrite");
+    expect(action.raw).not.toContain("polluted");
+    expect(JSON.parse(action.raw)).toEqual({ org: { name: "Acme" } });
+  });
+
+  it("reports a polluting key as dropped but not as a removed secret", () => {
+    // Honest diagnostics: it was dropped because it is unsafe to copy, not because it held
+    // credential material. Conflating the two would make the secret paths meaningless.
+    const { removed, droppedUnsafeKeys } = stripSecretBearing(
+      JSON.parse('{"__proto__":{"x":1},"a":{"clientSecret":"s"}}'),
+    );
+    expect(removed).toEqual(["a.clientSecret"]);
+    expect(droppedUnsafeKeys).toEqual(["__proto__"]);
+  });
+
   it("never copies prototype-polluting keys out of untrusted storage", () => {
     // Anything running on the origin can write this storage. Assigning a parsed `__proto__`
     // onto a fresh object does not create an own property -- it replaces that object's
