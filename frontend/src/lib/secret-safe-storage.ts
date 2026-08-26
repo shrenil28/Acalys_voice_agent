@@ -182,14 +182,19 @@ export function stripSecretBearing(input: unknown, path = ""): SanitizeResult {
   // alone would blank the DESTINATION of a notifier a user happened to call "auth", silently
   // breaking delivery in the name of security. So `name` counts only when the record carries
   // nothing but header fields.
-  const unambiguous = ["key", "header"]
+  // EVERY applicable name field is checked, not the first one found. Taking the first meant
+  // `{ key: "Content-Type", header: "Authorization", value: "Bearer ..." }` was judged on
+  // `key`, found nothing sensitive, and persisted the token -- the guard failing open because
+  // a benign field happened to come first.
+  const unambiguousNames = ["key", "header"]
     .map((field) => record[field])
-    .find((candidate): candidate is string => typeof candidate === "string");
-  const named = typeof record["name"] === "string" ? (record["name"] as string) : undefined;
+    .filter((candidate): candidate is string => typeof candidate === "string");
   const shapedLikeHeader = Object.keys(record).every((field) => HEADER_RECORD_FIELDS.has(field));
-  const headerName = unambiguous ?? (shapedLikeHeader ? named : undefined);
+  const named = typeof record["name"] === "string" ? (record["name"] as string) : undefined;
+  const applicableNames =
+    shapedLikeHeader && named !== undefined ? [...unambiguousNames, named] : unambiguousNames;
   const isSensitiveHeaderRecord =
-    headerName !== undefined && "value" in record && isSensitiveHeaderName(headerName);
+    "value" in record && applicableNames.some((candidate) => isSensitiveHeaderName(candidate));
 
   const removed: string[] = [];
   const value: Record<string, unknown> = {};

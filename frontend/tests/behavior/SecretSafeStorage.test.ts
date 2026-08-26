@@ -181,6 +181,22 @@ describe("notifier delivery headers", () => {
 });
 
 describe("false positives the header rule must not cause", () => {
+  it("blanks the value when ANY name field is sensitive, not just the first one present", () => {
+    // Taking the first string field meant a benign `key` shadowed a sensitive `header`, and
+    // the token was persisted -- the guard failing open because of field ordering.
+    const conflicting = stripSecretBearing([
+      { id: "h1", key: "Content-Type", header: "Authorization", value: "Bearer ordering-leak" },
+    ]);
+    expect(JSON.stringify(conflicting.value)).not.toContain("ordering-leak");
+    expect(conflicting.removed).toContain("[0].value");
+
+    // And the reverse ordering.
+    const reversed = stripSecretBearing([
+      { id: "h2", header: "Content-Type", key: "X-Api-Key", value: "reverse-leak" },
+    ]);
+    expect(JSON.stringify(reversed.value)).not.toContain("reverse-leak");
+  });
+
   it("does not blank a notifier's destination just because the user named it 'auth'", () => {
     // Name-matching alone would treat { name: "auth", value: "https://..." } as a sensitive
     // header and blank the destination, silently breaking delivery in the name of security.

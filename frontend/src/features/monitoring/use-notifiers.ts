@@ -88,7 +88,15 @@ function read(): Notifier[] {
       return cache;
     }
     const clean = action.kind === "rewrite" ? action.raw : raw;
-    if (action.kind === "rewrite") window.localStorage.setItem(STORAGE_KEY, clean);
+    if (action.kind === "rewrite") {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, clean);
+      } catch {
+        // A full or read-only store cannot accept the rewrite. The sanitized value is still
+        // good and is what this session uses; letting this throw would drop into the outer
+        // catch and empty the list, losing every notifier over a failed cleanup write.
+      }
+    }
     cache = (JSON.parse(clean) as unknown[]).map(normalize);
   } catch {
     cache = EMPTY;
