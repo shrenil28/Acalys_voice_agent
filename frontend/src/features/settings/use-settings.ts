@@ -49,6 +49,8 @@ export type Invitation = { id: string; email: string; role: string };
  * the shape cannot be reintroduced by accident.
  */
 
+import { sanitizeStoredEntry, stripSecretBearing } from "./secret-safe-storage";
+
 export type SettingsState = {
   org: OrgSettings;
   profile: Profile;
@@ -87,10 +89,50 @@ let cache: SettingsState | null = null;
 const listeners = new Set<() => void>();
 const SERVER_SNAPSHOT = defaults();
 
+/**
+ * Remove secret residue before anything can read it.
+ *
+ * This runs inside the read path rather than in an effect somewhere, so an unsanitized value
+ * is never returned to a caller at all. An effect runs after React has mounted and after this
+ * store has already hydrated, by which point the plaintext has been reconstructed into memory
+ * and into whatever read it during startup.
+ *
+ * It is also global for that reason: every consumer of settings comes through here, so the
+ * cleanup no longer depends on the user happening to open the page that mounted it.
+ */
+function readSanitizedRaw(): string | null {
+  let raw: string | null = null;
+  try {
+    raw = window.localStorage.getItem(STORAGE_KEY);
+  } catch {
+    // Private windows and blocked site data throw on access. A cleanup that cannot run must
+    // not break the page it runs on.
+    return null;
+  }
+  if (raw === null) return null;
+
+  const action = sanitizeStoredEntry(raw);
+  try {
+    if (action.kind === "remove") {
+      window.localStorage.removeItem(STORAGE_KEY);
+      return null;
+    }
+    if (action.kind === "rewrite") {
+      window.localStorage.setItem(STORAGE_KEY, action.raw);
+      return action.raw;
+    }
+  } catch {
+    // Write-back can fail on a full or read-only store. The sanitized value is still what
+    // gets returned, so nothing secret reaches application state either way.
+    return action.kind === "rewrite" ? action.raw : null;
+  }
+  return raw;
+}
+
 function read(): SettingsState {
   if (cache) return cache;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = readSanitizedRaw();
     const stored = raw ? (JSON.parse(raw) as Partial<SettingsState>) : null;
     const base = defaults();
     cache = stored
@@ -110,8 +152,19 @@ function read(): SettingsState {
 
 function write(next: SettingsState) {
   cache = next;
+  // Sanitized on the way out as well as on the way in. The guard is a policy about the
+  // storage boundary, not a check for one field name, so a future shape that nests secret
+  // material cannot reintroduce the defect by not looking like the old one.
+  const { value, removed } = stripSecretBearing(next);
+  if (removed.length > 0 && process.env.NODE_ENV !== "production") {
+    // Loud in development, because reaching here means a caller tried to persist secret
+    // material and the only reason it did not is this guard.
+    console.error(
+      `Refusing to persist secret-bearing settings fields to browser storage: ${removed.join(", ")}`,
+    );
+  }
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value));
   } catch {
     // Storage can be full or blocked; the in-memory state still works.
   }

@@ -73,9 +73,9 @@ test("no module mentions browser storage and a secret field name together", () =
 test("nothing shaped like a secret is written to browser storage", () => {
   const offenders = sourceFiles(SOURCE_ROOT)
     .filter((file) => /\b(localStorage|sessionStorage)\s*\.\s*setItem/.test(code(file)))
-    // The purge helper exists precisely to REMOVE persisted secrets, so it necessarily names
-    // the key it strips; it writes back a value with that key deleted.
-    .filter((file) => !file.endsWith("legacy-credential-storage.ts"))
+    // The sanitizer exists precisely to REMOVE persisted secrets, so it necessarily names the
+    // field patterns it strips; it writes back a value with those deleted.
+    .filter((file) => !file.endsWith("secret-safe-storage.ts"))
     .filter((file) => {
       const source = code(file);
       return SECRET_FIELD.test(source) || SECRET_KEY_ASSIGNMENT.test(source);
@@ -94,19 +94,56 @@ test("the settings store holds no credentials", () => {
   assert.doesNotMatch(source, /CustomCredential/);
 });
 
-test("credential secrets left by the previous implementation are purged", () => {
+test("credential secrets left by the previous implementation are purged at app bootstrap", () => {
   // Not writing new secrets is only half the fix: anyone who used the old dialog already has
   // one sitting in their browser.
-  const purge = code(path.join(SOURCE_ROOT, "features/settings/legacy-credential-storage.ts"));
+  const purge = code(path.join(SOURCE_ROOT, "features/settings/secret-safe-storage.ts"));
   assert.match(purge, /removeItem|setItem/);
-  const consumer = code(path.join(SOURCE_ROOT, "features/settings/use-credentials.ts"));
-  assert.match(consumer, /purgeLegacyCredentialStorage/);
+
+  // At module scope in the provider every page mounts, so it runs before React renders and
+  // before any store hydrates. An effect in a page-specific hook runs too late -- the
+  // plaintext is already in memory -- and never runs at all for a user who does not open
+  // that page. A browser test caught exactly that.
+  const provider = code(path.join(SOURCE_ROOT, "features/auth/AuthProvider.tsx"));
+  assert.match(provider, /purgeSecretResidueFromBrowserStorage\(\);/);
+  assert.doesNotMatch(provider, /useEffect\(\s*\(\)\s*=>\s*\{?\s*purgeSecretResidueFromBrowserStorage/);
 });
 
 test("recovered storage secrets are destroyed rather than uploaded", () => {
   // Migrating them would turn an insecure browser cache into authoritative server state
   // without the user asking, treating values of unknown provenance as trustworthy.
-  const purge = code(path.join(SOURCE_ROOT, "features/settings/legacy-credential-storage.ts"));
+  const purge = code(path.join(SOURCE_ROOT, "features/settings/secret-safe-storage.ts"));
   assert.doesNotMatch(purge, /\bfetch\b/);
   assert.doesNotMatch(purge, /@\/lib\/api/);
+});
+
+test("there is exactly one browser-storage sanitization boundary", () => {
+  // The composition bug this pins: a superseded purge helper survived alongside the new
+  // sanitizer and stayed wired into a Settings-only hook. The new one rewrote an entry to
+  // "preferences, no credentials"; the old one read that as "nothing to strip, delete it"
+  // and destroyed the preferences. Two plausible cleanups, wrong together.
+  //
+  // Security cleanup belongs at the bootstrap/storage boundary and nowhere else.
+  const files = sourceFiles(SOURCE_ROOT);
+
+  const owners = files
+    .filter((file) => /purgeSecretResidueFromBrowserStorage\s*\(/.test(code(file)))
+    .map((file) => path.relative(SOURCE_ROOT, file))
+    .sort();
+  assert.deepEqual(owners, ["features/auth/AuthProvider.tsx", "features/settings/secret-safe-storage.ts"]);
+
+  const legacy = files
+    .filter((file) => /legacy-credential-storage|purgeLegacyCredentialStorage/.test(code(file)))
+    .map((file) => path.relative(SOURCE_ROOT, file));
+  assert.deepEqual(legacy, [], `superseded purge implementation present: ${legacy.join(", ")}`);
+
+  // Storage removal belongs to the sanitizer and the settings store's own sanitized read
+  // path. Any OTHER feature file removing storage entries is a second cleanup path, which is
+  // how the duplicate arose.
+  const strayCleanups = files
+    .filter((file) => !file.endsWith("secret-safe-storage.ts"))
+    .filter((file) => !file.endsWith("use-settings.ts"))
+    .filter((file) => /(localStorage|sessionStorage)\s*\.\s*removeItem/.test(code(file)))
+    .map((file) => path.relative(SOURCE_ROOT, file));
+  assert.deepEqual(strayCleanups, [], `storage cleanup outside the boundary: ${strayCleanups.join(", ")}`);
 });

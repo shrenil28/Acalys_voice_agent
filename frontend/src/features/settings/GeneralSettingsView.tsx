@@ -28,7 +28,10 @@ import { useSettings } from "@/features/settings/use-settings";
 
 export function GeneralSettingsView() {
   const { settings, hydrated, patchOrg, setHideChannelPrompt } = useSettings();
-  const serverCredentials = useServerCredentials();
+  // Only credentials that can authenticate an outbound Runtime Server request. The server
+  // answers this from safe metadata and still enforces it on attachment; this stops the
+  // picker offering something that would be rejected on save.
+  const serverCredentials = useServerCredentials("runtime_server_auth");
   // Real credentials from the encrypted server-side store; the browser settings store
   // deliberately no longer holds any.
   const org = settings.org;

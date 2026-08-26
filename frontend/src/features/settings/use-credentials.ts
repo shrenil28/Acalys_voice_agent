@@ -24,11 +24,11 @@ import {
   createCredential,
   deleteCredential,
   listCredentials,
+  type CredentialCapability,
   rotateCredential,
   type CreateCredentialInput,
   type OrganizationCredential,
 } from "@/lib/api/credentials";
-import { purgeLegacyCredentialStorage } from "./legacy-credential-storage";
 
 export type CredentialsStatus =
   | { kind: "loading" }
@@ -37,21 +37,22 @@ export type CredentialsStatus =
   | { kind: "working" }
   | { kind: "failed"; message: string };
 
-export function useServerCredentials() {
+/**
+ * @param capability restricts the list to credentials able to satisfy it. The server answers
+ * this from indexed columns without decrypting anything, and remains the authority: filtering
+ * here is convenience so a picker does not offer something the attachment boundary rejects.
+ */
+export function useServerCredentials(capability?: CredentialCapability) {
   const [status, setStatus] = useState<CredentialsStatus>({ kind: "loading" });
   const [credentials, setCredentials] = useState<OrganizationCredential[]>([]);
   const [reloadToken, setReloadToken] = useState(0);
-
-  // Runs before the first read so a secret left by the previous implementation is gone
-  // whether or not the list request succeeds.
-  useEffect(() => { purgeLegacyCredentialStorage(); }, []);
 
   useEffect(() => {
     let disposed = false;
     const controller = new AbortController();
     const load = async () => {
       try {
-        const rows = await listCredentials({ signal: controller.signal });
+        const rows = await listCredentials({ signal: controller.signal, ...(capability ? { capability } : {}) });
         if (disposed) return;
         setCredentials(rows);
         setStatus({ kind: "ready" });
@@ -65,7 +66,7 @@ export function useServerCredentials() {
     };
     void load();
     return () => { disposed = true; controller.abort(); };
-  }, [reloadToken]);
+  }, [capability, reloadToken]);
 
   const reload = useCallback(() => {
     setStatus({ kind: "loading" });

@@ -11,6 +11,19 @@ import {
 } from "react";
 import { AcalysApiError } from "@/lib/api/client";
 import { authApi, type LoginInput, type SessionInfo, type SignupInput } from "@/lib/api/auth";
+import { purgeSecretResidueFromBrowserStorage } from "@/features/settings/secret-safe-storage";
+
+/**
+ * Runs when this module is evaluated -- before React renders and before any store hydrates.
+ *
+ * Deliberately not an effect and not tied to a page. An earlier version cleaned up inside a
+ * `useEffect` in a credentials hook, so the plaintext had already been reconstructed into
+ * memory by the time it fired, and a user who never opened that page kept it indefinitely.
+ * Sanitizing in the settings read path is necessary but not sufficient on its own: a page
+ * with no settings consumer never reads, so nothing would trigger it there -- which is what
+ * the browser test caught.
+ */
+purgeSecretResidueFromBrowserStorage();
 
 export type AuthStatus = "loading" | "authenticated" | "unauthenticated" | "unavailable";
 
