@@ -63,20 +63,35 @@ async function seedLegacyResidue(page: Page, extra: Record<string, unknown> = {}
   );
 }
 
+/**
+ * Wait for the app to have actually rendered.
+ *
+ * `networkidle` was used here and is the wrong signal: it requires 500ms with no network
+ * activity at all, so any polling or keepalive makes it time out regardless of whether the
+ * page is ready. The organization button is the same rendered-app signal the rest of the
+ * suite waits on, and the bootstrap purge runs when the bundle is evaluated, so seeing it
+ * means the purge has already happened.
+ */
+async function appReady(page: Page, organization: string) {
+  await expect(page.getByRole("button", { name: organization }).first()).toBeVisible({
+    timeout: 20_000,
+  });
+}
+
 async function storedSettings(page: Page): Promise<string | null> {
   return page.evaluate((key) => window.localStorage.getItem(key), SETTINGS_KEY);
 }
 
 test.describe.serial("legacy credential residue in browser storage", () => {
   test("is purged on the next load, without the user visiting Settings", async ({ page }) => {
-    await signup(page, "residue-purge");
+    const account = await signup(page, "residue-purge");
     await seedLegacyResidue(page);
 
     // Reload onto the dashboard, NOT onto Settings. The cleanup used to live in an effect
     // that only ran when a credentials-consuming page mounted, so a user who never opened
     // Settings kept the plaintext indefinitely.
     await page.goto("/");
-    await page.waitForLoadState("networkidle");
+    await appReady(page, account.organization);
 
     const raw = await storedSettings(page);
     expect(raw ?? "").not.toContain(LEGACY_SECRET);
@@ -94,7 +109,7 @@ test.describe.serial("legacy credential residue in browser storage", () => {
   });
 
   test("never reaches the DOM, and is not sent to the server", async ({ page }) => {
-    await signup(page, "residue-dom");
+    const account = await signup(page, "residue-dom");
     await seedLegacyResidue(page);
 
     // Every request body and URL is inspected, so a "cleanup" that helpfully uploaded the
@@ -113,7 +128,7 @@ test.describe.serial("legacy credential residue in browser storage", () => {
     page.on("console", (message) => consoleText.push(message.text()));
 
     await page.goto("/settings/organization");
-    await page.waitForLoadState("networkidle");
+    await appReady(page, account.organization);
 
     expect(leaked).toEqual([]);
     expect(await page.content()).not.toContain(LEGACY_SECRET);
@@ -130,20 +145,25 @@ test.describe.serial("legacy credential residue in browser storage", () => {
   });
 
   test("does not come back when settings are saved again", async ({ page }) => {
-    await signup(page, "residue-resave");
+    const account = await signup(page, "residue-resave");
     await seedLegacyResidue(page);
     await page.goto("/settings/organization");
-    await page.waitForLoadState("networkidle");
+    await appReady(page, account.organization);
 
-    // Change a real preference so the store writes the whole object back out.
+    // A real persisted write is the whole point of this test. The previous version fell back
+    // to dispatching a resize event when the control was not visible, which mutates nothing
+    // -- so it could pass without the write path ever running.
     const timeout = page.getByLabel(/timeout/i).first();
-    if (await timeout.isVisible().catch(() => false)) {
-      await timeout.fill("31");
-      await timeout.blur();
-    } else {
-      await page.evaluate(() => window.dispatchEvent(new Event("resize")));
-    }
-    await page.waitForTimeout(500);
+    await expect(timeout).toBeVisible({ timeout: 15_000 });
+    await timeout.fill("31");
+    await timeout.blur();
+
+    // Wait for the store to have actually persisted, rather than for a fixed delay.
+    await expect
+      .poll(async () => JSON.parse((await storedSettings(page)) ?? "{}")?.org?.timeout, {
+        timeout: 15_000,
+      })
+      .toBe(31);
 
     const raw = await storedSettings(page);
     expect(raw ?? "").not.toContain(LEGACY_SECRET);
@@ -156,7 +176,7 @@ test.describe.serial("legacy credential residue in browser storage", () => {
     // credentials key" as "delete the entry", so opening Settings destroyed the preferences
     // the sanitizer had just preserved. Two cleanup paths, individually plausible, wrong in
     // composition.
-    await signup(page, "residue-sanitized");
+    const account = await signup(page, "residue-sanitized");
     await page.evaluate(
       ([key]) => {
         window.localStorage.setItem(
@@ -171,7 +191,7 @@ test.describe.serial("legacy credential residue in browser storage", () => {
     );
 
     await page.goto("/settings/organization");
-    await page.waitForLoadState("networkidle");
+    await appReady(page, account.organization);
 
     const parsed = JSON.parse((await storedSettings(page)) ?? "null");
     expect(parsed).toMatchObject({
@@ -181,7 +201,7 @@ test.describe.serial("legacy credential residue in browser storage", () => {
   });
 
   test("an entry holding only preferences is left intact", async ({ page }) => {
-    await signup(page, "residue-preferences");
+    const account = await signup(page, "residue-preferences");
     // No credential material at all. The previous helper deleted the whole entry in this
     // case, so a user who never created a credential lost every unrelated preference.
     await page.evaluate(
@@ -195,7 +215,7 @@ test.describe.serial("legacy credential residue in browser storage", () => {
     );
 
     await page.goto("/");
-    await page.waitForLoadState("networkidle");
+    await appReady(page, account.organization);
 
     const parsed = JSON.parse((await storedSettings(page)) ?? "null");
     expect(parsed).toMatchObject({

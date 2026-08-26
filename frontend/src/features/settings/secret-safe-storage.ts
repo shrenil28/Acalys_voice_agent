@@ -84,8 +84,41 @@ const SAFE_NAMES = new Set([
   "secretrotatedat",
 ]);
 
+/**
+ * Header names whose VALUE is credential material.
+ *
+ * Headers are stored as `{ key, value }` records, so a policy that inspects property names
+ * only sees `key` and `value` and lets `{ key: "Authorization", value: "Bearer ..." }`
+ * straight through. The sensitive part is the name a user typed INTO a value, which is why
+ * this is matched separately from the property-name policy.
+ */
+const SENSITIVE_HEADER_NAMES = new Set([
+  "authorization",
+  "proxyauthorization",
+  "cookie",
+  "setcookie",
+  "xapikey",
+  "apikey",
+  "xauthtoken",
+  "xaccesstoken",
+  "xamzsecuritytoken",
+  "xcsrftoken",
+  "xsrftoken",
+]);
+
+/** Suffixes that make a header name credential-bearing whatever its prefix. */
+const SENSITIVE_HEADER_SUFFIXES = ["token", "secret", "apikey", "password", "credential", "auth"] as const;
+
 function normalizeKey(key: string): string {
   return key.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+/** Whether a header NAME means its value is credential material. */
+export function isSensitiveHeaderName(headerName: string): boolean {
+  const normalized = normalizeKey(headerName);
+  if (normalized === "") return false;
+  if (SENSITIVE_HEADER_NAMES.has(normalized)) return true;
+  return SENSITIVE_HEADER_SUFFIXES.some((suffix) => normalized.endsWith(suffix));
 }
 
 /** Whether a property name denotes secret material, by policy rather than by known shape. */
@@ -123,9 +156,23 @@ export function stripSecretBearing(input: unknown, path = ""): SanitizeResult {
 
   if (input === null || typeof input !== "object") return { value: input, removed: [] };
 
+  const record = input as Record<string, unknown>;
+
+  // A header record carries its sensitivity in the NAME the user typed, not in the property
+  // names, so `{ key: "Authorization", value: "Bearer ..." }` defeats a key-name policy
+  // entirely. The value is blanked rather than the record dropped: the header itself is
+  // legitimate configuration, and only what it carries is secret.
+  const headerName = ["key", "name", "header"]
+    .map((field) => record[field])
+    .find((candidate): candidate is string => typeof candidate === "string");
+  if (headerName !== undefined && "value" in record && isSensitiveHeaderName(headerName)) {
+    const blanked: Record<string, unknown> = { ...record, value: "" };
+    return { value: blanked, removed: [path ? `${path}.value` : "value"] };
+  }
+
   const removed: string[] = [];
   const value: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(input as Record<string, unknown>)) {
+  for (const [key, entry] of Object.entries(record)) {
     const here = path ? `${path}.${key}` : key;
     if (isSecretBearingKey(key)) {
       removed.push(here);
@@ -197,9 +244,12 @@ export const SETTINGS_STORAGE_KEYS = ["acalys.settings.v1"] as const;
  */
 export function purgeSecretResidueFromBrowserStorage(): void {
   if (typeof window === "undefined") return;
-  for (const storage of [window.localStorage, window.sessionStorage]) {
+  // The property access itself throws in a private window or with site data blocked, so it
+  // has to be inside the guard rather than in the loop header.
+  for (const acquire of [() => window.localStorage, () => window.sessionStorage]) {
     for (const key of SETTINGS_STORAGE_KEYS) {
       try {
+        const storage = acquire();
         const raw = storage.getItem(key);
         if (raw === null) continue;
         const action = sanitizeStoredEntry(raw);

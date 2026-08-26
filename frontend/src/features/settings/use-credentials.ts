@@ -19,7 +19,7 @@
  *     re-enters what they still want, through a flow that encrypts it.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   createCredential,
   deleteCredential,
@@ -46,14 +46,24 @@ export function useServerCredentials(capability?: CredentialCapability) {
   const [status, setStatus] = useState<CredentialsStatus>({ kind: "loading" });
   const [credentials, setCredentials] = useState<OrganizationCredential[]>([]);
   const [reloadToken, setReloadToken] = useState(0);
+  /**
+   * Bumped by every mutation, so an in-flight list response that started BEFORE it can be
+   * recognised as stale. Without this, a slow initial GET landing after a create overwrites
+   * the newer local state and the credential the user just made disappears until reload --
+   * which reads as the create having silently failed.
+   */
+  const mutations = useRef(0);
 
   useEffect(() => {
     let disposed = false;
+    const startedAtMutation = mutations.current;
     const controller = new AbortController();
     const load = async () => {
       try {
         const rows = await listCredentials({ signal: controller.signal, ...(capability ? { capability } : {}) });
-        if (disposed) return;
+        // Stale if anything was created, rotated or deleted while this was in flight. The
+        // local state is newer than the snapshot in that case.
+        if (disposed || mutations.current !== startedAtMutation) return;
         setCredentials(rows);
         setStatus({ kind: "ready" });
       } catch (error) {
@@ -77,6 +87,7 @@ export function useServerCredentials(capability?: CredentialCapability) {
     setStatus({ kind: "working" });
     try {
       const created = await createCredential(input);
+      mutations.current += 1;
       setCredentials((current) => [created, ...current]);
       setStatus({ kind: "ready" });
       return created;
@@ -92,6 +103,7 @@ export function useServerCredentials(capability?: CredentialCapability) {
     setStatus({ kind: "working" });
     try {
       const rotated = await rotateCredential(id, secret);
+      mutations.current += 1;
       setCredentials((current) => current.map((row) => (row.id === id ? rotated : row)));
       setStatus({ kind: "ready" });
       return rotated;
@@ -105,6 +117,7 @@ export function useServerCredentials(capability?: CredentialCapability) {
     setStatus({ kind: "working" });
     try {
       await deleteCredential(id);
+      mutations.current += 1;
       setCredentials((current) => current.filter((row) => row.id !== id));
       setStatus({ kind: "ready" });
     } catch (error) {

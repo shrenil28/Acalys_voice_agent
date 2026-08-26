@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   isSecretBearingKey,
+  isSensitiveHeaderName,
   sanitizeStoredEntry,
   stripSecretBearing,
 } from "@/features/settings/secret-safe-storage";
@@ -73,6 +74,53 @@ describe("stripping secret material", () => {
     const { removed } = stripSecretBearing({ a: { clientSecret: "leak-me" } });
     expect(removed).toEqual(["a.clientSecret"]);
     expect(removed.join(" ")).not.toContain("leak-me");
+  });
+});
+
+describe("header records", () => {
+  it.each(["Authorization", "authorization", "Proxy-Authorization", "Cookie", "X-Api-Key", "x-auth-token", "X-Custom-Secret"])(
+    "treats %s as carrying credential material in its value",
+    (headerName) => {
+      expect(isSensitiveHeaderName(headerName)).toBe(true);
+    },
+  );
+
+  it.each(["Content-Type", "Accept", "X-Request-Id", "User-Agent", ""])("leaves %s alone", (headerName) => {
+    expect(isSensitiveHeaderName(headerName)).toBe(false);
+  });
+
+  it("blanks the value of a sensitive header without dropping the header", () => {
+    // The sensitivity lives in the NAME the user typed into a value, so a policy that only
+    // inspects property names sees `key` and `value` and lets the bearer token straight
+    // through to storage. The header itself is legitimate configuration; only what it
+    // carries is secret, so the record survives with an empty value.
+    const { value, removed } = stripSecretBearing({
+      org: {
+        headers: [
+          { id: "h1", key: "Authorization", value: "Bearer super-secret-token" },
+          { id: "h2", key: "Content-Type", value: "application/json" },
+        ],
+      },
+    });
+
+    expect(JSON.stringify(value)).not.toContain("super-secret-token");
+    expect(removed).toContain("org.headers[0].value");
+    expect(value).toMatchObject({
+      org: {
+        headers: [
+          { id: "h1", key: "Authorization", value: "" },
+          { id: "h2", key: "Content-Type", value: "application/json" },
+        ],
+      },
+    });
+  });
+
+  it("catches a sensitive header however the record names its fields", () => {
+    const { value } = stripSecretBearing([
+      { name: "Cookie", value: "session=leak-me" },
+      { header: "X-Api-Key", value: "key-leak-me" },
+    ]);
+    expect(JSON.stringify(value)).not.toContain("leak-me");
   });
 });
 
