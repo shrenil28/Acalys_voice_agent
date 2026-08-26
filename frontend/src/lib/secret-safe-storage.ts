@@ -212,7 +212,14 @@ export function stripSecretBearing(input: unknown, path = ""): SanitizeResult {
   const unambiguousNames = ["key", "header"]
     .map((field) => record[field])
     .filter((candidate): candidate is string => typeof candidate === "string");
-  const shapedLikeHeader = Object.keys(record).every((field) => HEADER_RECORD_FIELDS.has(field));
+  // Polluting keys are excluded before judging the shape, because they are dropped anyway and
+  // their presence must not change how the rest of the record is classified. Counting them
+  // meant adding `__proto__` to a record made `shapedLikeHeader` false, the `name` spelling
+  // stopped counting, and `{ name: "Authorization", value: "Bearer ..." }` was preserved --
+  // one guard disabling the other, and a way to defeat the header rule on purpose.
+  const shapedLikeHeader = Object.keys(record)
+    .filter((field) => !POLLUTING_KEYS.has(field))
+    .every((field) => HEADER_RECORD_FIELDS.has(field));
   const named = typeof record["name"] === "string" ? (record["name"] as string) : undefined;
   const applicableNames =
     shapedLikeHeader && named !== undefined ? [...unambiguousNames, named] : unambiguousNames;
