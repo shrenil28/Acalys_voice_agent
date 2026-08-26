@@ -50,8 +50,10 @@ const REQUIRED_PATHS = [
   "/assistant/{id}",
   "/call",
   "/call/{id}",
+  "/call/{id}/web-session",
   "/dashboard/v1/calls",
   "/dashboard/v1/calls/{id}",
+  "/dashboard/v1/calls/{id}/web-session",
 ] as const;
 
 describe("phase-one OpenAPI contract", () => {

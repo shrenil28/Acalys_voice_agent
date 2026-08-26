@@ -31,6 +31,7 @@ const PREFIX = {
   callDispatchJob: "calldj",
   callDispatchAttempt: "callda",
   callConcurrencyLease: "callcl",
+  runtimeSession: "rts",
   durableJob: "djob",
   webhookDelivery: "whd",
   webhookReplay: "whr",

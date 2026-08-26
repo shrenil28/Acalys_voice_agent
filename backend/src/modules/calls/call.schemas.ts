@@ -73,6 +73,7 @@ export const CallSchedulePlanSchema = z.object({
 });
 
 export const CallTransportSchema = z.object({ type: z.literal("web") }).strict();
+export const CallIdSchema = z.string().trim().regex(/^call_[0-9a-hjkmnp-tv-z]{26}$/, "Invalid Call id.");
 
 export const CreateCallSchema = z.object({
   assistantId: z.string().trim().min(1).max(100).optional(),

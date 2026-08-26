@@ -30,6 +30,7 @@ export const callTypeEnum = pgEnum("call_type", ["webCall", "outboundPhoneCall",
 export const callStatusEnum = pgEnum("call_status", ["scheduled", "queued", "ringing", "in-progress", "forwarding", "ended"]);
 export const callDispatchJobStateEnum = pgEnum("call_dispatch_job_state", ["pending", "leased", "dispatched", "retry_wait", "completed", "dead_letter", "cancelled"]);
 export const callDispatchAttemptStateEnum = pgEnum("call_dispatch_attempt_state", ["leased", "dispatched", "retry_wait", "expired", "completed", "dead_letter", "cancelled"]);
+export const runtimeSessionStateEnum = pgEnum("runtime_session_state", ["provisioning", "ready", "active", "failed", "ended"]);
 
 export const users = pgTable(
   "users",
@@ -964,6 +965,36 @@ export const callRuntimeResolutions = pgTable(
     uniqueIndex("call_runtime_resolutions_call_uidx").on(table.callId),
     index("call_runtime_resolutions_org_call_idx").on(table.orgId, table.callId),
     index("call_runtime_resolutions_assistant_version_idx").on(table.orgId, table.assistantVersionId),
+  ],
+);
+
+export const runtimeSessions = pgTable(
+  "runtime_sessions",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull().references(() => calls.id, { onDelete: "cascade" }),
+    assistantVersionId: text("assistant_version_id").notNull().references(() => assistantVersions.id, { onDelete: "restrict" }),
+    provider: text("provider").$type<"livekit">().notNull(),
+    providerRoomName: text("provider_room_name").notNull(),
+    state: runtimeSessionStateEnum("state").notNull(),
+    provisionAttempt: integer("provision_attempt").notNull().default(1),
+    provisionLeaseTokenHash: text("provision_lease_token_hash"),
+    provisionLeaseExpiresAt: timestamp("provision_lease_expires_at", { withTimezone: true, mode: "date" }),
+    readyAt: timestamp("ready_at", { withTimezone: true, mode: "date" }),
+    activeAt: timestamp("active_at", { withTimezone: true, mode: "date" }),
+    failedAt: timestamp("failed_at", { withTimezone: true, mode: "date" }),
+    failureCode: text("failure_code"),
+    failureMessage: text("failure_message"),
+    endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),
+    endedReason: text("ended_reason"),
+    ...timestamps,
+  },
+  (table) => [
+    unique("runtime_sessions_call_uidx").on(table.callId),
+    unique("runtime_sessions_provider_room_uidx").on(table.provider, table.providerRoomName),
+    index("runtime_sessions_org_call_idx").on(table.orgId, table.callId),
+    index("runtime_sessions_state_updated_idx").on(table.state, table.updatedAt),
   ],
 );
 

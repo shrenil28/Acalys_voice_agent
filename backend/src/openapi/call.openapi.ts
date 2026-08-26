@@ -37,6 +37,20 @@ const filterOptionsResponse = {
   content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/CallFilterOption" } } } },
 };
 
+const webSessionResponses = {
+  "201": {
+    description: "A short-lived, least-privilege participant credential for the durable room bound to this exact web Call.",
+    content: { "application/json": { schema: { $ref: "#/components/schemas/WebRuntimeAdmission" } } },
+  },
+  "401": errorResponse("Authentication missing or invalid"),
+  "403": errorResponse("call:write permission missing or the API-key Assistant allowlist denies this Call"),
+  "404": errorResponse("Call not found in the authenticated organization"),
+  "409": errorResponse("Call is not a web Call, already ended, lacks an exact admitted published runtime, or room provisioning is currently owned by another request"),
+  "422": errorResponse("Malformed Call id"),
+  "429": rateLimitResponse,
+  "503": errorResponse("Realtime transport is unavailable or room provisioning failed and may be retried"),
+};
+
 const createResponses = {
   "201": {
     description: "Created. Batch requests return an array; single/web requests return one Call. Saved Squad targets retain squadId while the accepted Call runtime materializes the Squad entry Assistant. subscriptionLimits is informational; durable dispatcher leases remain authoritative for concurrency admission.",
@@ -143,6 +157,16 @@ export const CALL_PATHS: Record<string, any> = {
       },
     },
   },
+  "/call/{id}/web-session": {
+    post: {
+      tags: ["Calls"],
+      summary: "Admit the caller into an existing web Call room",
+      description: "Creates or idempotently recovers the durable realtime room bound to this organization-owned web Call, then returns a short-lived participant token. The endpoint never accepts organization, Assistant, version, room, participant identity, or provider input: all execution identity comes from the authenticated principal and the Call's immutable admission resolution.",
+      security: apiKeySecurity,
+      parameters: [{ $ref: "#/components/parameters/ResourceId" }],
+      responses: webSessionResponses,
+    },
+  },
   "/dashboard/v1/calls": {
     get: {
       tags: ["Dashboard Calls"],
@@ -176,6 +200,16 @@ export const CALL_PATHS: Record<string, any> = {
         "404": errorResponse("Call not found in caller organization"),
         "429": rateLimitResponse,
       },
+    },
+  },
+  "/dashboard/v1/calls/{id}/web-session": {
+    post: {
+      tags: ["Dashboard Calls"],
+      summary: "Admit the dashboard caller into an existing web Call room",
+      description: "Dashboard-session equivalent of the public web-session admission endpoint. The persisted Call and its exact published runtime resolution are authoritative; editor state is never read.",
+      security: dashboardSecurity,
+      parameters: [{ $ref: "#/components/parameters/ResourceId" }],
+      responses: webSessionResponses,
     },
   },
   "/dashboard/v1/logs/calls/filter-options": {
@@ -232,6 +266,18 @@ export const CALL_PATHS: Record<string, any> = {
 };
 
 export const CALL_SCHEMAS: Record<string, any> = {
+  WebRuntimeAdmission: {
+    type: "object",
+    additionalProperties: false,
+    required: ["sessionId", "provider", "serverUrl", "participantToken", "expiresAt"],
+    properties: {
+      sessionId: { type: "string", pattern: "^rts_[0-9a-hjkmnp-tv-z]{26}$" },
+      provider: { type: "string", enum: ["livekit"] },
+      serverUrl: { type: "string", format: "uri", description: "Realtime WebSocket endpoint." },
+      participantToken: { type: "string", minLength: 1, description: "Short-lived credential scoped to joining this room, microphone publication, and audio subscription." },
+      expiresAt: { type: "string", format: "date-time" },
+    },
+  },
   CallCustomer: {
     type: "object", additionalProperties: false, required: ["number", "numberE164CheckEnabled"],
     properties: {

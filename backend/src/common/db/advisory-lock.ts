@@ -54,3 +54,6 @@ export function squadCompositionKey(orgId: string, squadId: string): string {
 }
 
 /** Serializes the short database phases that assign one provisioning owner per web Call. */
+export function runtimeSessionAdmissionKey(orgId: string, callId: string): string {
+  return `acalys:runtime-session-admission:${orgId}:${callId}`;
+}

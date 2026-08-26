@@ -22,6 +22,10 @@ const squadCompositionSql = await readFile(
   new URL("../../migrations/0032_squad_composition.sql", import.meta.url),
   "utf8",
 );
+const webRuntimeSessionsSql = await readFile(
+  new URL("../../migrations/0034_web_runtime_sessions.sql", import.meta.url),
+  "utf8",
+);
 const credentialFamilySql = await readFile(
   new URL("../../migrations/0031_credential_family_provider_kind.sql", import.meta.url),
   "utf8",
@@ -63,6 +67,34 @@ describe("foundation migration invariants", () => {
     expect(sql).toContain("secret_hash text NOT NULL");
     expect(sql).toContain("server_url_secret_ciphertext text");
     expect(sql).not.toMatch(/server_url_secret\s+text/i);
+  });
+});
+
+describe("web runtime session migration invariants", () => {
+  it("binds one opaque provider room to one exact admitted web Call runtime", () => {
+    expect(webRuntimeSessionsSql).toMatch(/CREATE TABLE\s+runtime_sessions\b/i);
+    expect(webRuntimeSessionsSql).toContain("CONSTRAINT runtime_sessions_call_uidx UNIQUE (call_id)");
+    expect(webRuntimeSessionsSql).toContain("provider_room_name = id");
+    expect(webRuntimeSessionsSql).toContain("runtime session must execute the Call resolved Assistant version");
+    expect(webRuntimeSessionsSql).toContain("runtime session requires the exact durable Call runtime resolution");
+  });
+
+  it("makes provisioning ownership recoverable without storing plaintext lease credentials", () => {
+    expect(webRuntimeSessionsSql).toContain("provision_lease_token_hash text");
+    expect(webRuntimeSessionsSql).not.toMatch(/provision_lease_token\s+text/i);
+    expect(webRuntimeSessionsSql).toContain("runtime session live provision lease cannot be stolen");
+    expect(webRuntimeSessionsSql).toContain("runtime session provision attempt may advance only once per retry");
+  });
+
+  it("enforces state shape, immutable execution history, and Call-terminal convergence", () => {
+    expect(webRuntimeSessionsSql).toContain("runtime_sessions_state_shape_chk");
+    expect(webRuntimeSessionsSql).toContain("runtime session execution identity is immutable");
+    expect(webRuntimeSessionsSql).toContain("runtime sessions are durable execution history and cannot be deleted");
+    expect(webRuntimeSessionsSql).toContain("calls_end_runtime_session_trigger");
+  });
+
+  it("never stores deployment credentials or participant tokens", () => {
+    expect(webRuntimeSessionsSql).not.toMatch(/api_secret|api_key|participant_token|join_token/i);
   });
 });
 

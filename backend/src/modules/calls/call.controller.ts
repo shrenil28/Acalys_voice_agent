@@ -9,12 +9,14 @@ import { ApiKeyAuthGuard } from "../api-keys/api-key-auth.guard.js";
 import { SessionAuthGuard } from "../auth/session-auth.guard.js";
 import {
   CreateCallSchema,
+  CallIdSchema,
   DashboardCallFilterOptionsQuerySchema,
   DashboardCallListQuerySchema,
   PublicCallListQuerySchema,
 } from "./call.schemas.js";
 import { CallQueryService } from "./call-query.service.js";
 import { CallService } from "./call.service.js";
+import { WebRuntimeAdmissionService } from "../runtime/web-runtime-admission.service.js";
 
 @ApiTags("Calls")
 @Controller("call")
@@ -23,6 +25,7 @@ export class PublicCallController {
   constructor(
     @Inject(CallService) private readonly calls: CallService,
     @Inject(CallQueryService) private readonly queryService: CallQueryService,
+    @Inject(WebRuntimeAdmissionService) private readonly webRuntime: WebRuntimeAdmissionService,
   ) {}
 
   @Get()
@@ -56,6 +59,16 @@ export class PublicCallController {
   get(@Param("id") id: string, @CurrentPrincipal() principal: Principal) {
     return this.calls.get(principal.orgId, id, principal);
   }
+
+  @Post(":id/web-session")
+  @RequirePermissions("call:write")
+  createWebSession(
+    @Param("id") id: string,
+    @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string,
+  ) {
+    return this.webRuntime.admit(principal.orgId, parseWith(CallIdSchema, id), principal, requestId);
+  }
 }
 
 @ApiTags("Dashboard Calls")
@@ -65,6 +78,7 @@ export class DashboardCallController {
   constructor(
     @Inject(CallService) private readonly calls: CallService,
     @Inject(CallQueryService) private readonly queryService: CallQueryService,
+    @Inject(WebRuntimeAdmissionService) private readonly webRuntime: WebRuntimeAdmissionService,
   ) {}
 
   @Get()
@@ -105,6 +119,16 @@ export class DashboardCallController {
   @RequirePermissions("call:read")
   get(@Param("id") id: string, @CurrentPrincipal() principal: Principal) {
     return this.queryService.getDashboard(principal.orgId, id);
+  }
+
+  @Post(":id/web-session")
+  @RequirePermissions("call:write")
+  createWebSession(
+    @Param("id") id: string,
+    @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string,
+  ) {
+    return this.webRuntime.admit(principal.orgId, parseWith(CallIdSchema, id), principal, requestId);
   }
 }
 

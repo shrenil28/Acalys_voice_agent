@@ -30,6 +30,14 @@ const EnvSchema = z.object({
   DISPATCH_ORCHESTRATOR_HEARTBEAT_EXTENSION_MS: z.coerce.number().int().min(1_000).max(300_000).default(30_000),
   DISPATCH_ORCHESTRATOR_NOT_FOUND_THRESHOLD: z.coerce.number().int().min(1).max(100).default(3),
   DISPATCH_ORCHESTRATOR_MAX_UNCONFIRMED_DWELL_MS: z.coerce.number().int().min(1_000).max(86_400_000).default(300_000),
+  RUNTIME_REALTIME_PROVIDER: z.enum(["disabled", "livekit"]).default("disabled"),
+  LIVEKIT_URL: z.string().trim().default(""),
+  LIVEKIT_API_KEY: z.string().default(""),
+  LIVEKIT_API_SECRET: z.string().default(""),
+  LIVEKIT_PARTICIPANT_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(900).default(300),
+  LIVEKIT_ROOM_EMPTY_TIMEOUT_SECONDS: z.coerce.number().int().min(60).max(3_600).default(300),
+  LIVEKIT_ROOM_DEPARTURE_TIMEOUT_SECONDS: z.coerce.number().int().min(0).max(600).default(60),
+  LIVEKIT_REQUEST_TIMEOUT_SECONDS: z.coerce.number().int().min(1).max(30).default(10),
   OUTBOX_PUBLISHER_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(8).default(0),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
@@ -47,6 +55,32 @@ const EnvSchema = z.object({
       path: ["SESSION_TOUCH_INTERVAL_SECONDS"],
       message: "Session touch interval must be at most half of the idle lifetime.",
     });
+  }
+  if (value.RUNTIME_REALTIME_PROVIDER === "livekit") {
+    let parsedUrl: URL | undefined;
+    try {
+      parsedUrl = new URL(value.LIVEKIT_URL);
+    } catch {
+      ctx.addIssue({ code: "custom", path: ["LIVEKIT_URL"], message: "LIVEKIT_URL must be an absolute LiveKit WebSocket URL." });
+    }
+    if (parsedUrl && (
+      !["wss:", "ws:"].includes(parsedUrl.protocol)
+      || parsedUrl.username !== ""
+      || parsedUrl.password !== ""
+      || parsedUrl.search !== ""
+      || parsedUrl.hash !== ""
+    )) {
+      ctx.addIssue({ code: "custom", path: ["LIVEKIT_URL"], message: "LIVEKIT_URL must use ws/wss without credentials, query parameters, or a fragment." });
+    }
+    if (value.NODE_ENV === "production" && parsedUrl?.protocol !== "wss:") {
+      ctx.addIssue({ code: "custom", path: ["LIVEKIT_URL"], message: "Production LiveKit transport must use wss." });
+    }
+    if (value.LIVEKIT_API_KEY.length < 3 || value.LIVEKIT_API_KEY.length > 256) {
+      ctx.addIssue({ code: "custom", path: ["LIVEKIT_API_KEY"], message: "LIVEKIT_API_KEY must be 3-256 characters when LiveKit is enabled." });
+    }
+    if (value.LIVEKIT_API_SECRET.length < 16 || value.LIVEKIT_API_SECRET.length > 512) {
+      ctx.addIssue({ code: "custom", path: ["LIVEKIT_API_SECRET"], message: "LIVEKIT_API_SECRET must be 16-512 characters when LiveKit is enabled." });
+    }
   }
   if (value.NODE_ENV !== "production") return;
   if (!value.SESSION_COOKIE_NAME.startsWith("__Host-")) {

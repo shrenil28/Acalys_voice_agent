@@ -11,9 +11,10 @@ import { CallDispatcherService } from "./call-dispatcher.service.js";
 import { CALL_TRANSPORT_PROVIDER, type CallTransportProvider } from "./call-transport-provider.js";
 import { CallQueryService } from "./call-query.service.js";
 import { CallService } from "./call.service.js";
+import { RuntimeModule } from "../runtime/runtime.module.js";
 
 @Module({
-  imports: [AssistantModule, AuthModule, ApiKeyModule],
+  imports: [AssistantModule, AuthModule, ApiKeyModule, RuntimeModule],
   controllers: [
     PublicCallController,
     DashboardCallController,
