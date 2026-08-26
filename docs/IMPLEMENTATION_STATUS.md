@@ -2,6 +2,41 @@
 
 This file records implemented production behavior, not the number of visible screens.
 
+## Read this first: where the platform actually is
+
+Individual accepted slices are production-grade. The PLATFORM is not, and the detail below is
+easy to mistake for more than it is. Audited 26 August 2026 against the repository, not from
+memory.
+
+**The runtime plane does not exist.** No LiveKit, no WebRTC, no SIP/PSTN, no STT/LLM/TTS
+pipeline, no VAD or barge-in. The only call transport is `StubCallTransportProvider`, and the
+orchestrator refuses to run it when `NODE_ENV === "production"`. A customer can sign up,
+configure an Assistant and create a Call record; the call will never happen. **Acalys cannot
+place or receive a phone call**, which is the product.
+
+**Eleven of twenty control-plane domains have no backend at all.** Present with a real API:
+Assistants (+ folders, versions, drafts, tool bindings), Tools, Calls, Credentials, API Keys,
+Webhooks, Auth, Provider Catalog. Absent: Phone Numbers, Files, Knowledge Bases, Campaigns,
+Evals, Simulations, Monitoring, Analytics, Usage, Billing, and a queryable Audit API. Squads
+have a schema file and no controller or service.
+
+**Thirteen frontend modules use `localStorage` as their system of record** for control-plane
+data -- Squads, Campaigns, Files, Boards, Phone Numbers, Evals, Simulations, Structured
+Outputs, Monitors and others. That is browser storage acting as durable truth, against the
+rule that PostgreSQL is authoritative. Enumerated in `docs/SECURITY.md`.
+
+What IS production-grade, with database invariants, direct-SQL tampering tests, race tests and
+canonical CI acceptance: authentication and sessions, API keys, credentials with typed
+families and rotation, the durable Call dispatcher (leases, fencing, heartbeats, crash
+recovery, retry and dead-letter), the transactional outbox and webhook platform, Assistant
+versioning and drafts, and the browser secret-storage boundary.
+
+The distinction to carry:
+
+```text
+slice merge-accepted   !=   platform production-release-ready
+```
+
 ## Implemented / materially implemented
 
 - Repository foundation and production-oriented Node/TypeScript stack.
