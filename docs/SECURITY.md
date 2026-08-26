@@ -45,7 +45,19 @@ classes of finding.
 | Surface | Finding | State |
 |---|---|---|
 | `features/settings/use-settings.ts` | `org.headers` accepts arbitrary names, so `Authorization: Bearer ...` reached storage in plaintext | CLOSED -- sensitive header values are blanked at the boundary |
-| `features/monitoring/use-notifiers.ts` | `NotifierHeader { id, key, value }` is persisted with no sanitization; a notifier carrying an `Authorization` header stores a token in plaintext | **OPEN -- release blocker.** Same defect class, different store. It has its own read/write path, so the settings boundary does not cover it |
+| `features/monitoring/use-notifiers.ts` | `NotifierHeader { id, key, value }` is persisted with no sanitization; a notifier carrying an `Authorization` header stores a token in plaintext | CLOSED -- routed through the same boundary on read and write |
+| `features/assistants/use-assistants.ts` | `advanced.serverUrlSecret` is persisted with the Assistant. Latent rather than live: nothing populates it today, because the editor sends secrets through a write-only endpoint. The field is stored, so the surface was one UI wiring away from leaking it | CLOSED -- routed through the same boundary |
+
+The Assistant case is worth recording as a method failure, not just a finding. The first audit
+grepped for a fixed list of field names and `serverUrlSecret` was not on it, so a store that
+persists credential material was reported clean. The structure suite now applies the POLICY --
+any storage-writing module naming a field the sanitizer would strip must route through the
+sanitizer -- so the audit cannot miss a name again.
+
+The "exactly one boundary" rule is likewise stated as a rule rather than a list of permitted
+filenames: removing a storage entry is legitimate only when the file also uses the shared
+sanitizer. An allowlist would need editing whenever a store is onboarded, and editing it to
+make a failure disappear is how such a rule quietly stops meaning anything.
 
 No other storage-writing module names credential fields; the only matches elsewhere are
 comments recording this history.

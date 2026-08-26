@@ -282,6 +282,10 @@ export const SANITIZED_STORAGE_KEYS = [
   // Notifier delivery headers are user-supplied names and values, so an Authorization header
   // put a bearer token in plaintext here exactly as it did in settings.
   "acalys.notifiers.v1",
+  // An Assistant carries `advanced.serverUrlSecret`. Nothing populates it today -- the editor
+  // sends secrets through a write-only endpoint -- but the field is persisted, so the store is
+  // one UI wiring away from leaking it.
+  "acalys.assistants.v1",
 ] as const;
 
 /**
