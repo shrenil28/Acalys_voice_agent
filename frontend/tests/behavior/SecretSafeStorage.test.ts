@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   isSecretBearingKey,
+  persisted,
+  persistedArray,
+  persistedObject,
+  pickPersistable,
+  sanitizeForStorage,
   isSensitiveHeaderName,
   sanitizeStoredEntry,
   stripSecretBearing,
@@ -391,5 +396,56 @@ describe("deciding what to do with a stored entry", () => {
 
   it("removes an entry it cannot parse, since it cannot be inspected", () => {
     expect(sanitizeStoredEntry("{not json")).toEqual({ kind: "remove" });
+  });
+});
+
+describe("the allowlist, which is what ends the fail-open class", () => {
+  const shape = persistedObject({
+    org: persistedObject({
+      name: persisted,
+      headers: persistedArray(persistedObject({ id: persisted, key: persisted, value: persisted })),
+    }),
+  });
+
+  it("drops any field nobody declared, whatever it is called", () => {
+    // The denylist had to RECOGNISE a dangerous shape to stop it, so every shape it did not
+    // enumerate got through. Eight rounds found eight such shapes. Here an undeclared field
+    // is dropped because it is undeclared -- no recognition required, nothing to enumerate.
+    const { value, undeclared } = pickPersistable(
+      { org: { name: "Acme", surpriseCredential: "totally-new-shape" }, whatIsThis: { deep: 1 } },
+      shape,
+    );
+    expect(JSON.stringify(value)).not.toContain("totally-new-shape");
+    expect(undeclared).toEqual(expect.arrayContaining(["org.surpriseCredential", "whatIsThis"]));
+    expect(value).toEqual({ org: { name: "Acme" } });
+  });
+
+  it.each(["__proto__", "constructor", "prototype"])("drops %s without needing a rule for it", (key) => {
+    // Prototype pollution needed its own denylist rule and then its own interaction fix. Under
+    // an allowlist it is simply a field nobody declared.
+    const { value } = pickPersistable(JSON.parse(`{"org":{"name":"Acme"},"${key}":{"x":1}}`), shape);
+    expect(Object.getPrototypeOf(value as object)).toBe(Object.prototype);
+    expect(value).toEqual({ org: { name: "Acme" } });
+  });
+
+  it("refuses an object arriving where a scalar was declared", () => {
+    // A shape nobody planned for, in a slot that was planned for. Persisting it is how
+    // unforeseen structures get in.
+    const { value, undeclared } = pickPersistable({ org: { name: { nested: "surprise" } } }, shape);
+    expect(undeclared).toContain("org.name");
+    expect(value).toEqual({ org: {} });
+  });
+
+  it("still scrubs credential material out of a shape that IS declared", () => {
+    // Both layers are needed. A header record is allowed to persist; the bearer token the
+    // user typed into it is not. The allowlist decides what may persist, the denylist scrubs
+    // what is left.
+    const { value, removed } = sanitizeForStorage(
+      { org: { name: "Acme", headers: [{ id: "h1", key: "Authorization", value: "Bearer leak" }] } },
+      shape,
+    );
+    expect(JSON.stringify(value)).not.toContain("Bearer leak");
+    expect(removed).toContain("org.headers[0].value");
+    expect(value).toMatchObject({ org: { headers: [{ key: "Authorization", value: "" }] } });
   });
 });

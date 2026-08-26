@@ -346,3 +346,116 @@ export function purgeSecretResidueFromBrowserStorage(): void {
     }
   }
 }
+
+/* ------------------------------------------------------------------------- */
+/* Allowlist: the design that ends the class                                  */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Everything above is a DENYLIST. It enumerates dangerous shapes, which means every shape it
+ * does not enumerate is a hole, and it fails OPEN on anything unforeseen. Eight rounds of
+ * review found eight structurally different shapes it did not recognise -- an early return
+ * that skipped siblings, a shape check that rejected polluted records, first-match field
+ * ordering, prototype copying, a store the audit missed, dropped keys not forcing a rewrite,
+ * and two guards disabling each other. That is not a run of bad luck; it is what a denylist
+ * does.
+ *
+ * This is the inversion. A store declares the fields it may persist, and everything else is
+ * dropped. An unforeseen field fails CLOSED, so there is no next variant to discover.
+ *
+ * The denylist is kept behind it as a second pass rather than deleted: an allowlisted field
+ * can still contain secret material -- a header record is allowed to persist, and its value
+ * is still scrubbed by name. Allowlist decides WHAT may persist; denylist scrubs WHAT IS LEFT.
+ *
+ * The trade is real and worth stating: a field added to a store without being added here is
+ * silently not persisted. That is the correct direction for storage that must not hold
+ * secrets, and it is loud in development rather than silent.
+ */
+export type PersistShape =
+  | { kind: "value" }
+  | { kind: "object"; fields: Record<string, PersistShape> }
+  | { kind: "array"; of: PersistShape };
+
+/** A leaf the store may persist as-is: string, number, boolean, null. */
+export const persisted: PersistShape = { kind: "value" };
+export const persistedObject = (fields: Record<string, PersistShape>): PersistShape => ({
+  kind: "object",
+  fields,
+});
+export const persistedArray = (of: PersistShape): PersistShape => ({ kind: "array", of });
+
+export type PickResult = {
+  value: unknown;
+  /** Dotted paths dropped because the shape does not declare them. */
+  undeclared: string[];
+};
+
+/**
+ * Keep only what the shape declares.
+ *
+ * Objects and arrays are walked; anything not named is dropped and reported. A declared
+ * `value` leaf keeps primitives only -- an object arriving where a scalar was declared is a
+ * shape nobody planned for, and persisting it is how unforeseen structures get in.
+ */
+export function pickPersistable(input: unknown, shape: PersistShape, path = ""): PickResult {
+  if (shape.kind === "value") {
+    const isPrimitive =
+      input === null || ["string", "number", "boolean"].includes(typeof input);
+    return isPrimitive ? { value: input, undeclared: [] } : { value: undefined, undeclared: [path] };
+  }
+
+  if (shape.kind === "array") {
+    if (!Array.isArray(input)) return { value: undefined, undeclared: [path] };
+    const undeclared: string[] = [];
+    const value = input.map((entry, index) => {
+      const result = pickPersistable(entry, shape.of, `${path}[${index}]`);
+      undeclared.push(...result.undeclared);
+      return result.value;
+    });
+    return { value, undeclared };
+  }
+
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    return { value: undefined, undeclared: [path] };
+  }
+
+  const record = input as Record<string, unknown>;
+  const undeclared: string[] = [];
+  const value: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    const here = path ? `${path}.${key}` : key;
+    const fieldShape = Object.prototype.hasOwnProperty.call(shape.fields, key)
+      ? shape.fields[key]
+      : undefined;
+    if (fieldShape === undefined) {
+      // Includes prototype-polluting keys, by construction: they are never declared, so they
+      // are never copied. The denylist no longer has to be the thing that catches them.
+      undeclared.push(here);
+      continue;
+    }
+    const result = pickPersistable(entry, fieldShape, here);
+    undeclared.push(...result.undeclared);
+    if (result.value !== undefined) value[key] = result.value;
+  }
+  return { value, undeclared };
+}
+
+/**
+ * The full boundary: allowlist first, then scrub what survives.
+ *
+ * Both layers matter. The allowlist stops shapes nobody anticipated from being stored at all;
+ * the denylist scrubs credential material out of shapes that ARE anticipated, such as a
+ * header record whose value the user filled with a bearer token.
+ */
+export function sanitizeForStorage(
+  input: unknown,
+  shape: PersistShape,
+): { value: unknown; removed: string[]; undeclared: string[] } {
+  const picked = pickPersistable(input, shape);
+  const scrubbed = stripSecretBearing(picked.value);
+  return {
+    value: scrubbed.value,
+    removed: scrubbed.removed,
+    undeclared: picked.undeclared,
+  };
+}
