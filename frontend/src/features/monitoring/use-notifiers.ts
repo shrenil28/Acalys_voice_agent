@@ -7,6 +7,7 @@
  */
 
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { sanitizeStoredEntry, stripSecretBearing } from "@/lib/secret-safe-storage";
 
 const STORAGE_KEY = "acalys.notifiers.v1";
 
@@ -64,11 +65,39 @@ function normalize(raw: unknown): Notifier {
   };
 }
 
+/**
+ * Sanitized before anything can read it.
+ *
+ * Notifier delivery headers are user-supplied names and values, so an `Authorization` header
+ * put a bearer token into browser storage in plaintext -- the same defect the settings store
+ * had, in a store the settings boundary does not reach. Cleaning happens here, at the read
+ * path, so an unsanitized value is never returned to a caller.
+ */
 function read(): Notifier[] {
   if (cache) return cache;
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    cache = raw ? (JSON.parse(raw) as unknown[]).map(normalize) : EMPTY;
+    if (!raw) {
+      cache = EMPTY;
+      return cache;
+    }
+    const action = sanitizeStoredEntry(raw);
+    if (action.kind === "remove") {
+      window.localStorage.removeItem(STORAGE_KEY);
+      cache = EMPTY;
+      return cache;
+    }
+    const clean = action.kind === "rewrite" ? action.raw : raw;
+    if (action.kind === "rewrite") {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, clean);
+      } catch {
+        // A full or read-only store cannot accept the rewrite. The sanitized value is still
+        // good and is what this session uses; letting this throw would drop into the outer
+        // catch and empty the list, losing every notifier over a failed cleanup write.
+      }
+    }
+    cache = (JSON.parse(clean) as unknown[]).map(normalize);
   } catch {
     cache = EMPTY;
   }
@@ -77,8 +106,16 @@ function read(): Notifier[] {
 
 function write(next: Notifier[]) {
   cache = next;
+  // Sanitized on the way out too, so a header carrying a token cannot be persisted at all.
+  // The in-memory list keeps what the user typed for this session; only storage is stripped.
+  const { value, removed } = stripSecretBearing(next);
+  if (removed.length > 0 && process.env.NODE_ENV !== "production") {
+    console.error(
+      `Refusing to persist secret-bearing notifier fields to browser storage: ${removed.join(", ")}`,
+    );
+  }
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value));
   } catch {
     // Storage can be full or blocked; the in-memory list still works.
   }

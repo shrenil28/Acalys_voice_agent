@@ -146,9 +146,20 @@ export function AuthorizationBlock({
   value: string;
   onChange: (value: string) => void;
 }) {
+  // The picker offers only credentials eligible for this use. A credential attached earlier
+  // may no longer qualify -- its capabilities changed, or it predates the filter -- and it
+  // must still be shown as the current selection. Dropping it would render as "No
+  // authentication" while the stored configuration still points at it, and the next save
+  // would then detach it without anyone deciding to.
+  const attachedButNotOffered =
+    value !== "none" && !credentials.some((credential) => credential.id === value);
+
   const options = [
     { id: "none", label: "No authentication" },
     ...credentials.map((c) => ({ id: c.id, label: c.name || "Untitled credential" })),
+    ...(attachedButNotOffered
+      ? [{ id: value, label: "Currently attached (no longer offered for this use)" }]
+      : []),
   ];
 
   return (

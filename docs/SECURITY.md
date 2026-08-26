@@ -12,6 +12,54 @@
 - Retryable external effects use idempotency and durable attempts.
 - Rate limiting fails closed when the shared limiter store is unavailable.
 
+## Browser storage
+
+**No secret-bearing production configuration may use browser storage as authoritative or
+persistent state.**
+
+There is exactly ONE sanitization boundary. It is a synchronous policy applied inside the
+settings storage read path and invoked again at module scope in the provider every page
+mounts, so it runs before React renders and before any store hydrates, on every load
+regardless of route. Feature hooks must never perform credential-storage cleanup of their own:
+a superseded helper once survived beside the current one and read "preferences, no
+credentials" as "nothing to strip, delete it", destroying preferences the sanitizer had just
+preserved. A structure test pins that only one boundary exists.
+
+The policy matches by normalised property name at any depth, and separately by HEADER NAME,
+because a record shaped `{ key: "Authorization", value: "Bearer ..." }` carries its
+sensitivity in a value rather than in a property name and defeats name-only inspection.
+
+Residue found in a browser is destroyed, never migrated. Uploading it would turn an insecure
+cache into authoritative server state without the user asking, treating values of unknown
+provenance as trustworthy.
+
+### Global audit of browser storage, 26 August 2026
+
+Eighteen call sites write to `localStorage`. Two are display preferences (sidebar collapse)
+and carry nothing. The remainder persist domain state. Answering the narrow question -- does
+any surface persist credentials, tokens, secrets, or authoritative server state? -- gives two
+classes of finding.
+
+**Secret material (release blockers):**
+
+| Surface | Finding | State |
+|---|---|---|
+| `features/settings/use-settings.ts` | `org.headers` accepts arbitrary names, so `Authorization: Bearer ...` reached storage in plaintext | CLOSED -- sensitive header values are blanked at the boundary |
+| `features/monitoring/use-notifiers.ts` | `NotifierHeader { id, key, value }` is persisted with no sanitization; a notifier carrying an `Authorization` header stores a token in plaintext | **OPEN -- release blocker.** Same defect class, different store. It has its own read/write path, so the settings boundary does not cover it |
+
+No other storage-writing module names credential fields; the only matches elsewhere are
+comments recording this history.
+
+**Authoritative state in the browser (not secret, but not durable truth):**
+
+`use-squads`, `use-tools`, `use-campaigns`, `use-monitors`, `use-notifiers`,
+`use-issue-status`, `use-structured-outputs`, `use-files`, `use-boards`, `use-phone-numbers`,
+`use-evals`, `use-simulation-suites`, and the Assistant folder list persist domain resources
+to `localStorage`. That is browser storage acting as the system of record for control-plane
+data, which PostgreSQL is supposed to own. These are product-completeness gaps rather than
+secret leaks, and each needs its own slice; they are recorded here so the scale is visible
+rather than discovered one page at a time.
+
 ## Repository hygiene
 
 Runtime `.env*` files are not checkpoint artifacts. Only `.env.example` files belong in source archives. Generated build output and local AI-agent/template scaffolding are excluded.

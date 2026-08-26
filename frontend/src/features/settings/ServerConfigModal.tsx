@@ -32,11 +32,16 @@ export function ServerConfigModal({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      // Not while a save is in flight. The request would still create the credential after
+      // the dialog had gone, with no success or failure ever shown -- and the secret the user
+      // typed is not recoverable from anywhere if they have to guess whether it worked.
+      if (e.key === "Escape" && !saving) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  // `saving` is a dependency so the handler sees the current value rather than closing over
+  // the initial false for the dialog's lifetime.
+  }, [onClose, saving]);
 
   /**
    * Build the request for the chosen authentication type.
@@ -80,7 +85,7 @@ export function ServerConfigModal({ onClose }: { onClose: () => void }) {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-[2px]"
-      onClick={onClose}
+      onClick={saving ? undefined : onClose}
     >
       <div
         role="dialog"
@@ -100,6 +105,7 @@ export function ServerConfigModal({ onClose }: { onClose: () => void }) {
             type="button"
             aria-label="Close"
             onClick={onClose}
+            disabled={saving}
             className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-white"
           >
             <X className="h-4 w-4" />

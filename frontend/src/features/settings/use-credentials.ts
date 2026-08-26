@@ -19,16 +19,16 @@
  *     re-enters what they still want, through a flow that encrypts it.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   createCredential,
   deleteCredential,
   listCredentials,
+  type CredentialCapability,
   rotateCredential,
   type CreateCredentialInput,
   type OrganizationCredential,
 } from "@/lib/api/credentials";
-import { purgeLegacyCredentialStorage } from "./legacy-credential-storage";
 
 export type CredentialsStatus =
   | { kind: "loading" }
@@ -37,26 +37,41 @@ export type CredentialsStatus =
   | { kind: "working" }
   | { kind: "failed"; message: string };
 
-export function useServerCredentials() {
+/**
+ * @param capability restricts the list to credentials able to satisfy it. The server answers
+ * this from indexed columns without decrypting anything, and remains the authority: filtering
+ * here is convenience so a picker does not offer something the attachment boundary rejects.
+ */
+export function useServerCredentials(capability?: CredentialCapability) {
   const [status, setStatus] = useState<CredentialsStatus>({ kind: "loading" });
   const [credentials, setCredentials] = useState<OrganizationCredential[]>([]);
   const [reloadToken, setReloadToken] = useState(0);
-
-  // Runs before the first read so a secret left by the previous implementation is gone
-  // whether or not the list request succeeds.
-  useEffect(() => { purgeLegacyCredentialStorage(); }, []);
+  /**
+   * Bumped by every mutation, so an in-flight list response that started BEFORE it can be
+   * recognised as stale. Without this, a slow initial GET landing after a create overwrites
+   * the newer local state and the credential the user just made disappears until reload --
+   * which reads as the create having silently failed.
+   */
+  const mutations = useRef(0);
 
   useEffect(() => {
     let disposed = false;
+    const startedAtMutation = mutations.current;
     const controller = new AbortController();
     const load = async () => {
       try {
-        const rows = await listCredentials({ signal: controller.signal });
-        if (disposed) return;
+        const rows = await listCredentials({ signal: controller.signal, ...(capability ? { capability } : {}) });
+        // Stale if anything was created, rotated or deleted while this was in flight. The
+        // local state is newer than the snapshot in that case.
+        if (disposed || mutations.current !== startedAtMutation) return;
         setCredentials(rows);
         setStatus({ kind: "ready" });
       } catch (error) {
-        if (disposed || controller.signal.aborted) return;
+        // The same staleness check as the success path. Without it, a list request that
+        // started before a create/rotate/delete and then failed would flip the view to an
+        // error after the mutation had already succeeded and set it ready -- reporting a
+        // failure for work that completed.
+        if (disposed || controller.signal.aborted || mutations.current !== startedAtMutation) return;
         setStatus({
           kind: "error",
           message: error instanceof Error ? error.message : "Could not load credentials.",
@@ -65,7 +80,7 @@ export function useServerCredentials() {
     };
     void load();
     return () => { disposed = true; controller.abort(); };
-  }, [reloadToken]);
+  }, [capability, reloadToken]);
 
   const reload = useCallback(() => {
     setStatus({ kind: "loading" });
@@ -76,6 +91,7 @@ export function useServerCredentials() {
     setStatus({ kind: "working" });
     try {
       const created = await createCredential(input);
+      mutations.current += 1;
       setCredentials((current) => [created, ...current]);
       setStatus({ kind: "ready" });
       return created;
@@ -91,6 +107,7 @@ export function useServerCredentials() {
     setStatus({ kind: "working" });
     try {
       const rotated = await rotateCredential(id, secret);
+      mutations.current += 1;
       setCredentials((current) => current.map((row) => (row.id === id ? rotated : row)));
       setStatus({ kind: "ready" });
       return rotated;
@@ -104,6 +121,7 @@ export function useServerCredentials() {
     setStatus({ kind: "working" });
     try {
       await deleteCredential(id);
+      mutations.current += 1;
       setCredentials((current) => current.filter((row) => row.id !== id));
       setStatus({ kind: "ready" });
     } catch (error) {
