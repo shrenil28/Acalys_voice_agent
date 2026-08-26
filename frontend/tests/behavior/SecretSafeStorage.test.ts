@@ -231,6 +231,18 @@ describe("false positives the header rule must not cause", () => {
     expect(removed).toEqual([]);
   });
 
+  it.each(["__proto__", "constructor", "prototype"])(
+    "cannot be defeated by adding %s to a header record",
+    (pollutingKey) => {
+      // The two guards used to disable each other: a polluting key made the record fail the
+      // header shape check BEFORE it was dropped, so the `name` spelling stopped counting and
+      // the token was preserved. Adding one was a way to defeat the header rule on purpose.
+      const raw = `[{"id":"h1","name":"Authorization","value":"Bearer shape-bypass-leak","${pollutingKey}":{"x":1}}]`;
+      const { value } = stripSecretBearing(JSON.parse(raw));
+      expect(JSON.stringify(value)).not.toContain("shape-bypass-leak");
+    },
+  );
+
   it("still blanks a bare header record that uses the name spelling", () => {
     const { value } = stripSecretBearing([{ id: "h1", name: "Authorization", value: "Bearer x" }]);
     expect(JSON.stringify(value)).not.toContain("Bearer x");
