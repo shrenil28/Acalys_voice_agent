@@ -8,11 +8,15 @@
  * just its blurb, the way the live dashboard does.
  */
 
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { BarChart3, Calendar, ChartPie, ChevronDown, MoreHorizontal, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Calendar, ChartPie, ChevronDown, MoreHorizontal, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { ComposerIcon } from "@/components/dashboard/icons";
+import { InsightWidget } from "./InsightWidget";
+import { useBoardDnd } from "./use-board-dnd";
+import { useGridColumns } from "./use-grid-columns";
+import { layoutInsights } from "./board-layout";
 import { FilterSelect } from "@/components/dashboard/FilterSelect";
 import { useDismiss } from "../assistants/panel-primitives";
 import { Toast, useToast } from "../monitoring/issue-ui";
@@ -22,21 +26,68 @@ import {
   BUCKET_OPTIONS,
   RANGE_OPTIONS,
   REFRESH_OPTIONS,
-  labelOf,
 } from "./board-options";
 import { useBoards } from "@/features/boards/use-boards";
 import type { Board, Insight } from "@/types/acalys-board";
 
 export function BoardsView() {
-  const { boards, hydrated, createBoard, updateBoard, deleteBoard, addInsight, deleteInsight } =
-    useBoards();
+  const {
+    boards,
+    hydrated,
+    createBoard,
+    updateBoard,
+    deleteBoard,
+    addInsight,
+    updateInsight,
+    deleteInsight,
+    cloneInsight,
+    moveInsight,
+  } = useBoards();
   const [activeId, setActiveId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  /** The widget the dialog is editing; null when it is creating a new one. */
+  const [editing, setEditing] = useState<Insight | null>(null);
   const { toast, show, dismiss } = useToast();
 
   /* Falls back to the first board, which covers both the pre-hydration gap and
    * the moment after a delete — so no effect has to sync `activeId`. */
   const active = boards.find((b) => b.id === activeId) ?? boards[0] ?? null;
+
+  const gridRef = useRef<HTMLDivElement>(null);
+  const columns = useGridColumns();
+  const placements = useMemo(
+    () => layoutInsights(active?.insights ?? [], columns),
+    [active?.insights, columns],
+  );
+
+  /* The drag listeners close over this the moment the grip is pressed, so a
+   * re-render mid-drag cannot retarget a drop at a board it did not start on.
+   * Left for the React Compiler to memoize rather than wrapped by hand. */
+  const activeBoardId = active?.id;
+  const onDrop = (
+    from: number,
+    to: number,
+    column: number | null = null,
+    row: number | null = null,
+  ) => {
+    if (!activeBoardId) return;
+    const insight = active?.insights[from];
+    let changed = false;
+    if (insight && column !== null && row !== null) {
+      const nextColumn = Math.min(column, Math.max(0, columns - Math.min(insight.span, columns)));
+      if (nextColumn !== insight.column || row !== insight.row) {
+        updateInsight(activeBoardId, insight.id, { column: nextColumn, row });
+        changed = true;
+      }
+    }
+    // Only announce a move that happened: dropping a widget back on its own
+    // slot, or pressing an arrow at the end of the board, changes nothing.
+    if (moveInsight(activeBoardId, from, to) || changed) {
+      show("Board Updated", "Your board has been updated successfully.");
+    }
+  };
+
+  const dnd = useBoardDnd({ gridRef, columns, onDrop });
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-neutral-900 font-sans text-white">
@@ -168,13 +219,28 @@ export function BoardsView() {
           </div>
 
           <div className="hide-scrollbar grow overflow-y-auto px-4 pb-4">
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 2xl:grid-cols-3">
-              {active.insights.map((insight) => (
+            <div
+              ref={gridRef}
+              className="grid min-h-[calc(100vh-145px)] content-start grid-cols-1 gap-x-4 [grid-auto-rows:10px] lg:grid-cols-2 2xl:grid-cols-3"
+            >
+              {active.insights.map((insight, index) => (
                 <InsightWidget
                   key={insight.id}
                   insight={insight}
+                  placement={placements.get(insight.id)}
                   board={active}
+                  index={index}
+                  columns={columns}
+                  gridRef={gridRef}
+                  dnd={dnd}
+                  onEdit={() => setEditing(insight)}
+                  onClone={() => {
+                    cloneInsight(active.id, insight.id);
+                    show("Board Updated", "Your board has been updated successfully.");
+                  }}
                   onDelete={() => deleteInsight(active.id, insight.id)}
+                  onResize={(size) => updateInsight(active.id, insight.id, size)}
+                  onMoveBy={(delta) => onDrop(index, index + delta)}
                 />
               ))}
             </div>
@@ -182,11 +248,19 @@ export function BoardsView() {
         </>
       )}
 
-      {creating && active ? (
+      {(creating || editing) && active ? (
         <CreateInsightModal
-          onClose={() => setCreating(false)}
-          onCreate={(insight) => {
-            addInsight(active.id, insight);
+          /* Remounts between widgets, so the builder never opens holding the
+           * previous insight's queries. */
+          key={editing?.id ?? "new"}
+          initial={editing ?? undefined}
+          onClose={() => {
+            setCreating(false);
+            setEditing(null);
+          }}
+          onSubmit={(insight) => {
+            if (editing) updateInsight(active.id, editing.id, insight);
+            else addInsight(active.id, insight);
             show("Board Updated", "Your board has been updated successfully.");
           }}
         />
@@ -316,79 +390,6 @@ function BoardMenu({ onRename, onDelete }: { onRename: () => void; onDelete: () 
           </button>
         </div>
       ) : null}
-    </div>
-  );
-}
-
-function InsightWidget({
-  insight,
-  board,
-  onDelete,
-}: {
-  insight: Insight;
-  board: Board;
-  onDelete: () => void;
-}) {
-  // Widgets are resizable in the live board; height is the axis that matters here.
-  const [height, setHeight] = useState(300);
-  const frame = useRef<HTMLDivElement>(null);
-
-  const startResize = (e: React.PointerEvent) => {
-    e.preventDefault();
-    const startY = e.clientY;
-    const startHeight = height;
-    const onMove = (ev: PointerEvent) =>
-      setHeight(Math.min(720, Math.max(220, startHeight + ev.clientY - startY)));
-    const onUp = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      document.body.style.cursor = "";
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-    document.body.style.cursor = "ns-resize";
-  };
-
-  const rangeLabel = labelOf(RANGE_OPTIONS, board.range, "Last 30 Days").toLowerCase();
-  const bucketLabel = board.bucket === "weekly" ? "week" : "day";
-
-  return (
-    <div
-      ref={frame}
-      style={{ height }}
-      className="group relative flex flex-col overflow-hidden rounded-lg border border-zinc-800 bg-neutral-900"
-    >
-      <div className="flex shrink-0 items-start gap-2 border-b border-zinc-800/70 px-4 py-3">
-        <BarChart3 className="mt-0.5 h-4 w-4 shrink-0 text-white/60" />
-        <div className="min-w-0 flex-1">
-          <h3 className="truncate text-sm font-medium text-white">{insight.name}</h3>
-          <p className="mt-0.5 truncate text-xs text-white/40">
-            {rangeLabel.charAt(0).toUpperCase() + rangeLabel.slice(1)} grouped by {bucketLabel}
-          </p>
-        </div>
-        <button
-          type="button"
-          aria-label={`Delete ${insight.name}`}
-          onClick={onDelete}
-          className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-white/0 transition-colors group-hover:text-white/40 hover:bg-rose-500/10 hover:!text-rose-300"
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-        </button>
-      </div>
-
-      <div className="flex flex-1 flex-col items-center justify-center px-4 text-center">
-        <p className="text-lg font-semibold text-white/45">No data available</p>
-        <p className="mt-1.5 text-sm text-white/35">No data is available for this time period.</p>
-      </div>
-
-      <div
-        role="separator"
-        aria-label={`Resize ${insight.name}`}
-        onPointerDown={startResize}
-        className="absolute bottom-0 right-0 h-4 w-4 cursor-ns-resize"
-      >
-        <span className="absolute bottom-1 right-1 block h-2 w-2 border-b border-r border-white/25" />
-      </div>
     </div>
   );
 }

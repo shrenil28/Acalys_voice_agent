@@ -35,6 +35,7 @@ type SquadTopBarProps = {
   onToggleChat: () => void;
   onTalk: () => void;
   onSave: () => void;
+  onDiscard: () => void;
   onDelete: () => void;
 };
 
@@ -53,6 +54,7 @@ export function SquadTopBar({
   onToggleChat,
   onTalk,
   onSave,
+  onDiscard,
   onDelete,
 }: SquadTopBarProps) {
   const [editing, setEditing] = useState(false);
@@ -63,6 +65,8 @@ export function SquadTopBar({
 
   const variablesRef = useDismiss(showVariables, () => setShowVariables(false));
   const moreRef = useDismiss(showMore, () => setShowMore(false));
+  const [showSaveMenu, setShowSaveMenu] = useState(false);
+  const saveRef = useDismiss(showSaveMenu, () => setShowSaveMenu(false));
 
   const commit = () => {
     setEditing(false);
@@ -178,7 +182,7 @@ export function SquadTopBar({
           ) : null}
         </div>
 
-        <div className="flex items-stretch">
+        <div ref={saveRef} className="relative flex items-stretch">
           <button
             type="button"
             onClick={onSave}
@@ -195,10 +199,31 @@ export function SquadTopBar({
           <button
             type="button"
             aria-label="Save options"
+            aria-expanded={showSaveMenu}
+            onClick={() => setShowSaveMenu((v) => !v)}
             className="flex cursor-pointer items-center rounded-r-md border-l border-teal-700/60 bg-teal-600 px-1.5 text-white transition-colors hover:bg-teal-500"
           >
             <ChevronDown className="h-4 w-4" />
           </button>
+
+          {showSaveMenu ? (
+            <div className="absolute right-0 top-10 z-[80] w-48 rounded-md border border-zinc-700 bg-neutral-900 py-1 shadow-2xl">
+              <button
+                type="button"
+                // Disabled rather than hidden when clean: the entry vanishing as
+                // soon as a save lands reads as the menu breaking.
+                disabled={!dirty}
+                onClick={() => {
+                  setShowSaveMenu(false);
+                  onDiscard();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-white transition-colors enabled:cursor-pointer enabled:hover:bg-zinc-800 disabled:text-white/35"
+              >
+                <Trash2 className="h-4 w-4" />
+                Discard Changes
+              </button>
+            </div>
+          ) : null}
         </div>
 
         <div ref={moreRef} className="relative">

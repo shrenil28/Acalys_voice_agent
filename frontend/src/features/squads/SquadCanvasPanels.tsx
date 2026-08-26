@@ -1,11 +1,14 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import Image from "next/image";
 import { Braces, ChevronDown, Copy, Check, Search, X } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { Dropdown, Slider } from "../assistants/panel-primitives";
-import type { SquadAssistantOption } from "@/features/squads/use-squads";
+import { Dropdown, InfoDot, Slider } from "../assistants/panel-primitives";
+import type { AcalysAssistant } from "@/types/acalys-assistant";
 import type { SquadOverrides, SquadVariable, AcalysSquad } from "@/types/acalys-squad";
+
+const ICONS_BASE = "/assets/assistants/icons";
 
 /* ------------------------------------------------------------------ */
 /* Add Assistant — left drawer                                         */
@@ -16,7 +19,7 @@ export function AddAssistantPanel({
   onAdd,
   onClose,
 }: {
-  assistants: SquadAssistantOption[];
+  assistants: AcalysAssistant[];
   onAdd: (assistantId: string) => void;
   onClose: () => void;
 }) {
@@ -62,15 +65,27 @@ export function AddAssistantPanel({
               : "No assistants match your search"}
           </p>
         ) : (
-          <ul className="space-y-2">
+          <ul className="divide-y divide-zinc-800/70">
             {matches.map((a) => (
               <li key={a.id}>
                 <button
                   type="button"
                   onClick={() => onAdd(a.id)}
-                  className="w-full cursor-pointer rounded-lg border border-zinc-800 bg-zinc-900/40 px-4 py-3 text-left text-sm font-medium text-white transition-colors hover:border-teal-500/40 hover:bg-zinc-800/60"
+                  className="flex w-full cursor-pointer items-center gap-3 px-1 py-3 text-left transition-colors hover:bg-white/[0.03]"
                 >
-                  {a.name}
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-medium text-white">{a.name}</span>
+                    {/* The voice is what tells two similarly-named assistants apart
+                        when you are picking one to drop onto the canvas. */}
+                    <span className="block truncate text-xs text-white/50">
+                      {a.voice.name || a.voice.voiceId || "No voice set"}
+                    </span>
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1.5">
+                    <ProviderBadge src={`${ICONS_BASE}/icon-51.svg`} title={`Transcriber: ${a.transcriber.provider}`} />
+                    <ProviderBadge src={`${ICONS_BASE}/icon-52.svg`} title={`Model: ${a.model.provider}`} />
+                    <ProviderBadge src={`${ICONS_BASE}/icon-53.svg`} title={`Voice: ${a.voice.provider}`} />
+                  </span>
                 </button>
               </li>
             ))}
@@ -78,6 +93,12 @@ export function AddAssistantPanel({
         )}
       </div>
     </aside>
+  );
+}
+
+function ProviderBadge({ src, title }: { src: string; title: string }) {
+  return (
+    <Image src={src} alt={title} title={title} width={16} height={16} className="h-4 w-4 opacity-70" />
   );
 }
 
@@ -95,11 +116,44 @@ export function CanvasVariablesPanel({
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState(true);
 
-  // Variables are read out of the handoff tools rather than authored here.
-  const extracted = useMemo(
-    () => squad.members.flatMap((m) => m.handoffTools.flatMap((t) => t.destinations)),
-    [squad],
-  );
+  /**
+   * Variables are read out of the handoff tools rather than authored here.
+   *
+   * What counts is a `{{placeholder}}` appearing anywhere a handoff tool speaks
+   * or decides -- its result message, its phase messages, and its routing
+   * conditions -- because those are the values that travel to the destination
+   * assistant. Listing the destinations themselves, as an earlier version did,
+   * showed one row per edge and never showed a variable at all.
+   */
+  const extracted = useMemo(() => {
+    const found = new Map<string, string[]>();
+    const scan = (text: string, usedBy: string) => {
+      for (const match of text.matchAll(/\{\{\s*([\w.-]+)\s*\}\}/g)) {
+        const name = match[1];
+        const sites = found.get(name) ?? [];
+        if (!sites.includes(usedBy)) sites.push(usedBy);
+        found.set(name, sites);
+      }
+    };
+
+    for (const member of squad.members) {
+      for (const tool of member.handoffTools) {
+        scan(tool.defaultResultMessage, tool.name);
+        for (const section of tool.messages) {
+          for (const variant of section.variants) scan(variant.content, tool.name);
+        }
+        for (const destination of tool.destinations) {
+          scan(destination.condition, tool.name);
+          scan(destination.message, tool.name);
+        }
+      }
+    }
+
+    return [...found.entries()].map(([name, usedBy]) => ({ name, usedBy }));
+  }, [squad]);
+
+  const q = query.trim().toLowerCase();
+  const visible = q ? extracted.filter((v) => v.name.toLowerCase().includes(q)) : extracted;
 
   return (
     <aside
@@ -148,7 +202,7 @@ export function CanvasVariablesPanel({
           <span className="text-xs font-semibold tracking-wide text-purple-400">EXTRACTED</span>
           <span className="text-xs font-semibold tracking-wide text-white/70">VARIABLES</span>
           <span className="ml-auto flex items-center gap-2">
-            <span className="text-white/30">ⓘ</span>
+            <InfoDot hint="Variables extracted from handoff tools that will be passed to destination assistants" />
             <span className="rounded-md bg-white/10 px-2 py-0.5 text-xs text-white/70">
               {extracted.length}
             </span>
@@ -156,16 +210,27 @@ export function CanvasVariablesPanel({
         </button>
 
         {expanded ? (
-          extracted.length === 0 ? (
-            <p className="mt-4 text-sm text-white/50">No variables defined in handoff tools</p>
+          visible.length === 0 ? (
+            <p className="mt-4 text-sm text-white/50">
+              {extracted.length === 0
+                ? "No variables defined in handoff tools"
+                : "No variables match your search"}
+            </p>
           ) : (
             <ul className="mt-4 space-y-2">
-              {extracted.map((d) => (
+              {visible.map((v) => (
                 <li
-                  key={d.id}
-                  className="rounded-lg border border-zinc-800 bg-zinc-900/40 px-4 py-2.5 text-sm text-white"
+                  key={v.name}
+                  className="rounded-lg border border-zinc-800 bg-zinc-900/40 px-4 py-2.5"
                 >
-                  {d.condition || "Untitled condition"}
+                  <code className="font-mono text-sm text-teal-400">
+                    {"{{"}
+                    {v.name}
+                    {"}}"}
+                  </code>
+                  <p className="mt-1 truncate text-xs text-white/50">
+                    Used by {v.usedBy.join(", ")}
+                  </p>
                 </li>
               ))}
             </ul>

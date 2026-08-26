@@ -42,12 +42,18 @@ import {
 
 export function CreateInsightModal({
   onClose,
-  onCreate,
+  onSubmit,
+  initial,
 }: {
   onClose: () => void;
-  onCreate: (insight: Insight) => void;
+  onSubmit: (insight: Insight) => void;
+  /** Present when editing an existing widget; absent when creating one. */
+  initial?: Insight;
 }) {
-  const [insight, setInsight] = useState<Insight>(emptyInsight);
+  /* Copied once into local state, so abandoning the dialog with Cancel or
+   * Escape leaves the widget on the board untouched. */
+  const [insight, setInsight] = useState<Insight>(() => initial ?? emptyInsight());
+  const editing = initial !== undefined;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -76,12 +82,14 @@ export function CreateInsightModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Create Insight"
+        aria-label={editing ? "Edit Insight" : "Create Insight"}
         onClick={(e) => e.stopPropagation()}
         className="modal-rise-in flex h-[86vh] max-h-[900px] w-full max-w-[1500px] flex-col overflow-hidden rounded-xl border border-zinc-800 bg-neutral-950 shadow-2xl"
       >
         <div className="flex shrink-0 items-center gap-3 px-6 py-5">
-          <h2 className="text-lg font-semibold text-white">Create Insight</h2>
+          <h2 className="text-lg font-semibold text-white">
+            {editing ? "Edit Insight" : "Create Insight"}
+          </h2>
           <button
             type="button"
             aria-label="Close"
@@ -241,12 +249,12 @@ export function CreateInsightModal({
             type="button"
             disabled={!named}
             onClick={() => {
-              onCreate(insight);
+              onSubmit(insight);
               onClose();
             }}
             className="h-10 cursor-pointer rounded-md bg-teal-600 px-6 text-sm font-semibold text-white transition-colors hover:bg-teal-500 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            Create
+            {editing ? "Save" : "Create"}
           </button>
         </div>
       </div>

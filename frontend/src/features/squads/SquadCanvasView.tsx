@@ -7,7 +7,6 @@ import {
   BackgroundVariant,
   ReactFlow,
   ReactFlowProvider,
-  addEdge,
   useEdgesState,
   useNodesState,
   useReactFlow,
@@ -28,11 +27,28 @@ import {
   SquadOverridesPanel,
 } from "./SquadCanvasPanels";
 import { SquadMemberNode, type SquadMemberNodeType } from "./nodes/SquadMemberNode";
-import type { SquadMember } from "@/types/acalys-squad";
+import { SquadMemberInspector } from "./SquadMemberInspector";
+import { SquadHandoffToolInspector } from "./SquadHandoffToolInspector";
+import { estimateMember } from "./squad-metrics";
+import {
+  newHandoffTool,
+  type AcalysSquad,
+  type SquadHandoffTool,
+  type SquadMember,
+  type SquadMemberOverrides,
+} from "@/types/acalys-squad";
+
+const ICONS_BASE = "/assets/assistants/icons";
 
 const nodeTypes = { squadMember: SquadMemberNode };
 
 const FIT_VIEW_OPTIONS = { padding: 0.25, maxZoom: 1, duration: 300 };
+
+/** Keep both the viewport and squad members unconstrained in every direction. */
+const INFINITE_CANVAS_EXTENT: [[number, number], [number, number]] = [
+  [-Infinity, -Infinity],
+  [Infinity, Infinity],
+];
 
 /** Which drawer, if any, is open. Only one at a time, as in the dashboard. */
 type CanvasPanel = "add-assistant" | "overrides" | "variables" | "config" | "chat" | "composer";
@@ -50,12 +66,15 @@ function SquadCanvas({ squadId }: { squadId: string }) {
   const {
     squads,
     hydrated,
-    assistantOptions,
+    assistants,
     renameSquad,
     deleteSquad,
     addMember,
     removeMember,
+    replaceSquad,
     updateMember,
+    updateHandoffTool,
+    removeHandoffTool,
     updateOverrides,
     setVariables,
   } = useSquads();
@@ -66,6 +85,23 @@ function SquadCanvas({ squadId }: { squadId: string }) {
   const [locked, setLocked] = useState(false);
   const [mode, setMode] = useState<CanvasMode>("drag");
   const [dirty, setDirty] = useState(false);
+  /** Which member's inspector is open, and which of its handoff tools within it. */
+  const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
+  const [selectedToolId, setSelectedToolId] = useState<string | null>(null);
+  const [toolMessagesOpen, setToolMessagesOpen] = useState(true);
+  /**
+   * The squad as it was at the last save, so Discard has something to restore.
+   *
+   * Edits are written through to storage as they happen -- that is what keeps a
+   * mid-edit reload from losing work -- which means the saved state has to be
+   * remembered separately or "unsaved changes" is only a dot on a button.
+   */
+  const [baseline, setBaseline] = useState<AcalysSquad | null>(null);
+  // Adjusted during render rather than from an effect: an effect would let one
+  // frame paint with no baseline, and the repo bans setState-in-effect for the
+  // cascading render it causes. Guarded on `!baseline` so it runs once -- a
+  // later run would overwrite the baseline with the edits Discard must undo.
+  if (squad && !baseline) setBaseline(squad);
 
   const [nodes, setNodes, onNodesChange] = useNodesState<SquadMemberNodeType>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
@@ -103,33 +139,120 @@ function SquadCanvas({ squadId }: { squadId: string }) {
     (member: SquadMember) => {
       pushHistory();
       updateMember(squadId, member.id, {
-        handoffTools: [
-          ...member.handoffTools,
-          { id: crypto.randomUUID(), name: "handoff_to_assistant", destinations: [] },
-        ],
+        handoffTools: [...member.handoffTools, newHandoffTool()],
       });
     },
     [pushHistory, updateMember, squadId],
   );
 
+  /** The saved Assistant a member points at, or null if it has been deleted. */
+  const assistantFor = useCallback(
+    (assistantId: string) => assistants.find((a) => a.id === assistantId) ?? null,
+    [assistants],
+  );
+
   // Members are the source of truth; nodes are rebuilt whenever they change.
   useEffect(() => {
     setNodes(
-      members.map((member, index) => ({
-        id: member.id,
-        type: "squadMember" as const,
-        position: member.position,
-        data: {
-          name: member.assistantName,
-          description: member.description,
-          handoffTools: member.handoffTools.map((t) => ({ id: t.id, name: t.name })),
-          isStart: index === 0,
-          onDelete: () => handleDeleteMember(member.id),
-          onAddHandoffTool: () => handleAddHandoffTool(member),
-        },
-      })),
+      members.map((member, index) => {
+        const assistant = assistantFor(member.assistantId);
+        const o = member.overrides;
+        const transcriberProvider = o.transcriber?.provider ?? assistant?.transcriber.provider;
+        const modelProvider = o.model?.provider ?? assistant?.model.provider;
+        const modelId = o.model?.model ?? assistant?.model.model;
+        const voiceProvider = o.voice?.provider ?? assistant?.voice.provider;
+
+        return {
+          id: member.id,
+          type: "squadMember" as const,
+          position: member.position,
+          // A handoff-tool click needs the member id to resolve its tool, but it
+          // must not visually select the complete Assistant node.
+          selected: member.id === selectedMemberId && selectedToolId === null,
+          data: {
+            name: o.name?.trim() || member.assistantName,
+            description: o.description?.trim() || member.description,
+            providers: [
+              {
+                key: "transcriber",
+                src: `${ICONS_BASE}/icon-51.svg`,
+                title: `Transcriber: ${transcriberProvider ?? "not set"}`,
+              },
+              {
+                key: "model",
+                src: `${ICONS_BASE}/icon-52.svg`,
+                title: `Model: ${modelProvider ?? "not set"}${modelId ? ` · ${modelId}` : ""}`,
+              },
+              {
+                key: "voice",
+                src: `${ICONS_BASE}/icon-53.svg`,
+                title: `Voice: ${voiceProvider ?? "not set"}`,
+              },
+            ],
+            tools: (assistant?.tools ?? []).map((t) => ({ id: t.id, name: t.name })),
+            handoffTools: member.handoffTools.map((t) => ({ id: t.id, name: t.name })),
+            selectedHandoffToolId: member.id === selectedMemberId ? selectedToolId : null,
+            estimate: estimateMember(assistant, {
+              transcriberProvider,
+              modelProvider,
+              model: modelId,
+              voiceProvider,
+            }),
+            isStart: index === 0,
+            onDelete: () => handleDeleteMember(member.id),
+            onAddHandoffTool: () => handleAddHandoffTool(member),
+            onSelectHandoffTool: (toolId: string) => {
+              setSelectedMemberId(member.id);
+              setSelectedToolId(toolId);
+              setPanel(null);
+            },
+          },
+        };
+      }),
     );
-  }, [members, setNodes, handleDeleteMember, handleAddHandoffTool]);
+  }, [
+    members,
+    setNodes,
+    assistantFor,
+    selectedMemberId,
+    selectedToolId,
+    handleDeleteMember,
+    handleAddHandoffTool,
+  ]);
+
+  /**
+   * Edges are a view of the handoff destinations, not state of their own.
+   *
+   * They used to live only in React Flow, so every wire the user drew vanished
+   * on reload while the node positions beside them survived. Rebuilding from the
+   * persisted destinations is what makes a drawn handoff mean something.
+   */
+  useEffect(() => {
+    const memberByAssistant = new Map(members.map((m) => [m.assistantId, m.id]));
+    setEdges(
+      members.flatMap((member) =>
+        member.handoffTools.flatMap((tool) =>
+          tool.destinations.flatMap((destination) => {
+            const target = memberByAssistant.get(destination.toAssistantId);
+            // A destination pointing at a member that has since been removed is
+            // kept in storage but has nothing to draw to.
+            if (!target) return [];
+            return [
+              {
+                id: destination.id,
+                source: member.id,
+                sourceHandle: tool.id,
+                target,
+                animated: true,
+                label: destination.condition || undefined,
+                style: { stroke: "#2dd4bf", strokeWidth: 2 },
+              },
+            ];
+          }),
+        ),
+      ),
+    );
+  }, [members, setEdges]);
 
   const handleNodesChange = useCallback(
     (changes: NodeChange<SquadMemberNodeType>[]) => {
@@ -147,15 +270,81 @@ function SquadCanvas({ squadId }: { squadId: string }) {
 
   const onConnect = useCallback(
     (connection: Connection) => {
+      const source = members.find((m) => m.id === connection.source);
+      const target = members.find((m) => m.id === connection.target);
+      // Self-handoff would let a member transfer to itself, which never terminates.
+      if (!source || !target || source.id === target.id) return;
+
       pushHistory();
-      setEdges((eds) =>
-        addEdge(
-          { ...connection, animated: true, style: { stroke: "#2dd4bf", strokeWidth: 2 } },
-          eds,
-        ),
+
+      // Dragging from the "no handoff tools configured" placeholder is how a
+      // member gets its first tool, so the tool is created before the
+      // destination that needs somewhere to live.
+      let tools = source.handoffTools;
+      let toolId = connection.sourceHandle;
+      if (!toolId || toolId === "default" || !tools.some((t) => t.id === toolId)) {
+        const created = newHandoffTool();
+        tools = [...tools, created];
+        toolId = created.id;
+      }
+
+      const alreadyRouted = tools.some(
+        (t) =>
+          t.id === toolId && t.destinations.some((d) => d.toAssistantId === target.assistantId),
       );
+      if (alreadyRouted) return;
+
+      updateMember(squadId, source.id, {
+        handoffTools: tools.map((t) =>
+          t.id === toolId
+            ? {
+                ...t,
+                destinations: [
+                  ...t.destinations,
+                  {
+                    id: crypto.randomUUID(),
+                    toAssistantId: target.assistantId,
+                    condition: "",
+                    message: "",
+                  },
+                ],
+              }
+            : t,
+        ),
+      });
     },
-    [pushHistory, setEdges],
+    [members, pushHistory, updateMember, squadId],
+  );
+
+  /**
+   * Deleting an edge deletes the destination behind it.
+   *
+   * React Flow would otherwise drop the edge from its own state while the
+   * destination stayed in storage, and the next rebuild would put the edge
+   * straight back.
+   */
+  const handleEdgesChange = useCallback(
+    (changes: Parameters<typeof onEdgesChange>[0]) => {
+      const removed = new Set(
+        changes.flatMap((c) => (c.type === "remove" ? [c.id] : [])),
+      );
+      if (removed.size === 0) {
+        onEdgesChange(changes);
+        return;
+      }
+      pushHistory();
+      for (const member of members) {
+        const next = member.handoffTools.map((tool) => ({
+          ...tool,
+          destinations: tool.destinations.filter((d) => !removed.has(d.id)),
+        }));
+        const changed = next.some(
+          (tool, i) => tool.destinations.length !== member.handoffTools[i].destinations.length,
+        );
+        if (changed) updateMember(squadId, member.id, { handoffTools: next });
+      }
+    },
+    [members, onEdgesChange, pushHistory, updateMember, squadId],
   );
 
   const undo = useCallback(() => {
@@ -196,12 +385,14 @@ function SquadCanvas({ squadId }: { squadId: string }) {
     [pushHistory, members, updateMember, squadId, fitView],
   );
 
+  const selectedMember = members.find((m) => m.id === selectedMemberId) ?? null;
+  const selectedTool =
+    selectedMember?.handoffTools.find((t) => t.id === selectedToolId) ?? null;
+
   if (!squad) return <div className="flex-1 bg-neutral-950" />;
 
   // Assistants already in the squad can't be added twice.
-  const available = assistantOptions.filter(
-    (a) => !members.some((m) => m.assistantId === a.id),
-  );
+  const available = assistants.filter((a) => !members.some((m) => m.assistantId === a.id));
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-neutral-950 font-sans text-white">
@@ -225,7 +416,19 @@ function SquadCanvas({ squadId }: { squadId: string }) {
         onToggleConfig={() => setPanel((p) => (p === "config" ? null : "config"))}
         onToggleChat={() => setPanel((p) => (p === "chat" ? null : "chat"))}
         onTalk={() => setPanel("chat")}
-        onSave={() => setDirty(false)}
+        onSave={() => {
+          setBaseline(squad);
+          setDirty(false);
+        }}
+        onDiscard={() => {
+          if (!baseline) return;
+          replaceSquad(baseline);
+          setPast([]);
+          setFuture([]);
+          setSelectedMemberId(null);
+          setSelectedToolId(null);
+          setDirty(false);
+        }}
         onDelete={() => {
           deleteSquad(squadId);
           router.push("/squads");
@@ -239,13 +442,27 @@ function SquadCanvas({ squadId }: { squadId: string }) {
             edges={edges}
             nodeTypes={nodeTypes}
             onNodesChange={handleNodesChange}
-            onEdgesChange={onEdgesChange}
+            onEdgesChange={handleEdgesChange}
             onConnect={onConnect}
+            onNodeClick={(_, node) => {
+              setSelectedMemberId(node.id);
+              // Opening a different member drops the previous member's tool
+              // selection, which would otherwise show a tool that is no longer
+              // on screen.
+              setSelectedToolId(null);
+              setPanel(null);
+            }}
+            onPaneClick={() => {
+              setSelectedMemberId(null);
+              setSelectedToolId(null);
+            }}
             nodesDraggable={!locked}
             nodesConnectable={!locked}
             panOnDrag={!locked && mode === "drag"}
             selectionOnDrag={!locked && mode === "selection"}
             zoomOnScroll={!locked}
+            translateExtent={INFINITE_CANVAS_EXTENT}
+            nodeExtent={INFINITE_CANVAS_EXTENT}
             fitView
             // Without a ceiling a lone node fills the canvas at 2x.
             fitViewOptions={FIT_VIEW_OPTIONS}
@@ -330,6 +547,43 @@ function SquadCanvas({ squadId }: { squadId: string }) {
 
           {panel === "config" ? (
             <SquadConfigPanel squad={squad} onClose={() => setPanel(null)} />
+          ) : null}
+
+          {/* The handoff tool inspector takes precedence: selecting a tool is a
+              deliberate step into the member the user already had open. */}
+          {selectedMember && selectedTool ? (
+            <SquadHandoffToolInspector
+              tool={selectedTool}
+              expanded={toolMessagesOpen}
+              onToggleExpanded={() => setToolMessagesOpen((v) => !v)}
+              onChange={(updates: Partial<SquadHandoffTool>) => {
+                updateHandoffTool(squadId, selectedMember.id, selectedTool.id, updates);
+                setDirty(true);
+              }}
+              onDelete={() => {
+                pushHistory();
+                removeHandoffTool(squadId, selectedMember.id, selectedTool.id);
+                setSelectedToolId(null);
+              }}
+              onClose={() => setSelectedToolId(null)}
+            />
+          ) : null}
+
+          {selectedMember && !selectedTool && panel === null ? (
+            <SquadMemberInspector
+              member={selectedMember}
+              assistant={assistantFor(selectedMember.assistantId)}
+              onChange={(overrides: SquadMemberOverrides) => {
+                updateMember(squadId, selectedMember.id, { overrides });
+                setDirty(true);
+              }}
+              onEditAssistant={() => router.push(`/assistants/${selectedMember.assistantId}`)}
+              onRemove={() => {
+                handleDeleteMember(selectedMember.id);
+                setSelectedMemberId(null);
+              }}
+              onClose={() => setSelectedMemberId(null)}
+            />
           ) : null}
         </div>
 

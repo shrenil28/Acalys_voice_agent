@@ -46,6 +46,14 @@ export type Insight = {
   /** A `REFRESH_OPTIONS` id, or "auto" before one is chosen. */
   refresh: string;
   chart: ChartType;
+  /** How many of the board grid's columns the widget occupies (1-3). */
+  span: number;
+  /** Preferred zero-based starting column; clamped for the current viewport. */
+  column: number;
+  /** Optional vertical grid coordinate. Older/automatic widgets are packed on render. */
+  row?: number;
+  /** Widget height in px, set by the corner resize handle. */
+  height: number;
 };
 
 export type Board = {
@@ -97,6 +105,30 @@ export function emptyInsight(): Insight {
     bucket: "days",
     refresh: "auto",
     chart: "bar",
+    span: 1,
+    column: 0,
+    height: 300,
+  };
+}
+
+/**
+ * A duplicate of an insight, safe to edit on its own.
+ *
+ * Every id is reissued -- not just the insight's. Queries and filters are keyed
+ * by id in the builder, so a shallow copy would have the two widgets sharing
+ * rows: editing a filter on the clone would silently edit the original's too.
+ */
+export function copyOfInsight(insight: Insight): Insight {
+  return {
+    ...insight,
+    id: crypto.randomUUID(),
+    name: `${insight.name} Copy`,
+    groupBy: [...insight.groupBy],
+    queries: insight.queries.map((query) => ({
+      ...query,
+      id: crypto.randomUUID(),
+      filters: query.filters.map((filter) => ({ ...filter, id: crypto.randomUUID() })),
+    })),
   };
 }
 

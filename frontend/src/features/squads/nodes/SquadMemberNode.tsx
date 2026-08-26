@@ -1,33 +1,46 @@
 "use client";
 
 import { useState } from "react";
+import Image from "next/image";
 import { Handle, Position, type NodeProps, type Node } from "@xyflow/react";
-import { Play, Plus, RotateCcw, Settings, Shuffle, Trash2, User } from "lucide-react";
+import { Play, Plus, Shuffle, Trash2, User, Wrench } from "lucide-react";
 import { cn } from "@/lib/utils";
-import {
-  COST_BREAKDOWN,
-  COST_LABEL,
-  LATENCY_BREAKDOWN,
-  LATENCY_LABEL,
-  TOTAL_COST,
-  TOTAL_LATENCY_MS,
-} from "../squad-metrics";
+import { formatLatency, formatUsd, type SquadMemberEstimate } from "../squad-metrics";
+
+/** A pipeline stage badge in the node's title row, e.g. the member's transcriber. */
+export type NodeProviderBadge = {
+  key: string;
+  /** Section icon from the assistant editor's own icon set. */
+  src: string;
+  /** Names the concrete provider and model, so the badge is readable on hover. */
+  title: string;
+};
 
 export type SquadMemberNodeData = {
   name: string;
   description: string;
+  providers: NodeProviderBadge[];
+  /** The member's non-handoff tools, shown as chips. */
+  tools: { id: string; name: string }[];
   /** Ids matter here: two handoff tools can share the same name. */
   handoffTools: { id: string; name: string }[];
+  selectedHandoffToolId: string | null;
+  estimate: SquadMemberEstimate;
   isStart: boolean;
   onDelete: () => void;
   onAddHandoffTool: () => void;
+  onSelectHandoffTool: (toolId: string) => void;
 };
 
 export type SquadMemberNodeType = Node<SquadMemberNodeData, "squadMember">;
 
+const HANDLE_CLASS =
+  "!h-3 !w-3 !rounded-full !border-2 !bg-neutral-900 !border-emerald-400 !min-w-0 !min-h-0";
+
 export function SquadMemberNode({ data, selected }: NodeProps<SquadMemberNodeType>) {
   const [showCost, setShowCost] = useState(false);
   const [showLatency, setShowLatency] = useState(false);
+  const { estimate } = data;
 
   return (
     <div className="relative">
@@ -42,7 +55,7 @@ export function SquadMemberNode({ data, selected }: NodeProps<SquadMemberNodeTyp
       <Handle
         type="target"
         position={Position.Left}
-        className="!left-0 !top-6 !h-3 !w-3 !-translate-x-1.5 !rounded-full !border-2 !border-teal-500 !bg-neutral-900"
+        className={cn(HANDLE_CLASS, "!left-0 !top-6 !-translate-x-1.5 !border-teal-500")}
       />
 
       <div
@@ -58,20 +71,44 @@ export function SquadMemberNode({ data, selected }: NodeProps<SquadMemberNodeTyp
           <h3 className="min-h-0 flex-1 truncate text-sm font-medium leading-5 text-white">
             {data.name}
           </h3>
-          <span className="ml-2 flex shrink-0 items-center gap-1.5 text-zinc-400">
-            <RotateCcw className="h-4 w-4" />
-            <Settings className="h-4 w-4" />
-            <Shuffle className="h-4 w-4" />
+          <span className="ml-2 flex shrink-0 items-center gap-1.5">
+            {data.providers.map((p) => (
+              <Image
+                key={p.key}
+                src={p.src}
+                alt={p.title}
+                title={p.title}
+                width={16}
+                height={16}
+                className="h-4 w-4 opacity-70"
+              />
+            ))}
           </span>
         </div>
 
         <div className="-mx-3 px-3 pb-2 pt-2.5">
           <span className="text-xs font-medium leading-4 text-white/80">Description:</span>
-          <p className="mt-1.5 text-xs leading-4 text-white/60">{data.description}</p>
+          {data.description ? (
+            <p className="mt-1.5 text-xs leading-4 text-white/60">{data.description}</p>
+          ) : null}
         </div>
 
         <div className="-mx-3 border-t border-zinc-800/50 px-3 pb-2 pt-2.5">
           <span className="text-xs font-medium leading-4 text-white/80">Tools:</span>
+          {data.tools.length > 0 ? (
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {data.tools.map((tool) => (
+                <span
+                  key={tool.id}
+                  title={tool.name}
+                  className="flex h-6 max-w-[130px] items-center gap-1.5 rounded-[3px] border border-blue-500/40 bg-blue-500/10 px-2 text-[10px] font-semibold text-blue-300"
+                >
+                  <Wrench className="h-3 w-3 shrink-0" />
+                  <span className="truncate">{tool.name}</span>
+                </span>
+              ))}
+            </div>
+          ) : null}
         </div>
 
         <div className="-mx-3 border-t border-zinc-800/50 px-3 pb-2 pt-2.5">
@@ -79,7 +116,12 @@ export function SquadMemberNode({ data, selected }: NodeProps<SquadMemberNodeTyp
             <span className="font-medium">Handoff Tools:</span>
             <button
               type="button"
-              onClick={data.onAddHandoffTool}
+              onClick={(event) => {
+                // This control lives inside a React Flow node. Do not let its
+                // click select the assistant and open the member inspector.
+                event.stopPropagation();
+                data.onAddHandoffTool();
+              }}
               className="flex cursor-pointer items-center gap-1 rounded py-0.5 text-[10px] font-medium text-white/70 transition-colors hover:bg-teal-500/10 hover:text-teal-500"
             >
               <Plus className="h-2.5 w-2.5" />
@@ -89,43 +131,65 @@ export function SquadMemberNode({ data, selected }: NodeProps<SquadMemberNodeTyp
 
           <div className="mt-1.5 flex flex-col gap-1.5">
             {data.handoffTools.length === 0 ? (
-              <div className="flex h-6 items-center justify-center rounded-[3px] border border-dashed border-zinc-800/50 text-[10px] leading-[15px] text-white/40">
+              // Still a connection source: a member with no handoff tool yet can be
+              // wired up on the canvas, which is what creates its first one.
+              <div className="relative flex h-6 items-center justify-center rounded-[3px] border border-dashed border-zinc-800/50 text-[10px] leading-[15px] text-white/40">
                 No handoff tools configured
+                <Handle
+                  type="source"
+                  id="default"
+                  position={Position.Right}
+                  className={cn(HANDLE_CLASS, "!-right-[22px] !top-1/2 !-translate-y-1/2")}
+                />
               </div>
             ) : (
               data.handoffTools.map((tool) => (
-                <div
-                  key={tool.id}
-                  className="flex h-6 items-center gap-2 rounded-[3px] border border-amber-500/40 bg-amber-500/10 px-2"
-                >
-                  <Shuffle className="h-3 w-3 shrink-0 text-amber-400" />
-                  <span className="flex-1 truncate text-center text-[10px] font-semibold text-amber-400">
-                    {tool.name}
-                  </span>
+                <div key={tool.id} className="relative">
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      // Open the handoff inspector without also firing the
+                      // React Flow node click that selects the whole Assistant.
+                      event.stopPropagation();
+                      data.onSelectHandoffTool(tool.id);
+                    }}
+                    className={cn(
+                      "flex h-6 w-full cursor-pointer items-center gap-2 rounded-[3px] border px-2 transition-colors",
+                      data.selectedHandoffToolId === tool.id
+                        ? "border-amber-400 bg-amber-500/20"
+                        : "border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20",
+                    )}
+                  >
+                    <Shuffle className="h-3 w-3 shrink-0 text-amber-400" />
+                    <span className="flex-1 truncate text-center text-[10px] font-semibold text-amber-400">
+                      {tool.name}
+                    </span>
+                  </button>
+                  {/* One source per tool: which handoff an edge belongs to is the
+                      routing decision, so it cannot be inferred from a shared handle. */}
+                  <Handle
+                    type="source"
+                    id={tool.id}
+                    position={Position.Right}
+                    className={cn(HANDLE_CLASS, "!-right-[22px] !top-1/2 !-translate-y-1/2")}
+                  />
                 </div>
               ))
             )}
           </div>
         </div>
 
-        {/* Outgoing handoffs leave from the tool row on the right edge. */}
-        <Handle
-          type="source"
-          position={Position.Right}
-          className="!right-0 !top-[68%] !h-3 !w-3 !translate-x-1.5 !rounded-full !border-2 !border-emerald-400 !bg-neutral-900"
-        />
-
         <div className="-mx-3 -mb-3 mt-2">
           <div className="flex items-center justify-between border-t border-zinc-800 bg-zinc-900/30 px-4 py-2 text-xs leading-4">
             <MetricToggle
               label="Cost:"
-              value={COST_LABEL}
+              value={estimate.costLabel}
               open={showCost}
               onToggle={() => setShowCost((v) => !v)}
             />
             <MetricToggle
               label="Latency:"
-              value={LATENCY_LABEL}
+              value={estimate.latencyLabel}
               open={showLatency}
               onToggle={() => setShowLatency((v) => !v)}
             />
@@ -140,24 +204,32 @@ export function SquadMemberNode({ data, selected }: NodeProps<SquadMemberNodeTyp
             <div className="rounded-b-xl border-t border-zinc-800 px-4 py-3">
               {showCost ? (
                 <BreakdownBar
-                  segments={COST_BREAKDOWN.map((s) => ({
+                  segments={estimate.segments.map((s) => ({
                     key: s.label,
-                    percent: (s.amount / TOTAL_COST) * 100,
+                    percent: (s.usdPerMinute / estimate.totalUsdPerMinute) * 100,
                     className: s.className,
-                    label: `${s.label}: $${s.amount.toFixed(2)}`,
+                    label: `${s.label}: ${formatUsd(s.usdPerMinute)}`,
                   }))}
                 />
               ) : null}
               {showLatency ? (
                 <BreakdownBar
-                  segments={LATENCY_BREAKDOWN.map((s) => ({
-                    key: s.label,
-                    percent: (s.ms / TOTAL_LATENCY_MS) * 100,
-                    className: s.className,
-                    label: `${s.label}: ${s.ms}ms`,
-                  }))}
+                  segments={estimate.segments
+                    // Hosting adds no conversational latency, so it would render as
+                    // a zero-width slice with a "0ms" legend entry.
+                    .filter((s) => s.latencyMs > 0)
+                    .map((s) => ({
+                      key: s.label,
+                      percent: (s.latencyMs / estimate.totalLatencyMs) * 100,
+                      className: s.className,
+                      label: `${s.label}: ${formatLatency(s.latencyMs)}`,
+                    }))}
                 />
               ) : null}
+              <p className="mt-2 text-[10px] leading-4 text-white/40">
+                Estimated from this member&apos;s providers. Actual cost and latency are
+                recorded per call.
+              </p>
             </div>
           </div>
         </div>
