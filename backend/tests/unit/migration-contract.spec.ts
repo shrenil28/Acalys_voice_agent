@@ -18,6 +18,10 @@ const dispatchDatabaseClockAuthoritySql = await readFile(
   "utf8",
 );
 const currentScopeHardeningSql = await readFile(new URL("../../migrations/0026_current_scope_hardening.sql", import.meta.url), "utf8");
+const squadCompositionSql = await readFile(
+  new URL("../../migrations/0032_squad_composition.sql", import.meta.url),
+  "utf8",
+);
 const credentialFamilySql = await readFile(
   new URL("../../migrations/0031_credential_family_provider_kind.sql", import.meta.url),
   "utf8",
@@ -542,5 +546,128 @@ describe("Phase 3A.1A credential family/provider/kind migration invariants", () 
   it("leaves transaction ownership to the migration runner", () => {
     expect(credentialFamilySql).not.toMatch(/^\s*BEGIN\s*;/im);
     expect(credentialFamilySql).not.toMatch(/COMMIT\s*;\s*$/im);
+  });
+});
+
+describe("Phase 3B.1 squad composition migration invariants", () => {
+  it("makes a cross-organization Squad impossible to store, not merely rejected by a service", () => {
+    // Every relationship a Squad has is org-scoped by composite foreign key, so direct SQL
+    // cannot assemble one across organizations either.
+    expect(squadCompositionSql).toContain("squad_members_squad_org_fk");
+    expect(squadCompositionSql).toMatch(/FOREIGN KEY \(org_id, squad_id\) REFERENCES squads\(org_id, id\)/);
+    expect(squadCompositionSql).toContain("squad_members_assistant_org_fk");
+    expect(squadCompositionSql).toMatch(/FOREIGN KEY \(org_id, assistant_id\) REFERENCES assistants\(org_id, id\)/);
+    expect(squadCompositionSql).toContain("squad_handoff_destinations_assistant_org_fk");
+    expect(squadCompositionSql).toMatch(/FOREIGN KEY \(org_id, to_assistant_id\) REFERENCES assistants\(org_id, id\)/);
+  });
+
+  it("keeps composition relational and only configuration as JSON", () => {
+    // Members and handoffs are relationships and must be enforceable; overrides and variables
+    // carry none, so normalising them would buy nothing the JSON does not already give.
+    expect(squadCompositionSql).toMatch(/CREATE TABLE squad_members/);
+    expect(squadCompositionSql).toMatch(/CREATE TABLE squad_handoff_tools/);
+    expect(squadCompositionSql).toMatch(/CREATE TABLE squad_handoff_destinations/);
+    expect(squadCompositionSql).toContain("ADD COLUMN overrides jsonb");
+    expect(squadCompositionSql).toContain("ADD COLUMN variables jsonb");
+    // Shape-checked rather than trusted, so a scalar cannot be stored where an object belongs.
+    expect(squadCompositionSql).toContain("squads_overrides_object_chk");
+    expect(squadCompositionSql).toContain("squads_variables_array_chk");
+  });
+
+  it("persists the canvas arrangement, which is what was being discarded", () => {
+    expect(squadCompositionSql).toContain("canvas_x double precision");
+    expect(squadCompositionSql).toContain("canvas_y double precision");
+  });
+
+  it("restricts a handoff to a member of the same Squad, by trigger", () => {
+    // Org scoping alone still allows a handoff to an Assistant this Squad does not contain,
+    // which no runtime could execute. A CHECK cannot express it -- the answer is in two other
+    // tables -- so it is a trigger.
+    expect(squadCompositionSql).toContain("acalys_squad_handoff_targets_member");
+    expect(squadCompositionSql).toContain("squad_handoff_destinations_member_trigger");
+    expect(squadCompositionSql).toMatch(/BEFORE INSERT OR UPDATE OF handoff_tool_id, to_member_name, destination_kind/);
+    expect(squadCompositionSql).toContain("ERRCODE = '23514'");
+  });
+
+  it("requires the entry Assistant to be a member, deferred so creation can be one transaction", () => {
+    // A Squad and its first member are created together, so an immediate check would fail on
+    // the Squad's own INSERT before the member exists.
+    expect(squadCompositionSql).toContain("acalys_squad_entry_is_member");
+    expect(squadCompositionSql).toContain("CREATE CONSTRAINT TRIGGER squads_entry_is_member_trigger");
+    expect(squadCompositionSql).toContain("DEFERRABLE INITIALLY DEFERRED");
+  });
+
+  it("backfills existing Squads deterministically, inferring nothing", () => {
+    // Existing Squads predate membership, so the deferred trigger would block their next
+    // update. They are given the entry Assistant they already name -- derived from a column,
+    // not guessed from a name or a URL.
+    expect(squadCompositionSql).toMatch(/INSERT INTO squad_members[\s\S]*FROM squads s/);
+    expect(squadCompositionSql).toContain("ON CONFLICT (squad_id, assistant_id) DO NOTHING");
+    // Comments stripped first: the assertion is about SQL doing pattern matching, and the
+    // English word "like" in a sentence is not that. Checking the raw text made the rule fire
+    // on prose, which is the kind of false positive that gets a real rule deleted.
+    const statementsOnly = squadCompositionSql
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("--") && !line.trimStart().startsWith("*"))
+      .join("\n");
+    expect(statementsOnly).not.toMatch(/\bLIKE\b|\bILIKE\b/i);
+  });
+
+  it("gives a Squad a revision, because two people editing one canvas is the ordinary case", () => {
+    expect(squadCompositionSql).toContain("ADD COLUMN revision integer NOT NULL DEFAULT 1");
+    expect(squadCompositionSql).toContain("squads_revision_positive_chk");
+  });
+
+  it("leaves transaction ownership to the migration runner", () => {
+    expect(squadCompositionSql).not.toMatch(/^\s*BEGIN\s*;/im);
+    expect(squadCompositionSql).not.toMatch(/COMMIT\s*;\s*$/im);
+  });
+
+  it("supports a transient member, which has no Assistant row to reference", () => {
+    // A Squad may contain an Assistant defined inline. Requiring `assistant_id` would make
+    // that unrepresentable, so it is nullable and exclusive with the inline definition.
+    expect(squadCompositionSql).toContain("transient_assistant jsonb");
+    expect(squadCompositionSql).toContain("squad_members_saved_or_transient_chk");
+    expect(squadCompositionSql).toMatch(/assistant_id IS NOT NULL AND transient_assistant IS NULL/);
+    expect(squadCompositionSql).toMatch(/assistant_id IS NULL AND transient_assistant IS NOT NULL/);
+  });
+
+  it("addresses members by name, so a transient member can be handed off to", () => {
+    // A handoff cannot point at an Assistant id that does not exist. Names belong to the
+    // MEMBERSHIP and are unique per Squad for the same reason Assistant ids are.
+    expect(squadCompositionSql).toContain("member_name text NOT NULL");
+    expect(squadCompositionSql).toContain("squad_members_squad_name_uidx");
+    expect(squadCompositionSql).toMatch(/m\.member_name = NEW\.to_member_name/);
+  });
+
+  it("gives a member its own overrides, distinct from the Squad-wide ones", () => {
+    // One member getting a different voice must not mean editing the Assistant every other
+    // Squad also uses.
+    expect(squadCompositionSql).toContain("assistant_overrides jsonb");
+    expect(squadCompositionSql).toContain("squad_members_overrides_object_chk");
+  });
+
+  it("carries the handoff plans a multi-agent conversation needs", () => {
+    // Context surviving a handoff is the point of a Squad, so how much survives is a stored
+    // setting rather than an implementation detail.
+    for (const column of [
+      "messages jsonb",
+      "rejection_plan jsonb",
+      "context_engineering_plan jsonb",
+      "variable_extraction_plan jsonb",
+    ]) {
+      expect(squadCompositionSql).toContain(column);
+    }
+  });
+
+  it("models the three destination kinds explicitly and lets each carry only its own fields", () => {
+    // Inferring the kind from which column happens to be populated would allow a destination
+    // that names a member AND a server AND a Squad, with nothing saying which one wins.
+    expect(squadCompositionSql).toContain("squad_handoff_destinations_kind_chk");
+    expect(squadCompositionSql).toMatch(/destination_kind IN \('member', 'dynamic', 'squad'\)/);
+    expect(squadCompositionSql).toContain("squad_handoff_destinations_shape_chk");
+    expect(squadCompositionSql).toContain("squad_handoff_destinations_squad_org_fk");
+    // An unlisted kind fails the shape check rather than falling through as satisfied.
+    expect(squadCompositionSql).toMatch(/ELSE false/);
   });
 });

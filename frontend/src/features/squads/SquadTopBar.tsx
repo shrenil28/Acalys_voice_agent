@@ -34,6 +34,8 @@ type SquadTopBarProps = {
   onToggleConfig: () => void;
   onToggleChat: () => void;
   onTalk: () => void;
+  /** True while the save request is in flight. */
+  saving?: boolean;
   onSave: () => void;
   onDiscard: () => void;
   onDelete: () => void;
@@ -53,6 +55,7 @@ export function SquadTopBar({
   onToggleConfig,
   onToggleChat,
   onTalk,
+  saving = false,
   onSave,
   onDiscard,
   onDelete,
@@ -186,12 +189,19 @@ export function SquadTopBar({
           <button
             type="button"
             onClick={onSave}
-            className="relative flex cursor-pointer items-center rounded-l-md bg-teal-600 px-4 py-1.5 text-sm font-semibold text-white transition-colors hover:bg-teal-500"
+            disabled={saving}
+            aria-busy={saving}
+            // The unsaved state belongs in the button's NAME, not in a nested labelled span:
+            // a span carrying its own aria-label inside the button made the accessible name
+            // "Save Unsaved changes", so assistive tech announced the indicator as part of the
+            // action. The dot is decorative now and the state is said once, here.
+            aria-label={saving ? "Saving" : dirty ? "Save, unsaved changes" : "Save"}
+            className="relative flex cursor-pointer items-center rounded-l-md bg-teal-600 px-4 py-1.5 text-sm font-semibold text-white transition-colors hover:bg-teal-500 disabled:cursor-wait disabled:opacity-70"
           >
-            Save
-            {dirty ? (
+            {saving ? "Saving…" : "Save"}
+            {dirty && !saving ? (
               <span
-                aria-label="Unsaved changes"
+                aria-hidden="true"
                 className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-amber-400"
               />
             ) : null}

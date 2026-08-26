@@ -1,6 +1,7 @@
 import type { OpenAPIObject } from "@nestjs/swagger";
 import { TOOL_PATHS, TOOL_SCHEMAS } from "./tool.openapi.js";
 import { CALL_PATHS, CALL_SCHEMAS } from "./call.openapi.js";
+import { SQUAD_PATHS, SQUAD_SCHEMAS } from "./squad.openapi.js";
 
 const errorResponse = (description: string) => ({
   description,
@@ -315,6 +316,84 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
 
     ...TOOL_PATHS,
     ...CALL_PATHS,
+    ...SQUAD_PATHS,
+
+    "/assistant/{id}/draft": {
+      post: {
+        tags: ["Public Assistants"],
+        summary: "Create a private draft of an Assistant",
+        description:
+          "Opens an editable draft over a published Assistant. The draft is private to the caller and is never what the runtime executes -- resolution always reads the published version. At most one draft may exist per Assistant per user, so a second attempt returns 409 naming the existing draft rather than silently discarding either set of edits.",
+        security: dashboardSecurity,
+        parameters: [{ $ref: "#/components/parameters/ResourceId" }],
+        requestBody: {
+          required: true,
+          content: { "application/json": { schema: { $ref: "#/components/schemas/CreatePublicAssistantDraftRequest" } } },
+        },
+        responses: {
+          "201": {
+            description: "Draft created",
+            headers: { ETag: { description: "Strong revision tag for the draft.", schema: { type: "string", example: '"1"' } } },
+            content: { "application/json": { schema: { $ref: "#/components/schemas/PublicAssistant" } } },
+          },
+          "401": errorResponse("Session or API key missing or invalid"),
+          "403": errorResponse("Missing assistant:write, or the API key is not allowed this Assistant"),
+          "404": errorResponse("No such Assistant in the caller organization"),
+          "409": {
+            description: "A draft already exists for this Assistant and user",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/AssistantDraftConflict" } } },
+          },
+          "422": errorResponse("Validation failed"),
+        },
+      },
+    },
+
+    "/dashboard/v1/organization/webhook-settings/rotate-secret": {
+      post: {
+        tags: ["Organization Webhook Settings"],
+        summary: "Rotate the webhook signing secret",
+        description:
+          "Generates a new signing secret and returns it EXACTLY ONCE. It is stored encrypted at rest and is never returned by GET settings, never written to audit metadata, and never logged -- so a caller that does not record this response cannot recover the value and must rotate again.",
+        security: dashboardSecurity,
+        responses: {
+          "200": {
+            description: "The new signing secret, disclosed once",
+            headers: { "Cache-Control": { description: "Always no-store.", schema: { type: "string", example: "no-store" } } },
+            content: { "application/json": { schema: { $ref: "#/components/schemas/RotatedSigningSecret" } } },
+          },
+          "401": errorResponse("Dashboard session missing or expired"),
+          "403": errorResponse("Missing org:write"),
+        },
+      },
+    },
+
+    "/dashboard/v1/organization/webhook-deliveries": {
+      get: {
+        tags: ["Organization Webhook Settings"],
+        summary: "List webhook delivery attempts",
+        description:
+          "Append-only history, one row per attempt, newest first. Payload bodies are deliberately not stored or returned. Keyset-paginated via `x-next-cursor`.",
+        security: dashboardSecurity,
+        parameters: [
+          { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100 } },
+          { name: "cursor", in: "query", required: false, schema: { type: "string" } },
+        ],
+        responses: {
+          "200": {
+            description: "Delivery attempts",
+            headers: {
+              "x-next-cursor": { description: "Cursor for the next page; absent on the last page.", schema: { type: "string" } },
+              "x-has-more": { schema: { type: "string", enum: ["true", "false"] } },
+              "x-total-count": { schema: { type: "string" } },
+            },
+            content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/WebhookDelivery" } } } },
+          },
+          "401": errorResponse("Dashboard session missing or expired"),
+          "403": errorResponse("Missing org:read"),
+          "422": errorResponse("Invalid query parameters"),
+        },
+      },
+    },
 
     "/assistant": {
       get: { tags: ["Public Assistants"], summary: "Vapi-style list assistants", security: apiKeySecurity, parameters: [{ $ref: "#/components/parameters/Limit" }, { $ref: "#/components/parameters/Cursor" }, { name: "search", in: "query", schema: { type: "string" } }, { name: "folderId", in: "query", schema: { type: "string" } }], responses: { "200": { description: "Assistants filtered by API-key assistant allowlist", headers: { "X-Next-Cursor": { schema: { type: "string" } }, "X-Total-Count": { schema: { type: "integer", minimum: 0 } } }, content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/PublicAssistant" } } } } }, "401": errorResponse("Invalid/revoked API key") } },
@@ -343,6 +422,74 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     schemas: {
       ...TOOL_SCHEMAS,
       ...CALL_SCHEMAS,
+      ...SQUAD_SCHEMAS,
+      CreatePublicAssistantDraftRequest: {
+        type: "object",
+        additionalProperties: false,
+        description:
+          "Assistant configuration plus an optional baseVersion. `folderId` and `version` are deliberately not draft configuration: folder placement is shared workspace metadata, and version labels are server-owned.",
+        properties: {
+          name: { type: "string", minLength: 1, maxLength: 120 },
+          baseVersion: {
+            type: "string",
+            maxLength: 64,
+            pattern: "^v[1-9]\\d*$",
+            description: "The published version this draft is based on, such as v3. Defaults to the current published version.",
+          },
+          transcriber: { $ref: "#/components/schemas/TranscriberConfigPatch" },
+          model: { $ref: "#/components/schemas/PublicModelConfigPatch" },
+          voice: { $ref: "#/components/schemas/VoiceConfigPatch" },
+          tools: { type: "array", maxItems: 100, items: { $ref: "#/components/schemas/ToolConfigInput" } },
+          analysis: { $ref: "#/components/schemas/AnalysisConfigPatch" },
+          advanced: { $ref: "#/components/schemas/AdvancedConfigPatch" },
+          runtimeServer: { $ref: "#/components/schemas/RuntimeServerConfigPatch" },
+          platformWebhookUrl: { type: "string", maxLength: 2048 },
+          files: { type: "array", maxItems: 500, items: { $ref: "#/components/schemas/FileBinding" } },
+        },
+      },
+      RotatedSigningSecret: {
+        type: "object",
+        required: ["signingSecret"],
+        additionalProperties: false,
+        properties: {
+          signingSecret: {
+            type: "string",
+            description: "The new HMAC-SHA256 signing secret. Returned only by this endpoint, only on rotation, and only once.",
+          },
+        },
+      },
+      AssistantDraftConflict: {
+        type: "object",
+        required: ["error", "message"],
+        properties: {
+          existingDraftId: { type: "string", nullable: true, description: "The draft already open for this Assistant and user." },
+          error: { type: "string", example: "ASSISTANT_DRAFT_CONFLICT" },
+          message: { type: "string" },
+        },
+      },
+      WebhookDelivery: {
+        type: "object",
+        required: ["id", "outboxEventId", "eventId", "eventType", "attempt", "outcome", "createdAt", "isReplay"],
+        properties: {
+          id: { type: "string" },
+          outboxEventId: { type: "string", description: "The outbox row this attempt executed." },
+          eventId: {
+            type: "string",
+            description: "The logical event. For a replay attempt this is the ORIGINAL event, so every attempt of one event groups together however it was executed.",
+          },
+          eventType: { type: "string" },
+          url: { type: "string", nullable: true, description: "Null when no destination was resolved at the time of the attempt." },
+          attempt: { type: "integer", minimum: 1 },
+          outcome: { type: "string", enum: ["delivered", "failed", "skipped"] },
+          statusCode: { type: "integer", nullable: true },
+          retryable: { type: "boolean", nullable: true },
+          reasonCode: { type: "string", nullable: true, description: "Stable machine-readable outcome code." },
+          reason: { type: "string", nullable: true, description: "Human-readable detail for reasonCode." },
+          isReplay: { type: "boolean", description: "True when the attempt came from an operator-requested replay." },
+          replayRequestId: { type: "string", nullable: true },
+          createdAt: { type: "string", format: "date-time" },
+        },
+      },
       ApiError: { type: "object", required: ["error"], properties: { error: { type: "object", required: ["code", "message", "requestId", "details"], properties: { code: { type: "string" }, message: { type: "string" }, requestId: { type: "string" }, retryable: { type: "boolean", description: "True only when retrying the operation later is expected to be meaningful." }, details: { type: "object", additionalProperties: true } } } } },
       SignupRequest: { type: "object", additionalProperties: false, required: ["email", "password", "organizationName"], properties: { email: { type: "string", format: "email", maxLength: 320 }, password: { type: "string", minLength: 12, maxLength: 256, writeOnly: true }, firstName: { type: "string", maxLength: 80, default: "" }, lastName: { type: "string", maxLength: 80, default: "" }, organizationName: { type: "string", minLength: 1, maxLength: 120 } } },
       LoginRequest: { type: "object", additionalProperties: false, required: ["email", "password"], properties: { email: { type: "string", format: "email", maxLength: 320 }, password: { type: "string", minLength: 1, maxLength: 256, writeOnly: true } } },

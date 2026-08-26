@@ -29,7 +29,8 @@ export type EventDomain =
   | "assistant_folders"
   | "tools"
   | "credentials"
-  | "calls";
+  | "calls"
+  | "squads";
 
 export type EventVisibility = "customer" | "internal";
 
@@ -130,6 +131,48 @@ export const PLATFORM_EVENTS = [
     routingScope: "organization",
     visibility: "internal",
     webhookDeliverable: false,
+  },
+
+  // --- Squads ------------------------------------------------------------------------
+  {
+    type: "squad.created",
+    domain: "squads",
+    aggregateType: "squad",
+    label: "Squad created",
+    description: "A new Squad was created.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+  {
+    type: "squad.updated",
+    domain: "squads",
+    aggregateType: "squad",
+    label: "Squad updated",
+    description: "A Squad's name, overrides or variables changed.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+  {
+    type: "squad.composition_replaced",
+    domain: "squads",
+    aggregateType: "squad",
+    label: "Squad composition replaced",
+    description: "A Squad's members, handoff tools and destinations were replaced.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+  {
+    type: "squad.deleted",
+    domain: "squads",
+    aggregateType: "squad",
+    label: "Squad deleted",
+    description: "A Squad was deleted.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
   },
 
   // --- Assistants --------------------------------------------------------------------

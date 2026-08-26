@@ -4,6 +4,7 @@ import {
   bigint,
   boolean,
   check,
+  doublePrecision,
   foreignKey,
   index,
   integer,
@@ -461,6 +462,12 @@ export const squads = pgTable(
     orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
     name: text("name").notNull(),
     entryAssistantId: text("entry_assistant_id").notNull(),
+    /** Provider configuration applied to every member unless the member overrides it. */
+    overrides: jsonb("overrides").$type<Record<string, unknown>>().notNull().default({}),
+    /** Ordered name/value pairs substituted into member prompts. */
+    variables: jsonb("variables").$type<unknown[]>().notNull().default([]),
+    /** Optimistic concurrency, matching Assistants. */
+    revision: integer("revision").notNull().default(1),
     deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
     ...timestamps,
   },
@@ -471,10 +478,138 @@ export const squads = pgTable(
       name: "squads_entry_assistant_org_fk",
     }).onUpdate("restrict").onDelete("restrict"),
     check("squads_name_length_chk", sql`char_length(trim(${table.name})) BETWEEN 1 AND 120`),
+    check("squads_overrides_object_chk", sql`jsonb_typeof(${table.overrides}) = 'object'`),
+    check("squads_variables_array_chk", sql`jsonb_typeof(${table.variables}) = 'array'`),
+    check("squads_revision_positive_chk", sql`${table.revision} >= 1`),
+    // Children reference their parent by (org_id, id), so a child can never be
+    // re-parented into another organization's Squad.
+    unique("squads_org_id_uidx").on(table.orgId, table.id),
     unique("squads_org_id_id_entry_uidx").on(table.orgId, table.id, table.entryAssistantId),
     index("squads_org_created_idx").on(table.orgId, table.createdAt),
     index("squads_org_entry_assistant_idx").on(table.orgId, table.entryAssistantId),
     index("squads_org_active_name_idx").on(table.orgId, table.name).where(sql`${table.deletedAt} IS NULL`),
+  ],
+);
+
+/**
+ * A Squad's members.
+ *
+ * Relational rather than JSON because a member NAMES an Assistant, and that relationship has to
+ * be org-scoped by the database: a Squad assembled across organizations must be impossible to
+ * store, not merely rejected by a service somebody could bypass.
+ */
+export const squadMembers = pgTable(
+  "squad_members",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    squadId: text("squad_id").notNull(),
+    /** Null for a transient member, which has no saved Assistant to reference. */
+    assistantId: text("assistant_id"),
+    /** An inline Assistant definition. Present exactly when `assistantId` is not. */
+    transientAssistant: jsonb("transient_assistant").$type<Record<string, unknown>>(),
+    /** How handoffs address this member; a transient member has no Assistant name to use. */
+    memberName: text("member_name").notNull(),
+    /** Applied to this member only, leaving the saved Assistant untouched. */
+    assistantOverrides: jsonb("assistant_overrides").$type<Record<string, unknown>>().notNull().default({}),
+    description: text("description").notNull().default(""),
+    position: integer("position").notNull().default(0),
+    /** Canvas arrangement -- the customer's work, and exactly what used to be discarded. */
+    canvasX: doublePrecision("canvas_x").notNull().default(0),
+    canvasY: doublePrecision("canvas_y").notNull().default(0),
+    ...timestamps,
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.orgId, table.squadId],
+      foreignColumns: [squads.orgId, squads.id],
+      name: "squad_members_squad_org_fk",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [table.orgId, table.assistantId],
+      foreignColumns: [assistants.orgId, assistants.id],
+      name: "squad_members_assistant_org_fk",
+    }).onDelete("restrict"),
+    unique("squad_members_squad_assistant_uidx").on(table.squadId, table.assistantId),
+    unique("squad_members_org_id_uidx").on(table.orgId, table.id),
+    index("squad_members_org_squad_position_idx").on(table.orgId, table.squadId, table.position),
+    index("squad_members_org_assistant_idx").on(table.orgId, table.assistantId),
+  ],
+);
+
+/** A member's handoff tools: the named ways control can leave that Assistant. */
+export const squadHandoffTools = pgTable(
+  "squad_handoff_tools",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    squadMemberId: text("squad_member_id").notNull(),
+    name: text("name").notNull(),
+    /** What the caller hears at each handoff phase. */
+    messages: jsonb("messages").$type<Record<string, unknown>[]>().notNull().default([]),
+    /** When the handoff is refused rather than performed. */
+    rejectionPlan: jsonb("rejection_plan").$type<Record<string, unknown>>().notNull().default({}),
+    /** How much conversation history moves with the caller. */
+    contextEngineeringPlan: jsonb("context_engineering_plan").$type<Record<string, unknown>>().notNull().default({}),
+    /** Structured data pulled from the conversation and carried across. */
+    variableExtractionPlan: jsonb("variable_extraction_plan").$type<Record<string, unknown>>().notNull().default({}),
+    /** Spoken when the runtime returns no result of its own. */
+    defaultResultMessage: text("default_result_message").notNull().default(""),
+    position: integer("position").notNull().default(0),
+    ...timestamps,
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.orgId, table.squadMemberId],
+      foreignColumns: [squadMembers.orgId, squadMembers.id],
+      name: "squad_handoff_tools_member_org_fk",
+    }).onDelete("cascade"),
+    unique("squad_handoff_tools_org_id_uidx").on(table.orgId, table.id),
+    index("squad_handoff_tools_org_member_position_idx").on(table.orgId, table.squadMemberId, table.position),
+  ],
+);
+
+/**
+ * Where a handoff can send control.
+ *
+ * Org-scoped by composite foreign key, and constrained by trigger to an Assistant that is a
+ * member of the SAME Squad -- handing control to an Assistant the Squad does not contain is not
+ * a Squad any runtime could execute.
+ */
+export const squadHandoffDestinations = pgTable(
+  "squad_handoff_destinations",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    handoffToolId: text("handoff_tool_id").notNull(),
+    /** member | dynamic | squad -- modelled explicitly rather than inferred from which column is set. */
+    destinationKind: text("destination_kind").$type<"member" | "dynamic" | "squad">().notNull().default("member"),
+    /** Member destinations address by NAME, so a transient member is reachable. */
+    toMemberName: text("to_member_name"),
+    /** Kept alongside the name for saved members: the id is what the org-scoped FK can enforce. */
+    toAssistantId: text("to_assistant_id"),
+    /** Squad destinations. */
+    toSquadId: text("to_squad_id"),
+    entryMemberName: text("entry_member_name"),
+    /** Dynamic destinations: where to ask, at call time, which member to hand off to. */
+    server: jsonb("server").$type<Record<string, unknown>>(),
+    condition: text("condition").notNull().default(""),
+    message: text("message").notNull().default(""),
+    position: integer("position").notNull().default(0),
+    ...timestamps,
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.orgId, table.handoffToolId],
+      foreignColumns: [squadHandoffTools.orgId, squadHandoffTools.id],
+      name: "squad_handoff_destinations_tool_org_fk",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [table.orgId, table.toAssistantId],
+      foreignColumns: [assistants.orgId, assistants.id],
+      name: "squad_handoff_destinations_assistant_org_fk",
+    }).onDelete("restrict"),
+    index("squad_handoff_destinations_org_tool_position_idx").on(table.orgId, table.handoffToolId, table.position),
   ],
 );
 

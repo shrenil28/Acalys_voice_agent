@@ -4,6 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
 import { calls, squads } from "../../src/common/db/schema.js";
 import { createIntegrationApp, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
+import { seedSquads } from "../helpers/squad-fixtures.js";
 
 function json<T>(response: { body: string }): T {
   return JSON.parse(response.body) as T;
@@ -91,24 +92,9 @@ describe.sequential("Phase 1B.1 Call Squad target immutability", () => {
     orgId = account.orgId;
     assistantId = await createPublishedAssistant(app, cookie);
 
-    const now = new Date();
-    await db.db.insert(squads).values([
-      {
-        id: originalSquadId,
-        orgId,
-        name: "Immutable Original Squad",
-        entryAssistantId: assistantId,
-        createdAt: now,
-        updatedAt: now,
-      },
-      {
-        id: alternateSquadId,
-        orgId,
-        name: "Immutable Alternate Squad",
-        entryAssistantId: assistantId,
-        createdAt: now,
-        updatedAt: now,
-      },
+    await seedSquads(db, [
+      { id: originalSquadId, orgId, name: "Immutable Original Squad", entryAssistantId: assistantId },
+      { id: alternateSquadId, orgId, name: "Immutable Alternate Squad", entryAssistantId: assistantId },
     ]);
 
     const created = await app.getHttpAdapter().getInstance().inject({

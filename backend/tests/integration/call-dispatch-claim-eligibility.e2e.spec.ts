@@ -7,6 +7,7 @@ import {
   squads,
 } from "../../src/common/db/schema.js";
 import { and, eq, isNull } from "drizzle-orm";
+import { seedSquads } from "../helpers/squad-fixtures.js";
 import type { DispatcherHarness } from "../helpers/dispatcher-phase1b21.js";
 import {
   allocationUsage,
@@ -319,11 +320,10 @@ describe.sequential("Phase 1B.2.1 dispatcher claim eligibility", () => {
     harness = await createDispatcherHarness();
     const tenant = await createTenant(harness, "squad-regression");
     const squadId = "sqd_phase1b21_dispatch";
-    const now = new Date();
-    await harness.db.db.insert(squads).values({
+    await seedSquads(harness.db, [{
       id: squadId, orgId: tenant.orgId, name: "Phase 1B.2.1 Historical Squad",
-      entryAssistantId: tenant.assistantId, createdAt: now, updatedAt: now,
-    });
+      entryAssistantId: tenant.assistantId,
+    }]);
     const created = await harness.app.getHttpAdapter().getInstance().inject({
       method: "POST", url: "/dashboard/v1/calls", headers: { cookie: tenant.cookie },
       payload: { transport: { type: "web" }, squadId },

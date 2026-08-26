@@ -71,10 +71,14 @@ export function SquadsView() {
         <BuildSquadModal
           assistants={assistantOptions}
           onClose={() => setIsBuildOpen(false)}
-          onCreate={(name, assistantId) => {
-            const squad = createSquad(name, assistantId);
+          onCreate={async (name, assistantId) => {
+            // The Squad is persisted before the dialog closes, so the canvas opens on a real
+            // server resource with a server-owned id rather than a local placeholder that
+            // would have to be reconciled afterwards.
+            const squad = await createSquad(name, assistantId);
             setIsBuildOpen(false);
-            // Creating a squad drops you straight onto its canvas.
+            // Creating a squad drops you straight onto its canvas. A failed create leaves the
+            // user on the list, where the store's error is shown.
             if (squad) router.push(`/squads/${squad.id}`);
           }}
         />

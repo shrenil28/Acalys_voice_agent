@@ -1,112 +1,105 @@
 "use client";
 
-import { createContext, useCallback, useContext, useMemo, useSyncExternalStore } from "react";
-import { INITIAL_ASSISTANTS } from "@/features/assistants/use-assistants";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { listAssistants } from "@/lib/api/assistants";
 import type { AcalysAssistant } from "@/types/acalys-assistant";
+import {
+  createSquad as createSquadRequest,
+  deleteSquad as deleteSquadRequest,
+  entryNameOf,
+  fromMember,
+  getSquad as getSquadRequest,
+  listSquads,
+  patchSquad,
+  replaceComposition,
+} from "@/lib/api/squads";
+import { messageOf } from "@/lib/api/client";
 import {
   DEFAULT_SQUAD_OVERRIDES,
   newHandoffTool,
+  uniqueMemberName,
+  type AcalysSquad,
   type SquadHandoffTool,
   type SquadMember,
   type SquadOverrides,
   type SquadVariable,
-  type AcalysSquad,
 } from "@/types/acalys-squad";
 
 export type SquadAssistantOption = { id: string; name: string };
 
-const STORAGE_KEY = "acalys.squads.v1";
-
 /* ------------------------------------------------------------------ */
-/* localStorage-backed store                                           */
-/*                                                                     */
-/* Squads outlive a single component (the list and the canvas are      */
-/* separate routes) and outlive a reload, so they live in an external  */
-/* store that React subscribes to rather than in component state.      */
+/* Server-backed store with an explicit save                           */
+/*                                                                    */
+/* Squads used to live in localStorage, so they never left the browser */
+/* that made them. They are durable organization state now, loaded     */
+/* from and written to the control plane.                             */
+/*                                                                    */
+/* Edits are held as a working copy rather than written per keystroke: */
+/* the canvas mutates on every drag and every typed character, and a   */
+/* request per change would both hammer the API and let two of them    */
+/* land out of order. The editor already has a Save button and a dirty */
+/* indicator, so the working copy is what those now mean.             */
 /* ------------------------------------------------------------------ */
 
-const EMPTY: AcalysSquad[] = [];
-let cache: AcalysSquad[] | null = null;
-const listeners = new Set<() => void>();
+export type SquadsStore = {
+  squads: AcalysSquad[];
+  /** False until the first load resolves, so the empty state cannot flash. */
+  hydrated: boolean;
+  /** Set when a request fails, so the UI can say so instead of looking empty. */
+  error: string | null;
+  /** Squad ids with unsaved local edits. */
+  dirtyIds: ReadonlySet<string>;
+  saving: boolean;
+  assistantOptions: SquadAssistantOption[];
+  /**
+   * The live saved Assistants. A member override renders against the Assistant's CURRENT
+   * configuration, so the canvas resolves it on every render rather than copying values into
+   * the Squad at add-time and freezing them.
+   */
+  assistants: AcalysAssistant[];
+  reload: () => Promise<void>;
+  createSquad: (name: string, firstMemberAssistantId: string) => Promise<AcalysSquad | null>;
+  deleteSquad: (id: string) => Promise<void>;
+  renameSquad: (id: string, name: string) => void;
+  addMember: (squadId: string, assistantId: string) => void;
+  removeMember: (squadId: string, memberId: string) => void;
+  updateMember: (squadId: string, memberId: string, updates: Partial<SquadMember>) => void;
+  updateHandoffTool: (
+    squadId: string,
+    memberId: string,
+    toolId: string,
+    updates: Partial<SquadHandoffTool>,
+  ) => void;
+  removeHandoffTool: (squadId: string, memberId: string, toolId: string) => void;
+  /**
+   * Restores a whole Squad, for discarding unsaved edits.
+   *
+   * Every other mutator patches a field; discard has to put back the exact snapshot the user
+   * last saved, so it replaces rather than patches.
+   */
+  replaceSquad: (squad: AcalysSquad) => void;
+  updateOverrides: (squadId: string, updates: Partial<SquadOverrides>) => void;
+  setVariables: (squadId: string, variables: SquadVariable[]) => void;
+  /** Persists one Squad. Resolves false when the write failed. */
+  saveSquad: (id: string) => Promise<boolean>;
+};
 
-/**
- * Fill in fields added after a squad was last written.
- *
- * Squads persisted by an earlier build have no `overrides` on their members and
- * no `defaultResultMessage`/`messages` on their handoff tools. The stored JSON is
- * cast to `AcalysSquad`, so TypeScript believes those fields are present and the
- * editor reads straight through to `undefined` on the first render of an old
- * squad. Normalising once at the read boundary is what makes that cast honest;
- * spreading defensive `?.` through the panels would only hide it.
- */
-function normalizeHandoffTool(tool: Partial<SquadHandoffTool> | null | undefined): SquadHandoffTool {
-  return {
-    id: tool?.id ?? crypto.randomUUID(),
-    name: tool?.name ?? "handoff_to_assistant",
-    defaultResultMessage: tool?.defaultResultMessage ?? "",
-    messages: Array.isArray(tool?.messages) ? tool.messages : [],
-    destinations: Array.isArray(tool?.destinations) ? tool.destinations : [],
-  };
-}
-
-function normalizeSquad(squad: AcalysSquad): AcalysSquad {
-  return {
-    ...squad,
-    variables: Array.isArray(squad.variables) ? squad.variables : [],
-    members: (Array.isArray(squad.members) ? squad.members : []).map((member) => ({
-      ...member,
-      overrides: member.overrides ?? {},
-      handoffTools: (Array.isArray(member.handoffTools) ? member.handoffTools : []).map(
-        normalizeHandoffTool,
-      ),
-    })),
-  };
-}
-
-function readSquads(): AcalysSquad[] {
-  if (cache) return cache;
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    const parsed = raw ? (JSON.parse(raw) as AcalysSquad[]) : EMPTY;
-    cache = Array.isArray(parsed) ? parsed.map(normalizeSquad) : EMPTY;
-  } catch {
-    // A corrupt or unreadable entry just means starting from an empty list.
-    cache = EMPTY;
-  }
-  return cache;
-}
-
-function writeSquads(next: AcalysSquad[]) {
-  cache = next;
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // Quota or private-mode failures shouldn't break the editor.
-  }
-  for (const listener of listeners) listener();
-}
-
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
-
-/** The server has no storage, so it always renders the empty list. */
-function serverSnapshot() {
-  return EMPTY;
-}
-
-/* The store never changes identity for the hydration probe below. */
-const noopSubscribe = () => () => {};
-const onClient = () => true;
-const onServer = () => false;
-
-/** The default handoff tool every new member is created with. */
-function makeMember(assistantId: string, assistantName: string, index: number): SquadMember {
+function memberFrom(assistant: SquadAssistantOption, taken: string[], index: number): SquadMember {
   return {
     id: crypto.randomUUID(),
-    assistantId,
-    assistantName,
+    assistantId: assistant.id,
+    assistantName: assistant.name,
+    // Handoffs address members by name and those names must be unique within the Squad, so
+    // adding a second Assistant that happens to share a name resolves rather than colliding.
+    memberName: uniqueMemberName(assistant.name, taken),
     description: "",
     overrides: {},
     handoffTools: [newHandoffTool()],
@@ -115,100 +108,134 @@ function makeMember(assistantId: string, assistantName: string, index: number): 
   };
 }
 
-export type SquadsStore = {
-  squads: AcalysSquad[];
-  /** False until the browser has mounted, so the empty state can't flash. */
-  hydrated: boolean;
-  assistantOptions: SquadAssistantOption[];
-  /**
-   * The full Assistants, not just id and name.
-   *
-   * A member renders its Assistant's providers, tools and prompt, and prices
-   * itself from them. Copying those into the member at add-time would freeze
-   * them, so the canvas resolves the live Assistant on every render instead.
-   */
-  assistants: AcalysAssistant[];
-  createSquad: (name: string, firstMemberAssistantId: string) => AcalysSquad | null;
-  deleteSquad: (id: string) => void;
-  renameSquad: (id: string, name: string) => void;
-  addMember: (squadId: string, assistantId: string) => void;
-  updateHandoffTool: (
-    squadId: string,
-    memberId: string,
-    toolId: string,
-    updates: Partial<SquadHandoffTool>,
-  ) => void;
-  removeHandoffTool: (squadId: string, memberId: string, toolId: string) => void;
-  removeMember: (squadId: string, memberId: string) => void;
-  /**
-   * Restores a whole squad, for discarding unsaved edits.
-   *
-   * Every other mutator patches a field and stamps `updatedAt`. Discard has to
-   * put back the exact snapshot the user last saved, including its timestamp,
-   * so it replaces rather than patches.
-   */
-  replaceSquad: (squad: AcalysSquad) => void;
-  updateMember: (squadId: string, memberId: string, updates: Partial<SquadMember>) => void;
-  updateOverrides: (squadId: string, updates: Partial<SquadOverrides>) => void;
-  setVariables: (squadId: string, variables: SquadVariable[]) => void;
-};
-
 export function useSquadsStore(): SquadsStore {
-  const squads = useSyncExternalStore(subscribe, readSquads, serverSnapshot);
-  // False through SSR and the hydration pass, true from the first client render.
-  const hydrated = useSyncExternalStore(noopSubscribe, onClient, onServer);
+  const [squads, setSquads] = useState<AcalysSquad[]>([]);
+  const [assistants, setAssistants] = useState<AcalysAssistant[]>([]);
+  const [hydrated, setHydrated] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [dirtyIds, setDirtyIds] = useState<Set<string>>(() => new Set());
+  const [saving, setSaving] = useState(false);
 
-  const assistantOptions = useMemo<SquadAssistantOption[]>(
-    () => INITIAL_ASSISTANTS.map((a) => ({ id: a.id, name: a.name })),
+  /**
+   * Read inside callbacks that must not re-create themselves when the list changes -- a
+   * changing identity here would re-run the canvas effects that rebuild every node.
+   */
+  const assistantsRef = useRef<AcalysAssistant[]>([]);
+  assistantsRef.current = assistants;
+
+  const assistantName = useCallback(
+    (id: string) => assistantsRef.current.find((assistant) => assistant.id === id)?.name,
     [],
   );
 
-  /** Applies `change` to one squad and stamps its updatedAt. */
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        // Assistants first: a Squad member renders its Assistant's name, and resolving that
+        // after the Squads arrive would flash the member name and then replace it.
+        // The dashboard endpoint returns each configuration section as an open object; the
+        // field names are the same ones the editor reads, so this narrows at the boundary
+        // rather than restating the whole Assistant shape a second time.
+        const list = (await listAssistants(signal)) as unknown as AcalysAssistant[];
+        assistantsRef.current = list;
+        setAssistants(list);
+        setSquads(await listSquads(assistantName, signal));
+        setError(null);
+      } catch (cause) {
+        if ((cause as Error)?.name === "AbortError") return;
+        setError(messageOf(cause));
+      } finally {
+        if (!signal?.aborted) setHydrated(true);
+      }
+    },
+    [assistantName],
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
+  }, [load]);
+
+  const reload = useCallback(async () => {
+    await load();
+  }, [load]);
+
+  /** Applies `change` to one Squad's working copy and marks it unsaved. */
   const editSquad = useCallback((id: string, change: (squad: AcalysSquad) => AcalysSquad) => {
-    writeSquads(
-      readSquads().map((s) =>
-        s.id === id ? { ...change(s), updatedAt: new Date().toISOString() } : s,
-      ),
-    );
+    setSquads((current) => current.map((squad) => (squad.id === id ? change(squad) : squad)));
+    setDirtyIds((current) => (current.has(id) ? current : new Set(current).add(id)));
   }, []);
 
-  const createSquad = useCallback((name: string, firstMemberAssistantId: string) => {
-    const assistant = INITIAL_ASSISTANTS.find((a) => a.id === firstMemberAssistantId);
-    if (!assistant) return null;
+  const createSquad = useCallback(
+    async (name: string, firstMemberAssistantId: string) => {
+      const assistant = assistantsRef.current.find((a) => a.id === firstMemberAssistantId);
+      if (!assistant) return null;
 
-    const now = new Date().toISOString();
-    const squad: AcalysSquad = {
-      id: crypto.randomUUID(),
-      // The name field is optional in the dialog; the dashboard falls back to
-      // "New Squad" rather than rendering a nameless row.
-      name: name.trim() || "New Squad",
-      members: [makeMember(assistant.id, assistant.name, 0)],
-      overrides: DEFAULT_SQUAD_OVERRIDES,
-      variables: [],
-      createdAt: now,
-      updatedAt: now,
-    };
+      const first = memberFrom({ id: assistant.id, name: assistant.name }, [], 0);
+      try {
+        const created = await createSquadRequest(
+          {
+            // The dialog's name field is optional; the dashboard falls back rather than
+            // rendering a nameless row.
+            name: name.trim() || "New Squad",
+            entryMemberName: first.memberName,
+            members: [fromMember(first)],
+          },
+          assistantName,
+        );
+        // Adopt the server's identity rather than inventing one locally: a client-minted id
+        // would diverge from the durable record the moment anything else read it.
+        setSquads((current) => [...current, created]);
+        setError(null);
+        return created;
+      } catch (cause) {
+        setError(messageOf(cause));
+        return null;
+      }
+    },
+    [assistantName],
+  );
 
-    writeSquads([...readSquads(), squad]);
-    return squad;
+  const deleteSquad = useCallback(async (id: string) => {
+    const target = squadsRef.current.find((squad) => squad.id === id);
+    try {
+      await deleteSquadRequest(id, target?.revision);
+      setSquads((current) => current.filter((squad) => squad.id !== id));
+      setDirtyIds((current) => {
+        if (!current.has(id)) return current;
+        const next = new Set(current);
+        next.delete(id);
+        return next;
+      });
+      setError(null);
+    } catch (cause) {
+      setError(messageOf(cause));
+    }
   }, []);
 
-  const deleteSquad = useCallback((id: string) => {
-    writeSquads(readSquads().filter((s) => s.id !== id));
-  }, []);
+  const squadsRef = useRef<AcalysSquad[]>([]);
+  squadsRef.current = squads;
 
   const renameSquad = useCallback(
-    (id: string, name: string) => editSquad(id, (s) => ({ ...s, name })),
+    (id: string, name: string) => editSquad(id, (squad) => ({ ...squad, name })),
     [editSquad],
   );
 
   const addMember = useCallback(
     (squadId: string, assistantId: string) => {
-      const assistant = INITIAL_ASSISTANTS.find((a) => a.id === assistantId);
+      const assistant = assistantsRef.current.find((a) => a.id === assistantId);
       if (!assistant) return;
-      editSquad(squadId, (s) => ({
-        ...s,
-        members: [...s.members, makeMember(assistant.id, assistant.name, s.members.length)],
+      editSquad(squadId, (squad) => ({
+        ...squad,
+        members: [
+          ...squad.members,
+          memberFrom(
+            { id: assistant.id, name: assistant.name },
+            squad.members.map((member) => member.memberName),
+            squad.members.length,
+          ),
+        ],
       }));
     },
     [editSquad],
@@ -216,36 +243,53 @@ export function useSquadsStore(): SquadsStore {
 
   const removeMember = useCallback(
     (squadId: string, memberId: string) =>
-      editSquad(squadId, (s) => ({ ...s, members: s.members.filter((m) => m.id !== memberId) })),
+      editSquad(squadId, (squad) => {
+        const members = squad.members.filter((member) => member.id !== memberId);
+        const removed = squad.members.find((member) => member.id === memberId);
+        return {
+          ...squad,
+          members: members.map((member) => ({
+            ...member,
+            handoffTools: member.handoffTools.map((tool) => ({
+              ...tool,
+              // A handoff to a member that no longer exists names nothing, and the server
+              // refuses it -- so the wire is cut here rather than failing the next save.
+              destinations: tool.destinations.filter(
+                (destination) =>
+                  destination.kind !== "member" ||
+                  destination.toMemberName !== removed?.memberName,
+              ),
+            })),
+          })),
+        };
+      }),
     [editSquad],
   );
 
-  const replaceSquad = useCallback((squad: AcalysSquad) => {
-    writeSquads(readSquads().map((s) => (s.id === squad.id ? squad : s)));
-  }, []);
-
   const updateMember = useCallback(
     (squadId: string, memberId: string, updates: Partial<SquadMember>) =>
-      editSquad(squadId, (s) => ({
-        ...s,
-        members: s.members.map((m) => (m.id === memberId ? { ...m, ...updates } : m)),
+      editSquad(squadId, (squad) => ({
+        ...squad,
+        members: squad.members.map((member) =>
+          member.id === memberId ? { ...member, ...updates } : member,
+        ),
       })),
     [editSquad],
   );
 
   const updateHandoffTool = useCallback(
     (squadId: string, memberId: string, toolId: string, updates: Partial<SquadHandoffTool>) =>
-      editSquad(squadId, (s) => ({
-        ...s,
-        members: s.members.map((m) =>
-          m.id === memberId
+      editSquad(squadId, (squad) => ({
+        ...squad,
+        members: squad.members.map((member) =>
+          member.id === memberId
             ? {
-                ...m,
-                handoffTools: m.handoffTools.map((t) =>
-                  t.id === toolId ? { ...t, ...updates } : t,
+                ...member,
+                handoffTools: member.handoffTools.map((tool) =>
+                  tool.id === toolId ? { ...tool, ...updates } : tool,
                 ),
               }
-            : m,
+            : member,
         ),
       })),
     [editSquad],
@@ -253,45 +297,119 @@ export function useSquadsStore(): SquadsStore {
 
   const removeHandoffTool = useCallback(
     (squadId: string, memberId: string, toolId: string) =>
-      editSquad(squadId, (s) => ({
-        ...s,
-        members: s.members.map((m) =>
-          m.id === memberId
-            ? { ...m, handoffTools: m.handoffTools.filter((t) => t.id !== toolId) }
-            : m,
+      editSquad(squadId, (squad) => ({
+        ...squad,
+        members: squad.members.map((member) =>
+          member.id === memberId
+            ? { ...member, handoffTools: member.handoffTools.filter((tool) => tool.id !== toolId) }
+            : member,
         ),
       })),
     [editSquad],
   );
 
+  /**
+   * Discard: put back a snapshot wholesale and clear the unsaved marker, since the working
+   * copy now matches what the server holds.
+   */
+  const replaceSquad = useCallback((squad: AcalysSquad) => {
+    setSquads((current) => current.map((c) => (c.id === squad.id ? squad : c)));
+    setDirtyIds((current) => {
+      if (!current.has(squad.id)) return current;
+      const next = new Set(current);
+      next.delete(squad.id);
+      return next;
+    });
+  }, []);
+
   const updateOverrides = useCallback(
     (squadId: string, updates: Partial<SquadOverrides>) =>
-      editSquad(squadId, (s) => ({ ...s, overrides: { ...s.overrides, ...updates } })),
+      editSquad(squadId, (squad) => ({
+        ...squad,
+        overrides: { ...squad.overrides, ...updates },
+      })),
     [editSquad],
   );
 
   const setVariables = useCallback(
     (squadId: string, variables: SquadVariable[]) =>
-      editSquad(squadId, (s) => ({ ...s, variables })),
+      editSquad(squadId, (squad) => ({ ...squad, variables })),
     [editSquad],
+  );
+
+  /**
+   * Persist one Squad.
+   *
+   * Two requests, composition last: the composition endpoint is what validates member names,
+   * so sending it after the squad-level PATCH means the returned revision and entry member
+   * already agree with the graph that was just stored.
+   */
+  const saveSquad = useCallback(
+    async (id: string) => {
+      const squad = squadsRef.current.find((candidate) => candidate.id === id);
+      if (!squad) return false;
+
+      setSaving(true);
+      try {
+        const entryMemberName = entryNameOf(squad);
+        const patched = await patchSquad(
+          id,
+          { name: squad.name, overrides: squad.overrides, variables: squad.variables },
+          assistantName,
+          squad.revision,
+        );
+        const saved = await replaceComposition(
+          { ...squad, entryMemberName, revision: patched.revision },
+          assistantName,
+        );
+        setSquads((current) =>
+          current.map((candidate) => (candidate.id === id ? saved : candidate)),
+        );
+        setDirtyIds((current) => {
+          const next = new Set(current);
+          next.delete(id);
+          return next;
+        });
+        setError(null);
+        return true;
+      } catch (cause) {
+        // The working copy is deliberately left intact: discarding the user's unsaved graph
+        // because a request failed is the one outcome worse than the failure.
+        setError(messageOf(cause));
+        return false;
+      } finally {
+        setSaving(false);
+      }
+    },
+    [assistantName],
+  );
+
+  const assistantOptions = useMemo<SquadAssistantOption[]>(
+    () => assistants.map((assistant) => ({ id: assistant.id, name: assistant.name })),
+    [assistants],
   );
 
   return {
     squads,
     hydrated,
+    error,
+    dirtyIds,
+    saving,
     assistantOptions,
-    assistants: INITIAL_ASSISTANTS,
+    assistants,
+    reload,
     createSquad,
     deleteSquad,
     renameSquad,
     addMember,
     removeMember,
-    replaceSquad,
     updateMember,
     updateHandoffTool,
     removeHandoffTool,
+    replaceSquad,
     updateOverrides,
     setVariables,
+    saveSquad,
   };
 }
 
@@ -303,3 +421,6 @@ export function useSquads(): SquadsStore {
   if (!store) throw new Error("useSquads must be used inside <SquadsProvider>");
   return store;
 }
+
+/** Re-exported so callers that only need the default do not import the type module. */
+export { DEFAULT_SQUAD_OVERRIDES, getSquadRequest };

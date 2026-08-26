@@ -100,17 +100,37 @@ async function createPublishedAssistant(page: Page, name: string): Promise<strin
   return created.body.id;
 }
 
+/**
+ * A saved Squad and the membership row its entry Assistant is required to have.
+ *
+ * A Squad whose entry Assistant is not one of its members would start a Call on an Assistant
+ * outside the Squad, so `squads_entry_is_member_trigger` refuses it. Being DEFERRABLE
+ * INITIALLY DEFERRED the check lands at COMMIT, which is why both rows go in ONE statement:
+ * psql runs a single `-c` as one transaction, so the Squad and its member commit together.
+ */
 function persistSquad(orgId: string, id: string, name: string, entryAssistantId: string): void {
   sql(`INSERT INTO squads (id, org_id, name, entry_assistant_id, created_at, updated_at)
-       VALUES (${sqlLiteral(id)}, ${sqlLiteral(orgId)}, ${sqlLiteral(name)}, ${sqlLiteral(entryAssistantId)}, now(), now())`);
+       VALUES (${sqlLiteral(id)}, ${sqlLiteral(orgId)}, ${sqlLiteral(name)}, ${sqlLiteral(entryAssistantId)}, now(), now());
+       INSERT INTO squad_members (id, org_id, squad_id, assistant_id, member_name, position, created_at, updated_at)
+       VALUES (${sqlLiteral(`sqm_${id}`)}, ${sqlLiteral(orgId)}, ${sqlLiteral(id)}, ${sqlLiteral(entryAssistantId)}, 'entry', 0, now(), now())`);
 }
 
 function persistOptionSquads(orgId: string, entryAssistantId: string, token: string, count: number): void {
-  const rows = Array.from({ length: count }, (_, index) => {
+  const ids = Array.from({ length: count }, (_, index) => `sqd_opt_${token}_${String(index + 1).padStart(2, "0")}`);
+  const squadRows = ids.map((id, index) => {
     const suffix = String(index + 1).padStart(2, "0");
-    return `(${sqlLiteral(`sqd_opt_${token}_${suffix}`)}, ${sqlLiteral(orgId)}, ${sqlLiteral(`Option Squad ${token} ${suffix}`)}, ${sqlLiteral(entryAssistantId)}, now(), now())`;
+    return `(${sqlLiteral(id)}, ${sqlLiteral(orgId)}, ${sqlLiteral(`Option Squad ${token} ${suffix}`)}, ${sqlLiteral(entryAssistantId)}, now(), now())`;
   });
-  sql(`INSERT INTO squads (id, org_id, name, entry_assistant_id, created_at, updated_at) VALUES ${rows.join(",")}`);
+  // Same one-transaction requirement as persistSquad: every Squad needs its entry member
+  // present by COMMIT.
+  const memberRows = ids.map(
+    (id) =>
+      `(${sqlLiteral(`sqm_${id}`)}, ${sqlLiteral(orgId)}, ${sqlLiteral(id)}, ${sqlLiteral(entryAssistantId)}, 'entry', 0, now(), now())`,
+  );
+  sql(
+    `INSERT INTO squads (id, org_id, name, entry_assistant_id, created_at, updated_at) VALUES ${squadRows.join(",")};
+     INSERT INTO squad_members (id, org_id, squad_id, assistant_id, member_name, position, created_at, updated_at) VALUES ${memberRows.join(",")}`,
+  );
 }
 
 function softDeleteSquad(orgId: string, squadId: string): void {

@@ -1,13 +1,26 @@
 /**
- * A handoff edge from one squad member to another. The condition is what the
- * routing model matches on; the message is spoken before the transfer lands.
+ * Where a handoff sends control.
+ *
+ * Tagged by kind rather than being a single "target assistant" field, because the
+ * control plane accepts three genuinely different destinations and an editor that
+ * modelled only the first would silently DROP the other two on the next save --
+ * the classic way a round-trip destroys configuration the user never touched.
+ *
+ * Members are addressed by NAME, not by Assistant id: a transient member has no
+ * saved Assistant to point at, so an id-based reference could not reach it.
  */
-export type SquadDestination = {
+export type SquadDestinationBase = {
   id: string;
-  toAssistantId: string;
+  /** What the routing model matches on. */
   condition: string;
+  /** Spoken before the transfer lands. */
   message: string;
 };
+
+export type SquadDestination =
+  | (SquadDestinationBase & { kind: "member"; toMemberName: string })
+  | (SquadDestinationBase & { kind: "dynamic"; server: Record<string, unknown> })
+  | (SquadDestinationBase & { kind: "squad"; toSquadId: string; entryMemberName: string });
 
 /**
  * When a handoff tool speaks, relative to the transfer it is performing.
@@ -55,6 +68,8 @@ export type HandoffMessageSection = {
   id: string;
   type: HandoffMessageType;
   variants: HandoffMessageVariant[];
+  /** `request-response-delayed` only: how long to wait before speaking. */
+  timingMilliseconds?: number;
 };
 
 /** The named handoff tool a member exposes, e.g. `handoff_to_assistant`. */
@@ -65,6 +80,16 @@ export type SquadHandoffTool = {
   defaultResultMessage: string;
   messages: HandoffMessageSection[];
   destinations: SquadDestination[];
+  /**
+   * Plans this editor does not yet expose a UI for.
+   *
+   * Carried verbatim rather than omitted: a save sends the whole graph, so a field the
+   * editor forgot to hold would be erased on the next save of an unrelated change --
+   * configuration destroyed by an edit that never mentioned it.
+   */
+  rejectionPlan: Record<string, unknown>;
+  contextEngineeringPlan: Record<string, unknown>;
+  variableExtractionPlan: Record<string, unknown>;
 };
 
 /**
@@ -111,9 +136,18 @@ export type SquadMemberOverrides = {
 
 export type SquadMember = {
   id: string;
+  /** Empty for a transient member, which has no saved Assistant to reference. */
   assistantId: string;
+  /** An inline Assistant definition, carried through unchanged when present. */
+  transientAssistant?: Record<string, unknown>;
   /** Denormalised so list rows render without a lookup into the assistants store. */
   assistantName: string;
+  /**
+   * How handoffs address this member. Unique within the Squad, and distinct from
+   * the Assistant's name because two members may reference Assistants that happen
+   * to share one -- "New Assistant" three times over is the ordinary case.
+   */
+  memberName: string;
   description: string;
   overrides: SquadMemberOverrides;
   handoffTools: SquadHandoffTool[];
@@ -149,6 +183,14 @@ export type SquadVariable = {
 export type AcalysSquad = {
   id: string;
   name: string;
+  /**
+   * The member a Call starts at, named rather than positional. Relying on
+   * `members[0]` made the entry point depend on array order, so reordering the
+   * canvas silently moved where every call began.
+   */
+  entryMemberName: string;
+  /** Server revision, sent back as If-Match so a save cannot clobber another editor. */
+  revision?: string;
   members: SquadMember[];
   overrides: SquadOverrides;
   variables: SquadVariable[];
@@ -170,9 +212,35 @@ export function newHandoffTool(name = "handoff_to_assistant"): SquadHandoffTool 
     defaultResultMessage: "",
     messages: [],
     destinations: [],
+    rejectionPlan: {},
+    contextEngineeringPlan: {},
+    variableExtractionPlan: {},
   };
 }
 
 export function newHandoffMessageVariant(): HandoffMessageVariant {
   return { id: crypto.randomUUID(), mode: "default", content: "", blocking: false };
+}
+
+
+/** A member destination as drawn on the canvas, so every call site agrees on the shape. */
+export function newMemberDestination(toMemberName: string): SquadDestination {
+  return { id: crypto.randomUUID(), kind: "member", toMemberName, condition: "", message: "" };
+}
+
+/**
+ * A member name that is free within `taken`.
+ *
+ * Handoffs address members by name and the control plane requires those names to be
+ * unique per Squad, so adding a second Assistant called "New Assistant" has to resolve
+ * to something addressable rather than being rejected on save.
+ */
+export function uniqueMemberName(base: string, taken: Iterable<string>): string {
+  const used = new Set(taken);
+  const trimmed = base.trim() || "member";
+  if (!used.has(trimmed)) return trimmed;
+  for (let suffix = 2; ; suffix += 1) {
+    const candidate = `${trimmed} ${suffix}`;
+    if (!used.has(candidate)) return candidate;
+  }
 }

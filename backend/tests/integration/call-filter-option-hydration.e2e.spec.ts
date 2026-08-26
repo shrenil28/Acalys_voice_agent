@@ -6,6 +6,7 @@ import { assistants, phoneNumbers } from "../../src/common/db/schema.js";
 import { CallService } from "../../src/modules/calls/call.service.js";
 import { squads } from "../../src/modules/squads/squad.schema.js";
 import { createIntegrationApp, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
+import { seedSquads } from "../helpers/squad-fixtures.js";
 
 function json<T>(response: { body: string }): T {
   return JSON.parse(response.body) as T;
@@ -122,40 +123,12 @@ describe.sequential("dashboard selected Call filter-option hydration", () => {
     foreignAssistantId = (await createPublishedAssistant(app, foreignCookie, "Foreign Secret Assistant")).id;
 
     const now = new Date();
-    await db.db.insert(squads).values([
-      {
-        id: localActiveSquadId,
-        orgId: localOrgId,
-        name: "Active Local Squad",
-        entryAssistantId: localSquadOnlyAssistantId,
-        createdAt: now,
-        updatedAt: now,
-      },
-      {
-        id: localDeletedSquadId,
-        orgId: localOrgId,
-        name: "Historical Local Squad",
-        entryAssistantId: localSquadOnlyAssistantId,
-        createdAt: now,
-        updatedAt: now,
-      },
-      {
-        id: localUnusedSquadId,
-        orgId: localOrgId,
-        name: "Unused Local Squad",
-        entryAssistantId: localSquadOnlyAssistantId,
-        createdAt: now,
-        updatedAt: now,
-      },
-      {
-        id: foreignSquadId,
-        orgId: foreignOrgId,
-        name: "Foreign Secret Squad",
-        entryAssistantId: foreignAssistantId,
-        createdAt: now,
-        updatedAt: now,
-      },
-    ]);
+    await seedSquads(db, [
+      { id: localActiveSquadId, orgId: localOrgId, name: "Active Local Squad", entryAssistantId: localSquadOnlyAssistantId },
+      { id: localDeletedSquadId, orgId: localOrgId, name: "Historical Local Squad", entryAssistantId: localSquadOnlyAssistantId },
+      { id: localUnusedSquadId, orgId: localOrgId, name: "Unused Local Squad", entryAssistantId: localSquadOnlyAssistantId },
+      { id: foreignSquadId, orgId: foreignOrgId, name: "Foreign Secret Squad", entryAssistantId: foreignAssistantId },
+    ], now);
 
     await db.db.insert(phoneNumbers).values([
       { id: localPhoneId, orgId: localOrgId, provider: "twilio", number: "+14155551001", name: "Local Used Number" },

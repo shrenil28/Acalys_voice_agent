@@ -35,7 +35,11 @@ export type SquadMemberNodeData = {
 export type SquadMemberNodeType = Node<SquadMemberNodeData, "squadMember">;
 
 const HANDLE_CLASS =
-  "!h-3 !w-3 !rounded-full !border-2 !bg-neutral-900 !border-emerald-400 !min-w-0 !min-h-0";
+  "!h-3 !w-3 !rounded-full !border-2 !bg-neutral-900 !border-teal-400 !min-w-0 !min-h-0 shadow-[0_0_0_3px_rgba(20,184,166,0.10)] transition-shadow hover:shadow-[0_0_0_5px_rgba(20,184,166,0.18)]";
+// Handoff rows end 14px inside the card. Extending the handle by its 6px radius
+// plus that inset keeps its centre exactly on the card edge, so the wire does
+// not appear to stop in mid-air beside the node.
+const SOURCE_HANDLE_CLASS = "!-right-5 !top-1/2 !-translate-y-1/2";
 
 export function SquadMemberNode({ data, selected }: NodeProps<SquadMemberNodeType>) {
   const [showCost, setShowCost] = useState(false);
@@ -45,9 +49,9 @@ export function SquadMemberNode({ data, selected }: NodeProps<SquadMemberNodeTyp
   return (
     <div className="relative">
       {data.isStart ? (
-        <div className="absolute -top-7 left-0 flex h-5 items-center gap-1 rounded-[3px] bg-blue-500 px-2 text-xs font-medium leading-3 text-white">
+        <div className="absolute -top-8 left-0 flex h-6 items-center gap-1.5 rounded-md border border-blue-400/20 bg-blue-500/15 px-2.5 text-[10px] font-semibold uppercase tracking-wide text-blue-300 shadow-sm backdrop-blur-sm">
           <Play className="h-3 w-3 fill-current" />
-          Start Node
+          Entry point
         </div>
       ) : null}
 
@@ -60,17 +64,20 @@ export function SquadMemberNode({ data, selected }: NodeProps<SquadMemberNodeTyp
 
       <div
         className={cn(
-          "w-80 rounded-xl border-2 bg-neutral-900 p-3 shadow-sm transition-colors",
-          selected ? "border-teal-500" : "border-zinc-800",
+          "w-80 rounded-xl border bg-neutral-900/95 shadow-[0_16px_40px_rgba(0,0,0,0.28)] transition-[border-color,box-shadow,transform]",
+          selected
+            ? "border-teal-500 shadow-[0_0_0_1px_rgba(20,184,166,0.2),0_18px_45px_rgba(0,0,0,0.36)]"
+            : "border-zinc-800 hover:border-zinc-700",
         )}
       >
-        <div className="-mx-3 mb-2 flex items-center gap-2 border-b border-zinc-800 px-3 pb-2">
-          <span className="shrink-0 rounded-md bg-teal-500 p-1 text-neutral-950">
-            <User className="h-5 w-5" />
+        <div className="flex min-h-12 items-center gap-2.5 border-b border-zinc-800 bg-white/[0.015] px-3.5 py-2.5">
+          <span className="shrink-0 rounded-lg bg-teal-500 p-1.5 text-neutral-950 shadow-[0_0_18px_rgba(20,184,166,0.16)]">
+            <User className="h-4 w-4" />
           </span>
-          <h3 className="min-h-0 flex-1 truncate text-sm font-medium leading-5 text-white">
-            {data.name}
-          </h3>
+          <span className="min-w-0 flex-1">
+            <h3 className="truncate text-sm font-semibold leading-5 text-white">{data.name}</h3>
+            <span className="block text-[10px] leading-3 text-zinc-500">Squad assistant</span>
+          </span>
           <span className="ml-2 flex shrink-0 items-center gap-1.5">
             {data.providers.map((p) => (
               <Image
@@ -86,15 +93,20 @@ export function SquadMemberNode({ data, selected }: NodeProps<SquadMemberNodeTyp
           </span>
         </div>
 
-        <div className="-mx-3 px-3 pb-2 pt-2.5">
-          <span className="text-xs font-medium leading-4 text-white/80">Description:</span>
+        <div className="px-3.5 py-3">
+          <span className="text-[10px] font-semibold uppercase tracking-[0.08em] text-zinc-500">Description</span>
           {data.description ? (
-            <p className="mt-1.5 text-xs leading-4 text-white/60">{data.description}</p>
-          ) : null}
+            <p className="mt-1.5 line-clamp-2 text-xs leading-4 text-zinc-300">{data.description}</p>
+          ) : (
+            <p className="mt-1.5 text-xs italic leading-4 text-zinc-600">No description provided</p>
+          )}
         </div>
 
-        <div className="-mx-3 border-t border-zinc-800/50 px-3 pb-2 pt-2.5">
-          <span className="text-xs font-medium leading-4 text-white/80">Tools:</span>
+        <div className="border-t border-zinc-800/70 px-3.5 py-3">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-semibold uppercase tracking-[0.08em] text-zinc-500">Tools</span>
+            <span className="text-[10px] tabular-nums text-zinc-600">{data.tools.length}</span>
+          </div>
           {data.tools.length > 0 ? (
             <div className="mt-1.5 flex flex-wrap gap-1.5">
               {data.tools.map((tool) => (
@@ -108,12 +120,14 @@ export function SquadMemberNode({ data, selected }: NodeProps<SquadMemberNodeTyp
                 </span>
               ))}
             </div>
-          ) : null}
+          ) : (
+            <p className="mt-1.5 text-[11px] text-zinc-600">No assistant tools</p>
+          )}
         </div>
 
-        <div className="-mx-3 border-t border-zinc-800/50 px-3 pb-2 pt-2.5">
+        <div className="border-t border-zinc-800/70 px-3.5 py-3">
           <div className="flex items-center justify-between text-xs leading-4 text-white/80">
-            <span className="font-medium">Handoff Tools:</span>
+            <span className="text-[10px] font-semibold uppercase tracking-[0.08em] text-zinc-500">Handoff tools</span>
             <button
               type="button"
               onClick={(event) => {
@@ -122,7 +136,7 @@ export function SquadMemberNode({ data, selected }: NodeProps<SquadMemberNodeTyp
                 event.stopPropagation();
                 data.onAddHandoffTool();
               }}
-              className="flex cursor-pointer items-center gap-1 rounded py-0.5 text-[10px] font-medium text-white/70 transition-colors hover:bg-teal-500/10 hover:text-teal-500"
+              className="nodrag flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-[10px] font-semibold text-teal-400 transition-colors hover:bg-teal-500/10 hover:text-teal-300"
             >
               <Plus className="h-2.5 w-2.5" />
               Add
@@ -139,7 +153,7 @@ export function SquadMemberNode({ data, selected }: NodeProps<SquadMemberNodeTyp
                   type="source"
                   id="default"
                   position={Position.Right}
-                  className={cn(HANDLE_CLASS, "!-right-[22px] !top-1/2 !-translate-y-1/2")}
+                  className={cn(HANDLE_CLASS, SOURCE_HANDLE_CLASS)}
                 />
               </div>
             ) : (
@@ -171,7 +185,7 @@ export function SquadMemberNode({ data, selected }: NodeProps<SquadMemberNodeTyp
                     type="source"
                     id={tool.id}
                     position={Position.Right}
-                    className={cn(HANDLE_CLASS, "!-right-[22px] !top-1/2 !-translate-y-1/2")}
+                    className={cn(HANDLE_CLASS, SOURCE_HANDLE_CLASS)}
                   />
                 </div>
               ))
@@ -179,8 +193,8 @@ export function SquadMemberNode({ data, selected }: NodeProps<SquadMemberNodeTyp
           </div>
         </div>
 
-        <div className="-mx-3 -mb-3 mt-2">
-          <div className="flex items-center justify-between border-t border-zinc-800 bg-zinc-900/30 px-4 py-2 text-xs leading-4">
+        <div>
+          <div className="flex items-center justify-between border-t border-zinc-800 bg-black/15 px-3.5 py-2.5 text-xs leading-4">
             <MetricToggle
               label="Cost:"
               value={estimate.costLabel}

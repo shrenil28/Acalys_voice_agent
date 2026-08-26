@@ -38,3 +38,19 @@ export function assistantDraftActorKey(orgId: string, assistantId: string, actor
 export function toolVersionOrderKey(orgId: string, toolId: string): string {
   return `acalys:tool-version-order:${orgId}:${toolId}`;
 }
+
+/**
+ * Serialises composition replacement for one Squad.
+ *
+ * A composition replace deletes every member and re-inserts them. Two of those
+ * interleaving would let one transaction's DELETE remove rows the other has
+ * already inserted, so the Squad ends up holding a mix of both graphs while both
+ * requests report success. Row locks cannot prevent that -- the rows in conflict
+ * do not exist yet when the lock would be taken -- so the Squad itself is the
+ * thing that has to be locked.
+ */
+export function squadCompositionKey(orgId: string, squadId: string): string {
+  return `squad:composition:${orgId}:${squadId}`;
+}
+
+/** Serializes the short database phases that assign one provisioning owner per web Call. */

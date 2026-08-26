@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import {
   Background,
   BackgroundVariant,
+  MarkerType,
   ReactFlow,
   ReactFlowProvider,
   useEdgesState,
@@ -15,9 +16,10 @@ import {
   type NodeChange,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import { Braces, Globe, Plus } from "lucide-react";
+import { Braces, Globe, Plus, Sparkles, Users } from "lucide-react";
 import { useSquads } from "@/features/squads/use-squads";
 import { ChatPanel, ComposerPanel } from "../assistants/AssistantHeaderPanels";
+import { cn } from "@/lib/utils";
 import { SquadTopBar } from "./SquadTopBar";
 import { CanvasDock, type CanvasMode } from "./CanvasDock";
 import {
@@ -32,6 +34,7 @@ import { SquadHandoffToolInspector } from "./SquadHandoffToolInspector";
 import { estimateMember } from "./squad-metrics";
 import {
   newHandoffTool,
+  newMemberDestination,
   type AcalysSquad,
   type SquadHandoffTool,
   type SquadMember,
@@ -72,6 +75,9 @@ function SquadCanvas({ squadId }: { squadId: string }) {
     addMember,
     removeMember,
     replaceSquad,
+    saveSquad,
+    saving,
+    error,
     updateMember,
     updateHandoffTool,
     removeHandoffTool,
@@ -92,9 +98,10 @@ function SquadCanvas({ squadId }: { squadId: string }) {
   /**
    * The squad as it was at the last save, so Discard has something to restore.
    *
-   * Edits are written through to storage as they happen -- that is what keeps a
-   * mid-edit reload from losing work -- which means the saved state has to be
-   * remembered separately or "unsaved changes" is only a dot on a button.
+   * Edits are a working copy held in the store rather than a write per keystroke, so the
+   * last-saved state has to be remembered separately or "unsaved changes" is only a dot on a
+   * button. Cleared after a successful save so the guard below re-captures the server's
+   * version -- which carries the ids the server assigned, not the local ones it replaced.
    */
   const [baseline, setBaseline] = useState<AcalysSquad | null>(null);
   // Adjusted during render rather than from an effect: an effect would let one
@@ -228,12 +235,17 @@ function SquadCanvas({ squadId }: { squadId: string }) {
    * persisted destinations is what makes a drawn handoff mean something.
    */
   useEffect(() => {
-    const memberByAssistant = new Map(members.map((m) => [m.assistantId, m.id]));
+    const memberByName = new Map(members.map((m) => [m.memberName, m.id]));
     setEdges(
       members.flatMap((member) =>
         member.handoffTools.flatMap((tool) =>
           tool.destinations.flatMap((destination) => {
-            const target = memberByAssistant.get(destination.toAssistantId);
+            // Only member handoffs have a node to draw to. Dynamic and cross-Squad
+            // destinations are still configuration this editor must not lose, so they
+            // are carried through the save untouched rather than pruned for not
+            // rendering.
+            if (destination.kind !== "member") return [];
+            const target = memberByName.get(destination.toMemberName);
             // A destination pointing at a member that has since been removed is
             // kept in storage but has nothing to draw to.
             if (!target) return [];
@@ -245,7 +257,13 @@ function SquadCanvas({ squadId }: { squadId: string }) {
                 target,
                 animated: true,
                 label: destination.condition || undefined,
+                markerEnd: { type: MarkerType.ArrowClosed, color: "#2dd4bf", width: 18, height: 18 },
                 style: { stroke: "#2dd4bf", strokeWidth: 2 },
+                interactionWidth: 24,
+                labelStyle: { fill: "#d4d4d8", fontSize: 11, fontWeight: 500 },
+                labelBgStyle: { fill: "#18181b", fillOpacity: 0.96 },
+                labelBgPadding: [7, 4] as [number, number],
+                labelBgBorderRadius: 5,
               },
             ];
           }),
@@ -290,7 +308,8 @@ function SquadCanvas({ squadId }: { squadId: string }) {
 
       const alreadyRouted = tools.some(
         (t) =>
-          t.id === toolId && t.destinations.some((d) => d.toAssistantId === target.assistantId),
+          t.id === toolId &&
+          t.destinations.some((d) => d.kind === "member" && d.toMemberName === target.memberName),
       );
       if (alreadyRouted) return;
 
@@ -299,15 +318,7 @@ function SquadCanvas({ squadId }: { squadId: string }) {
           t.id === toolId
             ? {
                 ...t,
-                destinations: [
-                  ...t.destinations,
-                  {
-                    id: crypto.randomUUID(),
-                    toAssistantId: target.assistantId,
-                    condition: "",
-                    message: "",
-                  },
-                ],
+                destinations: [...t.destinations, newMemberDestination(target.memberName)],
               }
             : t,
         ),
@@ -416,8 +427,13 @@ function SquadCanvas({ squadId }: { squadId: string }) {
         onToggleConfig={() => setPanel((p) => (p === "config" ? null : "config"))}
         onToggleChat={() => setPanel((p) => (p === "chat" ? null : "chat"))}
         onTalk={() => setPanel("chat")}
-        onSave={() => {
-          setBaseline(squad);
+        saving={saving}
+        onSave={async () => {
+          const saved = await saveSquad(squadId);
+          // A failed save deliberately keeps the dirty marker and the working copy: the whole
+          // point of the indicator is to say the graph is not yet on the server.
+          if (!saved) return;
+          setBaseline(null);
           setDirty(false);
         }}
         onDiscard={() => {
@@ -429,11 +445,25 @@ function SquadCanvas({ squadId }: { squadId: string }) {
           setSelectedToolId(null);
           setDirty(false);
         }}
-        onDelete={() => {
-          deleteSquad(squadId);
+        onDelete={async () => {
+          // Navigate only once the server has accepted the delete, so a rejected one leaves
+          // the user on the canvas with the error rather than on a list still showing it.
+          await deleteSquad(squadId);
           router.push("/squads");
         }}
       />
+
+      {error ? (
+        // A save that failed must say so. Without this the dirty dot simply stays lit and the
+        // user re-clicks Save, with no way to learn the server rejected the graph.
+        <div
+          role="alert"
+          className="flex items-start gap-2 border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-sm text-red-200"
+        >
+          <span className="font-medium">Could not save:</span>
+          <span className="min-w-0 flex-1">{error}</span>
+        </div>
+      ) : null}
 
       <div className="relative flex min-h-0 flex-1">
         <div className="relative min-w-0 flex-1">
@@ -472,36 +502,74 @@ function SquadCanvas({ squadId }: { squadId: string }) {
             // canvas keeps React Flow's light defaults and nodes render as white cards on
             // the dark canvas. Acalys is dark-only, so this is pinned rather than derived.
             colorMode="dark"
-            className="bg-neutral-950"
+            connectionLineStyle={{ stroke: "#2dd4bf", strokeWidth: 2 }}
+            className="bg-[#0b0d0e]"
           >
-            <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="#27272a" />
+            <Background variant={BackgroundVariant.Dots} gap={22} size={1.2} color="#27272a" />
           </ReactFlow>
 
           {/* Floating controls sit above the canvas, inside its bounds. */}
-          <div className="pointer-events-none absolute left-0 top-0 z-[5] m-[15px] flex flex-col gap-2">
-            <ToolbarButton
-              primary
-              label="Add Member"
-              onClick={() => setPanel((p) => (p === "add-assistant" ? null : "add-assistant"))}
-            >
-              <Plus className="h-[18px] w-[18px]" />
-              Add Assistant
-            </ToolbarButton>
-            <ToolbarButton
-              label="Member Overrides"
-              onClick={() => setPanel((p) => (p === "overrides" ? null : "overrides"))}
-            >
-              <Globe className="h-[18px] w-[18px] text-purple-500" />
-              Squad Overrides
-            </ToolbarButton>
-            <ToolbarButton
-              label="Variables"
-              onClick={() => setPanel((p) => (p === "variables" ? null : "variables"))}
-            >
-              <Braces className="h-[18px] w-[18px] text-teal-500" />
-              Variables
-            </ToolbarButton>
+          <div className="pointer-events-none absolute left-4 top-4 z-[5] w-[210px] overflow-hidden rounded-xl border border-white/10 bg-neutral-900/90 shadow-2xl backdrop-blur-md">
+            <div className="flex items-center justify-between border-b border-white/10 px-3.5 py-3">
+              <span className="flex items-center gap-2 text-xs font-semibold text-white">
+                <Sparkles className="h-3.5 w-3.5 text-teal-400" />
+                Build squad
+              </span>
+              <span className="flex items-center gap-1.5 rounded-full bg-white/[0.06] px-2 py-1 text-[10px] font-medium text-zinc-400">
+                <Users className="h-3 w-3" />
+                {members.length}
+              </span>
+            </div>
+            <div className="space-y-1 p-2">
+              <ToolbarButton
+                primary
+                active={panel === "add-assistant"}
+                label="Add Member"
+                onClick={() => setPanel((p) => (p === "add-assistant" ? null : "add-assistant"))}
+              >
+                <Plus className="h-4 w-4" />
+                Add Assistant
+              </ToolbarButton>
+              <ToolbarButton
+                active={panel === "overrides"}
+                label="Member Overrides"
+                onClick={() => setPanel((p) => (p === "overrides" ? null : "overrides"))}
+              >
+                <Globe className="h-4 w-4 text-purple-400" />
+                Squad Overrides
+              </ToolbarButton>
+              <ToolbarButton
+                active={panel === "variables"}
+                label="Variables"
+                onClick={() => setPanel((p) => (p === "variables" ? null : "variables"))}
+              >
+                <Braces className="h-4 w-4 text-teal-400" />
+                Variables
+              </ToolbarButton>
+            </div>
           </div>
+
+          {members.length === 0 ? (
+            <div className="pointer-events-none absolute inset-0 z-[4] flex items-center justify-center p-8">
+              <div className="pointer-events-auto max-w-sm rounded-2xl border border-dashed border-zinc-700 bg-neutral-900/90 p-7 text-center shadow-2xl backdrop-blur-sm">
+                <span className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-teal-500/10 text-teal-400">
+                  <Users className="h-5 w-5" />
+                </span>
+                <h2 className="mt-4 text-base font-semibold text-white">Build your call flow</h2>
+                <p className="mt-2 text-sm leading-5 text-zinc-400">
+                  Add assistants, then drag from a handoff tool to another member to route the conversation.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setPanel("add-assistant")}
+                  className="mt-5 inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg bg-teal-500 px-4 text-sm font-semibold text-neutral-950 transition-colors hover:bg-teal-400"
+                >
+                  <Plus className="h-4 w-4" />
+                  Add first assistant
+                </button>
+              </div>
+            </div>
+          ) : null}
 
           <CanvasDock
             locked={locked}
@@ -613,11 +681,13 @@ function SquadCanvas({ squadId }: { squadId: string }) {
 function ToolbarButton({
   label,
   primary,
+  active,
   onClick,
   children,
 }: {
   label: string;
   primary?: boolean;
+  active?: boolean;
   onClick: () => void;
   children: React.ReactNode;
 }) {
@@ -626,11 +696,16 @@ function ToolbarButton({
       type="button"
       title={label}
       onClick={onClick}
-      className={
+      aria-pressed={active}
+      className={cn(
+        "pointer-events-auto flex h-9 w-full cursor-pointer items-center gap-2.5 whitespace-nowrap rounded-lg px-3 text-left text-sm font-medium transition-colors",
         primary
-          ? "pointer-events-auto flex h-10 w-full cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-md border border-gray-600 bg-teal-500 p-2 text-sm font-bold text-white shadow-sm transition-shadow hover:shadow-[0_4px_6px_-1px_rgba(55,170,157,0.3)]"
-          : "pointer-events-auto flex h-10 w-full cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-md border border-gray-600 bg-neutral-900 p-2 text-sm font-medium text-white transition-colors hover:bg-zinc-800"
-      }
+          ? "bg-teal-500 text-neutral-950 hover:bg-teal-400"
+          : active
+            ? "bg-white/10 text-white"
+            : "text-zinc-300 hover:bg-white/[0.06] hover:text-white",
+        primary && active && "ring-2 ring-teal-300/50 ring-offset-1 ring-offset-neutral-900",
+      )}
     >
       {children}
     </button>

@@ -5,6 +5,8 @@ const ScopeSchema = z.enum([
   "*",
   "assistant:read",
   "assistant:write",
+  "squad:read",
+  "squad:write",
   "folder:read",
   "folder:write",
   "tool:read",

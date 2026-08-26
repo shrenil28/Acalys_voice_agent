@@ -6,6 +6,7 @@ import { calls } from "../../src/common/db/schema.js";
 import { CallService } from "../../src/modules/calls/call.service.js";
 import { callSquadTargets, squads } from "../../src/modules/squads/squad.schema.js";
 import { createIntegrationApp, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
+import { seedSquads } from "../helpers/squad-fixtures.js";
 
 function json<T>(response: { body: string }): T { return JSON.parse(response.body) as T; }
 
@@ -92,8 +93,7 @@ async function createPublishedAssistant(app: NestFastifyApplication, cookie: str
 }
 
 async function persistSquad(db: Database, orgId: string, id: string, name: string, entryAssistantId: string) {
-  const now = new Date();
-  await db.db.insert(squads).values({ id, orgId, name, entryAssistantId, createdAt: now, updatedAt: now });
+  await seedSquads(db, [{ id, orgId, name, entryAssistantId }]);
   return { id, name, entryAssistantId };
 }
 
