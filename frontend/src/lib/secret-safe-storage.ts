@@ -433,6 +433,13 @@ export function pickPersistable(input: unknown, shape: PersistShape, path = ""):
       undeclared.push(here);
       continue;
     }
+    if (entry === undefined) {
+      // A DECLARED optional field that simply has no value. Dropping it is right -- there is
+      // nothing to store -- but reporting it as undeclared would be false, and a warning that
+      // fires for every absent optional field is one nobody reads, which is how a real
+      // undeclared-field warning gets ignored.
+      continue;
+    }
     const result = pickPersistable(entry, fieldShape, here);
     undeclared.push(...result.undeclared);
     if (result.value !== undefined) value[key] = result.value;

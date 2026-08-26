@@ -428,6 +428,25 @@ describe("the allowlist, which is what ends the fail-open class", () => {
     expect(value).toEqual({ org: { name: "Acme" } });
   });
 
+  it("does not report a declared optional field that simply has no value", () => {
+    // Notifier.name is optional and is created as undefined. Reporting it as UNDECLARED would
+    // be false, and a warning firing for every absent optional field is one nobody reads --
+    // which is how a genuine undeclared-field warning ends up ignored.
+    const optionalShape = persistedObject({ id: persisted, name: persisted });
+    const { value, undeclared } = pickPersistable({ id: "n1", name: undefined }, optionalShape);
+    expect(undeclared).toEqual([]);
+    expect(value).toEqual({ id: "n1" });
+  });
+
+  it("still reports a genuinely undeclared field alongside absent optional ones", () => {
+    const optionalShape = persistedObject({ id: persisted, name: persisted });
+    const { undeclared } = pickPersistable(
+      { id: "n1", name: undefined, smuggled: "surprise" },
+      optionalShape,
+    );
+    expect(undeclared).toEqual(["smuggled"]);
+  });
+
   it("refuses an object arriving where a scalar was declared", () => {
     // A shape nobody planned for, in a slot that was planned for. Persisting it is how
     // unforeseen structures get in.
