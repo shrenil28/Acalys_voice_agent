@@ -17,6 +17,7 @@ const REQUIRED_PATHS = [
   "/dashboard/v1/api-keys/{id}",
   "/dashboard/v1/credentials",
   "/dashboard/v1/credentials/{id}",
+  "/dashboard/v1/credentials/{id}/rotate",
   "/dashboard/v1/catalog/providers",
   "/dashboard/v1/tools",
   "/dashboard/v1/tools/{id}",
@@ -158,11 +159,123 @@ describe("phase-one OpenAPI contract", () => {
     expect(missing).toEqual([]);
   });
 
-  it("never documents custom credential clientSecret as readable output", () => {
+  // The branch's version supersedes main's clientSecret-only check: it covers every kind's
+  // secret label plus the rotation input, so it is the one kept.
+  it("never documents any credential secret as readable output, for any kind", () => {
     const credential = PHASE1_OPENAPI.components?.schemas?.Credential as any;
+    // Not just clientSecret: every kind's secret label, plus the rotation input. A read
+    // schema that documented any of them would be advertising a secret round-trip.
+    for (const secretField of ["clientSecret", "signingSecret", "token", "secret"]) {
+      expect(credential?.properties?.[secretField]).toBeUndefined();
+    }
+    expect(credential?.properties?.hasClientSecret?.const).toBe(true);
+
+    const schemas = PHASE1_OPENAPI.components?.schemas as any;
+    const writeOnlySecretOf: Record<string, string> = {
+      CreateOAuth2CredentialRequest: "clientSecret",
+      CreateHmacCredentialRequest: "signingSecret",
+      CreateBearerCredentialRequest: "token",
+      RotateCredentialRequest: "secret",
+    };
+    for (const [schemaName, field] of Object.entries(writeOnlySecretOf)) {
+      expect(schemas?.[schemaName]?.properties?.[field]?.writeOnly).toBe(true);
+    }
+  });
+
+  it("documents the three credential kinds the API actually accepts, discriminated on kind", () => {
     const create = PHASE1_OPENAPI.components?.schemas?.CreateCredentialRequest as any;
-    expect(credential?.properties?.clientSecret).toBeUndefined();
-    expect(create?.properties?.clientSecret?.writeOnly).toBe(true);
+    // A single loose object would document a contract the runtime rejects: the union is
+    // what the service validates, so the union is what the contract must say.
+    expect(create?.oneOf?.map((entry: any) => entry.$ref)).toEqual([
+      "#/components/schemas/CreateOAuth2CredentialRequest",
+      "#/components/schemas/CreateHmacCredentialRequest",
+      "#/components/schemas/CreateBearerCredentialRequest",
+    ]);
+    const schemas = PHASE1_OPENAPI.components?.schemas as any;
+    // Omitting kind means oauth2, so only the OAuth2 variant may leave it optional.
+    expect(schemas?.CreateOAuth2CredentialRequest?.required).not.toContain("kind");
+    expect(schemas?.CreateHmacCredentialRequest?.required).toContain("kind");
+    expect(schemas?.CreateBearerCredentialRequest?.required).toContain("kind");
+    // The OAuth2-only fields must not be accepted on the other kinds.
+    for (const schemaName of ["CreateHmacCredentialRequest", "CreateBearerCredentialRequest"]) {
+      expect(schemas?.[schemaName]?.additionalProperties).toBe(false);
+      for (const oauthField of ["tokenUrl", "clientId", "clientSecret", "scope"]) {
+        expect(schemas?.[schemaName]?.properties?.[oauthField]).toBeUndefined();
+      }
+    }
+  });
+
+  it("documents OAuth2-only credential configuration as nullable rather than always present", () => {
+    const credential = PHASE1_OPENAPI.components?.schemas?.Credential as any;
+    // An hmac or bearer credential has no token endpoint and no client id. Documenting
+    // these as plain strings would promise a value the API returns as null.
+    for (const field of ["tokenUrl", "clientId", "scope"]) {
+      expect(credential?.properties?.[field]?.type).toEqual(["string", "null"]);
+      expect(credential?.required).toContain(field);
+    }
+    expect(credential?.properties?.kind?.enum).toEqual(["oauth2", "hmac", "bearer"]);
+    expect(credential?.properties?.family?.enum).toEqual(["server_auth", "provider"]);
+  });
+
+  it("documents credential capabilities as derived read-only output, never as an input", () => {
+    const credential = PHASE1_OPENAPI.components?.schemas?.Credential as any;
+    expect(credential?.properties?.capabilities?.items?.enum).toEqual([
+      "runtime_server_auth",
+      "tool_auth",
+      "provider_model",
+      "provider_voice",
+      "provider_transcriber",
+    ]);
+    // A create request able to declare its own capabilities would be declaring its own
+    // authorization, so no create variant may carry the field.
+    const schemas = PHASE1_OPENAPI.components?.schemas as any;
+    for (const schemaName of [
+      "CreateOAuth2CredentialRequest",
+      "CreateHmacCredentialRequest",
+      "CreateBearerCredentialRequest",
+      "RotateCredentialRequest",
+    ]) {
+      for (const derived of ["capabilities", "family", "providerKey"]) {
+        expect(schemas?.[schemaName]?.properties?.[derived]).toBeUndefined();
+      }
+    }
+  });
+
+  it("documents credential rotation as a secret-only replacement that keeps the credential id", () => {
+    const rotate = PHASE1_OPENAPI.paths?.["/dashboard/v1/credentials/{id}/rotate"]?.post as any;
+    expect(rotate).toBeDefined();
+    expect(rotate?.requestBody?.content?.["application/json"]?.schema?.$ref)
+      .toBe("#/components/schemas/RotateCredentialRequest");
+    // Rotation must not be documented as returning anything but the safe projection.
+    expect(rotate?.responses?.["200"]?.content?.["application/json"]?.schema?.$ref)
+      .toBe("#/components/schemas/Credential");
+    expect(rotate?.responses?.["200"]?.headers?.["Cache-Control"]).toBeDefined();
+    // Another tenant's id must be documented as not-found, not forbidden: a 403 would
+    // confirm the id exists somewhere.
+    expect(rotate?.responses?.["404"]).toBeDefined();
+    expect(rotate?.responses?.["403"]).toBeDefined();
+    // Only the secret may be replaced; a rotation that could also rename or re-kind the
+    // credential would make "rotate" ambiguous about what it replaced.
+    const body = PHASE1_OPENAPI.components?.schemas?.RotateCredentialRequest as any;
+    expect(Object.keys(body?.properties ?? {})).toEqual(["secret"]);
+    expect(body?.additionalProperties).toBe(false);
+  });
+
+  it("documents the credential capability filter, including that an unknown value is rejected", () => {
+    const list = PHASE1_OPENAPI.paths?.["/dashboard/v1/credentials"]?.get as any;
+    const capability = (list?.parameters ?? []).find((parameter: any) => parameter.name === "capability");
+    expect(capability?.in).toBe("query");
+    expect(capability?.required ?? false).toBe(false);
+    expect(capability?.schema?.enum).toEqual([
+      "runtime_server_auth",
+      "tool_auth",
+      "provider_model",
+      "provider_voice",
+      "provider_transcriber",
+    ]);
+    // Documented as rejected rather than ignored: ignoring it would return everything to a
+    // caller that explicitly asked to be restricted.
+    expect(list?.responses?.["422"]).toBeDefined();
   });
 
   it("documents optimistic concurrency when clearing a stored server secret", () => {

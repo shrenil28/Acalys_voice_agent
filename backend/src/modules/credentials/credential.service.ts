@@ -1,5 +1,5 @@
 import { Injectable } from "@nestjs/common";
-import { and, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { Database } from "../../common/db/database.js";
 import { isPostgresConstraint } from "../../common/db/postgres-error.js";
@@ -205,7 +205,6 @@ export class CredentialService {
    */
   async rotate(orgId: string, id: string, input: RotateCredentialInput, userId: string | undefined, requestId?: string) {
     if (!userId) throw Errors.unauthorized();
-    const now = new Date();
     await this.database.db.transaction(async (tx) => {
       const [existing] = await tx.select().from(organizationCredentials)
         .where(and(
@@ -224,8 +223,12 @@ export class CredentialService {
         clientSecretIv: encrypted.iv,
         clientSecretTag: encrypted.tag,
         keyVersion: encrypted.keyVersion,
-        secretRotatedAt: now,
-        updatedAt: now,
+        // The database clock, not the API process's. `secret_rotated_at` is written by a
+        // column DEFAULT of now() at creation, so a rotation stamped from a second clock
+        // could land BEFORE the creation it follows whenever the two disagree -- and the
+        // column would then misreport the order of its own history.
+        secretRotatedAt: sql`now()`,
+        updatedAt: sql`now()`,
       }).where(and(
         eq(organizationCredentials.id, id),
         eq(organizationCredentials.orgId, orgId),

@@ -18,6 +18,10 @@ const dispatchDatabaseClockAuthoritySql = await readFile(
   "utf8",
 );
 const currentScopeHardeningSql = await readFile(new URL("../../migrations/0026_current_scope_hardening.sql", import.meta.url), "utf8");
+const credentialFamilySql = await readFile(
+  new URL("../../migrations/0031_credential_family_provider_kind.sql", import.meta.url),
+  "utf8",
+);
 
 describe("foundation migration invariants", () => {
   it.each([
@@ -470,5 +474,73 @@ describe("current implemented-scope hardening migration invariants", () => {
     expect(currentScopeHardeningSql).toContain("durable_jobs_initial_lease_future_chk");
     expect(currentScopeHardeningSql).toContain("durable job claim must increment attempts exactly once");
     expect(currentScopeHardeningSql).toContain("terminal durable jobs are immutable");
+  });
+
+});
+
+describe("Phase 3A.1A credential family/provider/kind migration invariants", () => {
+  it("classifies existing credentials by DEFAULT rather than inferring identity from customer strings", () => {
+    // The only writer was the Server Configuration flow, so every existing row is an OAuth2
+    // server-auth credential and the DEFAULT describes that population exactly. A backfill
+    // that read names, URLs or secret contents would be guessing at identity.
+    expect(credentialFamilySql).toContain("ADD COLUMN family text NOT NULL DEFAULT 'server_auth'");
+    expect(credentialFamilySql).toContain("ADD COLUMN provider_key text NOT NULL DEFAULT 'custom-http'");
+    expect(credentialFamilySql).toContain("ADD COLUMN kind text NOT NULL DEFAULT 'oauth2'");
+    expect(credentialFamilySql).not.toMatch(/UPDATE\s+organization_credentials/i);
+    expect(credentialFamilySql).not.toMatch(/\bLIKE\b|\bILIKE\b/i);
+  });
+
+  it("reserves the synthetic custom-http provider to the server_auth family in both directions", () => {
+    // Without this a provider key could be stored as server_auth and would then pass the
+    // Runtime Server eligibility filter -- the precise confusion the migration exists to
+    // prevent -- and a server-auth row could impersonate a real provider.
+    expect(credentialFamilySql).toContain("organization_credentials_family_provider_chk");
+    expect(credentialFamilySql).toContain("(family = 'server_auth' AND provider_key = 'custom-http')");
+    expect(credentialFamilySql).toContain("(family = 'provider' AND provider_key <> 'custom-http')");
+    expect(credentialFamilySql).toContain("organization_credentials_family_chk");
+    expect(credentialFamilySql).toContain("organization_credentials_kind_chk");
+  });
+
+  it("moves OAuth2 field requirements from the columns to the kind rather than merely relaxing them", () => {
+    // Dropping NOT NULL alone would let an OAuth2 row be stored without the token endpoint
+    // it needs, so the requirement has to reappear keyed on kind.
+    expect(credentialFamilySql).toContain("ALTER COLUMN token_url DROP NOT NULL");
+    expect(credentialFamilySql).toContain("ALTER COLUMN client_id DROP NOT NULL");
+    expect(credentialFamilySql).toContain("ALTER COLUMN scope DROP NOT NULL");
+    expect(credentialFamilySql).toContain("organization_credentials_kind_shape_chk");
+    expect(credentialFamilySql).toMatch(/WHEN 'hmac'\s+THEN token_url IS NULL AND client_id IS NULL AND scope IS NULL/);
+    expect(credentialFamilySql).toMatch(/WHEN 'bearer' THEN token_url IS NULL AND client_id IS NULL AND scope IS NULL/);
+    // An unlisted kind must fail the shape check rather than fall through as satisfied.
+    expect(credentialFamilySql).toContain("ELSE false");
+    // With the column nullable, the old DEFAULT '' would make "absent" and "configured as
+    // empty" indistinguishable on the kinds that have no scope.
+    expect(credentialFamilySql).toContain("ALTER COLUMN scope DROP DEFAULT");
+  });
+
+  it("restates the client_id length check instead of leaving it resting on three-valued logic", () => {
+    expect(credentialFamilySql).toContain("DROP CONSTRAINT IF EXISTS organization_credentials_client_id_check");
+    expect(credentialFamilySql).toContain("organization_credentials_client_id_chk");
+    expect(credentialFamilySql).toContain("client_id IS NULL");
+  });
+
+  it("validates a provider credential against the catalogue by relation, on insert and on re-parenting", () => {
+    // A CHECK may not query another table, so this has to be a trigger; keying it on the
+    // catalogue rather than a literal list means adding a provider needs no migration here.
+    expect(credentialFamilySql).toContain("acalys_credential_provider_is_known");
+    expect(credentialFamilySql).toContain("FROM provider_catalog_entries");
+    expect(credentialFamilySql).toContain("organization_credentials_provider_known_trigger");
+    expect(credentialFamilySql).toMatch(/BEFORE INSERT OR UPDATE OF family, provider_key ON organization_credentials/);
+    expect(credentialFamilySql).toContain("ERRCODE = '23514'");
+  });
+
+  it("indexes eligibility on plain columns so filtering never requires decrypting a secret", () => {
+    expect(credentialFamilySql).toContain("organization_credentials_org_family_kind_idx");
+    expect(credentialFamilySql).toMatch(/\(org_id, family, kind\)/);
+    expect(credentialFamilySql).toContain("WHERE deleted_at IS NULL");
+  });
+
+  it("leaves transaction ownership to the migration runner", () => {
+    expect(credentialFamilySql).not.toMatch(/^\s*BEGIN\s*;/im);
+    expect(credentialFamilySql).not.toMatch(/COMMIT\s*;\s*$/im);
   });
 });

@@ -54,6 +54,10 @@ export class CredentialController {
    * intermediary holding it is pure downside.
    */
   @Post(":id/rotate")
+  // 200, not the POST default of 201: rotation creates no resource. A 201 would tell a
+  // client a new credential exists, and there is no Location to point it at -- the whole
+  // point of rotation is that the identity is unchanged.
+  @HttpCode(200)
   @Header("Cache-Control", "no-store")
   @RequirePermissions("credential:write")
   rotate(
