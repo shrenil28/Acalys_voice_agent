@@ -106,6 +106,14 @@ const SENSITIVE_HEADER_NAMES = new Set([
   "xsrftoken",
 ]);
 
+/**
+ * Everything a header record may contain.
+ *
+ * A record carrying anything else is some other domain object that happens to have a name and
+ * a value, and blanking its value would destroy real configuration.
+ */
+const HEADER_RECORD_FIELDS = new Set(["id", "key", "name", "header", "value", "enabled"]);
+
 /** Suffixes that make a header name credential-bearing whatever its prefix. */
 const SENSITIVE_HEADER_SUFFIXES = ["token", "secret", "apikey", "password", "credential", "auth"] as const;
 
@@ -160,20 +168,42 @@ export function stripSecretBearing(input: unknown, path = ""): SanitizeResult {
 
   // A header record carries its sensitivity in the NAME the user typed, not in the property
   // names, so `{ key: "Authorization", value: "Bearer ..." }` defeats a key-name policy
-  // entirely. The value is blanked rather than the record dropped: the header itself is
-  // legitimate configuration, and only what it carries is secret.
-  const headerName = ["key", "name", "header"]
+  // entirely. The header itself is legitimate configuration and only what it carries is
+  // secret, so `value` is blanked rather than the record dropped.
+  //
+  // This is a special case for ONE field, not a short circuit for the record: returning early
+  // here would spread the rest through unsanitized, so a sibling field holding secret
+  // material would survive precisely because it sat next to a recognised header.
+  // `key` and `header` name a header and nothing else, so a record using either is one
+  // whatever else it carries -- a polluted record still holds a real bearer token, and
+  // refusing to blank it because it has extra fields would be a hole.
+  //
+  // `name` is ambiguous: plenty of domain objects have a name and a value. Matching on it
+  // alone would blank the DESTINATION of a notifier a user happened to call "auth", silently
+  // breaking delivery in the name of security. So `name` counts only when the record carries
+  // nothing but header fields.
+  const unambiguous = ["key", "header"]
     .map((field) => record[field])
     .find((candidate): candidate is string => typeof candidate === "string");
-  if (headerName !== undefined && "value" in record && isSensitiveHeaderName(headerName)) {
-    const blanked: Record<string, unknown> = { ...record, value: "" };
-    return { value: blanked, removed: [path ? `${path}.value` : "value"] };
-  }
+  const named = typeof record["name"] === "string" ? (record["name"] as string) : undefined;
+  const shapedLikeHeader = Object.keys(record).every((field) => HEADER_RECORD_FIELDS.has(field));
+  const headerName = unambiguous ?? (shapedLikeHeader ? named : undefined);
+  const isSensitiveHeaderRecord =
+    headerName !== undefined && "value" in record && isSensitiveHeaderName(headerName);
 
   const removed: string[] = [];
   const value: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(record)) {
     const here = path ? `${path}.${key}` : key;
+    if (isSensitiveHeaderRecord && key === "value") {
+      // Reported as removed only when there was something to remove. A blanked header is
+      // still recognised as sensitive on the next pass, so reporting it unconditionally
+      // would make sanitizing non-idempotent: `sanitizeStoredEntry` decides keep-vs-rewrite
+      // from this list, and an already-clean entry would be rewritten on every page load.
+      if (entry !== "") removed.push(here);
+      value[key] = "";
+      continue;
+    }
     if (isSecretBearingKey(key)) {
       removed.push(here);
       continue;
@@ -222,12 +252,18 @@ export function sanitizeStoredEntry(raw: string): StoredEntryAction {
 }
 
 /**
- * Storage keys this application has ever written settings-shaped data to.
+ * Every storage key that can hold secret-bearing configuration.
  *
- * Listed explicitly. Clearing storage wholesale would destroy unrelated browser state that
- * has nothing to do with this defect.
+ * Listed explicitly: clearing storage wholesale would destroy unrelated browser state that
+ * has nothing to do with this defect. A store that persists user-supplied HTTP headers
+ * belongs here, because a header name the user chooses decides whether its value is a secret.
  */
-export const SETTINGS_STORAGE_KEYS = ["acalys.settings.v1"] as const;
+export const SANITIZED_STORAGE_KEYS = [
+  "acalys.settings.v1",
+  // Notifier delivery headers are user-supplied names and values, so an Authorization header
+  // put a bearer token in plaintext here exactly as it did in settings.
+  "acalys.notifiers.v1",
+] as const;
 
 /**
  * Remove secret residue from browser storage.
@@ -247,7 +283,7 @@ export function purgeSecretResidueFromBrowserStorage(): void {
   // The property access itself throws in a private window or with site data blocked, so it
   // has to be inside the guard rather than in the loop header.
   for (const acquire of [() => window.localStorage, () => window.sessionStorage]) {
-    for (const key of SETTINGS_STORAGE_KEYS) {
+    for (const key of SANITIZED_STORAGE_KEYS) {
       try {
         const storage = acquire();
         const raw = storage.getItem(key);

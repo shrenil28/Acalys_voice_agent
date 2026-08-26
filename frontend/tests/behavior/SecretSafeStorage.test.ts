@@ -4,7 +4,7 @@ import {
   isSensitiveHeaderName,
   sanitizeStoredEntry,
   stripSecretBearing,
-} from "@/features/settings/secret-safe-storage";
+} from "@/lib/secret-safe-storage";
 
 /**
  * The invariant: no secret-bearing production configuration may use browser storage as
@@ -115,12 +115,160 @@ describe("header records", () => {
     });
   });
 
+  it("still sanitizes sibling fields of a sensitive header record", () => {
+    // Blanking `value` and returning early would spread the rest through untouched, so a
+    // sibling holding secret material would survive precisely BECAUSE it sat next to a
+    // recognised header. The header case is one field, not a short circuit for the record.
+    const { value, removed } = stripSecretBearing({
+      headers: [
+        {
+          id: "h1",
+          key: "Authorization",
+          value: "Bearer header-leak",
+          clientSecret: "sibling-leak",
+          nested: { token: "deep-leak" },
+        },
+      ],
+    });
+
+    const serialized = JSON.stringify(value);
+    expect(serialized).not.toContain("header-leak");
+    expect(serialized).not.toContain("sibling-leak");
+    expect(serialized).not.toContain("deep-leak");
+    expect(removed).toEqual(
+      expect.arrayContaining([
+        "headers[0].value",
+        "headers[0].clientSecret",
+        "headers[0].nested.token",
+      ]),
+    );
+    // The header itself survives; only what it carried is gone.
+    expect(value).toMatchObject({ headers: [{ id: "h1", key: "Authorization", value: "" }] });
+  });
+
   it("catches a sensitive header however the record names its fields", () => {
     const { value } = stripSecretBearing([
       { name: "Cookie", value: "session=leak-me" },
       { header: "X-Api-Key", value: "key-leak-me" },
     ]);
     expect(JSON.stringify(value)).not.toContain("leak-me");
+  });
+});
+
+describe("notifier delivery headers", () => {
+  it("blanks an Authorization header value in a notifier record", () => {
+    // The notifier store persists user-supplied header names and values, so it had the exact
+    // defect the settings store did -- in a store the settings boundary does not reach.
+    const { value, removed } = stripSecretBearing([
+      {
+        id: "n1",
+        kind: "webhook",
+        value: "https://hooks.example.com/notify",
+        headers: [
+          { id: "h1", key: "Authorization", value: "Bearer notifier-token-leak" },
+          { id: "h2", key: "X-Trace-Id", value: "abc-123" },
+        ],
+      },
+    ]);
+
+    const serialized = JSON.stringify(value);
+    expect(serialized).not.toContain("notifier-token-leak");
+    expect(removed).toContain("[0].headers[0].value");
+    // The notifier's own destination is not a secret and must survive.
+    expect(serialized).toContain("https://hooks.example.com/notify");
+    expect(serialized).toContain("abc-123");
+  });
+});
+
+describe("false positives the header rule must not cause", () => {
+  it("does not blank a notifier's destination just because the user named it 'auth'", () => {
+    // Name-matching alone would treat { name: "auth", value: "https://..." } as a sensitive
+    // header and blank the destination, silently breaking delivery in the name of security.
+    // A header record carries nothing but its identity, name and value; this one carries a
+    // kind and a header list, so it is a domain object.
+    const { value, removed } = stripSecretBearing([
+      { id: "n1", name: "auth", kind: "webhook", value: "https://hooks.example.com/auth", headers: [] },
+    ]);
+    expect(JSON.stringify(value)).toContain("https://hooks.example.com/auth");
+    expect(removed).toEqual([]);
+  });
+
+  it("still blanks a bare header record that uses the name spelling", () => {
+    const { value } = stripSecretBearing([{ id: "h1", name: "Authorization", value: "Bearer x" }]);
+    expect(JSON.stringify(value)).not.toContain("Bearer x");
+  });
+});
+
+describe("policy semantics that must hold for the boundary to be trustworthy", () => {
+  it.each(["Authorization", "authorization", "AUTHORIZATION", "  Authorization  ", "auth-orization"])(
+    "matches the header name %j regardless of case, spacing or punctuation",
+    (headerName) => {
+      expect(isSensitiveHeaderName(headerName)).toBe(true);
+    },
+  );
+
+  it("judges a field by its NAME, not by what its value happens to say", () => {
+    // A value that reads like security terminology is not a secret. Erasing configuration
+    // because it mentions "authorization" would destroy real data while proving nothing.
+    const { value, removed } = stripSecretBearing({
+      purpose: "authorization",
+      description: "rotates the api key nightly",
+      label: "password reset flow",
+    });
+    expect(removed).toEqual([]);
+    expect(value).toMatchObject({
+      purpose: "authorization",
+      description: "rotates the api key nightly",
+      label: "password reset flow",
+    });
+  });
+
+  it("is idempotent", () => {
+    // The read path rewrites storage with the sanitized value, which is then read and
+    // sanitized again on the next load. If a second pass differed, storage would churn on
+    // every visit and the two paths could diverge.
+    const input = {
+      org: { name: "Acme", headers: [{ id: "h1", key: "Authorization", value: "Bearer x" }] },
+      credentials: [{ clientSecret: "s" }],
+      nested: { auth: { token: "t" } },
+    };
+    const once = stripSecretBearing(input).value;
+    const twice = stripSecretBearing(once).value;
+    expect(twice).toEqual(once);
+    // And a second pass finds nothing left to remove.
+    expect(stripSecretBearing(once).removed).toEqual([]);
+  });
+
+  it("leaves an already-sanitized entry alone rather than rewriting it every load", () => {
+    // The read path rewrites storage whenever anything was removed. A blanked header is
+    // still recognised as sensitive on the next pass, so reporting it again would rewrite
+    // storage on every single page load for anyone who has an Authorization header.
+    const clean = JSON.stringify({
+      org: { name: "Acme", headers: [{ id: "h1", key: "Authorization", value: "" }] },
+    });
+    expect(sanitizeStoredEntry(clean)).toEqual({ kind: "keep" });
+  });
+
+  it("does not mutate the caller's object", () => {
+    // The write path sanitizes what it is handed while the in-memory state keeps what the
+    // user typed for the session. Mutating in place would strip the live UI state too.
+    const input = {
+      org: { headers: [{ id: "h1", key: "Authorization", value: "Bearer keep-in-memory" }] },
+      credentials: [{ clientSecret: "also-keep" }],
+    };
+    const snapshot = JSON.stringify(input);
+    stripSecretBearing(input);
+    expect(JSON.stringify(input)).toBe(snapshot);
+  });
+
+  it("applies one policy to both the read decision and the write filter", () => {
+    // Drift between "purge old residue" and "prevent new residue" is how a boundary quietly
+    // stops covering half of what it claims to. sanitizeStoredEntry is defined in terms of
+    // stripSecretBearing, so a rewrite decision and a write filter cannot disagree.
+    const raw = JSON.stringify({ org: { name: "Acme" }, credentials: [{ clientSecret: "s" }] });
+    const action = sanitizeStoredEntry(raw);
+    if (action.kind !== "rewrite") throw new Error("expected a rewrite");
+    expect(JSON.parse(action.raw)).toEqual(stripSecretBearing(JSON.parse(raw)).value);
   });
 });
 

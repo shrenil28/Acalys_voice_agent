@@ -11,7 +11,7 @@ import {
 } from "react";
 import { AcalysApiError } from "@/lib/api/client";
 import { authApi, type LoginInput, type SessionInfo, type SignupInput } from "@/lib/api/auth";
-import { purgeSecretResidueFromBrowserStorage } from "@/features/settings/secret-safe-storage";
+import { purgeSecretResidueFromBrowserStorage } from "@/lib/secret-safe-storage";
 
 /**
  * Runs when this module is evaluated -- before React renders and before any store hydrates.

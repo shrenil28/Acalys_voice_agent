@@ -97,7 +97,7 @@ test("the settings store holds no credentials", () => {
 test("credential secrets left by the previous implementation are purged at app bootstrap", () => {
   // Not writing new secrets is only half the fix: anyone who used the old dialog already has
   // one sitting in their browser.
-  const purge = code(path.join(SOURCE_ROOT, "features/settings/secret-safe-storage.ts"));
+  const purge = code(path.join(SOURCE_ROOT, "lib/secret-safe-storage.ts"));
   assert.match(purge, /removeItem|setItem/);
 
   // At module scope in the provider every page mounts, so it runs before React renders and
@@ -112,7 +112,7 @@ test("credential secrets left by the previous implementation are purged at app b
 test("recovered storage secrets are destroyed rather than uploaded", () => {
   // Migrating them would turn an insecure browser cache into authoritative server state
   // without the user asking, treating values of unknown provenance as trustworthy.
-  const purge = code(path.join(SOURCE_ROOT, "features/settings/secret-safe-storage.ts"));
+  const purge = code(path.join(SOURCE_ROOT, "lib/secret-safe-storage.ts"));
   assert.doesNotMatch(purge, /\bfetch\b/);
   assert.doesNotMatch(purge, /@\/lib\/api/);
 });
@@ -130,7 +130,7 @@ test("there is exactly one browser-storage sanitization boundary", () => {
     .filter((file) => /purgeSecretResidueFromBrowserStorage\s*\(/.test(code(file)))
     .map((file) => path.relative(SOURCE_ROOT, file))
     .sort();
-  assert.deepEqual(owners, ["features/auth/AuthProvider.tsx", "features/settings/secret-safe-storage.ts"]);
+  assert.deepEqual(owners, ["features/auth/AuthProvider.tsx", "lib/secret-safe-storage.ts"]);
 
   const legacy = files
     .filter((file) => /legacy-credential-storage|purgeLegacyCredentialStorage/.test(code(file)))
@@ -143,7 +143,34 @@ test("there is exactly one browser-storage sanitization boundary", () => {
   const strayCleanups = files
     .filter((file) => !file.endsWith("secret-safe-storage.ts"))
     .filter((file) => !file.endsWith("use-settings.ts"))
+    // The notifier store sanitizes on read through the same shared boundary, so it removes
+    // an entry it has emptied. It is not a second implementation.
+    .filter((file) => !file.endsWith("use-notifiers.ts"))
     .filter((file) => /(localStorage|sessionStorage)\s*\.\s*removeItem/.test(code(file)))
     .map((file) => path.relative(SOURCE_ROOT, file));
   assert.deepEqual(strayCleanups, [], `storage cleanup outside the boundary: ${strayCleanups.join(", ")}`);
+});
+
+test("every store holding user-supplied headers goes through the boundary", () => {
+  // A header name the user chooses decides whether its value is a secret, so any store that
+  // persists header records can leak one. The settings store was fixed first; the notifier
+  // store had the identical defect and its own read/write path, which the settings boundary
+  // does not reach. This asserts the coverage rather than trusting that someone checked.
+  const boundary = code(path.join(SOURCE_ROOT, "lib/secret-safe-storage.ts"));
+  const headerStores = sourceFiles(SOURCE_ROOT)
+    .filter((file) => /(localStorage|sessionStorage)\s*\.\s*setItem/.test(code(file)))
+    .filter((file) => /NotifierHeader|HttpHeader|headers\s*[?:]/.test(code(file)))
+    .map((file) => path.relative(SOURCE_ROOT, file));
+
+  for (const store of headerStores) {
+    const source = code(path.join(SOURCE_ROOT, store));
+    assert.match(
+      source,
+      /stripSecretBearing|sanitizeStoredEntry/,
+      `${store} persists header records without going through the sanitization boundary`,
+    );
+  }
+  // And each such key is purged at bootstrap for residue already in a browser.
+  assert.match(boundary, /acalys\.settings\.v1/);
+  assert.match(boundary, /acalys\.notifiers\.v1/);
 });

@@ -49,7 +49,7 @@ export type Invitation = { id: string; email: string; role: string };
  * the shape cannot be reintroduced by accident.
  */
 
-import { sanitizeStoredEntry, stripSecretBearing } from "./secret-safe-storage";
+import { sanitizeStoredEntry, stripSecretBearing } from "@/lib/secret-safe-storage";
 
 export type SettingsState = {
   org: OrgSettings;

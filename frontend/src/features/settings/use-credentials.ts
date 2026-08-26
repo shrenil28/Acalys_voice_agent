@@ -67,7 +67,11 @@ export function useServerCredentials(capability?: CredentialCapability) {
         setCredentials(rows);
         setStatus({ kind: "ready" });
       } catch (error) {
-        if (disposed || controller.signal.aborted) return;
+        // The same staleness check as the success path. Without it, a list request that
+        // started before a create/rotate/delete and then failed would flip the view to an
+        // error after the mutation had already succeeded and set it ready -- reporting a
+        // failure for work that completed.
+        if (disposed || controller.signal.aborted || mutations.current !== startedAtMutation) return;
         setStatus({
           kind: "error",
           message: error instanceof Error ? error.message : "Could not load credentials.",
