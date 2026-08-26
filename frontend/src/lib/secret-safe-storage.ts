@@ -117,6 +117,16 @@ const HEADER_RECORD_FIELDS = new Set(["id", "key", "name", "header", "value", "e
 /** Suffixes that make a header name credential-bearing whatever its prefix. */
 const SENSITIVE_HEADER_SUFFIXES = ["token", "secret", "apikey", "password", "credential", "auth"] as const;
 
+/**
+ * Keys that are never legitimate stored configuration and are dangerous to copy.
+ *
+ * This boundary parses JSON that came from browser storage, which anything running on the
+ * origin can write. Assigning a parsed `__proto__` key onto a fresh object does not create an
+ * own property -- it REPLACES that object's prototype with attacker-supplied data. Dropping
+ * these outright is the only reading that is safe, and none of them can be real settings.
+ */
+const POLLUTING_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 function normalizeKey(key: string): string {
   return key.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
@@ -200,6 +210,10 @@ export function stripSecretBearing(input: unknown, path = ""): SanitizeResult {
   const value: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(record)) {
     const here = path ? `${path}.${key}` : key;
+    if (POLLUTING_KEYS.has(key)) {
+      // Not reported as a removed secret -- it is not one -- but never copied either.
+      continue;
+    }
     if (isSensitiveHeaderRecord && key === "value") {
       // Reported as removed only when there was something to remove. A blanked header is
       // still recognised as sensitive on the next pass, so reporting it unconditionally

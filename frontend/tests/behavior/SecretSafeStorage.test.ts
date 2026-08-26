@@ -239,6 +239,22 @@ describe("policy semantics that must hold for the boundary to be trustworthy", (
     });
   });
 
+  it("never copies prototype-polluting keys out of untrusted storage", () => {
+    // Anything running on the origin can write this storage. Assigning a parsed `__proto__`
+    // onto a fresh object does not create an own property -- it replaces that object's
+    // prototype with whatever was supplied.
+    const parsed = JSON.parse(
+      '{"__proto__":{"polluted":"yes"},"constructor":{"bad":1},"org":{"name":"Acme"}}',
+    );
+    const { value } = stripSecretBearing(parsed) as { value: Record<string, unknown> };
+
+    expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+    expect((value as { polluted?: unknown }).polluted).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(value, "constructor")).toBe(false);
+    // Real configuration is untouched.
+    expect(value).toMatchObject({ org: { name: "Acme" } });
+  });
+
   it("is idempotent", () => {
     // The read path rewrites storage with the sanitized value, which is then read and
     // sanitized again on the next load. If a second pass differed, storage would churn on
