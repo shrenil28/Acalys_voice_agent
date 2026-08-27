@@ -1,11 +1,14 @@
-import { AccessToken, RoomServiceClient, TrackSource } from "livekit-server-sdk";
+import { AccessToken, AgentDispatchClient, RoomServiceClient, TrackSource } from "livekit-server-sdk";
 import type { AppEnv } from "../../../config/env.js";
-import type { EnsureRuntimeRoomInput, MintRuntimeParticipantInput, RuntimeRoomAdapter } from "../runtime-room-adapter.js";
+import type {
+  EnsureRuntimeAgentDispatchInput, EnsureRuntimeRoomInput, MintRuntimeParticipantInput, RuntimeRoomAdapter,
+} from "../runtime-room-adapter.js";
 
 export class LiveKitRoomAdapter implements RuntimeRoomAdapter {
   readonly provider = "livekit" as const;
   readonly serverUrl: string;
   private readonly rooms: RoomServiceClient;
+  private readonly dispatches: AgentDispatchClient;
 
   constructor(private readonly config: AppEnv) {
     if (config.RUNTIME_REALTIME_PROVIDER !== "livekit") {
@@ -18,11 +21,51 @@ export class LiveKitRoomAdapter implements RuntimeRoomAdapter {
       config.LIVEKIT_API_SECRET,
       { requestTimeout: config.LIVEKIT_REQUEST_TIMEOUT_SECONDS },
     );
+    this.dispatches = new AgentDispatchClient(
+      config.LIVEKIT_URL,
+      config.LIVEKIT_API_KEY,
+      config.LIVEKIT_API_SECRET,
+      { requestTimeout: config.LIVEKIT_REQUEST_TIMEOUT_SECONDS },
+    );
+  }
+
+  async ensureAgentDispatch(input: EnsureRuntimeAgentDispatchInput): Promise<{ dispatchId: string }> {
+    const matches = (await this.dispatches.listDispatch(input.roomName))
+      .filter((dispatch) => dispatch.agentName === input.agentName
+        && dispatch.metadata === input.metadata
+        && dispatch.deployment === (input.deployment ?? ""));
+    if (matches.length > 1) {
+      throw new Error("Provider returned multiple agent dispatches for one runtime identity.");
+    }
+    if (matches[0]) return { dispatchId: matches[0].id };
+    try {
+      const created = await this.dispatches.createDispatch(input.roomName, input.agentName, {
+        metadata: input.metadata,
+        ...(input.deployment ? { deployment: input.deployment } : {}),
+      });
+      return { dispatchId: created.id };
+    } catch (error) {
+      // The request may have succeeded even when its response was lost. Reconcile by the exact
+      // immutable metadata tuple before allowing the durable dispatcher to retry.
+      const after = await this.dispatches.listDispatch(input.roomName).catch(() => []);
+      const reconciled = after.filter((dispatch) => dispatch.agentName === input.agentName
+        && dispatch.metadata === input.metadata
+        && dispatch.deployment === (input.deployment ?? ""));
+      if (reconciled.length === 1) return { dispatchId: reconciled[0]!.id };
+      if (reconciled.length > 1) throw new Error("Provider created duplicate agent dispatches for one runtime identity.");
+      throw error;
+    }
   }
 
   async ensureRoom(input: EnsureRuntimeRoomInput): Promise<void> {
     const existing = await this.rooms.listRooms([input.roomName]);
-    if (existing.some((room) => room.name === input.roomName)) return;
+    const current = existing.find((room) => room.name === input.roomName);
+    if (current) {
+      if (current.metadata !== input.metadata || current.maxParticipants !== 2) {
+        throw new Error("Provider room identity exists with incompatible immutable runtime metadata.");
+      }
+      return;
+    }
     try {
       await this.rooms.createRoom({
         name: input.roomName,
@@ -35,7 +78,8 @@ export class LiveKitRoomAdapter implements RuntimeRoomAdapter {
       // Create is externally idempotent by room name. Resolve an ambiguous response (including a
       // create/create race) by reading provider truth before classifying the attempt as failed.
       const after = await this.rooms.listRooms([input.roomName]).catch(() => []);
-      if (after.some((room) => room.name === input.roomName)) return;
+      const reconciled = after.find((room) => room.name === input.roomName);
+      if (reconciled?.metadata === input.metadata && reconciled.maxParticipants === 2) return;
       throw error;
     }
   }
@@ -73,6 +117,16 @@ export class LiveKitRoomAdapter implements RuntimeRoomAdapter {
     } catch (error) {
       const remaining = await this.rooms.listRooms([roomName]).catch(() => null);
       if (remaining !== null && !remaining.some((room) => room.name === roomName)) return;
+      throw error;
+    }
+  }
+
+  async deleteAgentDispatch(dispatchId: string, roomName: string): Promise<void> {
+    try {
+      await this.dispatches.deleteDispatch(dispatchId, roomName);
+    } catch (error) {
+      const remaining = await this.dispatches.getDispatch(dispatchId, roomName).catch(() => null);
+      if (remaining === undefined) return;
       throw error;
     }
   }

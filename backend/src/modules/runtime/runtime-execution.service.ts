@@ -1,0 +1,214 @@
+import { Injectable } from "@nestjs/common";
+import { and, eq } from "drizzle-orm";
+import { runtimeSessionAdmissionKey, lockTextKeys } from "../../common/db/advisory-lock.js";
+import { databaseAuthorityNow } from "../../common/db/authority-time.js";
+import { Database } from "../../common/db/database.js";
+import { assistantVersions, callRuntimeResolutions, calls, runtimeSessions } from "../../common/db/schema.js";
+import { ApiError, Errors } from "../../common/errors/api-error.js";
+import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js";
+import { constantTimeEqual, randomToken, sha256 } from "../../common/security/hashing.js";
+import { env } from "../../config/env.js";
+import { verifyAssistantVersionSnapshot } from "../assistants/assistant-version-integrity.js";
+import type { AdmittedAssistantRuntime, RuntimeSessionEnd } from "./runtime-session.js";
+
+const EXECUTION_OWNER_PATTERN = /^[A-Za-z0-9._:@/-]{1,128}$/;
+
+export type RuntimeExecutionClaim = {
+  admission: AdmittedAssistantRuntime;
+  attempt: number;
+  leaseToken: string;
+  leaseExpiresAt: string;
+};
+
+type RuntimeExecutionAuthority = {
+  sessionId: string;
+  attempt: number;
+  workerId: string;
+  jobId: string;
+  leaseToken: string;
+};
+
+/** PostgreSQL-owned fencing lease for one media worker execution. */
+@Injectable()
+export class RuntimeExecutionService {
+  constructor(private readonly database: Database) {}
+
+  async claim(
+    sessionId: string,
+    workerId: string,
+    jobId: string,
+    options: { leaseMs?: number } = {},
+  ): Promise<RuntimeExecutionClaim> {
+    this.validateOwner(workerId, jobId);
+    const leaseMs = options.leaseMs ?? env().RUNTIME_EXECUTION_LEASE_SECONDS * 1_000;
+    if (!Number.isInteger(leaseMs) || leaseMs < 1 || leaseMs > 300_000) {
+      throw Errors.validation({ leaseMs: "Runtime execution lease must be 1-300000 milliseconds." });
+    }
+    const [identity] = await this.database.db.select({ orgId: runtimeSessions.orgId, callId: runtimeSessions.callId })
+      .from(runtimeSessions).where(eq(runtimeSessions.id, sessionId)).limit(1);
+    if (!identity) throw Errors.notFound("runtime_session");
+
+    return this.database.db.transaction(async (tx) => {
+      await lockTextKeys(tx, [runtimeSessionAdmissionKey(identity.orgId, identity.callId)]);
+      const [call] = await tx.select().from(calls).where(and(
+        eq(calls.orgId, identity.orgId), eq(calls.id, identity.callId),
+      )).limit(1).for("update");
+      if (!call) throw Errors.notFound("call");
+      const [session] = await tx.select().from(runtimeSessions).where(and(
+        eq(runtimeSessions.orgId, identity.orgId), eq(runtimeSessions.id, sessionId),
+      )).limit(1).for("update");
+      if (!session) throw Errors.notFound("runtime_session");
+      if (call.status === "ended" || session.state === "ended") {
+        throw Errors.conflict("RUNTIME_EXECUTION_TERMINAL", "An ended runtime cannot be claimed.");
+      }
+      if (!session.providerAgentDispatchId) {
+        throw Errors.conflict("RUNTIME_AGENT_DISPATCH_REQUIRED", "Runtime execution requires a committed agent dispatch identity.");
+      }
+      const [resolution] = await tx.select().from(callRuntimeResolutions).where(and(
+        eq(callRuntimeResolutions.orgId, session.orgId), eq(callRuntimeResolutions.callId, session.callId),
+      )).limit(1);
+      if (!resolution || resolution.assistantVersionId !== session.assistantVersionId || call.resolvedAssistantVersionId !== session.assistantVersionId) {
+        throw Errors.conflict("RUNTIME_EXECUTION_VERSION_CONFLICT", "Runtime execution no longer matches the Call's durable resolution.");
+      }
+      const [version] = await tx.select().from(assistantVersions).where(and(
+        eq(assistantVersions.orgId, session.orgId),
+        eq(assistantVersions.assistantId, call.assistantId),
+        eq(assistantVersions.id, session.assistantVersionId),
+      )).limit(1);
+      if (!version?.publishedAt) throw Errors.conflict("RUNTIME_VERSION_UNPUBLISHED", "Runtime version is no longer published.");
+      const snapshot = verifyAssistantVersionSnapshot(version);
+      const now = await databaseAuthorityNow(tx);
+      if (session.state === "active" && (!session.executionLeaseExpiresAt || session.executionLeaseExpiresAt > now)) {
+        throw new ApiError(409, "RUNTIME_EXECUTION_LEASE_OWNED", "Another media worker owns the live execution lease.", {}, true);
+      }
+      if (session.state !== "ready" && session.state !== "active") {
+        throw Errors.conflict("RUNTIME_EXECUTION_NOT_CLAIMABLE", "Runtime session is not claimable for execution.");
+      }
+      if (session.executionAttempt >= 1000) {
+        throw Errors.conflict("RUNTIME_EXECUTION_ATTEMPTS_EXHAUSTED", "Runtime execution exhausted its recovery budget.");
+      }
+
+      const attempt = session.executionAttempt + 1;
+      const leaseToken = randomToken(32);
+      const leaseExpiresAt = new Date(now.getTime() + leaseMs);
+      const [active] = await tx.update(runtimeSessions).set({
+        state: "active",
+        executionAttempt: attempt,
+        executionWorkerId: workerId,
+        executionJobId: jobId,
+        executionLeaseTokenHash: sha256(leaseToken),
+        executionHeartbeatAt: now,
+        executionLeaseExpiresAt: leaseExpiresAt,
+        ...(session.activeAt ? {} : { activeAt: now }),
+        updatedAt: now,
+      }).where(eq(runtimeSessions.id, session.id)).returning();
+      if (!active) throw new Error("Runtime execution claim did not return a row.");
+      return {
+        admission: { callId: call.id, sessionId: session.id, assistantVersionId: version.id, snapshot },
+        attempt,
+        leaseToken,
+        leaseExpiresAt: leaseExpiresAt.toISOString(),
+      };
+    });
+  }
+
+  async heartbeat(authority: RuntimeExecutionAuthority): Promise<{ outcome: "extended" | "terminal"; leaseExpiresAt?: string }> {
+    this.validateAuthority(authority);
+    return this.database.db.transaction(async (tx) => {
+      const [session] = await tx.select().from(runtimeSessions).where(eq(runtimeSessions.id, authority.sessionId)).limit(1).for("update");
+      if (!session) throw Errors.notFound("runtime_session");
+      if (session.state === "ended" || session.state === "failed") {
+        this.assertHistoricalOwner(session, authority);
+        return { outcome: "terminal" };
+      }
+      this.assertLiveOwner(session, authority);
+      const now = await databaseAuthorityNow(tx);
+      if (!session.executionLeaseExpiresAt || session.executionLeaseExpiresAt <= now) {
+        throw new ApiError(409, "RUNTIME_EXECUTION_LEASE_EXPIRED", "Runtime execution lease expired before its heartbeat committed.");
+      }
+      const nextExpiry = new Date(now.getTime() + env().RUNTIME_EXECUTION_LEASE_SECONDS * 1_000);
+      const [updated] = await tx.update(runtimeSessions).set({
+        executionHeartbeatAt: now,
+        executionLeaseExpiresAt: nextExpiry,
+        updatedAt: now,
+      }).where(eq(runtimeSessions.id, session.id)).returning();
+      if (!updated) throw new Error("Runtime execution heartbeat did not return a row.");
+      return { outcome: "extended", leaseExpiresAt: nextExpiry.toISOString() };
+    });
+  }
+
+  async finish(authority: RuntimeExecutionAuthority, outcome: RuntimeSessionEnd): Promise<{ state: "ended" | "failed"; alreadyTerminal: boolean }> {
+    this.validateAuthority(authority);
+    return this.database.db.transaction(async (tx) => {
+      const [identity] = await tx.select({ orgId: runtimeSessions.orgId, callId: runtimeSessions.callId })
+        .from(runtimeSessions).where(eq(runtimeSessions.id, authority.sessionId)).limit(1);
+      if (!identity) throw Errors.notFound("runtime_session");
+      await lockTextKeys(tx, [runtimeSessionAdmissionKey(identity.orgId, identity.callId)]);
+      const [session] = await tx.select().from(runtimeSessions).where(eq(runtimeSessions.id, authority.sessionId)).limit(1).for("update");
+      if (!session) throw Errors.notFound("runtime_session");
+      if (session.state === "ended" || session.state === "failed") {
+        this.assertHistoricalOwner(session, authority);
+        return { state: session.state, alreadyTerminal: true };
+      }
+      this.assertLiveOwner(session, authority);
+      const now = await databaseAuthorityNow(tx);
+      const failed = outcome.reason === "failed";
+      const reason = this.sanitizeReason(outcome.reason);
+      const [terminal] = await tx.update(runtimeSessions).set(failed ? {
+        state: "failed",
+        executionLeaseTokenHash: null,
+        executionLeaseExpiresAt: null,
+        failedAt: now,
+        failureCode: "runtime_execution_failed",
+        failureMessage: sanitizeDiagnosticMessage(outcome.error, { fallback: "Runtime execution failed.", limit: 1000 }),
+        updatedAt: now,
+      } : {
+        state: "ended",
+        executionLeaseTokenHash: null,
+        executionLeaseExpiresAt: null,
+        failedAt: null,
+        failureCode: null,
+        failureMessage: null,
+        endedAt: now,
+        endedReason: reason,
+        updatedAt: now,
+      }).where(eq(runtimeSessions.id, session.id)).returning();
+      if (!terminal) throw new Error("Runtime execution terminal update did not return a row.");
+      return { state: terminal.state as "ended" | "failed", alreadyTerminal: false };
+    });
+  }
+
+  private validateOwner(workerId: string, jobId: string): void {
+    const invalidJobId = jobId.length < 1 || jobId.length > 512 || Array.from(jobId).some((character) => {
+      const codePoint = character.codePointAt(0) ?? 0;
+      return codePoint < 32 || codePoint === 127;
+    });
+    if (!EXECUTION_OWNER_PATTERN.test(workerId) || invalidJobId) {
+      throw Errors.validation({ executionOwner: "Runtime worker and job identities have invalid shapes." });
+    }
+  }
+
+  private validateAuthority(authority: RuntimeExecutionAuthority): void {
+    this.validateOwner(authority.workerId, authority.jobId);
+    if (!Number.isInteger(authority.attempt) || authority.attempt < 1 || authority.attempt > 1000 || !/^[A-Za-z0-9_-]{43}$/.test(authority.leaseToken)) {
+      throw Errors.validation({ executionAuthority: "Runtime execution authority is malformed." });
+    }
+  }
+
+  private assertHistoricalOwner(session: typeof runtimeSessions.$inferSelect, authority: RuntimeExecutionAuthority): void {
+    if (session.executionAttempt !== authority.attempt || session.executionWorkerId !== authority.workerId || session.executionJobId !== authority.jobId) {
+      throw new ApiError(409, "RUNTIME_EXECUTION_LEASE_STALE", "Runtime execution ownership changed.");
+    }
+  }
+
+  private assertLiveOwner(session: typeof runtimeSessions.$inferSelect, authority: RuntimeExecutionAuthority): void {
+    this.assertHistoricalOwner(session, authority);
+    if (session.state !== "active" || !session.executionLeaseTokenHash || !constantTimeEqual(session.executionLeaseTokenHash, sha256(authority.leaseToken))) {
+      throw new ApiError(409, "RUNTIME_EXECUTION_LEASE_STALE", "Runtime execution lease is no longer current.");
+    }
+  }
+
+  private sanitizeReason(reason: RuntimeSessionEnd["reason"]): string {
+    return `runtime_${reason}`.replace(/[^A-Za-z0-9._:-]+/g, "_").slice(0, 256);
+  }
+}

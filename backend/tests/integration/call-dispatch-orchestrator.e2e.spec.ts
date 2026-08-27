@@ -47,6 +47,28 @@ describe.sequential("Phase 1B.2.2B dispatch orchestrator", () => {
     expect(state.call.ended_reason).toBe("stub_call_ended");
   });
 
+  it("moves Call truth to in-progress only after the acknowledged transport reports a live runtime", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "orchestrator-runtime-start");
+    const call = await createWebCall(harness, tenant);
+    const transport = new StubCallTransportProvider();
+    const orchestrator = new CallDispatchOrchestratorService(harness.dispatcher, transport);
+
+    await orchestrator.runOnce("orchestrator.runtime-start");
+    let state = await dispatcherState(harness, call.id);
+    expect(state.call.status).toBe("queued");
+    transport.scriptStatus(state.job.provider_idempotency_key, [{ status: "in_progress" }]);
+    await orchestrator.runOnce("orchestrator.runtime-start");
+    state = await dispatcherState(harness, call.id);
+    expect(state.job.state).toBe("dispatched");
+    expect(state.call.status).toBe("in-progress");
+    expect(state.call.started_at).not.toBeNull();
+
+    const startedAt = state.call.started_at;
+    await orchestrator.runOnce("orchestrator.runtime-start");
+    expect((await dispatcherState(harness, call.id)).call.started_at).toEqual(startedAt);
+  });
+
   it("dead-letters immediately on a non-retryable dispatch failure", async () => {
     harness = await createDispatcherHarness();
     const tenant = await createTenant(harness, "orchestrator-dispatch-failure");

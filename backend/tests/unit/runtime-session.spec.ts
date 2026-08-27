@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AssistantVersionSnapshot } from "../../src/modules/assistants/assistant-version.schemas.js";
-import type { RealtimeSession, RuntimeAudioFrame, RuntimeTranscript, RuntimeVoiceRequest, TranscriberSession } from "../../src/modules/runtime/runtime-adapters.js";
+import type { RealtimeSession, RuntimeAudioFrame, RuntimeModelRequest, RuntimeModelResponse, RuntimeToolCall, RuntimeTranscript, RuntimeVoiceRequest, TranscriberSession } from "../../src/modules/runtime/runtime-adapters.js";
 import { RuntimeSession } from "../../src/modules/runtime/runtime-session.js";
 
 const frame: RuntimeAudioFrame = { data: new Uint8Array([1]), sampleRateHz: 24_000, channels: 1 };
@@ -20,17 +20,33 @@ function harness(version = snapshot()) {
   let audioHandler: (value: RuntimeAudioFrame) => void | Promise<void> = () => undefined;
   let speechHandler: () => void | Promise<void> = () => undefined;
   let leftHandler: () => void | Promise<void> = () => undefined;
+  let realtimeErrorHandler: (error: Error) => void | Promise<void> = () => undefined;
   let transcriptHandler: (value: RuntimeTranscript) => void | Promise<void> = () => undefined;
+  let transcriberSpeechHandler: () => void | Promise<void> = () => undefined;
+  let transcriberErrorHandler: (error: Error) => void | Promise<void> = () => undefined;
   const realtime: RealtimeSession = {
     onParticipantAudio: (handler) => { audioHandler = handler; },
     onParticipantSpeechStart: (handler) => { speechHandler = handler; },
     onParticipantLeft: (handler) => { leftHandler = handler; },
+    onError: (handler) => { realtimeErrorHandler = handler; },
     publishAudio: vi.fn(async () => undefined), clearPublishedAudio: vi.fn(async () => undefined), close: vi.fn(async () => undefined),
   };
   const transcriber: TranscriberSession = {
-    onTranscript: (handler) => { transcriptHandler = handler; }, send: vi.fn(async () => undefined), close: vi.fn(async () => undefined),
+    onTranscript: (handler) => { transcriptHandler = handler; },
+    onSpeechStart: (handler) => { transcriberSpeechHandler = handler; },
+    onError: (handler) => { transcriberErrorHandler = handler; },
+    send: vi.fn(async () => undefined), close: vi.fn(async () => undefined),
   };
-  const model = { generate: vi.fn(async () => "answer") };
+  // Typed with the adapter's real signature so assertions can read the request the session
+  // built -- the advertised tool list in particular.
+  const model = {
+    generate: vi.fn(
+      async (_input: RuntimeModelRequest, _signal: AbortSignal): Promise<RuntimeModelResponse> => ({
+        text: "answer",
+        toolCalls: [],
+      }),
+    ),
+  };
   const voice = { synthesize: vi.fn(async function* (_input: RuntimeVoiceRequest, _signal: AbortSignal) { yield frame; }) };
   const realtimeAdapter = { open: vi.fn(async (_input: { sessionId: string; callId: string }, _signal: AbortSignal) => realtime) };
   const transcriberAdapter = { open: vi.fn(async (_input: { sessionId: string; model: string; language: string }, _signal: AbortSignal) => transcriber) };
@@ -40,6 +56,9 @@ function harness(version = snapshot()) {
   return {
     session, realtime, transcriber, model, voice, realtimeAdapter, transcriberAdapter,
     audio: (value = frame) => audioHandler(value), speech: () => speechHandler(), left: () => leftHandler(),
+    realtimeError: (error: Error) => realtimeErrorHandler(error),
+    transcriberSpeech: () => transcriberSpeechHandler(),
+    transcriberError: (error: Error) => transcriberErrorHandler(error),
     transcript: (value: RuntimeTranscript) => transcriptHandler(value),
   };
 }
@@ -124,14 +143,14 @@ describe("RuntimeSession", () => {
   });
 
   it("drops a stale model result when its adapter resolves after barge-in abort", async () => {
-    let resolveModel!: (text: string) => void;
+    let resolveModel!: (response: { text: string; toolCalls: RuntimeToolCall[] }) => void;
     const h = harness();
-    h.model.generate.mockImplementation(() => new Promise<string>((resolve) => { resolveModel = resolve; }));
+    h.model.generate.mockImplementation(() => new Promise((resolve) => { resolveModel = resolve; }));
     await h.session.start();
     const turn = h.transcript({ text: "first", isFinal: true });
     await vi.waitFor(() => expect(h.model.generate).toHaveBeenCalledOnce());
     await h.transcript({ text: "partial interruption", isFinal: false });
-    resolveModel("stale answer");
+    resolveModel({ text: "stale answer", toolCalls: [] });
     await turn;
     expect(h.voice.synthesize).not.toHaveBeenCalled();
     expect(h.session.history()).toEqual([{ role: "user", content: "first" }]);
@@ -140,7 +159,7 @@ describe("RuntimeSession", () => {
   it("treats the abort signal as authoritative when a cancelled model rejects generically", async () => {
     let rejectModel!: (error: Error) => void;
     const h = harness();
-    h.model.generate.mockImplementation(() => new Promise<string>((_resolve, reject) => { rejectModel = reject; }));
+    h.model.generate.mockImplementation(() => new Promise((_resolve, reject) => { rejectModel = reject; }));
     await h.session.start();
     const turn = h.transcript({ text: "first", isFinal: true });
     await vi.waitFor(() => expect(h.model.generate).toHaveBeenCalledOnce());
@@ -202,6 +221,16 @@ describe("RuntimeSession", () => {
     expect(h.realtime.close).toHaveBeenCalledOnce();
   });
 
+  it("fails and cleans up when a provider background stream terminates", async () => {
+    const h = harness();
+    const failure = new Error("transcriber receive loop failed");
+    await h.session.start();
+    await h.transcriberError(failure);
+    await expect(h.session.waitForEnd()).resolves.toMatchObject({ reason: "failed", error: failure });
+    expect(h.transcriber.close).toHaveBeenCalledOnce();
+    expect(h.realtime.close).toHaveBeenCalledOnce();
+  });
+
   it("turns model failure into one terminal session outcome without rejecting the provider callback", async () => {
     const h = harness();
     const failure = new Error("model unavailable");
@@ -214,7 +243,7 @@ describe("RuntimeSession", () => {
 
   it("fails closed on an empty model response instead of leaving a silent active turn", async () => {
     const h = harness();
-    h.model.generate.mockResolvedValueOnce("   ");
+    h.model.generate.mockResolvedValueOnce({ text: "   ", toolCalls: [] });
     await h.session.start();
     await h.transcript({ text: "question", isFinal: true });
     await expect(h.session.waitForEnd()).resolves.toMatchObject({
@@ -270,6 +299,149 @@ describe("RuntimeSession", () => {
     }
   });
 
+  /* ---- tool execution ---------------------------------------------------- */
+
+  /** A snapshot carrying one enabled endCall tool, which is what the runtime can execute. */
+  function withEndCall(): AssistantVersionSnapshot {
+    const configured = snapshot();
+    configured.tools = [{ type: "endCall", name: "End Call", description: "Hang up when done.", enabled: true }];
+    return configured;
+  }
+
+  const call = (name: string, callId = "call_1"): RuntimeToolCall => ({ callId, name, arguments: "{}" });
+
+  it("advertises only enabled tools it can execute", async () => {
+    const configured = snapshot();
+    configured.tools = [
+      { type: "endCall", name: "End Call", description: "Hang up.", enabled: true },
+      // Disabled: the customer turned it off, so the model must never see it.
+      { type: "endCall", name: "Disabled", description: "", enabled: false, functionName: "hang_up" },
+      // No runtime path exists for these, and advertising one would let the model promise
+      // the caller something that silently never happens.
+      { type: "transferCall", name: "Transfer", description: "", enabled: true, destNumber: "+15550100" },
+    ];
+    const h = harness(configured);
+    await h.session.start();
+    await h.transcript({ text: "hello", isFinal: true });
+
+    const advertised = h.model.generate.mock.calls[0]![0].tools ?? [];
+    expect(advertised.map((tool) => tool.name)).toEqual(["endCall"]);
+  });
+
+  it("runs a tool the model asked for and lets it answer with the result", async () => {
+    const h = harness(withEndCall());
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [call("does_not_exist")] })
+      .mockResolvedValueOnce({ text: "Sorry, I cannot do that.", toolCalls: [] });
+    await h.session.start();
+    await h.transcript({ text: "do something", isFinal: true });
+
+    // The second call must SEE the tool result, or the loop is pointless.
+    const second = h.model.generate.mock.calls[1]![0].messages;
+    expect(second).toEqual([
+      { role: "user", content: "do something" },
+      { role: "assistant", content: "", toolCalls: [call("does_not_exist")] },
+      { role: "tool", toolCallId: "call_1", content: 'Unknown tool "does_not_exist".', isError: true },
+    ]);
+    expect(h.voice.synthesize).toHaveBeenCalledWith(expect.objectContaining({ text: "Sorry, I cannot do that." }), expect.any(AbortSignal));
+  });
+
+  /**
+   * A hallucinated tool name must not end the call. It is a model mistake, reported back so
+   * the model can correct itself out loud, exactly like any other bad tool result.
+   */
+  it("survives a tool name that was never advertised", async () => {
+    const h = harness(withEndCall());
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [call("charge_card")] })
+      .mockResolvedValueOnce({ text: "I cannot do that.", toolCalls: [] });
+    await h.session.start();
+    await h.transcript({ text: "charge me", isFinal: true });
+
+    expect(h.realtime.close).not.toHaveBeenCalled();
+    expect(h.session.history().at(-1)).toEqual({ role: "assistant", content: "I cannot do that." });
+  });
+
+  it("speaks the farewell before ending on endCall", async () => {
+    const h = harness(withEndCall());
+    h.model.generate.mockResolvedValueOnce({ text: "Goodbye!", toolCalls: [call("endCall")] });
+    await h.session.start();
+    await h.transcript({ text: "that's all", isFinal: true });
+
+    // Ending first would cut the caller off mid-word.
+    expect(h.voice.synthesize).toHaveBeenCalledWith(expect.objectContaining({ text: "Goodbye!" }), expect.any(AbortSignal));
+    await expect(h.session.waitForEnd()).resolves.toEqual({ reason: "assistant_ended" });
+  });
+
+  it("ends on endCall even when the model says nothing alongside it", async () => {
+    const h = harness(withEndCall());
+    h.model.generate.mockResolvedValueOnce({ text: "", toolCalls: [call("endCall")] });
+    await h.session.start();
+    await h.transcript({ text: "bye", isFinal: true });
+
+    expect(h.voice.synthesize).not.toHaveBeenCalled();
+    await expect(h.session.waitForEnd()).resolves.toEqual({ reason: "assistant_ended" });
+  });
+
+  /**
+   * A model that answers every tool result with another tool call would hold the turn open
+   * forever, burning provider spend while the caller hears nothing at all.
+   */
+  it("stops a model that will not stop calling tools", async () => {
+    const h = harness(withEndCall());
+    h.model.generate.mockResolvedValue({ text: "", toolCalls: [call("does_not_exist")] });
+    await h.session.start();
+    await h.transcript({ text: "loop forever", isFinal: true });
+
+    const end = await h.session.waitForEnd();
+    expect(end.reason).toBe("failed");
+    expect(end.error?.message).toContain("tool-call limit");
+    // Bounded, not merely eventually-terminated.
+    expect(h.model.generate.mock.calls.length).toBeLessThanOrEqual(9);
+  });
+
+  /**
+   * Barge-in has to keep working for the WHOLE turn, not just until the assistant first
+   * speaks. A tool turn says a holding line ("let me check that"), then goes back to the
+   * model -- and a caller who interrupts during that second leg must not be talked over.
+   */
+  it("still honours barge-in after the assistant has already spoken a holding line", async () => {
+    const h = harness(withEndCall());
+    let release!: (response: { text: string; toolCalls: RuntimeToolCall[] }) => void;
+    h.model.generate
+      .mockResolvedValueOnce({ text: "Let me check that.", toolCalls: [call("does_not_exist")] })
+      .mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+    await h.session.start();
+    const turn = h.transcript({ text: "look it up", isFinal: true });
+
+    await vi.waitFor(() => expect(h.voice.synthesize).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(h.model.generate).toHaveBeenCalledTimes(2));
+
+    await h.transcript({ text: "never mind", isFinal: false });
+    release({ text: "Here is the answer.", toolCalls: [] });
+    await turn;
+
+    // Only the holding line. The answer belonged to a question the caller withdrew.
+    expect(h.voice.synthesize).toHaveBeenCalledTimes(1);
+  });
+
+  it("abandons a tool turn when the caller barges in", async () => {
+    const h = harness(withEndCall());
+    let release!: (response: { text: string; toolCalls: RuntimeToolCall[] }) => void;
+    h.model.generate.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+    await h.session.start();
+    const turn = h.transcript({ text: "start", isFinal: true });
+    await vi.waitFor(() => expect(h.model.generate).toHaveBeenCalledOnce());
+
+    await h.transcript({ text: "actually wait", isFinal: false });
+    release({ text: "Goodbye!", toolCalls: [call("endCall")] });
+    await turn;
+
+    // The caller interrupted, so neither the farewell nor the hang-up may happen.
+    expect(h.voice.synthesize).not.toHaveBeenCalled();
+    expect(h.realtime.close).not.toHaveBeenCalled();
+  });
+
   it("ends an otherwise idle session at the admitted silence timeout", async () => {
     vi.useFakeTimers();
     try {
@@ -284,7 +456,35 @@ describe("RuntimeSession", () => {
     }
   });
 
-  it("resets the silence deadline as participant audio continues", async () => {
+  /**
+   * A live WebRTC microphone track publishes frames continuously -- silence included -- so a
+   * silence deadline reset by raw audio is reset every few milliseconds for the whole call.
+   * That made `silenceTimeoutSeconds` inert in the only case it exists for: a caller who
+   * stops talking but leaves the tab open, holding the room and provider spend until the max
+   * duration. The deadline is driven by SPEECH, not by frames arriving.
+   */
+  it("ends a session whose caller stops speaking while their microphone keeps publishing", async () => {
+    vi.useFakeTimers();
+    try {
+      const configured = snapshot();
+      configured.advanced.silenceTimeoutSeconds = 1;
+      const h = harness(configured);
+      await h.session.start();
+
+      // Ten frames across the whole window, as an open microphone delivers.
+      for (let elapsed = 0; elapsed < 1_000; elapsed += 100) {
+        await h.audio();
+        await vi.advanceTimersByTimeAsync(100);
+      }
+      await vi.advanceTimersByTimeAsync(50);
+
+      await expect(h.session.waitForEnd()).resolves.toEqual({ reason: "silence_timeout" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resets the silence deadline when the caller actually speaks", async () => {
     vi.useFakeTimers();
     try {
       const configured = snapshot();
@@ -292,11 +492,27 @@ describe("RuntimeSession", () => {
       const h = harness(configured);
       await h.session.start();
       await vi.advanceTimersByTimeAsync(900);
-      await h.audio();
+      await h.speech();
       await vi.advanceTimersByTimeAsync(200);
       expect(h.realtime.close).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(800);
+      await vi.advanceTimersByTimeAsync(900);
       await expect(h.session.waitForEnd()).resolves.toEqual({ reason: "silence_timeout" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resets the silence deadline on a final transcript", async () => {
+    vi.useFakeTimers();
+    try {
+      const configured = snapshot();
+      configured.advanced.silenceTimeoutSeconds = 1;
+      const h = harness(configured);
+      await h.session.start();
+      await vi.advanceTimersByTimeAsync(900);
+      await h.transcript({ text: "still here", isFinal: true });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(h.realtime.close).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }

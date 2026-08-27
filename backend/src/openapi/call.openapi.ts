@@ -45,10 +45,10 @@ const webSessionResponses = {
   "401": errorResponse("Authentication missing or invalid"),
   "403": errorResponse("call:write permission missing or the API-key Assistant allowlist denies this Call"),
   "404": errorResponse("Call not found in the authenticated organization"),
-  "409": errorResponse("Call is not a web Call, already ended, lacks an exact admitted published runtime, or room provisioning is currently owned by another request"),
+  "409": errorResponse("Call is not a web Call, already ended, lacks an exact admitted published runtime, or its durable dispatcher runtime is not ready yet"),
   "422": errorResponse("Malformed Call id"),
   "429": rateLimitResponse,
-  "503": errorResponse("Realtime transport is unavailable or room provisioning failed and may be retried"),
+  "503": errorResponse("Realtime participant credential issuance is unavailable and may be retried"),
 };
 
 const createResponses = {
@@ -161,7 +161,7 @@ export const CALL_PATHS: Record<string, any> = {
     post: {
       tags: ["Calls"],
       summary: "Admit the caller into an existing web Call room",
-      description: "Creates or idempotently recovers the durable realtime room bound to this organization-owned web Call, then returns a short-lived participant token. The endpoint never accepts organization, Assistant, version, room, participant identity, or provider input: all execution identity comes from the authenticated principal and the Call's immutable admission resolution.",
+      description: "Returns a short-lived participant token only after the durable Call dispatcher has made this organization-owned web runtime ready. This endpoint never provisions execution and never accepts organization, Assistant, version, room, participant identity, or provider input: all execution identity comes from the authenticated principal and the Call's immutable admission resolution.",
       security: apiKeySecurity,
       parameters: [{ $ref: "#/components/parameters/ResourceId" }],
       responses: webSessionResponses,

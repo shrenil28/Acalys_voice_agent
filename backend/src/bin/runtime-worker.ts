@@ -1,0 +1,150 @@
+import "reflect-metadata";
+import { fileURLToPath } from "node:url";
+import { Logger, type INestApplicationContext } from "@nestjs/common";
+import { NestFactory } from "@nestjs/core";
+import { AutoSubscribe, ServerOptions, cli, defineAgent, type JobContext } from "@livekit/agents";
+import { z } from "zod";
+import { runtimeWorkerEnv } from "../config/env.js";
+import { DeepgramTranscriberAdapter } from "../modules/runtime/adapters/deepgram-transcriber-adapter.js";
+import { LiveKitRealtimeAdapter } from "../modules/runtime/adapters/livekit-realtime-adapter.js";
+import { OpenAIModelAdapter } from "../modules/runtime/adapters/openai-model-adapter.js";
+import { ProviderVoiceAdapter, type ExecutableVoiceProvider } from "../modules/runtime/adapters/provider-voice-adapter.js";
+import { RuntimeExecutionService } from "../modules/runtime/runtime-execution.service.js";
+import { RuntimeSession, type RuntimeSessionEnd } from "../modules/runtime/runtime-session.js";
+import { RuntimeWorkerModule } from "../runtime-worker.module.js";
+
+const JobMetadataSchema = z.object({
+  sessionId: z.string().regex(/^rts_[0-9a-hjkmnp-tv-z]{26}$/),
+}).strict();
+
+function parseJobMetadata(raw: string): z.infer<typeof JobMetadataSchema> {
+  let decoded: unknown;
+  try { decoded = JSON.parse(raw); } catch { throw new Error("Runtime job metadata is not valid JSON."); }
+  return JobMetadataSchema.parse(decoded);
+}
+
+let workerContext: Promise<INestApplicationContext> | null = null;
+
+/**
+ * One application context per worker PROCESS, not per job.
+ *
+ * Each context opens its own PostgreSQL pool of up to 20 connections. Building one per call
+ * meant N concurrent conversations held 20N connections, so a handful of simultaneous calls
+ * could exhaust `max_connections` and take the control plane down with them. LiveKit runs many
+ * jobs in one process, so this is created once and shared, and lives until the process exits.
+ */
+function applicationContext(): Promise<INestApplicationContext> {
+  workerContext ??= NestFactory.createApplicationContext(RuntimeWorkerModule, {
+    logger: ["error", "warn", "log"],
+  }).catch((error: unknown) => {
+    // A failed bootstrap must not poison every later job on this worker.
+    workerContext = null;
+    throw error;
+  });
+  return workerContext;
+}
+
+async function execute(ctx: JobContext): Promise<void> {
+  const config = runtimeWorkerEnv();
+  const metadata = parseJobMetadata(ctx.job.metadata);
+  const application = await applicationContext();
+  const executions = application.get(RuntimeExecutionService);
+  // Not wrapped to close the context on failure: it is shared with every other job on this
+  // worker, so one rejected claim must not tear down the calls running beside it.
+  const claim = await executions.claim(metadata.sessionId, ctx.workerId, ctx.job.id);
+  const authority = {
+    sessionId: metadata.sessionId,
+    attempt: claim.attempt,
+    workerId: ctx.workerId,
+    jobId: ctx.job.id,
+    leaseToken: claim.leaseToken,
+  };
+  let runtime: RuntimeSession | null = null;
+  let heartbeat: NodeJS.Timeout | null = null;
+  let shutdownRequested = false;
+
+  const stopHeartbeat = (): void => {
+    if (heartbeat) clearInterval(heartbeat);
+    heartbeat = null;
+  };
+  const shutdown = async (): Promise<void> => {
+    if (shutdownRequested) return;
+    shutdownRequested = true;
+    stopHeartbeat();
+    await runtime?.stop().catch(() => undefined);
+  };
+  ctx.addShutdownCallback(shutdown);
+
+  heartbeat = setInterval(() => {
+    void executions.heartbeat(authority).then(async (result) => {
+      if (result.outcome === "terminal") {
+        stopHeartbeat();
+        await runtime?.stop();
+      }
+    }).catch(async () => {
+      stopHeartbeat();
+      await runtime?.stop().catch(() => undefined);
+      ctx.shutdown("runtime execution authority lost");
+    });
+  }, config.RUNTIME_EXECUTION_HEARTBEAT_SECONDS * 1_000);
+  heartbeat.unref?.();
+
+  let outcome: RuntimeSessionEnd = { reason: "failed", error: new Error("Runtime worker exited before session completion.") };
+  try {
+    await ctx.connect(undefined, AutoSubscribe.AUDIO_ONLY);
+    const caller = await waitForCaller(ctx, config.RUNTIME_PARTICIPANT_WAIT_SECONDS * 1_000);
+    const voiceProvider = claim.admission.snapshot.voice.provider as ExecutableVoiceProvider;
+    runtime = new RuntimeSession(claim.admission, {
+      realtime: new LiveKitRealtimeAdapter(ctx, caller),
+      transcriber: new DeepgramTranscriberAdapter(config.DEEPGRAM_API_KEY),
+      model: new OpenAIModelAdapter(config.OPENAI_API_KEY),
+      voice: new ProviderVoiceAdapter(voiceProvider, {
+        deepgramApiKey: config.DEEPGRAM_API_KEY,
+        openaiApiKey: config.OPENAI_API_KEY,
+        managedVoiceModel: config.ACALYS_MANAGED_VOICE_MODEL,
+      }),
+    });
+    await runtime.start();
+    outcome = await runtime.waitForEnd();
+  } catch (error) {
+    outcome = { reason: "failed", error: error instanceof Error ? error : new Error("Runtime worker execution failed.") };
+  } finally {
+    stopHeartbeat();
+    try {
+      await executions.finish(authority, outcome);
+    } catch (error) {
+      Logger.error("Runtime terminal state could not be committed.", error instanceof Error ? error.stack : undefined, "RuntimeWorker");
+    }
+    // The application context is deliberately NOT closed here: it belongs to the process and
+    // is shared by every concurrent job.
+  }
+}
+
+async function waitForCaller(ctx: JobContext, timeoutMs: number): Promise<Awaited<ReturnType<JobContext["waitForParticipant"]>>> {
+  let timer: NodeJS.Timeout | null = null;
+  try {
+    return await Promise.race([
+      ctx.waitForParticipant(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("No caller joined the runtime before the admission deadline.")), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export default defineAgent({ entry: execute });
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const config = runtimeWorkerEnv();
+  cli.runApp(new ServerOptions({
+    agent: fileURLToPath(import.meta.url),
+    agentName: config.RUNTIME_AGENT_NAME,
+    wsURL: config.LIVEKIT_URL,
+    apiKey: config.LIVEKIT_API_KEY,
+    apiSecret: config.LIVEKIT_API_SECRET,
+    production: config.NODE_ENV === "production",
+  }));
+}

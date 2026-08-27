@@ -1,8 +1,9 @@
 import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import type {
-  ModelAdapter, RealtimeAdapter, RealtimeSession, RuntimeConversationMessage, RuntimeTranscript,
-  TranscriberAdapter, TranscriberSession, VoiceAdapter,
+  ModelAdapter, RealtimeAdapter, RealtimeSession, RuntimeConversationMessage, RuntimeModelResponse,
+  RuntimeTranscript, TranscriberAdapter, TranscriberSession, VoiceAdapter,
 } from "./runtime-adapters.js";
+import { buildRuntimeToolSet, type RuntimeToolSet } from "./runtime-tools.js";
 
 export type AdmittedAssistantRuntime = {
   callId: string;
@@ -12,16 +13,23 @@ export type AdmittedAssistantRuntime = {
 };
 
 export type RuntimeSessionEnd = {
-  reason: "participant_left" | "stopped" | "failed" | "max_duration" | "silence_timeout";
+  reason: "participant_left" | "stopped" | "failed" | "max_duration" | "silence_timeout" | "assistant_ended";
   error?: Error;
 };
 
 type SessionState = "new" | "starting" | "running" | "stopping" | "stopped";
 const MAX_MODEL_RESPONSE_CHARACTERS = 250_000;
+/**
+ * How many model round trips one caller turn may take.
+ *
+ * A model that answers every tool result with another tool call would otherwise hold the turn
+ * open forever, burning provider spend while the caller hears nothing.
+ */
+const MAX_TOOL_ITERATIONS = 8;
 const MAX_AUDIO_FRAME_BYTES = 1_048_576;
 
 function isAbort(error: unknown): boolean {
-  return error instanceof DOMException && error.name === "AbortError";
+  return error instanceof Error && error.name === "AbortError";
 }
 
 /**
@@ -45,12 +53,15 @@ export class RuntimeSession {
   private silenceTimer: NodeJS.Timeout | null = null;
   private readonly endPromise: Promise<RuntimeSessionEnd>;
   private resolveEnd!: (result: RuntimeSessionEnd) => void;
+  private readonly tools: RuntimeToolSet;
 
   constructor(
     private readonly admission: AdmittedAssistantRuntime,
     private readonly adapters: { realtime: RealtimeAdapter; transcriber: TranscriberAdapter; model: ModelAdapter; voice: VoiceAdapter },
   ) {
     this.endPromise = new Promise((resolve) => { this.resolveEnd = resolve; });
+    // Built once from the admitted version, so the advertised set cannot drift mid-call.
+    this.tools = buildRuntimeToolSet(admission.snapshot);
   }
 
   history(): readonly RuntimeConversationMessage[] {
@@ -90,7 +101,10 @@ export class RuntimeSession {
     this.realtime!.onParticipantAudio((frame) => this.forwardAudio(frame));
     this.realtime!.onParticipantSpeechStart(() => this.handleSpeechStart());
     this.realtime!.onParticipantLeft(() => this.finish("participant_left"));
+    this.realtime!.onError((error) => this.handleAdapterFailure(error));
     this.transcriber!.onTranscript((transcript) => this.acceptTranscript(transcript));
+    this.transcriber!.onSpeechStart(() => this.handleSpeechStart());
+    this.transcriber!.onError((error) => this.handleAdapterFailure(error));
     this.armMaxDuration();
     this.armSilenceTimeout();
 
@@ -112,6 +126,11 @@ export class RuntimeSession {
 
   async stop(): Promise<void> { await this.finish("stopped"); }
 
+  private async handleAdapterFailure(error: Error): Promise<void> {
+    if (this.state !== "running") return;
+    await this.finish("failed", error);
+  }
+
   private async handleSpeechStart(): Promise<void> {
     if (this.state !== "running") return;
     await this.interrupt();
@@ -120,7 +139,11 @@ export class RuntimeSession {
 
   private async forwardAudio(frame: Parameters<TranscriberSession["send"]>[0]): Promise<void> {
     if (this.state !== "running" || !this.transcriber) return;
-    this.armSilenceTimeout();
+    // Deliberately does NOT touch the silence deadline. A live WebRTC microphone publishes
+    // frames continuously -- silence included -- so resetting here reset it every few
+    // milliseconds for the whole call, and `silenceTimeoutSeconds` could never fire in the
+    // one case it exists for: a caller who stops talking but leaves the tab open. Silence is
+    // the absence of SPEECH, which is what the VAD and transcript signals report.
     try {
       await this.transcriber.send(frame);
     } catch (error) {
@@ -132,6 +155,10 @@ export class RuntimeSession {
 
   private async acceptTranscript(transcript: RuntimeTranscript): Promise<void> {
     if (this.state !== "running" || !transcript.text.trim()) return;
+    // Any transcript with words in it means the caller is speaking, so it holds the silence
+    // deadline open -- interim ones included, since a long utterance can outlast the window
+    // before it is finalized.
+    this.armSilenceTimeout();
     // Partial transcripts are a provider-independent barge-in signal, but only final
     // transcripts enter history and own a conversational turn.
     await this.interrupt();
@@ -152,36 +179,101 @@ export class RuntimeSession {
     return this.inputTail;
   }
 
+  /**
+   * One caller turn: model, then any tools it asked for, then speech.
+   *
+   * The loop exists because a tool result is not an answer -- the model has to see it and
+   * decide what to say. It is bounded, and every iteration re-checks abort so a barge-in
+   * mid-tool stops the turn instead of speaking a reply to something the caller abandoned.
+   */
   private async generateAndSpeak(): Promise<void> {
     if (this.state !== "running") return;
     const { model } = this.admission.snapshot;
     const controller = await this.beginResponse();
-    let text: string;
     try {
-      text = await this.adapters.model.generate({
-        systemPrompt: model.systemPrompt,
-        messages: this.history(),
-        model: model.model,
-        temperature: model.temperature,
-        ...(model.maxTokens === undefined ? {} : { maxTokens: model.maxTokens }),
-      }, controller.signal);
-    } catch (error) {
-      if (controller.signal.aborted) return;
-      throw error;
+      await this.runTurn(controller);
+    } finally {
+      // The turn owns this controller from first model call to last spoken word, so it is
+      // released here rather than by whichever `respond` happened to run last.
+      if (this.response === controller) {
+        this.response = null;
+        if (this.state === "running") this.armSilenceTimeout();
+      }
     }
-    // An adapter may resolve after abort. Never allow that stale result into TTS or history.
-    if (controller.signal.aborted || this.state !== "running") return;
-    if (!text.trim()) throw new Error("Model returned an empty response for an executable turn.");
-    if (text.length > MAX_MODEL_RESPONSE_CHARACTERS) {
-      throw new Error("Model response exceeds the runtime safety limit.");
+  }
+
+  private async runTurn(controller: AbortController): Promise<void> {
+    const { model } = this.admission.snapshot;
+
+    for (let iteration = 0; iteration < MAX_TOOL_ITERATIONS; iteration += 1) {
+      let response: RuntimeModelResponse;
+      try {
+        response = await this.adapters.model.generate({
+          systemPrompt: model.systemPrompt,
+          messages: this.history(),
+          model: model.model,
+          temperature: model.temperature,
+          ...(model.maxTokens === undefined ? {} : { maxTokens: model.maxTokens }),
+          ...(this.tools.definitions.length ? { tools: this.tools.definitions } : {}),
+        }, controller.signal);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        throw error;
+      }
+      // An adapter may resolve after abort. Never allow that stale result into TTS or history.
+      if (controller.signal.aborted || this.state !== "running") return;
+
+      const text = response.text.trim();
+      if (text.length > MAX_MODEL_RESPONSE_CHARACTERS) {
+        throw new Error("Model response exceeds the runtime safety limit.");
+      }
+
+      if (response.toolCalls.length === 0) {
+        if (!text) throw new Error("Model returned an empty response for an executable turn.");
+        await this.respond(text, true, controller);
+        return;
+      }
+
+      // Recorded before the tools run, so a failure part-way through still leaves the model
+      // able to see what it had asked for.
+      this.messages.push({ role: "assistant", content: text, toolCalls: response.toolCalls });
+
+      let endsCall = false;
+      for (const call of response.toolCalls) {
+        const outcome = await this.tools.execute(call);
+        if (controller.signal.aborted || this.state !== "running") return;
+        this.messages.push({
+          role: "tool",
+          toolCallId: call.callId,
+          content: outcome.output,
+          ...(outcome.isError ? { isError: true } : {}),
+        });
+        endsCall = endsCall || outcome.endsCall === true;
+      }
+
+      // Whatever the model said alongside the calls is spoken now -- a farewell before an
+      // endCall, or a holding line before a lookup. `record` is false because the assistant
+      // turn is already in history above, carrying its tool calls with it.
+      if (text) await this.respond(text, false, controller);
+      if (controller.signal.aborted || this.state !== "running") return;
+      if (endsCall) {
+        await this.finish("assistant_ended");
+        return;
+      }
     }
-    await this.respond(text, true, controller);
+
+    throw new Error("Model exceeded the runtime tool-call limit for a single turn.");
   }
 
   private async respond(text: string, record: boolean, existing?: AbortController): Promise<void> {
     const normalized = text.trim();
     if (!normalized || this.state !== "running") return;
+    // A caller-supplied controller belongs to a turn that is still in progress. Clearing it
+    // here would leave `this.response` empty while the turn continues, and barge-in reads
+    // exactly that field -- so an interrupted caller would be talked over by the rest of the
+    // turn. Only a controller this method created is cleared by this method.
     const controller = existing ?? await this.beginResponse();
+    const owned = existing === undefined;
     const { voice } = this.admission.snapshot;
     let audioFrames = 0;
     try {
@@ -216,7 +308,7 @@ export class RuntimeSession {
       // The controller, not an SDK error class, is authoritative for local interruption intent.
       if (!controller.signal.aborted) throw error;
     } finally {
-      if (this.response === controller) {
+      if (owned && this.response === controller) {
         this.response = null;
         if (this.state === "running") this.armSilenceTimeout();
       }

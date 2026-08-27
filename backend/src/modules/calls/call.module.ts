@@ -12,6 +12,9 @@ import { CALL_TRANSPORT_PROVIDER, type CallTransportProvider } from "./call-tran
 import { CallQueryService } from "./call-query.service.js";
 import { CallService } from "./call.service.js";
 import { RuntimeModule } from "../runtime/runtime.module.js";
+import { env } from "../../config/env.js";
+import { RuntimeProvisioningService } from "../runtime/runtime-provisioning.service.js";
+import { LiveKitWebCallTransportProvider } from "../runtime/livekit-web-call-transport.provider.js";
 
 @Module({
   imports: [AssistantModule, AuthModule, ApiKeyModule, RuntimeModule],
@@ -26,7 +29,13 @@ import { RuntimeModule } from "../runtime/runtime.module.js";
     CallQueryService,
     CallDispatcherService,
     CallFilterOptionHydrationService,
-    { provide: CALL_TRANSPORT_PROVIDER, useFactory: () => new StubCallTransportProvider() },
+    {
+      provide: CALL_TRANSPORT_PROVIDER,
+      inject: [RuntimeProvisioningService],
+      useFactory: (runtime: RuntimeProvisioningService) => env().RUNTIME_REALTIME_PROVIDER === "livekit"
+        ? new LiveKitWebCallTransportProvider(runtime)
+        : new StubCallTransportProvider(),
+    },
     {
       provide: CallDispatchOrchestratorService,
       inject: [CallDispatcherService, CALL_TRANSPORT_PROVIDER],

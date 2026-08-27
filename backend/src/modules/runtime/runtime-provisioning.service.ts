@@ -1,0 +1,267 @@
+import { Inject, Injectable } from "@nestjs/common";
+import { and, eq } from "drizzle-orm";
+import { runtimeSessionAdmissionKey, lockTextKeys } from "../../common/db/advisory-lock.js";
+import { databaseAuthorityNow } from "../../common/db/authority-time.js";
+import { Database } from "../../common/db/database.js";
+import { assistantVersions, callRuntimeResolutions, calls, runtimeSessions } from "../../common/db/schema.js";
+import { ApiError, Errors } from "../../common/errors/api-error.js";
+import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js";
+import { randomToken, sha256 } from "../../common/security/hashing.js";
+import { newId } from "../../common/security/ids.js";
+import { env } from "../../config/env.js";
+import { verifyAssistantVersionSnapshot } from "../assistants/assistant-version-integrity.js";
+import type { TransportDispatchInput, TransportStatusResult } from "../calls/call-transport-provider.js";
+import { assertExecutablePipeline } from "./runtime-pipeline-support.js";
+import { RUNTIME_ROOM_ADAPTER, type RuntimeRoomAdapter } from "./runtime-room-adapter.js";
+
+const PROVISION_LEASE_MS = 30_000;
+const MAX_PROVISION_ATTEMPTS = 100;
+
+type RuntimeSessionRow = typeof runtimeSessions.$inferSelect;
+type ProvisionPlan = { row: RuntimeSessionRow; leaseToken: string | null };
+
+/**
+ * Owns provider provisioning for one immutable web Call execution.
+ *
+ * Only the durable Call dispatcher invokes this service. HTTP admission never creates rooms or
+ * jobs, which prevents a participant-token request from racing the execution authority.
+ */
+@Injectable()
+export class RuntimeProvisioningService {
+  constructor(
+    private readonly database: Database,
+    @Inject(RUNTIME_ROOM_ADAPTER) private readonly rooms: RuntimeRoomAdapter,
+  ) {}
+
+  async provision(input: TransportDispatchInput): Promise<RuntimeSessionRow> {
+    const plan = await this.claim(input);
+    if (!plan.leaseToken) return plan.row;
+
+    const metadata = JSON.stringify({ sessionId: plan.row.id });
+    try {
+      await this.rooms.ensureRoom({ roomName: plan.row.providerRoomName, metadata });
+      const config = env();
+      const dispatch = await this.rooms.ensureAgentDispatch({
+        roomName: plan.row.providerRoomName,
+        agentName: config.RUNTIME_AGENT_NAME,
+        ...(config.RUNTIME_AGENT_DEPLOYMENT ? { deployment: config.RUNTIME_AGENT_DEPLOYMENT } : {}),
+        metadata,
+      });
+      const completed = await this.complete(plan.row, plan.leaseToken, dispatch.dispatchId);
+      if (completed.state === "ended") {
+        await this.rooms.deleteAgentDispatch(dispatch.dispatchId, completed.providerRoomName).catch(() => undefined);
+        await this.rooms.deleteRoom(completed.providerRoomName).catch(() => undefined);
+        throw Errors.conflict("CALL_ALREADY_ENDED", "The Call ended while its runtime was being provisioned.");
+      }
+      return completed;
+    } catch (error) {
+      await this.recordFailure(plan.row, plan.leaseToken, error);
+      throw error;
+    }
+  }
+
+  async status(
+    providerIdempotencyKey: string,
+    providerDispatchId: string | null,
+    options: { workerStartTimeoutMs?: number } = {},
+  ): Promise<TransportStatusResult> {
+    const workerStartTimeoutMs = options.workerStartTimeoutMs ?? env().RUNTIME_WORKER_START_TIMEOUT_SECONDS * 1_000;
+    if (!Number.isInteger(workerStartTimeoutMs) || workerStartTimeoutMs < 0 || workerStartTimeoutMs > 900_000) {
+      throw Errors.validation({ workerStartTimeoutMs: "Runtime worker start timeout must be 0-900000 milliseconds." });
+    }
+    let [row] = await this.database.db.select().from(runtimeSessions).where(providerDispatchId
+      ? and(eq(runtimeSessions.dispatchIdempotencyKey, providerIdempotencyKey), eq(runtimeSessions.id, providerDispatchId))
+      : eq(runtimeSessions.dispatchIdempotencyKey, providerIdempotencyKey)).limit(1);
+    if (!row) return { status: "not_found_definitive" };
+    if (row.state === "ready") row = await this.expireUnclaimedWorker(row, workerStartTimeoutMs);
+    if (row.state === "active") return { status: "in_progress" };
+    if (row.state === "ended") return { status: "completed", endedReason: row.endedReason ?? "runtime_ended" };
+    if (row.state === "failed") {
+      if (row.executionAttempt > 0 || row.providerAgentDispatchId) {
+        return { status: "completed", endedReason: `runtime_failed:${row.failureCode ?? "unknown"}`.slice(0, 128) };
+      }
+      return {
+        status: "failed",
+        retryable: true,
+        code: row.failureCode ?? "runtime_provision_failed",
+        message: row.failureMessage ?? "Runtime provisioning failed.",
+      };
+    }
+    return { status: "unknown" };
+  }
+
+  private async expireUnclaimedWorker(candidate: RuntimeSessionRow, timeoutMs: number): Promise<RuntimeSessionRow> {
+    if (!candidate.readyAt) return candidate;
+    const observedNow = await databaseAuthorityNow(this.database.db);
+    const observedDeadline = candidate.readyAt.getTime() + timeoutMs;
+    if (observedNow.getTime() < observedDeadline) return candidate;
+    return this.database.db.transaction(async (tx) => {
+      await lockTextKeys(tx, [runtimeSessionAdmissionKey(candidate.orgId, candidate.callId)]);
+      const [call] = await tx.select({ status: calls.status }).from(calls).where(and(
+        eq(calls.orgId, candidate.orgId), eq(calls.id, candidate.callId),
+      )).limit(1).for("update");
+      const [current] = await tx.select().from(runtimeSessions).where(eq(runtimeSessions.id, candidate.id)).limit(1).for("update");
+      if (!call || !current) throw Errors.notFound("runtime_session");
+      if (current.state !== "ready" || !current.readyAt || call.status === "ended") return current;
+      const now = await databaseAuthorityNow(tx);
+      const deadline = current.readyAt.getTime() + timeoutMs;
+      if (now.getTime() < deadline) return current;
+      const [failed] = await tx.update(runtimeSessions).set({
+        state: "failed",
+        failedAt: now,
+        failureCode: "runtime_worker_start_timeout",
+        failureMessage: "The media worker did not claim the runtime before its start deadline.",
+        updatedAt: now,
+      }).where(eq(runtimeSessions.id, current.id)).returning();
+      if (!failed) throw new Error("Runtime worker start timeout did not return a row.");
+      return failed;
+    });
+  }
+
+  async cleanup(providerIdempotencyKey: string, providerDispatchId: string | null): Promise<"cancelled" | "already_terminal" | "not_found"> {
+    const [row] = await this.database.db.select().from(runtimeSessions)
+      .where(eq(runtimeSessions.dispatchIdempotencyKey, providerIdempotencyKey)).limit(1);
+    if (!row || (providerDispatchId && providerDispatchId !== row.id)) return "not_found";
+    if (row.state !== "ended" && row.state !== "failed") {
+      throw Errors.conflict(
+        "RUNTIME_CANCEL_REQUIRES_TERMINAL_CALL",
+        "Runtime provider cleanup is allowed only after durable Call truth is terminal.",
+      );
+    }
+    if (row.providerAgentDispatchId) {
+      await this.rooms.deleteAgentDispatch(row.providerAgentDispatchId, row.providerRoomName);
+    }
+    await this.rooms.deleteRoom(row.providerRoomName);
+    return "already_terminal";
+  }
+
+  private async claim(input: TransportDispatchInput): Promise<ProvisionPlan> {
+    return this.database.db.transaction(async (tx) => {
+      await lockTextKeys(tx, [runtimeSessionAdmissionKey(input.orgId, input.callId)]);
+      const [call] = await tx.select().from(calls).where(and(eq(calls.orgId, input.orgId), eq(calls.id, input.callId))).limit(1).for("update");
+      if (!call) throw Errors.notFound("call");
+      if (call.type !== "webCall") throw Errors.conflict("CALL_NOT_WEB", "Only web Calls use the realtime runtime transport.");
+      if (call.status === "ended") throw Errors.conflict("CALL_ALREADY_ENDED", "An ended Call cannot be provisioned.");
+      if (!call.resolvedAssistantVersionId || call.resolvedAssistantVersionId !== input.runtime.assistantVersionId) {
+        throw Errors.conflict("CALL_RUNTIME_VERSION_CONFLICT", "Dispatch does not reference the Call's admitted Assistant version.");
+      }
+      if (input.providerIdempotencyKey !== `acalys-call-${call.id}`) {
+        throw Errors.conflict("RUNTIME_DISPATCH_KEY_CONFLICT", "Dispatch idempotency identity is not derived from the Call.");
+      }
+      const [resolution] = await tx.select().from(callRuntimeResolutions).where(and(
+        eq(callRuntimeResolutions.orgId, input.orgId),
+        eq(callRuntimeResolutions.callId, input.callId),
+      )).limit(1);
+      if (!resolution || resolution.assistantVersionId !== call.resolvedAssistantVersionId) {
+        throw Errors.conflict("CALL_RUNTIME_RESOLUTION_MISSING", "The exact durable runtime resolution is unavailable.");
+      }
+      const [version] = await tx.select().from(assistantVersions).where(and(
+        eq(assistantVersions.orgId, input.orgId),
+        eq(assistantVersions.assistantId, call.assistantId),
+        eq(assistantVersions.id, call.resolvedAssistantVersionId),
+      )).limit(1);
+      if (!version?.publishedAt) throw Errors.conflict("CALL_RUNTIME_VERSION_UNPUBLISHED", "The admitted Assistant version is not published.");
+      const snapshot = verifyAssistantVersionSnapshot(version);
+      assertExecutablePipeline(snapshot);
+
+      const now = await databaseAuthorityNow(tx);
+      let [session] = await tx.select().from(runtimeSessions).where(and(
+        eq(runtimeSessions.orgId, input.orgId), eq(runtimeSessions.callId, input.callId),
+      )).limit(1).for("update");
+      if (session?.assistantVersionId !== undefined && session.assistantVersionId !== call.resolvedAssistantVersionId) {
+        throw Errors.conflict("RUNTIME_SESSION_VERSION_CONFLICT", "Runtime session version identity differs from the admitted Call.");
+      }
+      if (session?.state === "ended") throw Errors.conflict("CALL_ALREADY_ENDED", "An ended runtime cannot be provisioned.");
+      if (session?.state === "ready" || session?.state === "active") return { row: session, leaseToken: null };
+      if (session?.state === "failed" && (session.executionAttempt > 0 || session.providerAgentDispatchId)) {
+        throw Errors.conflict("RUNTIME_EXECUTION_ALREADY_FAILED", "A failed execution cannot be reprovisioned as a new runtime.");
+      }
+      if (session?.state === "provisioning" && session.provisionLeaseExpiresAt && session.provisionLeaseExpiresAt > now) {
+        throw new ApiError(409, "RUNTIME_ROOM_PROVISIONING", "Runtime provisioning is already owned by another dispatcher.", {}, true);
+      }
+
+      const leaseToken = randomToken(32);
+      const leaseExpiresAt = new Date(now.getTime() + PROVISION_LEASE_MS);
+      if (!session) {
+        const id = newId("runtimeSession");
+        [session] = await tx.insert(runtimeSessions).values({
+          id,
+          orgId: input.orgId,
+          callId: input.callId,
+          assistantVersionId: call.resolvedAssistantVersionId,
+          provider: "livekit",
+          providerRoomName: id,
+          dispatchIdempotencyKey: input.providerIdempotencyKey,
+          state: "provisioning",
+          provisionAttempt: 1,
+          provisionLeaseTokenHash: sha256(leaseToken),
+          provisionLeaseExpiresAt: leaseExpiresAt,
+          createdAt: now,
+          updatedAt: now,
+        }).returning();
+      } else {
+        if (session.provisionAttempt >= MAX_PROVISION_ATTEMPTS) {
+          throw Errors.conflict("RUNTIME_PROVISION_ATTEMPTS_EXHAUSTED", "Runtime provisioning exhausted its attempt budget.");
+        }
+        [session] = await tx.update(runtimeSessions).set({
+          state: "provisioning",
+          provisionAttempt: session.provisionAttempt + 1,
+          provisionLeaseTokenHash: sha256(leaseToken),
+          provisionLeaseExpiresAt: leaseExpiresAt,
+          providerAgentDispatchId: null,
+          readyAt: null,
+          activeAt: null,
+          failedAt: null,
+          failureCode: null,
+          failureMessage: null,
+          updatedAt: now,
+        }).where(eq(runtimeSessions.id, session.id)).returning();
+      }
+      if (!session) throw new Error("Runtime provisioning claim did not return a row.");
+      return { row: session, leaseToken };
+    });
+  }
+
+  private async complete(plan: RuntimeSessionRow, leaseToken: string, agentDispatchId: string): Promise<RuntimeSessionRow> {
+    return this.database.db.transaction(async (tx) => {
+      await lockTextKeys(tx, [runtimeSessionAdmissionKey(plan.orgId, plan.callId)]);
+      const now = await databaseAuthorityNow(tx);
+      const [current] = await tx.select().from(runtimeSessions).where(eq(runtimeSessions.id, plan.id)).limit(1).for("update");
+      if (!current) throw Errors.notFound("runtime_session");
+      if (current.state === "ended" || current.state === "ready" || current.state === "active") return current;
+      if (current.state !== "provisioning" || current.provisionAttempt !== plan.provisionAttempt || current.provisionLeaseTokenHash !== sha256(leaseToken)) {
+        throw new ApiError(409, "RUNTIME_PROVISION_LEASE_STALE", "Runtime provisioning ownership changed.", {}, true);
+      }
+      const [ready] = await tx.update(runtimeSessions).set({
+        state: "ready",
+        providerAgentDispatchId: agentDispatchId,
+        provisionLeaseTokenHash: null,
+        provisionLeaseExpiresAt: null,
+        readyAt: now,
+        updatedAt: now,
+      }).where(eq(runtimeSessions.id, current.id)).returning();
+      if (!ready) throw new Error("Runtime readiness update did not return a row.");
+      return ready;
+    });
+  }
+
+  private async recordFailure(plan: RuntimeSessionRow, leaseToken: string, error: unknown): Promise<void> {
+    await this.database.db.transaction(async (tx) => {
+      await lockTextKeys(tx, [runtimeSessionAdmissionKey(plan.orgId, plan.callId)]);
+      const [current] = await tx.select().from(runtimeSessions).where(eq(runtimeSessions.id, plan.id)).limit(1).for("update");
+      if (!current || current.state !== "provisioning" || current.provisionAttempt !== plan.provisionAttempt) return;
+      if (current.provisionLeaseTokenHash !== sha256(leaseToken)) return;
+      const now = await databaseAuthorityNow(tx);
+      const code = error instanceof ApiError ? error.code : "runtime_provision_failed";
+      await tx.update(runtimeSessions).set({
+        state: "failed",
+        provisionLeaseTokenHash: null,
+        provisionLeaseExpiresAt: null,
+        failedAt: now,
+        failureCode: code.replace(/[^A-Za-z0-9._:-]+/g, "_").slice(0, 128) || "runtime_provision_failed",
+        failureMessage: sanitizeDiagnosticMessage(error, { fallback: "Runtime provisioning failed.", limit: 1000 }),
+        updatedAt: now,
+      }).where(eq(runtimeSessions.id, current.id));
+    });
+  }
+}

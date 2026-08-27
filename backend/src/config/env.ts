@@ -38,6 +38,15 @@ const EnvSchema = z.object({
   LIVEKIT_ROOM_EMPTY_TIMEOUT_SECONDS: z.coerce.number().int().min(60).max(3_600).default(300),
   LIVEKIT_ROOM_DEPARTURE_TIMEOUT_SECONDS: z.coerce.number().int().min(0).max(600).default(60),
   LIVEKIT_REQUEST_TIMEOUT_SECONDS: z.coerce.number().int().min(1).max(30).default(10),
+  RUNTIME_AGENT_NAME: z.string().trim().min(1).max(63).default("acalys-web-runtime"),
+  RUNTIME_AGENT_DEPLOYMENT: z.string().trim().max(63).default(""),
+  RUNTIME_EXECUTION_LEASE_SECONDS: z.coerce.number().int().min(15).max(300).default(45),
+  RUNTIME_EXECUTION_HEARTBEAT_SECONDS: z.coerce.number().int().min(2).max(60).default(10),
+  RUNTIME_PARTICIPANT_WAIT_SECONDS: z.coerce.number().int().min(15).max(900).default(120),
+  RUNTIME_WORKER_START_TIMEOUT_SECONDS: z.coerce.number().int().min(15).max(900).default(60),
+  DEEPGRAM_API_KEY: z.string().default(""),
+  OPENAI_API_KEY: z.string().default(""),
+  ACALYS_MANAGED_VOICE_MODEL: z.string().trim().min(1).max(160).default("aura-2-orion-en"),
   OUTBOX_PUBLISHER_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(8).default(0),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
@@ -81,6 +90,19 @@ const EnvSchema = z.object({
     if (value.LIVEKIT_API_SECRET.length < 16 || value.LIVEKIT_API_SECRET.length > 512) {
       ctx.addIssue({ code: "custom", path: ["LIVEKIT_API_SECRET"], message: "LIVEKIT_API_SECRET must be 16-512 characters when LiveKit is enabled." });
     }
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$/.test(value.RUNTIME_AGENT_NAME)) {
+      ctx.addIssue({ code: "custom", path: ["RUNTIME_AGENT_NAME"], message: "RUNTIME_AGENT_NAME must be a safe 1-63 character dispatch name." });
+    }
+    if (value.RUNTIME_AGENT_DEPLOYMENT && !/^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$/.test(value.RUNTIME_AGENT_DEPLOYMENT)) {
+      ctx.addIssue({ code: "custom", path: ["RUNTIME_AGENT_DEPLOYMENT"], message: "RUNTIME_AGENT_DEPLOYMENT must be empty or a safe 1-63 character deployment name." });
+    }
+    if (value.RUNTIME_EXECUTION_HEARTBEAT_SECONDS * 2 >= value.RUNTIME_EXECUTION_LEASE_SECONDS) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["RUNTIME_EXECUTION_HEARTBEAT_SECONDS"],
+        message: "Runtime execution heartbeat must be less than half of the execution lease.",
+      });
+    }
   }
   if (value.NODE_ENV !== "production") return;
   if (!value.SESSION_COOKIE_NAME.startsWith("__Host-")) {
@@ -115,6 +137,12 @@ const EnvSchema = z.object({
 
 export type AppEnv = z.infer<typeof EnvSchema>;
 
+export type RuntimeWorkerEnv = AppEnv & {
+  RUNTIME_REALTIME_PROVIDER: "livekit";
+  DEEPGRAM_API_KEY: string;
+  OPENAI_API_KEY: string;
+};
+
 let cached: AppEnv | undefined;
 
 export function env(): AppEnv {
@@ -134,4 +162,19 @@ export function env(): AppEnv {
 
   cached = parsed.data;
   return cached;
+}
+
+/**
+ * Validate deployment-only runtime secrets when the media worker starts, not when a
+ * control-plane-only API process boots. This keeps the two deployables independent while the
+ * worker still fails closed before accepting a single LiveKit job.
+ */
+export function runtimeWorkerEnv(): RuntimeWorkerEnv {
+  const config = env();
+  const issues: string[] = [];
+  if (config.RUNTIME_REALTIME_PROVIDER !== "livekit") issues.push("RUNTIME_REALTIME_PROVIDER must be livekit");
+  if (config.DEEPGRAM_API_KEY.trim().length < 16) issues.push("DEEPGRAM_API_KEY must be configured");
+  if (config.OPENAI_API_KEY.trim().length < 16) issues.push("OPENAI_API_KEY must be configured");
+  if (issues.length) throw new Error(`Invalid runtime worker configuration:\n${issues.join("\n")}`);
+  return config as RuntimeWorkerEnv;
 }

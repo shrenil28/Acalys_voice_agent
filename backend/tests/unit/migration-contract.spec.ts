@@ -26,6 +26,10 @@ const webRuntimeSessionsSql = await readFile(
   new URL("../../migrations/0034_web_runtime_sessions.sql", import.meta.url),
   "utf8",
 );
+const runtimeDispatchExecutionSql = await readFile(
+  new URL("../../migrations/0035_runtime_dispatch_execution.sql", import.meta.url),
+  "utf8",
+);
 const credentialFamilySql = await readFile(
   new URL("../../migrations/0031_credential_family_provider_kind.sql", import.meta.url),
   "utf8",
@@ -95,6 +99,28 @@ describe("web runtime session migration invariants", () => {
 
   it("never stores deployment credentials or participant tokens", () => {
     expect(webRuntimeSessionsSql).not.toMatch(/api_secret|api_key|participant_token|join_token/i);
+  });
+});
+
+describe("runtime dispatch execution migration invariants", () => {
+  it("binds the provider dispatch to the deterministic Call execution identity", () => {
+    expect(runtimeDispatchExecutionSql).toContain("dispatch_idempotency_key = 'acalys-call-' || call_id");
+    expect(runtimeDispatchExecutionSql).toContain("runtime_sessions_dispatch_idempotency_uidx");
+    expect(runtimeDispatchExecutionSql).toContain("runtime session provider agent dispatch identity is immutable");
+  });
+
+  it("fences worker ownership with hashed expiring leases and monotonic generations", () => {
+    expect(runtimeDispatchExecutionSql).toContain("execution_lease_token_hash text");
+    expect(runtimeDispatchExecutionSql).not.toMatch(/execution_lease_token\s+text/i);
+    expect(runtimeDispatchExecutionSql).toContain("runtime session execution attempt may advance only once");
+    expect(runtimeDispatchExecutionSql).toContain("runtime session live execution ownership is immutable");
+    expect(runtimeDispatchExecutionSql).toContain("OLD.execution_lease_expires_at <= clock_timestamp()");
+  });
+
+  it("clears both provisioning and execution authority when Call truth becomes terminal", () => {
+    expect(runtimeDispatchExecutionSql).toContain("execution_lease_token_hash = NULL");
+    expect(runtimeDispatchExecutionSql).toContain("execution_lease_expires_at = NULL");
+    expect(runtimeDispatchExecutionSql).toContain("end_runtime_session_with_call");
   });
 });
 

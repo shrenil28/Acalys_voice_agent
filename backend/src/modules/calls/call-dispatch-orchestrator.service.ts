@@ -144,6 +144,7 @@ export class CallDispatchOrchestratorService implements OnModuleDestroy {
       }
       if (status.status === "in_progress") {
         await this.dispatcher.acknowledgeDispatched(entry.orgId, entry.jobId, entry.leaseToken, entry.providerDispatchId ?? undefined);
+        await this.dispatcher.reportInProgress(entry.orgId, entry.jobId, entry.leaseToken);
         entry.confirmed = true;
         entry.consecutiveNotFoundDefinitive = 0;
         return;
@@ -182,6 +183,11 @@ export class CallDispatchOrchestratorService implements OnModuleDestroy {
 
   private async resolveConfirmed(entry: InFlightEntry, status: TransportStatusResult): Promise<void> {
     try {
+      if (status.status === "in_progress") {
+        await this.dispatcher.reportInProgress(entry.orgId, entry.jobId, entry.leaseToken);
+        entry.consecutiveNotFoundDefinitive = 0;
+        return;
+      }
       if (status.status === "completed") {
         await this.dispatcher.reportCompletion(entry.orgId, entry.jobId, entry.leaseToken, { endedReason: status.endedReason });
         this.inFlight.delete(entry.attemptId);

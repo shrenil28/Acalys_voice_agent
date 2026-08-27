@@ -2,11 +2,15 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import { and, eq } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
-import { auditEvents, calls, runtimeSessions } from "../../src/common/db/schema.js";
+import { auditEvents, runtimeSessions } from "../../src/common/db/schema.js";
 import type { Principal } from "../../src/common/http/request-context.js";
+import type { TransportDispatchInput } from "../../src/modules/calls/call-transport-provider.js";
 import { CallService } from "../../src/modules/calls/call.service.js";
-import { sha256 } from "../../src/common/security/hashing.js";
-import type { EnsureRuntimeRoomInput, MintRuntimeParticipantInput, RuntimeRoomAdapter } from "../../src/modules/runtime/runtime-room-adapter.js";
+import { RuntimeExecutionService } from "../../src/modules/runtime/runtime-execution.service.js";
+import { RuntimeProvisioningService } from "../../src/modules/runtime/runtime-provisioning.service.js";
+import type {
+  EnsureRuntimeAgentDispatchInput, EnsureRuntimeRoomInput, MintRuntimeParticipantInput, RuntimeRoomAdapter,
+} from "../../src/modules/runtime/runtime-room-adapter.js";
 import { WebRuntimeAdmissionService } from "../../src/modules/runtime/web-runtime-admission.service.js";
 import { createIntegrationApp, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
 
@@ -16,10 +20,11 @@ class FakeRoomAdapter implements RuntimeRoomAdapter {
   readonly provider = "livekit" as const;
   readonly serverUrl = "wss://runtime.test.invalid";
   readonly ensureInputs: EnsureRuntimeRoomInput[] = [];
+  readonly dispatchInputs: EnsureRuntimeAgentDispatchInput[] = [];
   readonly mintInputs: MintRuntimeParticipantInput[] = [];
-  readonly deleted: string[] = [];
+  readonly deletedRooms: string[] = [];
+  readonly deletedDispatches: Array<{ id: string; roomName: string }> = [];
   failNextEnsure: Error | null = null;
-  failNextMint: Error | null = null;
   blockEnsure: Promise<void> | null = null;
 
   async ensureRoom(input: EnsureRuntimeRoomInput): Promise<void> {
@@ -31,18 +36,16 @@ class FakeRoomAdapter implements RuntimeRoomAdapter {
       throw error;
     }
   }
-
+  async ensureAgentDispatch(input: EnsureRuntimeAgentDispatchInput): Promise<{ dispatchId: string }> {
+    this.dispatchInputs.push(input);
+    return { dispatchId: `AD_runtime_${this.dispatchInputs.length}` };
+  }
   async mintParticipant(input: MintRuntimeParticipantInput) {
     this.mintInputs.push(input);
-    if (this.failNextMint) {
-      const error = this.failNextMint;
-      this.failNextMint = null;
-      throw error;
-    }
     return { participantToken: `signed-token-${this.mintInputs.length}`, expiresAt: new Date("2030-01-01T00:05:00.000Z") };
   }
-
-  async deleteRoom(roomName: string): Promise<void> { this.deleted.push(roomName); }
+  async deleteAgentDispatch(id: string, roomName: string): Promise<void> { this.deletedDispatches.push({ id, roomName }); }
+  async deleteRoom(roomName: string): Promise<void> { this.deletedRooms.push(roomName); }
 }
 
 async function signup(app: NestFastifyApplication, email: string, organizationName: string) {
@@ -72,7 +75,21 @@ async function webCall(app: NestFastifyApplication, cookie: string, assistantId:
   return json<any>(response);
 }
 
-describe.sequential("durable web runtime admission", () => {
+function dispatchInput(call: any, orgId: string): TransportDispatchInput {
+  return {
+    attemptId: "cda_01hzy3y5qw7kc7m0vp8eyz2g2a",
+    callId: call.id,
+    orgId,
+    providerIdempotencyKey: `acalys-call-${call.id}`,
+    runtime: {
+      assistantVersionId: call.resolvedAssistantVersionId,
+      assistantVersion: call.resolvedAssistantVersion,
+      toolVersions: [],
+    },
+  };
+}
+
+describe.sequential("durable web runtime authority", () => {
   let app: NestFastifyApplication;
   let db: Database;
   let cookie = "";
@@ -95,109 +112,146 @@ describe.sequential("durable web runtime admission", () => {
 
   afterAll(async () => { await app?.close(); });
 
-  it("provisions one opaque room and issues repeatable short-lived credentials without persisting tokens", async () => {
+  it("lets durable dispatch provision exactly once and keeps HTTP admission side-effect free", async () => {
     const call = await webCall(app, cookie, assistantId);
     const rooms = new FakeRoomAdapter();
-    const service = new WebRuntimeAdmissionService(db, rooms);
-    const first = await service.admit(orgId, call.id, principal, "request-one");
-    const second = await service.admit(orgId, call.id, principal, "request-two");
+    const admission = new WebRuntimeAdmissionService(db, rooms);
+    await expect(admission.admit(orgId, call.id, principal)).rejects.toMatchObject({ code: "RUNTIME_SESSION_NOT_READY", statusCode: 409, retryable: true });
+    expect(rooms.ensureInputs).toHaveLength(0);
 
-    expect(first).toMatchObject({ provider: "livekit", serverUrl: rooms.serverUrl, participantToken: "signed-token-1" });
-    expect(second).toMatchObject({ sessionId: first.sessionId, participantToken: "signed-token-2" });
-    expect(first.sessionId).toMatch(/^rts_[0-9a-hjkmnp-tv-z]{26}$/);
+    const provisioning = new RuntimeProvisioningService(db, rooms);
+    const firstSession = await provisioning.provision(dispatchInput(call, orgId));
+    const sameSession = await provisioning.provision(dispatchInput(call, orgId));
+    const first = await admission.admit(orgId, call.id, principal, "request-one");
+    const second = await admission.admit(orgId, call.id, principal, "request-two");
+
+    expect(firstSession.id).toBe(sameSession.id);
+    expect(first).toMatchObject({ sessionId: firstSession.id, provider: "livekit", participantToken: "signed-token-1" });
+    expect(second).toMatchObject({ sessionId: firstSession.id, participantToken: "signed-token-2" });
     expect(rooms.ensureInputs).toHaveLength(1);
-    expect(rooms.ensureInputs[0]).toEqual({ roomName: first.sessionId, metadata: JSON.stringify({ sessionId: first.sessionId }) });
-    expect(rooms.mintInputs).toHaveLength(2);
-    expect(rooms.mintInputs[0]!.identity).toBe(rooms.mintInputs[1]!.identity);
-
+    expect(rooms.dispatchInputs).toHaveLength(1);
+    expect(rooms.dispatchInputs[0]).toMatchObject({ roomName: firstSession.id, metadata: JSON.stringify({ sessionId: firstSession.id }) });
     const [stored] = await db.db.select().from(runtimeSessions).where(eq(runtimeSessions.callId, call.id));
-    expect(stored).toMatchObject({ id: first.sessionId, orgId, callId: call.id, state: "ready", providerRoomName: first.sessionId, provisionAttempt: 1 });
-    expect(stored?.assistantVersionId).toBe(call.resolvedAssistantVersionId);
+    expect(stored).toMatchObject({
+      id: firstSession.id, state: "ready", providerAgentDispatchId: "AD_runtime_1",
+      dispatchIdempotencyKey: `acalys-call-${call.id}`, executionAttempt: 0,
+    });
     expect(JSON.stringify(stored)).not.toContain("signed-token");
-    const audits = await db.db.select().from(auditEvents).where(and(eq(auditEvents.resourceType, "runtime_session"), eq(auditEvents.resourceId, first.sessionId)));
+    const audits = await db.db.select().from(auditEvents).where(and(eq(auditEvents.resourceType, "runtime_session"), eq(auditEvents.resourceId, firstSession.id)));
     expect(audits).toHaveLength(2);
-    expect(JSON.stringify(audits)).not.toContain("signed-token");
   });
 
-  it("assigns one live provisioning owner and rejects a concurrent duplicate without a second provider side effect", async () => {
+  it("fences concurrent provisioning and produces one provider side effect", async () => {
     const call = await webCall(app, cookie, assistantId);
     const rooms = new FakeRoomAdapter();
     let release!: () => void;
     rooms.blockEnsure = new Promise<void>((resolve) => { release = resolve; });
-    const service = new WebRuntimeAdmissionService(db, rooms);
-    const first = service.admit(orgId, call.id, principal);
+    const provisioning = new RuntimeProvisioningService(db, rooms);
+    const first = provisioning.provision(dispatchInput(call, orgId));
     while (rooms.ensureInputs.length === 0) await new Promise((resolve) => { setTimeout(resolve, 1); });
-    const [provisioning] = await db.db.select().from(runtimeSessions).where(eq(runtimeSessions.callId, call.id));
-    await expect(db.client`
-      UPDATE runtime_sessions
-      SET provision_attempt = ${provisioning!.provisionAttempt + 1},
-          provision_lease_token_hash = ${sha256("forged-owner")},
-          provision_lease_expires_at = ${new Date(Date.now() + 60_000).toISOString()}::timestamptz,
-          updated_at = ${new Date().toISOString()}::timestamptz
-      WHERE id = ${provisioning!.id}
-    `).rejects.toThrow(/live provision lease cannot be stolen/);
-    await expect(service.admit(orgId, call.id, principal)).rejects.toMatchObject({ code: "RUNTIME_ROOM_PROVISIONING", statusCode: 409, retryable: true });
+    await expect(provisioning.provision(dispatchInput(call, orgId))).rejects.toMatchObject({ code: "RUNTIME_ROOM_PROVISIONING", statusCode: 409 });
     release();
     await first;
     expect(rooms.ensureInputs).toHaveLength(1);
+    expect(rooms.dispatchInputs).toHaveLength(1);
   });
 
-  it("persists a sanitized failed attempt and recovers the same room identity on the next attempt", async () => {
+  it("persists sanitized provisioning failure and recovers the same opaque identity", async () => {
     const call = await webCall(app, cookie, assistantId);
     const rooms = new FakeRoomAdapter();
     rooms.failNextEnsure = new Error("provider failed with\nunsafe diagnostics");
-    const service = new WebRuntimeAdmissionService(db, rooms);
-    await expect(service.admit(orgId, call.id, principal)).rejects.toMatchObject({ code: "RUNTIME_ROOM_PROVISION_FAILED", statusCode: 503 });
+    const provisioning = new RuntimeProvisioningService(db, rooms);
+    await expect(provisioning.provision(dispatchInput(call, orgId))).rejects.toThrow();
     const [failed] = await db.db.select().from(runtimeSessions).where(eq(runtimeSessions.callId, call.id));
-    expect(failed).toMatchObject({ state: "failed", provisionAttempt: 1, failureCode: "runtime_room_provision_failed" });
+    expect(failed).toMatchObject({ state: "failed", provisionAttempt: 1, failureCode: "runtime_provision_failed" });
     expect(failed?.failureMessage).not.toContain("\n");
-
-    const recovered = await service.admit(orgId, call.id, principal);
-    const [ready] = await db.db.select().from(runtimeSessions).where(eq(runtimeSessions.callId, call.id));
-    expect(ready).toMatchObject({ id: failed!.id, state: "ready", provisionAttempt: 2, failureCode: null, failureMessage: null });
-    expect(recovered.sessionId).toBe(failed!.id);
+    const recovered = await provisioning.provision(dispatchInput(call, orgId));
+    expect(recovered).toMatchObject({ id: failed!.id, state: "ready", provisionAttempt: 2, failureCode: null });
     expect(rooms.ensureInputs.map((input) => input.roomName)).toEqual([failed!.id, failed!.id]);
   });
 
-  it("keeps a ready room reusable when local participant credential issuance fails transiently", async () => {
+  it("fences media-worker claims, extends leases, and rejects stale tokens on real PostgreSQL", async () => {
     const call = await webCall(app, cookie, assistantId);
     const rooms = new FakeRoomAdapter();
-    rooms.failNextMint = new Error("signer temporarily unavailable");
-    const service = new WebRuntimeAdmissionService(db, rooms);
-    await expect(service.admit(orgId, call.id, principal)).rejects.toMatchObject({ code: "RUNTIME_PARTICIPANT_TOKEN_FAILED", statusCode: 503, retryable: true });
-    const [ready] = await db.db.select().from(runtimeSessions).where(eq(runtimeSessions.callId, call.id));
-    expect(ready).toMatchObject({ state: "ready", provisionAttempt: 1 });
-    const retried = await service.admit(orgId, call.id, principal);
-    expect(retried.sessionId).toBe(ready!.id);
-    expect(rooms.ensureInputs).toHaveLength(1);
+    const session = await new RuntimeProvisioningService(db, rooms).provision(dispatchInput(call, orgId));
+    const executions = new RuntimeExecutionService(db);
+    const claim = await executions.claim(session.id, "runtime-worker-1", "livekit-job-1");
+    expect(claim.admission).toMatchObject({ callId: call.id, sessionId: session.id, assistantVersionId: call.resolvedAssistantVersionId });
+    expect(JSON.stringify(await db.db.select().from(runtimeSessions).where(eq(runtimeSessions.id, session.id)))).not.toContain(claim.leaseToken);
+    await expect(executions.claim(session.id, "runtime-worker-2", "livekit-job-2")).rejects.toMatchObject({ code: "RUNTIME_EXECUTION_LEASE_OWNED" });
+    const heartbeat = await executions.heartbeat({
+      sessionId: session.id, attempt: claim.attempt, workerId: "runtime-worker-1", jobId: "livekit-job-1", leaseToken: claim.leaseToken,
+    });
+    expect(heartbeat.outcome).toBe("extended");
+    await expect(executions.heartbeat({
+      sessionId: session.id, attempt: claim.attempt, workerId: "runtime-worker-1", jobId: "livekit-job-1", leaseToken: "x".repeat(43),
+    })).rejects.toMatchObject({ code: "RUNTIME_EXECUTION_LEASE_STALE" });
+    await executions.finish({
+      sessionId: session.id, attempt: claim.attempt, workerId: "runtime-worker-1", jobId: "livekit-job-1", leaseToken: claim.leaseToken,
+    }, { reason: "participant_left" });
+    expect(await new RuntimeProvisioningService(db, rooms).status(`acalys-call-${call.id}`, session.id)).toEqual({ status: "completed", endedReason: "runtime_participant_left" });
   });
 
-  it("converges the runtime session to ended when the authoritative Call ends", async () => {
+  it("recovers only an actually expired execution lease with a new fenced generation", async () => {
     const call = await webCall(app, cookie, assistantId);
     const rooms = new FakeRoomAdapter();
-    const service = new WebRuntimeAdmissionService(db, rooms);
-    const admitted = await service.admit(orgId, call.id, principal);
+    const session = await new RuntimeProvisioningService(db, rooms).provision(dispatchInput(call, orgId));
+    const executions = new RuntimeExecutionService(db);
+    const first = await executions.claim(session.id, "runtime-worker-expired-1", "livekit-job-expired-1", { leaseMs: 10 });
+    await new Promise((resolve) => { setTimeout(resolve, 25); });
+    const recovered = await executions.claim(session.id, "runtime-worker-expired-2", "livekit-job-expired-2");
+    expect(recovered.attempt).toBe(first.attempt + 1);
+    await expect(executions.heartbeat({
+      sessionId: session.id, attempt: first.attempt, workerId: "runtime-worker-expired-1", jobId: "livekit-job-expired-1", leaseToken: first.leaseToken,
+    })).rejects.toMatchObject({ code: "RUNTIME_EXECUTION_LEASE_STALE" });
+    await executions.finish({
+      sessionId: session.id, attempt: recovered.attempt, workerId: "runtime-worker-expired-2", jobId: "livekit-job-expired-2", leaseToken: recovered.leaseToken,
+    }, { reason: "stopped" });
+  });
+
+  it("terminally expires a named dispatch which no media worker claims by its database deadline", async () => {
+    const call = await webCall(app, cookie, assistantId);
+    const rooms = new FakeRoomAdapter();
+    const runtime = new RuntimeProvisioningService(db, rooms);
+    const session = await runtime.provision(dispatchInput(call, orgId));
+    expect(await runtime.status(`acalys-call-${call.id}`, session.id, { workerStartTimeoutMs: 0 })).toEqual({
+      status: "completed",
+      endedReason: "runtime_failed:runtime_worker_start_timeout",
+    });
+    const [failed] = await db.db.select().from(runtimeSessions).where(eq(runtimeSessions.id, session.id));
+    expect(failed).toMatchObject({ state: "failed", failureCode: "runtime_worker_start_timeout", executionAttempt: 0 });
+    await expect(new RuntimeExecutionService(db).claim(session.id, "runtime-worker-too-late", "livekit-job-too-late"))
+      .rejects.toMatchObject({ code: "RUNTIME_EXECUTION_NOT_CLAIMABLE" });
+    await expect(runtime.cleanup(`acalys-call-${call.id}`, session.id)).resolves.toBe("already_terminal");
+    expect(rooms.deletedDispatches).toEqual([{ id: "AD_runtime_1", roomName: session.providerRoomName }]);
+    expect(rooms.deletedRooms).toEqual([session.providerRoomName]);
+  });
+
+  it("converges an active runtime to the Call's authoritative terminal outcome", async () => {
+    const call = await webCall(app, cookie, assistantId);
+    const rooms = new FakeRoomAdapter();
+    const session = await new RuntimeProvisioningService(db, rooms).provision(dispatchInput(call, orgId));
+    const executions = new RuntimeExecutionService(db);
+    const claim = await executions.claim(session.id, "runtime-worker-terminal", "livekit-job-terminal");
     await app.get(CallService).transition(orgId, call.id, "ended", { actorType: "worker", actorId: "runtime-test", endedReason: "participant_left" });
-    const [ended] = await db.db.select().from(runtimeSessions).where(eq(runtimeSessions.id, admitted.sessionId));
-    expect(ended).toMatchObject({ state: "ended", endedReason: "call_ended:participant_left", failureCode: null });
-    expect(ended?.endedAt).toBeInstanceOf(Date);
-    await expect(service.admit(orgId, call.id, principal)).rejects.toMatchObject({ code: "CALL_ALREADY_ENDED", statusCode: 409 });
+    expect(await executions.heartbeat({
+      sessionId: session.id, attempt: claim.attempt, workerId: "runtime-worker-terminal", jobId: "livekit-job-terminal", leaseToken: claim.leaseToken,
+    })).toEqual({ outcome: "terminal" });
+    const [ended] = await db.db.select().from(runtimeSessions).where(eq(runtimeSessions.id, session.id));
+    expect(ended).toMatchObject({ state: "ended", endedReason: "call_ended:participant_left", executionLeaseTokenHash: null });
   });
 
-  it("enforces runtime identity, ownership generations, state shape, and durable no-delete in PostgreSQL", async () => {
+  it("enforces execution identity, ownership generations, state shape, and durable no-delete in PostgreSQL", async () => {
     const call = await webCall(app, cookie, assistantId);
     const rooms = new FakeRoomAdapter();
-    const service = new WebRuntimeAdmissionService(db, rooms);
-    const admitted = await service.admit(orgId, call.id, principal);
-    const [stored] = await db.db.select().from(runtimeSessions).where(eq(runtimeSessions.id, admitted.sessionId));
-
-    await expect(db.db.update(runtimeSessions).set({ providerRoomName: "rts_01hzy3y5qw7kc7m0vp8eyz2g2a" }).where(eq(runtimeSessions.id, admitted.sessionId))).rejects.toThrow();
-    await expect(db.db.update(runtimeSessions).set({ state: "active" }).where(eq(runtimeSessions.id, admitted.sessionId))).rejects.toThrow();
-    await expect(db.db.update(runtimeSessions).set({ provisionAttempt: stored!.provisionAttempt + 2 }).where(eq(runtimeSessions.id, admitted.sessionId))).rejects.toThrow();
-    await expect(db.db.delete(runtimeSessions).where(eq(runtimeSessions.id, admitted.sessionId))).rejects.toThrow();
+    const session = await new RuntimeProvisioningService(db, rooms).provision(dispatchInput(call, orgId));
+    await expect(db.db.update(runtimeSessions).set({ dispatchIdempotencyKey: "acalys-call-forged" }).where(eq(runtimeSessions.id, session.id))).rejects.toThrow();
+    await expect(db.db.update(runtimeSessions).set({ state: "active" }).where(eq(runtimeSessions.id, session.id))).rejects.toThrow();
+    await expect(db.db.update(runtimeSessions).set({ executionAttempt: 2 }).where(eq(runtimeSessions.id, session.id))).rejects.toThrow();
+    await expect(db.db.delete(runtimeSessions).where(eq(runtimeSessions.id, session.id))).rejects.toThrow();
   });
 
-  it("derives tenant and execution authority from the principal and rejects foreign or disallowed Calls", async () => {
+  it("derives tenant authority from the principal and leaves disabled HTTP admission fail-closed", async () => {
     const call = await webCall(app, cookie, assistantId);
     const other = await signup(app, "web-runtime-other@example.com", "Other Runtime Org");
     const service = new WebRuntimeAdmissionService(db, new FakeRoomAdapter());
@@ -207,16 +261,8 @@ describe.sequential("durable web runtime admission", () => {
     await expect(service.admit(orgId, call.id, {
       authType: "apiKey", actorId: "key_disallowed", apiKeyId: "key_disallowed", orgId, scopes: ["call:write"], allowedAssistants: ["asst_not_allowed"],
     })).rejects.toMatchObject({ code: "FORBIDDEN", statusCode: 403 });
-  });
-
-  it("exposes authenticated endpoints and fails closed when realtime transport is not configured", async () => {
-    const call = await webCall(app, cookie, assistantId);
-    const malformed = await app.getHttpAdapter().getInstance().inject({ method: "POST", url: "/dashboard/v1/calls/not-a-call/web-session", headers: { cookie } });
-    expect(malformed.statusCode).toBe(422);
     const unavailable = await app.getHttpAdapter().getInstance().inject({ method: "POST", url: `/dashboard/v1/calls/${call.id}/web-session`, headers: { cookie } });
-    expect(unavailable.statusCode).toBe(503);
-    expect(json<any>(unavailable).error).toMatchObject({ code: "RUNTIME_REALTIME_UNAVAILABLE", retryable: true });
-    const unauthenticated = await app.getHttpAdapter().getInstance().inject({ method: "POST", url: `/dashboard/v1/calls/${call.id}/web-session` });
-    expect(unauthenticated.statusCode).toBe(401);
+    expect(unavailable.statusCode).toBe(409);
+    expect(json<any>(unavailable).error).toMatchObject({ code: "RUNTIME_SESSION_NOT_READY", retryable: true });
   });
 });

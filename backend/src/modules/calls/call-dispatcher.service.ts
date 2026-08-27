@@ -550,6 +550,43 @@ export class CallDispatcherService {
     });
   }
 
+  async reportInProgress(
+    orgId: string,
+    jobId: string,
+    leaseToken: string,
+  ): Promise<{ state: "in-progress" }> {
+    const preliminary = await this.database.db.select({ callId: callDispatchJobs.callId }).from(callDispatchJobs)
+      .where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, jobId))).limit(1);
+    if (!preliminary[0]) throw Errors.notFound("call_dispatch_job");
+
+    return this.database.db.transaction(async (tx) => {
+      const [call] = await tx.select().from(calls).where(and(
+        eq(calls.orgId, orgId), eq(calls.id, preliminary[0]!.callId),
+      )).limit(1).for("update");
+      if (!call) throw Errors.notFound("call");
+      const [job] = await tx.select().from(callDispatchJobs).where(and(
+        eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, jobId),
+      )).limit(1).for("update");
+      if (!job) throw Errors.notFound("call_dispatch_job");
+      const ownership = await this.lockOwnershipTx(tx, job, leaseToken);
+      if (job.state !== "dispatched" || ownership.attempt.state !== "dispatched") {
+        throw Errors.conflict("DISPATCH_NOT_ACKNOWLEDGED", "A Call cannot start before dispatch acknowledgement commits.");
+      }
+      if (call.status === "in-progress" || call.status === "forwarding") return { state: "in-progress" };
+      if (call.status === "ended") throw new ApiError(409, "DISPATCH_LEASE_STALE", "The Call ended before runtime start committed.");
+      if (call.status !== "queued" && call.status !== "ringing") {
+        throw Errors.conflict("CALL_RUNTIME_START_CONFLICT", "The Call is not in a state that accepts runtime start.");
+      }
+      await this.callService.transitionTx(tx, orgId, call.id, "in-progress", {
+        actorType: "worker",
+        actorId: ownership.attempt.workerId,
+        reason: "dispatch.runtime_started",
+        now: ownership.authorityNow,
+      });
+      return { state: "in-progress" };
+    });
+  }
+
   async recoverExpired(options: { now?: Date; limit?: number; faultAt?: ClaimFaultPoint } = {}): Promise<{ recovered: number; deadLettered: number }> {
     const requestedNow = options.now ?? new Date();
     if (!Number.isFinite(requestedNow.getTime())) throw Errors.validation({ now: "now must be a valid timestamp." });

@@ -9,9 +9,45 @@ export type RuntimeTranscript = {
   isFinal: boolean;
 };
 
+/** One tool invocation the model asked for. `arguments` is raw JSON as the model emitted it. */
+export type RuntimeToolCall = {
+  callId: string;
+  name: string;
+  arguments: string;
+};
+
+/**
+ * A tool as advertised to the model.
+ *
+ * `parameters` is JSON Schema. It comes from the published Assistant version, so it is
+ * customer-authored and must never be trusted as executable anything -- it only shapes what
+ * the model is told it may send.
+ */
+export type RuntimeToolDefinition = {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+};
+
+/**
+ * One conversational item.
+ *
+ * A single shape rather than a union, because every consumer (history, the model adapter,
+ * future transcript persistence) has to walk the same list. `toolCalls` is present only on an
+ * assistant item that requested tools; `toolCallId` only on a tool result.
+ */
 export type RuntimeConversationMessage = {
-  role: "user" | "assistant";
+  role: "user" | "assistant" | "tool";
   content: string;
+  toolCalls?: readonly RuntimeToolCall[];
+  toolCallId?: string;
+  /** Set on a tool result the runtime could not complete, so the model can recover. */
+  isError?: boolean;
+};
+
+export type RuntimeModelResponse = {
+  text: string;
+  toolCalls: readonly RuntimeToolCall[];
 };
 
 export type RuntimeModelRequest = {
@@ -20,6 +56,8 @@ export type RuntimeModelRequest = {
   model: string;
   temperature: number;
   maxTokens?: number;
+  /** Empty means the model must not be offered any tool. */
+  tools?: readonly RuntimeToolDefinition[];
 };
 
 export type RuntimeVoiceRequest = {
@@ -34,6 +72,8 @@ export interface RealtimeSession {
   /** Provider VAD signal. Raw audio alone is not sufficient because noise must not barge in. */
   onParticipantSpeechStart(handler: () => void | Promise<void>): void;
   onParticipantLeft(handler: () => void | Promise<void>): void;
+  /** Fatal background media failures which cannot surface through publishAudio(). */
+  onError(handler: (error: Error) => void | Promise<void>): void;
   publishAudio(frame: RuntimeAudioFrame, signal: AbortSignal): Promise<void>;
   clearPublishedAudio(): Promise<void>;
   close(): Promise<void>;
@@ -45,6 +85,10 @@ export interface RealtimeAdapter {
 
 export interface TranscriberSession {
   onTranscript(handler: (transcript: RuntimeTranscript) => void | Promise<void>): void;
+  /** Provider VAD is the authoritative fallback when realtime transport VAD is unavailable. */
+  onSpeechStart(handler: () => void | Promise<void>): void;
+  /** Fatal WebSocket/stream failures which happen independently of send(). */
+  onError(handler: (error: Error) => void | Promise<void>): void;
   send(frame: RuntimeAudioFrame): Promise<void>;
   close(): Promise<void>;
 }
@@ -54,7 +98,7 @@ export interface TranscriberAdapter {
 }
 
 export interface ModelAdapter {
-  generate(input: RuntimeModelRequest, signal: AbortSignal): Promise<string>;
+  generate(input: RuntimeModelRequest, signal: AbortSignal): Promise<RuntimeModelResponse>;
 }
 
 export interface VoiceAdapter {

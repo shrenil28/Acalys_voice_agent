@@ -1,0 +1,117 @@
+import { describe, expect, it } from "vitest";
+import { ApiError } from "../../src/common/errors/api-error.js";
+import type { AssistantVersionSnapshot } from "../../src/modules/assistants/assistant-version.schemas.js";
+import { assertExecutablePipeline } from "../../src/modules/runtime/runtime-pipeline-support.js";
+
+/**
+ * Admission is the only honest place to refuse a version this deployment cannot run. Every
+ * rejection here is a Call that never starts; the same rejection discovered later is a Call
+ * that already has a person on it, failing part-way through a sentence.
+ */
+
+function snapshot(overrides: Partial<AssistantVersionSnapshot> = {}): AssistantVersionSnapshot {
+  return {
+    schemaVersion: 2,
+    name: "Published",
+    reusableTools: [],
+    tools: [],
+    files: [],
+    transcriber: { provider: "deepgram", model: "nova", language: "en-US" },
+    model: { provider: "openai", model: "gpt-4o", temperature: 0, systemPrompt: "p", firstMessage: "hi", firstMessageMode: "user-speaks-first" },
+    voice: { provider: "openai", voiceId: "voice", name: "Voice" },
+    analysis: { structuredDataSchema: "", summaryPrompt: "", successEvaluationPrompt: "", successEvaluationRubric: "Checklist" },
+    advanced: { silenceTimeoutSeconds: 30, maxDurationSeconds: 300, backgroundSound: "off", recordingEnabled: false, privacyMode: false },
+    ...overrides,
+  } as AssistantVersionSnapshot;
+}
+
+function rejection(input: AssistantVersionSnapshot): ApiError {
+  try {
+    assertExecutablePipeline(input);
+  } catch (error) {
+    return error as ApiError;
+  }
+  throw new Error("Expected the pipeline to be refused, but it was accepted.");
+}
+
+describe("assertExecutablePipeline", () => {
+  it("accepts a version whose providers this deployment drives", () => {
+    expect(() => assertExecutablePipeline(snapshot())).not.toThrow();
+    expect(() => assertExecutablePipeline(snapshot({ voice: { provider: "acalys", voiceId: "v", name: "V" } }))).not.toThrow();
+    expect(() => assertExecutablePipeline(snapshot({ voice: { provider: "deepgram", voiceId: "v", name: "V" } }))).not.toThrow();
+  });
+
+  it("refuses a transcriber, model or voice provider it has no adapter for", () => {
+    const transcriber = rejection(snapshot({ transcriber: { provider: "gladia", model: "m", language: "en-US" } }));
+    expect(transcriber.statusCode).toBe(409);
+    expect(transcriber.code).toBe("RUNTIME_PIPELINE_UNSUPPORTED");
+    expect(transcriber.details).toMatchObject({ unsupported: { transcriber: "gladia" } });
+
+    expect(rejection(snapshot({
+      model: { provider: "anthropic", model: "m", temperature: 0, systemPrompt: "p", firstMessage: "", firstMessageMode: "user-speaks-first" },
+    })).details).toMatchObject({ unsupported: { model: "anthropic" } });
+
+    expect(rejection(snapshot({ voice: { provider: "elevenlabs", voiceId: "v", name: "V" } })).details)
+      .toMatchObject({ unsupported: { voice: "elevenlabs" } });
+  });
+
+  it("accepts a version whose tools this runtime can execute", () => {
+    expect(() => assertExecutablePipeline(snapshot({
+      tools: [{ type: "endCall", name: "End Call", description: "", enabled: true }],
+    } as Partial<AssistantVersionSnapshot>))).not.toThrow();
+  });
+
+  /**
+   * Advertising a tool the runtime cannot perform would let the model promise the caller
+   * something that silently never happens, so an unsupported tool is refused before the Call
+   * starts rather than discovered mid-conversation.
+   */
+  it("refuses a version carrying tools it cannot execute", () => {
+    const telephony = rejection(snapshot({
+      tools: [{ type: "transferCall", name: "Transfer", description: "", enabled: true, destNumber: "+15550100" }],
+    } as Partial<AssistantVersionSnapshot>));
+    expect(telephony.code).toBe("RUNTIME_PIPELINE_UNSUPPORTED");
+    expect(telephony.details).toMatchObject({ unsupported: { tools: "1" } });
+
+    // Every reusable Tool is an HTTP function, which has no execution path yet.
+    const reusable = rejection(snapshot({
+      reusableTools: [{ toolId: "tool_1", toolVersionId: "tv_1", versionMode: "pinned" }],
+    } as Partial<AssistantVersionSnapshot>));
+    expect(reusable.details).toMatchObject({ unsupported: { tools: "1" } });
+  });
+
+  /**
+   * A disabled tool is never advertised to the model, so it cannot be called and cannot fail
+   * a Call. Refusing admission for one would turn work the runtime can genuinely do away.
+   */
+  it("ignores a disabled tool it could not otherwise execute", () => {
+    expect(() => assertExecutablePipeline(snapshot({
+      tools: [{ type: "make", name: "Scenario", description: "", enabled: false }],
+    } as Partial<AssistantVersionSnapshot>))).not.toThrow();
+  });
+
+  it("reports every unsupported capability at once, not just the first", () => {
+    // A caller fixing one provider should not have to discover the next by trying again.
+    const error = rejection(snapshot({
+      transcriber: { provider: "whisper", model: "m", language: "en-US" },
+      voice: { provider: "playht", voiceId: "v", name: "V" },
+      tools: [{ type: "ghl", name: "CRM", description: "", enabled: true }],
+    } as Partial<AssistantVersionSnapshot>));
+    expect(error.details).toMatchObject({
+      unsupported: { transcriber: "whisper", voice: "playht", tools: "1" },
+    });
+  });
+
+  it("carries no customer configuration into the failure detail", () => {
+    // This reaches a Call failure reason and provisioning failure message, so it must not
+    // become a channel for prompts, tool definitions or anything else the customer wrote.
+    const error = rejection(snapshot({
+      model: { provider: "groq", model: "secret-model", temperature: 0, systemPrompt: "CONFIDENTIAL PROMPT", firstMessage: "", firstMessageMode: "user-speaks-first" },
+      tools: [{ type: "function", name: "charge_card", description: "CONFIDENTIAL", enabled: true, functionName: "charge_card" }],
+    } as Partial<AssistantVersionSnapshot>));
+    const rendered = JSON.stringify(error.details);
+    expect(rendered).not.toContain("CONFIDENTIAL");
+    expect(rendered).not.toContain("charge_card");
+    expect(rendered).not.toContain("secret-model");
+  });
+});
