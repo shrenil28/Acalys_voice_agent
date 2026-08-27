@@ -10,6 +10,9 @@ import { LiveKitRealtimeAdapter } from "../modules/runtime/adapters/livekit-real
 import { OpenAIModelAdapter } from "../modules/runtime/adapters/openai-model-adapter.js";
 import { ProviderVoiceAdapter, type ExecutableVoiceProvider } from "../modules/runtime/adapters/provider-voice-adapter.js";
 import { RuntimeExecutionService } from "../modules/runtime/runtime-execution.service.js";
+import { RecordingCoordinatorService, type RecordingAuthority } from "../modules/runtime/recording/recording-coordinator.service.js";
+import { RecordingReconciliationService } from "../modules/runtime/recording/recording-reconciliation.service.js";
+import { deriveEffectiveRecordingPlan } from "../modules/runtime/recording/recording-plan.js";
 import { RuntimeToolResolutionService } from "../modules/runtime/runtime-tool-resolution.service.js";
 import { PinnedHttpToolClient } from "../modules/runtime/runtime-http-tool-client.js";
 import { buildRuntimeToolSet, runtimeToolSetIssues } from "../modules/runtime/runtime-tools.js";
@@ -65,6 +68,8 @@ async function execute(ctx: JobContext): Promise<void> {
     jobId: ctx.job.id,
     leaseToken: claim.leaseToken,
   };
+  const recordingAuthority: RecordingAuthority = { kind: "execution", ...authority };
+  const recording = application.get(RecordingCoordinatorService);
   let runtime: RuntimeSession | null = null;
   let heartbeat: NodeJS.Timeout | null = null;
   let shutdownRequested = false;
@@ -97,6 +102,30 @@ async function execute(ctx: JobContext): Promise<void> {
 
   let outcome: RuntimeSessionEnd = { reason: "failed", error: new Error("Runtime worker exited before session completion.") };
   try {
+    /**
+     * Establish the durable recording artifact BEFORE the caller is connected, from the
+     * ADMITTED version snapshot rather than from the Assistant's current configuration.
+     *
+     * Doing it first means a Call that dies seconds later still has durable evidence of what
+     * it was admitted to record. The id is derived, so a restarted worker finds this row
+     * instead of creating a rival one.
+     */
+    const plan = deriveEffectiveRecordingPlan({
+      assistantVersionId: claim.admission.assistantVersionId,
+      snapshot: claim.admission.snapshot,
+    });
+    const artifact = await recording.ensureArtifact({
+      orgId: claim.admission.orgId,
+      callId: claim.admission.callId,
+      plan,
+    });
+    if (artifact.created) {
+      // Arm crash recovery immediately. If this process dies at any point after here, the
+      // reconciler is already scheduled to converge whatever was left behind.
+      await application.get(RecordingReconciliationService)
+        .arm(claim.admission.orgId, claim.admission.callId);
+    }
+
     // Resolve again immediately before execution and before joining the room. Provisioning
     // already checked this contract, but a credential can be rotated/deleted or an encrypted
     // row can be damaged between dispatch and worker claim. A caller must not join a runtime
@@ -146,10 +175,36 @@ async function execute(ctx: JobContext): Promise<void> {
       }),
     }, toolSet, directory);
     await runtime.start();
+    /**
+     * Converge recording once the media session is live.
+     *
+     * Failures here do NOT fail the Call. A caller mid-conversation must not be disconnected
+     * because a recorder could not be started; the durable segment records the failure and the
+     * artifact reports it, which is the honest outcome for a Call that happened but was not
+     * recorded.
+     */
+    if (artifact.desiredRecording) {
+      await recording.converge(recordingAuthority, {
+        orgId: claim.admission.orgId,
+        callId: claim.admission.callId,
+      }).catch(() => undefined);
+    }
     outcome = await runtime.waitForEnd();
   } catch (error) {
     outcome = { reason: "failed", error: error instanceof Error ? error : new Error("Runtime worker execution failed.") };
   } finally {
+    /**
+     * Converge recording BEFORE terminalizing the execution, while the lease this worker holds
+     * is still live -- `finish` clears it, and the coordinator would then have no authority.
+     *
+     * A failure here is not fatal and is not retried inline: the reconciler already armed for
+     * this Call owns that, and blocking terminalization on a provider round trip would leave
+     * the Call itself stuck.
+     */
+    await recording.finalizeCall(recordingAuthority, {
+      orgId: claim.admission.orgId,
+      callId: claim.admission.callId,
+    }).catch(() => undefined);
     stopHeartbeat();
     try {
       await executions.finish(authority, outcome);

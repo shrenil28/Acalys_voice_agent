@@ -6,26 +6,25 @@ import { Database } from "../../common/db/database.js";
 import { assistantVersions, callRuntimeResolutions, calls, runtimeSessions } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js";
-import { constantTimeEqual, randomToken, sha256 } from "../../common/security/hashing.js";
+import { randomToken, sha256 } from "../../common/security/hashing.js";
 import { env } from "../../config/env.js";
 import { verifyAssistantVersionSnapshot } from "../assistants/assistant-version-integrity.js";
+import {
+  assertHistoricalExecutionOwner,
+  assertLiveExecutionOwner,
+  validateExecutionAuthority,
+  validateExecutionOwner,
+  type RuntimeExecutionAuthority,
+} from "./runtime-execution-fence.js";
 import type { AdmittedAssistantRuntime, RuntimeSessionEnd } from "./runtime-session.js";
 
-const EXECUTION_OWNER_PATTERN = /^[A-Za-z0-9._:@/-]{1,128}$/;
+export type { RuntimeExecutionAuthority };
 
 export type RuntimeExecutionClaim = {
   admission: AdmittedAssistantRuntime;
   attempt: number;
   leaseToken: string;
   leaseExpiresAt: string;
-};
-
-type RuntimeExecutionAuthority = {
-  sessionId: string;
-  attempt: number;
-  workerId: string;
-  jobId: string;
-  leaseToken: string;
 };
 
 /** PostgreSQL-owned fencing lease for one media worker execution. */
@@ -197,33 +196,19 @@ export class RuntimeExecutionService {
   }
 
   private validateOwner(workerId: string, jobId: string): void {
-    const invalidJobId = jobId.length < 1 || jobId.length > 512 || Array.from(jobId).some((character) => {
-      const codePoint = character.codePointAt(0) ?? 0;
-      return codePoint < 32 || codePoint === 127;
-    });
-    if (!EXECUTION_OWNER_PATTERN.test(workerId) || invalidJobId) {
-      throw Errors.validation({ executionOwner: "Runtime worker and job identities have invalid shapes." });
-    }
+    validateExecutionOwner(workerId, jobId);
   }
 
   private validateAuthority(authority: RuntimeExecutionAuthority): void {
-    this.validateOwner(authority.workerId, authority.jobId);
-    if (!Number.isInteger(authority.attempt) || authority.attempt < 1 || authority.attempt > 1000 || !/^[A-Za-z0-9_-]{43}$/.test(authority.leaseToken)) {
-      throw Errors.validation({ executionAuthority: "Runtime execution authority is malformed." });
-    }
+    validateExecutionAuthority(authority);
   }
 
   private assertHistoricalOwner(session: typeof runtimeSessions.$inferSelect, authority: RuntimeExecutionAuthority): void {
-    if (session.executionAttempt !== authority.attempt || session.executionWorkerId !== authority.workerId || session.executionJobId !== authority.jobId) {
-      throw new ApiError(409, "RUNTIME_EXECUTION_LEASE_STALE", "Runtime execution ownership changed.");
-    }
+    assertHistoricalExecutionOwner(session, authority);
   }
 
   private assertLiveOwner(session: typeof runtimeSessions.$inferSelect, authority: RuntimeExecutionAuthority): void {
-    this.assertHistoricalOwner(session, authority);
-    if (session.state !== "active" || !session.executionLeaseTokenHash || !constantTimeEqual(session.executionLeaseTokenHash, sha256(authority.leaseToken))) {
-      throw new ApiError(409, "RUNTIME_EXECUTION_LEASE_STALE", "Runtime execution lease is no longer current.");
-    }
+    assertLiveExecutionOwner(session, authority);
   }
 
   private sanitizeReason(reason: RuntimeSessionEnd["reason"]): string {

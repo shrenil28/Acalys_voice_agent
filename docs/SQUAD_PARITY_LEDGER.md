@@ -444,8 +444,11 @@ Call agreed to, so the topology is now frozen alongside the versions and read fr
 record. A test rewires a Squad mid-call and asserts the running Call keeps its original wiring
 while a new Call gets the new one.
 
-Only the Squad-wide overrides and the handoff policy are still read live — both are operator
-settings whose newest value is the one that should apply.
+**Superseded.** Squad-wide overrides and the handoff policy were left read-live here, on the
+argument that they are operator settings whose newest value should apply. Round 3 rejected that:
+an edit or soft-delete between admission and execution could alter or break a Call already in
+flight. Both are now frozen alongside the topology (migration `0039`), and the runtime reads them
+only from the admitted record.
 
 ---
 

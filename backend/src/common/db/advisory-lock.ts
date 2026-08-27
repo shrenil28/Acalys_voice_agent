@@ -57,3 +57,15 @@ export function squadCompositionKey(orgId: string, squadId: string): string {
 export function runtimeSessionAdmissionKey(orgId: string, callId: string): string {
   return `acalys:runtime-session-admission:${orgId}:${callId}`;
 }
+
+/**
+ * Serialises recording convergence for one Call.
+ *
+ * Distinct from the admission key on purpose: recording work runs while a Call is live and
+ * again after it ends, and must not queue behind -- or block -- the short admission phases.
+ * Convergence reads the artifact, decides one action, and commits an intent, so two passes
+ * interleaving could otherwise both decide to start the same segment.
+ */
+export function callRecordingConvergenceKey(orgId: string, callId: string): string {
+  return `acalys:call-recording-convergence:${orgId}:${callId}`;
+}

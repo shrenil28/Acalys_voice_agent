@@ -1,5 +1,6 @@
 import { Module } from "@nestjs/common";
 import { AssistantModule } from "../assistants/assistant.module.js";
+import { DurableJobModule } from "../durable-jobs/durable-job.module.js";
 import { SquadModule } from "../squads/squad.module.js";
 import { env } from "../../config/env.js";
 import { LiveKitRoomAdapter } from "./adapters/livekit-room-adapter.js";
@@ -13,9 +14,13 @@ import { RuntimeSquadResolutionService } from "./runtime-squad-resolution.servic
 import { RuntimeDynamicDestinationService } from "./runtime-dynamic-destination.service.js";
 import { PinnedHttpToolClient } from "./runtime-http-tool-client.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
+import { RecordingCoordinatorService } from "./recording/recording-coordinator.service.js";
+import { RecordingReconciliationService } from "./recording/recording-reconciliation.service.js";
+import { RUNTIME_RECORDING_PROVIDER, UnavailableRecordingProvider } from "./recording/recording-provider.js";
+import { RECORDING_STORAGE, UnavailableRecordingStorage } from "./recording/recording-storage.js";
 
 @Module({
-  imports: [SquadModule, AssistantModule],
+  imports: [SquadModule, AssistantModule, DurableJobModule],
   providers: [
     {
       provide: RUNTIME_ROOM_ADAPTER,
@@ -26,6 +31,27 @@ import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolv
           : new UnavailableRuntimeRoomAdapter();
       },
     },
+    {
+      /**
+       * There is NO production recording storage in this build, so the unavailable
+       * implementation is the only one the container can produce.
+       *
+       * A test double is never substituted here. If it were, a deployment with recording
+       * enabled and no sink would appear to work and would report recordings nobody could
+       * ever retrieve. Tests compose the deterministic implementations explicitly instead.
+       */
+      provide: RECORDING_STORAGE,
+      useFactory: () => new UnavailableRecordingStorage(),
+    },
+    {
+      // Egress cannot be started without somewhere to write, so the recorder is unavailable
+      // for exactly as long as storage is. The two are wired separately so 4A.2 can replace
+      // one without touching the other.
+      provide: RUNTIME_RECORDING_PROVIDER,
+      useFactory: () => new UnavailableRecordingProvider(),
+    },
+    RecordingCoordinatorService,
+    RecordingReconciliationService,
     WebRuntimeAdmissionService,
     RuntimeProvisioningService,
     RuntimeExecutionService,
@@ -42,6 +68,10 @@ import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolv
   ],
   exports: [
     RUNTIME_ROOM_ADAPTER,
+    RECORDING_STORAGE,
+    RUNTIME_RECORDING_PROVIDER,
+    RecordingCoordinatorService,
+    RecordingReconciliationService,
     WebRuntimeAdmissionService,
     RuntimeProvisioningService,
     RuntimeExecutionService,

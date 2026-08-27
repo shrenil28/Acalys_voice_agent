@@ -31,6 +31,11 @@ export const callStatusEnum = pgEnum("call_status", ["scheduled", "queued", "rin
 export const callDispatchJobStateEnum = pgEnum("call_dispatch_job_state", ["pending", "leased", "dispatched", "retry_wait", "completed", "dead_letter", "cancelled"]);
 export const callDispatchAttemptStateEnum = pgEnum("call_dispatch_attempt_state", ["leased", "dispatched", "retry_wait", "expired", "completed", "dead_letter", "cancelled"]);
 export const runtimeSessionStateEnum = pgEnum("runtime_session_state", ["provisioning", "ready", "active", "failed", "ended"]);
+export const callArtifactKindEnum = pgEnum("call_artifact_kind", ["recording"]);
+export const callArtifactStateEnum = pgEnum("call_artifact_state", ["pending", "recording", "finalizing", "finalized", "failed"]);
+export const callRecordingSegmentStateEnum = pgEnum("call_recording_segment_state", [
+  "planned", "starting", "active", "stopping", "finalized", "failed", "abandoned", "cancelled",
+]);
 
 export const users = pgTable(
   "users",
@@ -1035,6 +1040,95 @@ export const runtimeSessions = pgTable(
     index("runtime_sessions_org_call_idx").on(table.orgId, table.callId),
     index("runtime_sessions_state_updated_idx").on(table.state, table.updatedAt),
     index("runtime_sessions_execution_lease_idx").on(table.executionLeaseExpiresAt).where(sql`${table.state} = 'active'`),
+  ],
+);
+
+/**
+ * Durable per-Call artifact truth.
+ *
+ * `desiredRecording` is derived ONCE from the admitted (frozen) Assistant policy and is then
+ * immutable: editing the Assistant mid-Call cannot retroactively change whether this Call was
+ * being recorded. The database refuses to rewrite it.
+ */
+export const callArtifacts = pgTable(
+  "call_artifacts",
+  {
+    /** Deterministic: derived from (orgId, callId, kind), so a restarted worker recomputes it. */
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    kind: callArtifactKindEnum("kind").notNull(),
+    state: callArtifactStateEnum("state").notNull().default("pending"),
+    /** The DESIRED side of the desired/observed/durable invariant. Frozen at admission. */
+    desiredRecording: boolean("desired_recording").notNull(),
+    /** Frozen evidence of the policy this was derived from. Read by humans, never by decisions. */
+    admittedPlan: jsonb("admitted_plan").$type<Record<string, unknown>>().notNull().default({}),
+    /** Logical profile name only -- never a bucket, endpoint, key or credential. */
+    storageProfile: text("storage_profile"),
+    nextSegmentSequence: integer("next_segment_sequence").notNull().default(1),
+    failureCode: text("failure_code"),
+    failureMessage: text("failure_message"),
+    finalizedAt: timestamp("finalized_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    unique("call_artifacts_call_kind_uidx").on(table.callId, table.kind),
+    index("call_artifacts_org_call_idx").on(table.orgId, table.callId),
+  ],
+);
+
+/**
+ * Ordered physical recording segments.
+ *
+ * There is no pause/resume here on purpose. Recorders (LiveKit Egress included) expose start
+ * and stop, so a "paused" recording is represented the only way it can be represented
+ * honestly: as segment N stopped and segment N+1 started.
+ */
+export const callRecordingSegments = pgTable(
+  "call_recording_segments",
+  {
+    /** Deterministic: derived from (orgId, callId, artifactId, sequence) BEFORE any provider call. */
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    artifactId: text("artifact_id").notNull(),
+    sequence: integer("sequence").notNull(),
+    state: callRecordingSegmentStateEnum("state").notNull().default("planned"),
+    /**
+     * The logical operation identity given to the provider as correlation metadata and
+     * embedded in the server-generated object key. Adoption matches on THIS, so a foreign or
+     * concurrent recording in the same room can never be mistaken for ours.
+     */
+    operationKey: text("operation_key").notNull(),
+    provider: text("provider").notNull(),
+    /** Null until the provider's own identifier is durable. Required by `active`/`stopping`. */
+    providerOperationId: text("provider_operation_id"),
+    /** The safe half of the storage target. No credentials, no signed URLs, no SDK structures. */
+    storageTarget: jsonb("storage_target").$type<Record<string, unknown>>().notNull().default({}),
+    ownerWorkerId: text("owner_worker_id"),
+    ownerExecutionAttempt: integer("owner_execution_attempt"),
+    startAttempts: integer("start_attempts").notNull().default(0),
+    stopAttempts: integer("stop_attempts").notNull().default(0),
+    /** True when this segment's external operation was found and adopted, not started by us. */
+    adopted: boolean("adopted").notNull().default(false),
+    requestedAt: timestamp("requested_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }),
+    stopRequestedAt: timestamp("stop_requested_at", { withTimezone: true, mode: "date" }),
+    endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),
+    durationMs: bigint("duration_ms", { mode: "number" }),
+    failureCode: text("failure_code"),
+    failureMessage: text("failure_message"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    unique("call_recording_segments_artifact_sequence_uidx").on(table.artifactId, table.sequence),
+    unique("call_recording_segments_operation_key_uidx").on(table.operationKey),
+    index("call_recording_segments_org_call_idx").on(table.orgId, table.callId, table.sequence),
+    /** The one-active-segment invariant; the partial index itself lives in migration 0040. */
+    uniqueIndex("call_recording_segments_single_open_uidx").on(table.artifactId)
+      .where(sql`${table.state} IN ('planned', 'starting', 'active', 'stopping')`),
   ],
 );
 
