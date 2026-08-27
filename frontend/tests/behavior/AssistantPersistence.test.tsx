@@ -92,7 +92,7 @@ describe("Assistant editor persistence", () => {
     ["updateVoiceConfig", "voice", { voiceId: "adam" }],
     ["updateTranscriberConfig", "transcriber", { language: "fr" }],
     ["updateAnalysisConfig", "analysis", { summaryPrompt: "Summarise" }],
-    ["updateAdvancedConfig", "advanced", { hipaaEnabled: true }],
+    ["updateAdvancedConfig", "advanced", { silenceTimeoutSeconds: 45 }],
   ])("routes %s to the %s endpoint with exactly what changed", async (method, section, updates) => {
     const { result } = await mounted();
     act(() => {

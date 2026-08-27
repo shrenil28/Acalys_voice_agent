@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import type { AdvancedConfig } from "@/types/acalys-assistant";
 import {
   AudioLines,
   AlignLeft,
@@ -981,7 +982,13 @@ function RuntimeServerSaveBar({ runtime }: { runtime: ReturnType<typeof useRunti
   );
 }
 
-export function AssistantAdvancedTab({ assistantId }: { assistantId: string }) {
+type AssistantAdvancedTabProps = {
+  assistantId: string;
+  advanced: AdvancedConfig;
+  onUpdateAdvanced: (updates: Partial<AdvancedConfig>) => void;
+};
+
+export function AssistantAdvancedTab({ assistantId, advanced, onUpdateAdvanced }: AssistantAdvancedTabProps) {
   const [openSections, setOpenSections] = useState<string[]>([]);
   const [voiceFallbacks, setVoiceFallbacks] = useState<VoiceFallback[]>([]);
   const [transcriberFallbacks, setTranscriberFallbacks] = useState<TranscriberFallback[]>([]);
@@ -1019,9 +1026,13 @@ export function AssistantAdvancedTab({ assistantId }: { assistantId: string }) {
   // Voicemail Detection
   const [voicemailProvider, setVoicemailProvider] = useState("Off");
 
-  // Call Timeout Settings
-  const [silenceTimeout, setSilenceTimeout] = useState(30);
-  const [maximumDuration, setMaximumDuration] = useState(600);
+  // Call timeout values are part of the Assistant draft and are enforced by runtime-session.
+  // Keeping local defaults here previously made the controls look saved while discarding them
+  // when the tab unmounted.
+  const silenceTimeout = advanced.silenceTimeoutSeconds;
+  const setSilenceTimeout = (value: number) => onUpdateAdvanced({ silenceTimeoutSeconds: value });
+  const maximumDuration = advanced.maxDurationSeconds;
+  const setMaximumDuration = (value: number) => onUpdateAdvanced({ maxDurationSeconds: value });
 
   // Keypad Input Settings
   const [keypadEnabled, setKeypadEnabled] = useState(false);
@@ -1029,7 +1040,8 @@ export function AssistantAdvancedTab({ assistantId }: { assistantId: string }) {
   const [delimiters, setDelimiters] = useState<string[]>([]);
 
   // Recording & Artifacts
-  const [audioRecording, setAudioRecording] = useState(true);
+  const audioRecording = advanced.recordingEnabled;
+  const setAudioRecording = (value: boolean) => onUpdateAdvanced({ recordingEnabled: value });
   const [logging, setLogging] = useState(true);
   const [transcript, setTranscript] = useState(true);
   const [recordingFormat, setRecordingFormat] = useState("WAV");

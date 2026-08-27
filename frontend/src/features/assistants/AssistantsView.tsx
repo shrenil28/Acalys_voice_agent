@@ -76,6 +76,7 @@ export function AssistantsView({ assistantId }: { assistantId?: string } = {}) {
     updateModelConfig,
     updateVoiceConfig,
     updateTranscriberConfig,
+    updateAdvancedConfig,
     createAssistant,
     createAssistantFromTemplate,
     duplicateAssistant,
@@ -353,7 +354,11 @@ export function AssistantsView({ assistantId }: { assistantId?: string } = {}) {
           ) : null}
 
           {activeTab === "advanced" ? (
-            <AssistantAdvancedTab assistantId={selectedAssistant.id} />
+            <AssistantAdvancedTab
+              assistantId={selectedAssistant.id}
+              advanced={selectedAssistant.advanced}
+              onUpdateAdvanced={(updates) => updateAdvancedConfig(selectedAssistant.id, updates)}
+            />
           ) : null}
         </div>
       </div>
