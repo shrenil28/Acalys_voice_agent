@@ -554,6 +554,8 @@ export const squadHandoffTools = pgTable(
     contextEngineeringPlan: jsonb("context_engineering_plan").$type<Record<string, unknown>>().notNull().default({}),
     /** Structured data pulled from the conversation and carried across. */
     variableExtractionPlan: jsonb("variable_extraction_plan").$type<Record<string, unknown>>().notNull().default({}),
+    /** Derived variables: a name plus an expression evaluated against what the call holds. */
+    variableAliases: jsonb("variable_aliases").$type<unknown[]>().notNull().default([]),
     /** Spoken when the runtime returns no result of its own. */
     defaultResultMessage: text("default_result_message").notNull().default(""),
     position: integer("position").notNull().default(0),
@@ -584,7 +586,7 @@ export const squadHandoffDestinations = pgTable(
     orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
     handoffToolId: text("handoff_tool_id").notNull(),
     /** member | dynamic | squad -- modelled explicitly rather than inferred from which column is set. */
-    destinationKind: text("destination_kind").$type<"member" | "dynamic" | "squad">().notNull().default("member"),
+    destinationKind: text("destination_kind").$type<"member" | "dynamic" | "squad" | "transient-squad">().notNull().default("member"),
     /** Member destinations address by NAME, so a transient member is reachable. */
     toMemberName: text("to_member_name"),
     /** Kept alongside the name for saved members: the id is what the org-scoped FK can enforce. */
@@ -594,6 +596,13 @@ export const squadHandoffDestinations = pgTable(
     entryMemberName: text("entry_member_name"),
     /** Dynamic destinations: where to ask, at call time, which member to hand off to. */
     server: jsonb("server").$type<Record<string, unknown>>(),
+    /** A Squad defined inline, with no saved identity. */
+    transientSquad: jsonb("transient_squad").$type<Record<string, unknown>>(),
+    /** Extra arguments a dynamic destination's routing server receives. */
+    parameters: jsonb("parameters").$type<Record<string, unknown>>().notNull().default({}),
+    /** Most-specific-wins layering: destination over member over Squad. */
+    assistantOverrides: jsonb("assistant_overrides").$type<Record<string, unknown>>().notNull().default({}),
+    squadOverrides: jsonb("squad_overrides").$type<Record<string, unknown>>().notNull().default({}),
     condition: text("condition").notNull().default(""),
     message: text("message").notNull().default(""),
     position: integer("position").notNull().default(0),

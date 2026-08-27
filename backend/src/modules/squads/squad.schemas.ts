@@ -107,6 +107,102 @@ export const HANDOFF_MESSAGE_TYPES = [
 /** Bounded so one phase cannot carry an unbounded list of phrasings. */
 const MAX_VARIANTS_PER_PHASE = 20;
 
+/* -------------------------------------------------------------------------- */
+/* Conditions                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/** Bounded so a condition tree cannot be nested deeply enough to be expensive to evaluate. */
+const MAX_CONDITION_DEPTH = 4;
+const MAX_CONDITIONS_PER_GROUP = 20;
+
+/**
+ * A rule the runtime can decide for itself.
+ *
+ * Deliberately NOT a free-text instruction for the model to interpret. Whether a handoff was
+ * refused, or a particular line was spoken, has to be answerable after the fact from the
+ * configuration and the transcript alone -- a prompt that a model reads differently on
+ * different days is not something a customer can test, and not something support can explain.
+ *
+ * `regex` matches message text; `template` evaluates an expression against the call's
+ * variables and must produce exactly "true" or "false"; `group` combines the others.
+ */
+export type HandoffCondition =
+  | { kind: "regex"; pattern: string; role: "any" | "user" | "assistant" | "system"; position: "any" | "first" | "last"; negate: boolean }
+  | { kind: "template"; expression: string; negate: boolean }
+  | { kind: "group"; operator: "and" | "or"; conditions: HandoffCondition[]; negate: boolean };
+
+const RegexConditionSchema = z
+  .object({
+    kind: z.literal("regex"),
+    /**
+     * Bounded in length, and compiled once at admission rather than per turn. A pattern that
+     * backtracks catastrophically would otherwise stall a live call.
+     */
+    pattern: z.string().min(1).max(1000),
+    role: z.enum(["any", "user", "assistant", "system"]).default("any"),
+    /** Which message in the transcript to test: any of them, the first, or the most recent. */
+    position: z.enum(["any", "first", "last"]).default("any"),
+    negate: z.boolean().default(false),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    try {
+      new RegExp(value.pattern, "u");
+    } catch {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "pattern is not a valid regular expression.",
+        path: ["pattern"],
+      });
+    }
+  });
+
+const TemplateConditionSchema = z
+  .object({
+    kind: z.literal("template"),
+    /** Must evaluate to exactly "true" or "false". Anything else is treated as false. */
+    expression: z.string().min(1).max(4000),
+    negate: z.boolean().default(false),
+  })
+  .strict();
+
+export const HandoffConditionSchema: z.ZodType<HandoffCondition> = z.lazy(() =>
+  z.discriminatedUnion("kind", [
+    RegexConditionSchema,
+    TemplateConditionSchema,
+    z
+      .object({
+        kind: z.literal("group"),
+        operator: z.enum(["and", "or"]).default("and"),
+        conditions: z.array(HandoffConditionSchema).min(1).max(MAX_CONDITIONS_PER_GROUP),
+        negate: z.boolean().default(false),
+      })
+      .strict(),
+  ]),
+);
+
+/** Rejects a tree deeper than the runtime is willing to evaluate on a live turn. */
+export function conditionDepth(condition: HandoffCondition): number {
+  if (condition.kind !== "group") return 1;
+  return 1 + Math.max(...condition.conditions.map(conditionDepth));
+}
+
+export function assertConditionDepth(
+  conditions: readonly HandoffCondition[],
+  ctx: z.RefinementCtx,
+  path: (string | number)[],
+): void {
+  conditions.forEach((condition, index) => {
+    if (conditionDepth(condition) > MAX_CONDITION_DEPTH) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Condition nesting exceeds the maximum depth of ${MAX_CONDITION_DEPTH}.`,
+        path: [...path, index],
+      });
+    }
+  });
+}
+
 /**
  * One phrasing of a phase message.
  *
@@ -120,6 +216,13 @@ export const HandoffMessageVariantSchema = z
     content: Text(4000).default(""),
     /** Hold the transfer until the line finishes. Only meaningful on `request-start`. */
     blocking: z.boolean().default(false),
+    /**
+     * BCP-47 tag this phrasing is for, or empty for the fallback.
+     *
+     * The runtime picks by the caller's detected language and falls back to the untagged
+     * variant, so a multilingual Squad does not need a separate handoff tool per language.
+     */
+    language: z.string().trim().max(35).default(""),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -147,9 +250,35 @@ export const HandoffMessageSchema = z
     variants: z.array(HandoffMessageVariantSchema).min(1).max(MAX_VARIANTS_PER_PHASE),
     /** `request-response-delayed` only: how long to wait before speaking. */
     timingMilliseconds: z.number().int().min(0).max(600_000).optional(),
+    /**
+     * Spoken to the caller, or handed to the model as a system hint it should act on.
+     *
+     * Only `request-complete` may be a system hint: the other phases exist to say something
+     * out loud, and a silent note in their place would leave the caller in dead air.
+     */
+    role: z.enum(["assistant", "system"]).default("assistant"),
+    /** End the Call once this line finishes. `request-complete` only. */
+    endCallAfterSpoken: z.boolean().default(false),
+    /** Every condition must hold for this phase to be spoken at all. */
+    conditions: z.array(HandoffConditionSchema).max(MAX_CONDITIONS_PER_GROUP).default([]),
   })
   .strict()
   .superRefine((value, ctx) => {
+    assertConditionDepth(value.conditions, ctx, ["conditions"]);
+    if (value.role === "system" && value.type !== "request-complete") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Only a request-complete message may be delivered as a system hint.",
+        path: ["role"],
+      });
+    }
+    if (value.endCallAfterSpoken && value.type !== "request-complete") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "endCallAfterSpoken applies only to request-complete messages.",
+        path: ["endCallAfterSpoken"],
+      });
+    }
     if (value.timingMilliseconds !== undefined && value.type !== "request-response-delayed") {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -180,12 +309,25 @@ export const HandoffMessageSchema = z
  * `{kind: "member", server: {...}}` would produce a request that always fails at
  * the constraint with a database error instead of a field-level one.
  */
+/**
+ * Configuration layered onto whatever a destination resolves to.
+ *
+ * Three layers can apply to one member: the Squad's own overrides, the member's, and the
+ * destination's. Precedence is MOST SPECIFIC WINS -- destination over member over squad --
+ * because the destination is the only one that knows why this particular handoff is happening.
+ * The same member reached from "billing escalation" and from "general enquiry" can legitimately
+ * need different settings, and that is exactly what a member-level override cannot express.
+ */
+const DestinationOverridesSchema = JsonObject.default({});
+
 export const HandoffDestinationSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("member"),
       /** Members are addressed by name, so a transient member is reachable. */
       toMemberName: NonEmpty(120),
+      /** Applied to the destination member for this handoff only. */
+      assistantOverrides: DestinationOverridesSchema,
       condition: Text(4000).default(""),
       message: Text(4000).default(""),
     })
@@ -195,6 +337,13 @@ export const HandoffDestinationSchema = z.discriminatedUnion("kind", [
       kind: z.literal("dynamic"),
       /** Asked at call time which member to hand off to. */
       server: JsonObject,
+      /**
+       * Extra arguments the model fills in and the server receives alongside the call context
+       * -- caller intent, sentiment, an issue category. This is what lets a routing server
+       * make a decision the Squad author could not enumerate in advance.
+       */
+      parameters: JsonObject.default({}),
+      assistantOverrides: DestinationOverridesSchema,
       condition: Text(4000).default(""),
       message: Text(4000).default(""),
     })
@@ -203,7 +352,33 @@ export const HandoffDestinationSchema = z.discriminatedUnion("kind", [
     .object({
       kind: z.literal("squad"),
       toSquadId: NonEmpty(100),
-      entryMemberName: NonEmpty(120),
+      /**
+       * Which member of the target Squad answers. Optional: omitted, the caller lands on that
+       * Squad's own entry member, which is what its author already decided.
+       */
+      entryMemberName: NonEmpty(120).optional(),
+      /** Applied across every member of the target Squad. */
+      squadOverrides: DestinationOverridesSchema,
+      /** Applied to the entry member specifically, on top of the Squad-wide overrides. */
+      assistantOverrides: DestinationOverridesSchema,
+      condition: Text(4000).default(""),
+      message: Text(4000).default(""),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("transient-squad"),
+      /**
+       * A Squad defined inline, with no saved identity.
+       *
+       * Deliberately depth-bounded at the API: a transient Squad's members may carry handoff
+       * tools of their own, and without a limit one request could describe an arbitrarily deep
+       * tree that only reveals its size when a live call walks into it.
+       */
+      squad: JsonObject,
+      entryMemberName: NonEmpty(120).optional(),
+      squadOverrides: DestinationOverridesSchema,
+      assistantOverrides: DestinationOverridesSchema,
       condition: Text(4000).default(""),
       message: Text(4000).default(""),
     })
@@ -230,7 +405,15 @@ export const HandoffDestinationSchema = z.discriminatedUnion("kind", [
  */
 export const ContextEngineeringPlanSchema = z
   .object({
-    historyMode: z.enum(["full", "none", "last-n", "summary"]).default("full"),
+    /**
+     * `user-assistant` keeps the spoken conversation and drops system prompts, tool calls and
+     * tool results. `previous-assistant` carries what happened BEFORE the current member took
+     * over and drops that member's own turns -- the mode for a member who handled something
+     * the next one must not see.
+     */
+    historyMode: z
+      .enum(["full", "none", "last-n", "summary", "user-assistant", "previous-assistant"])
+      .default("full"),
     /** Required by `last-n`, meaningless otherwise. */
     lastMessageCount: z.number().int().min(1).max(200).optional(),
     /** Required by `summary`: how the prior conversation is condensed before it is carried. */
@@ -344,25 +527,32 @@ export const VariableExtractionPlanSchema = z
 export const RejectionPlanSchema = z
   .object({
     mode: z.enum(["never", "on-condition"]).default("never"),
-    /** Required by `on-condition`: what makes the handoff inappropriate. */
-    condition: Text(4000).optional(),
-    /** Spoken when the handoff is refused. */
+    /**
+     * Required by `on-condition`. Structured rather than a sentence for the model to weigh:
+     * "why was this handoff refused" has to be answerable from the configuration and the
+     * transcript, months later, without rerunning a model.
+     */
+    conditions: z.array(HandoffConditionSchema).max(MAX_CONDITIONS_PER_GROUP).default([]),
+    /** How the conditions combine. */
+    operator: z.enum(["and", "or"]).default("and"),
+    /** Spoken when the handoff is refused, and recorded in the transcript. */
     message: Text(4000).default(""),
   })
   .strict()
   .superRefine((value, ctx) => {
-    if (value.mode === "on-condition" && !value.condition?.trim()) {
+    assertConditionDepth(value.conditions, ctx, ["conditions"]);
+    if (value.mode === "on-condition" && value.conditions.length === 0) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "mode \"on-condition\" requires a condition.",
-        path: ["condition"],
+        message: "mode \"on-condition\" requires at least one condition.",
+        path: ["conditions"],
       });
     }
-    if (value.mode === "never" && value.condition !== undefined) {
+    if (value.mode === "never" && value.conditions.length > 0) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "condition applies only to mode \"on-condition\".",
-        path: ["condition"],
+        message: "conditions apply only to mode \"on-condition\".",
+        path: ["conditions"],
       });
     }
   });
@@ -370,6 +560,22 @@ export const RejectionPlanSchema = z
 /* -------------------------------------------------------------------------- */
 /* Handoff tools                                                               */
 /* -------------------------------------------------------------------------- */
+
+/**
+ * A variable derived from ones the call already holds.
+ *
+ * Extraction answers "what did the caller tell us"; an alias answers "what do we want to call
+ * it, or make of it". Kept separate because an alias cannot fail -- it is a rewrite of data
+ * already in hand -- while an extraction can, and a required extraction that fails has to be
+ * reportable on its own.
+ */
+export const VariableAliasSchema = z
+  .object({
+    name: NonEmpty(120),
+    /** Evaluated against the call's variables. */
+    expression: z.string().min(1).max(4000),
+  })
+  .strict();
 
 export const HandoffToolSchema = z
   .object({
@@ -388,13 +594,15 @@ export const HandoffToolSchema = z
     messages: z.array(HandoffMessageSchema).max(HANDOFF_MESSAGE_TYPES.length).default([]),
     // Spelled out rather than `{}` so the stored default is visible here: a handoff with no
     // plan configured refuses nothing, carries the whole conversation, and extracts nothing.
-    rejectionPlan: RejectionPlanSchema.default({ mode: "never", message: "" }),
+    rejectionPlan: RejectionPlanSchema.default({ mode: "never", conditions: [], operator: "and", message: "" }),
     contextEngineeringPlan: ContextEngineeringPlanSchema.default({
       historyMode: "full",
       includePreviousSystemPrompt: false,
       variableMode: "all",
     }),
     variableExtractionPlan: VariableExtractionPlanSchema.default({ fields: [] }),
+    /** Derived variables, applied after extraction so they can build on what it produced. */
+    variableAliases: z.array(VariableAliasSchema).max(MAX_VARIABLES).default([]),
     destinations: z.array(HandoffDestinationSchema).max(MAX_DESTINATIONS_PER_TOOL).default([]),
   })
   .strict()

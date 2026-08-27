@@ -4,12 +4,19 @@ export type WriteContext = { principal: Principal; requestId?: string };
 
 export type SquadHandoffDestinationEntity = {
   id: string;
-  kind: "member" | "dynamic" | "squad";
+  kind: "member" | "dynamic" | "squad" | "transient-squad";
   toMemberName: string | null;
   toAssistantId: string | null;
   toSquadId: string | null;
   entryMemberName: string | null;
   server: Record<string, unknown> | null;
+  /** A Squad defined inline, with no saved identity. */
+  transientSquad: Record<string, unknown> | null;
+  /** Extra arguments a dynamic destination's routing server receives. */
+  parameters: Record<string, unknown>;
+  /** Layered configuration; most specific wins -- destination over member over Squad. */
+  assistantOverrides: Record<string, unknown>;
+  squadOverrides: Record<string, unknown>;
   condition: string;
   message: string;
 };
@@ -23,6 +30,8 @@ export type SquadHandoffToolEntity = {
   rejectionPlan: Record<string, unknown>;
   contextEngineeringPlan: Record<string, unknown>;
   variableExtractionPlan: Record<string, unknown>;
+  /** Derived variables, applied after extraction so they can build on what it produced. */
+  variableAliases: unknown[];
   destinations: SquadHandoffDestinationEntity[];
 };
 

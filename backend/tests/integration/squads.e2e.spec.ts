@@ -391,16 +391,74 @@ describe.sequential("squads production vertical slice", () => {
     ).toBe(422);
   });
 
-  it("requires a rejection condition when the handoff can be refused", async () => {
+  /**
+   * A refusal has to be DECIDABLE. The condition used to be a sentence for the model to weigh,
+   * which meant "why was this handoff refused" could only be answered by rerunning a model and
+   * hoping it read the sentence the same way. Now it is a rule the runtime evaluates itself.
+   */
+  it("requires a decidable rejection condition when the handoff can be refused", async () => {
     expect(
       (await createWithPlans("Rejection Plan", {
-        rejectionPlan: { mode: "on-condition", condition: "caller is already authenticated", message: "Staying with you." },
+        rejectionPlan: {
+          mode: "on-condition",
+          operator: "or",
+          conditions: [
+            { kind: "regex", pattern: "account number", role: "user", position: "any" },
+            { kind: "template", expression: "{{authenticated}}" },
+          ],
+          message: "Staying with you.",
+        },
       })).statusCode,
     ).toBe(201);
 
     // "Refuse sometimes" with no statement of when is not executable.
     expect(
       (await createWithPlans("No Condition", { rejectionPlan: { mode: "on-condition" } })).statusCode,
+    ).toBe(422);
+
+    // A pattern that will not compile would fail on a live turn, not at save time.
+    expect(
+      (await createWithPlans("Bad Pattern", {
+        rejectionPlan: {
+          mode: "on-condition",
+          conditions: [{ kind: "regex", pattern: "(unclosed" }],
+        },
+      })).statusCode,
+    ).toBe(422);
+
+    // Conditions without a mode that uses them are configuration that silently never applies.
+    expect(
+      (await createWithPlans("Never With Conditions", {
+        rejectionPlan: { mode: "never", conditions: [{ kind: "template", expression: "{{x}}" }] },
+      })).statusCode,
+    ).toBe(422);
+  });
+
+  it("stores every context mode the editor offers", async () => {
+    for (const historyMode of ["full", "none", "user-assistant", "previous-assistant"]) {
+      const created = await createWithPlans(`Context ${historyMode}`, {
+        contextEngineeringPlan: { historyMode },
+      });
+      expect(created.statusCode, historyMode).toBe(201);
+      expect(json<any>(created).members[0].handoffTools[0].contextEngineeringPlan.historyMode).toBe(historyMode);
+    }
+  });
+
+  it("refuses a condition tree nested deeper than it will evaluate on a live turn", async () => {
+    const nest = (depth: number): unknown =>
+      depth === 0
+        ? { kind: "template", expression: "{{x}}" }
+        : { kind: "group", operator: "and", conditions: [nest(depth - 1)] };
+
+    expect(
+      (await createWithPlans("Deep Tree", {
+        rejectionPlan: { mode: "on-condition", conditions: [nest(3)] },
+      })).statusCode,
+    ).toBe(201);
+    expect(
+      (await createWithPlans("Too Deep", {
+        rejectionPlan: { mode: "on-condition", conditions: [nest(8)] },
+      })).statusCode,
     ).toBe(422);
   });
 

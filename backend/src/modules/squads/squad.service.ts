@@ -196,6 +196,10 @@ export class SquadService {
         toSquadId: row.toSquadId,
         entryMemberName: row.entryMemberName,
         server: row.server ?? null,
+        transientSquad: row.transientSquad ?? null,
+        parameters: row.parameters ?? {},
+        assistantOverrides: row.assistantOverrides ?? {},
+        squadOverrides: row.squadOverrides ?? {},
         condition: row.condition,
         message: row.message,
       });
@@ -213,6 +217,7 @@ export class SquadService {
         rejectionPlan: row.rejectionPlan,
         contextEngineeringPlan: row.contextEngineeringPlan,
         variableExtractionPlan: row.variableExtractionPlan,
+        variableAliases: row.variableAliases ?? [],
         destinations: destinationsByTool.get(row.id) ?? [],
       });
       toolsByMember.set(row.squadMemberId, list);
@@ -580,6 +585,7 @@ export class SquadService {
           rejectionPlan: tool.rejectionPlan,
           contextEngineeringPlan: tool.contextEngineeringPlan,
           variableExtractionPlan: tool.variableExtractionPlan,
+          variableAliases: tool.variableAliases,
           position: toolIndex,
           createdAt: now,
           updatedAt: now,
@@ -600,8 +606,20 @@ export class SquadService {
                 ? assistantIdByName.get(destination.toMemberName) ?? null
                 : null,
             toSquadId: destination.kind === "squad" ? destination.toSquadId : null,
-            entryMemberName: destination.kind === "squad" ? destination.entryMemberName : null,
+            // Optional for both Squad kinds: omitted, the caller lands on the target Squad's
+            // own entry member, which is what that Squad's author already decided.
+            entryMemberName:
+              destination.kind === "squad" || destination.kind === "transient-squad"
+                ? destination.entryMemberName ?? null
+                : null,
             server: destination.kind === "dynamic" ? destination.server : null,
+            transientSquad: destination.kind === "transient-squad" ? destination.squad : null,
+            parameters: destination.kind === "dynamic" ? destination.parameters : {},
+            assistantOverrides: destination.assistantOverrides,
+            squadOverrides:
+              destination.kind === "squad" || destination.kind === "transient-squad"
+                ? destination.squadOverrides
+                : {},
             condition: destination.condition,
             message: destination.message,
             position: destinationIndex,
