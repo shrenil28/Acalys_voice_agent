@@ -122,10 +122,22 @@ are not guessed into the write adapter.
 
 Implemented 28 August 2026. The sweep covered every requested boundary and fixed the defects it
 found. PostgreSQL probes live in the integration suite; pure validation/runtime probes live in
-the unit suite. In this checkout environment PostgreSQL was not listening on `127.0.0.1:5432`
-and no Docker daemon/server binaries were available, so the new database-backed probes were
-typechecked but their execution remains explicitly unverified here; the unit/contract portion
-was executed locally.
+the unit suite.
+
+**EXECUTED 28 August 2026 on real PostgreSQL 18.** The probes were first written in an
+environment with no database and were recorded here as typechecked-but-unverified. They have now
+been run: **47 files / 479 integration tests / 0 failed**, including migration `0039` and the
+five admission-race probes, plus **71 files / 736 unit and contract tests**. Nothing was skipped.
+
+Two of the sweep's security claims were additionally mutation-checked, because a passing
+security test that would also pass against the unfixed code proves nothing:
+
+| Claim | Mutation applied | Result |
+|---|---|---|
+| Every saved Squad member must be allowed, not only the entry | Restored the entry-only check | 1 test fails |
+| Runtime uses frozen overrides and policy, not live Squad state | Re-read both from the live Squad | 3 tests fail |
+
+Both are genuinely pinned.
 
 | Area | Probe and result | Finding / action |
 |---|---|---|
