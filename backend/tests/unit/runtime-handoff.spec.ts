@@ -34,6 +34,7 @@ const destination = (over: Partial<SquadHandoffDestinationEntity> = {}): SquadHa
 const tool = (over: Partial<SquadHandoffToolEntity> = {}): SquadHandoffToolEntity => ({
   id: "sqht_1",
   name: "handoff_to_specialist",
+  defaultResultMessage: "",
   messages: [],
   rejectionPlan: { mode: "never", conditions: [], operator: "and", message: "" },
   contextEngineeringPlan: { historyMode: "full", includePreviousSystemPrompt: false, variableMode: "all" },

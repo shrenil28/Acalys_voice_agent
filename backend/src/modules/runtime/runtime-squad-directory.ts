@@ -1,0 +1,45 @@
+import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
+import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
+import type { HandoffTarget } from "./runtime-handoff.js";
+
+/**
+ * What a live session needs to know about the Squad it is running.
+ *
+ * An interface rather than a service because the session must stay testable without a
+ * database, and because resolving a target is genuinely different work depending on the kind:
+ * a member is a lookup, a Squad destination is another Squad's entry, and a dynamic
+ * destination is a network call to somebody else's server.
+ */
+export interface SquadRuntimeDirectory {
+  /** Which member answers when the Call connects. */
+  entryMemberName(): string;
+
+  /** The handoff tools the given member exposes to its model. */
+  handoffToolsFor(memberName: string): readonly SquadHandoffToolEntity[];
+
+  /** The Squad's operator-configured limits, as stored. */
+  policy(): Record<string, unknown>;
+
+  /**
+   * Resolves a decided target to the published version that will run, with overrides applied.
+   *
+   * Returns null when the target cannot be run -- a member that no longer exists, a Squad that
+   * was deleted, a routing server that answered with nothing. The session treats that as a
+   * failed handoff the assistant can talk around, never as a reason to drop the call.
+   */
+  resolveTarget(target: HandoffTarget): Promise<ResolvedHandoffTarget | null>;
+}
+
+export type ResolvedHandoffTarget = {
+  /** How the new member is addressed inside its Squad. */
+  memberName: string;
+  /** The published version that will run. */
+  snapshot: AssistantVersionSnapshot;
+  /**
+   * Whether this handoff moved the call into a different Squad.
+   *
+   * Tracked because Squad-to-Squad nesting is bounded separately from the handoff count: ten
+   * transfers inside one Squad is a busy call, three Squads deep is a structure nobody meant.
+   */
+  enteredSquad: boolean;
+};

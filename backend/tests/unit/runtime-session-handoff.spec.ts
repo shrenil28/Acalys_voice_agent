@@ -1,0 +1,237 @@
+import { describe, expect, it, vi } from "vitest";
+import type { AssistantVersionSnapshot } from "../../src/modules/assistants/assistant-version.schemas.js";
+import type {
+  RealtimeSession, RuntimeAudioFrame, RuntimeModelRequest, RuntimeModelResponse,
+  RuntimeToolCall, RuntimeTranscript, RuntimeVoiceRequest, TranscriberSession,
+} from "../../src/modules/runtime/runtime-adapters.js";
+import type { SquadHandoffToolEntity } from "../../src/modules/squads/squad.types.js";
+import type { HandoffTarget } from "../../src/modules/runtime/runtime-handoff.js";
+import type { ResolvedHandoffTarget, SquadRuntimeDirectory } from "../../src/modules/runtime/runtime-squad-directory.js";
+import { RuntimeSession } from "../../src/modules/runtime/runtime-session.js";
+
+/**
+ * A handoff on a live session.
+ *
+ * The decision is tested exhaustively against `planHandoff`; what matters here is the DOING --
+ * that the caller ends up talking to somebody else, that the swap cannot be left half applied,
+ * and that a caller who interrupts is not talked over by the member arriving.
+ */
+
+const frame: RuntimeAudioFrame = { data: new Uint8Array([1]), sampleRateHz: 24_000, channels: 1 };
+
+function snapshot(name: string, over: Partial<AssistantVersionSnapshot> = {}): AssistantVersionSnapshot {
+  return {
+    schemaVersion: 2, name, reusableTools: [], tools: [], files: [],
+    transcriber: { provider: "deepgram", model: "nova", language: "en-US" },
+    model: { provider: "openai", model: "m", temperature: 0, systemPrompt: `${name} prompt`, firstMessage: "", firstMessageMode: "user-speaks-first" },
+    voice: { provider: "openai", voiceId: `${name}-voice`, name },
+    analysis: { structuredDataSchema: "", summaryPrompt: "", successEvaluationPrompt: "", successEvaluationRubric: "Checklist" },
+    advanced: { silenceTimeoutSeconds: 30, maxDurationSeconds: 300, backgroundSound: "off", recordingEnabled: false, privacyMode: false },
+    ...over,
+  } as AssistantVersionSnapshot;
+}
+
+function handoffTool(over: Partial<SquadHandoffToolEntity> = {}): SquadHandoffToolEntity {
+  return {
+    id: "sqht_1",
+    name: "handoff_to_specialist",
+    defaultResultMessage: "",
+    messages: [],
+    rejectionPlan: { mode: "never", conditions: [], operator: "and", message: "" },
+    contextEngineeringPlan: { historyMode: "full", includePreviousSystemPrompt: false, variableMode: "all" },
+    variableExtractionPlan: { fields: [] },
+    variableAliases: [],
+    destinations: [{
+      id: "sqhd_1", kind: "member", toMemberName: "specialist", toAssistantId: "asst_2",
+      toSquadId: null, entryMemberName: null, server: null, transientSquad: null,
+      parameters: {}, assistantOverrides: {}, squadOverrides: {}, condition: "", message: "One moment.",
+    }],
+    ...over,
+  };
+}
+
+function harness(options: {
+  tools?: SquadHandoffToolEntity[];
+  policy?: Record<string, unknown>;
+  target?: ResolvedHandoffTarget | null;
+  targetSnapshot?: AssistantVersionSnapshot;
+} = {}) {
+  let transcriptHandler: (value: RuntimeTranscript) => void | Promise<void> = () => undefined;
+  const transcriberSessions: TranscriberSession[] = [];
+
+  const makeTranscriber = (): TranscriberSession => {
+    const session: TranscriberSession = {
+      onTranscript: (handler) => { transcriptHandler = handler; },
+      onSpeechStart: () => undefined,
+      onError: () => undefined,
+      send: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    };
+    transcriberSessions.push(session);
+    return session;
+  };
+
+  const realtime: RealtimeSession = {
+    onParticipantAudio: () => undefined,
+    onParticipantSpeechStart: () => undefined,
+    onParticipantLeft: () => undefined,
+    onError: () => undefined,
+    publishAudio: vi.fn(async () => undefined),
+    clearPublishedAudio: vi.fn(async () => undefined),
+    close: vi.fn(async () => undefined),
+  };
+
+  const model = {
+    generate: vi.fn(async (_input: RuntimeModelRequest, _signal: AbortSignal): Promise<RuntimeModelResponse> => ({
+      text: "answer", toolCalls: [],
+    })),
+  };
+  const voice = { synthesize: vi.fn(async function* (_i: RuntimeVoiceRequest, _s: AbortSignal) { yield frame; }) };
+  const transcriberAdapter = { open: vi.fn(async () => makeTranscriber()) };
+
+  const resolveTarget = vi.fn(async (_target: HandoffTarget): Promise<ResolvedHandoffTarget | null> =>
+    options.target === null ? null : options.target ?? {
+      memberName: "specialist",
+      snapshot: options.targetSnapshot ?? snapshot("specialist"),
+      enteredSquad: false,
+    });
+
+  const directory: SquadRuntimeDirectory = {
+    entryMemberName: () => "greeter",
+    handoffToolsFor: () => options.tools ?? [handoffTool()],
+    policy: () => options.policy ?? {},
+    resolveTarget,
+  };
+
+  const session = new RuntimeSession(
+    { orgId: "org", callId: "call", sessionId: "session", assistantVersionId: "v1", snapshot: snapshot("greeter") },
+    { realtime: { open: vi.fn(async () => realtime) }, transcriber: transcriberAdapter, model, voice },
+    undefined,
+    directory,
+  );
+
+  return {
+    session, model, voice, realtime, transcriberAdapter, transcriberSessions, resolveTarget,
+    transcript: (value: RuntimeTranscript) => transcriptHandler(value),
+  };
+}
+
+const handoffCall = (): RuntimeToolCall => ({ callId: "c1", name: "handoff_to_specialist", arguments: "{}" });
+
+describe("a handoff on a live session", () => {
+  it("moves the caller to the new member, who answers next", async () => {
+    const h = harness();
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "specialist here", toolCalls: [] });
+    await h.session.start();
+    await h.transcript({ text: "I need billing", isFinal: true });
+
+    expect(h.resolveTarget).toHaveBeenCalledOnce();
+    // The turn continues under the NEW member's prompt, which is the whole point.
+    expect(h.model.generate.mock.calls[1]![0].systemPrompt).toBe("specialist prompt");
+    // And speaks in the new member's voice.
+    expect(h.voice.synthesize).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "specialist here", voiceId: "specialist-voice" }),
+      expect.any(AbortSignal),
+    );
+  });
+
+  it("says goodbye before the transfer and hello after", async () => {
+    const h = harness({
+      tools: [handoffTool({
+        messages: [
+          { type: "request-start", variants: [{ contentMode: "custom", content: "Putting you through.", blocking: true, language: "" }] },
+          { type: "request-complete", variants: [{ contentMode: "custom", content: "Hello, billing here.", blocking: false, language: "" }] },
+        ],
+      })],
+    });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "how can I help", toolCalls: [] });
+    await h.session.start();
+    await h.transcript({ text: "billing please", isFinal: true });
+
+    const spoken = h.voice.synthesize.mock.calls.map((call) => (call[0] as RuntimeVoiceRequest).text);
+    expect(spoken.slice(0, 2)).toEqual(["Putting you through.", "Hello, billing here."]);
+  });
+
+  it("does not drop the call when the target is gone", async () => {
+    // A member that no longer exists is a failed handoff the assistant can talk around.
+    const h = harness({ target: null });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "sorry, I cannot transfer you", toolCalls: [] });
+    await h.session.start();
+    await h.transcript({ text: "billing please", isFinal: true });
+
+    expect(h.realtime.close).not.toHaveBeenCalled();
+    const toolResult = h.session.history().find((message) => message.role === "tool");
+    expect(toolResult?.isError).toBe(true);
+  });
+
+  it("keeps listening on the same stream when the new member hears the same way", async () => {
+    // Rebuilding an identical transcriber would put a silent gap in the conversation.
+    const h = harness();
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "hi", toolCalls: [] });
+    await h.session.start();
+    await h.transcript({ text: "billing", isFinal: true });
+
+    expect(h.transcriberAdapter.open).toHaveBeenCalledOnce();
+  });
+
+  it("reopens transcription when the new member listens in another language", async () => {
+    const h = harness({
+      targetSnapshot: snapshot("specialist", {
+        transcriber: { provider: "deepgram", model: "nova", language: "es-ES" },
+      } as Partial<AssistantVersionSnapshot>),
+    });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "hola", toolCalls: [] });
+    await h.session.start();
+    await h.transcript({ text: "espanol", isFinal: true });
+
+    expect(h.transcriberAdapter.open).toHaveBeenCalledTimes(2);
+    const reopened = h.transcriberAdapter.open.mock.calls[1] as unknown as [{ language: string }];
+    expect(reopened[0]).toMatchObject({ language: "es-ES" });
+    // The old stream is closed, not leaked.
+    expect(h.transcriberSessions[0]!.close).toHaveBeenCalled();
+  });
+
+  it("stops the chain at the operator's limit and stays with the current member", async () => {
+    const h = harness({ policy: { maxHandoffsPerCall: 1 } });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "I will stay with you", toolCalls: [] });
+    await h.session.start();
+    await h.transcript({ text: "transfer me", isFinal: true });
+
+    // One transfer happened; the second was refused rather than performed.
+    expect(h.resolveTarget).toHaveBeenCalledOnce();
+    expect(h.realtime.close).not.toHaveBeenCalled();
+  });
+
+  it("refuses the handoff when the rejection conditions hold", async () => {
+    const h = harness({
+      tools: [handoffTool({
+        rejectionPlan: {
+          mode: "on-condition", operator: "and", message: "I can help with that myself.",
+          conditions: [{ kind: "regex", pattern: "billing", role: "user", position: "any", negate: false }],
+        },
+      })],
+    });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "let me look", toolCalls: [] });
+    await h.session.start();
+    await h.transcript({ text: "billing please", isFinal: true });
+
+    expect(h.resolveTarget).not.toHaveBeenCalled();
+    const spoken = h.voice.synthesize.mock.calls.map((call) => (call[0] as RuntimeVoiceRequest).text);
+    expect(spoken).toContain("I can help with that myself.");
+  });
+});

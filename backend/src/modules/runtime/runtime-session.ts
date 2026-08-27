@@ -4,6 +4,9 @@ import type {
   RuntimeTranscript, TranscriberAdapter, TranscriberSession, VoiceAdapter,
 } from "./runtime-adapters.js";
 import { buildRuntimeToolSet, type RuntimeToolSet } from "./runtime-tools.js";
+import { planHandoff, type HandoffState } from "./runtime-handoff.js";
+import type { SquadRuntimeDirectory } from "./runtime-squad-directory.js";
+import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
 
 export type AdmittedAssistantRuntime = {
   /** Carried so the worker can resolve org-scoped Tools without a second lookup. */
@@ -56,6 +59,19 @@ export class RuntimeSession {
   private readonly endPromise: Promise<RuntimeSessionEnd>;
   private resolveEnd!: (result: RuntimeSessionEnd) => void;
   private readonly tools: RuntimeToolSet;
+  /**
+   * The member currently holding the call.
+   *
+   * Starts as the admitted entry member and changes on a handoff. Kept separate from
+   * `admission.snapshot`, which stays the identity the Call was admitted with and is what the
+   * execution lease, the durable resolution and the audit trail all refer to.
+   */
+  private active: AssistantVersionSnapshot;
+  /** How this member is addressed inside its Squad. */
+  private activeMemberName = "";
+  /** Variables the call has accumulated, carried across handoffs by the context plan. */
+  private variables: Record<string, unknown> = {};
+  private handoffState: HandoffState = { handoffsSoFar: 0, squadDepth: 0, handoverIndex: 0 };
 
   constructor(
     private readonly admission: AdmittedAssistantRuntime,
@@ -65,9 +81,15 @@ export class RuntimeSession {
      * the session runs with the inline tools alone.
      */
     tools?: RuntimeToolSet,
+    /** Present only for a Squad Call. A lone Assistant has no members to hand off to. */
+    private readonly squad?: SquadRuntimeDirectory,
   ) {
     this.endPromise = new Promise((resolve) => { this.resolveEnd = resolve; });
     // Built once from the admitted version, so the advertised set cannot drift mid-call.
+    this.active = admission.snapshot;
+    // A Squad Call starts on the member the graph names; a lone Assistant has no member name
+    // and never looks one up.
+    this.activeMemberName = squad?.entryMemberName() ?? "";
     this.tools = tools ?? buildRuntimeToolSet(admission.snapshot);
   }
 
@@ -195,7 +217,7 @@ export class RuntimeSession {
    */
   private async generateAndSpeak(): Promise<void> {
     if (this.state !== "running") return;
-    const { model } = this.admission.snapshot;
+    const { model } = this.active;
     const controller = await this.beginResponse();
     try {
       await this.runTurn(controller);
@@ -210,9 +232,11 @@ export class RuntimeSession {
   }
 
   private async runTurn(controller: AbortController): Promise<void> {
-    const { model } = this.admission.snapshot;
-
     for (let iteration = 0; iteration < MAX_TOOL_ITERATIONS; iteration += 1) {
+      // Read on every iteration, not once before the loop: a handoff inside this turn changes
+      // who is answering, and a destructure at the top would keep talking as the member who
+      // just said goodbye.
+      const { model } = this.active;
       let response: RuntimeModelResponse;
       try {
         response = await this.adapters.model.generate({
@@ -247,6 +271,21 @@ export class RuntimeSession {
 
       let endsCall = false;
       for (const call of response.toolCalls) {
+        // A handoff is not an ordinary tool: it changes who the caller is talking to, so it is
+        // decided and applied by the session rather than executed by the tool set.
+        const handoff = this.handoffToolNamed(call.name);
+        if (handoff) {
+          const result = await this.performHandoff(handoff, controller);
+          if (result === "aborted") return;
+          this.messages.push({
+            role: "tool",
+            toolCallId: call.callId,
+            content: result.output,
+            ...(result.isError ? { isError: true } : {}),
+          });
+          endsCall = endsCall || result.endsCall === true;
+          continue;
+        }
         const outcome = await this.tools.execute(call);
         if (controller.signal.aborted || this.state !== "running") return;
         this.messages.push({
@@ -272,6 +311,130 @@ export class RuntimeSession {
     throw new Error("Model exceeded the runtime tool-call limit for a single turn.");
   }
 
+  /** The handoff tool of this name the ACTIVE member exposes, if any. */
+  private handoffToolNamed(name: string): SquadHandoffToolEntity | null {
+    if (!this.squad) return null;
+    return this.squad.handoffToolsFor(this.activeMemberName).find((tool) => tool.name === name) ?? null;
+  }
+
+  /**
+   * Decides a handoff, then applies it.
+   *
+   * The decision is pure and lives in `planHandoff`; everything here is the doing. The order
+   * matters: the start line is spoken BEFORE control moves, because it is the current member
+   * saying goodbye, and the completion line after, because it is the new one saying hello.
+   */
+  private async performHandoff(
+    tool: SquadHandoffToolEntity,
+    controller: AbortController,
+  ): Promise<{ output: string; isError?: boolean; endsCall?: boolean } | "aborted"> {
+    const destination = tool.destinations[0];
+    if (!destination || !this.squad) {
+      return { output: "This handoff has no destination configured.", isError: true };
+    }
+
+    const outcome = planHandoff({
+      tool,
+      destination,
+      policy: this.squad.policy(),
+      state: this.handoffState,
+      messages: this.messages,
+      variables: this.variables,
+      systemPrompt: this.active.model.systemPrompt,
+    });
+
+    if (outcome.decision === "rejected") {
+      if (outcome.spoken) await this.respond(outcome.spoken, false, controller);
+      return { output: "The handoff was declined for this conversation.", isError: true };
+    }
+    if (outcome.decision === "unsupported") {
+      return { output: `The handoff could not be made: ${outcome.reason}.`, isError: true };
+    }
+    if (outcome.decision === "limit-reached") {
+      if (outcome.spoken) await this.respond(outcome.spoken, false, controller);
+      if (outcome.action === "end-call") return { output: "The call is ending.", endsCall: true };
+      return { output: "This call has already been transferred as many times as allowed.", isError: true };
+    }
+
+    // Spoken while the current member still holds the call. `blocking` means finish the
+    // sentence before the caller starts hearing somebody else.
+    if (outcome.startMessage) {
+      await this.respond(outcome.startMessage.text, false, controller);
+    }
+    if (controller.signal.aborted || this.state !== "running") return "aborted";
+
+    const resolved = await this.squad.resolveTarget(outcome.target);
+    if (!resolved) {
+      // A member that no longer exists is a failed handoff the assistant can talk around, not
+      // a reason to drop a caller.
+      return { output: "The intended assistant is unavailable.", isError: true };
+    }
+    if (controller.signal.aborted || this.state !== "running") return "aborted";
+
+    await this.applyTransfer(resolved, outcome.context);
+
+    if (outcome.completeMessage && !controller.signal.aborted && this.state === "running") {
+      if (outcome.completeMessage.asSystemHint) {
+        // A system hint is for the model to act on, not for the caller to hear.
+        this.messages.push({ role: "user", content: outcome.completeMessage.text });
+      } else {
+        await this.respond(outcome.completeMessage.text, false, controller);
+      }
+      if (outcome.completeMessage.endCallAfterSpoken) {
+        return { output: "The call is ending.", endsCall: true };
+      }
+    }
+
+    return { output: `Control passed to ${resolved.memberName}.` };
+  }
+
+  /**
+   * Commits the swap.
+   *
+   * Deliberately NOT abortable part-way. A caller barging in during a transfer must not leave
+   * the session with a new member's prompt and an old member's transcriber, so once the target
+   * has resolved this runs to completion; what abort still governs is whether anything is
+   * SPOKEN afterwards.
+   */
+  private async applyTransfer(
+    resolved: { memberName: string; snapshot: AssistantVersionSnapshot; enteredSquad: boolean },
+    context: { messages: RuntimeConversationMessage[]; variables: Record<string, unknown> },
+  ): Promise<void> {
+    const previous = this.active;
+    this.active = resolved.snapshot;
+    this.activeMemberName = resolved.memberName;
+    this.messages.length = 0;
+    this.messages.push(...context.messages);
+    this.variables = context.variables;
+    this.handoffState = {
+      handoffsSoFar: this.handoffState.handoffsSoFar + 1,
+      squadDepth: this.handoffState.squadDepth + (resolved.enteredSquad ? 1 : 0),
+      // Everything from here belongs to the new member, which is what `previous-assistant`
+      // context needs to know on the NEXT handoff.
+      handoverIndex: this.messages.length,
+    };
+
+    // Transcription is per-provider configuration, so a member that listens differently needs
+    // a different stream. Reopened only on an actual change: tearing down a working stream to
+    // rebuild an identical one would put a silent gap in the middle of the conversation.
+    const changed =
+      previous.transcriber.model !== resolved.snapshot.transcriber.model
+      || previous.transcriber.language !== resolved.snapshot.transcriber.language;
+    if (!changed || !this.transcriber) return;
+
+    const replacement = await this.adapters.transcriber.open({
+      sessionId: this.admission.sessionId,
+      model: resolved.snapshot.transcriber.model,
+      language: resolved.snapshot.transcriber.language,
+    }, new AbortController().signal);
+    const retired = this.transcriber;
+    this.transcriber = replacement;
+    replacement.onTranscript((transcript) => this.acceptTranscript(transcript));
+    replacement.onSpeechStart(() => this.handleSpeechStart());
+    replacement.onError((error) => this.handleAdapterFailure(error));
+    await retired.close().catch(() => undefined);
+  }
+
   private async respond(text: string, record: boolean, existing?: AbortController): Promise<void> {
     const normalized = text.trim();
     if (!normalized || this.state !== "running") return;
@@ -281,7 +444,7 @@ export class RuntimeSession {
     // turn. Only a controller this method created is cleared by this method.
     const controller = existing ?? await this.beginResponse();
     const owned = existing === undefined;
-    const { voice } = this.admission.snapshot;
+    const { voice } = this.active;
     let audioFrames = 0;
     try {
       for await (const frame of this.adapters.voice.synthesize({
@@ -350,7 +513,7 @@ export class RuntimeSession {
 
   private armSilenceTimeout(): void {
     this.clearSilenceTimer();
-    this.silenceTimer = setTimeout(() => { void this.finish("silence_timeout"); }, this.admission.snapshot.advanced.silenceTimeoutSeconds * 1_000);
+    this.silenceTimer = setTimeout(() => { void this.finish("silence_timeout"); }, this.active.advanced.silenceTimeoutSeconds * 1_000);
     this.silenceTimer.unref?.();
   }
 
