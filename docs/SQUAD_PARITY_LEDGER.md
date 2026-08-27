@@ -228,6 +228,42 @@ same name. An empty plan never reaches a provider.
 
 ---
 
+## Squad artifact-plan transitions — BLOCKED
+
+There is no runtime artifact subsystem to transition. Audited from execution rather than from
+the Assistant schema, on 28 August 2026.
+
+| Behaviour | Status |
+|---|---|
+| Recording lifecycle | NOT_IMPLEMENTED — no egress API is used anywhere |
+| Transcript persistence | NOT_IMPLEMENTED — no transcript is ever written |
+| Per-member runtime logging | NOT_IMPLEMENTED |
+| Message-history persistence | NOT_IMPLEMENTED — history lives only in session memory |
+| Post-call analysis stage | NOT_IMPLEMENTED |
+| `fullMessageHistoryEnabled` | NOT_IMPLEMENTED — not in the contract |
+| Artifact finalization | NOT_IMPLEMENTED |
+
+**Configured-only:** `recordingEnabled` and `privacyMode`. They survive Assistant configuration
+and are carried into the frozen runtime resolution, and no execution path reads either. The only
+consumer of the session's conversation history is the dynamic-routing request; `calls` has no
+recording, transcript or artifact column.
+
+**Why no transition manager was built.** Switching booleans nothing reads would pass its own
+tests, report green, and change nothing about what a call produces. That is precisely the shape
+the extraction slice exposed — stored, invoked, bag updated, and the arriving model still saw
+nothing. The acceptance standard for artifacts is *the subsystem stops producing the artifact*,
+not *the flag reads false*, and it cannot be met while nothing produces one.
+
+**Prerequisite:** real runtime artifact primitives, starting with a provider-neutral recording
+lifecycle over LiveKit egress with durable artifact storage. That is a Calls/runtime phase of its
+own — egress, object storage, artifact rows, lifecycle, authorization, finalization, crash
+reconciliation, retention — and must not be smuggled into a Squad parity patch.
+
+**Consequence:** Squad artifact-plan parity stays OPEN. Nothing here claims runtime recording,
+logging or transcript transitions.
+
+---
+
 ## Harness findings, worth fixing separately
 
 **Test-harness environment isolation.** Three mistakes made during this acceptance run, all of
