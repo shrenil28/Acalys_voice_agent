@@ -1,5 +1,5 @@
 import { Injectable } from "@nestjs/common";
-import { and, asc, desc, eq, gt, inArray, isNull, lt, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, or, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { squadCompositionKey, lockTextKeys } from "../../common/db/advisory-lock.js";
 import { databaseAuthorityNow } from "../../common/db/authority-time.js";
@@ -25,6 +25,7 @@ import type {
   SquadMemberInput,
 } from "./squad.schemas.js";
 import { resolveEntryMemberName } from "./squad.schemas.js";
+import { toInternalSquad, type PublicSquadInput, type PublicSquadListQuery } from "./public-squad.schemas.js";
 import type {
   SquadEntity,
   SquadHandoffToolEntity,
@@ -123,6 +124,26 @@ export class SquadService {
         ? encodeCursor({ createdAt: last.createdAt.toISOString(), id: last.id })
         : undefined,
     };
+  }
+
+  /** Exact filters exposed by the verified public GET /squad contract. */
+  async listPublic(orgId: string, query: PublicSquadListQuery): Promise<SquadEntity[]> {
+    if (query.idAny?.length === 0 || query.limit === 0) return [];
+    const filters: SQL<unknown>[] = [eq(squads.orgId, orgId), isNull(squads.deletedAt)];
+    if (query.idAny) filters.push(inArray(squads.id, query.idAny));
+    if (query.createdAtGt) filters.push(gt(squads.createdAt, new Date(query.createdAtGt)));
+    if (query.createdAtLt) filters.push(lt(squads.createdAt, new Date(query.createdAtLt)));
+    if (query.createdAtGe) filters.push(gte(squads.createdAt, new Date(query.createdAtGe)));
+    if (query.createdAtLe) filters.push(lte(squads.createdAt, new Date(query.createdAtLe)));
+    if (query.updatedAtGt) filters.push(gt(squads.updatedAt, new Date(query.updatedAtGt)));
+    if (query.updatedAtLt) filters.push(lt(squads.updatedAt, new Date(query.updatedAtLt)));
+    if (query.updatedAtGe) filters.push(gte(squads.updatedAt, new Date(query.updatedAtGe)));
+    if (query.updatedAtLe) filters.push(lte(squads.updatedAt, new Date(query.updatedAtLe)));
+    const rows = await this.database.db.select().from(squads)
+      .where(and(...filters))
+      .orderBy(desc(squads.createdAt), desc(squads.id))
+      .limit(query.limit);
+    return this.hydrate(orgId, rows);
   }
 
   async get(orgId: string, id: string): Promise<SquadWithRevision> {
@@ -463,6 +484,41 @@ export class SquadService {
       });
     });
 
+    return this.get(orgId, id);
+  }
+
+  /** Public PATCH replaces the verified mutable resource in one transaction. */
+  async replacePublic(
+    orgId: string,
+    id: string,
+    input: PublicSquadInput,
+    context: WriteContext,
+  ): Promise<SquadWithRevision> {
+    await this.database.db.transaction(async (tx) => {
+      await lockTextKeys(tx, [squadCompositionKey(orgId, id)]);
+      const current = await this.lockSquad(tx, orgId, id);
+      const now = await databaseAuthorityNow(tx);
+      const translated = toInternalSquad(input);
+      const entryMemberName = resolveEntryMemberName(translated.entryMemberName, translated.members)!;
+      const entryAssistantId = await this.resolveEntryAssistantId(entryMemberName, translated.members);
+
+      await tx.delete(squadMembers)
+        .where(and(eq(squadMembers.orgId, orgId), eq(squadMembers.squadId, id)));
+      await this.writeComposition(tx, orgId, id, translated.members, now);
+      await tx.update(squads).set({
+        name: input.name ?? current.name,
+        overrides: input.membersOverrides !== undefined || input.memberOverrides !== undefined
+          ? translated.overrides
+          : current.overrides,
+        entryAssistantId,
+        revision: current.revision + 1,
+        updatedAt: now,
+      }).where(and(eq(squads.id, id), eq(squads.orgId, orgId), isNull(squads.deletedAt)));
+      await this.appendEvent(tx, context, orgId, "squad.composition_replaced", id, {
+        memberCount: translated.members.length,
+        handoffToolCount: 0,
+      });
+    });
     return this.get(orgId, id);
   }
 

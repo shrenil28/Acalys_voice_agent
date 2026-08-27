@@ -1,4 +1,5 @@
 const dashboardSecurity = [{ DashboardSession: [] }];
+const apiKeySecurity = [{ ApiKeyBearer: [] }];
 
 const errorResponse = (description: string) => ({
   description,
@@ -28,6 +29,47 @@ const ifMatch = {
 };
 
 export const SQUAD_PATHS: Record<string, any> = {
+  "/squad": {
+    get: {
+      tags: ["Public Squads"], summary: "List Squads", security: apiKeySecurity,
+      parameters: [
+        { name: "idAny", in: "query", required: false, schema: { type: "array", maxItems: 1000, items: { type: "string" } } },
+        { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 0, maximum: 1000, default: 100 } },
+        ...["createdAtGt", "createdAtLt", "createdAtGe", "createdAtLe", "updatedAtGt", "updatedAtLt", "updatedAtGe", "updatedAtLe"]
+          .map((name) => ({ name, in: "query", required: false, schema: { type: "string", format: "date-time" } })),
+      ],
+      responses: {
+        "200": { description: "Retrieved", content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/PublicSquad" } } } } },
+        "401": errorResponse("API key missing or invalid"), "403": errorResponse("Missing squad:read"), "422": errorResponse("Invalid query parameters"),
+      },
+    },
+    post: {
+      tags: ["Public Squads"], summary: "Create Squad", security: apiKeySecurity,
+      requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/PublicSquadWrite" } } } },
+      responses: {
+        "201": { description: "Created", content: { "application/json": { schema: { $ref: "#/components/schemas/PublicSquad" } } } },
+        "401": errorResponse("API key missing or invalid"), "403": errorResponse("Missing squad:write"), "422": errorResponse("Validation failed"),
+      },
+    },
+  },
+  "/squad/{id}": {
+    get: {
+      tags: ["Public Squads"], summary: "Get Squad", security: apiKeySecurity,
+      parameters: [{ $ref: "#/components/parameters/ResourceId" }],
+      responses: { "200": { description: "Retrieved", content: { "application/json": { schema: { $ref: "#/components/schemas/PublicSquad" } } } }, "401": errorResponse("API key missing or invalid"), "403": errorResponse("Missing squad:read"), "404": errorResponse("Squad not found") },
+    },
+    patch: {
+      tags: ["Public Squads"], summary: "Update Squad", security: apiKeySecurity,
+      parameters: [{ $ref: "#/components/parameters/ResourceId" }],
+      requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/PublicSquadWrite" } } } },
+      responses: { "200": { description: "Updated", content: { "application/json": { schema: { $ref: "#/components/schemas/PublicSquad" } } } }, "401": errorResponse("API key missing or invalid"), "403": errorResponse("Missing squad:write"), "404": errorResponse("Squad not found"), "422": errorResponse("Validation failed") },
+    },
+    delete: {
+      tags: ["Public Squads"], summary: "Delete Squad", security: apiKeySecurity,
+      parameters: [{ $ref: "#/components/parameters/ResourceId" }],
+      responses: { "200": { description: "Deleted", content: { "application/json": { schema: { $ref: "#/components/schemas/PublicSquad" } } } }, "401": errorResponse("API key missing or invalid"), "403": errorResponse("Missing squad:write"), "404": errorResponse("Squad not found") },
+    },
+  },
   "/dashboard/v1/squads": {
     get: {
       tags: ["Squads"],
@@ -163,6 +205,29 @@ const jsonObject = (description: string) => ({
 });
 
 export const SQUAD_SCHEMAS: Record<string, any> = {
+  PublicSquadMemberWrite: {
+    type: "object", required: ["assistantId"], additionalProperties: false,
+    properties: { assistantId: { type: "string", minLength: 1, maxLength: 160 }, assistantOverrides: jsonObject("Overrides applied to this member.") },
+  },
+  PublicSquadWrite: {
+    type: "object", required: ["members"], additionalProperties: false,
+    description: "Lossless saved-Assistant subset of the verified public contract. Accepts either global override spelling, but not both.",
+    properties: {
+      members: { type: "array", minItems: 1, maxItems: 100, items: { $ref: "#/components/schemas/PublicSquadMemberWrite" } },
+      name: { type: "string", minLength: 1, maxLength: 120 },
+      membersOverrides: jsonObject("Canonical global member overrides."),
+      memberOverrides: jsonObject("Accepted compatibility alias; responses use membersOverrides."),
+    },
+  },
+  PublicSquad: {
+    type: "object", required: ["members", "id", "orgId", "createdAt", "updatedAt", "name", "membersOverrides"],
+    properties: {
+      members: { type: "array", items: { type: "object", additionalProperties: true } },
+      id: { type: "string" }, orgId: { type: "string" },
+      createdAt: { type: "string", format: "date-time" }, updatedAt: { type: "string", format: "date-time" },
+      name: { type: "string" }, membersOverrides: { type: "object", additionalProperties: true },
+    },
+  },
   SquadVariable: {
     type: "object",
     required: ["name"],

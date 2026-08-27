@@ -26,6 +26,7 @@ import { DashboardOriginGuard } from "../../common/security/dashboard-origin.gua
 import { PermissionGuard } from "../../common/security/permission.guard.js";
 import { parseWith } from "../../common/validation/zod.js";
 import { SessionAuthGuard } from "../auth/session-auth.guard.js";
+import { ApiKeyAuthGuard } from "../api-keys/api-key-auth.guard.js";
 import {
   CreateSquadSchema,
   PatchSquadSchema,
@@ -33,6 +34,13 @@ import {
   SquadListQuerySchema,
 } from "./squad.schemas.js";
 import { SquadService } from "./squad.service.js";
+import {
+  PublicCreateSquadSchema,
+  PublicSquadListQuerySchema,
+  PublicUpdateSquadSchema,
+  toInternalSquad,
+} from "./public-squad.schemas.js";
+import { presentPublicSquad } from "./public-squad.presenter.js";
 
 /**
  * Squads.
@@ -156,5 +164,74 @@ export class DashboardSquadController {
     @CurrentRequestId() requestId: string,
   ) {
     await this.squads.delete(principal.orgId, id, { principal, requestId }, parseIfMatch(ifMatch));
+  }
+}
+
+@ApiTags("Public Squads")
+@Controller("squad")
+@UseGuards(ApiKeyAuthGuard, PermissionGuard)
+export class PublicSquadController {
+  constructor(private readonly squads: SquadService) {}
+
+  @Get()
+  @RequirePermissions("squad:read")
+  async list(@Query() query: unknown, @CurrentPrincipal() principal: Principal) {
+    const items = await this.squads.listPublic(principal.orgId, parseWith(PublicSquadListQuerySchema, query));
+    return items.map((entity) => presentPublicSquad(entity, principal.orgId));
+  }
+
+  @Post()
+  @RequirePermissions("squad:write")
+  async create(
+    @Body() body: unknown,
+    @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    const input = parseWith(PublicCreateSquadSchema, body);
+    const internal = parseWith(CreateSquadSchema, toInternalSquad(input));
+    const result = await this.squads.create(
+      principal.orgId,
+      internal,
+      { principal, requestId },
+    );
+    reply.header("location", `/squad/${result.entity.id}`);
+    return presentPublicSquad(result.entity, principal.orgId);
+  }
+
+  @Get(":id")
+  @RequirePermissions("squad:read")
+  async get(@Param("id") id: string, @CurrentPrincipal() principal: Principal) {
+    const result = await this.squads.get(principal.orgId, id);
+    return presentPublicSquad(result.entity, principal.orgId);
+  }
+
+  @Patch(":id")
+  @RequirePermissions("squad:write")
+  async update(
+    @Param("id") id: string,
+    @Body() body: unknown,
+    @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string,
+  ) {
+    const result = await this.squads.replacePublic(
+      principal.orgId,
+      id,
+      parseWith(PublicUpdateSquadSchema, body),
+      { principal, requestId },
+    );
+    return presentPublicSquad(result.entity, principal.orgId);
+  }
+
+  @Delete(":id")
+  @RequirePermissions("squad:write")
+  async remove(
+    @Param("id") id: string,
+    @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string,
+  ) {
+    const current = await this.squads.get(principal.orgId, id);
+    await this.squads.delete(principal.orgId, id, { principal, requestId });
+    return presentPublicSquad(current.entity, principal.orgId);
   }
 }

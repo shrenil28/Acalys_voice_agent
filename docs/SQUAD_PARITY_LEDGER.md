@@ -23,10 +23,15 @@ Every row is classified:
 |---|---|---|
 | `/squads/handoff` | 27 Aug 2026 | destination families, context modes, extraction, messages, rejection plans |
 | `/squads` | 27 Aug 2026 | squad shape, member forms, ordering, override layering |
+| `/api-reference/squads/create.md` | 28 Aug 2026 | `POST /squad`, request and 201 response |
+| `/api-reference/squads/list.md` | 28 Aug 2026 | `GET /squad`, filters and 200 response |
+| `/api-reference/squads/get.md` | 28 Aug 2026 | `GET /squad/:id` and 200 response |
+| `/api-reference/squads/update.md` | 28 Aug 2026 | `PATCH /squad/:id`, request and 200 response |
+| `/api-reference/squads/delete.md` | 28 Aug 2026 | `DELETE /squad/:id` and deleted-resource 200 response |
 
-**Not read.** `/api-reference/squads/*` exceeds the fetch size limit, and several guessed doc
-paths returned 404. So the *public REST contract* — exact paths, query parameters, list
-semantics, error shapes — is **UNVERIFIED**. Nothing in this ledger describes it as known.
+The generated Markdown pages were fetched whole (approximately 40 MiB together) after the HTML
+view exceeded the fetch limit. They publish success responses but no non-2xx response sections,
+so official error bodies remain **UNVERIFIED**.
 
 ---
 
@@ -37,11 +42,79 @@ Two official pages disagree on the squad-wide override field:
 - `/squads` — **`memberOverrides`**
 - `/squads/handoff` — **`membersOverrides`**
 
-Classification: **UNVERIFIED**. The API reference would settle it and could not be fetched.
+Classification: **RESOLVED**. The CRUD reference consistently uses **`membersOverrides`**.
 
-Planned handling: **accept both spellings on input, emit one canonical form.** An alias costs
+Handling: **accept both spellings on input, emit `membersOverrides`.** An alias costs
 almost nothing; guessing wrong costs every integration that used the other spelling. This is
-recorded rather than silently picked.
+recorded rather than silently picked. Sending both at once is rejected as ambiguous.
+
+---
+
+## Public `/squad` REST contract
+
+Retrieved 28 August 2026 from the five official Markdown API-reference pages above.
+
+### Routes and transport
+
+| Contract item | Classification | Acalys |
+|---|---|---|
+| Bearer `Authorization` header | VERIFIED, required on all routes | Built with scoped API keys |
+| `POST /squad` | VERIFIED; body JSON; returns resource with **201** | Built |
+| `GET /squad` | VERIFIED; returns array with **200** | Built |
+| `GET /squad/:id` | VERIFIED; required string `id`; returns resource with **200** | Built |
+| `PATCH /squad/:id` | VERIFIED; required string `id`; `members` required; returns resource with **200** | Built atomically |
+| `DELETE /squad/:id` | VERIFIED; required string `id`; returns deleted resource with **200** | Built |
+| Public Squad versions, drafts, publish, restore | ABSENT from the verified contract | Not invented; immutable Call resolution stays internal |
+| Non-2xx status codes and error bodies | UNVERIFIED; the official pages contain no error response sections | Acalys standard API errors, not claimed as reference parity |
+
+### List query
+
+Every published query field is implemented; unlisted query fields are rejected.
+
+| Field | Verified type/semantics |
+|---|---|
+| `idAny` | optional list of strings; include matching ids only |
+| `limit` | optional number, 0–1000, default 100 |
+| `createdAtGt`, `createdAtLt`, `createdAtGe`, `createdAtLe` | optional date-times with the named strict/inclusive comparison |
+| `updatedAtGt`, `updatedAtLt`, `updatedAtGe`, `updatedAtLe` | optional date-times with the named strict/inclusive comparison |
+
+No cursor, ordering, pagination headers or total-count contract is published for this route.
+
+### Resource and write fields
+
+| Location | Field | Reference status | Acalys status |
+|---|---|---|---|
+| request/response | `members` | VERIFIED, required; first member starts | Built for saved-Assistant members; ordering retained |
+| request/response | `name` | VERIFIED, optional | Built; generated when omitted on create, retained when omitted on patch |
+| request/response | `membersOverrides` | VERIFIED, optional; applied after member override | Built; canonical response spelling |
+| request alias | `memberOverrides` | VERIFIED only on overview page | Accepted on input only |
+| response | `id`, `orgId`, `createdAt`, `updatedAt` | VERIFIED, required | Built |
+| member | `assistantId` | VERIFIED, optional/nullable alternative to inline `assistant` | Built and required by the lossless write subset |
+| member | `assistant` | VERIFIED inline Assistant object | Read projection only; write DEFERRED because the external Assistant union is not losslessly accepted by Acalys |
+| member | `assistantOverrides` | VERIFIED, optional | Built |
+| member | `assistantVersion` | VERIFIED, optional/nullable saved-Assistant version pin | DEFERRED; storage does not yet persist a per-member public version pin |
+| member | `assistantDestinations` | VERIFIED list/single union of legacy transfer and handoff destinations | Member-target identity read projection only; other reads and all writes DEFERRED until every variant maps without semantic loss |
+
+The nested inline-Assistant and override schemas are the same provider-specific Assistant
+configuration families published by the Assistant API. Their directly published override fields
+are: `transcriber`, `model`, `voice`, `firstMessage`, `firstMessageInterruptionsEnabled`,
+`firstMessageMode`, `voicemailDetection`, `clientMessages`, `serverMessages`,
+`maxDurationSeconds`, `backgroundSound`, `modelOutputInMessagesEnabled`,
+`transportConfigurations`, `observabilityPlan`, `credentials`, `hooks`, `tools:append`,
+`variableValues`, `name`, `voicemailMessage`, `endCallMessage`, `endCallPhrases`,
+`compliancePlan`, `metadata`, `backgroundSpeechDenoisingPlan`, `analysisPlan`, `artifactPlan`,
+`startSpeakingPlan`, `stopSpeakingPlan`, `monitorPlan`, `credentialIds`, `server`, and
+`keypadInputPlan`. They are VERIFIED as reference fields; Round 1 deliberately applies only
+`tools:append`, and this CRUD adapter stores overrides without claiming runtime behavior for the
+others.
+
+`assistantDestinations` publishes two variants. Transfer destinations expose `type`, required
+`assistantName`, optional `message`, `transferMode`, `name`, and `description`. Handoff
+destinations expose `type`, `contextEngineeringPlan`, `assistantName`, `assistantId`, `assistant`,
+`variableExtractionPlan`, `assistantOverrides`, and `description`. The reference's generated
+schema is internally inconsistent in places (for example the prose describes more transfer
+modes than its emitted enum); those inconsistencies are recorded as **UNVERIFIED semantics** and
+are not guessed into the write adapter.
 
 ---
 
@@ -81,7 +154,7 @@ These were **not** stated in either page read. They must not be implemented from
 | Handoff count limits | No limit documented. We bound it deliberately — see below. |
 | Duplicate member names | Resolution is ambiguous; we must not silently pick one. |
 | Handing off to the currently active member | No-op, failure, or re-entry — all plausible. |
-| Public REST contract | Paths, list filters, error shapes, timestamps. |
+| Public REST error contract | Official CRUD pages publish success responses only; non-2xx bodies are absent. |
 | Legacy `assistantDestinations` / `transferMode` | Absent from `/squads`. Whether still accepted is unknown. |
 
 ---
@@ -108,7 +181,7 @@ Ours, with no external equivalent. Kept because correctness requires them.
 | Squad-to-Squad destinations | Reach another Squad's entry. Resolve to a failed handoff today. |
 | Transient-Squad destinations | An inline definition with no saved identity. Resolve to a failed handoff today. |
 | Dynamic destinations | A call to the customer's routing server. Largest of the three: an SSRF boundary that must reuse the hardened outbound client, not a new one. |
-| Public Vapi-compatible `/squad` REST surface | Contract unverified. We have a dashboard API at `dashboard/v1/squads`. |
+| Public `/squad` inline/member-version/destination writes | Verified shapes do not yet map losslessly to current Acalys persistence; the saved-Assistant CRUD subset is built. |
 | Chat / Session squad participation | Those domains do not exist in Acalys yet. |
 | Campaign squad targets | Campaigns do not exist yet. |
 | Inbound telephony squads | No telephony plane yet. |

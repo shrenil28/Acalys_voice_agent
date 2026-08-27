@@ -54,6 +54,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     { name: "Assistant Versions" },
     { name: "Assistant Tool Bindings" },
     { name: "Public Assistants" },
+    { name: "Public Squads" },
     { name: "Calls" },
     { name: "Dashboard Calls" },
   ],

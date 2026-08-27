@@ -93,6 +93,13 @@ describe("OpenAPI route coverage", () => {
     expect(routes.length).toBeGreaterThan(60);
     expect(routes).toContainEqual({ method: "get", path: "/dashboard/v1/squads" });
     expect(routes).toContainEqual({ method: "put", path: "/dashboard/v1/squads/{id}/composition" });
+    expect(routes).toEqual(expect.arrayContaining([
+      { method: "get", path: "/squad" },
+      { method: "post", path: "/squad" },
+      { method: "get", path: "/squad/{id}" },
+      { method: "patch", path: "/squad/{id}" },
+      { method: "delete", path: "/squad/{id}" },
+    ]));
   });
 
   it("documents every registered route", () => {
