@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   createAssistant as createAssistantRequest,
   duplicateAssistant as duplicateAssistantRequest,
@@ -497,6 +497,7 @@ export function useAssistants(initialSelectedId?: string) {
   }, [initialSelectedId]);
 
   const [saveError, setSaveError] = useState<string | null>(null);
+  const writeChains = useRef(new Map<string, Promise<void>>());
 
   /**
    * Apply an edit locally, then persist it.
@@ -506,10 +507,10 @@ export function useAssistants(initialSelectedId?: string) {
    * was invisible to the runtime, to other members of the organization, and to every other
    * device.
    *
-   * The local write stays, but only as an optimistic view: the editor reacts immediately, and
-   * if the server rejects the change it is rolled back rather than left showing a value that
-   * was never stored. The revision goes out as If-Match, so an editor working from stale state
-   * gets a conflict instead of silently overwriting a concurrent change.
+   * The local write stays as an optimistic view. Writes are serialized per Assistant so rapid
+   * keystrokes cannot race with the same revision; a rejected chain reloads server authority.
+   * The revision goes out as If-Match, so a stale editor conflicts instead of silently
+   * overwriting a concurrent change.
    */
   const persist = useCallback(
     async (
@@ -517,9 +518,9 @@ export function useAssistants(initialSelectedId?: string) {
       apply: (assistant: AcalysAssistant) => AcalysAssistant,
       send: (revision?: string) => Promise<AssistantSaveResult>,
     ) => {
-      const before = readStoredAssistants();
-      publishAssistants(before.map((item) => (item.id === id ? apply(item) : item)));
-      try {
+      publishAssistants(readStoredAssistants().map((item) => (item.id === id ? apply(item) : item)));
+      const save = async () => {
+        try {
         // Fail closed on an unknown revision. The list endpoint returns Assistants without
         // their ETags, so after a reload nothing here knows one, and a save without If-Match
         // is applied unconditionally by the server -- a blind overwrite of whatever landed in
@@ -532,10 +533,21 @@ export function useAssistants(initialSelectedId?: string) {
         const result = await send(revision);
         if (result.revision) assistantRevisions.set(id, result.revision);
         setSaveError(null);
-      } catch (error) {
-        publishAssistants(before);
-        setSaveError(error instanceof Error ? error.message : "Could not save the Assistant.");
-      }
+        } catch (error) {
+          // Do not restore the snapshot captured before this edit: later optimistic edits may
+          // already be visible, and rolling the old snapshot back would erase them. Reload the
+          // server authority after the serialized chain settles instead.
+          setSaveError(error instanceof Error ? error.message : "Could not save the Assistant.");
+          assistantRevisions.delete(id);
+          setReloadToken((token) => token + 1);
+        }
+      };
+      const previous = writeChains.current.get(id) ?? Promise.resolve();
+      const operation = previous.catch(() => undefined).then(save);
+      writeChains.current.set(id, operation);
+      void operation.finally(() => {
+        if (writeChains.current.get(id) === operation) writeChains.current.delete(id);
+      });
     },
     [],
   );
@@ -630,6 +642,7 @@ export function useAssistants(initialSelectedId?: string) {
   }, [initialSelectedId]);
 
   const duplicateAssistant = useCallback(async (id: string) => {
+    await writeChains.current.get(id);
     const current = readStoredAssistants();
     const target = current.find((assistant) => assistant.id === id);
     if (!target) return undefined;
@@ -645,6 +658,7 @@ export function useAssistants(initialSelectedId?: string) {
   }, [initialSelectedId]);
 
   const deleteAssistant = useCallback(async (id: string) => {
+    await writeChains.current.get(id);
     await deleteAssistantRequest(id);
     publishAssistants(readStoredAssistants().filter((assistant) => assistant.id !== id));
   }, []);

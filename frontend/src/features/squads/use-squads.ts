@@ -142,7 +142,12 @@ export function useSquadsStore(): SquadsStore {
         setSquads(await listSquads(assistantName, signal));
         setError(null);
       } catch (cause) {
-        if ((cause as Error)?.name === "AbortError") return;
+        // Decided from the signal this load owns, not from the shape of the rejection: a load
+        // the store itself cancelled has not failed, and there is nobody left to tell. Asking
+        // the error what it was named made that judgement depend on every layer in between
+        // preserving the name, and one that wrapped it turned an ordinary remount into
+        // "Could not save" over a page that had not been asked to save anything.
+        if (signal?.aborted) return;
         setError(messageOf(cause));
       } finally {
         if (!signal?.aborted) setHydrated(true);
@@ -173,6 +178,7 @@ export function useSquadsStore(): SquadsStore {
       if (!assistant) return null;
 
       const first = memberFrom({ id: assistant.id, name: assistant.name }, [], 0);
+      setError(null);
       try {
         const created = await createSquadRequest(
           {
@@ -199,6 +205,7 @@ export function useSquadsStore(): SquadsStore {
 
   const deleteSquad = useCallback(async (id: string) => {
     const target = squadsRef.current.find((squad) => squad.id === id);
+    setError(null);
     try {
       await deleteSquadRequest(id, target?.revision);
       setSquads((current) => current.filter((squad) => squad.id !== id));
@@ -350,6 +357,10 @@ export function useSquadsStore(): SquadsStore {
       if (!squad) return false;
 
       setSaving(true);
+      // Cleared as the attempt STARTS, not merely on success. The store is provider-scoped and
+      // outlives navigation between the list and the canvas, so one failure left the banner up
+      // over every later attempt -- reporting a request that was no longer the one in flight.
+      setError(null);
       try {
         const entryMemberName = entryNameOf(squad);
         const patched = await patchSquad(

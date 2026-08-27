@@ -1,4 +1,5 @@
 import { api } from "./client";
+import type { AcalysTool } from "@/types/acalys-tool";
 
 /**
  * Tools, and which of them an Assistant uses.
@@ -20,8 +21,42 @@ export type DashboardTool = {
   draft: boolean;
 };
 
-export async function listTools(signal?: AbortSignal): Promise<DashboardTool[]> {
-  return api.get<DashboardTool[]>("/tools", signal ? { signal } : {});
+export async function listTools(signal?: AbortSignal): Promise<Array<AcalysTool & { latestVersion: string | null }>> {
+  return api.get<Array<AcalysTool & { latestVersion: string | null }>>("/tools", signal ? { signal } : {});
+}
+
+export type ToolWithRevision = { tool: AcalysTool; revision?: string };
+
+export async function getTool(id: string, signal?: AbortSignal): Promise<ToolWithRevision> {
+  const response = await api.getMeta<AcalysTool>(`/tools/${encodeURIComponent(id)}`, signal ? { signal } : {});
+  return { tool: response.data, ...(response.etag ? { revision: response.etag } : {}) };
+}
+
+export async function createTool(
+  name: string,
+  apiType: string,
+  idempotencyKey: string,
+): Promise<ToolWithRevision> {
+  const response = await api.postIdempotentMeta<AcalysTool>("/tools", { name, apiType }, idempotencyKey);
+  return { tool: response.data, ...(response.etag ? { revision: response.etag } : {}) };
+}
+
+export async function patchTool(
+  id: string,
+  updates: Partial<AcalysTool>,
+  revision?: string,
+): Promise<ToolWithRevision> {
+  const response = await api.patchMeta<AcalysTool>(`/tools/${encodeURIComponent(id)}`, updates, revision);
+  return { tool: response.data, ...(response.etag ? { revision: response.etag } : {}) };
+}
+
+export async function publishTool(id: string, revision?: string): Promise<ToolWithRevision> {
+  const response = await api.postMeta<AcalysTool>(`/tools/${encodeURIComponent(id)}/publish`, {}, revision);
+  return { tool: response.data, ...(response.etag ? { revision: response.etag } : {}) };
+}
+
+export async function deleteTool(id: string, revision?: string): Promise<void> {
+  await api.delete(`/tools/${encodeURIComponent(id)}`, revision);
 }
 
 /**

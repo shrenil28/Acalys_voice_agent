@@ -45,7 +45,18 @@ const ICONS_BASE = "/assets/assistants/icons";
 
 const nodeTypes = { squadMember: SquadMemberNode };
 
-const FIT_VIEW_OPTIONS = { padding: 0.25, maxZoom: 1, duration: 300 };
+/**
+ * Reserves screen space for the floating chrome rather than padding evenly around the
+ * bounds: a flat fraction lets a new Squad's first member fit-view directly beneath the
+ * "Build squad" panel, close enough that the panel's blur visibly picks up the card's
+ * edge underneath it. The asymmetric padding below keeps node bounds clear of the panel
+ * (top-left, ~190px tall) and the dock (bottom-center, ~65px tall) at any zoom.
+ */
+const FIT_VIEW_OPTIONS = {
+  padding: { top: "210px", bottom: "95px", left: "48px", right: "48px" },
+  maxZoom: 1,
+  duration: 300,
+} as const;
 
 /** Keep both the viewport and squad members unconstrained in every direction. */
 const INFINITE_CANVAS_EXTENT: [[number, number], [number, number]] = [
@@ -645,7 +656,12 @@ function SquadCanvas({ squadId }: { squadId: string }) {
                 updateMember(squadId, selectedMember.id, { overrides });
                 setDirty(true);
               }}
-              onEditAssistant={() => router.push(`/assistants/${selectedMember.assistantId}`)}
+              onEditAssistant={() => {
+                // A transient member is defined inline and has no saved Assistant to open,
+                // so there is no id to address one with.
+                if (!selectedMember.assistantId) return;
+                router.push(`/assistants/${encodeURIComponent(selectedMember.assistantId)}`);
+              }}
               onRemove={() => {
                 handleDeleteMember(selectedMember.id);
                 setSelectedMemberId(null);

@@ -48,6 +48,7 @@ export type ApiKeysStatus =
 const SCOPE_PRESETS: Record<ApiKeyScope, string[]> = {
   private: [
     "assistant:read", "assistant:write",
+    "squad:read", "squad:write",
     "folder:read", "folder:write",
     "tool:read", "tool:write",
     "call:read", "call:write",

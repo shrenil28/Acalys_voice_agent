@@ -112,6 +112,13 @@ async function requestMeta<T>(path: string, init: RequestInit = {}): Promise<Api
     } catch (error) {
       if (error instanceof AcalysApiError) throw error;
       if ((error as Error)?.name === "AbortError") {
+        // Only OUR timeout aborts `controller`. Any other abort came from the caller, which
+        // cancelled the request on purpose -- a view unmounting, a newer query superseding an
+        // older one -- and that is not a failure to report. Rethrowing the abort unchanged is
+        // what lets a caller keep recognising its own cancellation by name; relabelling it as
+        // a 504 told users the API had timed out when nothing had even been asked of it. It is
+        // also not retried: nobody is waiting for the answer.
+        if (!controller.signal.aborted) throw error;
         if (attempt < attempts && method === "GET") {
           await sleep(backoffMs(attempt));
           continue;
@@ -125,7 +132,9 @@ async function requestMeta<T>(path: string, init: RequestInit = {}): Promise<Api
           true,
         );
       }
-      if (attempt < attempts && method === "GET") {
+      // A transport failure on a request the caller has already cancelled is not worth a
+      // second attempt either, whatever shape the rejection arrived in.
+      if (attempt < attempts && method === "GET" && !init.signal?.aborted) {
         await sleep(backoffMs(attempt));
         continue;
       }
@@ -165,6 +174,12 @@ export const api = {
     }),
   postIdempotent: <T>(path: string, body: unknown, key: string, etag?: string) =>
     request<T>(path, {
+      method: "POST",
+      headers: withEtag(etag, { "idempotency-key": key }),
+      body: JSON.stringify(body),
+    }),
+  postIdempotentMeta: <T>(path: string, body: unknown, key: string, etag?: string) =>
+    requestMeta<T>(path, {
       method: "POST",
       headers: withEtag(etag, { "idempotency-key": key }),
       body: JSON.stringify(body),

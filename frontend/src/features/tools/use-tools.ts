@@ -1,173 +1,148 @@
 "use client";
 
-import { createContext, useCallback, useContext, useSyncExternalStore } from "react";
-import { createInitialTools } from "@/features/tools/tools-data";
-import {
-  DEFAULT_DTMF,
-  DEFAULT_FUNCTION,
-  DEFAULT_INTEGRATION,
-  DEFAULT_HANDOFF,
-  DEFAULT_QUERY,
-  EMPTY_SCHEMA,
-  DEFAULT_SIP_REQUEST,
-  DEFAULT_SMS,
-  DEFAULT_VOICEMAIL,
-  createMessage,
-  type AcalysTool,
-  type MessageTrigger,
-  type ToolMessage,
-} from "@/types/acalys-tool";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import type { AcalysTool } from "@/types/acalys-tool";
+import { createTool as createToolRequest, deleteTool as deleteToolRequest, getTool, listTools, patchTool, publishTool as publishToolRequest } from "@/lib/api/tools";
 
-const STORAGE_KEY = "acalys.tools.v1";
-
-/* Tools are shared by the list route and the /tools/<id> detail route, and
- * survive reloads, so they live in an external store rather than component
- * state — same shape as the squads store. */
-
-let cache: AcalysTool[] | null = null;
-const listeners = new Set<() => void>();
-const EMPTY: AcalysTool[] = [];
-
-const TRIGGERS: MessageTrigger[] = [
-  "request-start",
-  "request-complete",
-  "request-failed",
-  "request-response-delayed",
-];
-
-/**
- * Tools saved before a field existed come back missing it, so every stored
- * tool is filled out against the current shape on read rather than trusting
- * whatever JSON happens to be in storage.
- */
-function normalizeTool(raw: Partial<AcalysTool>): AcalysTool {
-  const messages = (raw.messages ?? []).map((m: Partial<ToolMessage>) => ({
-    ...createMessage(
-      TRIGGERS.includes(m.trigger as MessageTrigger)
-        ? (m.trigger as MessageTrigger)
-        : "request-start",
-    ),
-    ...m,
-    id: m.id ?? crypto.randomUUID(),
-  }));
-
-  return {
-    id: raw.id ?? crypto.randomUUID(),
-    name: raw.name ?? "untitled_tool",
-    apiType: raw.apiType ?? "function",
-    version: raw.version ?? "v1",
-    draft: raw.draft ?? false,
-    description: raw.description ?? "",
-    destinations: raw.destinations ?? [],
-    voicemail: { ...DEFAULT_VOICEMAIL, ...raw.voicemail },
-    dtmf: { ...DEFAULT_DTMF, ...raw.dtmf },
-    sms: { ...DEFAULT_SMS, ...raw.sms },
-    sip: { ...DEFAULT_SIP_REQUEST, ...raw.sip },
-    handoff: { ...DEFAULT_HANDOFF, ...raw.handoff },
-    query: { ...DEFAULT_QUERY, ...raw.query },
-    fn: { ...DEFAULT_FUNCTION, ...raw.fn },
-    integration: { ...DEFAULT_INTEGRATION, ...raw.integration },
-    async: raw.async ?? false,
-    strict: raw.strict ?? false,
-    parameters: raw.parameters ?? EMPTY_SCHEMA,
-    messages: messages.length > 0 ? messages : [createMessage("request-start")],
-    createdAt: raw.createdAt ?? new Date().toISOString(),
-  };
-}
-
-function readTools(): AcalysTool[] {
-  if (cache) return cache;
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    cache = raw
-      ? (JSON.parse(raw) as Partial<AcalysTool>[]).map(normalizeTool)
-      : createInitialTools();
-  } catch {
-    cache = createInitialTools();
-  }
-  return cache;
-}
-
-function writeTools(next: AcalysTool[]) {
-  cache = next;
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // Quota or private-mode failures shouldn't break the editor.
-  }
-  for (const listener of listeners) listener();
-}
-
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
-
-function serverSnapshot() {
-  return EMPTY;
-}
-
-const noopSubscribe = () => () => {};
-const onClient = () => true;
-const onServer = () => false;
+type PendingToolWrite = { patch: Partial<AcalysTool>; running: boolean };
 
 export type ToolsStore = {
   tools: AcalysTool[];
   hydrated: boolean;
-  createTool: (name: string, apiType: string) => AcalysTool;
+  error: string | null;
+  createTool: (name: string, apiType: string) => Promise<AcalysTool>;
   updateTool: (id: string, updates: Partial<AcalysTool>) => void;
-  deleteTool: (id: string) => void;
-  publishTool: (id: string) => void;
+  deleteTool: (id: string) => Promise<boolean>;
+  publishTool: (id: string) => Promise<boolean>;
 };
 
+/** Server-backed Tool editor with optimistic, revision-fenced, serialized writes per Tool. */
 export function useToolsStore(): ToolsStore {
-  const tools = useSyncExternalStore(subscribe, readTools, serverSnapshot);
-  const hydrated = useSyncExternalStore(noopSubscribe, onClient, onServer);
+  const [tools, setTools] = useState<AcalysTool[]>([]);
+  const [hydrated, setHydrated] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const revisions = useRef(new Map<string, string>());
+  const pending = useRef(new Map<string, PendingToolWrite>());
 
-  const createTool = useCallback((name: string, apiType: string) => {
-    const tool: AcalysTool = {
-      id: crypto.randomUUID(),
-      name,
-      apiType,
-      version: "v1",
-      draft: false,
-      description: "",
-      destinations: [],
-      async: false,
-      strict: false,
-      parameters: EMPTY_SCHEMA,
-      voicemail: DEFAULT_VOICEMAIL,
-      dtmf: DEFAULT_DTMF,
-      sms: DEFAULT_SMS,
-      sip: DEFAULT_SIP_REQUEST,
-      handoff: DEFAULT_HANDOFF,
-      query: DEFAULT_QUERY,
-      fn: DEFAULT_FUNCTION,
-      integration: DEFAULT_INTEGRATION,
-      messages: [createMessage("request-start")],
-      createdAt: new Date().toISOString(),
-    };
-    // New tools land at the top of the list.
-    writeTools([tool, ...readTools()]);
-    return tool;
+  const commit = useCallback((change: (current: AcalysTool[]) => AcalysTool[]) => setTools(change), []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void listTools(controller.signal).then((rows) => {
+      if (controller.signal.aborted) return;
+      commit(() => rows);
+      setError(null);
+      setHydrated(true);
+    }).catch((cause: unknown) => {
+      if (controller.signal.aborted) return;
+      setError(cause instanceof Error ? cause.message : "Could not load Tools.");
+      setHydrated(true);
+    });
+    return () => controller.abort();
+  }, [commit]);
+
+  const ensureRevision = useCallback(async (id: string): Promise<string | undefined> => {
+    const known = revisions.current.get(id);
+    if (known) return known;
+    const current = await getTool(id);
+    if (current.revision) revisions.current.set(id, current.revision);
+    return current.revision;
   }, []);
+
+  const flush = useCallback(async (id: string): Promise<void> => {
+    const state = pending.current.get(id);
+    if (!state || state.running || Object.keys(state.patch).length === 0) return;
+    state.running = true;
+    const sent = state.patch;
+    state.patch = {};
+    let succeeded = false;
+    try {
+      const saved = await patchTool(id, sent, await ensureRevision(id));
+      if (saved.revision) revisions.current.set(id, saved.revision);
+      const later = pending.current.get(id)?.patch ?? {};
+      commit((current) => current.map((tool) => tool.id === id ? { ...saved.tool, ...later, draft: true } : tool));
+      setError(null);
+      succeeded = true;
+    } catch (cause) {
+      const current = pending.current.get(id);
+      if (current) current.patch = { ...sent, ...current.patch };
+      // A precondition failure means this revision is no longer authoritative. The next
+      // deliberate edit re-reads the Tool and obtains a fresh ETag before retrying.
+      revisions.current.delete(id);
+      setError(cause instanceof Error ? cause.message : "Could not save the Tool.");
+    } finally {
+      const current = pending.current.get(id);
+      if (current) current.running = false;
+      if (succeeded && current && Object.keys(current.patch).length > 0) void flush(id);
+    }
+  }, [commit, ensureRevision]);
+
+  const createTool = useCallback(async (name: string, apiType: string) => {
+    try {
+      const created = await createToolRequest(name, apiType, `webop_${crypto.randomUUID()}`);
+      if (created.revision) revisions.current.set(created.tool.id, created.revision);
+      commit((current) => [created.tool, ...current]);
+      setError(null);
+      return created.tool;
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not create the Tool.");
+      throw cause;
+    }
+  }, [commit]);
 
   const updateTool = useCallback((id: string, updates: Partial<AcalysTool>) => {
-    writeTools(
-      // Any edit puts the tool back into draft until it's published again.
-      readTools().map((t) => (t.id === id ? { ...t, ...updates, draft: true } : t)),
-    );
-  }, []);
+    const body = Object.fromEntries(Object.entries(updates).filter(([key]) => (
+      !["id", "apiType", "version", "draft", "createdAt", "latestVersion"].includes(key)
+    ))) as Partial<AcalysTool>;
+    if (Object.keys(body).length === 0) return;
+    commit((current) => current.map((tool) => tool.id === id ? { ...tool, ...body, draft: true } : tool));
+    const state = pending.current.get(id) ?? { patch: {}, running: false };
+    state.patch = { ...state.patch, ...body };
+    pending.current.set(id, state);
+    setError(null);
+    void flush(id);
+  }, [commit, flush]);
 
-  const deleteTool = useCallback((id: string) => {
-    writeTools(readTools().filter((t) => t.id !== id));
-  }, []);
+  const publishTool = useCallback(async (id: string) => {
+    try {
+      await flush(id);
+      const state = pending.current.get(id);
+      if (state?.running || Object.keys(state?.patch ?? {}).length > 0) {
+        setError("Wait for pending Tool changes to finish saving before publishing.");
+        return false;
+      }
+      const published = await publishToolRequest(id, await ensureRevision(id));
+      if (published.revision) revisions.current.set(id, published.revision);
+      commit((current) => current.map((tool) => tool.id === id ? published.tool : tool));
+      setError(null);
+      return true;
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not publish the Tool.");
+      return false;
+    }
+  }, [commit, ensureRevision, flush]);
 
-  const publishTool = useCallback((id: string) => {
-    writeTools(readTools().map((t) => (t.id === id ? { ...t, draft: false } : t)));
-  }, []);
+  const deleteTool = useCallback(async (id: string) => {
+    try {
+      await flush(id);
+      const state = pending.current.get(id);
+      if (state?.running || Object.keys(state?.patch ?? {}).length > 0) {
+        setError("Wait for pending Tool changes to finish saving before deleting.");
+        return false;
+      }
+      await deleteToolRequest(id, await ensureRevision(id));
+      pending.current.delete(id);
+      revisions.current.delete(id);
+      commit((current) => current.filter((tool) => tool.id !== id));
+      setError(null);
+      return true;
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not delete the Tool.");
+      return false;
+    }
+  }, [commit, ensureRevision, flush]);
 
-  return { tools, hydrated, createTool, updateTool, deleteTool, publishTool };
+  return { tools, hydrated, error, createTool, updateTool, deleteTool, publishTool };
 }
 
 export const ToolsContext = createContext<ToolsStore | null>(null);

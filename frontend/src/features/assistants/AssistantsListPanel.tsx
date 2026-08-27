@@ -17,6 +17,12 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
+  createAssistantFolder,
+  deleteAssistantFolder,
+  listAssistantFolders,
+  renameAssistantFolder,
+} from "@/lib/api/assistant-folders";
+import {
   ASSISTANT_TEMPLATES,
   type AssistantTemplateId,
 } from "./assistant-templates";
@@ -43,43 +49,13 @@ type AssistantsListPanelProps = {
   onCreateAssistantFromTemplate: (templateId: AssistantTemplateId) => Assistant | Promise<Assistant>;
   onMoveAssistant: (assistantId: string, folderId: string | null) => void;
   onReorderAssistants: (orderedIds: string[], folderId: string | null) => void;
+  onReloadAssistants: () => void;
 };
 
 const MIN_PANEL_WIDTH = 220;
 const MAX_PANEL_WIDTH = 480;
 const DEFAULT_PANEL_WIDTH = 280;
 const ICONS_BASE = "/assets/assistants/icons";
-const FOLDER_STORAGE_KEY = "acalys.assistant-folders.v1";
-
-function readFolders(): AssistantFolder[] {
-  if (typeof window === "undefined") return [];
-  try {
-    const raw = window.localStorage.getItem(FOLDER_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((item): item is AssistantFolder => {
-      if (!item || typeof item !== "object") return false;
-      const value = item as Partial<AssistantFolder>;
-      return typeof value.id === "string"
-        && value.id.length > 0
-        && typeof value.name === "string"
-        && value.name.trim().length > 0
-        && typeof value.isExpanded === "boolean";
-    });
-  } catch {
-    return [];
-  }
-}
-
-function persistFolders(folders: AssistantFolder[]) {
-  try {
-    window.localStorage.setItem(FOLDER_STORAGE_KEY, JSON.stringify(folders));
-  } catch {
-    // Folder persistence is a convenience layer; keep the live panel usable.
-  }
-}
-
 export function AssistantsListPanel({
   assistants,
   selectedId,
@@ -88,10 +64,10 @@ export function AssistantsListPanel({
   onCreateAssistantFromTemplate,
   onMoveAssistant,
   onReorderAssistants,
+  onReloadAssistants,
 }: AssistantsListPanelProps) {
-  // This panel only mounts after the parent Assistant store reports client hydration,
-  // so a lazy read avoids both a server mismatch and React 19 set-state-in-effect.
-  const [folders, setFolders] = useState<AssistantFolder[]>(readFolders);
+  const [folders, setFolders] = useState<AssistantFolder[]>([]);
+  const [folderError, setFolderError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH);
   const [isResizing, setIsResizing] = useState(false);
@@ -112,12 +88,21 @@ export function AssistantsListPanel({
   const activeResizeCleanupRef = useRef<(() => void) | null>(null);
 
   const commitFolders = (change: (current: AssistantFolder[]) => AssistantFolder[]) => {
-    setFolders((current) => {
-      const next = change(current);
-      persistFolders(next);
-      return next;
-    });
+    setFolders(change);
   };
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void listAssistantFolders(controller.signal).then((remote) => {
+      setFolders(remote.map((folder) => ({ ...folder, isExpanded: true })));
+      setFolderError(null);
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) {
+        setFolderError(error instanceof Error ? error.message : "Could not load folders.");
+      }
+    });
+    return () => controller.abort();
+  }, []);
 
   useEffect(() => {
     if (!openAssistantMenuId && !openFolderMenuId && !isTemplatesMenuOpen) return;
@@ -173,30 +158,46 @@ export function AssistantsListPanel({
     setIsTemplatesMenuOpen(false);
   };
 
-  const createFolder = () => {
+  const createFolder = async () => {
     const name = newFolderName.trim();
     if (!name) return;
-    commitFolders((current) => [
-      ...current,
-      { id: `folder-${crypto.randomUUID()}`, name, isExpanded: true },
-    ]);
-    setNewFolderName("");
-    setIsCreateFolderOpen(false);
-  };
-
-  const deleteFolder = (folderId: string) => {
-    for (const assistant of assistants) {
-      if (assistant.folderId === folderId) onMoveAssistant(assistant.id, null);
+    try {
+      const folder = await createAssistantFolder(name);
+      commitFolders((current) => [...current, { ...folder, isExpanded: true }]);
+      setFolderError(null);
+      setNewFolderName("");
+      setIsCreateFolderOpen(false);
+    } catch (error) {
+      setFolderError(error instanceof Error ? error.message : "Could not create folder.");
     }
-    commitFolders((current) => current.filter((folder) => folder.id !== folderId));
   };
 
-  const saveFolderRename = (folderId: string) => {
+  const deleteFolder = async (folderId: string) => {
+    try {
+      await deleteAssistantFolder(folderId);
+      commitFolders((current) => current.filter((folder) => folder.id !== folderId));
+      setFolderError(null);
+      // Folder deletion moves its Assistants to root atomically on the server. Reload their
+      // new folder IDs and revisions rather than issuing stale, duplicate move requests.
+      onReloadAssistants();
+    } catch (error) {
+      setFolderError(error instanceof Error ? error.message : "Could not delete folder.");
+    }
+  };
+
+  const saveFolderRename = async (folderId: string) => {
     const name = editingFolderName.trim();
     if (name) {
-      commitFolders((current) => current.map((folder) => (
-        folder.id === folderId ? { ...folder, name } : folder
-      )));
+      try {
+        const renamed = await renameAssistantFolder(folderId, name);
+        commitFolders((current) => current.map((folder) => (
+          folder.id === folderId ? { ...folder, name: renamed.name } : folder
+        )));
+        setFolderError(null);
+      } catch (error) {
+        setFolderError(error instanceof Error ? error.message : "Could not rename folder.");
+        return;
+      }
     }
     setEditingFolderId(null);
   };
@@ -571,6 +572,11 @@ export function AssistantsListPanel({
       >
         <div className="h-full w-full overflow-hidden">
           <div className="flex h-full w-full flex-col gap-0.5 overflow-x-hidden overflow-y-auto p-2">
+            {folderError ? (
+              <p role="alert" className="mb-1 rounded-md border border-rose-900/60 bg-rose-950/40 px-2 py-1.5 text-xs text-rose-300">
+                {folderError}
+              </p>
+            ) : null}
             {filteredAssistants.length === 0 && folders.length === 0 ? (
               <p className="py-8 text-center text-sm text-zinc-400">No assistants found</p>
             ) : (
@@ -621,10 +627,10 @@ export function AssistantsListPanel({
                               value={editingFolderName}
                               onChange={(event) => setEditingFolderName(event.target.value)}
                               onKeyDown={(event) => {
-                                if (event.key === "Enter") saveFolderRename(folder.id);
+                                if (event.key === "Enter") event.currentTarget.blur();
                                 if (event.key === "Escape") setEditingFolderId(null);
                               }}
-                              onBlur={() => saveFolderRename(folder.id)}
+                              onBlur={() => void saveFolderRename(folder.id)}
                               onClick={(event) => event.stopPropagation()}
                               className="w-36 rounded border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-xs font-medium text-white outline-none focus:border-zinc-500"
                             />
@@ -663,7 +669,7 @@ export function AssistantsListPanel({
                               <button
                                 type="button"
                                 onClick={() => {
-                                  deleteFolder(folder.id);
+                                  void deleteFolder(folder.id);
                                   setOpenFolderMenuId(null);
                                 }}
                                 className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-rose-400 transition-colors hover:bg-zinc-800 hover:text-rose-300"
@@ -718,7 +724,7 @@ export function AssistantsListPanel({
               value={newFolderName}
               onChange={(event) => setNewFolderName(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && newFolderName.trim()) createFolder();
+                if (event.key === "Enter" && newFolderName.trim()) void createFolder();
               }}
               className="w-full rounded-lg border border-input bg-background px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-foreground transition-colors focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
             />
@@ -732,7 +738,7 @@ export function AssistantsListPanel({
               </button>
               <button
                 type="button"
-                onClick={createFolder}
+                onClick={() => void createFolder()}
                 disabled={!newFolderName.trim()}
                 className="cursor-pointer rounded-lg bg-primary px-4 py-2 text-xs font-semibold text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
               >

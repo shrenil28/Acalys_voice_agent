@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { AcalysAssistant } from "@/types/acalys-assistant";
@@ -52,8 +52,15 @@ function toListAssistant(assistant: AcalysAssistant): ListAssistant {
   };
 }
 
-export function AssistantsView() {
-  const requestedAssistantId = useSearchParams().get("assistant") ?? undefined;
+export function AssistantsView({ assistantId }: { assistantId?: string } = {}) {
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  /**
+   * The route segment wins; `?assistant=` is the older spelling the Logs table still links
+   * with, kept working here and rewritten to the path form by the effect below.
+   */
+  const requestedAssistantId = assistantId ?? searchParams.get("assistant") ?? undefined;
 
   const {
     assistants,
@@ -74,6 +81,7 @@ export function AssistantsView() {
     duplicateAssistant,
     deleteAssistant,
     reorderAssistants,
+    reloadAssistants,
     isCallActive,
     setIsCallActive,
     isComposerOpen,
@@ -149,6 +157,28 @@ export function AssistantsView() {
       current: true,
     },
   ]);
+
+  /**
+   * The open Assistant is what the URL says.
+   *
+   * Selection used to live only in component state, so every Assistant shared the one
+   * `/assistants` address: a reload lost which one was open, the editor could not be linked
+   * to, and Back did not step between them. This puts the id on the path, including for the
+   * Assistant selected by default, and upgrades a `?assistant=` link to the same address.
+   *
+   * `replace` rather than `push` so picking through the list does not bury the previous page
+   * under one history entry per click.
+   */
+  useEffect(() => {
+    if (!selectedId) return;
+    const target = `/assistants/${selectedId}`;
+    if (pathname === target) return;
+    const params = new URLSearchParams(searchParams.toString());
+    // The path now carries what this parameter used to say.
+    params.delete("assistant");
+    const search = params.toString();
+    router.replace(search ? `${target}?${search}` : target, { scroll: false });
+  }, [pathname, router, searchParams, selectedId]);
 
   useEffect(() => {
     const compact = window.matchMedia("(max-width: 1199px)");
@@ -248,6 +278,7 @@ export function AssistantsView() {
             onCreateAssistantFromTemplate={async (templateId) => toListAssistant(await createAssistantFromTemplate(templateId))}
             onMoveAssistant={(assistantId, folderId) => updateAssistant(assistantId, { folderId })}
             onReorderAssistants={reorderAssistants}
+            onReloadAssistants={reloadAssistants}
           />
         </div>
       ) : null}

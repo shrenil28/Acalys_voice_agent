@@ -12,7 +12,7 @@ import { BuildSquadModal } from "./BuildSquadModal";
 
 export function SquadsView() {
   const router = useRouter();
-  const { squads, hydrated, assistantOptions, createSquad, deleteSquad } = useSquads();
+  const { squads, hydrated, error, assistantOptions, createSquad, deleteSquad } = useSquads();
   const [isComposerOpen, setIsComposerOpen] = useState(false);
   const [isBuildOpen, setIsBuildOpen] = useState(false);
 
@@ -48,6 +48,18 @@ export function SquadsView() {
           </div>
         </header>
 
+        {error ? (
+          // A create or delete that failed must say so. Without this the dialog simply closes
+          // and the user is left on an unchanged list, with no way to learn the server refused.
+          <div
+            role="alert"
+            className="flex items-start gap-2 border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-sm text-red-200"
+          >
+            <span className="font-medium">Could not save:</span>
+            <span className="min-w-0 flex-1">{error}</span>
+          </div>
+        ) : null}
+
         {/* Nothing renders until storage is read, so the empty state can't flash. */}
         {!hydrated ? (
           <div className="flex-1" />
@@ -78,7 +90,7 @@ export function SquadsView() {
             const squad = await createSquad(name, assistantId);
             setIsBuildOpen(false);
             // Creating a squad drops you straight onto its canvas. A failed create leaves the
-            // user on the list, where the store's error is shown.
+            // user on the list, where the store's error is shown in the banner above.
             if (squad) router.push(`/squads/${squad.id}`);
           }}
         />

@@ -10,7 +10,7 @@ import type { AcalysTool } from "@/types/acalys-tool";
 
 export function ToolsView({ selectedId }: { selectedId?: string }) {
   const router = useRouter();
-  const { tools, hydrated, createTool, updateTool, deleteTool, publishTool } = useTools();
+  const { tools, hydrated, error, createTool, updateTool, deleteTool, publishTool } = useTools();
   const [query, setQuery] = useState("");
   const [listCollapsed, setListCollapsed] = useState(false);
 
@@ -26,8 +26,9 @@ export function ToolsView({ selectedId }: { selectedId?: string }) {
           onQueryChange={setQuery}
           onSelect={(id) => router.push(`/tools/${id}`)}
           onCreate={(type) => {
-            const tool = createTool(type.name, type.apiType);
-            router.push(`/tools/${tool.id}`);
+            void createTool(type.name, type.apiType)
+              .then((tool) => router.push(`/tools/${tool.id}`))
+              .catch(() => { /* The store surfaces the actionable error banner. */ });
           }}
         />
       ) : null}
@@ -38,10 +39,11 @@ export function ToolsView({ selectedId }: { selectedId?: string }) {
           listCollapsed={listCollapsed}
           onToggleList={() => setListCollapsed((v) => !v)}
           onChange={(updates: Partial<AcalysTool>) => updateTool(selected.id, updates)}
-          onPublish={() => publishTool(selected.id)}
+          onPublish={() => { void publishTool(selected.id); }}
           onDelete={() => {
-            deleteTool(selected.id);
-            router.push("/tools");
+            void deleteTool(selected.id).then((deleted) => {
+              if (deleted) router.push("/tools");
+            });
           }}
         />
       ) : (
@@ -52,6 +54,11 @@ export function ToolsView({ selectedId }: { selectedId?: string }) {
           onToggleList={() => setListCollapsed((v) => !v)}
         />
       )}
+      {error ? (
+        <div role="alert" className="absolute bottom-4 right-4 z-50 max-w-md rounded-md border border-red-500/40 bg-red-950/95 px-3 py-2 text-sm text-red-100 shadow-xl">
+          {error}
+        </div>
+      ) : null}
     </div>
   );
 }

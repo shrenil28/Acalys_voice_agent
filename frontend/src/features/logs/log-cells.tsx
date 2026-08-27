@@ -27,11 +27,14 @@ export function MutedCell({ value }: { value: string | null }) {
 
 /**
  * The owner cell: name on top, id beneath, the whole thing a link.
- * Assistants open the Assistants page with that assistant selected; squads open
- * the Squads list.
+ * Each owner is addressed by id, so the link opens the one the row names rather
+ * than a list the reader then has to search.
  */
 export function OwnerCell({ owner }: { owner: LogOwner }) {
-  const href = owner.kind === "squad" ? "/squads" : `/assistants?assistant=${owner.id}`;
+  const href =
+    owner.kind === "squad"
+      ? `/squads/${encodeURIComponent(owner.id)}`
+      : `/assistants/${encodeURIComponent(owner.id)}`;
   const Icon = owner.kind === "squad" ? SquadsIcon : User;
 
   return (
