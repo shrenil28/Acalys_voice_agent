@@ -326,6 +326,123 @@ describe.sequential("runtime squad resolution", () => {
     })).rejects.toMatchObject({ code: "SQUAD_ADMITTED_VERSION_MISSING" });
   });
 
+  describe("destinations that reach outside the admitted Squad", () => {
+    /** A minimal inline Assistant that passes the same validation a published one did. */
+    const inlineAssistant = (name: string) => ({
+      schemaVersion: 2, name, reusableTools: [], tools: [], files: [],
+      transcriber: { provider: "deepgram", model: "nova", language: "en-US" },
+      model: { provider: "openai", model: "gpt-4o", temperature: 0, systemPrompt: `${name} prompt`, firstMessage: "", firstMessageMode: "user-speaks-first" },
+      voice: { provider: "openai", voiceId: "v", name: "V" },
+      analysis: { structuredDataSchema: "", summaryPrompt: "", successEvaluationPrompt: "", successEvaluationRubric: "Checklist" },
+      advanced: { silenceTimeoutSeconds: 30, maxDurationSeconds: 300, backgroundSound: "off", recordingEnabled: false, privacyMode: false },
+    });
+
+    it("enters another Squad at its own entry member when none is named", async () => {
+      const targetId = await twoMemberSquad("Target Squad");
+      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Source Squad"), "web");
+      const directory = new RuntimeGraphDirectory(graph, orgId, resolver);
+
+      const resolved = await directory.resolveTarget({
+        kind: "squad", squadId: targetId, entryMemberName: null,
+        squadOverrides: {}, assistantOverrides: {},
+      });
+      // The target Squad's author already decided who answers.
+      expect(resolved).toMatchObject({ memberName: "greeter", enteredSquad: true });
+    });
+
+    it("enters another Squad at a named member", async () => {
+      const targetId = await twoMemberSquad("Named Entry Squad");
+      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Named Source"), "web");
+      const directory = new RuntimeGraphDirectory(graph, orgId, resolver);
+
+      expect(await directory.resolveTarget({
+        kind: "squad", squadId: targetId, entryMemberName: "specialist",
+        squadOverrides: {}, assistantOverrides: {},
+      })).toMatchObject({ memberName: "specialist", enteredSquad: true });
+    });
+
+    it("routes from the entered Squad afterwards, not the one it left", async () => {
+      const targetId = await twoMemberSquad("Onward Squad");
+      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Onward Source"), "web");
+      const directory = new RuntimeGraphDirectory(graph, orgId, resolver);
+
+      await directory.resolveTarget({
+        kind: "squad", squadId: targetId, entryMemberName: null,
+        squadOverrides: {}, assistantOverrides: {},
+      });
+      // The greeter of the ENTERED Squad is now who the caller is with.
+      expect(directory.handoffToolsFor("greeter").map((tool) => tool.name)).toEqual(["handoff_to_specialist"]);
+    });
+
+    it("keeps the admitted Squad's policy after entering another one", async () => {
+      // Otherwise a Squad entered mid-call could raise a ceiling the operator set on the call.
+      const targetId = await twoMemberSquad("Policy Target");
+      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Policy Source"), "web");
+      const directory = new RuntimeGraphDirectory(graph, orgId, resolver);
+      const before = directory.policy();
+
+      await directory.resolveTarget({
+        kind: "squad", squadId: targetId, entryMemberName: null,
+        squadOverrides: {}, assistantOverrides: {},
+      });
+      expect(directory.policy()).toEqual(before);
+    });
+
+    it("treats a Squad that will not resolve as a failed handoff", async () => {
+      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Dangling Source"), "web");
+      const directory = new RuntimeGraphDirectory(graph, orgId, resolver);
+
+      // Reaching outside the admitted graph means reaching something nobody validated at
+      // admission. The assistant should be able to say so and carry on.
+      expect(await directory.resolveTarget({
+        kind: "squad", squadId: "sqd_does_not_exist", entryMemberName: null,
+        squadOverrides: {}, assistantOverrides: {},
+      })).toBeNull();
+    });
+
+    it("runs an inline Squad written on the destination", async () => {
+      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Inline Source"), "web");
+      const directory = new RuntimeGraphDirectory(graph, orgId, resolver);
+
+      const resolved = await directory.resolveTarget({
+        kind: "transient-squad",
+        squad: { members: [{ memberName: "overflow", assistant: inlineAssistant("Overflow") }] },
+        entryMemberName: null, squadOverrides: {}, assistantOverrides: {},
+      });
+      expect(resolved).toMatchObject({ memberName: "overflow", enteredSquad: true });
+      expect(resolved!.snapshot.model.systemPrompt).toBe("Overflow prompt");
+    });
+
+    it("refuses an inline Squad that would not pass validation as a real one", async () => {
+      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Bad Inline Source"), "web");
+      const directory = new RuntimeGraphDirectory(graph, orgId, resolver);
+
+      for (const squad of [
+        { members: [] },
+        { members: [{ memberName: "a", assistant: { nonsense: true } }] },
+        // Two members under one name make the entry selector ambiguous.
+        { members: [
+          { memberName: "dupe", assistant: inlineAssistant("A") },
+          { memberName: "dupe", assistant: inlineAssistant("B") },
+        ] },
+      ]) {
+        expect(await directory.resolveTarget({
+          kind: "transient-squad", squad: squad as Record<string, unknown>,
+          entryMemberName: null, squadOverrides: {}, assistantOverrides: {},
+        }), JSON.stringify(squad)).toBeNull();
+      }
+    });
+
+    it("still refuses a dynamic destination, which belongs behind the outbound client", async () => {
+      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Dynamic Source"), "web");
+      const directory = new RuntimeGraphDirectory(graph, orgId, resolver);
+      expect(await directory.resolveTarget({
+        kind: "dynamic", server: { url: "https://routing.example.com" },
+        parameters: {}, assistantOverrides: {},
+      })).toBeNull();
+    });
+  });
+
   it("gives a live session only the frozen graph to route from", async () => {
     const squadId = await twoMemberSquad("Directory Squad");
     const graph = await resolver.resolveSavedSquad(orgId, squadId, "web");

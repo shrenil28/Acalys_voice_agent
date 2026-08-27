@@ -1,44 +1,132 @@
 import type { HandoffTarget } from "./runtime-handoff.js";
 import type { ResolvedHandoffTarget, SquadRuntimeDirectory } from "./runtime-squad-directory.js";
-import type { RuntimeSquadGraph } from "./runtime-squad-resolution.service.js";
+import type { RuntimeSquadGraph, RuntimeSquadResolutionService } from "./runtime-squad-resolution.service.js";
 import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
+import type { RuntimeDynamicDestinationService } from "./runtime-dynamic-destination.service.js";
 
 /**
  * The directory a live session talks to, backed by the graph frozen at admission.
  *
- * It reads from that graph and nowhere else. No database call happens mid-conversation, which
- * is the point: a Squad edited while a call is in progress must not change who the caller is
- * routed to halfway through. The Call executes the multi-agent system it was admitted with.
+ * Member destinations are answered from that graph and nowhere else -- no database read happens
+ * for them mid-conversation, so a Squad edited while a call is in progress cannot reroute the
+ * caller. Destinations that reach OUTSIDE the admitted Squad are different: another Squad, or
+ * an inline definition, was never part of what was frozen, so they are resolved on demand and
+ * the resolution is confined to that one lookup.
  */
 export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
-  constructor(private readonly graph: RuntimeSquadGraph) {}
+  /** Squads entered mid-call, kept so a caller sent back to one is not re-resolved. */
+  private readonly entered = new Map<string, RuntimeSquadGraph>();
+  private current: RuntimeSquadGraph;
+
+  constructor(
+    private readonly admitted: RuntimeSquadGraph,
+    private readonly orgId?: string,
+    /** Absent for a Squad that cannot reach outside itself, which needs no further lookups. */
+    private readonly resolution?: Pick<RuntimeSquadResolutionService, "resolveSavedSquad" | "resolveTransientSquad">,
+    /** Absent when no destination asks a server where to route. */
+    private readonly dynamic?: RuntimeDynamicDestinationService,
+    /** Supplied so a routing server can decide on what was actually said. */
+    private readonly context?: { callId: string; messages: () => ReadonlyArray<{ role: string; content: string }> },
+  ) {
+    this.current = admitted;
+  }
 
   entryMemberName(): string {
-    return this.graph.entryMemberName;
+    return this.admitted.entryMemberName;
   }
 
   handoffToolsFor(memberName: string): readonly SquadHandoffToolEntity[] {
-    return this.graph.members.find((member) => member.memberName === memberName)?.handoffTools ?? [];
+    // Scoped to the Squad the caller is IN, which may not be the one they started in.
+    return this.current.members.find((member) => member.memberName === memberName)?.handoffTools ?? [];
   }
 
   policy(): Record<string, unknown> {
-    return this.graph.policy;
+    // The admitted Squad's policy governs the whole call. A Squad entered mid-conversation
+    // must not be able to raise the ceiling the operator set on the call that started it.
+    return this.admitted.policy;
   }
 
   async resolveTarget(target: HandoffTarget): Promise<ResolvedHandoffTarget | null> {
-    // Only member destinations resolve from a single Squad's own graph. Squad-to-Squad and
-    // dynamic destinations reach outside it and need their own resolution path; returning null
-    // makes them a failed handoff the assistant can talk around rather than a silent no-op.
-    if (target.kind !== "member") return null;
+    if (target.kind === "member") return this.resolveMember(this.current, target.memberName, false);
+    if (target.kind === "squad") return this.resolveSquad(target.squadId, target.entryMemberName);
+    if (target.kind === "transient-squad") return this.resolveTransient(target.squad, target.entryMemberName);
+    return this.resolveDynamic(target.server, target.parameters);
+  }
 
-    const member = this.graph.members.find((candidate) => candidate.memberName === target.memberName);
+  /**
+   * Asks the customer's routing server, then resolves whatever it names.
+   *
+   * The answer is untrusted: it comes from outside and it decides who a caller talks to. Every
+   * form it can take goes back through the same org-scoped resolution a configured destination
+   * would, so a response naming another tenant resolves to nothing.
+   */
+  private async resolveDynamic(
+    server: Record<string, unknown>,
+    parameters: Record<string, unknown>,
+  ): Promise<ResolvedHandoffTarget | null> {
+    if (!this.dynamic || !this.orgId || !this.context) return null;
+
+    const outcome = await this.dynamic.resolve({
+      orgId: this.orgId,
+      callId: this.context.callId,
+      server,
+      parameters,
+      graph: this.current,
+      messages: this.context.messages(),
+    });
+
+    if (outcome.outcome === "resolved") return outcome.target;
+    // A Squad still enters through the Squad path, which owns the nesting bound -- a routing
+    // server must not be able to sidestep it by naming a Squad directly.
+    if (outcome.outcome === "squad") return this.resolveSquad(outcome.squadId, outcome.entryMemberName);
+    // Declined and failed are both a handoff that did not happen. The assistant hears about it
+    // and carries on; neither drops the call.
+    return null;
+  }
+
+  private resolveMember(
+    graph: RuntimeSquadGraph,
+    memberName: string,
+    enteredSquad: boolean,
+  ): ResolvedHandoffTarget | null {
+    const member = graph.members.find((candidate) => candidate.memberName === memberName);
     if (!member) return null;
+    this.current = graph;
+    return { memberName: member.memberName, snapshot: member.snapshot, enteredSquad };
+  }
 
-    return {
-      memberName: member.memberName,
-      snapshot: member.snapshot,
-      // Still inside the same Squad, so nesting depth has not changed.
-      enteredSquad: false,
-    };
+  private async resolveSquad(squadId: string, entryMemberName: string | null): Promise<ResolvedHandoffTarget | null> {
+    if (!this.resolution || !this.orgId) return null;
+    const graph = this.entered.get(squadId) ?? await this.load(() =>
+      this.resolution!.resolveSavedSquad(this.orgId!, squadId, "web"));
+    if (!graph) return null;
+    this.entered.set(squadId, graph);
+    // Omitted entry means the target Squad's own entry member -- what its author already chose.
+    return this.resolveMember(graph, entryMemberName ?? graph.entryMemberName, true);
+  }
+
+  private async resolveTransient(
+    squad: Record<string, unknown>,
+    entryMemberName: string | null,
+  ): Promise<ResolvedHandoffTarget | null> {
+    if (!this.resolution) return null;
+    const graph = await this.load(() => this.resolution!.resolveTransientSquad(squad));
+    if (!graph) return null;
+    return this.resolveMember(graph, entryMemberName ?? graph.entryMemberName, true);
+  }
+
+  /**
+   * A Squad that will not resolve is a failed handoff, never a dropped call.
+   *
+   * Reaching outside the admitted graph means reaching something nobody validated at
+   * admission -- a Squad since deleted, an inline definition that does not parse. The
+   * assistant should be able to say so and carry on.
+   */
+  private async load(resolve: () => Promise<RuntimeSquadGraph>): Promise<RuntimeSquadGraph | null> {
+    try {
+      return await resolve();
+    } catch {
+      return null;
+    }
   }
 }

@@ -1,5 +1,6 @@
 import { Injectable } from "@nestjs/common";
 import { ApiError } from "../../common/errors/api-error.js";
+import { z } from "zod";
 import { AssistantVersionSnapshotSchema, type AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
 import { SquadService } from "../squads/squad.service.js";
@@ -16,6 +17,40 @@ import type { SquadHandoffToolEntity, SquadMemberEntity } from "../squads/squad.
  * runs against: every member resolved to a published version, every handoff target known to
  * exist, decided once at admission and never re-read mid-conversation.
  */
+
+/**
+ * A Squad written inline on a destination.
+ *
+ * Bounded on purpose: an inline definition arrives as untyped JSON from stored configuration,
+ * and an unbounded one would let a single destination describe an arbitrarily large graph that
+ * only reveals its size when a live call walks into it.
+ */
+const TransientSquadSchema = z
+  .object({
+    entryMemberName: z.string().trim().min(1).max(120).optional(),
+    members: z
+      .array(
+        z.object({
+          memberName: z.string().trim().min(1).max(120),
+          assistant: AssistantVersionSnapshotSchema,
+          assistantOverrides: z.record(z.string(), z.unknown()).optional(),
+        }).strict(),
+      )
+      .min(1)
+      .max(25),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const names = new Set<string>();
+    value.members.forEach((member, index) => {
+      if (names.has(member.memberName)) {
+        // Two members under one name make the entry selector ambiguous, and silently picking
+        // one is how a caller lands somewhere nobody chose.
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Duplicate member name "${member.memberName}".`, path: ["members", index, "memberName"] });
+      }
+      names.add(member.memberName);
+    });
+  });
 
 export type RuntimeSquadMember = {
   memberName: string;
@@ -177,6 +212,50 @@ export class RuntimeSquadResolutionService {
       members,
       overrides: entity.overrides,
       policy: entity.handoffPolicy,
+    };
+  }
+
+  /**
+   * Resolves a Squad defined inline on a handoff destination.
+   *
+   * It has no saved identity and no published version, so its configuration IS the frozen
+   * thing -- and every member has to survive the same validation a published one did. An
+   * inline definition must not become a way to run configuration nothing ever checked.
+   *
+   * Saved Assistant references inside it are deliberately NOT supported: resolving one would
+   * need an organization to scope it to, and a destination that reached into another tenant's
+   * Assistants by id is exactly the hole that must not exist. Inline members only.
+   */
+  async resolveTransientSquad(squad: Record<string, unknown>): Promise<RuntimeSquadGraph> {
+    const parsed = TransientSquadSchema.safeParse(squad);
+    if (!parsed.success) {
+      throw new ApiError(409, "TRANSIENT_SQUAD_INVALID", "A transient Squad destination is not a valid Squad definition.", {
+        issue: parsed.error.issues[0]?.message ?? "schema validation failed",
+      });
+    }
+
+    const members: RuntimeSquadMember[] = parsed.data.members.map((member) => ({
+      memberName: member.memberName,
+      assistantId: null,
+      assistantVersionId: null,
+      snapshot: member.assistant,
+      handoffTools: [],
+      assistantOverrides: member.assistantOverrides ?? {},
+    }));
+
+    const entryMemberName = parsed.data.entryMemberName ?? members[0]!.memberName;
+    if (!members.some((member) => member.memberName === entryMemberName)) {
+      throw new ApiError(409, "TRANSIENT_SQUAD_ENTRY_MISSING", "The transient Squad's entry member is not one of its members.", {});
+    }
+
+    return {
+      squadId: `transient:${entryMemberName}`,
+      entryMemberName,
+      members,
+      overrides: {},
+      // A transient Squad does not carry its own limits: the admitted Squad's policy governs
+      // the whole call, so an inline definition cannot raise a ceiling the operator set.
+      policy: {},
     };
   }
 

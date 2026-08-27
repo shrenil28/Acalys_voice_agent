@@ -15,6 +15,7 @@ import { PinnedHttpToolClient } from "../modules/runtime/runtime-http-tool-clien
 import { buildRuntimeToolSet, runtimeToolSetIssues } from "../modules/runtime/runtime-tools.js";
 import { RuntimeSquadResolutionService } from "../modules/runtime/runtime-squad-resolution.service.js";
 import { RuntimeGraphDirectory } from "../modules/runtime/runtime-graph-directory.js";
+import { RuntimeDynamicDestinationService } from "../modules/runtime/runtime-dynamic-destination.service.js";
 import { RuntimeSession, type RuntimeSessionEnd } from "../modules/runtime/runtime-session.js";
 import { RuntimeWorkerModule } from "../runtime-worker.module.js";
 
@@ -118,10 +119,20 @@ async function execute(ctx: JobContext): Promise<void> {
     });
     // A Squad Call routes from the graph it was ADMITTED with. Built once, here, so no
     // database read happens mid-conversation and an edit cannot reroute a live caller.
+    const squadResolution = application.get(RuntimeSquadResolutionService);
     const directory = claim.admission.squad
       ? new RuntimeGraphDirectory(
-          await application.get(RuntimeSquadResolutionService)
-            .resolveAdmittedSquad(claim.admission.orgId, claim.admission.squad),
+          await squadResolution.resolveAdmittedSquad(claim.admission.orgId, claim.admission.squad),
+          claim.admission.orgId,
+          // Squad-to-Squad and inline destinations reach outside the admitted graph, so the
+          // directory needs a way to resolve them -- scoped to this Call's organization.
+          squadResolution,
+          application.get(RuntimeDynamicDestinationService),
+          {
+            callId: claim.admission.callId,
+            // Read at ask-time, so a routing server sees what has actually been said.
+            messages: () => runtime?.history() ?? [],
+          },
         )
       : undefined;
     runtime = new RuntimeSession(claim.admission, {

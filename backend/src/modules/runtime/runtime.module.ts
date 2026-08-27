@@ -10,6 +10,9 @@ import { RuntimeProvisioningService } from "./runtime-provisioning.service.js";
 import { RuntimeExecutionService } from "./runtime-execution.service.js";
 import { RuntimeToolResolutionService } from "./runtime-tool-resolution.service.js";
 import { RuntimeSquadResolutionService } from "./runtime-squad-resolution.service.js";
+import { RuntimeDynamicDestinationService } from "./runtime-dynamic-destination.service.js";
+import { PinnedHttpToolClient } from "./runtime-http-tool-client.js";
+import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
 
 @Module({
   imports: [SquadModule, AssistantModule],
@@ -28,6 +31,14 @@ import { RuntimeSquadResolutionService } from "./runtime-squad-resolution.servic
     RuntimeExecutionService,
     RuntimeToolResolutionService,
     RuntimeSquadResolutionService,
+    {
+      // Built by hand: the service takes an interface-typed client, which has no runtime type
+      // for the container to resolve.
+      provide: RuntimeDynamicDestinationService,
+      inject: [AssistantRuntimeResolver],
+      useFactory: (assistants: AssistantRuntimeResolver) =>
+        new RuntimeDynamicDestinationService(assistants, new PinnedHttpToolClient()),
+    },
   ],
   exports: [
     RUNTIME_ROOM_ADAPTER,
@@ -36,6 +47,7 @@ import { RuntimeSquadResolutionService } from "./runtime-squad-resolution.servic
     RuntimeExecutionService,
     RuntimeToolResolutionService,
     RuntimeSquadResolutionService,
+    RuntimeDynamicDestinationService,
   ],
 })
 export class RuntimeModule {}
