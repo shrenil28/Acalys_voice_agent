@@ -433,6 +433,96 @@ describe.sequential("runtime squad resolution", () => {
       }
     });
 
+    /**
+     * The nesting bound has to hold whatever route reached the Squad.
+     *
+     * The handoff planner checks depth for `squad` and `transient-squad` targets, but a
+     * DYNAMIC target carries no nesting implication -- only the routing server's answer turns
+     * it into a Squad entry, which the planner never sees. Without a check here as well, a
+     * routing server could descend forever by answering with a Squad every time.
+     */
+    it("stops descending once the admitted Squad's nesting limit is reached", async () => {
+      const targetId = await twoMemberSquad("Nesting Target");
+      const sourceId = await twoMemberSquad("Nesting Source");
+      const graph = await resolver.resolveSavedSquad(orgId, sourceId, "web");
+      const directory = new RuntimeGraphDirectory(
+        { ...graph, policy: { maxSquadNestingDepth: 2 } },
+        orgId,
+        resolver,
+      );
+
+      const enter = () => directory.resolveTarget({
+        kind: "squad", squadId: targetId, entryMemberName: null,
+        squadOverrides: {}, assistantOverrides: {},
+      });
+
+      expect(await enter()).not.toBeNull();
+      expect(await enter()).not.toBeNull();
+      // Third entry is one level too deep.
+      expect(await enter()).toBeNull();
+    });
+
+    it("applies the same bound to inline Squads", async () => {
+      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Inline Nesting"), "web");
+      const directory = new RuntimeGraphDirectory(
+        { ...graph, policy: { maxSquadNestingDepth: 1 } },
+        orgId,
+        resolver,
+      );
+      const inline = {
+        kind: "transient-squad" as const,
+        squad: { members: [{ memberName: "overflow", assistant: inlineAssistant("Overflow") }] },
+        entryMemberName: null, squadOverrides: {}, assistantOverrides: {},
+      };
+
+      expect(await directory.resolveTarget(inline)).not.toBeNull();
+      expect(await directory.resolveTarget(inline)).toBeNull();
+    });
+
+    it("does not spend depth on a Squad that never resolved", async () => {
+      // A refused entry must not count against the caller's remaining budget.
+      const targetId = await twoMemberSquad("Budget Target");
+      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Budget Source"), "web");
+      const directory = new RuntimeGraphDirectory(
+        { ...graph, policy: { maxSquadNestingDepth: 1 } },
+        orgId,
+        resolver,
+      );
+
+      expect(await directory.resolveTarget({
+        kind: "squad", squadId: "sqd_does_not_exist", entryMemberName: null,
+        squadOverrides: {}, assistantOverrides: {},
+      })).toBeNull();
+
+      // The one legitimate entry is still available.
+      expect(await directory.resolveTarget({
+        kind: "squad", squadId: targetId, entryMemberName: null,
+        squadOverrides: {}, assistantOverrides: {},
+      })).not.toBeNull();
+    });
+
+    it("falls back to a bound rather than none when the policy is unusable", async () => {
+      const targetId = await twoMemberSquad("Unbounded Target");
+      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Unbounded Source"), "web");
+      const directory = new RuntimeGraphDirectory(
+        { ...graph, policy: { maxSquadNestingDepth: "no limit please" } },
+        orgId,
+        resolver,
+      );
+
+      for (let entered = 0; entered < 5; entered += 1) {
+        expect(await directory.resolveTarget({
+          kind: "squad", squadId: targetId, entryMemberName: null,
+          squadOverrides: {}, assistantOverrides: {},
+        })).not.toBeNull();
+      }
+      // "No ceiling" is the one reading that must never win.
+      expect(await directory.resolveTarget({
+        kind: "squad", squadId: targetId, entryMemberName: null,
+        squadOverrides: {}, assistantOverrides: {},
+      })).toBeNull();
+    });
+
     it("still refuses a dynamic destination, which belongs behind the outbound client", async () => {
       const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Dynamic Source"), "web");
       const directory = new RuntimeGraphDirectory(graph, orgId, resolver);

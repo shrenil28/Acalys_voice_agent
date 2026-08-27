@@ -204,6 +204,71 @@ describe("asking a routing server", () => {
     expect(h.client.send).not.toHaveBeenCalled();
   });
 
+  it("bounds the message a declining server can put in front of the model", async () => {
+    // It reaches the model, so it is model-visible data and nothing more -- never a control
+    // signal, and never unbounded.
+    const h = service(ok({ error: "x".repeat(5_000) }));
+    await expect(h.service.resolve(request)).resolves.toMatchObject({
+      outcome: "failed", reason: "routing_server_response_invalid",
+    });
+  });
+
+  /**
+   * A foreign id and an id that never existed must be indistinguishable. Anything else lets a
+   * routing server probe another tenant's Assistants by watching which reason comes back.
+   */
+  it("answers the same way for a foreign id as for one that does not exist", async () => {
+    const foreign = await service(ok({ assistantId: "asst_other_tenant" })).service.resolve(request);
+    const missing = await service(ok({ assistantId: "asst_never_existed" })).service.resolve(request);
+    expect(foreign).toEqual(missing);
+  });
+
+  it("keeps the routing server's raw body out of the outcome", async () => {
+    // The outcome travels into tool results and diagnostics. An upstream body can carry the
+    // customer's own data, and an upstream error can carry their infrastructure detail.
+    const h = service({
+      outcome: "ok", statusCode: 500,
+      body: JSON.stringify({ stack: "at InternalRouter.decide", apiKey: "SYNTHETIC-UPSTREAM-KEY" }),
+      truncated: false,
+    });
+    const outcome = await h.service.resolve(request);
+    const rendered = JSON.stringify(outcome);
+    expect(rendered).not.toContain("SYNTHETIC-UPSTREAM-KEY");
+    expect(rendered).not.toContain("InternalRouter");
+  });
+
+  it("keeps outbound auth headers out of the outcome", async () => {
+    const h = service({ outcome: "error", reason: "transport error (Error)" });
+    const outcome = await h.service.resolve({
+      ...request,
+      server: { url: "https://routing.example.com/decide", headers: { authorization: "Bearer SYNTHETIC-ROUTE-TOKEN" } },
+    });
+    expect(JSON.stringify(outcome)).not.toContain("SYNTHETIC-ROUTE-TOKEN");
+  });
+
+  it("sends the credential the customer configured, and only to the configured host", async () => {
+    const h = service(ok({ assistantName: "billing" }));
+    await h.service.resolve({
+      ...request,
+      server: { url: "https://routing.example.com/decide", headers: { authorization: "Bearer SYNTHETIC-ROUTE-TOKEN" } },
+    });
+    expect(h.sent[0]!.headers.authorization).toBe("Bearer SYNTHETIC-ROUTE-TOKEN");
+    expect(h.sent[0]!.url).toBe("https://routing.example.com/decide");
+  });
+
+  it("leaves transport policy to the shared client rather than restating it", async () => {
+    // Size, redirect and DNS-pinning behaviour belong to the one hardened client, so this only
+    // checks the request is handed to it with a bounded deadline.
+    const h = service(ok({ assistantName: "billing" }));
+    await h.service.resolve({ ...request, server: { url: "https://routing.example.com/decide", timeoutSeconds: 3 } });
+    expect(h.sent[0]!.timeoutMs).toBe(3_000);
+
+    const unset = service(ok({ assistantName: "billing" }));
+    await unset.service.resolve(request);
+    expect(unset.sent[0]!.timeoutMs).toBeGreaterThan(0);
+    expect(unset.sent[0]!.timeoutMs).toBeLessThanOrEqual(60_000);
+  });
+
   it("refuses a destination with no usable server configuration", async () => {
     const h = service(ok({ assistantName: "billing" }));
     await expect(h.service.resolve({ ...request, server: {} })).resolves.toMatchObject({

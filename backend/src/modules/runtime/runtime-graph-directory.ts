@@ -2,6 +2,9 @@ import type { HandoffTarget } from "./runtime-handoff.js";
 import type { ResolvedHandoffTarget, SquadRuntimeDirectory } from "./runtime-squad-directory.js";
 import type { RuntimeSquadGraph, RuntimeSquadResolutionService } from "./runtime-squad-resolution.service.js";
 import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
+
+/** Matches the Squad handoff policy default, so an unset limit still bounds the call. */
+const DEFAULT_MAX_SQUAD_NESTING = 5;
 import type { RuntimeDynamicDestinationService } from "./runtime-dynamic-destination.service.js";
 
 /**
@@ -17,6 +20,15 @@ export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
   /** Squads entered mid-call, kept so a caller sent back to one is not re-resolved. */
   private readonly entered = new Map<string, RuntimeSquadGraph>();
   private current: RuntimeSquadGraph;
+  /**
+   * How deep into Squad-to-Squad nesting this call currently is.
+   *
+   * Tracked HERE as well as in the handoff planner because a dynamic destination reaches a
+   * Squad by a route the planner cannot see: it decides on a `dynamic` target, which carries
+   * no nesting implication, and only the routing server's answer turns it into a Squad entry.
+   * Without this the bound would be sidesteppable by returning a Squad from a routing server.
+   */
+  private depth = 0;
 
   constructor(
     private readonly admitted: RuntimeSquadGraph,
@@ -92,11 +104,15 @@ export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
     const member = graph.members.find((candidate) => candidate.memberName === memberName);
     if (!member) return null;
     this.current = graph;
+    // Counted only on a successful entry, so a refused or unresolvable Squad does not consume
+    // depth the caller never actually descended.
+    if (enteredSquad) this.depth += 1;
     return { memberName: member.memberName, snapshot: member.snapshot, enteredSquad };
   }
 
   private async resolveSquad(squadId: string, entryMemberName: string | null): Promise<ResolvedHandoffTarget | null> {
     if (!this.resolution || !this.orgId) return null;
+    if (this.wouldExceedNesting()) return null;
     const graph = this.entered.get(squadId) ?? await this.load(() =>
       this.resolution!.resolveSavedSquad(this.orgId!, squadId, "web"));
     if (!graph) return null;
@@ -110,9 +126,26 @@ export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
     entryMemberName: string | null,
   ): Promise<ResolvedHandoffTarget | null> {
     if (!this.resolution) return null;
+    if (this.wouldExceedNesting()) return null;
     const graph = await this.load(() => this.resolution!.resolveTransientSquad(squad));
     if (!graph) return null;
     return this.resolveMember(graph, entryMemberName ?? graph.entryMemberName, true);
+  }
+
+  /**
+   * The admitted Squad's limit governs, whatever route reached here.
+   *
+   * Read from the admitted policy rather than the entered Squad's, so descending cannot raise
+   * the ceiling the operator set on the call that started.
+   */
+  private wouldExceedNesting(): boolean {
+    const configured = this.admitted.policy.maxSquadNestingDepth;
+    // An unset or unusable limit falls back to the shipped default rather than to no limit:
+    // "no ceiling" is the one reading that must never win.
+    const limit = typeof configured === "number" && Number.isInteger(configured) && configured >= 1
+      ? configured
+      : DEFAULT_MAX_SQUAD_NESTING;
+    return this.depth >= limit;
   }
 
   /**
