@@ -49,7 +49,7 @@ recorded rather than silently picked.
 
 | Capability | Detail | Acalys status |
 |---|---|---|
-| Member ordering is semantic | "The first member is the assistant that will start the call." | **Gap** — we require an explicit `entryMemberName` |
+| Member ordering is semantic | "The first member is the assistant that will start the call." | Built |
 | Saved member | `assistantId` | Built |
 | Transient member | inline `assistant`, mutually exclusive with `assistantId` | Built |
 | Per-member overrides | `assistantOverrides` | Built |

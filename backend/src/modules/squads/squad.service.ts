@@ -24,6 +24,7 @@ import type {
   SquadListQuery,
   SquadMemberInput,
 } from "./squad.schemas.js";
+import { resolveEntryMemberName } from "./squad.schemas.js";
 import type {
   SquadEntity,
   SquadHandoffToolEntity,
@@ -313,7 +314,11 @@ export class SquadService {
           if (reserved.length === 0) throw new IdempotencyRaceError();
         }
 
-        const entryAssistantId = await this.resolveEntryAssistantId(input.entryMemberName, input.members);
+        // Resolved once, here, so the stored entry is always a concrete member name. Leaving
+        // it null and defaulting at read time would make a later reorder change who answers on
+        // a Squad the author already saved.
+        const entryMemberName = resolveEntryMemberName(input.entryMemberName, input.members)!;
+        const entryAssistantId = await this.resolveEntryAssistantId(entryMemberName, input.members);
 
         await tx.insert(squads).values({
           id,
@@ -436,10 +441,8 @@ export class SquadService {
       const current = await this.lockSquad(tx, orgId, id, expectedRevision);
       const now = await databaseAuthorityNow(tx);
 
-      const entryAssistantId = await this.resolveEntryAssistantId(
-        input.entryMemberName,
-        input.members,
-      );
+      const entryMemberName = resolveEntryMemberName(input.entryMemberName, input.members)!;
+      const entryAssistantId = await this.resolveEntryAssistantId(entryMemberName, input.members);
 
       // Cascades from the composite foreign keys remove the tools and
       // destinations, so this is one statement rather than three.

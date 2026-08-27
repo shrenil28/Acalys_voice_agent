@@ -700,8 +700,10 @@ const CreateSquadSchemaBody = z
      * The member the call starts at, named rather than given as an Assistant id
      * for the same reason destinations are: a transient member has no Assistant
      * row to name.
+     *
+     * Optional: omitted, the FIRST member answers. Order is execution semantics.
      */
-    entryMemberName: NonEmpty(120),
+    entryMemberName: NonEmpty(120).optional(),
     overrides: JsonObject.default({}),
     variables: z.array(SquadVariableSchema).max(MAX_VARIABLES).default([]),
     handoffPolicy: HandoffPolicySchema.default(DEFAULT_HANDOFF_POLICY),
@@ -733,11 +735,31 @@ const PatchSquadSchemaBody = z
  */
 const ReplaceSquadCompositionSchemaBody = z
   .object({
-    entryMemberName: NonEmpty(120),
+    /** Optional: omitted, the first member answers. */
+    entryMemberName: NonEmpty(120).optional(),
     members: z.array(SquadMemberSchema).min(1).max(MAX_MEMBERS),
   })
   .strict()
   .superRefine(validateComposition);
+
+/**
+ * Which member answers when a Squad is entered without being told.
+ *
+ * Member order is EXECUTION semantics, not presentation: the first member is the one a caller
+ * reaches. Reordering a Squad therefore changes who picks up, which is why this is a single
+ * function rather than a `?? members[0]` repeated at each entry path — a fallback that drifted
+ * in one place would send callers somewhere the author did not choose.
+ *
+ * An explicit name is never overridden. An explicit name that is wrong is an error, not a
+ * reason to fall back: silently answering as somebody else is worse than refusing.
+ */
+export function resolveEntryMemberName(
+  explicit: string | undefined,
+  members: readonly { memberName: string }[],
+): string | undefined {
+  if (explicit !== undefined) return explicit;
+  return members[0]?.memberName;
+}
 
 /**
  * Cross-member rules the per-member schema cannot see.
@@ -747,7 +769,7 @@ const ReplaceSquadCompositionSchemaBody = z
  * member at fault.
  */
 function validateComposition(
-  value: { entryMemberName: string; members: z.infer<typeof SquadMemberSchema>[] },
+  value: { entryMemberName?: string; members: z.infer<typeof SquadMemberSchema>[] },
   ctx: z.RefinementCtx,
 ): void {
   const names = new Set<string>();
@@ -788,10 +810,12 @@ function validateComposition(
     });
   });
 
-  if (!names.has(value.entryMemberName)) {
+  // Resolved first, so an omitted entry is checked as the first member rather than as absent.
+  const entry = resolveEntryMemberName(value.entryMemberName, value.members);
+  if (entry === undefined || !names.has(entry)) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      message: `Entry member "${value.entryMemberName}" is not a member of this Squad.`,
+      message: `Entry member "${entry ?? ""}" is not a member of this Squad.`,
       path: ["entryMemberName"],
     });
   }

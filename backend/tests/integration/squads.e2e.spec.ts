@@ -486,6 +486,109 @@ describe.sequential("squads production vertical slice", () => {
     }
   });
 
+  /**
+   * Member order is EXECUTION semantics, not presentation. The first member is the one a
+   * caller reaches, so reordering a Squad changes who picks up.
+   */
+  it("makes the first member the entry when none is named", async () => {
+    const created = await createSquad(ownerCookie, {
+      name: "Implicit Entry",
+      // The helper names an entry by default; these cases are about omitting it.
+      entryMemberName: undefined,
+      members: [
+        { assistantId: alphaId, memberName: "greeter" },
+        { assistantId: betaId, memberName: "specialist" },
+      ],
+    });
+    expect(created.statusCode).toBe(201);
+    expect(json<any>(created).entryMemberName).toBe("greeter");
+  });
+
+  it("follows the order given, so a different first member answers", async () => {
+    const created = await createSquad(ownerCookie, {
+      name: "Reordered Entry",
+      // The helper names an entry by default; these cases are about omitting it.
+      entryMemberName: undefined,
+      members: [
+        { assistantId: betaId, memberName: "specialist" },
+        { assistantId: alphaId, memberName: "greeter" },
+      ],
+    });
+    expect(created.statusCode).toBe(201);
+    expect(json<any>(created).entryMemberName).toBe("specialist");
+  });
+
+  it("never overrides an entry the author named", async () => {
+    const created = await createSquad(ownerCookie, {
+      name: "Explicit Entry",
+      entryMemberName: "specialist",
+      members: [
+        { assistantId: alphaId, memberName: "greeter" },
+        { assistantId: betaId, memberName: "specialist" },
+      ],
+    });
+    expect(created.statusCode).toBe(201);
+    expect(json<any>(created).entryMemberName).toBe("specialist");
+  });
+
+  /**
+   * A named entry that does not exist is an error, not a reason to fall back. Silently
+   * answering as somebody else is worse than refusing the save.
+   */
+  it("refuses a named entry that is not a member, rather than falling back to the first", async () => {
+    const created = await createSquad(ownerCookie, {
+      name: "Bad Entry",
+      entryMemberName: "nobody",
+      members: [
+        { assistantId: alphaId, memberName: "greeter" },
+        { assistantId: betaId, memberName: "specialist" },
+      ],
+    });
+    expect(created.statusCode).toBe(422);
+  });
+
+  it("applies the same rule when the whole composition is replaced", async () => {
+    const created = await createSquad(ownerCookie, {
+      name: "Replaced Entry",
+      members: [
+        { assistantId: alphaId, memberName: "greeter" },
+        { assistantId: betaId, memberName: "specialist" },
+      ],
+    });
+    expect(created.statusCode).toBe(201);
+    const squadId = json<any>(created).id as string;
+
+    const replaced = await inject({
+      method: "PUT", url: `/dashboard/v1/squads/${squadId}/composition`,
+      headers: { cookie: ownerCookie, "if-match": created.headers.etag as string },
+      payload: {
+        members: [
+          { assistantId: betaId, memberName: "specialist" },
+          { assistantId: alphaId, memberName: "greeter" },
+        ],
+      },
+    });
+    expect(replaced.statusCode).toBe(200);
+    // The new first member answers.
+    expect(json<any>(replaced).entryMemberName).toBe("specialist");
+  });
+
+  it("still requires at least one member to enter", async () => {
+    const created = await createSquad(ownerCookie, { name: "Empty Squad", members: [] });
+    expect(created.statusCode).toBe(422);
+  });
+
+  it("enters the only member of a one-member Squad", async () => {
+    const created = await createSquad(ownerCookie, {
+      name: "Solo Squad",
+      // The helper names an entry by default; these cases are about omitting it.
+      entryMemberName: undefined,
+      members: [{ assistantId: alphaId, memberName: "solo" }],
+    });
+    expect(created.statusCode).toBe(201);
+    expect(json<any>(created).entryMemberName).toBe("solo");
+  });
+
   it("stores every context mode the editor offers", async () => {
     for (const historyMode of ["full", "none", "user-assistant", "previous-assistant"]) {
       const created = await createWithPlans(`Context ${historyMode}`, {
