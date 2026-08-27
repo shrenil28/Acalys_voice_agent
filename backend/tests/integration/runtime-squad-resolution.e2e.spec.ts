@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import { and, eq } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
-import { squadMembers } from "../../src/common/db/schema.js";
+import { callRuntimeResolutions, squadMembers } from "../../src/common/db/schema.js";
 import { RuntimeSquadResolutionService } from "../../src/modules/runtime/runtime-squad-resolution.service.js";
 import { RuntimeGraphDirectory } from "../../src/modules/runtime/runtime-graph-directory.js";
 import { createIntegrationApp, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
@@ -159,6 +159,68 @@ describe.sequential("runtime squad resolution", () => {
     await expect(resolver.resolveSavedSquad(orgId, squadId, "web")).rejects.toMatchObject({
       code: "SQUAD_ENTRY_MEMBER_MISSING",
     });
+  });
+
+  /**
+   * A Squad Call must freeze its WHOLE graph, not just the member that answers first.
+   * Without that, the members a Call actually used stop being recoverable the moment somebody
+   * edits the Squad -- and a historical Call can no longer be explained.
+   */
+  it("records every admitted member on the Call's runtime resolution", async () => {
+    const squadId = await twoMemberSquad("Frozen Squad");
+    const call = await inject({
+      method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+      payload: { transport: { type: "web" }, squadId },
+    });
+    expect(call.statusCode).toBe(201);
+    const callId = json<any>(call).id as string;
+
+    const [resolution] = await db.db.select().from(callRuntimeResolutions)
+      .where(and(eq(callRuntimeResolutions.orgId, orgId), eq(callRuntimeResolutions.callId, callId)))
+      .limit(1);
+
+    expect(resolution?.squadId).toBe(squadId);
+    expect(resolution?.squadEntryMemberName).toBe("greeter");
+    expect(resolution?.squadMembers).toHaveLength(2);
+    for (const member of resolution!.squadMembers) {
+      expect(member.assistantVersionId).toBeTruthy();
+    }
+  });
+
+  it("keeps that record intact when the Squad is edited afterwards", async () => {
+    const squadId = await twoMemberSquad("Edited Squad");
+    const call = await inject({
+      method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+      payload: { transport: { type: "web" }, squadId },
+    });
+    const callId = json<any>(call).id as string;
+
+    // Remove a member the Call was admitted with. The Call's history must not change.
+    await db.db.delete(squadMembers).where(and(
+      eq(squadMembers.orgId, orgId),
+      eq(squadMembers.squadId, squadId),
+      eq(squadMembers.memberName, "specialist"),
+    ));
+
+    const [resolution] = await db.db.select().from(callRuntimeResolutions)
+      .where(and(eq(callRuntimeResolutions.orgId, orgId), eq(callRuntimeResolutions.callId, callId)))
+      .limit(1);
+    expect(resolution?.squadMembers.map((member) => member.memberName)).toEqual(["greeter", "specialist"]);
+  });
+
+  it("leaves an Assistant Call's resolution free of Squad identity", async () => {
+    // The shape constraint refuses a half-populated Squad resolution, so this proves the
+    // Assistant path stays on the other side of it.
+    const call = await inject({
+      method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+      payload: { transport: { type: "web" }, assistantId: greeterId },
+    });
+    expect(call.statusCode).toBe(201);
+    const [resolution] = await db.db.select().from(callRuntimeResolutions)
+      .where(and(eq(callRuntimeResolutions.orgId, orgId), eq(callRuntimeResolutions.callId, json<any>(call).id)))
+      .limit(1);
+    expect(resolution?.squadId).toBeNull();
+    expect(resolution?.squadMembers).toEqual([]);
   });
 
   it("gives a live session only the frozen graph to route from", async () => {

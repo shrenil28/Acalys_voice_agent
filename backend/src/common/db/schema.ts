@@ -969,6 +969,13 @@ export const callRuntimeResolutions = pgTable(
     assistantVersionLabel: text("assistant_version_label").notNull(),
     selectedBy: text("selected_by").notNull(),
     toolVersions: jsonb("tool_versions").$type<Array<{ toolId: string; toolVersionId: string; toolVersion: string }>>().notNull().default([]),
+    /** Set for a Squad Call: the Squad, the member that answered, and every admitted member. */
+    squadId: text("squad_id"),
+    squadEntryMemberName: text("squad_entry_member_name"),
+    squadMembers: jsonb("squad_members")
+      .$type<Array<{ memberName: string; assistantId: string | null; assistantVersionId: string | null }>>()
+      .notNull()
+      .default([]),
     warnings: jsonb("warnings").$type<Array<{ code: string; message: string }>>().notNull().default([]),
     resolvedAt: timestamp("resolved_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),

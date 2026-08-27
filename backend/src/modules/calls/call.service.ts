@@ -1,5 +1,5 @@
 import { Injectable } from "@nestjs/common";
-import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { databaseAuthorityNow } from "../../common/db/authority-time.js";
 import { Database } from "../../common/db/database.js";
 import {
@@ -11,6 +11,7 @@ import {
   idempotencyKeys,
   organizationConcurrencyLimits,
   phoneNumbers,
+  squadMembers,
   squads,
 } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
@@ -110,6 +111,13 @@ export class CallService {
           });
         }
 
+        // A Squad Call freezes its WHOLE graph, not just the member that answers first. Read
+        // in the same transaction as the target, so a Squad edited concurrently produces one
+        // serial result rather than a Call admitted against half of each version.
+        const squadGraph = target.squadId && runtime
+          ? await this.resolveSquadGraphTx(tx, orgId, target.squadId, isWeb ? "web" : "outbound")
+          : null;
+
         const initialStatus: CallStatus = input.schedulePlan ? "scheduled" : "queued";
         const actorIdentity = actor(context);
         const plans = customers.map((customer) => ({ callId: newId("call"), customer }));
@@ -141,7 +149,7 @@ export class CallService {
 
         if (runtime) {
           await tx.insert(callRuntimeResolutions).values(
-            plans.map(({ callId }) => this.runtimeResolutionValues(callId, runtime!, now)),
+            plans.map(({ callId }) => this.runtimeResolutionValues(callId, runtime!, now, squadGraph)),
           );
         }
         await tx.insert(callDispatchJobs).values(plans.map(({ callId }) => ({
@@ -337,7 +345,57 @@ export class CallService {
     return serializeCall(updated, undefined, { squadId: updated.squadId });
   }
 
-  runtimeResolutionValues(callId: string, runtime: AssistantRuntimeConfiguration, now = new Date()) {
+  /**
+   * Every member of a Squad, resolved to the published version this Call will execute.
+   *
+   * Recorded so a historical Call can be explained: without it, the members a Call actually
+   * used stop being recoverable the moment somebody edits the Squad. Transient members carry
+   * no Assistant and no version, which is why both are nullable rather than absent.
+   */
+  private async resolveSquadGraphTx(
+    tx: any,
+    orgId: string,
+    squadId: string,
+    source: "web" | "outbound",
+  ): Promise<{
+    squadId: string;
+    members: Array<{ memberName: string; assistantId: string | null; assistantVersionId: string | null }>;
+  }> {
+    const members = await tx.select({
+      memberName: squadMembers.memberName,
+      assistantId: squadMembers.assistantId,
+    }).from(squadMembers).where(and(
+      eq(squadMembers.orgId, orgId),
+      eq(squadMembers.squadId, squadId),
+    )).orderBy(asc(squadMembers.position), asc(squadMembers.id));
+
+    const resolved: Array<{ memberName: string; assistantId: string | null; assistantVersionId: string | null }> = [];
+    for (const member of members) {
+      if (!member.assistantId) {
+        resolved.push({ memberName: member.memberName, assistantId: null, assistantVersionId: null });
+        continue;
+      }
+      // Published versions only, and it throws rather than skipping: a Squad where one member
+      // cannot resolve is a different multi-agent system than the one configured.
+      const memberRuntime = await this.assistantRuntime.resolveTx(tx, orgId, member.assistantId, { source });
+      resolved.push({
+        memberName: member.memberName,
+        assistantId: member.assistantId,
+        assistantVersionId: memberRuntime.assistantVersionId,
+      });
+    }
+    return { squadId, members: resolved };
+  }
+
+  runtimeResolutionValues(
+    callId: string,
+    runtime: AssistantRuntimeConfiguration,
+    now = new Date(),
+    squadGraph: {
+      squadId: string;
+      members: Array<{ memberName: string; assistantId: string | null; assistantVersionId: string | null }>;
+    } | null = null,
+  ) {
     return {
       id: newId("callRuntimeResolution"),
       orgId: runtime.orgId,
@@ -352,6 +410,14 @@ export class CallService {
         toolVersion: tool.versionLabel,
       })),
       warnings: runtime.warnings.map((warning) => ({ code: warning.code, message: warning.message })),
+      ...(squadGraph && squadGraph.members.length > 0
+        ? {
+            squadId: squadGraph.squadId,
+            // The first member is the one that answers, which is what the Call was admitted to.
+            squadEntryMemberName: squadGraph.members[0]!.memberName,
+            squadMembers: squadGraph.members,
+          }
+        : {}),
       resolvedAt: now,
       createdAt: now,
     };
