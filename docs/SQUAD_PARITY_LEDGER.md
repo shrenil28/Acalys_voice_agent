@@ -116,6 +116,83 @@ Ours, with no external equivalent. Kept because correctness requires them.
 
 ---
 
+## Squad runtime acceptance status
+
+Recorded 27 August 2026. **Overall: OPEN.**
+
+### Control-plane real-browser E2E — PASS
+
+`frontend/tests/e2e/squad-call-admission.spec.ts`. Browser → Next gateway → backend →
+PostgreSQL, through the real session and auth path, with Assistants, Squad and Call all created
+through the product APIs.
+
+Proves an admitted Call freezes the Squad identity, the entry member, every member's Assistant
+version, and the handoff topology — and that rewiring the Squad or republishing a member's
+Assistant afterwards does not alter that frozen resolution. PostgreSQL is read directly, so the
+assertion is against the row the worker loads rather than an API projection.
+
+### Worker/runtime orchestration — PASS
+
+`backend/tests/integration/squad-execution-spine.e2e.spec.ts`. Real PostgreSQL, real admission,
+real frozen resolution, the real `RuntimeGraphDirectory` and the real `RuntimeSession`. Only the
+four provider boundaries are deterministic fakes.
+
+Proves the same Call throughout a handoff, exactly one A → B transition, prompt and voice
+switching to the destination member, admitted versions staying authoritative after a republish,
+one transcriber stream retained when configuration matches, and a replacement requested when it
+differs.
+
+This is **runtime orchestration proof**. It is not proof that a transcriber reconnects against a
+live provider.
+
+### Full provider-backed realtime E2E — BLOCKED / UNVERIFIED
+
+No LiveKit, model, transcriber or voice credentials are available, and
+`RUNTIME_REALTIME_PROVIDER` is `disabled`. Nothing here claims real STT, model, TTS or audio
+handoff proof. Fabricating that with fake providers was considered and rejected: it would
+produce a green test that implies the real stack ran.
+
+### Browser suite: 43 pass / 1 fail
+
+The failure is a **pre-existing** edge-rate-limit `429` in
+`calls-squad.spec.ts`, reproduced with the new Squad spec removed entirely:
+
+| Run | Result |
+|---|---|
+| With the new Squad spec | 43 pass / 1 fail — `429` |
+| Without it (baseline) | 42 pass / 1 fail — same test, same `429` |
+
+The new Squad browser test is **PASS**. The repository-wide Playwright gate remains affected by
+a separately reproduced pre-existing limiter issue, so the suite is **not** marked globally
+green. The new test does not introduce the behaviour, but it does add request volume and makes
+the existing pressure more visible.
+
+**The fix is not to raise the production limiter to make Playwright green.** The harness
+deliberately keeps the global 300/minute at its production default and raises only the signup
+cap. The real fix belongs in test architecture — request budgeting, test isolation, or an
+explicitly controlled test principal that does not weaken runtime policy. Tracked below.
+
+---
+
+## Harness findings, worth fixing separately
+
+**Test-harness environment isolation.** Three mistakes made during this acceptance run, all of
+which presented as product failures and were not:
+
+1. A developer `.env` leaked into the harness and broke the production origin and cookie checks.
+2. The same `.env` replaced the deterministic 900-second session idle TTL with seven days, so an
+   expiry test timed out.
+3. Two specs were run against a stack that had already shut down, producing meaningless results.
+
+*Finding:* E2E bootstrap should fail fast on, or sanitize, inherited environment variables that
+can alter security and session semantics, and should verify dependent services are alive before
+executing specs.
+
+**Suite request volume.** The Playwright suite exceeds 300 requests/minute on this machine.
+*Finding:* close this in the test harness, not by weakening the limiter.
+
+---
+
 ## Closed since first writing
 
 **Handoff topology is frozen at admission.** This ledger first recorded that only member
