@@ -11,6 +11,7 @@ import {
   mergeExtracted, readExtractionPlan, transcriptSnapshot, validateExtraction,
   type StructuredVariableExtractor,
 } from "./runtime-variable-extraction.js";
+import { renderTemplate } from "./runtime-template.js";
 
 export type AdmittedAssistantRuntime = {
   /** Carried so the worker can resolve org-scoped Tools without a second lookup. */
@@ -264,7 +265,10 @@ export class RuntimeSession {
       let response: RuntimeModelResponse;
       try {
         response = await this.adapters.model.generate({
-          systemPrompt: model.systemPrompt,
+          // Rendered per turn against what the call currently holds, so a value extracted
+          // during the handoff is already in front of the member on its very first turn.
+          // The frozen snapshot is never written to: this produces an execution view of it.
+          systemPrompt: renderTemplate(model.systemPrompt, this.variables),
           messages: this.history(),
           model: model.model,
           temperature: model.temperature,

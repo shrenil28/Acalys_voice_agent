@@ -380,6 +380,88 @@ describe.sequential("Squad execution spine", () => {
     expect(spoken.find((request) => request.text === "Billing speaking.")?.voiceId).toBe("billing-voice");
   });
 
+  /**
+   * Three members, chained: greeter hands to billing, billing hands to retention. Only the
+   * FIRST hop extracts, so the second hop proves the variable outlives the handoff that
+   * produced it.
+   */
+  async function threeMemberSpine(options: {
+    label: string;
+    extractionFields?: unknown[];
+    extractor?: StructuredVariableExtractor;
+  }) {
+    const greeterId = await publishedAssistant(`Greeter ${options.label}`, {
+      prompt: "GREETER-PROMPT", voiceId: "greeter-voice", language: "en-US",
+    });
+    const billingId = await publishedAssistant(`Billing ${options.label}`, {
+      prompt: "BILLING-PROMPT", voiceId: "billing-voice", language: "en-US",
+    });
+    // Its prompt reads the variable back, which is how the test observes propagation at all.
+    const retentionId = await publishedAssistant(`Retention ${options.label}`, {
+      prompt: "RETENTION-PROMPT tier={{customerTier}}", voiceId: "retention-voice", language: "en-US",
+    });
+
+    const squad = await inject({
+      method: "POST", url: "/dashboard/v1/squads", headers: { cookie },
+      payload: {
+        name: `Chain ${options.label}`,
+        entryMemberName: "greeter",
+        members: [
+          {
+            assistantId: greeterId, memberName: "greeter",
+            handoffTools: [{
+              name: "handoff_to_billing",
+              destinations: [{ kind: "member", toMemberName: "billing" }],
+              ...(options.extractionFields ? { variableExtractionPlan: { fields: options.extractionFields } } : {}),
+            }],
+          },
+          {
+            assistantId: billingId, memberName: "billing",
+            // No extraction on the second hop.
+            handoffTools: [{
+              name: "handoff_to_retention",
+              destinations: [{ kind: "member", toMemberName: "retention" }],
+            }],
+          },
+          { assistantId: retentionId, memberName: "retention" },
+        ],
+      },
+    });
+    expect(squad.statusCode).toBe(201);
+
+    const call = await inject({
+      method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+      payload: { transport: { type: "web" }, squadId: json<any>(squad).id },
+    });
+    expect(call.statusCode).toBe(201);
+    const callId = json<any>(call).id as string;
+
+    const [resolution] = await db.db.select().from(callRuntimeResolutions)
+      .where(and(eq(callRuntimeResolutions.orgId, orgId), eq(callRuntimeResolutions.callId, callId)))
+      .limit(1);
+
+    const graph = await resolver.resolveAdmittedSquad(orgId, {
+      squadId: resolution!.squadId!,
+      entryMemberName: resolution!.squadEntryMemberName!,
+      members: resolution!.squadMembers,
+    });
+
+    const fake = adapters();
+    const session = new RuntimeSession(
+      {
+        orgId, callId, sessionId: "rts_chain",
+        assistantVersionId: resolution!.assistantVersionId,
+        snapshot: graph.members.find((member) => member.memberName === "greeter")!.snapshot,
+      },
+      { realtime: fake.realtimeAdapter, transcriber: fake.transcriberAdapter, model: fake.model, voice: fake.voice },
+      undefined,
+      new RuntimeGraphDirectory(graph, orgId, resolver),
+      options.extractor,
+    );
+
+    return { ...fake, session, callId, resolution: resolution! };
+  }
+
   /* ---- variable extraction, against the real admitted graph ---------------- */
 
   const extractorReturning = (outcome: ExtractionOutcome) => {
@@ -483,5 +565,51 @@ describe.sequential("Squad execution spine", () => {
 
     // The running Call still extracts, because its plan was frozen with its routing.
     expect(extractor.calls).toBe(1);
+  });
+
+  /**
+   * A variable extracted on the FIRST hop must still be there two members later.
+   *
+   * "The bag is call-scoped by construction" is not a property a test can rely on: someone
+   * replacing the bag during member activation, or rebuilding it from destination-local state,
+   * would break this without breaking anything else. Retention's prompt reads the value back,
+   * so the assertion is on what the third member is actually told.
+   */
+  it("carries a variable extracted at the first handoff through to the third member", async () => {
+    const extractor = extractorReturning({ outcome: "extracted", values: { customerTier: "enterprise" } });
+    const h = await threeMemberSpine({
+      label: "chain",
+      extractionFields: [{ name: "customerTier", type: "string", description: "tier", required: false }],
+      extractor,
+    });
+
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [{ callId: "c1", name: "handoff_to_billing", arguments: "{}" }] })
+      .mockResolvedValueOnce({ text: "", toolCalls: [{ callId: "c2", name: "handoff_to_retention", arguments: "{}" }] })
+      .mockResolvedValueOnce({ text: "retention here", toolCalls: [] });
+
+    await h.session.start();
+    await h.transcript({ text: "I want to cancel", isFinal: true });
+
+    // Extraction happened once, on the hop that asked for it.
+    expect(extractor.calls).toBe(1);
+
+    // Two transfers, in order, on the same Call.
+    const transfers = h.session.history().filter(
+      (message) => message.role === "tool" && message.content.includes("Control passed"),
+    );
+    expect(transfers).toHaveLength(2);
+    expect(transfers[0]!.content).toContain("billing");
+    expect(transfers[1]!.content).toContain("retention");
+
+    const rows = await db.db.select().from(callRuntimeResolutions)
+      .where(and(eq(callRuntimeResolutions.orgId, orgId), eq(callRuntimeResolutions.callId, h.callId)));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.squadMembers.map((member) => member.memberName)).toEqual(["greeter", "billing", "retention"]);
+
+    // The third member runs its ADMITTED prompt, with the first hop's value already rendered
+    // into it -- before its first turn, not after.
+    const lastRequest = h.model.generate.mock.calls.at(-1)![0];
+    expect(lastRequest.systemPrompt).toBe("RETENTION-PROMPT tier=enterprise");
   });
 });

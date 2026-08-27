@@ -185,6 +185,11 @@ explicitly controlled test principal that does not weaken runtime policy. Tracke
 | Failure isolation | COMPLETE |
 | Real live-provider extraction | **UNVERIFIED** — no credentials; only deterministic extractors are exercised |
 
+**Architecturally implemented, not provider-operational.** No concrete extractor is configured in
+this environment, so a Squad running here extracts nothing at all — the plan is read, the
+provider boundary is called, and there is no adapter behind it. Documentation must not say live
+extraction is supported until one exists and has been run.
+
 Three mechanisms put variables in front of a destination and are deliberately kept apart, because
 they differ in latency and failure behaviour:
 
@@ -207,6 +212,15 @@ the author asked to carry across.
 whole-result null, array or primitive, a value of the wrong declared type, or an extractor that
 throws outright — every one leaves the variables unchanged and the handoff intact. The transfer
 is what the caller asked for; the variables enrich it.
+
+**Extracted values reach the destination's prompt.** The system prompt is rendered per turn
+against the live variable bag, so a value extracted during a handoff is in front of the arriving
+member on its first turn. The frozen snapshot is never written to — rendering produces an
+execution view of it. Without this, extraction had no observable effect on what a member said.
+
+**A variable outlives the handoff that produced it.** Proven across three members: the first hop
+extracts, the second does not, and the third member's prompt still renders the value. Verified by
+mutation — rebuilding the bag during member activation fails the test.
 
 **Merging is all-or-nothing**, into a new bag rather than the live one, so a rejected result
 cannot leave a partial write behind. A newly extracted value replaces an existing one of the
