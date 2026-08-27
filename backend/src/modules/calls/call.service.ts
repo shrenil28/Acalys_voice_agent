@@ -354,24 +354,43 @@ export class CallService {
    * used stop being recoverable the moment somebody edits the Squad. Transient members carry
    * no Assistant and no version, which is why both are nullable rather than absent.
    */
-  private async resolveSquadGraphTx(
+  async resolveSquadGraphTx(
     tx: any,
     orgId: string,
     squadId: string,
     source: "web" | "outbound",
+    entryAssistantIdOverride?: string,
   ): Promise<{
     squadId: string;
+    entryMemberName: string;
+    overrides: Record<string, unknown>;
+    policy: Record<string, unknown>;
     members: Array<{
       memberName: string;
       assistantId: string | null;
       assistantVersionId: string | null;
       handoffTools: unknown[];
+      assistantOverrides: Record<string, unknown>;
+      transientAssistant: Record<string, unknown> | null;
     }>;
   }> {
+    const [squad] = await tx.select({
+      entryAssistantId: squads.entryAssistantId,
+      overrides: squads.overrides,
+      policy: squads.handoffPolicy,
+    }).from(squads).where(and(
+      eq(squads.orgId, orgId),
+      eq(squads.id, squadId),
+      isNull(squads.deletedAt),
+    )).limit(1).for("share");
+    if (!squad) throw Errors.notFound("squad");
+
     const members = await tx.select({
       id: squadMembers.id,
       memberName: squadMembers.memberName,
       assistantId: squadMembers.assistantId,
+      assistantOverrides: squadMembers.assistantOverrides,
+      transientAssistant: squadMembers.transientAssistant,
     }).from(squadMembers).where(and(
       eq(squadMembers.orgId, orgId),
       eq(squadMembers.squadId, squadId),
@@ -438,11 +457,20 @@ export class CallService {
       assistantId: string | null;
       assistantVersionId: string | null;
       handoffTools: unknown[];
+      assistantOverrides: Record<string, unknown>;
+      transientAssistant: Record<string, unknown> | null;
     }> = [];
     for (const member of members) {
       const handoffTools = toolsByMember.get(member.id) ?? [];
       if (!member.assistantId) {
-        resolved.push({ memberName: member.memberName, assistantId: null, assistantVersionId: null, handoffTools });
+        resolved.push({
+          memberName: member.memberName,
+          assistantId: null,
+          assistantVersionId: null,
+          handoffTools,
+          assistantOverrides: member.assistantOverrides ?? {},
+          transientAssistant: member.transientAssistant ?? null,
+        });
         continue;
       }
       // Published versions only, and it throws rather than skipping: a Squad where one member
@@ -453,9 +481,26 @@ export class CallService {
         assistantId: member.assistantId,
         assistantVersionId: memberRuntime.assistantVersionId,
         handoffTools,
+        assistantOverrides: member.assistantOverrides ?? {},
+        transientAssistant: null,
       });
     }
-    return { squadId, members: resolved };
+    // Scheduled Calls choose their target when they are requested but resolve versions only
+    // when they become executable. Preserve that requested entry across a later reorder; an
+    // immediate Call omits the override and freezes the entry held by its locked Squad row.
+    const entryAssistantId = entryAssistantIdOverride ?? squad.entryAssistantId;
+    const entryMemberName = members.find((member: { assistantId: string | null }) =>
+      member.assistantId === entryAssistantId)?.memberName;
+    if (!entryMemberName) {
+      throw Errors.conflict("SQUAD_ENTRY_MEMBER_MISSING", "The Squad entry member is unavailable.");
+    }
+    return {
+      squadId,
+      entryMemberName,
+      overrides: squad.overrides ?? {},
+      policy: squad.policy ?? {},
+      members: resolved,
+    };
   }
 
   runtimeResolutionValues(
@@ -464,11 +509,16 @@ export class CallService {
     now = new Date(),
     squadGraph: {
       squadId: string;
+      entryMemberName: string;
+      overrides: Record<string, unknown>;
+      policy: Record<string, unknown>;
       members: Array<{
         memberName: string;
         assistantId: string | null;
         assistantVersionId: string | null;
         handoffTools: unknown[];
+        assistantOverrides: Record<string, unknown>;
+        transientAssistant: Record<string, unknown> | null;
       }>;
     } | null = null,
   ) {
@@ -489,8 +539,9 @@ export class CallService {
       ...(squadGraph && squadGraph.members.length > 0
         ? {
             squadId: squadGraph.squadId,
-            // The first member is the one that answers, which is what the Call was admitted to.
-            squadEntryMemberName: squadGraph.members[0]!.memberName,
+            squadEntryMemberName: squadGraph.entryMemberName,
+            squadOverrides: squadGraph.overrides,
+            squadPolicy: squadGraph.policy,
             squadMembers: squadGraph.members,
           }
         : {}),
@@ -547,7 +598,12 @@ export class CallService {
     )).limit(1).for("update");
     if (!squad) throw Errors.notFound("squad");
 
-    this.assertAssistantAllowlist(principal, squad.entryAssistantId, "squad");
+    const memberRows = await tx.select({ assistantId: squadMembers.assistantId })
+      .from(squadMembers)
+      .where(and(eq(squadMembers.orgId, orgId), eq(squadMembers.squadId, squad.id)));
+    for (const member of memberRows) {
+      if (member.assistantId) this.assertAssistantAllowlist(principal, member.assistantId, "squad");
+    }
     return {
       targetKind: "squad",
       assistantId: squad.entryAssistantId,

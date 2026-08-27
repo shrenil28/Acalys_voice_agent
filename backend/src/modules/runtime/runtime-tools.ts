@@ -13,6 +13,7 @@ import type { ResolvedRuntimeTool } from "./runtime-tool-resolution.service.js";
  * admission rather than offered and ignored.
  */
 export const EXECUTABLE_TOOL_TYPES = new Set(["endCall"]);
+export const MAX_EFFECTIVE_RUNTIME_TOOLS = 100;
 
 /** A model-visible name. The model emits it verbatim, so it must be a callable identifier. */
 const TOOL_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -53,12 +54,33 @@ function parseArguments(raw: string): Record<string, unknown> | typeof INVALID_V
     return INVALID_VALUE;
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return INVALID_VALUE;
-  const safe: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(parsed)) {
-    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
-    safe[key] = value;
+  const safe = copySafeJson(parsed, 0);
+  return safe === INVALID_VALUE || !safe || typeof safe !== "object" || Array.isArray(safe)
+    ? INVALID_VALUE
+    : safe as Record<string, unknown>;
+}
+
+/** Copies model JSON into fresh plain containers while removing prototype keys at every depth. */
+function copySafeJson(value: unknown, depth: number): unknown | typeof INVALID_VALUE {
+  if (depth > 20) return INVALID_VALUE;
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    const output: unknown[] = [];
+    for (const item of value) {
+      const copied = copySafeJson(item, depth + 1);
+      if (copied === INVALID_VALUE) return INVALID_VALUE;
+      output.push(copied);
+    }
+    return output;
   }
-  return safe;
+  const output: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    const copied = copySafeJson(child, depth + 1);
+    if (copied === INVALID_VALUE) return INVALID_VALUE;
+    output[key] = copied;
+  }
+  return output;
 }
 
 /** Empty JSON Schema object: a tool that takes no arguments still needs a schema. */
@@ -97,6 +119,7 @@ export function runtimeToolSetIssues(
     if (names.has(tool.name)) issues.push("duplicate_model_tool_name");
     names.add(tool.name);
   }
+  if (names.size > MAX_EFFECTIVE_RUNTIME_TOOLS) issues.push("too_many_runtime_tools");
   return issues;
 }
 

@@ -40,12 +40,21 @@ export class WebRuntimeAdmissionService {
         if (principal.authType === "apiKey" && principal.allowedAssistants?.length && !principal.allowedAssistants.includes(call.assistantId)) {
           throw Errors.forbidden("This API key is not allowed to execute the Call Assistant.");
         }
-        const [resolution] = await tx.select({ assistantVersionId: callRuntimeResolutions.assistantVersionId })
+        const [resolution] = await tx.select({
+          assistantVersionId: callRuntimeResolutions.assistantVersionId,
+          squadMembers: callRuntimeResolutions.squadMembers,
+        })
           .from(callRuntimeResolutions)
           .where(and(eq(callRuntimeResolutions.orgId, orgId), eq(callRuntimeResolutions.callId, callId)))
           .limit(1);
         if (!resolution || resolution.assistantVersionId !== call.resolvedAssistantVersionId) {
           throw new ApiError(409, "CALL_RUNTIME_RESOLUTION_MISSING", "The Call has no exact durable runtime resolution.");
+        }
+        if (principal.authType === "apiKey" && principal.allowedAssistants?.length) {
+          const allowed = new Set(principal.allowedAssistants);
+          if (resolution.squadMembers.some((member) => member.assistantId && !allowed.has(member.assistantId))) {
+            throw Errors.forbidden("This API key is not allowed to execute every Assistant in the Call Squad.");
+          }
         }
         const [session] = await tx.select().from(runtimeSessions).where(and(
           eq(runtimeSessions.orgId, orgId), eq(runtimeSessions.callId, callId),

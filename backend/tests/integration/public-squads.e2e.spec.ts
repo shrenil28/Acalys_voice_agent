@@ -88,4 +88,37 @@ describe.sequential("public /squad contract", () => {
       payload: { members: [{ assistantId: alphaId }], memberOverrides: {}, membersOverrides: {} },
     })).statusCode).toBe(422);
   });
+
+  it("hides Squads containing an Assistant outside an API key allowlist", async () => {
+    const unrestricted = { authorization: `Bearer ${token}` };
+    const mixedResponse = await inject({
+      method: "POST", url: "/squad", headers: unrestricted,
+      payload: { name: "Mixed visibility", members: [{ assistantId: alphaId }, { assistantId: betaId }] },
+    });
+    expect(mixedResponse.statusCode).toBe(201);
+    const mixed = json<any>(mixedResponse);
+
+    const key = await inject({
+      method: "POST", url: "/dashboard/v1/api-keys", headers: { cookie },
+      payload: { name: "restricted-squad-api", scopes: ["squad:read", "squad:write"], allowedAssistants: [alphaId] },
+    });
+    expect(key.statusCode).toBe(201);
+    const restricted = { authorization: `Bearer ${json<any>(key).token}` };
+
+    const foreignToAllowlist = await inject({ method: "GET", url: `/squad/${mixed.id}`, headers: restricted });
+    const nonexistent = await inject({ method: "GET", url: "/squad/squad_never_existed", headers: restricted });
+    expect(foreignToAllowlist.statusCode).toBe(404);
+    expect(json<any>(foreignToAllowlist).error.code).toBe(json<any>(nonexistent).error.code);
+    expect(json<any>(foreignToAllowlist).error.message).toBe(json<any>(nonexistent).error.message);
+
+    const listed = await inject({ method: "GET", url: `/squad?idAny=${mixed.id}`, headers: restricted });
+    expect(listed.statusCode).toBe(200);
+    expect(json<any[]>(listed)).toEqual([]);
+
+    const attemptedCreate = await inject({
+      method: "POST", url: "/squad", headers: restricted,
+      payload: { members: [{ assistantId: alphaId }, { assistantId: betaId }] },
+    });
+    expect(attemptedCreate.statusCode).toBe(404);
+  });
 });

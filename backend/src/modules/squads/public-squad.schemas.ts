@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { CreateSquadInput } from "./squad.schemas.js";
+import { MAX_SQUAD_MEMBERS, MAX_SQUAD_OVERRIDE_BYTES, type CreateSquadInput } from "./squad.schemas.js";
 
 const PollutingKeys = new Set(["__proto__", "constructor", "prototype"]);
 const JsonObject: z.ZodType<Record<string, unknown>> = z.lazy(() =>
@@ -12,19 +12,43 @@ const JsonObject: z.ZodType<Record<string, unknown>> = z.lazy(() =>
 const JsonValue: z.ZodType<unknown> = z.lazy(() => z.union([
   z.string(), z.number().finite(), z.boolean(), z.null(), z.array(JsonValue), JsonObject,
 ]));
+const OverrideObject = JsonObject.superRefine((value, context) => {
+  if (Buffer.byteLength(JSON.stringify(value), "utf8") > MAX_SQUAD_OVERRIDE_BYTES) {
+    context.addIssue({ code: "custom", message: `Overrides may not exceed ${MAX_SQUAD_OVERRIDE_BYTES} bytes when serialized.` });
+  }
+});
+
+function refuseProtoKeysDeep(value: unknown, context: z.RefinementCtx, path: (string | number)[] = []): void {
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => refuseProtoKeysDeep(item, context, [...path, index]));
+    return;
+  }
+  if (value === null || typeof value !== "object") return;
+  for (const key of Object.keys(value)) {
+    if (PollutingKeys.has(key)) {
+      context.addIssue({ code: "custom", path: [...path, key], message: `Key "${key}" is not allowed.` });
+    } else {
+      refuseProtoKeysDeep((value as Record<string, unknown>)[key], context, [...path, key]);
+    }
+  }
+}
+
+function withProtoKeyGuard<T extends z.ZodTypeAny>(schema: T) {
+  return z.any().superRefine(refuseProtoKeysDeep).pipe(schema);
+}
 const Id = z.string().trim().min(1).max(160);
 
 const PublicSquadMemberSchema = z.object({
   assistantId: Id,
-  assistantOverrides: JsonObject.default({}),
+  assistantOverrides: OverrideObject.default({}),
 }).strict();
 
 const PublicSquadBody = z.object({
-  members: z.array(PublicSquadMemberSchema).min(1).max(100),
+  members: z.array(PublicSquadMemberSchema).min(1).max(MAX_SQUAD_MEMBERS),
   name: z.string().trim().min(1).max(120).optional(),
-  membersOverrides: JsonObject.optional(),
+  membersOverrides: OverrideObject.optional(),
   /** Compatibility spelling used by the overview guide; responses are canonical. */
-  memberOverrides: JsonObject.optional(),
+  memberOverrides: OverrideObject.optional(),
 }).strict().superRefine((value, context) => {
   if (value.membersOverrides !== undefined && value.memberOverrides !== undefined) {
     context.addIssue({ code: "custom", path: ["memberOverrides"], message: "Send only one of membersOverrides or memberOverrides." });
@@ -38,8 +62,8 @@ const PublicSquadBody = z.object({
   });
 });
 
-export const PublicCreateSquadSchema = PublicSquadBody;
-export const PublicUpdateSquadSchema = PublicSquadBody;
+export const PublicCreateSquadSchema = withProtoKeyGuard(PublicSquadBody);
+export const PublicUpdateSquadSchema = withProtoKeyGuard(PublicSquadBody);
 
 const QueryArray = z.preprocess(
   (value) => value === undefined ? undefined : Array.isArray(value) ? value : [value],

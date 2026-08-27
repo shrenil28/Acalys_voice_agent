@@ -3,7 +3,7 @@ import type {
   ModelAdapter, RealtimeAdapter, RealtimeSession, RuntimeConversationMessage, RuntimeModelResponse,
   RuntimeToolDefinition, RuntimeTranscript, TranscriberAdapter, TranscriberSession, VoiceAdapter,
 } from "./runtime-adapters.js";
-import { buildRuntimeToolSet, type RuntimeToolSet } from "./runtime-tools.js";
+import { buildRuntimeToolSet, MAX_EFFECTIVE_RUNTIME_TOOLS, type RuntimeToolSet } from "./runtime-tools.js";
 import { planHandoff, type HandoffState } from "./runtime-handoff.js";
 import type { SquadRuntimeDirectory } from "./runtime-squad-directory.js";
 import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
@@ -26,12 +26,16 @@ export type AdmittedAssistantRuntime = {
   squad?: {
     squadId: string;
     entryMemberName: string;
+    overrides: Record<string, unknown>;
+    policy: Record<string, unknown>;
     members: ReadonlyArray<{
       memberName: string;
       assistantId: string | null;
       assistantVersionId: string | null;
       /** The member's handoff tools, frozen with everything else. */
       handoffTools?: unknown[];
+      assistantOverrides?: Record<string, unknown>;
+      transientAssistant?: Record<string, unknown> | null;
     }>;
   };
   callId: string;
@@ -405,6 +409,9 @@ export class RuntimeSession {
       ...(appendedSet?.definitions ?? []),
       ...handoffList.map(handoffDefinition),
     ];
+    if (definitions.length > MAX_EFFECTIVE_RUNTIME_TOOLS) {
+      throw new Error(`The effective runtime Tool set exceeds the limit of ${MAX_EFFECTIVE_RUNTIME_TOOLS}.`);
+    }
     const names = new Set<string>();
     for (const definition of definitions) {
       if (names.has(definition.name)) throw new Error("The effective runtime Tool set has duplicate model names.");

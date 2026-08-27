@@ -118,6 +118,34 @@ are not guessed into the write adapter.
 
 ---
 
+## Round 3 adversarial sweep
+
+Implemented 28 August 2026. The sweep covered every requested boundary and fixed the defects it
+found. PostgreSQL probes live in the integration suite; pure validation/runtime probes live in
+the unit suite. In this checkout environment PostgreSQL was not listening on `127.0.0.1:5432`
+and no Docker daemon/server binaries were available, so the new database-backed probes were
+typechecked but their execution remains explicitly unverified here; the unit/contract portion
+was executed locally.
+
+| Area | Probe and result | Finding / action |
+|---|---|---|
+| Tenancy: members | Foreign and never-existing Assistant ids now produce the same bounded validation error; composite org foreign keys remain the database authority. | **DEFECT FIXED:** raw FK failures could escape as database diagnostics. Added org-scoped preflight under shared row locks. |
+| Tenancy: handoff member | A member destination must resolve within its own Squad, and its derived Assistant identity is protected by the org-scoped destination constraint/trigger. | CLEAN. Direct-SQL constraint probe retained. |
+| Tenancy: Squad destination | Foreign and never-existing destination Squad ids now produce the same response. | **DEFECT FIXED:** added org-scoped active-Squad preflight; database composite FK remains in place. |
+| Tenancy: dynamic response | Assistant ids resolve through the requesting org; foreign and missing ids return the identical `routing_destination_unavailable`. Squad ids re-enter through the same org-scoped resolver. | CLEAN. Equality test retained and hostile response coverage expanded. |
+| Tenancy: Call target | Foreign and missing saved Squad targets return the same 404; Call/Squad identity is also protected by an org-scoped admission trigger. | CLEAN. Added response-equivalence probe. |
+| API-key authorization | A key whose allowlist contains only the entry Assistant cannot create a Squad Call, access the public Squad, or mint runtime participant credentials when another saved member is outside the allowlist. | **DEFECT FIXED:** admission and public Squad access previously checked only the entry (or did not check the allowlist). All saved members are now authoritative. |
+| PostgreSQL races | Call admission is raced against Squad update/delete, Assistant publish/delete and member reorder. Legal results are the complete old graph, the complete new graph, or not-found after deletion. Squad rows are locked against composition/delete; Assistant rows are shared-locked against publish/delete. | **DEFECTS FIXED:** topology and versions were frozen, but Squad/member overrides, transient definitions and policy were re-read live. Migration `0039` freezes them. Explicit non-first entry selection and scheduled/legacy dispatcher Squad freezing were fixed in the same durable boundary. The old Call→Squad-entry FK also pinned future entry order after the first historical Call; an admission trigger now preserves the same org/entry check without coupling later Squad edits to history. |
+| Bounds | Members 99/100/101, destinations 49/50/51, handoff tools 49/50/51, condition depth 3/4/5, serialized overrides 65535/65536/65537 bytes, effective tools 99/100/101. | **DEFECTS FIXED:** override bytes and the combined base + reusable + appended + handoff model-visible set had no aggregate cap. Limits are now 64 KiB and 100 respectively. |
+| Secrets | Synthetic credential, header and transcript canaries are absent from Squad audit/outbox payloads. Dynamic tool-result diagnostics omit outbound headers and upstream bodies. Runtime code has no metrics or handoff-trace sink; neither subsystem exists. | **DEFECT FIXED:** the worker's terminal-commit fallback logged an arbitrary provider-originated stack. It now emits a fixed message only. Audit/outbox and tool diagnostics were clean. |
+| Prototype pollution | Dashboard/public overrides, variable selection, extraction output, dynamic responses, inline Squads, static/encrypted tool configuration and model tool arguments were attacked with `__proto__`, `constructor` and `prototype`. | **DEFECTS FIXED:** public Squad raw bodies, dynamic responses, inline Squads and nested tool arguments needed explicit pre-parse/deep guards. Existing Map/scalar-based variable and extraction paths were clean. |
+
+The real-PostgreSQL race/tenancy specs are `squad-admission-races.e2e.spec.ts`,
+`calls-squad-filter.e2e.spec.ts`, `squads.e2e.spec.ts`,
+`runtime-squad-resolution.e2e.spec.ts`, and `web-runtime-admission.e2e.spec.ts`.
+
+---
+
 ## Verified capabilities
 
 | Capability | Detail | Acalys status |

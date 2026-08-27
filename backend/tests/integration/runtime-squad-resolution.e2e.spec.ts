@@ -121,12 +121,44 @@ describe.sequential("runtime squad resolution", () => {
     expect(graph.policy).toMatchObject({ maxHandoffsPerCall: 25, onLimitReached: "refuse" });
   });
 
+  it("freezes the explicitly selected entry rather than assuming members[0]", async () => {
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/squads", headers: { cookie },
+      payload: {
+        name: "Explicit non-first entry",
+        entryMemberName: "specialist",
+        members: [
+          { assistantId: greeterId, memberName: "greeter" },
+          { assistantId: specialistId, memberName: "specialist" },
+        ],
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const call = await inject({
+      method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+      payload: { transport: { type: "web" }, squadId: json<any>(created).id },
+    });
+    expect(call.statusCode).toBe(201);
+    const [resolution] = await db.db.select().from(callRuntimeResolutions)
+      .where(eq(callRuntimeResolutions.callId, json<any>(call).id)).limit(1);
+    expect(resolution!.squadMembers.map((member) => member.memberName)).toEqual(["greeter", "specialist"]);
+    expect(resolution!.squadEntryMemberName).toBe("specialist");
+  });
+
   it("does not resolve another organization's Squad", async () => {
     const squadId = await twoMemberSquad("Tenancy Squad");
-    // Not "hidden but present" -- an org that does not own it cannot address it at all.
-    await expect(resolver.resolveSavedSquad(foreignOrgId, squadId, "web")).rejects.toMatchObject({
-      statusCode: 404,
-    });
+    const capture = async (id: string) => {
+      try {
+        await resolver.resolveSavedSquad(foreignOrgId, id, "web");
+      } catch (error) {
+        return error;
+      }
+      throw new Error("Expected Squad resolution to fail.");
+    };
+    const foreign = await capture(squadId);
+    const missing = await capture("sqd_never_existed");
+    expect(foreign).toMatchObject({ statusCode: 404 });
+    expect(foreign).toEqual(missing);
   });
 
   /**
@@ -299,6 +331,8 @@ describe.sequential("runtime squad resolution", () => {
     const graph = await resolver.resolveAdmittedSquad(orgId, {
       squadId,
       entryMemberName: resolution!.squadEntryMemberName!,
+      overrides: resolution!.squadOverrides,
+      policy: resolution!.squadPolicy,
       members: resolution!.squadMembers,
     });
     // The running Call still knows how to reach the specialist.
@@ -308,6 +342,56 @@ describe.sequential("runtime squad resolution", () => {
     // While a NEW Call correctly gets the rewired Squad, with no handoff at all.
     const fresh = await resolver.resolveSavedSquad(orgId, squadId, "web");
     expect(fresh.members.find((member) => member.memberName === "greeter")!.handoffTools).toEqual([]);
+  });
+
+  it("rebuilds only from frozen execution configuration after the live Squad changes and is deleted", async () => {
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/squads", headers: { cookie },
+      payload: {
+        name: "Fully frozen Squad",
+        overrides: { "tools:append": [{ type: "endCall", name: "Frozen", description: "", enabled: true, functionName: "frozen_tool" }] },
+        handoffPolicy: { maxHandoffsPerCall: 2 },
+        members: [
+          { assistantId: greeterId, memberName: "greeter", assistantOverrides: { generation: "frozen" } },
+          { assistantId: specialistId, memberName: "specialist" },
+        ],
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const squadId = json<any>(created).id as string;
+    const call = await inject({
+      method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+      payload: { transport: { type: "web" }, squadId },
+    });
+    expect(call.statusCode).toBe(201);
+    const [resolution] = await db.db.select().from(callRuntimeResolutions)
+      .where(eq(callRuntimeResolutions.callId, json<any>(call).id)).limit(1);
+    expect(resolution).toBeDefined();
+
+    const replaced = await inject({
+      method: "PUT", url: `/dashboard/v1/squads/${squadId}/composition`,
+      headers: { cookie, "if-match": created.headers.etag as string },
+      payload: { members: [{ assistantId: specialistId, memberName: "replacement" }] },
+    });
+    expect(replaced.statusCode).toBe(200);
+    const removed = await inject({
+      method: "DELETE", url: `/dashboard/v1/squads/${squadId}`,
+      headers: { cookie, "if-match": replaced.headers.etag as string },
+    });
+    expect(removed.statusCode).toBe(204);
+
+    const graph = await resolver.resolveAdmittedSquad(orgId, {
+      squadId,
+      entryMemberName: resolution!.squadEntryMemberName!,
+      overrides: resolution!.squadOverrides,
+      policy: resolution!.squadPolicy,
+      members: resolution!.squadMembers,
+    });
+    expect(graph.entryMemberName).toBe("greeter");
+    expect(graph.policy.maxHandoffsPerCall).toBe(2);
+    expect(graph.overrides).toHaveProperty("tools:append");
+    expect(graph.members.map((member) => member.memberName)).toEqual(["greeter", "specialist"]);
+    expect(graph.members[0]!.assistantOverrides).toEqual({ generation: "frozen" });
   });
 
   it("refuses rather than upgrading when an admitted version has gone", async () => {

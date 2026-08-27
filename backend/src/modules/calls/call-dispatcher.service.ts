@@ -829,8 +829,11 @@ export class CallDispatcherService {
             source: "outbound",
             ...(call.assistantVersionRequested ? { assistantVersion: call.assistantVersionRequested as `v${number}` } : {}),
           });
+          const squadGraph = call.squadId
+            ? await this.callService.resolveSquadGraphTx(tx, orgId, call.squadId, "outbound", call.assistantId)
+            : null;
           [resolution] = await tx.insert(callRuntimeResolutions)
-            .values(this.callService.runtimeResolutionValues(call.id, runtime, admissionAuthorityNow))
+            .values(this.callService.runtimeResolutionValues(call.id, runtime, admissionAuthorityNow, squadGraph))
             .returning();
           this.injectClaimFault(faultAt, "after_runtime_resolution");
 
@@ -864,7 +867,10 @@ export class CallDispatcherService {
             source: "outbound",
             assistantVersion: call.resolvedAssistantVersionLabel as `v${number}`,
           });
-          const values = this.callService.runtimeResolutionValues(call.id, runtime, admissionAuthorityNow);
+          const squadGraph = call.squadId
+            ? await this.callService.resolveSquadGraphTx(tx, orgId, call.squadId, "outbound", call.assistantId)
+            : null;
+          const values = this.callService.runtimeResolutionValues(call.id, runtime, admissionAuthorityNow, squadGraph);
           values.warnings = [
             ...values.warnings,
             {

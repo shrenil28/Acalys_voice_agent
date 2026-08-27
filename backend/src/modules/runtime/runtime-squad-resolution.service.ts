@@ -52,6 +52,14 @@ const TransientSquadSchema = z
     });
   });
 
+const PROTOTYPE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+function containsPrototypeKey(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(containsPrototypeKey);
+  if (value === null || typeof value !== "object") return false;
+  return Object.keys(value).some((key) =>
+    PROTOTYPE_KEYS.has(key) || containsPrototypeKey((value as Record<string, unknown>)[key]));
+}
+
 export type RuntimeSquadMember = {
   memberName: string;
   /** Null for a transient member, which has no saved Assistant behind it. */
@@ -90,28 +98,27 @@ export class RuntimeSquadResolutionService {
    *
    * The handoff TOPOLOGY is frozen too, and read from the admitted record rather than from the
    * Squad. Routing is part of what a Call agreed to: a member's reachable destinations changing
-   * mid-conversation would send a caller somewhere this Call never consented to. Only the
-   * Squad-wide overrides and the handoff policy are read live, because both are operator
-   * settings whose newest value is the one that should apply.
+   * mid-conversation would send a caller somewhere this Call never consented to. Overrides,
+   * transient definitions and policy are frozen as well. Re-reading any part of the
+   * mutable Squad would let an update or delete change an already admitted Call.
    */
   async resolveAdmittedSquad(
     orgId: string,
     admitted: {
       squadId: string;
       entryMemberName: string;
+      overrides?: Record<string, unknown>;
+      policy?: Record<string, unknown>;
       members: ReadonlyArray<{
         memberName: string;
         assistantId: string | null;
         assistantVersionId: string | null;
         handoffTools?: unknown[];
+        assistantOverrides?: Record<string, unknown>;
+        transientAssistant?: Record<string, unknown> | null;
       }>;
     },
   ): Promise<RuntimeSquadGraph> {
-    const { entity } = await this.squads.get(orgId, admitted.squadId);
-    // Only for the transient members' inline definitions and the member-level overrides, which
-    // have nowhere else to live yet. Routing comes from the frozen record below.
-    const storedByName = new Map(entity.members.map((member) => [member.memberName, member]));
-
     const versionIds = admitted.members
       .map((member) => member.assistantVersionId)
       .filter((id): id is string => Boolean(id));
@@ -125,7 +132,6 @@ export class RuntimeSquadResolutionService {
 
     const members: RuntimeSquadMember[] = [];
     for (const member of admitted.members) {
-      const stored = storedByName.get(member.memberName);
       const handoffTools = (member.handoffTools ?? []) as RuntimeSquadMember["handoffTools"];
       if (member.assistantVersionId) {
         const row = versionsById.get(member.assistantVersionId);
@@ -143,12 +149,14 @@ export class RuntimeSquadResolutionService {
           assistantVersionId: member.assistantVersionId,
           snapshot: verifyAssistantVersionSnapshot(row),
           handoffTools,
-          assistantOverrides: stored?.assistantOverrides ?? {},
+          assistantOverrides: member.assistantOverrides ?? {},
         });
         continue;
       }
 
-      const parsed = AssistantVersionSnapshotSchema.safeParse(stored?.transientAssistant);
+      const parsed = containsPrototypeKey(member.transientAssistant)
+        ? { success: false as const }
+        : AssistantVersionSnapshotSchema.safeParse(member.transientAssistant);
       if (!parsed.success) {
         throw new ApiError(409, "SQUAD_MEMBER_UNRESOLVABLE", "A transient Squad member is not a valid Assistant configuration.", {
           squadId: admitted.squadId,
@@ -161,7 +169,7 @@ export class RuntimeSquadResolutionService {
         assistantVersionId: null,
         snapshot: parsed.data,
         handoffTools,
-        assistantOverrides: stored?.assistantOverrides ?? {},
+        assistantOverrides: member.assistantOverrides ?? {},
       });
     }
 
@@ -171,8 +179,8 @@ export class RuntimeSquadResolutionService {
       squadId: admitted.squadId,
       entryMemberName: admitted.entryMemberName,
       members,
-      overrides: entity.overrides,
-      policy: entity.handoffPolicy,
+      overrides: admitted.overrides ?? {},
+      policy: admitted.policy ?? {},
     };
   }
 
@@ -227,7 +235,9 @@ export class RuntimeSquadResolutionService {
    * Assistants by id is exactly the hole that must not exist. Inline members only.
    */
   async resolveTransientSquad(squad: Record<string, unknown>): Promise<RuntimeSquadGraph> {
-    const parsed = TransientSquadSchema.safeParse(squad);
+    const parsed = containsPrototypeKey(squad)
+      ? { success: false as const, error: { issues: [{ message: "Prototype keys are not allowed." }] } }
+      : TransientSquadSchema.safeParse(squad);
     if (!parsed.success) {
       throw new ApiError(409, "TRANSIENT_SQUAD_INVALID", "A transient Squad destination is not a valid Squad definition.", {
         issue: parsed.error.issues[0]?.message ?? "schema validation failed",

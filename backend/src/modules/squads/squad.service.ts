@@ -340,6 +340,7 @@ export class SquadService {
         // a Squad the author already saved.
         const entryMemberName = resolveEntryMemberName(input.entryMemberName, input.members)!;
         const entryAssistantId = await this.resolveEntryAssistantId(entryMemberName, input.members);
+        await this.assertCompositionReferencesTx(tx, orgId, input.members);
 
         await tx.insert(squads).values({
           id,
@@ -464,6 +465,7 @@ export class SquadService {
 
       const entryMemberName = resolveEntryMemberName(input.entryMemberName, input.members)!;
       const entryAssistantId = await this.resolveEntryAssistantId(entryMemberName, input.members);
+      await this.assertCompositionReferencesTx(tx, orgId, input.members);
 
       // Cascades from the composite foreign keys remove the tools and
       // destinations, so this is one statement rather than three.
@@ -501,6 +503,7 @@ export class SquadService {
       const translated = toInternalSquad(input);
       const entryMemberName = resolveEntryMemberName(translated.entryMemberName, translated.members)!;
       const entryAssistantId = await this.resolveEntryAssistantId(entryMemberName, translated.members);
+      await this.assertCompositionReferencesTx(tx, orgId, translated.members);
 
       await tx.delete(squadMembers)
         .where(and(eq(squadMembers.orgId, orgId), eq(squadMembers.squadId, id)));
@@ -695,6 +698,47 @@ export class SquadService {
     if (toolValues.length > 0) await tx.insert(squadHandoffTools).values(toolValues);
     if (destinationValues.length > 0) {
       await tx.insert(squadHandoffDestinations).values(destinationValues);
+    }
+  }
+
+  /**
+   * Validates every saved edge with an organization-scoped lookup before persistence.
+   *
+   * The database composite foreign keys remain the final authority. This preflight exists so a
+   * foreign id and a never-existing id produce the same bounded client error instead of leaking
+   * PostgreSQL diagnostics (or differing according to which constraint happened to fire first).
+   */
+  private async assertCompositionReferencesTx(
+    tx: any,
+    orgId: string,
+    members: readonly SquadMemberInput[],
+  ): Promise<void> {
+    const requestedAssistantIds = [...new Set(members.flatMap((member) => member.assistantId ? [member.assistantId] : []))];
+    if (requestedAssistantIds.length > 0) {
+      const owned = await tx.select({ id: assistants.id }).from(assistants).where(and(
+        eq(assistants.orgId, orgId),
+        inArray(assistants.id, requestedAssistantIds),
+        isNull(assistants.deletedAt),
+      )).for("share");
+      if (owned.length !== requestedAssistantIds.length) {
+        throw Errors.validation({ members: "One or more saved Squad references are unavailable." });
+      }
+    }
+
+    const requestedSquadIds = [...new Set(members.flatMap((member) =>
+      member.handoffTools.flatMap((tool) => tool.destinations.flatMap((destination) =>
+        destination.kind === "squad" ? [destination.toSquadId] : [],
+      )),
+    ))];
+    if (requestedSquadIds.length > 0) {
+      const owned = await tx.select({ id: squads.id }).from(squads).where(and(
+        eq(squads.orgId, orgId),
+        inArray(squads.id, requestedSquadIds),
+        isNull(squads.deletedAt),
+      )).for("share");
+      if (owned.length !== requestedSquadIds.length) {
+        throw Errors.validation({ members: "One or more saved Squad references are unavailable." });
+      }
     }
   }
 

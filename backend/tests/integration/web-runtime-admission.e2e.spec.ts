@@ -268,4 +268,36 @@ describe.sequential("durable web runtime authority", () => {
     expect(unavailable.statusCode).toBe(409);
     expect(json<any>(unavailable).error).toMatchObject({ code: "RUNTIME_SESSION_NOT_READY", retryable: true });
   });
+
+  it("does not mint runtime credentials when only the Squad entry Assistant is allowed", async () => {
+    const hidden = (await publishedAssistant(app, cookie, "Hidden Squad member")).id;
+    const squadResponse = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: "/dashboard/v1/squads", headers: { cookie },
+      payload: {
+        name: "Mixed authorization Squad",
+        members: [
+          {
+            assistantId, memberName: "entry",
+            handoffTools: [{ name: "handoff_to_hidden", destinations: [{ kind: "member", toMemberName: "hidden" }] }],
+          },
+          { assistantId: hidden, memberName: "hidden" },
+        ],
+      },
+    });
+    expect(squadResponse.statusCode).toBe(201);
+    const callResponse = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+      payload: { transport: { type: "web" }, squadId: json<any>(squadResponse).id },
+    });
+    expect(callResponse.statusCode).toBe(201);
+    const call = json<any>(callResponse);
+    const rooms = new FakeRoomAdapter();
+    await new RuntimeProvisioningService(db, rooms, toolResolution).provision(dispatchInput(call, orgId));
+
+    await expect(new WebRuntimeAdmissionService(db, rooms).admit(orgId, call.id, {
+      authType: "apiKey", actorId: "key_entry_only", apiKeyId: "key_entry_only", orgId,
+      scopes: ["call:write"], allowedAssistants: [assistantId],
+    })).rejects.toMatchObject({ code: "FORBIDDEN", statusCode: 403 });
+    expect(rooms.mintInputs).toEqual([]);
+  });
 });

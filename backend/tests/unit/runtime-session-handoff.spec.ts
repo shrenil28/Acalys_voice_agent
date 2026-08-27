@@ -130,6 +130,33 @@ function harness(options: {
 const handoffCall = (): RuntimeToolCall => ({ callId: "c1", name: "handoff_to_specialist", arguments: "{}" });
 
 describe("a handoff on a live session", () => {
+  it.each([99, 100])("accepts an effective set of %i model tools", (effectiveCount) => {
+    const baseCount = effectiveCount - 1; // The harness contributes one executable handoff.
+    const tools = Array.from({ length: baseCount }, (_, index) => ({
+      type: "endCall" as const,
+      name: `Tool ${index}`,
+      description: "",
+      enabled: true,
+      functionName: `tool_${index}`,
+    }));
+    const h = harness({ entrySnapshot: snapshot("greeter", { tools }) });
+    const effective = (h.session as unknown as { effectiveTurnTools(): { tools: { definitions: unknown[] } } }).effectiveTurnTools();
+    expect(effective.tools.definitions).toHaveLength(effectiveCount);
+  });
+
+  it("rejects an effective set one tool beyond the limit", () => {
+    const tools = Array.from({ length: 100 }, (_, index) => ({
+      type: "endCall" as const,
+      name: `Tool ${index}`,
+      description: "",
+      enabled: true,
+      functionName: `tool_${index}`,
+    }));
+    const h = harness({ entrySnapshot: snapshot("greeter", { tools }) });
+    expect(() => (h.session as unknown as { effectiveTurnTools(): unknown }).effectiveTurnTools())
+      .toThrow(/exceeds the limit of 100/);
+  });
+
   it("advertises the frozen handoff tool before the model calls it", async () => {
     const model = strictModel();
     model.calls("handoff_to_specialist");

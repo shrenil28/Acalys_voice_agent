@@ -176,6 +176,8 @@ describe.sequential("Squad execution spine", () => {
     const graph = await resolver.resolveAdmittedSquad(orgId, {
       squadId: resolution!.squadId!,
       entryMemberName: resolution!.squadEntryMemberName!,
+      overrides: resolution!.squadOverrides,
+      policy: resolution!.squadPolicy,
       members: resolution!.squadMembers,
     });
 
@@ -443,6 +445,8 @@ describe.sequential("Squad execution spine", () => {
     const graph = await resolver.resolveAdmittedSquad(orgId, {
       squadId: resolution!.squadId!,
       entryMemberName: resolution!.squadEntryMemberName!,
+      overrides: resolution!.squadOverrides,
+      policy: resolution!.squadPolicy,
       members: resolution!.squadMembers,
     });
 

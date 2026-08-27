@@ -203,6 +203,19 @@ describe("reusable HTTP tools", () => {
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 
+  it("drops prototype keys nested inside model tool arguments", async () => {
+    const { client, sent } = clientReturning(ok("{}"));
+    const set = buildRuntimeToolSet(snapshot(), {
+      tools: [resolved({ parameters: {
+        type: "object", properties: { profile: { type: "object" } }, required: ["profile"], additionalProperties: false,
+      } })],
+      client,
+    });
+    await set.execute(invoke("lookup_customer", '{"profile":{"name":"Ada","__proto__":{"polluted":1},"constructor":{"prototype":{"polluted":1}}}}'));
+    expect(JSON.parse(sent[0]!.body ?? "{}")).toEqual({ profile: { name: "Ada" } });
+    expect(Object.prototype).not.toHaveProperty("polluted");
+  });
+
   /**
    * Static fields are configuration the customer fixed. A model that could overwrite one by
    * naming it in its arguments would be changing an account id, a tenant key or a price by

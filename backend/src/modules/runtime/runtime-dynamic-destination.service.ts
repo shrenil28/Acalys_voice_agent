@@ -21,6 +21,14 @@ import type { RuntimeSquadGraph } from "./runtime-squad-resolution.service.js";
  */
 
 const MAX_ERROR_LENGTH = 1_000;
+const PROTOTYPE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function containsPrototypeKey(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(containsPrototypeKey);
+  if (value === null || typeof value !== "object") return false;
+  return Object.keys(value).some((key) =>
+    PROTOTYPE_KEYS.has(key) || containsPrototypeKey((value as Record<string, unknown>)[key]));
+}
 
 /**
  * What a routing server may answer.
@@ -142,6 +150,7 @@ export class RuntimeDynamicDestinationService {
       return { outcome: "failed", reason: "routing_server_response_unparseable" };
     }
 
+    if (containsPrototypeKey(body)) return { outcome: "failed", reason: "routing_server_response_invalid" };
     const parsed = DynamicDestinationResponseSchema.safeParse(body);
     if (!parsed.success) return { outcome: "failed", reason: "routing_server_response_invalid" };
     if (parsed.data.error !== undefined) return { outcome: "declined", message: parsed.data.error };

@@ -21,6 +21,11 @@ function json<T>(response: { body: string }): T {
   return JSON.parse(response.body) as T;
 }
 
+function comparableError(response: { body: string }) {
+  const error = json<any>(response).error;
+  return { code: error.code, message: error.message, details: error.details };
+}
+
 /**
  * The single row a query was expected to return.
  *
@@ -821,19 +826,36 @@ describe.sequential("squads production vertical slice", () => {
   });
 
   it("emits an audit row and an outbox event for every write", async () => {
-    const created = await createSquad(ownerCookie, { name: "Audited" });
+    const credential = "SYNTHETIC-SQUAD-CREDENTIAL";
+    const headerValue = "SYNTHETIC-SQUAD-HEADER";
+    const transcript = "SYNTHETIC-CALLER-TRANSCRIPT";
+    const created = await createSquad(ownerCookie, {
+      name: "Audited",
+      overrides: { credential, transcript },
+      members: [
+        {
+          assistantId: alphaId,
+          memberName: "greeter",
+          assistantOverrides: { headers: { authorization: headerValue } },
+        },
+      ],
+    });
     const squad = json<any>(created);
 
-    const audits = await sql<{ action: string }[]>`
-      SELECT action FROM audit_events WHERE resource_type = 'squad' AND resource_id = ${squad.id}
+    const audits = await sql<{ action: string; metadata: unknown }[]>`
+      SELECT action, metadata FROM audit_events WHERE resource_type = 'squad' AND resource_id = ${squad.id}
     `;
     expect(audits.map((row) => row.action)).toContain("squad.created");
 
-    const events = await sql<{ event_type: string; aggregate_type: string }[]>`
-      SELECT event_type, aggregate_type FROM outbox_events WHERE aggregate_id = ${squad.id}
+    const events = await sql<{ event_type: string; aggregate_type: string; payload: unknown }[]>`
+      SELECT event_type, aggregate_type, payload FROM outbox_events WHERE aggregate_id = ${squad.id}
     `;
     expect(events.map((row) => row.event_type)).toContain("squad.created");
     expect(events.every((row) => row.aggregate_type === "squad")).toBe(true);
+    const diagnostics = JSON.stringify({ audits, events });
+    expect(diagnostics).not.toContain(credential);
+    expect(diagnostics).not.toContain(headerValue);
+    expect(diagnostics).not.toContain(transcript);
   });
 
   /* ---- Tenancy, proved rather than asserted ------------------------------ */
@@ -869,6 +891,15 @@ describe.sequential("squads production vertical slice", () => {
     const foreignOrgId = outsider.body.organization.id;
     const foreignAssistant = await createAssistant(outsider.cookie, "Foreign");
 
+    const attemptWithMember = (assistantId: string) => inject({
+      method: "POST", url: "/dashboard/v1/squads", headers: { cookie: ownerCookie },
+      payload: { name: "Unavailable member", members: [{ assistantId, memberName: "entry" }] },
+    });
+    const foreignMember = await attemptWithMember(foreignAssistant.id);
+    const missingMember = await attemptWithMember("asst_never_existed");
+    expect(foreignMember.statusCode).toBe(422);
+    expect(comparableError(foreignMember)).toEqual(comparableError(missingMember));
+
     // The service is not involved: this is INSERT straight into the table.
     await expect(
       sql`
@@ -884,6 +915,30 @@ describe.sequential("squads production vertical slice", () => {
         VALUES ('sqm_attack2', ${foreignOrgId}, ${squad.id}, ${foreignAssistant.id}, 'intruder')
       `,
     ).rejects.toThrow(/squad_members_squad_org_fk|foreign key/i);
+  });
+
+  it("makes foreign and nonexistent saved-Squad destinations observationally identical", async () => {
+    const outsider = await signup("destination-outsider@example.com", "Destination Foreign Org");
+    const foreignAssistant = await createAssistant(outsider.cookie, "Foreign destination entry");
+    const foreignSquadResponse = await inject({
+      method: "POST", url: "/dashboard/v1/squads", headers: { cookie: outsider.cookie },
+      payload: { name: "Foreign destination", members: [{ assistantId: foreignAssistant.id, memberName: "entry" }] },
+    });
+    expect(foreignSquadResponse.statusCode).toBe(201);
+    const foreignSquadId = json<any>(foreignSquadResponse).id as string;
+
+    const attemptWithDestination = (toSquadId: string) => createSquad(ownerCookie, {
+      name: "Unavailable destination",
+      members: [{
+        assistantId: alphaId,
+        memberName: "entry",
+        handoffTools: [{ name: "route_elsewhere", destinations: [{ kind: "squad", toSquadId }] }],
+      }],
+    });
+    const foreign = await attemptWithDestination(foreignSquadId);
+    const missing = await attemptWithDestination("squad_never_existed");
+    expect(foreign.statusCode).toBe(422);
+    expect(comparableError(foreign)).toEqual(comparableError(missing));
   });
 
   it("refuses a handoff destination naming a non-member, through direct SQL", async () => {

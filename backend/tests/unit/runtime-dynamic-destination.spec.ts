@@ -173,6 +173,15 @@ describe("asking a routing server", () => {
     });
   });
 
+  it.each(["__proto__", "constructor", "prototype"])("rejects a prototype key named %s in a routing response", async (key) => {
+    const hostile = JSON.parse(`{"assistantName":"billing","${key}":{"polluted":true}}`);
+    const h = service(ok(hostile));
+    await expect(h.service.resolve(request)).resolves.toMatchObject({
+      outcome: "failed", reason: "routing_server_response_invalid",
+    });
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
   it("survives a server that answers with something other than JSON", async () => {
     const h = service({ outcome: "ok", statusCode: 200, body: "<html>down</html>", truncated: false });
     await expect(h.service.resolve(request)).resolves.toMatchObject({

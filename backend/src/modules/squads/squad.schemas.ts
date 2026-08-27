@@ -14,9 +14,10 @@ const Text = (max: number) => z.string().max(max);
 const NonEmpty = (max: number) => z.string().trim().min(1).max(max);
 
 /** Bounded so a single request cannot be used to write an unbounded graph. */
-const MAX_MEMBERS = 100;
-const MAX_TOOLS_PER_MEMBER = 50;
-const MAX_DESTINATIONS_PER_TOOL = 50;
+export const MAX_SQUAD_MEMBERS = 100;
+export const MAX_HANDOFF_TOOLS_PER_MEMBER = 50;
+export const MAX_HANDOFF_DESTINATIONS_PER_TOOL = 50;
+export const MAX_SQUAD_OVERRIDE_BYTES = 64 * 1024;
 const MAX_VARIABLES = 200;
 
 /**
@@ -46,6 +47,15 @@ const JsonObject: z.ZodType<Record<string, unknown>> = z.lazy(() =>
 const JsonValue: z.ZodType<unknown> = z.lazy(() =>
   z.union([z.string(), z.number(), z.boolean(), z.null(), z.array(JsonValue), JsonObject]),
 );
+
+const OverrideObject = JsonObject.superRefine((value, ctx) => {
+  if (Buffer.byteLength(JSON.stringify(value), "utf8") > MAX_SQUAD_OVERRIDE_BYTES) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: `Overrides may not exceed ${MAX_SQUAD_OVERRIDE_BYTES} bytes when serialized.`,
+    });
+  }
+});
 
 /**
  * Rejects `__proto__`, `constructor` and `prototype` anywhere in a request body.
@@ -112,7 +122,7 @@ const MAX_VARIANTS_PER_PHASE = 20;
 /* -------------------------------------------------------------------------- */
 
 /** Bounded so a condition tree cannot be nested deeply enough to be expensive to evaluate. */
-const MAX_CONDITION_DEPTH = 4;
+export const MAX_HANDOFF_CONDITION_DEPTH = 4;
 const MAX_CONDITIONS_PER_GROUP = 20;
 
 /**
@@ -193,10 +203,10 @@ export function assertConditionDepth(
   path: (string | number)[],
 ): void {
   conditions.forEach((condition, index) => {
-    if (conditionDepth(condition) > MAX_CONDITION_DEPTH) {
+    if (conditionDepth(condition) > MAX_HANDOFF_CONDITION_DEPTH) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: `Condition nesting exceeds the maximum depth of ${MAX_CONDITION_DEPTH}.`,
+        message: `Condition nesting exceeds the maximum depth of ${MAX_HANDOFF_CONDITION_DEPTH}.`,
         path: [...path, index],
       });
     }
@@ -318,7 +328,7 @@ export const HandoffMessageSchema = z
  * The same member reached from "billing escalation" and from "general enquiry" can legitimately
  * need different settings, and that is exactly what a member-level override cannot express.
  */
-const DestinationOverridesSchema = JsonObject.default({});
+const DestinationOverridesSchema = OverrideObject.default({});
 
 export const HandoffDestinationSchema = z.discriminatedUnion("kind", [
   z
@@ -603,7 +613,7 @@ export const HandoffToolSchema = z
     variableExtractionPlan: VariableExtractionPlanSchema.default({ fields: [] }),
     /** Derived variables, applied after extraction so they can build on what it produced. */
     variableAliases: z.array(VariableAliasSchema).max(MAX_VARIABLES).default([]),
-    destinations: z.array(HandoffDestinationSchema).max(MAX_DESTINATIONS_PER_TOOL).default([]),
+    destinations: z.array(HandoffDestinationSchema).max(MAX_HANDOFF_DESTINATIONS_PER_TOOL).default([]),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -636,11 +646,11 @@ export const SquadMemberSchema = z
     transientAssistant: JsonObject.optional(),
     /** How handoffs address this member; unique within the Squad. */
     memberName: NonEmpty(120),
-    assistantOverrides: JsonObject.default({}),
+    assistantOverrides: OverrideObject.default({}),
     description: Text(4000).default(""),
     canvasX: z.number().finite().default(0),
     canvasY: z.number().finite().default(0),
-    handoffTools: z.array(HandoffToolSchema).max(MAX_TOOLS_PER_MEMBER).default([]),
+    handoffTools: z.array(HandoffToolSchema).max(MAX_HANDOFF_TOOLS_PER_MEMBER).default([]),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -704,10 +714,10 @@ const CreateSquadSchemaBody = z
      * Optional: omitted, the FIRST member answers. Order is execution semantics.
      */
     entryMemberName: NonEmpty(120).optional(),
-    overrides: JsonObject.default({}),
+    overrides: OverrideObject.default({}),
     variables: z.array(SquadVariableSchema).max(MAX_VARIABLES).default([]),
     handoffPolicy: HandoffPolicySchema.default(DEFAULT_HANDOFF_POLICY),
-    members: z.array(SquadMemberSchema).min(1).max(MAX_MEMBERS),
+    members: z.array(SquadMemberSchema).min(1).max(MAX_SQUAD_MEMBERS),
   })
   .strict()
   .superRefine(validateComposition);
@@ -717,7 +727,7 @@ const PatchSquadSchemaBody = z
   .object({
     name: NonEmpty(120).optional(),
     entryMemberName: NonEmpty(120).optional(),
-    overrides: JsonObject.optional(),
+    overrides: OverrideObject.optional(),
     variables: z.array(SquadVariableSchema).max(MAX_VARIABLES).optional(),
     handoffPolicy: HandoffPolicySchema.optional(),
   })
@@ -737,7 +747,7 @@ const ReplaceSquadCompositionSchemaBody = z
   .object({
     /** Optional: omitted, the first member answers. */
     entryMemberName: NonEmpty(120).optional(),
-    members: z.array(SquadMemberSchema).min(1).max(MAX_MEMBERS),
+    members: z.array(SquadMemberSchema).min(1).max(MAX_SQUAD_MEMBERS),
   })
   .strict()
   .superRefine(validateComposition);

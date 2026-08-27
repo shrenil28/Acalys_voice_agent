@@ -263,6 +263,16 @@ describe.sequential("Phase 1B.1 saved Squad Call ownership and filtering", () =>
     const otherSquad = "sqd_calls_foreign";
     await persistSquad(db, other.body.organization.id, otherSquad, "Foreign Tenant Squad", otherAssistant.id);
 
+    const attemptCall = (squadId: string) => app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+      payload: { transport: { type: "web" }, squadId },
+    });
+    const foreignCreate = await attemptCall(otherSquad);
+    const missingCreate = await attemptCall("sqd_calls_never_existed");
+    expect(foreignCreate.statusCode).toBe(404);
+    expect(json<any>(foreignCreate).error.code).toBe(json<any>(missingCreate).error.code);
+    expect(json<any>(foreignCreate).error.message).toBe(json<any>(missingCreate).error.message);
+
     const foreignFilter = await app.getHttpAdapter().getInstance().inject({
       method: "GET", url: `/dashboard/v1/calls?squadIds=${otherSquad}&limit=100`, headers: { cookie },
     });
@@ -273,8 +283,9 @@ describe.sequential("Phase 1B.1 saved Squad Call ownership and filtering", () =>
     try {
       await expectPgFailure(
         directSql`UPDATE calls SET target_kind = 'squad', squad_id = ${otherSquad} WHERE id = ${directAssistantCall}`,
-        "23503",
-        "calls_squad_entry_identity_fk",
+        "23514",
+        undefined,
+        "call request identity is immutable",
       );
 
       await expectPgFailure(
@@ -294,9 +305,10 @@ describe.sequential("Phase 1B.1 saved Squad Call ownership and filtering", () =>
     }
   });
 
-  it("applies API-key allowedAssistants to Squad Calls through the authoritative entry Assistant", async () => {
+  it("requires every saved Squad member to be allowed, not only the entry Assistant", async () => {
     const allowed = await createApiKey(app, cookie, "Squad allowed key", [assistantB]);
     const denied = await createApiKey(app, cookie, "Squad denied key", [assistantA]);
+    const fullyAllowed = await createApiKey(app, cookie, "Whole Squad key", [assistantA, assistantB]);
 
     const created = await app.getHttpAdapter().getInstance().inject({
       method: "POST", url: "/call", headers: { authorization: `Bearer ${allowed}` },
@@ -317,6 +329,34 @@ describe.sequential("Phase 1B.1 saved Squad Call ownership and filtering", () =>
       payload: { transport: { type: "web" }, squadId: squadB },
     });
     expect(deniedCreate.statusCode).toBe(404);
+
+    const mixed = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: "/dashboard/v1/squads", headers: { cookie },
+      payload: {
+        name: "Entry allowed but handoff denied",
+        members: [
+          {
+            assistantId: assistantB, memberName: "entry",
+            handoffTools: [{ name: "handoff_to_hidden", destinations: [{ kind: "member", toMemberName: "hidden" }] }],
+          },
+          { assistantId: assistantA, memberName: "hidden" },
+        ],
+      },
+    });
+    expect(mixed.statusCode).toBe(201);
+    const mixedId = json<any>(mixed).id as string;
+
+    const entryOnly = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: "/call", headers: { authorization: `Bearer ${allowed}` },
+      payload: { transport: { type: "web" }, squadId: mixedId },
+    });
+    expect(entryOnly.statusCode).toBe(404);
+
+    const wholeGraph = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: "/call", headers: { authorization: `Bearer ${fullyAllowed}` },
+      payload: { transport: { type: "web" }, squadId: mixedId },
+    });
+    expect(wholeGraph.statusCode).toBe(201);
 
     const deniedRead = await app.getHttpAdapter().getInstance().inject({
       method: "GET", url: `/call/${publicCall.id}`, headers: { authorization: `Bearer ${denied}` },

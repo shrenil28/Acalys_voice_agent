@@ -15,6 +15,7 @@ import {
 } from "@nestjs/common";
 import { ApiTags } from "@nestjs/swagger";
 import type { FastifyReply } from "fastify";
+import { Errors } from "../../common/errors/api-error.js";
 import { parseIfMatch, revisionEtag } from "../../common/http/etag.js";
 import {
   CurrentPrincipal,
@@ -41,6 +42,29 @@ import {
   toInternalSquad,
 } from "./public-squad.schemas.js";
 import { presentPublicSquad } from "./public-squad.presenter.js";
+import type { SquadEntity } from "./squad.types.js";
+
+function apiKeyCanAccessSquad(principal: Principal, squad: SquadEntity): boolean {
+  if (principal.authType !== "apiKey" || !principal.allowedAssistants?.length) return true;
+  const allowed = new Set(principal.allowedAssistants);
+  return squad.members.every((member) => !member.assistantId || allowed.has(member.assistantId));
+}
+
+function assertApiKeySquadAccess(principal: Principal, squad: SquadEntity): void {
+  if (!apiKeyCanAccessSquad(principal, squad)) {
+    // A disallowed Squad is hidden exactly like a missing one; otherwise the allowlist becomes
+    // a membership oracle for Assistants the key is not permitted to know about.
+    throw Errors.notFound("squad");
+  }
+}
+
+function assertApiKeySquadMemberIds(principal: Principal, assistantIds: readonly string[]): void {
+  if (principal.authType !== "apiKey" || !principal.allowedAssistants?.length) return;
+  const allowed = new Set(principal.allowedAssistants);
+  if (assistantIds.some((assistantId) => !allowed.has(assistantId))) {
+    throw Errors.notFound("squad");
+  }
+}
 
 /**
  * Squads.
@@ -177,7 +201,8 @@ export class PublicSquadController {
   @RequirePermissions("squad:read")
   async list(@Query() query: unknown, @CurrentPrincipal() principal: Principal) {
     const items = await this.squads.listPublic(principal.orgId, parseWith(PublicSquadListQuerySchema, query));
-    return items.map((entity) => presentPublicSquad(entity, principal.orgId));
+    return items.filter((entity) => apiKeyCanAccessSquad(principal, entity))
+      .map((entity) => presentPublicSquad(entity, principal.orgId));
   }
 
   @Post()
@@ -189,6 +214,7 @@ export class PublicSquadController {
     @Res({ passthrough: true }) reply: FastifyReply,
   ) {
     const input = parseWith(PublicCreateSquadSchema, body);
+    assertApiKeySquadMemberIds(principal, input.members.map((member) => member.assistantId));
     const internal = parseWith(CreateSquadSchema, toInternalSquad(input));
     const result = await this.squads.create(
       principal.orgId,
@@ -203,6 +229,7 @@ export class PublicSquadController {
   @RequirePermissions("squad:read")
   async get(@Param("id") id: string, @CurrentPrincipal() principal: Principal) {
     const result = await this.squads.get(principal.orgId, id);
+    assertApiKeySquadAccess(principal, result.entity);
     return presentPublicSquad(result.entity, principal.orgId);
   }
 
@@ -214,10 +241,14 @@ export class PublicSquadController {
     @CurrentPrincipal() principal: Principal,
     @CurrentRequestId() requestId: string,
   ) {
+    const input = parseWith(PublicUpdateSquadSchema, body);
+    assertApiKeySquadMemberIds(principal, input.members.map((member) => member.assistantId));
+    const current = await this.squads.get(principal.orgId, id);
+    assertApiKeySquadAccess(principal, current.entity);
     const result = await this.squads.replacePublic(
       principal.orgId,
       id,
-      parseWith(PublicUpdateSquadSchema, body),
+      input,
       { principal, requestId },
     );
     return presentPublicSquad(result.entity, principal.orgId);
@@ -231,6 +262,7 @@ export class PublicSquadController {
     @CurrentRequestId() requestId: string,
   ) {
     const current = await this.squads.get(principal.orgId, id);
+    assertApiKeySquadAccess(principal, current.entity);
     await this.squads.delete(principal.orgId, id, { principal, requestId });
     return presentPublicSquad(current.entity, principal.orgId);
   }

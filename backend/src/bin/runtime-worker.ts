@@ -153,8 +153,11 @@ async function execute(ctx: JobContext): Promise<void> {
     stopHeartbeat();
     try {
       await executions.finish(authority, outcome);
-    } catch (error) {
-      Logger.error("Runtime terminal state could not be committed.", error instanceof Error ? error.stack : undefined, "RuntimeWorker");
+    } catch {
+      // The thrown value can originate at a provider boundary and may carry a credential,
+      // header or transcript. The durable failure code is recorded by the execution service;
+      // logs intentionally contain only this stable, secret-free signal.
+      Logger.error("Runtime terminal state could not be committed.", undefined, "RuntimeWorker");
     }
     // The application context is deliberately NOT closed here: it belongs to the process and
     // is shared by every concurrent job.

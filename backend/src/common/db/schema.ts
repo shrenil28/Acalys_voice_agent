@@ -937,11 +937,6 @@ export const calls = pgTable(
       "calls_target_identity_chk",
       sql`(${table.targetKind} = 'assistant' AND ${table.squadId} IS NULL) OR (${table.targetKind} = 'squad' AND ${table.squadId} IS NOT NULL)`,
     ),
-    foreignKey({
-      columns: [table.orgId, table.squadId, table.assistantId],
-      foreignColumns: [squads.orgId, squads.id, squads.entryAssistantId],
-      name: "calls_squad_entry_identity_fk",
-    }).onUpdate("restrict").onDelete("restrict"),
     index("calls_org_squad_created_idx").on(table.orgId, table.squadId, table.createdAt).where(sql`${table.squadId} IS NOT NULL`),
   ],
 );
@@ -972,6 +967,8 @@ export const callRuntimeResolutions = pgTable(
     /** Set for a Squad Call: the Squad, the member that answered, and every admitted member. */
     squadId: text("squad_id"),
     squadEntryMemberName: text("squad_entry_member_name"),
+    squadOverrides: jsonb("squad_overrides").$type<Record<string, unknown>>().notNull().default({}),
+    squadPolicy: jsonb("squad_policy").$type<Record<string, unknown>>().notNull().default({}),
     /**
      * Every admitted member, and the handoff topology frozen with it.
      *
@@ -985,6 +982,8 @@ export const callRuntimeResolutions = pgTable(
         assistantId: string | null;
         assistantVersionId: string | null;
         handoffTools?: unknown[];
+        assistantOverrides?: Record<string, unknown>;
+        transientAssistant?: Record<string, unknown> | null;
       }>>()
       .notNull()
       .default([]),
