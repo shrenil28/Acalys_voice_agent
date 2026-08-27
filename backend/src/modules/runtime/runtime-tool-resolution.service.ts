@@ -1,0 +1,548 @@
+import { Injectable } from "@nestjs/common";
+import { and, asc, eq, inArray } from "drizzle-orm";
+import { EncryptionService } from "../../common/crypto/encryption.service.js";
+import { Database } from "../../common/db/database.js";
+import { callRuntimeResolutions, organizationCredentials, toolVersionHttpHeaders, toolVersions } from "../../common/db/schema.js";
+import { isPublicHttpsUrl, isSafeHttpFieldName, isSafeHttpFieldValue } from "../../common/security/outbound-http.js";
+import { env } from "../../config/env.js";
+import { credentialAad } from "../credentials/credential.service.js";
+import { hasCapability, type CredentialKind } from "../credentials/credential-policy.js";
+import { MAX_TOOL_REQUEST_BYTES } from "./runtime-http-tool-client.js";
+import {
+  toolVersionEnvelopeHash,
+  toolVersionHeaderAad,
+  verifyToolVersionSnapshot,
+} from "../tools/tool-version-integrity.js";
+
+/**
+ * One reusable Tool, resolved to the exact immutable version this Call was admitted with, and
+ * ready to execute.
+ *
+ * `headers` and `credential.secret` hold decrypted values. They exist only in trusted backend
+ * memory while admission is preflighted or a worker executes one call: they are never returned
+ * by an API, written to history/audit, logged, or placed in a model context.
+ */
+export type ResolvedRuntimeTool = {
+  toolId: string;
+  versionId: string;
+  /** Model-visible name. */
+  name: string;
+  description: string;
+  /** JSON Schema advertised to the model. */
+  parameters: Record<string, unknown>;
+  url: string;
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  timeoutMs: number;
+  headers: Record<string, string>;
+  /** Server-owned inputs, kept separate so they can be templated and applied after model args. */
+  staticFields: Array<{ key: string; type: "String" | "Number" | "Boolean" | "Object"; value: string }>;
+  responseVariables: Array<{ name: string; type: "String" | "Number" | "Boolean" | "Object"; required: boolean }>;
+  aliases: Array<{ from: string; to: string }>;
+  encryptedPaths: string[];
+  requireStaticEgress: boolean;
+  credential: ResolvedRuntimeToolCredential | null;
+};
+
+export type ResolvedRuntimeToolCredential = {
+  id: string;
+  kind: CredentialKind;
+  secret: string;
+  encryptionEnabled: boolean;
+  tokenUrl: string | null;
+  clientId: string | null;
+  scope: string | null;
+};
+
+/** A binding the runtime refused to make executable, and why. Never carries secret material. */
+export type UnresolvableRuntimeTool = {
+  toolId: string;
+  versionId: string;
+  reason: string;
+};
+
+export type RuntimeToolResolution = {
+  executable: ResolvedRuntimeTool[];
+  unresolvable: UnresolvableRuntimeTool[];
+};
+
+type CredentialRow = typeof organizationCredentials.$inferSelect;
+
+const HTTP_API_TYPES = new Set(["function", "apiRequest"]);
+const BODY_METHODS = new Set(["POST", "PUT", "PATCH"]);
+const FORBIDDEN_PATH_SEGMENTS = new Set(["__proto__", "prototype", "constructor"]);
+const RESERVED_RUNTIME_VARIABLES = new Set(["call.id", "runtime.sessionId"]);
+const GENERATED_HEADERS = new Set([
+  "connection", "content-length", "content-type", "host", "idempotency-key", "proxy-authorization",
+  "te", "trailer", "transfer-encoding", "upgrade",
+]);
+
+@Injectable()
+export class RuntimeToolResolutionService {
+  constructor(
+    private readonly database: Database,
+    private readonly encryption: EncryptionService,
+  ) {}
+
+  /**
+   * Resolves the Tools for one admitted Call.
+   *
+   * Reads the versions the CONTROL PLANE froze at admission rather than resolving them again.
+   * Re-resolving `latest` here would let a Tool published mid-call change what the assistant
+   * executes half way through a conversation, which is the whole reason the resolution is
+   * durable in the first place.
+   */
+  async resolve(orgId: string, callId: string): Promise<RuntimeToolResolution> {
+    const [resolution] = await this.database.db.select({ toolVersions: callRuntimeResolutions.toolVersions })
+      .from(callRuntimeResolutions)
+      .where(and(eq(callRuntimeResolutions.orgId, orgId), eq(callRuntimeResolutions.callId, callId)))
+      .limit(1);
+    const admitted = resolution?.toolVersions ?? [];
+    if (admitted.length === 0) return { executable: [], unresolvable: [] };
+
+    const versionIds = admitted.map((entry) => entry.toolVersionId);
+    const rows = await this.database.db.select().from(toolVersions).where(and(
+      eq(toolVersions.orgId, orgId),
+      inArray(toolVersions.id, versionIds),
+    ));
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    // Parse and integrity-check every present version before resolving any secret material.
+    // Credential rows are then fetched in one org-scoped query rather than one round trip per
+    // Tool; an Assistant can bind many Tools and admission sits on the caller's critical path.
+    const snapshotById = new Map(rows.map((row) => [row.id, verifyToolVersionSnapshot(row)]));
+    const credentialIds = [...new Set(
+      [...snapshotById.values()].map((snapshot) => snapshot.credentialId).filter((id): id is string => Boolean(id)),
+    )];
+    const credentialRows = credentialIds.length > 0
+      ? await this.database.db.select().from(organizationCredentials).where(and(
+          eq(organizationCredentials.orgId, orgId),
+          inArray(organizationCredentials.id, credentialIds),
+        ))
+      : [];
+    const credentialsById = new Map(credentialRows.map((row) => [row.id, row]));
+
+    const headerRows = await this.database.db.select().from(toolVersionHttpHeaders).where(and(
+      eq(toolVersionHttpHeaders.orgId, orgId),
+      inArray(toolVersionHttpHeaders.versionId, versionIds),
+    )).orderBy(asc(toolVersionHttpHeaders.versionId), asc(toolVersionHttpHeaders.position));
+    const headersByVersion = new Map<string, typeof headerRows>();
+    for (const header of headerRows) {
+      headersByVersion.set(header.versionId, [...(headersByVersion.get(header.versionId) ?? []), header]);
+    }
+
+    const executable: ResolvedRuntimeTool[] = [];
+    const unresolvable: UnresolvableRuntimeTool[] = [];
+    const modelNames = new Set<string>();
+
+    for (const entry of admitted) {
+      const row = byId.get(entry.toolVersionId);
+      if (!row) {
+        // The admitted version is gone. Refusing is the only safe answer: substituting another
+        // version would execute something the Call was never admitted with.
+        unresolvable.push({ toolId: entry.toolId, versionId: entry.toolVersionId, reason: "admitted_version_missing" });
+        continue;
+      }
+      if (row.toolId !== entry.toolId) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "admitted_tool_identity_mismatch" });
+        continue;
+      }
+      // Already integrity-checked in the preflight above. A stored version disagreeing with
+      // its own hash throws for the whole resolution; it is not something to route around.
+      const snapshot = snapshotById.get(row.id)!;
+
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(snapshot.name)) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "invalid_model_tool_name" });
+        continue;
+      }
+      if (modelNames.has(snapshot.name)) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "duplicate_model_tool_name" });
+        continue;
+      }
+      modelNames.add(snapshot.name);
+
+      if (!HTTP_API_TYPES.has(snapshot.apiType)) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: `unsupported_api_type:${snapshot.apiType}` });
+        continue;
+      }
+
+      const fn = snapshot.document.fn;
+      const url = (fn.requestUrl || fn.serverUrl).trim();
+      if (!url) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "no_request_url" });
+        continue;
+      }
+      if (!isPublicHttpsUrl(url)) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "unsafe_request_url" });
+        continue;
+      }
+
+      const headers: Record<string, string> = {};
+      let headerFailure: string | null = null;
+      // The frozen snapshot records a hash per header. Checking it binds the stored secret to
+      // the version that published it, so a header swapped underneath an immutable version is
+      // caught rather than executed.
+      const storedHeaders = headersByVersion.get(row.id) ?? [];
+      if (storedHeaders.length !== snapshot.headers.length) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "header_count_mismatch" });
+        continue;
+      }
+      for (const [position, header] of storedHeaders.entries()) {
+        const envelope = {
+          ciphertext: header.valueCiphertext,
+          iv: header.valueIv,
+          tag: header.valueTag,
+          keyVersion: header.keyVersion,
+        };
+        const expected = snapshot.headers[position];
+        if (
+          !expected
+          || header.toolId !== entry.toolId
+          || header.position !== position
+          || header.name !== expected.name
+          || header.encryptedValueHash !== expected.encryptedValueHash
+          || expected.encryptedValueHash !== toolVersionEnvelopeHash(envelope)
+        ) {
+          headerFailure = "header_envelope_mismatch";
+          break;
+        }
+        if (header.keyVersion !== 1) {
+          headerFailure = "header_key_version_unsupported";
+          break;
+        }
+        const value = this.encryption.decrypt({ ...envelope }, toolVersionHeaderAad(orgId, row.toolId, row.id, header.id));
+        // Re-checked after decryption: the stored value was validated when written, but the
+        // request is built from what comes back, and that is what must be safe.
+        if (!isSafeHttpFieldName(header.name) || !isSafeHttpFieldValue(value)) {
+          headerFailure = "unsafe_header";
+          break;
+        }
+        const normalized = header.name.toLowerCase();
+        if (GENERATED_HEADERS.has(normalized)) {
+          headerFailure = "reserved_header";
+          break;
+        }
+        if (Object.keys(headers).some((name) => name.toLowerCase() === normalized)) {
+          headerFailure = "duplicate_header";
+          break;
+        }
+        headers[header.name] = value;
+      }
+      if (headerFailure) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: headerFailure });
+        continue;
+      }
+
+      // An attached credential is the customer saying this endpoint requires authentication.
+      // Sending the request without it would be worse than not sending it at all: it looks
+      // like a working integration while every call is rejected or, on a permissive endpoint,
+      // succeeds as an anonymous caller.
+      let credential: ResolvedRuntimeToolCredential | null = null;
+      if (snapshot.credentialId) {
+        const resolvedCredential = this.resolveCredential(
+          orgId,
+          snapshot.credentialId,
+          headers,
+          credentialsById.get(snapshot.credentialId),
+        );
+        if (typeof resolvedCredential === "string") {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: resolvedCredential });
+          continue;
+        }
+        credential = resolvedCredential;
+      }
+
+      const staticFields: ResolvedRuntimeTool["staticFields"] = [];
+      let staticFailure: string | null = null;
+      let staticValueBytes = 0;
+      const staticKeys = new Set<string>();
+      for (const field of fn.staticBodyFields) {
+        const key = field.key.trim();
+        if (!key || FORBIDDEN_PATH_SEGMENTS.has(key) || staticKeys.has(key)) {
+          staticFailure = "invalid_static_body_field";
+          break;
+        }
+        staticKeys.add(key);
+        staticValueBytes += Buffer.byteLength(key, "utf8") + Buffer.byteLength(field.value, "utf8");
+        if (staticValueBytes > MAX_TOOL_REQUEST_BYTES) {
+          staticFailure = "static_body_fields_too_large";
+          break;
+        }
+        const coerced = field.value.includes("{{") ? field.value : coerceStaticField(field.type, field.value);
+        // A field the customer configured but that cannot be represented would make every
+        // request wrong. Refusing at admission beats sending a malformed body on a live call.
+        if (coerced === INVALID) {
+          staticFailure = "invalid_static_body_field";
+          break;
+        }
+        if (typeof coerced === "string" && !hasSupportedTemplates(coerced)) {
+          staticFailure = "unsupported_static_template";
+          break;
+        }
+        staticFields.push({ key, type: field.type, value: field.value });
+      }
+      if (staticFailure) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: staticFailure });
+        continue;
+      }
+
+      const responseVariables = fn.responseVariables.map((variable) => ({
+        name: normalizeDataPath(variable.name.trim()),
+        type: variable.type,
+        required: variable.required,
+      }));
+      if (
+        !uniqueNonEmpty(responseVariables.map((variable) => variable.name))
+        || responseVariables.some((variable) =>
+          !isSafeDataPath(variable.name) || RESERVED_RUNTIME_VARIABLES.has(variable.name)
+        )
+      ) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "invalid_response_variables" });
+        continue;
+      }
+      const aliases = fn.aliases.map((alias) => ({
+        from: normalizeDataPath(alias.from.trim()),
+        to: alias.to.trim(),
+      }));
+      if (
+        !uniqueNonEmpty(aliases.map((alias) => alias.to))
+        || aliases.some((alias) =>
+          !isSafeDataPath(alias.from)
+          || !isSafeVariableName(alias.to)
+          || RESERVED_RUNTIME_VARIABLES.has(alias.to)
+          || responseVariables.some((variable) => variable.name === alias.to)
+        )
+      ) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "invalid_response_aliases" });
+        continue;
+      }
+
+      const encryptedPaths = fn.encryptedPaths.map((path) => normalizeDataPath(path.trim()));
+      if (
+        !uniqueNonEmpty(encryptedPaths)
+        || encryptedPaths.some((path) => !isSafeDataPath(path))
+        || hasOverlappingPaths(encryptedPaths)
+      ) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "invalid_encrypted_paths" });
+        continue;
+      }
+      if (encryptedPaths.length > 0 && !BODY_METHODS.has(fn.httpMethod)) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "encrypted_paths_require_body_method" });
+        continue;
+      }
+      if (encryptedPaths.length > 0 && !credential?.encryptionEnabled) {
+        unresolvable.push({
+          toolId: entry.toolId,
+          versionId: row.id,
+          reason: !credential ? "encryption_credential_required" : "credential_encryption_disabled",
+        });
+        continue;
+      }
+      if (fn.staticIps && !env().RUNTIME_STATIC_EGRESS_AVAILABLE) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "static_egress_unavailable" });
+        continue;
+      }
+
+      const parameterSchema = toJsonSchema(snapshot.document.parameters, snapshot.strict);
+      if (!parameterSchema) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "invalid_parameter_schema" });
+        continue;
+      }
+
+      executable.push({
+        toolId: entry.toolId,
+        versionId: row.id,
+        name: snapshot.name,
+        description: snapshot.description,
+        parameters: parameterSchema,
+        url,
+        method: fn.httpMethod,
+        timeoutMs: fn.timeoutSec * 1_000,
+        headers,
+        staticFields,
+        responseVariables,
+        aliases,
+        encryptedPaths,
+        requireStaticEgress: fn.staticIps,
+        credential,
+      });
+    }
+
+    return { executable, unresolvable };
+  }
+
+  /** Resolves one credential to its typed runtime contract, or a secret-free refusal reason. */
+  private resolveCredential(
+    orgId: string,
+    credentialId: string,
+    headers: Record<string, string>,
+    credential: CredentialRow | undefined,
+  ): ResolvedRuntimeToolCredential | string {
+    if (!credential || credential.deletedAt) return "credential_missing";
+    if (!hasCapability({
+      family: credential.family,
+      providerKey: credential.providerKey,
+      kind: credential.kind,
+    }, "tool_auth")) return "credential_lacks_tool_auth_capability";
+    if (credential.keyVersion !== 1) return "credential_key_version_unsupported";
+    // Two sources of authentication is ambiguous configuration, and guessing which one the
+    // customer meant is how a request goes out with the wrong identity.
+    if (
+      (credential.kind === "bearer" || credential.kind === "oauth2")
+      && Object.keys(headers).some((name) => name.toLowerCase() === "authorization")
+    ) {
+      return "credential_conflicts_with_header";
+    }
+
+    const secret = this.encryption.decrypt({
+      ciphertext: credential.clientSecretCiphertext,
+      iv: credential.clientSecretIv,
+      tag: credential.clientSecretTag,
+      keyVersion: credential.keyVersion,
+    }, credentialAad(orgId, credential.id));
+    if (!isSafeHttpFieldValue(secret)) return "credential_value_unsafe";
+    if (credential.kind === "oauth2" && (!credential.tokenUrl || !credential.clientId)) {
+      return "oauth2_configuration_incomplete";
+    }
+    if (
+      credential.kind === "oauth2"
+      && (
+        !isPublicHttpsUrl(credential.tokenUrl!)
+        || credential.clientId!.includes(":")
+        || !/^[\x21-\x7E]{1,512}$/.test(credential.clientId!)
+      )
+    ) return "oauth2_configuration_unsafe";
+    if (credential.kind === "hmac" && Object.keys(headers).some((name) => name.toLowerCase().startsWith("x-acalys-"))) {
+      return "credential_conflicts_with_header";
+    }
+    return {
+      id: credential.id,
+      kind: credential.kind,
+      secret,
+      encryptionEnabled: credential.encryptionEnabled,
+      tokenUrl: credential.tokenUrl,
+      clientId: credential.clientId,
+      scope: credential.scope,
+    };
+  }
+}
+
+/** Sentinel for a static field whose declared type its value cannot satisfy. */
+const INVALID = Symbol("invalid-static-field");
+
+/**
+ * Coerces one configured static field to its declared type.
+ *
+ * The value is stored as text whatever the type says, so this is where "Number" actually
+ * becomes a number. Getting it wrong silently would send `"3"` where an endpoint expects `3`.
+ */
+function coerceStaticField(type: "String" | "Number" | "Boolean" | "Object", value: string): unknown {
+  if (type === "String") return value;
+  if (type === "Number") {
+    const parsed = Number(value.trim());
+    return value.trim() && Number.isFinite(parsed) ? parsed : INVALID;
+  }
+  if (type === "Boolean") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "true") return true;
+    if (normalized === "false") return false;
+    return INVALID;
+  }
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : INVALID;
+  } catch {
+    return INVALID;
+  }
+}
+
+function uniqueNonEmpty(values: string[]): boolean {
+  const normalized = values.map((value) => value.trim());
+  return normalized.every(Boolean) && new Set(normalized).size === normalized.length;
+}
+
+function isSafeVariableName(value: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_.-]{0,255}$/.test(value)
+    && value.split(".").every((part) => !FORBIDDEN_PATH_SEGMENTS.has(part));
+}
+
+function isSafeDataPath(value: string): boolean {
+  const normalized = normalizeDataPath(value);
+  return normalized.length > 0
+    && normalized.length <= 512
+    && normalized.split(".").every((part) =>
+      /^(?:[A-Za-z_][A-Za-z0-9_-]*|0|[1-9][0-9]*)$/.test(part)
+      && !FORBIDDEN_PATH_SEGMENTS.has(part),
+    );
+}
+
+function normalizeDataPath(value: string): string {
+  return value.startsWith("$.") ? value.slice(2) : value;
+}
+
+function hasOverlappingPaths(paths: string[]): boolean {
+  const parts = paths.map((path) => path.split("."));
+  return parts.some((path, index) => parts.some((other, otherIndex) =>
+    index !== otherIndex
+    && path.length < other.length
+    && path.every((segment, position) => segment === other[position]),
+  ));
+}
+
+function hasSupportedTemplates(value: string): boolean {
+  const withoutSupported = value.replace(/{{\s*[A-Za-z_][A-Za-z0-9_.-]{0,255}\s*}}/g, "");
+  return !withoutSupported.includes("{{") && !withoutSupported.includes("}}");
+}
+
+function toJsonSchema(
+  block: { properties: Array<{ name: string; type: string; description: string; enumValues: string[]; required: boolean }> },
+  strict: boolean,
+): Record<string, unknown> | null {
+  const properties: Record<string, unknown> = {};
+  const required: string[] = [];
+  for (const property of block.properties) {
+    const name = property.name.trim();
+    if (!isSafeVariableName(name) || name.includes(".") || Object.hasOwn(properties, name)) return null;
+    const enumValues = coerceSchemaEnum(property.type, property.enumValues);
+    if (enumValues === INVALID) return null;
+    properties[name] = {
+      type: property.type,
+      ...(property.description.trim() ? { description: property.description } : {}),
+      ...(enumValues.length ? { enum: enumValues } : {}),
+    };
+    if (property.required) required.push(name);
+  }
+  return {
+    type: "object",
+    properties,
+    ...(required.length ? { required } : {}),
+    additionalProperties: !strict,
+  };
+}
+
+function coerceSchemaEnum(type: string, values: string[]): unknown[] | typeof INVALID {
+  if (values.length === 0 || type === "string") return values;
+  const output: unknown[] = [];
+  for (const raw of values) {
+    if (type === "number") {
+      const value = Number(raw.trim());
+      if (!raw.trim() || !Number.isFinite(value)) return INVALID;
+      output.push(value);
+      continue;
+    }
+    if (type === "boolean") {
+      const value = raw.trim().toLowerCase();
+      if (value !== "true" && value !== "false") return INVALID;
+      output.push(value === "true");
+      continue;
+    }
+    try {
+      const value: unknown = JSON.parse(raw);
+      if (type === "array" ? !Array.isArray(value) : value === null || typeof value !== "object" || Array.isArray(value)) {
+        return INVALID;
+      }
+      output.push(value);
+    } catch {
+      return INVALID;
+    }
+  }
+  return output;
+}

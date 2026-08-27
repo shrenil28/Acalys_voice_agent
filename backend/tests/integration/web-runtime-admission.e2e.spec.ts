@@ -7,6 +7,7 @@ import type { Principal } from "../../src/common/http/request-context.js";
 import type { TransportDispatchInput } from "../../src/modules/calls/call-transport-provider.js";
 import { CallService } from "../../src/modules/calls/call.service.js";
 import { RuntimeExecutionService } from "../../src/modules/runtime/runtime-execution.service.js";
+import { RuntimeToolResolutionService } from "../../src/modules/runtime/runtime-tool-resolution.service.js";
 import { RuntimeProvisioningService } from "../../src/modules/runtime/runtime-provisioning.service.js";
 import type {
   EnsureRuntimeAgentDispatchInput, EnsureRuntimeRoomInput, MintRuntimeParticipantInput, RuntimeRoomAdapter,
@@ -92,6 +93,7 @@ function dispatchInput(call: any, orgId: string): TransportDispatchInput {
 describe.sequential("durable web runtime authority", () => {
   let app: NestFastifyApplication;
   let db: Database;
+  let toolResolution: RuntimeToolResolutionService;
   let cookie = "";
   let orgId = "";
   let userId = "";
@@ -102,6 +104,7 @@ describe.sequential("durable web runtime authority", () => {
     await recreateTestDatabase();
     app = await createIntegrationApp();
     db = app.get(Database);
+    toolResolution = app.get(RuntimeToolResolutionService);
     const owner = await signup(app, "web-runtime-owner@example.com", "Web Runtime Org");
     cookie = owner.cookie;
     orgId = owner.body.organization.id;
@@ -119,7 +122,7 @@ describe.sequential("durable web runtime authority", () => {
     await expect(admission.admit(orgId, call.id, principal)).rejects.toMatchObject({ code: "RUNTIME_SESSION_NOT_READY", statusCode: 409, retryable: true });
     expect(rooms.ensureInputs).toHaveLength(0);
 
-    const provisioning = new RuntimeProvisioningService(db, rooms);
+    const provisioning = new RuntimeProvisioningService(db, rooms, toolResolution);
     const firstSession = await provisioning.provision(dispatchInput(call, orgId));
     const sameSession = await provisioning.provision(dispatchInput(call, orgId));
     const first = await admission.admit(orgId, call.id, principal, "request-one");
@@ -146,7 +149,7 @@ describe.sequential("durable web runtime authority", () => {
     const rooms = new FakeRoomAdapter();
     let release!: () => void;
     rooms.blockEnsure = new Promise<void>((resolve) => { release = resolve; });
-    const provisioning = new RuntimeProvisioningService(db, rooms);
+    const provisioning = new RuntimeProvisioningService(db, rooms, toolResolution);
     const first = provisioning.provision(dispatchInput(call, orgId));
     while (rooms.ensureInputs.length === 0) await new Promise((resolve) => { setTimeout(resolve, 1); });
     await expect(provisioning.provision(dispatchInput(call, orgId))).rejects.toMatchObject({ code: "RUNTIME_ROOM_PROVISIONING", statusCode: 409 });
@@ -160,7 +163,7 @@ describe.sequential("durable web runtime authority", () => {
     const call = await webCall(app, cookie, assistantId);
     const rooms = new FakeRoomAdapter();
     rooms.failNextEnsure = new Error("provider failed with\nunsafe diagnostics");
-    const provisioning = new RuntimeProvisioningService(db, rooms);
+    const provisioning = new RuntimeProvisioningService(db, rooms, toolResolution);
     await expect(provisioning.provision(dispatchInput(call, orgId))).rejects.toThrow();
     const [failed] = await db.db.select().from(runtimeSessions).where(eq(runtimeSessions.callId, call.id));
     expect(failed).toMatchObject({ state: "failed", provisionAttempt: 1, failureCode: "runtime_provision_failed" });
@@ -173,7 +176,7 @@ describe.sequential("durable web runtime authority", () => {
   it("fences media-worker claims, extends leases, and rejects stale tokens on real PostgreSQL", async () => {
     const call = await webCall(app, cookie, assistantId);
     const rooms = new FakeRoomAdapter();
-    const session = await new RuntimeProvisioningService(db, rooms).provision(dispatchInput(call, orgId));
+    const session = await new RuntimeProvisioningService(db, rooms, toolResolution).provision(dispatchInput(call, orgId));
     const executions = new RuntimeExecutionService(db);
     const claim = await executions.claim(session.id, "runtime-worker-1", "livekit-job-1");
     expect(claim.admission).toMatchObject({ callId: call.id, sessionId: session.id, assistantVersionId: call.resolvedAssistantVersionId });
@@ -189,13 +192,13 @@ describe.sequential("durable web runtime authority", () => {
     await executions.finish({
       sessionId: session.id, attempt: claim.attempt, workerId: "runtime-worker-1", jobId: "livekit-job-1", leaseToken: claim.leaseToken,
     }, { reason: "participant_left" });
-    expect(await new RuntimeProvisioningService(db, rooms).status(`acalys-call-${call.id}`, session.id)).toEqual({ status: "completed", endedReason: "runtime_participant_left" });
+    expect(await new RuntimeProvisioningService(db, rooms, toolResolution).status(`acalys-call-${call.id}`, session.id)).toEqual({ status: "completed", endedReason: "runtime_participant_left" });
   });
 
   it("recovers only an actually expired execution lease with a new fenced generation", async () => {
     const call = await webCall(app, cookie, assistantId);
     const rooms = new FakeRoomAdapter();
-    const session = await new RuntimeProvisioningService(db, rooms).provision(dispatchInput(call, orgId));
+    const session = await new RuntimeProvisioningService(db, rooms, toolResolution).provision(dispatchInput(call, orgId));
     const executions = new RuntimeExecutionService(db);
     const first = await executions.claim(session.id, "runtime-worker-expired-1", "livekit-job-expired-1", { leaseMs: 10 });
     await new Promise((resolve) => { setTimeout(resolve, 25); });
@@ -212,7 +215,7 @@ describe.sequential("durable web runtime authority", () => {
   it("terminally expires a named dispatch which no media worker claims by its database deadline", async () => {
     const call = await webCall(app, cookie, assistantId);
     const rooms = new FakeRoomAdapter();
-    const runtime = new RuntimeProvisioningService(db, rooms);
+    const runtime = new RuntimeProvisioningService(db, rooms, toolResolution);
     const session = await runtime.provision(dispatchInput(call, orgId));
     expect(await runtime.status(`acalys-call-${call.id}`, session.id, { workerStartTimeoutMs: 0 })).toEqual({
       status: "completed",
@@ -230,7 +233,7 @@ describe.sequential("durable web runtime authority", () => {
   it("converges an active runtime to the Call's authoritative terminal outcome", async () => {
     const call = await webCall(app, cookie, assistantId);
     const rooms = new FakeRoomAdapter();
-    const session = await new RuntimeProvisioningService(db, rooms).provision(dispatchInput(call, orgId));
+    const session = await new RuntimeProvisioningService(db, rooms, toolResolution).provision(dispatchInput(call, orgId));
     const executions = new RuntimeExecutionService(db);
     const claim = await executions.claim(session.id, "runtime-worker-terminal", "livekit-job-terminal");
     await app.get(CallService).transition(orgId, call.id, "ended", { actorType: "worker", actorId: "runtime-test", endedReason: "participant_left" });
@@ -244,7 +247,7 @@ describe.sequential("durable web runtime authority", () => {
   it("enforces execution identity, ownership generations, state shape, and durable no-delete in PostgreSQL", async () => {
     const call = await webCall(app, cookie, assistantId);
     const rooms = new FakeRoomAdapter();
-    const session = await new RuntimeProvisioningService(db, rooms).provision(dispatchInput(call, orgId));
+    const session = await new RuntimeProvisioningService(db, rooms, toolResolution).provision(dispatchInput(call, orgId));
     await expect(db.db.update(runtimeSessions).set({ dispatchIdempotencyKey: "acalys-call-forged" }).where(eq(runtimeSessions.id, session.id))).rejects.toThrow();
     await expect(db.db.update(runtimeSessions).set({ state: "active" }).where(eq(runtimeSessions.id, session.id))).rejects.toThrow();
     await expect(db.db.update(runtimeSessions).set({ executionAttempt: 2 }).where(eq(runtimeSessions.id, session.id))).rejects.toThrow();

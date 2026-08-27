@@ -104,7 +104,7 @@ export class RuntimeExecutionService {
       }).where(eq(runtimeSessions.id, session.id)).returning();
       if (!active) throw new Error("Runtime execution claim did not return a row.");
       return {
-        admission: { callId: call.id, sessionId: session.id, assistantVersionId: version.id, snapshot },
+        admission: { orgId: session.orgId, callId: call.id, sessionId: session.id, assistantVersionId: version.id, snapshot },
         attempt,
         leaseToken,
         leaseExpiresAt: leaseExpiresAt.toISOString(),

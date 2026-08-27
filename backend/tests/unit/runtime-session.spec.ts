@@ -50,7 +50,7 @@ function harness(version = snapshot()) {
   const voice = { synthesize: vi.fn(async function* (_input: RuntimeVoiceRequest, _signal: AbortSignal) { yield frame; }) };
   const realtimeAdapter = { open: vi.fn(async (_input: { sessionId: string; callId: string }, _signal: AbortSignal) => realtime) };
   const transcriberAdapter = { open: vi.fn(async (_input: { sessionId: string; model: string; language: string }, _signal: AbortSignal) => transcriber) };
-  const session = new RuntimeSession({ callId: "call", sessionId: "session", assistantVersionId: "version", snapshot: version }, {
+  const session = new RuntimeSession({ orgId: "org", callId: "call", sessionId: "session", assistantVersionId: "version", snapshot: version }, {
     realtime: realtimeAdapter, transcriber: transcriberAdapter, model, voice,
   });
   return {

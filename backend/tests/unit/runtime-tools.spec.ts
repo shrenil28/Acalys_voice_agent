@@ -52,15 +52,12 @@ describe("buildRuntimeToolSet", () => {
     expect(set.definitions).toEqual([]);
   });
 
-  it("keeps the first of two tools sharing a model-visible name", () => {
-    // Two tools with one name are ambiguous to the model that has to pick one; resolving it
-    // deterministically beats letting the last silently replace the first.
-    const set = buildRuntimeToolSet(snapshot([
+  it("refuses two tools sharing a model-visible name", () => {
+    // Picking one would silently shrink the admitted capability set.
+    expect(() => buildRuntimeToolSet(snapshot([
       { type: "endCall", name: "First", description: "first", enabled: true, functionName: "finish" },
       { type: "endCall", name: "Second", description: "second", enabled: true, functionName: "finish" },
-    ]));
-    expect(set.definitions).toHaveLength(1);
-    expect(set.definitions[0]!.description).toBe("first");
+    ]))).toThrow(/ambiguous/i);
   });
 
   it("reports an end-of-call outcome for endCall", async () => {

@@ -21,7 +21,11 @@ function normalizeCredentialName(value: string): string {
   return value.trim().normalize("NFKC").toLowerCase();
 }
 
-function credentialAad(orgId: string, credentialId: string): string {
+/**
+ * Shared so the runtime decrypts with exactly the same binding. A second definition that
+ * drifted would either fail to decrypt or, worse, decrypt something it should not.
+ */
+export function credentialAad(orgId: string, credentialId: string): string {
   return `acalys:credential:${orgId}:${credentialId}:client-secret`;
 }
 

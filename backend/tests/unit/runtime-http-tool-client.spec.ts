@@ -1,6 +1,9 @@
 import { Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
 import {
+  MAX_TOOL_REQUEST_BYTES,
+  MAX_TOOL_REQUEST_HEADER_BYTES,
+  MAX_TOOL_REQUEST_URL_BYTES,
   MAX_TOOL_RESPONSE_BYTES,
   PinnedHttpToolClient,
   collectBoundedBody,
@@ -16,6 +19,18 @@ const client = new PinnedHttpToolClient();
 const base = { method: "POST" as const, headers: {}, timeoutMs: 1_000 };
 
 describe("PinnedHttpToolClient destination guard", () => {
+  it("refuses a static-egress Tool when the deployment has not asserted fixed egress", async () => {
+    const result = await client.send({
+      ...base,
+      url: "https://example.com/hook",
+      requireStaticEgress: true,
+    });
+    expect(result).toEqual({
+      outcome: "error",
+      reason: "static egress is unavailable in this runtime deployment",
+    });
+  });
+
   it("refuses anything that is not a public HTTPS destination", async () => {
     for (const url of [
       "http://example.com/hook",
@@ -33,11 +48,12 @@ describe("PinnedHttpToolClient destination guard", () => {
   });
 
   it("refuses a header that could forge a second request line", async () => {
-    for (const headers of [
+    const cases: Record<string, string>[] = [
       { "x-inject": "value\r\nX-Admin: true" },
       { "x-inject": "value\nX-Admin: true" },
       { "bad name": "value" },
-    ]) {
+    ];
+    for (const headers of cases) {
       const result = await client.send({ ...base, url: "https://example.com/hook", headers });
       expect(result).toEqual({ outcome: "error", reason: "tool request headers are not well formed" });
     }
@@ -52,6 +68,29 @@ describe("PinnedHttpToolClient destination guard", () => {
       headers: { "x-inject": "a\r\nb" },
     });
     expect(result).toEqual({ outcome: "error", reason: "tool request headers are not well formed" });
+  });
+
+  it("refuses oversized URLs, headers and bodies before DNS", async () => {
+    const headerChunk = "x".repeat(Math.floor(MAX_TOOL_REQUEST_HEADER_BYTES / 3) + 1);
+    const cases = [
+      { ...base, url: `https://example.com/${"x".repeat(MAX_TOOL_REQUEST_URL_BYTES)}` },
+      {
+        ...base,
+        url: "https://example.com",
+        headers: {
+          "x-large-1": headerChunk,
+          "x-large-2": headerChunk,
+          "x-large-3": headerChunk,
+        },
+      },
+      { ...base, url: "https://example.com", body: "x".repeat(MAX_TOOL_REQUEST_BYTES + 1) },
+    ];
+    for (const request of cases) {
+      await expect(client.send(request)).resolves.toEqual({
+        outcome: "error",
+        reason: "tool request exceeds runtime size limits",
+      });
+    }
   });
 });
 

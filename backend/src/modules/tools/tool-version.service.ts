@@ -17,7 +17,6 @@ import {
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import type { Principal } from "../../common/http/request-context.js";
 import { canonicalJson } from "../../common/security/canonical-json.js";
-import { sha256Hex } from "../../common/security/hashing.js";
 import { newId } from "../../common/security/ids.js";
 import {
   ToolDocumentSchema,
@@ -38,6 +37,12 @@ import {
   type ToolVersionSnapshot,
 } from "./tool-version.schemas.js";
 import type { ToolRuntimeVersion, ToolVersionDetail, ToolVersionSummary } from "./tool-version.types.js";
+import {
+  toolVersionHeaderAad,
+  toolVersionEnvelopeHash,
+  toolVersionSnapshotHash as snapshotHash,
+  verifyToolVersionSnapshot,
+} from "./tool-version-integrity.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import type { OrganizationScopedEventType } from "../../common/events/event-catalog.js";
 
@@ -48,7 +53,6 @@ type DraftRow = typeof toolDrafts.$inferSelect;
 type DraftHeaderRow = typeof toolDraftHttpHeaders.$inferSelect;
 type VersionRow = typeof toolVersions.$inferSelect;
 type VersionHeaderRow = typeof toolVersionHttpHeaders.$inferSelect;
-
 
 type EffectiveToolState = {
   revision: number;
@@ -83,27 +87,8 @@ function stripEditorIds(value: unknown): unknown {
   );
 }
 
-function snapshotHash(snapshot: ToolVersionSnapshot): string {
-  return sha256Hex(canonicalJson(snapshot));
-}
-
-function encryptedEnvelopeHash(value: {
-  ciphertext: string;
-  iv: string;
-  tag: string;
-  keyVersion: number;
-}): string {
-  return sha256Hex(canonicalJson({
-    ciphertext: value.ciphertext,
-    iv: value.iv,
-    tag: value.tag,
-    keyVersion: value.keyVersion,
-  }));
-}
-
-function toolVersionHeaderAad(orgId: string, toolId: string, versionId: string, headerId: string): string {
-  return `acalys:tool-version-header:${orgId}:${toolId}:${versionId}:${headerId}:value`;
-}
+/** Delegates to the shared module so both paths hash the same way. */
+const encryptedEnvelopeHash = toolVersionEnvelopeHash;
 
 function toSummary(row: VersionRow, currentPublishedVersionId: string | null): ToolVersionSummary {
   return {
@@ -122,22 +107,9 @@ function toSummary(row: VersionRow, currentPublishedVersionId: string | null): T
   };
 }
 
+/** Delegates to the shared module so the runtime and this service cannot drift apart. */
 function verifySnapshot(row: VersionRow): ToolVersionSnapshot {
-  let snapshot: ToolVersionSnapshot;
-  try {
-    snapshot = ToolVersionSnapshotSchema.parse(row.snapshot);
-  } catch (cause) {
-    throw new ApiError(500, "TOOL_VERSION_SNAPSHOT_INVALID", "Stored tool version snapshot is invalid.", {
-      versionId: row.id,
-      cause: cause instanceof Error ? cause.message : "schema validation failed",
-    });
-  }
-  if (snapshotHash(snapshot) !== row.snapshotHash) {
-    throw new ApiError(500, "TOOL_VERSION_INTEGRITY_FAILED", "Stored tool version failed its integrity check.", {
-      versionId: row.id,
-    });
-  }
-  return snapshot;
+  return verifyToolVersionSnapshot(row);
 }
 
 function semanticComparable(input: {

@@ -6,6 +6,7 @@ import { RUNTIME_ROOM_ADAPTER } from "./runtime-room-adapter.js";
 import { WebRuntimeAdmissionService } from "./web-runtime-admission.service.js";
 import { RuntimeProvisioningService } from "./runtime-provisioning.service.js";
 import { RuntimeExecutionService } from "./runtime-execution.service.js";
+import { RuntimeToolResolutionService } from "./runtime-tool-resolution.service.js";
 
 @Module({
   providers: [
@@ -21,7 +22,14 @@ import { RuntimeExecutionService } from "./runtime-execution.service.js";
     WebRuntimeAdmissionService,
     RuntimeProvisioningService,
     RuntimeExecutionService,
+    RuntimeToolResolutionService,
   ],
-  exports: [RUNTIME_ROOM_ADAPTER, WebRuntimeAdmissionService, RuntimeProvisioningService, RuntimeExecutionService],
+  exports: [
+    RUNTIME_ROOM_ADAPTER,
+    WebRuntimeAdmissionService,
+    RuntimeProvisioningService,
+    RuntimeExecutionService,
+    RuntimeToolResolutionService,
+  ],
 })
 export class RuntimeModule {}

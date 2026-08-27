@@ -73,11 +73,20 @@ describe("assertExecutablePipeline", () => {
     expect(telephony.code).toBe("RUNTIME_PIPELINE_UNSUPPORTED");
     expect(telephony.details).toMatchObject({ unsupported: { tools: "1" } });
 
-    // Every reusable Tool is an HTTP function, which has no execution path yet.
-    const reusable = rejection(snapshot({
+  });
+
+  /**
+   * Reusable Tool bindings are judged where the api type is actually known.
+   *
+   * This function only sees ids and version modes -- whether a binding is an executable HTTP
+   * Tool or something with no runtime path depends on the published version behind it. Guessing
+   * here would refuse Calls the runtime can genuinely make, so provisioning resolves them and
+   * refuses there instead.
+   */
+  it("leaves reusable Tool bindings for provisioning to resolve", () => {
+    expect(() => assertExecutablePipeline(snapshot({
       reusableTools: [{ toolId: "tool_1", toolVersionId: "tv_1", versionMode: "pinned" }],
-    } as Partial<AssistantVersionSnapshot>));
-    expect(reusable.details).toMatchObject({ unsupported: { tools: "1" } });
+    } as Partial<AssistantVersionSnapshot>))).not.toThrow();
   });
 
   /**

@@ -44,6 +44,12 @@ const EnvSchema = z.object({
   RUNTIME_EXECUTION_HEARTBEAT_SECONDS: z.coerce.number().int().min(2).max(60).default(10),
   RUNTIME_PARTICIPANT_WAIT_SECONDS: z.coerce.number().int().min(15).max(900).default(120),
   RUNTIME_WORKER_START_TIMEOUT_SECONDS: z.coerce.number().int().min(15).max(900).default(60),
+  /**
+   * Deployment assertion, not an application shortcut. When true, the runtime worker's
+   * network namespace MUST already route outbound Tool traffic through Acalys-owned fixed
+   * egress. Tool admission refuses static-egress configurations while this is false.
+   */
+  RUNTIME_STATIC_EGRESS_AVAILABLE: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   DEEPGRAM_API_KEY: z.string().default(""),
   OPENAI_API_KEY: z.string().default(""),
   ACALYS_MANAGED_VOICE_MODEL: z.string().trim().min(1).max(160).default("aura-2-orion-en"),

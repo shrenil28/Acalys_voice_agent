@@ -10,15 +10,18 @@ import { randomToken, sha256 } from "../../common/security/hashing.js";
 import { newId } from "../../common/security/ids.js";
 import { env } from "../../config/env.js";
 import { verifyAssistantVersionSnapshot } from "../assistants/assistant-version-integrity.js";
+import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import type { TransportDispatchInput, TransportStatusResult } from "../calls/call-transport-provider.js";
 import { assertExecutablePipeline } from "./runtime-pipeline-support.js";
+import { RuntimeToolResolutionService } from "./runtime-tool-resolution.service.js";
+import { runtimeToolSetIssues } from "./runtime-tools.js";
 import { RUNTIME_ROOM_ADAPTER, type RuntimeRoomAdapter } from "./runtime-room-adapter.js";
 
 const PROVISION_LEASE_MS = 30_000;
 const MAX_PROVISION_ATTEMPTS = 100;
 
 type RuntimeSessionRow = typeof runtimeSessions.$inferSelect;
-type ProvisionPlan = { row: RuntimeSessionRow; leaseToken: string | null };
+type ProvisionPlan = { row: RuntimeSessionRow; leaseToken: string | null; snapshot: AssistantVersionSnapshot };
 
 /**
  * Owns provider provisioning for one immutable web Call execution.
@@ -31,6 +34,7 @@ export class RuntimeProvisioningService {
   constructor(
     private readonly database: Database,
     @Inject(RUNTIME_ROOM_ADAPTER) private readonly rooms: RuntimeRoomAdapter,
+    private readonly toolResolution: RuntimeToolResolutionService,
   ) {}
 
   async provision(input: TransportDispatchInput): Promise<RuntimeSessionRow> {
@@ -39,6 +43,20 @@ export class RuntimeProvisioningService {
 
     const metadata = JSON.stringify({ sessionId: plan.row.id });
     try {
+      // Checked before any provider resource exists. A reusable Tool this deployment cannot
+      // run is refused here, where the failure is a Call that never starts -- rather than
+      // discovered mid-conversation, or silently dropped so the model promises a caller
+      // something that never happens.
+      const tools = await this.toolResolution.resolve(input.orgId, input.callId);
+      const nameIssues = runtimeToolSetIssues(plan.snapshot, tools.executable);
+      if (tools.unresolvable.length > 0 || nameIssues.length > 0) {
+        throw new ApiError(
+          409,
+          "RUNTIME_PIPELINE_UNSUPPORTED",
+          "The Call references Tools that this runtime deployment cannot execute.",
+          { unresolvable: tools.unresolvable, nameIssues },
+        );
+      }
       await this.rooms.ensureRoom({ roomName: plan.row.providerRoomName, metadata });
       const config = env();
       const dispatch = await this.rooms.ensureAgentDispatch({
@@ -172,7 +190,7 @@ export class RuntimeProvisioningService {
         throw Errors.conflict("RUNTIME_SESSION_VERSION_CONFLICT", "Runtime session version identity differs from the admitted Call.");
       }
       if (session?.state === "ended") throw Errors.conflict("CALL_ALREADY_ENDED", "An ended runtime cannot be provisioned.");
-      if (session?.state === "ready" || session?.state === "active") return { row: session, leaseToken: null };
+      if (session?.state === "ready" || session?.state === "active") return { row: session, leaseToken: null, snapshot };
       if (session?.state === "failed" && (session.executionAttempt > 0 || session.providerAgentDispatchId)) {
         throw Errors.conflict("RUNTIME_EXECUTION_ALREADY_FAILED", "A failed execution cannot be reprovisioned as a new runtime.");
       }
@@ -218,7 +236,7 @@ export class RuntimeProvisioningService {
         }).where(eq(runtimeSessions.id, session.id)).returning();
       }
       if (!session) throw new Error("Runtime provisioning claim did not return a row.");
-      return { row: session, leaseToken };
+      return { row: session, leaseToken, snapshot };
     });
   }
 

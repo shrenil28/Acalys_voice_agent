@@ -6,6 +6,8 @@ import type {
 import { buildRuntimeToolSet, type RuntimeToolSet } from "./runtime-tools.js";
 
 export type AdmittedAssistantRuntime = {
+  /** Carried so the worker can resolve org-scoped Tools without a second lookup. */
+  orgId: string;
   callId: string;
   sessionId: string;
   assistantVersionId: string;
@@ -58,10 +60,15 @@ export class RuntimeSession {
   constructor(
     private readonly admission: AdmittedAssistantRuntime,
     private readonly adapters: { realtime: RealtimeAdapter; transcriber: TranscriberAdapter; model: ModelAdapter; voice: VoiceAdapter },
+    /**
+     * The executable tool set. Supplied by the worker after admission is rechecked; omitted,
+     * the session runs with the inline tools alone.
+     */
+    tools?: RuntimeToolSet,
   ) {
     this.endPromise = new Promise((resolve) => { this.resolveEnd = resolve; });
     // Built once from the admitted version, so the advertised set cannot drift mid-call.
-    this.tools = buildRuntimeToolSet(admission.snapshot);
+    this.tools = tools ?? buildRuntimeToolSet(admission.snapshot);
   }
 
   history(): readonly RuntimeConversationMessage[] {

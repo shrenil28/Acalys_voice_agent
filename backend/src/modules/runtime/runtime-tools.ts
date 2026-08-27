@@ -1,5 +1,8 @@
+import { createCipheriv, createHash, createHmac, hkdfSync, randomBytes } from "node:crypto";
 import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import type { RuntimeToolCall, RuntimeToolDefinition } from "./runtime-adapters.js";
+import type { RuntimeHttpToolClient } from "./runtime-http-tool-client.js";
+import type { ResolvedRuntimeTool } from "./runtime-tool-resolution.service.js";
 
 /**
  * Tool types this runtime can actually execute.
@@ -13,6 +16,7 @@ export const EXECUTABLE_TOOL_TYPES = new Set(["endCall"]);
 
 /** A model-visible name. The model emits it verbatim, so it must be a callable identifier. */
 const TOOL_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const MAX_TOOL_ARGUMENT_BYTES = 64 * 1024;
 
 export type RuntimeToolOutcome = {
   /** Fed back to the model as the tool result. */
@@ -27,6 +31,35 @@ export type RuntimeToolSet = {
   definitions: readonly RuntimeToolDefinition[];
   execute(call: RuntimeToolCall): Promise<RuntimeToolOutcome>;
 };
+
+/** Methods that carry the model's arguments as a JSON body rather than as query parameters. */
+const BODY_METHODS = new Set(["POST", "PUT", "PATCH"]);
+
+/**
+ * Parses the arguments the model emitted.
+ *
+ * The model produces this string, so it can be malformed or carry prototype keys -- `JSON.parse`
+ * really does create `__proto__` as an own property. Anything unusable becomes a bounded Tool
+ * error rather than an exception: a badly-formed tool call is a model mistake to report, not a
+ * reason to drop a live call.
+ */
+function parseArguments(raw: string): Record<string, unknown> | typeof INVALID_VALUE {
+  if (!raw.trim()) return {};
+  if (Buffer.byteLength(raw, "utf8") > MAX_TOOL_ARGUMENT_BYTES) return INVALID_VALUE;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return INVALID_VALUE;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return INVALID_VALUE;
+  const safe: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    safe[key] = value;
+  }
+  return safe;
+}
 
 /** Empty JSON Schema object: a tool that takes no arguments still needs a schema. */
 const NO_ARGUMENTS: Record<string, unknown> = { type: "object", properties: {}, additionalProperties: false };
@@ -43,22 +76,53 @@ function modelName(tool: AssistantVersionSnapshot["tools"][number]): string {
   return tool.type;
 }
 
+/** Secret-free reasons a complete admitted Tool set cannot be exposed to one model. */
+export function runtimeToolSetIssues(
+  snapshot: AssistantVersionSnapshot,
+  reusable: readonly ResolvedRuntimeTool[] = [],
+): string[] {
+  const issues: string[] = [];
+  const names = new Set<string>();
+  for (const tool of snapshot.tools) {
+    if (!tool.enabled || !EXECUTABLE_TOOL_TYPES.has(tool.type)) continue;
+    const name = modelName(tool);
+    if (names.has(name)) issues.push("duplicate_inline_tool_name");
+    names.add(name);
+  }
+  for (const tool of reusable) {
+    if (!TOOL_NAME_PATTERN.test(tool.name)) {
+      issues.push("invalid_reusable_tool_name");
+      continue;
+    }
+    if (names.has(tool.name)) issues.push("duplicate_model_tool_name");
+    names.add(tool.name);
+  }
+  return issues;
+}
+
 /**
  * Builds the tool set for one admitted version.
  *
  * Only enabled tools are advertised: a disabled tool the model can still call is a control the
  * customer believes they turned off.
  */
-export function buildRuntimeToolSet(snapshot: AssistantVersionSnapshot): RuntimeToolSet {
+export function buildRuntimeToolSet(
+  snapshot: AssistantVersionSnapshot,
+  http?: {
+    tools: readonly ResolvedRuntimeTool[];
+    client: RuntimeHttpToolClient;
+    context?: { callId: string; sessionId: string };
+  },
+): RuntimeToolSet {
+  if (runtimeToolSetIssues(snapshot, http?.tools).length > 0) {
+    throw new Error("The admitted runtime Tool set has invalid or ambiguous model names.");
+  }
   const byName = new Map<string, AssistantVersionSnapshot["tools"][number]>();
   const definitions: RuntimeToolDefinition[] = [];
 
   for (const tool of snapshot.tools) {
     if (!tool.enabled || !EXECUTABLE_TOOL_TYPES.has(tool.type)) continue;
     const name = modelName(tool);
-    // Two tools sharing a name are ambiguous to the model that has to pick one. The first
-    // wins deterministically rather than the last silently replacing it.
-    if (byName.has(name)) continue;
     byName.set(name, tool);
     definitions.push({
       name,
@@ -67,9 +131,31 @@ export function buildRuntimeToolSet(snapshot: AssistantVersionSnapshot): Runtime
     });
   }
 
+  // Reusable HTTP Tools resolved from the version this Call was admitted with. Added after the
+  // inline tools. Name uniqueness was asserted above, so nothing admitted is silently dropped.
+  const httpByName = new Map<string, ResolvedRuntimeTool>();
+  /** Per-call state: never shared between callers, workers or admitted versions. */
+  const variables = new Map<string, unknown>([
+    ["call.id", http?.context?.callId ?? ""],
+    ["runtime.sessionId", http?.context?.sessionId ?? ""],
+  ]);
+  const oauthTokens = new Map<string, { value: string; expiresAt: number }>();
+  for (const resolved of http?.tools ?? []) {
+    httpByName.set(resolved.name, resolved);
+    definitions.push({
+      name: resolved.name,
+      description: resolved.description.trim() || `Call the ${resolved.name} tool.`,
+      parameters: resolved.parameters,
+    });
+  }
+
   return {
     definitions,
     async execute(call: RuntimeToolCall): Promise<RuntimeToolOutcome> {
+      const remote = httpByName.get(call.name);
+      if (remote && http) {
+        return executeHttpTool(remote, call, http.client, variables, oauthTokens, http.context);
+      }
       const tool = byName.get(call.name);
       // A model can emit a name that was never advertised. That is a model error, not a
       // runtime failure: it is reported back so the model can correct itself, and it must
@@ -91,4 +177,417 @@ function describe(type: string): string {
   return type === "endCall"
     ? "End the call once the conversation is complete."
     : `Perform the ${type} action.`;
+}
+
+/**
+ * Runs one reusable HTTP Tool and turns the response into something the model can use.
+ *
+ * The result is deliberately plain text: it goes straight into a model context, so it carries
+ * the status and body and nothing else -- never the URL, never the request headers, which hold
+ * the customer's secrets.
+ */
+async function executeHttpTool(
+  tool: ResolvedRuntimeTool,
+  call: RuntimeToolCall,
+  client: RuntimeHttpToolClient,
+  variables: Map<string, unknown>,
+  oauthTokens: Map<string, { value: string; expiresAt: number }>,
+  context?: { callId: string; sessionId: string },
+): Promise<RuntimeToolOutcome> {
+  // Static fields are applied LAST so the model cannot override them.
+  const args = parseArguments(call.arguments);
+  if (args === INVALID_VALUE || !modelArgumentsMatchSchema(args, tool.parameters)) {
+    return { output: `The ${call.name} tool arguments did not satisfy its published schema.`, isError: true };
+  }
+  for (const field of tool.staticFields) {
+    const rendered = resolveStaticField(field, variables);
+    if (rendered === INVALID_VALUE) {
+      return { output: `The ${call.name} tool configuration could not resolve a static field.`, isError: true };
+    }
+    args[field.key] = rendered;
+  }
+
+  const encrypted = encryptConfiguredPaths(args, tool);
+  if (encrypted === INVALID_VALUE) {
+    return { output: `The ${call.name} tool could not encrypt its configured request fields.`, isError: true };
+  }
+  const url = new URL(tool.url);
+  let body: string | undefined;
+
+  if (BODY_METHODS.has(tool.method)) {
+    body = JSON.stringify(encrypted);
+  } else {
+    // GET and DELETE carry arguments as query parameters. URLSearchParams encodes them, so a
+    // value cannot break out into another parameter or into the path.
+    for (const [key, value] of Object.entries(encrypted)) {
+      url.searchParams.set(key, typeof value === "string" ? value : JSON.stringify(value));
+    }
+  }
+
+  const headers: Record<string, string> = {
+    ...tool.headers,
+    ...(body === undefined ? {} : { "content-type": "application/json" }),
+  };
+  headers["idempotency-key"] = `acalys_tool_${createHash("sha256")
+    .update(`${context?.callId ?? "call"}:\0${tool.versionId}:\0${call.callId}`)
+    .digest("hex")}`;
+
+  const authFailure = await applyAuthentication(
+    tool,
+    { method: tool.method, path: `${url.pathname}${url.search}`, body: body ?? "" },
+    headers,
+    client,
+    oauthTokens,
+  );
+  if (authFailure) {
+    return { output: `The ${call.name} tool could not authenticate its request: ${authFailure}`, isError: true };
+  }
+
+  const result = await client.send({
+    url: url.toString(),
+    method: tool.method,
+    headers,
+    ...(body === undefined ? {} : { body }),
+    timeoutMs: tool.timeoutMs,
+    requireStaticEgress: tool.requireStaticEgress,
+  });
+
+  if (result.outcome === "error") {
+    // The model hears that the tool failed and can say so, rather than the call dropping.
+    return { output: `The ${call.name} tool could not be reached: ${result.reason}`, isError: true };
+  }
+  const suffix = result.truncated ? " (response truncated)" : "";
+  const succeeded = result.statusCode >= 200 && result.statusCode < 300;
+  if (succeeded && (tool.responseVariables.length > 0 || tool.aliases.length > 0)) {
+    const extractionFailure = extractResponseVariables(tool, result.body, result.truncated, variables);
+    if (extractionFailure) {
+      return {
+        output: `HTTP ${result.statusCode} - response variable contract failed: ${extractionFailure}`,
+        isError: true,
+      };
+    }
+  }
+  return {
+    output: `HTTP ${result.statusCode}${suffix}\n${result.body}`.slice(0, 32_000),
+    ...(succeeded ? {} : { isError: true }),
+  };
+}
+
+const INVALID_VALUE = Symbol("invalid-runtime-tool-value");
+const MISSING = Symbol("missing-runtime-tool-value");
+const TEMPLATE = /{{\s*([A-Za-z_][A-Za-z0-9_.-]{0,255})\s*}}/g;
+const FULL_TEMPLATE = /^\s*{{\s*([A-Za-z_][A-Za-z0-9_.-]{0,255})\s*}}\s*$/;
+
+/**
+ * Validates the deliberately small JSON-Schema subset Acalys publishes to the model.
+ *
+ * This is a second boundary after model structured-output handling: a malformed provider
+ * response or adapter regression must not become an HTTP request with missing/forged fields.
+ */
+function modelArgumentsMatchSchema(args: Record<string, unknown>, schema: Record<string, unknown>): boolean {
+  if (schema.type !== "object") return false;
+  const properties = schema.properties;
+  if (!properties || typeof properties !== "object" || Array.isArray(properties)) return false;
+  const definitions = properties as Record<string, unknown>;
+  const required = Array.isArray(schema.required) ? schema.required : [];
+  if (required.some((name) => typeof name !== "string" || !Object.hasOwn(args, name))) return false;
+  if (schema.additionalProperties === false && Object.keys(args).some((name) => !Object.hasOwn(definitions, name))) {
+    return false;
+  }
+  for (const [name, value] of Object.entries(args)) {
+    const rawDefinition = definitions[name];
+    // Non-strict schemas allow additional properties; bounded JSON parsing still applies.
+    if (rawDefinition === undefined) continue;
+    if (!rawDefinition || typeof rawDefinition !== "object" || Array.isArray(rawDefinition)) return false;
+    const definition = rawDefinition as Record<string, unknown>;
+    if (!matchesJsonSchemaType(value, definition.type)) return false;
+    if (Array.isArray(definition.enum) && !definition.enum.some((candidate) => Object.is(candidate, value))) return false;
+  }
+  return true;
+}
+
+function matchesJsonSchemaType(value: unknown, type: unknown): boolean {
+  if (type === "string") return typeof value === "string";
+  if (type === "number") return typeof value === "number" && Number.isFinite(value);
+  if (type === "integer") return typeof value === "number" && Number.isInteger(value);
+  if (type === "boolean") return typeof value === "boolean";
+  if (type === "array") return Array.isArray(value);
+  if (type === "object") return value !== null && typeof value === "object" && !Array.isArray(value);
+  return false;
+}
+
+function resolveStaticField(
+  field: ResolvedRuntimeTool["staticFields"][number],
+  variables: Map<string, unknown>,
+): unknown | typeof INVALID_VALUE {
+  let raw: unknown = field.value;
+  if (field.type === "Object") {
+    try {
+      raw = JSON.parse(field.value);
+    } catch {
+      return INVALID_VALUE;
+    }
+    raw = renderNested(raw, variables);
+  } else {
+    raw = renderString(field.value, variables);
+  }
+  if (raw === INVALID_VALUE) return raw;
+
+  if (field.type === "String") {
+    if (typeof raw === "string") return raw;
+    return raw === null ? "null" : typeof raw === "object" ? JSON.stringify(raw) : String(raw);
+  }
+  if (field.type === "Number") {
+    const value = typeof raw === "number" ? raw : Number(String(raw).trim());
+    return Number.isFinite(value) ? value : INVALID_VALUE;
+  }
+  if (field.type === "Boolean") {
+    if (typeof raw === "boolean") return raw;
+    const value = String(raw).trim().toLowerCase();
+    if (value === "true") return true;
+    if (value === "false") return false;
+    return INVALID_VALUE;
+  }
+  return raw !== null && typeof raw === "object" && !Array.isArray(raw) ? raw : INVALID_VALUE;
+}
+
+function renderNested(value: unknown, variables: Map<string, unknown>): unknown | typeof INVALID_VALUE {
+  if (typeof value === "string") return renderString(value, variables);
+  if (Array.isArray(value)) {
+    const rendered = value.map((item) => renderNested(item, variables));
+    return rendered.some((item) => item === INVALID_VALUE) ? INVALID_VALUE : rendered;
+  }
+  if (value && typeof value === "object") {
+    const rendered: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value)) {
+      if (key === "__proto__" || key === "prototype" || key === "constructor") return INVALID_VALUE;
+      const next = renderNested(child, variables);
+      if (next === INVALID_VALUE) return INVALID_VALUE;
+      rendered[key] = next;
+    }
+    return rendered;
+  }
+  return value;
+}
+
+function renderString(value: string, variables: Map<string, unknown>): unknown | typeof INVALID_VALUE {
+  const full = FULL_TEMPLATE.exec(value);
+  if (full) return variables.has(full[1]!) ? variables.get(full[1]!) : INVALID_VALUE;
+
+  let missing = false;
+  const rendered = value.replace(TEMPLATE, (_match, name: string) => {
+    if (!variables.has(name)) {
+      missing = true;
+      return "";
+    }
+    const replacement = variables.get(name);
+    return typeof replacement === "string" ? replacement : JSON.stringify(replacement);
+  });
+  return missing ? INVALID_VALUE : rendered;
+}
+
+/**
+ * Encrypts selected values with an Acalys-owned, versioned envelope.
+ *
+ * HKDF derives a purpose-specific key, every field gets a random 96-bit IV, and the path is
+ * authenticated as AAD so ciphertext cannot be moved to another field without detection.
+ */
+function encryptConfiguredPaths(
+  input: Record<string, unknown>,
+  tool: ResolvedRuntimeTool,
+): Record<string, unknown> | typeof INVALID_VALUE {
+  if (tool.encryptedPaths.length === 0) return input;
+  if (!tool.credential?.encryptionEnabled) return INVALID_VALUE;
+
+  const output = structuredClone(input);
+  const key = Buffer.from(hkdfSync(
+    "sha256",
+    Buffer.from(tool.credential.secret, "utf8"),
+    Buffer.from("acalys-runtime-tool-field", "utf8"),
+    Buffer.from("v1", "utf8"),
+    32,
+  ));
+  for (const configuredPath of tool.encryptedPaths) {
+    const path = normalizePath(configuredPath);
+    const current = readPath(output, path);
+    if (current === MISSING) continue;
+    let plaintext: string;
+    try {
+      const serialized = JSON.stringify(current);
+      if (serialized === undefined) return INVALID_VALUE;
+      plaintext = serialized;
+    } catch {
+      return INVALID_VALUE;
+    }
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    cipher.setAAD(Buffer.from(path.join("."), "utf8"));
+    const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+    if (!writePath(output, path, {
+      $acalysEncrypted: {
+        version: 1,
+        algorithm: "A256GCM",
+        keyId: tool.credential.id,
+        iv: iv.toString("base64url"),
+        ciphertext: ciphertext.toString("base64url"),
+        tag: cipher.getAuthTag().toString("base64url"),
+      },
+    })) return INVALID_VALUE;
+  }
+  return output;
+}
+
+async function applyAuthentication(
+  tool: ResolvedRuntimeTool,
+  request: { method: string; path: string; body: string },
+  headers: Record<string, string>,
+  client: RuntimeHttpToolClient,
+  oauthTokens: Map<string, { value: string; expiresAt: number }>,
+): Promise<string | null> {
+  const credential = tool.credential;
+  if (!credential) return null;
+  if (credential.kind === "bearer") {
+    headers.authorization = `Bearer ${credential.secret}`;
+    return null;
+  }
+  if (credential.kind === "oauth2") {
+    const cached = oauthTokens.get(credential.id);
+    if (cached && cached.expiresAt > Date.now() + 5_000) {
+      headers.authorization = `Bearer ${cached.value}`;
+      return null;
+    }
+    const token = await requestOAuthToken(tool, client);
+    if (typeof token === "string") return token;
+    oauthTokens.set(credential.id, token);
+    headers.authorization = `Bearer ${token.value}`;
+    return null;
+  }
+
+  const timestamp = Math.floor(Date.now() / 1_000).toString();
+  const nonce = randomBytes(16).toString("base64url");
+  const bodyHash = createHash("sha256").update(request.body).digest("hex");
+  const canonical = [request.method, request.path, bodyHash, timestamp, nonce].join("\n");
+  const signature = createHmac("sha256", credential.secret).update(canonical).digest("hex");
+  headers["x-acalys-signature-version"] = "v1";
+  headers["x-acalys-timestamp"] = timestamp;
+  headers["x-acalys-nonce"] = nonce;
+  headers["x-acalys-content-sha256"] = bodyHash;
+  headers["x-acalys-signature"] = `v1=${signature}`;
+  return null;
+}
+
+async function requestOAuthToken(
+  tool: ResolvedRuntimeTool,
+  client: RuntimeHttpToolClient,
+): Promise<{ value: string; expiresAt: number } | string> {
+  const credential = tool.credential!;
+  if (!credential.tokenUrl || !credential.clientId) return "OAuth2 credential configuration is incomplete";
+  const form = new URLSearchParams({ grant_type: "client_credentials" });
+  if (credential.scope?.trim()) form.set("scope", credential.scope.trim());
+  const result = await client.send({
+    url: credential.tokenUrl,
+    method: "POST",
+    headers: {
+      authorization: `Basic ${Buffer.from(`${credential.clientId}:${credential.secret}`, "utf8").toString("base64")}`,
+      "content-type": "application/x-www-form-urlencoded",
+    },
+    body: form.toString(),
+    timeoutMs: Math.min(tool.timeoutMs, 15_000),
+    requireStaticEgress: tool.requireStaticEgress,
+  });
+  if (result.outcome === "error") return "the token endpoint could not be reached";
+  if (result.statusCode < 200 || result.statusCode >= 300 || result.truncated) {
+    return "the token endpoint rejected the request";
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(result.body);
+  } catch {
+    return "the token endpoint returned invalid JSON";
+  }
+  if (!payload || typeof payload !== "object") return "the token endpoint returned an invalid token";
+  const record = payload as Record<string, unknown>;
+  if (
+    typeof record.access_token !== "string"
+    || record.access_token.length < 1
+    || record.access_token.length > 8_192
+    || /[\r\n\0]/.test(record.access_token)
+  ) {
+    return "the token endpoint returned an invalid token";
+  }
+  if (record.token_type !== undefined && String(record.token_type).toLowerCase() !== "bearer") {
+    return "the token endpoint returned an unsupported token type";
+  }
+  const expiresIn = typeof record.expires_in === "number" && Number.isFinite(record.expires_in)
+    ? Math.max(0, Math.min(record.expires_in, 86_400))
+    : 0;
+  return {
+    value: record.access_token,
+    expiresAt: expiresIn > 0 ? Date.now() + expiresIn * 1_000 - 5_000 : Date.now(),
+  };
+}
+
+function extractResponseVariables(
+  tool: ResolvedRuntimeTool,
+  body: string,
+  truncated: boolean,
+  variables: Map<string, unknown>,
+): string | null {
+  if (truncated) return "the body was truncated";
+  let payload: unknown;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    return "the body is not JSON";
+  }
+  const pending = new Map<string, unknown>();
+  for (const variable of tool.responseVariables) {
+    const value = readPath(payload, normalizePath(variable.name));
+    if (value === MISSING) {
+      if (variable.required) return `required variable "${variable.name}" is missing`;
+      continue;
+    }
+    if (!matchesDeclaredType(value, variable.type)) {
+      return `variable "${variable.name}" has the wrong type`;
+    }
+    pending.set(variable.name, value);
+  }
+  for (const alias of tool.aliases) {
+    const value = readPath(payload, normalizePath(alias.from));
+    if (value !== MISSING) pending.set(alias.to, value);
+  }
+  for (const [name, value] of pending) variables.set(name, value);
+  return null;
+}
+
+function matchesDeclaredType(value: unknown, type: ResolvedRuntimeTool["responseVariables"][number]["type"]): boolean {
+  if (type === "String") return typeof value === "string";
+  if (type === "Number") return typeof value === "number" && Number.isFinite(value);
+  if (type === "Boolean") return typeof value === "boolean";
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizePath(path: string): string[] {
+  return (path.startsWith("$.") ? path.slice(2) : path).split(".");
+}
+
+function readPath(root: unknown, path: string[]): unknown | typeof MISSING {
+  let current = root;
+  for (const part of path) {
+    if (current === null || typeof current !== "object" || !Object.hasOwn(current, part)) return MISSING;
+    current = (current as Record<string, unknown>)[part];
+  }
+  return current;
+}
+
+function writePath(root: unknown, path: string[], value: unknown): boolean {
+  if (path.length === 0) return false;
+  let current = root;
+  for (const part of path.slice(0, -1)) {
+    if (current === null || typeof current !== "object" || !Object.hasOwn(current, part)) return false;
+    current = (current as Record<string, unknown>)[part];
+  }
+  if (current === null || typeof current !== "object") return false;
+  (current as Record<string, unknown>)[path.at(-1)!] = value;
+  return true;
 }

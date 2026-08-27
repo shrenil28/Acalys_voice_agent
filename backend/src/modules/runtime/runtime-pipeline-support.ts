@@ -19,10 +19,9 @@ const EXECUTABLE_VOICE_PROVIDERS = new Set(["acalys", "deepgram", "openai"]);
  * starts; the same rejection discovered later is a Call that already has a person on it,
  * failing part-way through a sentence.
  *
- * Tools are part of that matrix. This runtime has no tool-execution path yet -- the model
- * adapter refuses a tool call outright -- so an Assistant carrying tools is a version this
- * deployment cannot run. Letting it provision anyway would defer a certain failure to the
- * worst possible moment rather than prevent it.
+ * Tools are part of that matrix. Inline Tool types are judged here; reusable Tool versions
+ * are resolved at provisioning because this snapshot contains only their frozen identities,
+ * not the immutable HTTP contract needed to decide whether this deployment can execute them.
  */
 export function assertExecutablePipeline(snapshot: AssistantVersionSnapshot): void {
   const unsupported: Record<string, string> = {};
@@ -42,13 +41,11 @@ export function assertExecutablePipeline(snapshot: AssistantVersionSnapshot): vo
   const inlineUnsupported = snapshot.tools.filter(
     (tool) => tool.enabled && !EXECUTABLE_TOOL_TYPES.has(tool.type),
   ).length;
-  // Only v2 snapshots carry reusable Tool bindings; v1 predates them. Narrowed on the
-  // discriminant rather than an optional read, so a future schema version has to state its
-  // own answer here instead of silently counting zero. Every reusable Tool is an HTTP
-  // function, which this runtime has no execution path for yet.
-  const reusableTools = snapshot.schemaVersion === 2 ? snapshot.reusableTools.length : 0;
-  const toolCount = inlineUnsupported + reusableTools;
-  if (toolCount > 0) unsupported.tools = String(toolCount);
+  // Reusable Tool bindings are deliberately NOT judged here. This function only sees ids and
+  // version modes; whether a binding is an executable HTTP Tool or something with no runtime
+  // path depends on the published Tool version behind it. Provisioning resolves them and
+  // refuses there, where the api type is actually known.
+  if (inlineUnsupported > 0) unsupported.tools = String(inlineUnsupported);
 
   if (Object.keys(unsupported).length === 0) return;
 

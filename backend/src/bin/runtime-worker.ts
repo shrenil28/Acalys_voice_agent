@@ -10,6 +10,9 @@ import { LiveKitRealtimeAdapter } from "../modules/runtime/adapters/livekit-real
 import { OpenAIModelAdapter } from "../modules/runtime/adapters/openai-model-adapter.js";
 import { ProviderVoiceAdapter, type ExecutableVoiceProvider } from "../modules/runtime/adapters/provider-voice-adapter.js";
 import { RuntimeExecutionService } from "../modules/runtime/runtime-execution.service.js";
+import { RuntimeToolResolutionService } from "../modules/runtime/runtime-tool-resolution.service.js";
+import { PinnedHttpToolClient } from "../modules/runtime/runtime-http-tool-client.js";
+import { buildRuntimeToolSet, runtimeToolSetIssues } from "../modules/runtime/runtime-tools.js";
 import { RuntimeSession, type RuntimeSessionEnd } from "../modules/runtime/runtime-session.js";
 import { RuntimeWorkerModule } from "../runtime-worker.module.js";
 
@@ -91,9 +94,26 @@ async function execute(ctx: JobContext): Promise<void> {
 
   let outcome: RuntimeSessionEnd = { reason: "failed", error: new Error("Runtime worker exited before session completion.") };
   try {
+    // Resolve again immediately before execution and before joining the room. Provisioning
+    // already checked this contract, but a credential can be rotated/deleted or an encrypted
+    // row can be damaged between dispatch and worker claim. A caller must not join a runtime
+    // whose model would be offered a silently smaller Tool set.
+    const resolvedTools = await application.get(RuntimeToolResolutionService)
+      .resolve(claim.admission.orgId, claim.admission.callId);
+    if (
+      resolvedTools.unresolvable.length > 0
+      || runtimeToolSetIssues(claim.admission.snapshot, resolvedTools.executable).length > 0
+    ) {
+      throw new Error("The admitted runtime Tool set is no longer executable.");
+    }
     await ctx.connect(undefined, AutoSubscribe.AUDIO_ONLY);
     const caller = await waitForCaller(ctx, config.RUNTIME_PARTICIPANT_WAIT_SECONDS * 1_000);
     const voiceProvider = claim.admission.snapshot.voice.provider as ExecutableVoiceProvider;
+    const toolSet = buildRuntimeToolSet(claim.admission.snapshot, {
+      tools: resolvedTools.executable,
+      client: new PinnedHttpToolClient(config.RUNTIME_STATIC_EGRESS_AVAILABLE),
+      context: { callId: claim.admission.callId, sessionId: claim.admission.sessionId },
+    });
     runtime = new RuntimeSession(claim.admission, {
       realtime: new LiveKitRealtimeAdapter(ctx, caller),
       transcriber: new DeepgramTranscriberAdapter(config.DEEPGRAM_API_KEY),
@@ -103,7 +123,7 @@ async function execute(ctx: JobContext): Promise<void> {
         openaiApiKey: config.OPENAI_API_KEY,
         managedVoiceModel: config.ACALYS_MANAGED_VOICE_MODEL,
       }),
-    });
+    }, toolSet);
     await runtime.start();
     outcome = await runtime.waitForEnd();
   } catch (error) {

@@ -9,6 +9,9 @@ import { resolvePublicHttpsAddresses, isSafeHttpFieldName, isSafeHttpFieldValue 
  * rather than after, so a hostile endpoint cannot stream gigabytes before being cut off.
  */
 export const MAX_TOOL_RESPONSE_BYTES = 64 * 1024;
+export const MAX_TOOL_REQUEST_BYTES = 256 * 1024;
+export const MAX_TOOL_REQUEST_URL_BYTES = 16 * 1024;
+export const MAX_TOOL_REQUEST_HEADER_BYTES = 32 * 1024;
 
 /** Hard ceiling regardless of the Tool's configured timeout, so one call cannot hold a turn. */
 export const MAX_TOOL_TIMEOUT_MS = 60_000;
@@ -19,6 +22,8 @@ export type RuntimeHttpToolRequest = {
   headers: Record<string, string>;
   body?: string;
   timeoutMs: number;
+  /** Refuses unless the deployment has asserted fixed outbound egress. */
+  requireStaticEgress?: boolean;
 };
 
 export type RuntimeHttpToolResult =
@@ -42,12 +47,26 @@ export interface RuntimeHttpToolClient {
  * should hear about and talk around, not something that drops a live call.
  */
 export class PinnedHttpToolClient implements RuntimeHttpToolClient {
+  constructor(private readonly staticEgressAvailable = false) {}
+
   async send(input: RuntimeHttpToolRequest): Promise<RuntimeHttpToolResult> {
+    if (input.requireStaticEgress && !this.staticEgressAvailable) {
+      return { outcome: "error", reason: "static egress is unavailable in this runtime deployment" };
+    }
+    let headerBytes = 0;
     for (const [name, value] of Object.entries(input.headers)) {
       // Header injection would let a customer-authored Tool forge additional request lines.
       if (!isSafeHttpFieldName(name) || !isSafeHttpFieldValue(value)) {
         return { outcome: "error", reason: "tool request headers are not well formed" };
       }
+      headerBytes += Buffer.byteLength(name, "utf8") + Buffer.byteLength(value, "utf8") + 4;
+    }
+    if (
+      Buffer.byteLength(input.url, "utf8") > MAX_TOOL_REQUEST_URL_BYTES
+      || headerBytes > MAX_TOOL_REQUEST_HEADER_BYTES
+      || (input.body !== undefined && Buffer.byteLength(input.body, "utf8") > MAX_TOOL_REQUEST_BYTES)
+    ) {
+      return { outcome: "error", reason: "tool request exceeds runtime size limits" };
     }
 
     let resolved;
