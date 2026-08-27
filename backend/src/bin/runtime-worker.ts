@@ -13,6 +13,8 @@ import { RuntimeExecutionService } from "../modules/runtime/runtime-execution.se
 import { RuntimeToolResolutionService } from "../modules/runtime/runtime-tool-resolution.service.js";
 import { PinnedHttpToolClient } from "../modules/runtime/runtime-http-tool-client.js";
 import { buildRuntimeToolSet, runtimeToolSetIssues } from "../modules/runtime/runtime-tools.js";
+import { RuntimeSquadResolutionService } from "../modules/runtime/runtime-squad-resolution.service.js";
+import { RuntimeGraphDirectory } from "../modules/runtime/runtime-graph-directory.js";
 import { RuntimeSession, type RuntimeSessionEnd } from "../modules/runtime/runtime-session.js";
 import { RuntimeWorkerModule } from "../runtime-worker.module.js";
 
@@ -114,6 +116,14 @@ async function execute(ctx: JobContext): Promise<void> {
       client: new PinnedHttpToolClient(config.RUNTIME_STATIC_EGRESS_AVAILABLE),
       context: { callId: claim.admission.callId, sessionId: claim.admission.sessionId },
     });
+    // A Squad Call routes from the graph it was ADMITTED with. Built once, here, so no
+    // database read happens mid-conversation and an edit cannot reroute a live caller.
+    const directory = claim.admission.squad
+      ? new RuntimeGraphDirectory(
+          await application.get(RuntimeSquadResolutionService)
+            .resolveAdmittedSquad(claim.admission.orgId, claim.admission.squad),
+        )
+      : undefined;
     runtime = new RuntimeSession(claim.admission, {
       realtime: new LiveKitRealtimeAdapter(ctx, caller),
       transcriber: new DeepgramTranscriberAdapter(config.DEEPGRAM_API_KEY),
@@ -123,7 +133,7 @@ async function execute(ctx: JobContext): Promise<void> {
         openaiApiKey: config.OPENAI_API_KEY,
         managedVoiceModel: config.ACALYS_MANAGED_VOICE_MODEL,
       }),
-    }, toolSet);
+    }, toolSet, directory);
     await runtime.start();
     outcome = await runtime.waitForEnd();
   } catch (error) {

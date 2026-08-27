@@ -104,7 +104,23 @@ export class RuntimeExecutionService {
       }).where(eq(runtimeSessions.id, session.id)).returning();
       if (!active) throw new Error("Runtime execution claim did not return a row.");
       return {
-        admission: { orgId: session.orgId, callId: call.id, sessionId: session.id, assistantVersionId: version.id, snapshot },
+        admission: {
+          orgId: session.orgId,
+          callId: call.id,
+          sessionId: session.id,
+          assistantVersionId: version.id,
+          snapshot,
+          // Read from the durable resolution, never from current Squad state.
+          ...(resolution.squadId && resolution.squadEntryMemberName
+            ? {
+                squad: {
+                  squadId: resolution.squadId,
+                  entryMemberName: resolution.squadEntryMemberName,
+                  members: resolution.squadMembers,
+                },
+              }
+            : {}),
+        },
         attempt,
         leaseToken,
         leaseExpiresAt: leaseExpiresAt.toISOString(),

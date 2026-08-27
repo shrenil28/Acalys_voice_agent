@@ -11,6 +11,18 @@ import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
 export type AdmittedAssistantRuntime = {
   /** Carried so the worker can resolve org-scoped Tools without a second lookup. */
   orgId: string;
+  /**
+   * The Squad this Call was admitted to, and the members frozen with it.
+   *
+   * Absent for a lone Assistant Call. Present, it is the ONLY description of the Squad the
+   * worker may act on -- reading current Squad state instead would let an edit mid-call change
+   * who the caller is routed to.
+   */
+  squad?: {
+    squadId: string;
+    entryMemberName: string;
+    members: ReadonlyArray<{ memberName: string; assistantId: string | null; assistantVersionId: string | null }>;
+  };
   callId: string;
   sessionId: string;
   assistantVersionId: string;

@@ -223,6 +223,56 @@ describe.sequential("runtime squad resolution", () => {
     expect(resolution?.squadMembers).toEqual([]);
   });
 
+  /**
+   * What a live Call executes is the graph it was ADMITTED with, not the Squad as it stands
+   * now. An Assistant republished mid-call must not change who the caller is already talking
+   * to -- and re-resolving from current state is exactly how that would happen.
+   */
+  it("rebuilds the admitted graph rather than the Squad's current state", async () => {
+    const squadId = await twoMemberSquad("Admitted Squad");
+    const graph = await resolver.resolveSavedSquad(orgId, squadId, "web");
+    const admitted = {
+      squadId,
+      entryMemberName: graph.entryMemberName,
+      members: graph.members.map((member) => ({
+        memberName: member.memberName,
+        assistantId: member.assistantId,
+        assistantVersionId: member.assistantVersionId,
+      })),
+    };
+
+    // Publish the specialist again. The Squad now points at a newer version.
+    const current = await inject({
+      method: "GET", url: `/dashboard/v1/assistants/${specialistId}`, headers: { cookie },
+    });
+    const republished = await inject({
+      method: "POST", url: `/dashboard/v1/assistants/${specialistId}/publish`,
+      headers: { cookie, "if-match": current.headers.etag as string }, payload: {},
+    });
+    expect([200, 409]).toContain(republished.statusCode);
+
+    const rebuilt = await resolver.resolveAdmittedSquad(orgId, admitted);
+    const specialist = rebuilt.members.find((member) => member.memberName === "specialist");
+    const admittedSpecialist = admitted.members.find((member) => member.memberName === "specialist");
+    expect(specialist!.assistantVersionId).toBe(admittedSpecialist!.assistantVersionId);
+  });
+
+  it("refuses rather than upgrading when an admitted version has gone", async () => {
+    // Substituting the current version would run something this Call never agreed to.
+    const squadId = await twoMemberSquad("Vanished Version Squad");
+    const graph = await resolver.resolveSavedSquad(orgId, squadId, "web");
+
+    await expect(resolver.resolveAdmittedSquad(orgId, {
+      squadId,
+      entryMemberName: graph.entryMemberName,
+      members: graph.members.map((member) => ({
+        memberName: member.memberName,
+        assistantId: member.assistantId,
+        assistantVersionId: member.memberName === "specialist" ? "astv_gone" : member.assistantVersionId,
+      })),
+    })).rejects.toMatchObject({ code: "SQUAD_ADMITTED_VERSION_MISSING" });
+  });
+
   it("gives a live session only the frozen graph to route from", async () => {
     const squadId = await twoMemberSquad("Directory Squad");
     const graph = await resolver.resolveSavedSquad(orgId, squadId, "web");

@@ -3,6 +3,10 @@ import { ApiError } from "../../common/errors/api-error.js";
 import { AssistantVersionSnapshotSchema, type AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
 import { SquadService } from "../squads/squad.service.js";
+import { Database } from "../../common/db/database.js";
+import { assistantVersions } from "../../common/db/schema.js";
+import { and, eq, inArray } from "drizzle-orm";
+import { verifyAssistantVersionSnapshot } from "../assistants/assistant-version-integrity.js";
 import type { SquadHandoffToolEntity, SquadMemberEntity } from "../squads/squad.types.js";
 
 /**
@@ -39,7 +43,95 @@ export class RuntimeSquadResolutionService {
   constructor(
     private readonly squads: SquadService,
     private readonly assistants: AssistantRuntimeResolver,
+    private readonly database: Database,
   ) {}
+
+  /**
+   * Rebuilds the graph a Call was ADMITTED with, from the identities frozen on its resolution.
+   *
+   * Deliberately not `resolveSavedSquad`: that reads what the Squad is now. This reads what the
+   * Call agreed to run. An Assistant republished mid-call, or a member's version moved on, must
+   * not change what the caller is already talking to.
+   *
+   * The handoff topology -- which member can reach which -- still comes from current Squad
+   * state, and is read ONCE here rather than per turn. That gap is recorded in
+   * docs/SQUAD_PARITY_LEDGER.md rather than papered over: freezing topology as well needs its
+   * own column, and until it exists an edit between admission and execution can still change
+   * routing.
+   */
+  async resolveAdmittedSquad(
+    orgId: string,
+    admitted: {
+      squadId: string;
+      entryMemberName: string;
+      members: ReadonlyArray<{ memberName: string; assistantId: string | null; assistantVersionId: string | null }>;
+    },
+  ): Promise<RuntimeSquadGraph> {
+    const { entity } = await this.squads.get(orgId, admitted.squadId);
+    const toolsByMember = new Map(entity.members.map((member) => [member.memberName, member]));
+
+    const versionIds = admitted.members
+      .map((member) => member.assistantVersionId)
+      .filter((id): id is string => Boolean(id));
+    const rows = versionIds.length
+      ? await this.database.db.select().from(assistantVersions).where(and(
+          eq(assistantVersions.orgId, orgId),
+          inArray(assistantVersions.id, versionIds),
+        ))
+      : [];
+    const versionsById = new Map(rows.map((row) => [row.id, row]));
+
+    const members: RuntimeSquadMember[] = [];
+    for (const member of admitted.members) {
+      const stored = toolsByMember.get(member.memberName);
+      if (member.assistantVersionId) {
+        const row = versionsById.get(member.assistantVersionId);
+        // The admitted version is gone. Substituting the current one would run something this
+        // Call never agreed to, so this fails rather than quietly upgrading.
+        if (!row) {
+          throw new ApiError(409, "SQUAD_ADMITTED_VERSION_MISSING", "An admitted Squad member version is no longer available.", {
+            squadId: admitted.squadId,
+            memberName: member.memberName,
+          });
+        }
+        members.push({
+          memberName: member.memberName,
+          assistantId: member.assistantId,
+          assistantVersionId: member.assistantVersionId,
+          snapshot: verifyAssistantVersionSnapshot(row),
+          handoffTools: stored?.handoffTools ?? [],
+          assistantOverrides: stored?.assistantOverrides ?? {},
+        });
+        continue;
+      }
+
+      const parsed = AssistantVersionSnapshotSchema.safeParse(stored?.transientAssistant);
+      if (!parsed.success) {
+        throw new ApiError(409, "SQUAD_MEMBER_UNRESOLVABLE", "A transient Squad member is not a valid Assistant configuration.", {
+          squadId: admitted.squadId,
+          memberName: member.memberName,
+        });
+      }
+      members.push({
+        memberName: member.memberName,
+        assistantId: null,
+        assistantVersionId: null,
+        snapshot: parsed.data,
+        handoffTools: stored?.handoffTools ?? [],
+        assistantOverrides: stored?.assistantOverrides ?? {},
+      });
+    }
+
+    this.assertHandoffTargetsExist(admitted.squadId, members);
+
+    return {
+      squadId: admitted.squadId,
+      entryMemberName: admitted.entryMemberName,
+      members,
+      overrides: entity.overrides,
+      policy: entity.handoffPolicy,
+    };
+  }
 
   /**
    * Resolves a saved Squad, or fails.
