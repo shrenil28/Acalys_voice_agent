@@ -11,6 +11,8 @@ import {
   idempotencyKeys,
   organizationConcurrencyLimits,
   phoneNumbers,
+  squadHandoffDestinations,
+  squadHandoffTools,
   squadMembers,
   squads,
 } from "../../common/db/schema.js";
@@ -359,9 +361,15 @@ export class CallService {
     source: "web" | "outbound",
   ): Promise<{
     squadId: string;
-    members: Array<{ memberName: string; assistantId: string | null; assistantVersionId: string | null }>;
+    members: Array<{
+      memberName: string;
+      assistantId: string | null;
+      assistantVersionId: string | null;
+      handoffTools: unknown[];
+    }>;
   }> {
     const members = await tx.select({
+      id: squadMembers.id,
       memberName: squadMembers.memberName,
       assistantId: squadMembers.assistantId,
     }).from(squadMembers).where(and(
@@ -369,10 +377,72 @@ export class CallService {
       eq(squadMembers.squadId, squadId),
     )).orderBy(asc(squadMembers.position), asc(squadMembers.id));
 
-    const resolved: Array<{ memberName: string; assistantId: string | null; assistantVersionId: string | null }> = [];
+    // Routing is part of what the Call is admitted to. A member's reachable destinations
+    // changing mid-conversation would send a caller somewhere this Call never agreed to, so
+    // the topology is frozen here alongside the versions.
+    const memberIds = members.map((member: { id: string }) => member.id);
+    const toolRows = memberIds.length
+      ? await tx.select().from(squadHandoffTools).where(and(
+          eq(squadHandoffTools.orgId, orgId),
+          inArray(squadHandoffTools.squadMemberId, memberIds),
+        )).orderBy(asc(squadHandoffTools.position), asc(squadHandoffTools.id))
+      : [];
+    const destinationRows = toolRows.length
+      ? await tx.select().from(squadHandoffDestinations).where(and(
+          eq(squadHandoffDestinations.orgId, orgId),
+          inArray(squadHandoffDestinations.handoffToolId, toolRows.map((tool: { id: string }) => tool.id)),
+        )).orderBy(asc(squadHandoffDestinations.position), asc(squadHandoffDestinations.id))
+      : [];
+
+    const destinationsByTool = new Map<string, unknown[]>();
+    for (const destination of destinationRows) {
+      destinationsByTool.set(destination.handoffToolId, [
+        ...(destinationsByTool.get(destination.handoffToolId) ?? []),
+        {
+          id: destination.id,
+          kind: destination.destinationKind,
+          toMemberName: destination.toMemberName,
+          toAssistantId: destination.toAssistantId,
+          toSquadId: destination.toSquadId,
+          entryMemberName: destination.entryMemberName,
+          server: destination.server ?? null,
+          transientSquad: destination.transientSquad ?? null,
+          parameters: destination.parameters ?? {},
+          assistantOverrides: destination.assistantOverrides ?? {},
+          squadOverrides: destination.squadOverrides ?? {},
+          condition: destination.condition,
+          message: destination.message,
+        },
+      ]);
+    }
+    const toolsByMember = new Map<string, unknown[]>();
+    for (const tool of toolRows) {
+      toolsByMember.set(tool.squadMemberId, [
+        ...(toolsByMember.get(tool.squadMemberId) ?? []),
+        {
+          id: tool.id,
+          name: tool.name,
+          defaultResultMessage: tool.defaultResultMessage,
+          messages: tool.messages,
+          rejectionPlan: tool.rejectionPlan,
+          contextEngineeringPlan: tool.contextEngineeringPlan,
+          variableExtractionPlan: tool.variableExtractionPlan,
+          variableAliases: tool.variableAliases ?? [],
+          destinations: destinationsByTool.get(tool.id) ?? [],
+        },
+      ]);
+    }
+
+    const resolved: Array<{
+      memberName: string;
+      assistantId: string | null;
+      assistantVersionId: string | null;
+      handoffTools: unknown[];
+    }> = [];
     for (const member of members) {
+      const handoffTools = toolsByMember.get(member.id) ?? [];
       if (!member.assistantId) {
-        resolved.push({ memberName: member.memberName, assistantId: null, assistantVersionId: null });
+        resolved.push({ memberName: member.memberName, assistantId: null, assistantVersionId: null, handoffTools });
         continue;
       }
       // Published versions only, and it throws rather than skipping: a Squad where one member
@@ -382,6 +452,7 @@ export class CallService {
         memberName: member.memberName,
         assistantId: member.assistantId,
         assistantVersionId: memberRuntime.assistantVersionId,
+        handoffTools,
       });
     }
     return { squadId, members: resolved };
@@ -393,7 +464,12 @@ export class CallService {
     now = new Date(),
     squadGraph: {
       squadId: string;
-      members: Array<{ memberName: string; assistantId: string | null; assistantVersionId: string | null }>;
+      members: Array<{
+        memberName: string;
+        assistantId: string | null;
+        assistantVersionId: string | null;
+        handoffTools: unknown[];
+      }>;
     } | null = null,
   ) {
     return {

@@ -53,22 +53,29 @@ export class RuntimeSquadResolutionService {
    * Call agreed to run. An Assistant republished mid-call, or a member's version moved on, must
    * not change what the caller is already talking to.
    *
-   * The handoff topology -- which member can reach which -- still comes from current Squad
-   * state, and is read ONCE here rather than per turn. That gap is recorded in
-   * docs/SQUAD_PARITY_LEDGER.md rather than papered over: freezing topology as well needs its
-   * own column, and until it exists an edit between admission and execution can still change
-   * routing.
+   * The handoff TOPOLOGY is frozen too, and read from the admitted record rather than from the
+   * Squad. Routing is part of what a Call agreed to: a member's reachable destinations changing
+   * mid-conversation would send a caller somewhere this Call never consented to. Only the
+   * Squad-wide overrides and the handoff policy are read live, because both are operator
+   * settings whose newest value is the one that should apply.
    */
   async resolveAdmittedSquad(
     orgId: string,
     admitted: {
       squadId: string;
       entryMemberName: string;
-      members: ReadonlyArray<{ memberName: string; assistantId: string | null; assistantVersionId: string | null }>;
+      members: ReadonlyArray<{
+        memberName: string;
+        assistantId: string | null;
+        assistantVersionId: string | null;
+        handoffTools?: unknown[];
+      }>;
     },
   ): Promise<RuntimeSquadGraph> {
     const { entity } = await this.squads.get(orgId, admitted.squadId);
-    const toolsByMember = new Map(entity.members.map((member) => [member.memberName, member]));
+    // Only for the transient members' inline definitions and the member-level overrides, which
+    // have nowhere else to live yet. Routing comes from the frozen record below.
+    const storedByName = new Map(entity.members.map((member) => [member.memberName, member]));
 
     const versionIds = admitted.members
       .map((member) => member.assistantVersionId)
@@ -83,7 +90,8 @@ export class RuntimeSquadResolutionService {
 
     const members: RuntimeSquadMember[] = [];
     for (const member of admitted.members) {
-      const stored = toolsByMember.get(member.memberName);
+      const stored = storedByName.get(member.memberName);
+      const handoffTools = (member.handoffTools ?? []) as RuntimeSquadMember["handoffTools"];
       if (member.assistantVersionId) {
         const row = versionsById.get(member.assistantVersionId);
         // The admitted version is gone. Substituting the current one would run something this
@@ -99,7 +107,7 @@ export class RuntimeSquadResolutionService {
           assistantId: member.assistantId,
           assistantVersionId: member.assistantVersionId,
           snapshot: verifyAssistantVersionSnapshot(row),
-          handoffTools: stored?.handoffTools ?? [],
+          handoffTools,
           assistantOverrides: stored?.assistantOverrides ?? {},
         });
         continue;
@@ -117,7 +125,7 @@ export class RuntimeSquadResolutionService {
         assistantId: null,
         assistantVersionId: null,
         snapshot: parsed.data,
-        handoffTools: stored?.handoffTools ?? [],
+        handoffTools,
         assistantOverrides: stored?.assistantOverrides ?? {},
       });
     }

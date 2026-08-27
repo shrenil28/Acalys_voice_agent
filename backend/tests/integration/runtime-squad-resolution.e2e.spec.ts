@@ -257,6 +257,59 @@ describe.sequential("runtime squad resolution", () => {
     expect(specialist!.assistantVersionId).toBe(admittedSpecialist!.assistantVersionId);
   });
 
+  /**
+   * Routing is part of what a Call agreed to.
+   *
+   * Adding a destination to a member mid-conversation would let a caller be sent somewhere
+   * this Call never consented to, so the topology is frozen alongside the versions. Only the
+   * operator's own settings -- Squad-wide overrides, the handoff policy -- are read live.
+   */
+  it("routes from the topology frozen at admission, not the Squad's current wiring", async () => {
+    const squadId = await twoMemberSquad("Rewired Squad");
+    const call = await inject({
+      method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+      payload: { transport: { type: "web" }, squadId },
+    });
+    expect(call.statusCode).toBe(201);
+    const callId = json<any>(call).id as string;
+
+    const [resolution] = await db.db.select().from(callRuntimeResolutions)
+      .where(and(eq(callRuntimeResolutions.orgId, orgId), eq(callRuntimeResolutions.callId, callId)))
+      .limit(1);
+
+    // The frozen record already carries the wiring.
+    const greeter = resolution!.squadMembers.find((member) => member.memberName === "greeter");
+    expect(greeter?.handoffTools).toHaveLength(1);
+
+    // Rewire the live Squad: the greeter loses its handoff entirely.
+    const current = await inject({ method: "GET", url: `/dashboard/v1/squads/${squadId}`, headers: { cookie } });
+    const rewired = await inject({
+      method: "PUT", url: `/dashboard/v1/squads/${squadId}/composition`,
+      headers: { cookie, "if-match": current.headers.etag as string },
+      payload: {
+        entryMemberName: "greeter",
+        members: [
+          { assistantId: greeterId, memberName: "greeter" },
+          { assistantId: specialistId, memberName: "specialist" },
+        ],
+      },
+    });
+    expect(rewired.statusCode).toBe(200);
+
+    const graph = await resolver.resolveAdmittedSquad(orgId, {
+      squadId,
+      entryMemberName: resolution!.squadEntryMemberName!,
+      members: resolution!.squadMembers,
+    });
+    // The running Call still knows how to reach the specialist.
+    const runningGreeter = graph.members.find((member) => member.memberName === "greeter");
+    expect(runningGreeter!.handoffTools.map((tool) => tool.name)).toEqual(["handoff_to_specialist"]);
+
+    // While a NEW Call correctly gets the rewired Squad, with no handoff at all.
+    const fresh = await resolver.resolveSavedSquad(orgId, squadId, "web");
+    expect(fresh.members.find((member) => member.memberName === "greeter")!.handoffTools).toEqual([]);
+  });
+
   it("refuses rather than upgrading when an admitted version has gone", async () => {
     // Substituting the current version would run something this Call never agreed to.
     const squadId = await twoMemberSquad("Vanished Version Squad");

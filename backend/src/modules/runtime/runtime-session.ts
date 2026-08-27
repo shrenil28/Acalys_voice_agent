@@ -21,7 +21,13 @@ export type AdmittedAssistantRuntime = {
   squad?: {
     squadId: string;
     entryMemberName: string;
-    members: ReadonlyArray<{ memberName: string; assistantId: string | null; assistantVersionId: string | null }>;
+    members: ReadonlyArray<{
+      memberName: string;
+      assistantId: string | null;
+      assistantVersionId: string | null;
+      /** The member's handoff tools, frozen with everything else. */
+      handoffTools?: unknown[];
+    }>;
   };
   callId: string;
   sessionId: string;

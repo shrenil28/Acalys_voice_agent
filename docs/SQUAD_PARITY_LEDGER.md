@@ -105,12 +105,28 @@ Ours, with no external equivalent. Kept because correctness requires them.
 
 | Item | Blocker |
 |---|---|
-| `SquadRuntimeDirectory` implementation | The interface exists; nothing reads Squad state from PostgreSQL yet. **This is what keeps handoff tools refused at admission.** |
+| Squad-to-Squad destinations | Reach another Squad's entry. Resolve to a failed handoff today. |
+| Transient-Squad destinations | An inline definition with no saved identity. Resolve to a failed handoff today. |
+| Dynamic destinations | A call to the customer's routing server. Largest of the three: an SSRF boundary that must reuse the hardened outbound client, not a new one. |
 | Public Vapi-compatible `/squad` REST surface | Contract unverified. We have a dashboard API at `dashboard/v1/squads`. |
 | Chat / Session squad participation | Those domains do not exist in Acalys yet. |
 | Campaign squad targets | Campaigns do not exist yet. |
 | Inbound telephony squads | No telephony plane yet. |
 | Artifact plan transitions across members | Runtime has no per-member recording/logging control to pause or resume. Claiming it without the hook would be a false parity claim. |
+
+---
+
+## Closed since first writing
+
+**Handoff topology is frozen at admission.** This ledger first recorded that only member
+*versions* were frozen while routing was read from live Squad state, so an edit between
+admission and execution could still change where a caller was sent. Routing is part of what a
+Call agreed to, so the topology is now frozen alongside the versions and read from the admitted
+record. A test rewires a Squad mid-call and asserts the running Call keeps its original wiring
+while a new Call gets the new one.
+
+Only the Squad-wide overrides and the handoff policy are still read live — both are operator
+settings whose newest value is the one that should apply.
 
 ---
 

@@ -972,8 +972,20 @@ export const callRuntimeResolutions = pgTable(
     /** Set for a Squad Call: the Squad, the member that answered, and every admitted member. */
     squadId: text("squad_id"),
     squadEntryMemberName: text("squad_entry_member_name"),
+    /**
+     * Every admitted member, and the handoff topology frozen with it.
+     *
+     * The tools are here rather than read live because routing IS part of what a Call was
+     * admitted to: a member's reachable destinations changing mid-conversation would send a
+     * caller somewhere this Call never agreed to.
+     */
     squadMembers: jsonb("squad_members")
-      .$type<Array<{ memberName: string; assistantId: string | null; assistantVersionId: string | null }>>()
+      .$type<Array<{
+        memberName: string;
+        assistantId: string | null;
+        assistantVersionId: string | null;
+        handoffTools?: unknown[];
+      }>>()
       .notNull()
       .default([]),
     warnings: jsonb("warnings").$type<Array<{ code: string; message: string }>>().notNull().default([]),
