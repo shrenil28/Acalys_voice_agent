@@ -228,6 +228,31 @@ same name. An empty plan never reaches a provider.
 
 ---
 
+## Handoff tools are not model-visible — DEFECT, in progress
+
+Found 28 August 2026 while starting `tools:append`.
+
+`SquadRuntimeDirectory.handoffToolsFor()` has one caller, `RuntimeSession.handoffToolNamed()`,
+which *matches* a tool the model already called. Nothing puts a handoff definition into the
+`tools` field of a model request. **A real model is never told a handoff tool exists, so Squad
+handoffs are unreachable in production.**
+
+Every handoff test passes because the scripted model double emits the call regardless of what
+the request advertised. The mock hid the missing wire — the same shape as the variable-extraction
+defect, where config was stored, the runtime invoked, and nothing reached the model.
+
+Underneath it: `assistantOverrides` are stored on the member, carried through frozen resolution,
+and read by nothing at execution. There is no override application layer, so `tools:append` has
+nowhere to land.
+
+Both sit inside the boundary the `tools:append` slice already owns — effective tool set reaching
+the actual model request — so they are being closed as part of it rather than deferred.
+
+`backend/tests/helpers/strict-model.ts` is the guard: a model double that refuses to call a tool
+that was not advertised in the preceding request. It would have caught this immediately.
+
+---
+
 ## Squad artifact-plan transitions — BLOCKED
 
 There is no runtime artifact subsystem to transition. Audited from execution rather than from
