@@ -502,6 +502,64 @@ describe.sequential("runtime tool resolution", () => {
     expect(resolved.unresolvable[0]!.reason).toBe("static_egress_unavailable");
   });
 
+  /**
+   * The quiet failure this prevents: a customer configures `encryptedPaths: ["card.number"]`,
+   * mistypes it, and the field they meant to protect is transmitted in plaintext while the
+   * configuration says it is encrypted. At runtime a typo and an optional argument the model
+   * did not supply look identical -- both are just an absent path -- so admission is the only
+   * place that can tell them apart.
+   */
+  it("refuses an encrypted path that names nothing the Tool can send", async () => {
+    const credentialId = await credential("encrypt-typo", "bearer", true);
+    const tool = await publishedTool(
+      "typo_paths_tool", "function", undefined, credentialId,
+      { encryptedPaths: ["card.numbr"] },
+      { strict: true, parameters: { locked: true, properties: [
+        { id: "prop_1", name: "cardNumber", type: "string", defaultValue: "", description: "", enumValues: [], required: true },
+      ] } },
+    );
+    const callId = await callUsing([tool.id], "Typo Paths Assistant");
+
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.executable).toEqual([]);
+    expect(resolved.unresolvable[0]!.reason).toContain("encrypted_path_not_declared");
+    expect(resolved.unresolvable[0]!.reason).toContain("card.numbr");
+  });
+
+  /**
+   * A non-strict Tool publishes `additionalProperties: true`, so the model may legitimately
+   * send fields nobody enumerated. Refusing those to catch a typo would turn away valid
+   * configurations, so the declaration check deliberately does not apply here.
+   */
+  it("leaves an encrypted path alone when the Tool's schema is open", async () => {
+    const credentialId = await credential("encrypt-open", "bearer", true);
+    const tool = await publishedTool(
+      "open_paths_tool", "function", undefined, credentialId,
+      { encryptedPaths: ["customer.ssn"] },
+    );
+    const callId = await callUsing([tool.id], "Open Paths Assistant");
+
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.unresolvable).toEqual([]);
+    expect(resolved.executable[0]!.encryptedPaths).toEqual(["customer.ssn"]);
+  });
+
+  it("accepts an encrypted path naming a declared parameter", async () => {
+    const credentialId = await credential("encrypt-ok", "bearer", true);
+    const tool = await publishedTool(
+      "typed_paths_tool", "function", undefined, credentialId,
+      { encryptedPaths: ["cardNumber"] },
+      { strict: true, parameters: { locked: true, properties: [
+        { id: "prop_1", name: "cardNumber", type: "string", defaultValue: "", description: "", enumValues: [], required: true },
+      ] } },
+    );
+    const callId = await callUsing([tool.id], "Typed Paths Assistant");
+
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.unresolvable).toEqual([]);
+    expect(resolved.executable[0]!.encryptedPaths).toEqual(["cardNumber"]);
+  });
+
   it("does not resolve a Call belonging to another organization", async () => {
     const tool = await publishedTool("tenancy_tool");
     const callId = await callUsing([tool.id], "Tenancy Assistant");

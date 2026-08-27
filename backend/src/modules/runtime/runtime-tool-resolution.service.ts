@@ -347,6 +347,39 @@ export class RuntimeToolResolutionService {
         continue;
       }
 
+      /**
+       * On a STRICT Tool, an encrypted path must name a field the Tool can actually send.
+       *
+       * Every other check here is about the path being well formed; none of them catch a
+       * TYPO. `card.numbr` is unique, syntactically valid, non-overlapping and on a body
+       * method -- and at runtime it simply does not match, so the field the customer meant to
+       * protect is transmitted in plaintext while the configuration says it is encrypted.
+       * Nothing in the request or the response reveals that.
+       *
+       * The runtime cannot tell a typo from an optional argument the model did not supply,
+       * because both are just an absent path. Admission can -- but only when the schema is
+       * closed. A non-strict Tool publishes `additionalProperties: true`, so the model may
+       * legitimately send fields nobody enumerated, and refusing those would turn away valid
+       * configurations to catch a typo. Strict Tools are exactly the ones where the declared
+       * parameters plus the static fields are the complete set.
+       */
+      if (parameterSchema.additionalProperties === false) {
+        const sendableFields = new Set([
+          ...Object.keys((parameterSchema.properties ?? {}) as Record<string, unknown>),
+          ...staticFields.map((field) => field.key),
+        ]);
+        const undeclared = encryptedPaths.filter((path) => !sendableFields.has(path.split(".")[0]!));
+        if (undeclared.length > 0) {
+          unresolvable.push({
+            toolId: entry.toolId,
+            versionId: row.id,
+            // Path NAMES only. They are customer configuration, not customer data.
+            reason: `encrypted_path_not_declared:${undeclared.join(",")}`,
+          });
+          continue;
+        }
+      }
+
       executable.push({
         toolId: entry.toolId,
         versionId: row.id,
