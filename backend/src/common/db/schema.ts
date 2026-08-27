@@ -467,6 +467,8 @@ export const squads = pgTable(
     overrides: jsonb("overrides").$type<Record<string, unknown>>().notNull().default({}),
     /** Ordered name/value pairs substituted into member prompts. */
     variables: jsonb("variables").$type<unknown[]>().notNull().default([]),
+    /** Operator-configurable handoff limits. Empty means the shipped defaults apply. */
+    handoffPolicy: jsonb("handoff_policy").$type<Record<string, unknown>>().notNull().default({}),
     /** Optimistic concurrency, matching Assistants. */
     revision: integer("revision").notNull().default(1),
     deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
@@ -481,6 +483,7 @@ export const squads = pgTable(
     check("squads_name_length_chk", sql`char_length(trim(${table.name})) BETWEEN 1 AND 120`),
     check("squads_overrides_object_chk", sql`jsonb_typeof(${table.overrides}) = 'object'`),
     check("squads_variables_array_chk", sql`jsonb_typeof(${table.variables}) = 'array'`),
+    check("squads_handoff_policy_object_chk", sql`jsonb_typeof(${table.handoffPolicy}) = 'object'`),
     check("squads_revision_positive_chk", sql`${table.revision} >= 1`),
     // Children reference their parent by (org_id, id), so a child can never be
     // re-parented into another organization's Squad.

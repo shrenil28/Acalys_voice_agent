@@ -1,0 +1,265 @@
+import {
+  ContextEngineeringPlanSchema,
+  HandoffMessageSchema,
+  HandoffPolicySchema,
+  RejectionPlanSchema,
+  VariableAliasSchema,
+  type HandoffCondition,
+} from "../squads/squad.schemas.js";
+import type {
+  SquadHandoffDestinationEntity,
+  SquadHandoffToolEntity,
+} from "../squads/squad.types.js";
+import type { RuntimeConversationMessage } from "./runtime-adapters.js";
+import { evaluateConditions, type ConditionContext } from "./runtime-conditions.js";
+import { projectContext, type ContextPlan, type ContextProjection } from "./runtime-context-plan.js";
+import { renderTemplate } from "./runtime-template.js";
+
+/**
+ * Deciding what a handoff should DO, without doing any of it.
+ *
+ * Everything here is a pure function of the stored configuration and the state of the call.
+ * The session applies the result -- swapping snapshots, reopening adapters, speaking lines --
+ * but none of those are decisions, and keeping the decisions separate is what makes "why did
+ * this caller end up here" answerable from a transcript and a plan rather than from a trace.
+ */
+
+export type HandoffState = {
+  /** How many handoffs this call has already made. */
+  handoffsSoFar: number;
+  /** How deep into Squad-to-Squad nesting the call currently is. */
+  squadDepth: number;
+  /** Where the current member's turn began, for `previous-assistant` context. */
+  handoverIndex: number;
+};
+
+export type HandoffTarget =
+  | { kind: "member"; memberName: string; assistantOverrides: Record<string, unknown> }
+  | { kind: "squad"; squadId: string; entryMemberName: string | null; squadOverrides: Record<string, unknown>; assistantOverrides: Record<string, unknown> }
+  | { kind: "transient-squad"; squad: Record<string, unknown>; entryMemberName: string | null; squadOverrides: Record<string, unknown>; assistantOverrides: Record<string, unknown> }
+  | { kind: "dynamic"; server: Record<string, unknown>; parameters: Record<string, unknown>; assistantOverrides: Record<string, unknown> };
+
+export type HandoffOutcome =
+  /** The plan says this handoff should not happen right now. The caller stays put. */
+  | { decision: "rejected"; spoken: string }
+  /** The call has been passed around as far as the operator allows. */
+  | { decision: "limit-reached"; action: "refuse" | "end-call"; spoken: string }
+  /** Configured, but this deployment will not run it. */
+  | { decision: "unsupported"; reason: string; spoken: string }
+  /** Go ahead, and here is exactly what to carry. */
+  | {
+      decision: "transfer";
+      target: HandoffTarget;
+      context: ContextProjection;
+      /** Spoken before control moves; `blocking` means finish speaking first. */
+      startMessage: { text: string; blocking: boolean } | null;
+      /** Spoken once control has moved. */
+      completeMessage: { text: string; asSystemHint: boolean; endCallAfterSpoken: boolean } | null;
+    };
+
+export type PlanHandoffInput = {
+  tool: SquadHandoffToolEntity;
+  destination: SquadHandoffDestinationEntity;
+  policy: Record<string, unknown>;
+  state: HandoffState;
+  messages: readonly RuntimeConversationMessage[];
+  variables: Record<string, unknown>;
+  /** The current member's system prompt, for plans that carry it forward. */
+  systemPrompt?: string;
+  /** The caller's detected language, for choosing a message variant. */
+  language?: string;
+};
+
+/** Parsed once per handoff. Stored plans are loose JSON; everything below needs them typed. */
+function parsePolicy(policy: Record<string, unknown>) {
+  const parsed = HandoffPolicySchema.safeParse(policy);
+  // An unparseable stored policy must not mean "no limits". Falling back to the defaults keeps
+  // the bound in place, which is the whole reason the policy exists.
+  return parsed.success ? parsed.data : HandoffPolicySchema.parse({});
+}
+
+function parseContextPlan(plan: Record<string, unknown>): ContextPlan {
+  const parsed = ContextEngineeringPlanSchema.safeParse(plan);
+  return parsed.success
+    ? (parsed.data as ContextPlan)
+    : { historyMode: "full", includePreviousSystemPrompt: false, variableMode: "all" };
+}
+
+/**
+ * Picks the phrasing to speak for one phase.
+ *
+ * Language first, then the untagged fallback; among equals, one at random so a caller
+ * transferred twice does not hear the same sentence verbatim.
+ */
+function selectVariant(
+  message: { variants: Array<{ contentMode: string; content: string; blocking: boolean; language: string }> },
+  language: string,
+  variables: Record<string, unknown>,
+): { text: string; blocking: boolean } | null {
+  const matching = message.variants.filter((variant) => variant.language === language);
+  const pool = matching.length > 0 ? matching : message.variants.filter((variant) => !variant.language);
+  const usable = pool.length > 0 ? pool : message.variants;
+  if (usable.length === 0) return null;
+
+  const chosen = usable[Math.floor(Math.random() * usable.length)]!;
+  // `none` is a decision that nothing is spoken; `default` leaves it to the caller to supply
+  // a house phrase. Neither is an unfinished custom message, which is why these are distinct.
+  if (chosen.contentMode === "none") return null;
+  if (chosen.contentMode === "default") return null;
+  return { text: renderTemplate(chosen.content, variables), blocking: chosen.blocking };
+}
+
+function messageFor(
+  tool: SquadHandoffToolEntity,
+  type: string,
+  conditionContext: ConditionContext,
+  language: string,
+) {
+  for (const raw of tool.messages) {
+    const parsed = HandoffMessageSchema.safeParse(raw);
+    if (!parsed.success || parsed.data.type !== type) continue;
+    // A phase with conditions is spoken only when they hold. An empty list means unconditional
+    // here -- unlike a rejection plan, where an empty list gates an ACTION and must be false.
+    if (
+      parsed.data.conditions.length > 0
+      && !evaluateConditions(parsed.data.conditions as HandoffCondition[], "and", conditionContext)
+    ) {
+      continue;
+    }
+    return parsed.data;
+  }
+  return null;
+}
+
+/** Derived variables, applied after extraction so they can build on what it produced. */
+export function applyVariableAliases(
+  aliases: readonly unknown[],
+  variables: Record<string, unknown>,
+): Record<string, unknown> {
+  const output = { ...variables };
+  for (const raw of aliases) {
+    const parsed = VariableAliasSchema.safeParse(raw);
+    if (!parsed.success) continue;
+    // Aliases are applied in order and can read earlier ones, so a later alias composing an
+    // earlier one is expressible rather than order-dependent by accident.
+    output[parsed.data.name] = renderTemplate(parsed.data.expression, output);
+  }
+  return output;
+}
+
+export function planHandoff(input: PlanHandoffInput): HandoffOutcome {
+  const policy = parsePolicy(input.policy);
+  const language = input.language ?? "";
+  const variables = applyVariableAliases(input.tool.variableAliases, input.variables);
+  const conditionContext: ConditionContext = {
+    messages: input.messages.map((message) => ({ role: message.role, content: message.content })),
+    variables,
+  };
+
+  // Rejection is checked BEFORE the limit: a handoff the author said should not happen is not
+  // "one the caller ran out of", and the two produce different things to say.
+  const rejection = RejectionPlanSchema.safeParse(input.tool.rejectionPlan);
+  if (
+    rejection.success
+    && rejection.data.mode === "on-condition"
+    && evaluateConditions(rejection.data.conditions as HandoffCondition[], rejection.data.operator, conditionContext)
+  ) {
+    return { decision: "rejected", spoken: renderTemplate(rejection.data.message, variables) };
+  }
+
+  if (input.state.handoffsSoFar >= policy.maxHandoffsPerCall) {
+    return {
+      decision: "limit-reached",
+      action: policy.onLimitReached,
+      spoken: renderTemplate(input.destination.message, variables),
+    };
+  }
+
+  const target = resolveTarget(input.destination, policy);
+  if ("reason" in target) {
+    return { decision: "unsupported", reason: target.reason, spoken: "" };
+  }
+
+  if (
+    (target.kind === "squad" || target.kind === "transient-squad")
+    && input.state.squadDepth >= policy.maxSquadNestingDepth
+  ) {
+    return {
+      decision: "limit-reached",
+      action: policy.onLimitReached,
+      spoken: renderTemplate(input.destination.message, variables),
+    };
+  }
+
+  const contextPlan = parseContextPlan(input.tool.contextEngineeringPlan);
+  const start = messageFor(input.tool, "request-start", conditionContext, language);
+  const complete = messageFor(input.tool, "request-complete", conditionContext, language);
+  const startVariant = start ? selectVariant(start, language, variables) : null;
+  const completeVariant = complete ? selectVariant(complete, language, variables) : null;
+
+  return {
+    decision: "transfer",
+    target,
+    context: projectContext(
+      contextPlan,
+      input.messages,
+      variables,
+      input.state.handoverIndex,
+      input.systemPrompt ?? "",
+    ),
+    startMessage: startVariant,
+    completeMessage: completeVariant
+      ? {
+          text: completeVariant.text,
+          asSystemHint: complete!.role === "system",
+          endCallAfterSpoken: complete!.endCallAfterSpoken,
+        }
+      : null,
+  };
+}
+
+function resolveTarget(
+  destination: SquadHandoffDestinationEntity,
+  policy: ReturnType<typeof parsePolicy>,
+): HandoffTarget | { reason: string } {
+  switch (destination.kind) {
+    case "member":
+      if (!destination.toMemberName) return { reason: "member_destination_missing_name" };
+      return {
+        kind: "member",
+        memberName: destination.toMemberName,
+        assistantOverrides: destination.assistantOverrides,
+      };
+    case "squad":
+      if (!destination.toSquadId) return { reason: "squad_destination_missing_id" };
+      return {
+        kind: "squad",
+        squadId: destination.toSquadId,
+        entryMemberName: destination.entryMemberName,
+        squadOverrides: destination.squadOverrides,
+        assistantOverrides: destination.assistantOverrides,
+      };
+    case "transient-squad":
+      // An inline Squad has no saved identity and no published version. Whether that is
+      // acceptable is the operator's call, not this function's.
+      if (!policy.allowTransientSquads) return { reason: "transient_squads_disabled" };
+      if (!destination.transientSquad) return { reason: "transient_squad_missing_definition" };
+      return {
+        kind: "transient-squad",
+        squad: destination.transientSquad,
+        entryMemberName: destination.entryMemberName,
+        squadOverrides: destination.squadOverrides,
+        assistantOverrides: destination.assistantOverrides,
+      };
+    case "dynamic":
+      if (!destination.server) return { reason: "dynamic_destination_missing_server" };
+      return {
+        kind: "dynamic",
+        server: destination.server,
+        parameters: destination.parameters,
+        assistantOverrides: destination.assistantOverrides,
+      };
+    default:
+      return { reason: `unsupported_destination_kind:${String(destination.kind)}` };
+  }
+}

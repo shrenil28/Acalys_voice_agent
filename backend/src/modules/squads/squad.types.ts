@@ -60,6 +60,8 @@ export type SquadEntity = {
   entryMemberName: string;
   overrides: Record<string, unknown>;
   variables: unknown[];
+  /** Operator-configurable handoff limits the runtime enforces. */
+  handoffPolicy: Record<string, unknown>;
   members: SquadMemberEntity[];
   createdAt: string;
   updatedAt: string;

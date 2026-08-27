@@ -252,6 +252,7 @@ export class SquadService {
           members.find((member) => member.assistantId === row.entryAssistantId)?.memberName ?? "",
         overrides: row.overrides,
         variables: row.variables,
+        handoffPolicy: row.handoffPolicy ?? {},
         members,
         createdAt: row.createdAt.toISOString(),
         updatedAt: row.updatedAt.toISOString(),
@@ -321,6 +322,7 @@ export class SquadService {
           entryAssistantId,
           overrides: input.overrides,
           variables: input.variables,
+          handoffPolicy: input.handoffPolicy,
           revision: 1,
           createdAt: now,
           updatedAt: now,
@@ -388,6 +390,7 @@ export class SquadService {
         entryAssistantId,
         overrides: input.overrides ?? current.overrides,
         variables: input.variables ?? current.variables,
+        handoffPolicy: input.handoffPolicy ?? current.handoffPolicy,
       };
 
       // A no-op must not burn a revision: an editor that saves an unchanged form

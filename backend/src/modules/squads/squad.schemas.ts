@@ -659,6 +659,40 @@ export const SquadMemberSchema = z
 /* Squad                                                                       */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * How far a caller may be passed around, and what happens when they have been passed enough.
+ *
+ * A chain has to be bounded: A hands to B, B hands back to A, and the call burns provider
+ * spend until the maximum duration catches it. Where the bound sits is a business decision --
+ * a triage Squad might legitimately route a caller through six specialists, while a two-member
+ * Squad should never hand off twice -- so it is configuration, with defaults generous enough
+ * that nobody meets them by accident and tight enough that a loop is caught in seconds.
+ */
+export const HandoffPolicySchema = z
+  .object({
+    maxHandoffsPerCall: z.number().int().min(1).max(1000).default(25),
+    /** How deep a chain of Squad-to-Squad destinations may go. */
+    maxSquadNestingDepth: z.number().int().min(1).max(20).default(5),
+    /** Whether inline, unsaved Squad destinations may be executed at all. */
+    allowTransientSquads: z.boolean().default(true),
+    /**
+     * What the caller experiences at the limit.
+     *
+     * `refuse` keeps them with the member they are on, which can still answer or apologise;
+     * `end-call` hangs up. Refusing is the default because a caller mid-sentence should not be
+     * cut off by a limit they cannot see.
+     */
+    onLimitReached: z.enum(["refuse", "end-call"]).default("refuse"),
+  })
+  .strict();
+
+const DEFAULT_HANDOFF_POLICY = {
+  maxHandoffsPerCall: 25,
+  maxSquadNestingDepth: 5,
+  allowTransientSquads: true,
+  onLimitReached: "refuse",
+} as const;
+
 const CreateSquadSchemaBody = z
   .object({
     name: NonEmpty(120),
@@ -670,6 +704,7 @@ const CreateSquadSchemaBody = z
     entryMemberName: NonEmpty(120),
     overrides: JsonObject.default({}),
     variables: z.array(SquadVariableSchema).max(MAX_VARIABLES).default([]),
+    handoffPolicy: HandoffPolicySchema.default(DEFAULT_HANDOFF_POLICY),
     members: z.array(SquadMemberSchema).min(1).max(MAX_MEMBERS),
   })
   .strict()
@@ -682,6 +717,7 @@ const PatchSquadSchemaBody = z
     entryMemberName: NonEmpty(120).optional(),
     overrides: JsonObject.optional(),
     variables: z.array(SquadVariableSchema).max(MAX_VARIABLES).optional(),
+    handoffPolicy: HandoffPolicySchema.optional(),
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, {

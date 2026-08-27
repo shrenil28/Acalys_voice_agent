@@ -279,9 +279,14 @@ describe.sequential("squads production vertical slice", () => {
   /* ---- handoff plans --------------------------------------------------- */
 
   /** Builds a Squad whose single handoff tool carries the given plans. */
-  async function createWithPlans(name: string, plans: Record<string, unknown>) {
+  async function createWithPlans(
+    name: string,
+    plans: Record<string, unknown>,
+    squadFields: Record<string, unknown> = {},
+  ) {
     return createSquad(ownerCookie, {
       name,
+      ...squadFields,
       members: [
         {
           assistantId: alphaId,
@@ -432,6 +437,53 @@ describe.sequential("squads production vertical slice", () => {
         rejectionPlan: { mode: "never", conditions: [{ kind: "template", expression: "{{x}}" }] },
       })).statusCode,
     ).toBe(422);
+  });
+
+  /**
+   * The bound on a handoff chain is a business decision, not one this codebase can make. A
+   * triage Squad might legitimately route a caller through six specialists; a two-member Squad
+   * should never hand off twice. What is NOT optional is that a bound exists -- A hands to B,
+   * B hands back to A, and the call burns provider spend until the maximum duration catches it.
+   */
+  it("defaults the handoff policy so an unbounded chain is impossible by omission", async () => {
+    const created = await createWithPlans("Default Policy", {});
+    expect(created.statusCode).toBe(201);
+    expect(json<any>(created).handoffPolicy).toMatchObject({
+      maxHandoffsPerCall: 25,
+      maxSquadNestingDepth: 5,
+      allowTransientSquads: true,
+      // A caller mid-sentence should not be cut off by a limit they cannot see.
+      onLimitReached: "refuse",
+    });
+  });
+
+  it("stores an operator's own handoff limits", async () => {
+    const created = await createWithPlans("Tight Policy", {}, {
+      handoffPolicy: {
+        maxHandoffsPerCall: 2,
+        maxSquadNestingDepth: 1,
+        allowTransientSquads: false,
+        onLimitReached: "end-call",
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    expect(json<any>(created).handoffPolicy).toMatchObject({
+      maxHandoffsPerCall: 2,
+      allowTransientSquads: false,
+      onLimitReached: "end-call",
+    });
+  });
+
+  it("refuses a policy that removes the bound entirely", async () => {
+    for (const handoffPolicy of [
+      { maxHandoffsPerCall: 0 },
+      { maxHandoffsPerCall: 5000 },
+      { maxSquadNestingDepth: 0 },
+      { onLimitReached: "keep-going" },
+    ]) {
+      const created = await createWithPlans(`Bad Policy ${JSON.stringify(handoffPolicy)}`, {}, { handoffPolicy });
+      expect(created.statusCode, JSON.stringify(handoffPolicy)).toBe(422);
+    }
   });
 
   it("stores every context mode the editor offers", async () => {
