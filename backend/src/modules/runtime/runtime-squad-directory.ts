@@ -17,6 +17,9 @@ export interface SquadRuntimeDirectory {
   /** The handoff tools the given member exposes to its model. */
   handoffToolsFor(memberName: string): readonly SquadHandoffToolEntity[];
 
+  /** Tool-only member and Squad overrides, applied in that order. */
+  toolOverridesFor(memberName: string): AssistantVersionSnapshot["tools"];
+
   /** The Squad's operator-configured limits, as stored. */
   policy(): Record<string, unknown>;
 

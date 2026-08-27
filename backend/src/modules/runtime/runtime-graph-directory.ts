@@ -2,6 +2,8 @@ import type { HandoffTarget } from "./runtime-handoff.js";
 import type { ResolvedHandoffTarget, SquadRuntimeDirectory } from "./runtime-squad-directory.js";
 import type { RuntimeSquadGraph, RuntimeSquadResolutionService } from "./runtime-squad-resolution.service.js";
 import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
+import { ToolConfigSchema } from "../assistants/assistant.schemas.js";
+import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 
 /** Matches the Squad handoff policy default, so an unset limit still bounds the call. */
 const DEFAULT_MAX_SQUAD_NESTING = 5;
@@ -50,6 +52,14 @@ export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
   handoffToolsFor(memberName: string): readonly SquadHandoffToolEntity[] {
     // Scoped to the Squad the caller is IN, which may not be the one they started in.
     return this.current.members.find((member) => member.memberName === memberName)?.handoffTools ?? [];
+  }
+
+  toolOverridesFor(memberName: string): AssistantVersionSnapshot["tools"] {
+    const member = this.current.members.find((candidate) => candidate.memberName === memberName);
+    return [
+      ...readToolAppend(member?.assistantOverrides),
+      ...readToolAppend(this.current.overrides),
+    ];
   }
 
   policy(): Record<string, unknown> {
@@ -162,4 +172,16 @@ export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
       return null;
     }
   }
+}
+
+const AppendedToolSchema = ToolConfigSchema.omit({ id: true });
+
+/** Overrides remain schemaless at rest; execution admits only complete Assistant tool configs. */
+function readToolAppend(overrides: Record<string, unknown> | undefined): AssistantVersionSnapshot["tools"] {
+  const value = overrides?.["tools:append"];
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((candidate) => {
+    const parsed = AppendedToolSchema.safeParse(candidate);
+    return parsed.success ? [parsed.data] : [];
+  });
 }

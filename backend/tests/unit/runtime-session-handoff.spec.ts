@@ -11,6 +11,7 @@ import { RuntimeSession } from "../../src/modules/runtime/runtime-session.js";
 import type {
   ExtractionOutcome, StructuredVariableExtractor,
 } from "../../src/modules/runtime/runtime-variable-extraction.js";
+import { strictModel } from "../helpers/strict-model.js";
 
 /**
  * A handoff on a live session.
@@ -59,6 +60,10 @@ function harness(options: {
   target?: ResolvedHandoffTarget | null;
   targetSnapshot?: AssistantVersionSnapshot;
   extractor?: StructuredVariableExtractor;
+  model?: ReturnType<typeof strictModel>;
+  entrySnapshot?: AssistantVersionSnapshot;
+  handoffToolsFor?: (memberName: string) => SquadHandoffToolEntity[];
+  toolOverridesFor?: (memberName: string) => AssistantVersionSnapshot["tools"];
 } = {}) {
   let transcriptHandler: (value: RuntimeTranscript) => void | Promise<void> = () => undefined;
   const transcriberSessions: TranscriberSession[] = [];
@@ -86,9 +91,9 @@ function harness(options: {
   };
 
   const model = {
-    generate: vi.fn(async (_input: RuntimeModelRequest, _signal: AbortSignal): Promise<RuntimeModelResponse> => ({
+    generate: vi.fn(options.model?.generate ?? (async (_input: RuntimeModelRequest, _signal: AbortSignal): Promise<RuntimeModelResponse> => ({
       text: "answer", toolCalls: [],
-    })),
+    }))),
   };
   const voice = { synthesize: vi.fn(async function* (_i: RuntimeVoiceRequest, _s: AbortSignal) { yield frame; }) };
   const transcriberAdapter = { open: vi.fn(async () => makeTranscriber()) };
@@ -102,13 +107,14 @@ function harness(options: {
 
   const directory: SquadRuntimeDirectory = {
     entryMemberName: () => "greeter",
-    handoffToolsFor: () => options.tools ?? [handoffTool()],
+    handoffToolsFor: (memberName) => options.handoffToolsFor?.(memberName) ?? options.tools ?? [handoffTool()],
+    toolOverridesFor: (memberName) => options.toolOverridesFor?.(memberName) ?? [],
     policy: () => options.policy ?? {},
     resolveTarget,
   };
 
   const session = new RuntimeSession(
-    { orgId: "org", callId: "call", sessionId: "session", assistantVersionId: "v1", snapshot: snapshot("greeter") },
+    { orgId: "org", callId: "call", sessionId: "session", assistantVersionId: "v1", snapshot: options.entrySnapshot ?? snapshot("greeter") },
     { realtime: { open: vi.fn(async () => realtime) }, transcriber: transcriberAdapter, model, voice },
     undefined,
     directory,
@@ -124,6 +130,78 @@ function harness(options: {
 const handoffCall = (): RuntimeToolCall => ({ callId: "c1", name: "handoff_to_specialist", arguments: "{}" });
 
 describe("a handoff on a live session", () => {
+  it("advertises the frozen handoff tool before the model calls it", async () => {
+    const model = strictModel();
+    model.calls("handoff_to_specialist");
+    model.says("specialist here");
+    const h = harness({ model });
+
+    await h.session.start();
+    await h.transcript({ text: "I need billing", isFinal: true });
+
+    expect(model.advertised(0)).toContain("handoff_to_specialist");
+    expect(h.resolveTarget).toHaveBeenCalledOnce();
+    expect(model.requests[1]?.systemPrompt).toBe("specialist prompt");
+  });
+
+  it("advertises base and appended tools together", async () => {
+    const base = { type: "endCall", name: "Base", description: "base", enabled: true, functionName: "base_tool" } as const;
+    const appended = { type: "endCall", name: "Appended", description: "appended", enabled: true, functionName: "appended_tool" } as const;
+    const model = strictModel();
+    model.says("hello");
+    const h = harness({
+      model,
+      entrySnapshot: snapshot("greeter", { tools: [base] }),
+      toolOverridesFor: () => [appended],
+    });
+
+    await h.session.start();
+    await h.transcript({ text: "hello", isFinal: true });
+
+    expect(model.advertised(0)).toEqual(expect.arrayContaining([
+      "base_tool", "appended_tool", "handoff_to_specialist",
+    ]));
+  });
+
+  it("switches to the arriving member's tools without retaining the outgoing member's", async () => {
+    const aOnly = { type: "endCall", name: "A only", description: "A", enabled: true, functionName: "a_only" } as const;
+    const bOnly = { type: "endCall", name: "B only", description: "B", enabled: true, functionName: "b_only" } as const;
+    const model = strictModel();
+    model.calls("handoff_to_specialist");
+    model.says("specialist here");
+    const h = harness({
+      model,
+      entrySnapshot: snapshot("greeter", { tools: [aOnly] }),
+      targetSnapshot: snapshot("specialist", { tools: [bOnly] }),
+      handoffToolsFor: (memberName) => memberName === "greeter" ? [handoffTool()] : [],
+    });
+
+    await h.session.start();
+    await h.transcript({ text: "billing", isFinal: true });
+
+    expect(model.advertised(0)).toEqual(expect.arrayContaining(["a_only", "handoff_to_specialist"]));
+    expect(model.advertised(1)).toEqual(["b_only"]);
+    expect(model.requests[1]?.systemPrompt).toBe("specialist prompt");
+  });
+
+  it("advertises and honors a required selector for multiple destinations", async () => {
+    const second = {
+      ...handoffTool().destinations[0]!, id: "sqhd_2", toMemberName: "sales", toAssistantId: "asst_3",
+    };
+    const tool = handoffTool({ destinations: [handoffTool().destinations[0]!, second] });
+    const model = strictModel();
+    model.calls("handoff_to_specialist", JSON.stringify({ destination: "sales" }));
+    model.says("sales here");
+    const h = harness({ model, tools: [tool] });
+
+    await h.session.start();
+    await h.transcript({ text: "sales", isFinal: true });
+
+    expect(model.requests[0]?.tools?.find((definition) => definition.name === tool.name)?.parameters)
+      .toMatchObject({ required: ["destination"], properties: { destination: { enum: ["specialist", "sales"] } } });
+    expect(h.resolveTarget).toHaveBeenCalledWith(expect.objectContaining({ memberName: "sales" }));
+  });
+
   it("moves the caller to the new member, who answers next", async () => {
     const h = harness();
     h.model.generate

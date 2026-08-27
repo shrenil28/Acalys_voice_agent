@@ -1,7 +1,7 @@
 import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import type {
   ModelAdapter, RealtimeAdapter, RealtimeSession, RuntimeConversationMessage, RuntimeModelResponse,
-  RuntimeTranscript, TranscriberAdapter, TranscriberSession, VoiceAdapter,
+  RuntimeToolDefinition, RuntimeTranscript, TranscriberAdapter, TranscriberSession, VoiceAdapter,
 } from "./runtime-adapters.js";
 import { buildRuntimeToolSet, type RuntimeToolSet } from "./runtime-tools.js";
 import { planHandoff, type HandoffState } from "./runtime-handoff.js";
@@ -60,6 +60,57 @@ function isAbort(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
 }
 
+function destinationKey(destination: SquadHandoffToolEntity["destinations"][number]): string {
+  return destination.toMemberName
+    ?? destination.toAssistantId
+    ?? destination.toSquadId
+    ?? destination.entryMemberName
+    ?? destination.id;
+}
+
+function handoffDefinition(tool: SquadHandoffToolEntity): RuntimeToolDefinition {
+  const choices = tool.destinations.map(destinationKey);
+  const description = tool.destinations
+    .map((destination) => destination.condition.trim() || destination.message.trim())
+    .filter(Boolean)
+    .join(" ");
+  return {
+    name: tool.name,
+    description: description || `Hand off this conversation using ${tool.name}.`,
+    parameters: choices.length > 1
+      ? {
+          type: "object",
+          properties: {
+            destination: {
+              type: "string",
+              description: "The destination to hand off the call to.",
+              enum: choices,
+            },
+          },
+          required: ["destination"],
+          additionalProperties: false,
+        }
+      : { type: "object", properties: {}, additionalProperties: false },
+  };
+}
+
+function selectDestination(
+  tool: SquadHandoffToolEntity,
+  argumentsJson: string,
+): SquadHandoffToolEntity["destinations"][number] | undefined {
+  if (tool.destinations.length <= 1) return tool.destinations[0];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(argumentsJson);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const choice = (parsed as Record<string, unknown>).destination;
+  if (typeof choice !== "string") return undefined;
+  return tool.destinations.find((destination) => destinationKey(destination) === choice);
+}
+
 /**
  * Provider-neutral execution of one admitted, immutable Assistant version.
  *
@@ -81,7 +132,7 @@ export class RuntimeSession {
   private silenceTimer: NodeJS.Timeout | null = null;
   private readonly endPromise: Promise<RuntimeSessionEnd>;
   private resolveEnd!: (result: RuntimeSessionEnd) => void;
-  private readonly tools: RuntimeToolSet;
+  private tools: RuntimeToolSet;
   /**
    * The member currently holding the call.
    *
@@ -262,6 +313,7 @@ export class RuntimeSession {
       // who is answering, and a destructure at the top would keep talking as the member who
       // just said goodbye.
       const { model } = this.active;
+      const effective = this.effectiveTurnTools();
       let response: RuntimeModelResponse;
       try {
         response = await this.adapters.model.generate({
@@ -273,7 +325,7 @@ export class RuntimeSession {
           model: model.model,
           temperature: model.temperature,
           ...(model.maxTokens === undefined ? {} : { maxTokens: model.maxTokens }),
-          ...(this.tools.definitions.length ? { tools: this.tools.definitions } : {}),
+          ...(effective.tools.definitions.length ? { tools: effective.tools.definitions } : {}),
         }, controller.signal);
       } catch (error) {
         if (controller.signal.aborted) return;
@@ -301,9 +353,9 @@ export class RuntimeSession {
       for (const call of response.toolCalls) {
         // A handoff is not an ordinary tool: it changes who the caller is talking to, so it is
         // decided and applied by the session rather than executed by the tool set.
-        const handoff = this.handoffToolNamed(call.name);
+        const handoff = effective.handoffs.get(call.name);
         if (handoff) {
-          const result = await this.performHandoff(handoff, controller);
+          const result = await this.performHandoff(handoff, call.arguments, controller);
           if (result === "aborted") return;
           this.messages.push({
             role: "tool",
@@ -314,7 +366,7 @@ export class RuntimeSession {
           endsCall = endsCall || result.endsCall === true;
           continue;
         }
-        const outcome = await this.tools.execute(call);
+        const outcome = await effective.tools.execute(call);
         if (controller.signal.aborted || this.state !== "running") return;
         this.messages.push({
           role: "tool",
@@ -339,10 +391,35 @@ export class RuntimeSession {
     throw new Error("Model exceeded the runtime tool-call limit for a single turn.");
   }
 
-  /** The handoff tool of this name the ACTIVE member exposes, if any. */
-  private handoffToolNamed(name: string): SquadHandoffToolEntity | null {
-    if (!this.squad) return null;
-    return this.squad.handoffToolsFor(this.activeMemberName).find((tool) => tool.name === name) ?? null;
+  /** One source for everything this turn may execute and therefore everything it advertises. */
+  private effectiveTurnTools(): { tools: RuntimeToolSet; handoffs: ReadonlyMap<string, SquadHandoffToolEntity> } {
+    const appended = this.squad?.toolOverridesFor(this.activeMemberName) ?? [];
+    const appendedSet = appended.length
+      ? buildRuntimeToolSet({ ...this.active, tools: appended })
+      : null;
+    // A destination-less handoff has no executable plan, so it must not be offered to a model.
+    const handoffList = (this.squad?.handoffToolsFor(this.activeMemberName) ?? [])
+      .filter((tool) => tool.destinations.length > 0);
+    const definitions = [
+      ...this.tools.definitions,
+      ...(appendedSet?.definitions ?? []),
+      ...handoffList.map(handoffDefinition),
+    ];
+    const names = new Set<string>();
+    for (const definition of definitions) {
+      if (names.has(definition.name)) throw new Error("The effective runtime Tool set has duplicate model names.");
+      names.add(definition.name);
+    }
+    const handoffs = new Map(handoffList.map((tool) => [tool.name, tool]));
+    return {
+      handoffs,
+      tools: {
+        definitions,
+        execute: (call) => appendedSet?.definitions.some((definition) => definition.name === call.name)
+          ? appendedSet.execute(call)
+          : this.tools.execute(call),
+      },
+    };
   }
 
   /**
@@ -354,9 +431,10 @@ export class RuntimeSession {
    */
   private async performHandoff(
     tool: SquadHandoffToolEntity,
+    argumentsJson: string,
     controller: AbortController,
   ): Promise<{ output: string; isError?: boolean; endsCall?: boolean } | "aborted"> {
-    const destination = tool.destinations[0];
+    const destination = selectDestination(tool, argumentsJson);
     if (!destination || !this.squad) {
       return { output: "This handoff has no destination configured.", isError: true };
     }
@@ -473,6 +551,10 @@ export class RuntimeSession {
   ): Promise<void> {
     const previous = this.active;
     this.active = resolved.snapshot;
+    // A transfer changes the saved Assistant tool set as well as prompt/voice/transcriber.
+    // Rebuilding from the resolved frozen snapshot prevents the outgoing member's tools from
+    // leaking into the arriving member's request.
+    this.tools = buildRuntimeToolSet(resolved.snapshot);
     this.activeMemberName = resolved.memberName;
     this.messages.length = 0;
     this.messages.push(...context.messages);

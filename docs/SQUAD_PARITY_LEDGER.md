@@ -54,7 +54,7 @@ recorded rather than silently picked.
 | Transient member | inline `assistant`, mutually exclusive with `assistantId` | Built |
 | Per-member overrides | `assistantOverrides` | Built |
 | Squad-wide overrides | `memberOverrides` / `membersOverrides` | Built, naming unresolved |
-| Additive tool override | `tools:append` | **Gap** — our override merge is not yet field-aware |
+| Additive tool override | `tools:append` | Built — member-local, then Squad-wide, additive only |
 | Destination families | assistant, dynamic, squad | Built (plus transient-squad) |
 | Context modes | `all`, `lastNMessages` + `maxMessages`, `userAndAssistantMessages`, `previousAssistantMessages`, `none` | Built |
 | Variable extraction | `variableExtractionPlan`, structured output | Built — contract **and** runtime |
@@ -228,7 +228,7 @@ same name. An empty plan never reaches a provider.
 
 ---
 
-## Handoff tools are not model-visible — DEFECT, in progress
+## Handoff tool reachability and `tools:append` — CLOSED
 
 Found 28 August 2026 while starting `tools:append`.
 
@@ -245,11 +245,25 @@ Underneath it: `assistantOverrides` are stored on the member, carried through fr
 and read by nothing at execution. There is no override application layer, so `tools:append` has
 nowhere to land.
 
-Both sit inside the boundary the `tools:append` slice already owns — effective tool set reaching
-the actual model request — so they are being closed as part of it rather than deferred.
+Both sat inside the boundary the `tools:append` slice already owns — the effective tool set
+reaching the actual model request — so they were closed together.
 
-`backend/tests/helpers/strict-model.ts` is the guard: a model double that refuses to call a tool
-that was not advertised in the preceding request. It would have caught this immediately.
+**Defect proof recorded before the fix, 28 August 2026.** The new strict-model regression failed
+with `expected [] to include 'handoff_to_specialist'`; the target resolver was never called.
+
+The runtime now constructs one effective set per turn: the active frozen Assistant's executable
+tools, member `tools:append`, Squad-wide `tools:append`, and the active member's frozen handoff
+tools. A member change rebuilds that set, so outgoing tools do not leak across a handoff.
+
+Official `/squads/handoff` documentation was rechecked on 28 August 2026. A single-destination
+handoff needs no selector; multiple destinations use a required string `destination` property
+whose enum contains the available assistant names or IDs. Official `/squads` and the Get Squad
+reference were also rechecked: `tools:append` is additive and is supported at both member
+`assistantOverrides` and Squad-wide `membersOverrides` scope. Acalys applies only the tools field;
+model, voice, transcriber, server and artifact overrides remain deliberately unwired.
+
+`backend/tests/helpers/strict-model.ts` is now the reachability guard: it refuses to call a tool
+that was not advertised in the preceding request.
 
 ---
 
