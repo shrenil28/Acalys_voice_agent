@@ -410,7 +410,13 @@ function encryptConfiguredPaths(
   for (const configuredPath of tool.encryptedPaths) {
     const path = normalizePath(configuredPath);
     const current = readPath(output, path);
-    if (current === MISSING) continue;
+    // Fail closed when the configured path is absent. Admission can prove only the declared
+    // top-level field for the deliberately shallow parameter schema; it cannot distinguish a
+    // nested typo such as `card.numbr` from the intended `card.number`. Silently skipping the
+    // typo would send the real field in plaintext while the Tool still claims encryption is
+    // enabled. Optional encrypted inputs therefore make the whole invocation fail when they
+    // are omitted, which is safer than an apparently successful unencrypted request.
+    if (current === MISSING) return INVALID_VALUE;
     let plaintext: string;
     try {
       const serialized = JSON.stringify(current);
