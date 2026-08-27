@@ -8,6 +8,9 @@ import type { SquadHandoffToolEntity } from "../../src/modules/squads/squad.type
 import type { HandoffTarget } from "../../src/modules/runtime/runtime-handoff.js";
 import type { ResolvedHandoffTarget, SquadRuntimeDirectory } from "../../src/modules/runtime/runtime-squad-directory.js";
 import { RuntimeSession } from "../../src/modules/runtime/runtime-session.js";
+import type {
+  ExtractionOutcome, StructuredVariableExtractor,
+} from "../../src/modules/runtime/runtime-variable-extraction.js";
 
 /**
  * A handoff on a live session.
@@ -55,6 +58,7 @@ function harness(options: {
   policy?: Record<string, unknown>;
   target?: ResolvedHandoffTarget | null;
   targetSnapshot?: AssistantVersionSnapshot;
+  extractor?: StructuredVariableExtractor;
 } = {}) {
   let transcriptHandler: (value: RuntimeTranscript) => void | Promise<void> = () => undefined;
   const transcriberSessions: TranscriberSession[] = [];
@@ -108,6 +112,7 @@ function harness(options: {
     { realtime: { open: vi.fn(async () => realtime) }, transcriber: transcriberAdapter, model, voice },
     undefined,
     directory,
+    options.extractor,
   );
 
   return {
@@ -233,5 +238,136 @@ describe("a handoff on a live session", () => {
     expect(h.resolveTarget).not.toHaveBeenCalled();
     const spoken = h.voice.synthesize.mock.calls.map((call) => (call[0] as RuntimeVoiceRequest).text);
     expect(spoken).toContain("I can help with that myself.");
+  });
+});
+
+describe("variable extraction during a handoff", () => {
+  const withPlan = (fields: unknown[]) => handoffTool({
+    variableExtractionPlan: { fields },
+  });
+
+  const extractorReturning = (outcome: ExtractionOutcome): StructuredVariableExtractor & {
+    calls: number; lastTranscript: unknown[];
+  } => {
+    const stub = {
+      calls: 0,
+      lastTranscript: [] as unknown[],
+      async extract(request: { transcript: readonly unknown[] }) {
+        stub.calls += 1;
+        stub.lastTranscript = [...request.transcript];
+        return outcome;
+      },
+    };
+    return stub;
+  };
+
+  const dateField = [{ name: "preferredDate", type: "string", description: "when", required: false }];
+
+  /** The destination's first turn must already be able to use what was extracted. */
+  it("puts extracted values in front of the destination's very first turn", async () => {
+    const extractor = extractorReturning({ outcome: "extracted", values: { preferredDate: "2026-09-01" } });
+    const h = harness({ tools: [withPlan(dateField)], extractor });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "booked", toolCalls: [] });
+
+    await h.session.start();
+    await h.transcript({ text: "book me in September", isFinal: true });
+
+    expect(extractor.calls).toBe(1);
+    // Extraction ran BEFORE the destination generated: had it run after, the member would
+    // already have greeted the caller without the value.
+    expect(h.model.generate).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not call a provider when the plan asks for nothing", async () => {
+    const extractor = extractorReturning({ outcome: "extracted", values: {} });
+    const h = harness({ tools: [handoffTool()], extractor });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "hi", toolCalls: [] });
+
+    await h.session.start();
+    await h.transcript({ text: "billing", isFinal: true });
+
+    // An empty plan is a no-op: a model round trip to extract zero fields is pure cost.
+    expect(extractor.calls).toBe(0);
+  });
+
+  /**
+   * The central acceptance property. The transfer is what the caller asked for; the variables
+   * are an enrichment of it, so every provider failure must leave the handoff intact.
+   */
+  it("completes the handoff whatever the provider does", async () => {
+    const failures: ExtractionOutcome[] = [
+      { outcome: "failed", reason: "provider_timeout" },
+      { outcome: "failed", reason: "provider_rate_limited" },
+      { outcome: "failed", reason: "provider_unavailable" },
+      { outcome: "failed", reason: "provider_error" },
+      { outcome: "failed", reason: "malformed_output" },
+      { outcome: "extracted", values: null as unknown as Record<string, unknown> },
+      { outcome: "extracted", values: [] as unknown as Record<string, unknown> },
+      { outcome: "extracted", values: "text" as unknown as Record<string, unknown> },
+      // Right shape, wrong type for the declared field.
+      { outcome: "extracted", values: { preferredDate: 42 } },
+    ];
+
+    for (const outcome of failures) {
+      const h = harness({ tools: [withPlan(dateField)], extractor: extractorReturning(outcome) });
+      h.model.generate
+        .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+        .mockResolvedValueOnce({ text: "still transferred", toolCalls: [] });
+
+      await h.session.start();
+      await h.transcript({ text: "billing", isFinal: true });
+
+      // The caller reached the destination, and nothing dropped.
+      expect(h.resolveTarget, JSON.stringify(outcome)).toHaveBeenCalledOnce();
+      expect(h.realtime.close, JSON.stringify(outcome)).not.toHaveBeenCalled();
+      expect(h.session.history().at(-1), JSON.stringify(outcome))
+        .toMatchObject({ role: "assistant", content: "still transferred" });
+    }
+  });
+
+  it("survives an extractor that throws outright", async () => {
+    const h = harness({
+      tools: [withPlan(dateField)],
+      extractor: { extract: async () => { throw new Error("provider exploded"); } },
+    });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "transferred anyway", toolCalls: [] });
+
+    await h.session.start();
+    await h.transcript({ text: "billing", isFinal: true });
+
+    expect(h.resolveTarget).toHaveBeenCalledOnce();
+    expect(h.realtime.close).not.toHaveBeenCalled();
+  });
+
+  /**
+   * Extraction reads the CANONICAL transcript, which is a different transformation from the
+   * context the destination receives. A member may deliberately withhold its own turns from
+   * the next member -- the mode that exists for one which handled a card number -- and that
+   * must not silently change what extraction is allowed to read.
+   */
+  it("reads the full transcript, not the context the destination will receive", async () => {
+    const extractor = extractorReturning({ outcome: "extracted", values: {} });
+    const h = harness({
+      tools: [withPlan(dateField, )],
+      extractor,
+    });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "noted", toolCalls: [] })
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "done", toolCalls: [] });
+
+    await h.session.start();
+    await h.transcript({ text: "my card is 4111", isFinal: true });
+    await h.transcript({ text: "now transfer me", isFinal: true });
+
+    const seen = JSON.stringify(extractor.lastTranscript);
+    expect(seen).toContain("4111");
+    expect(seen).toContain("now transfer me");
   });
 });

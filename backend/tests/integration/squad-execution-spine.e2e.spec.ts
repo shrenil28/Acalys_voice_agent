@@ -10,6 +10,9 @@ import type {
 import { RuntimeGraphDirectory } from "../../src/modules/runtime/runtime-graph-directory.js";
 import { RuntimeSquadResolutionService } from "../../src/modules/runtime/runtime-squad-resolution.service.js";
 import { RuntimeSession } from "../../src/modules/runtime/runtime-session.js";
+import type {
+  ExtractionOutcome, StructuredVariableExtractor,
+} from "../../src/modules/runtime/runtime-variable-extraction.js";
 import { createIntegrationApp, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
 
 /**
@@ -124,7 +127,12 @@ describe.sequential("Squad execution spine", () => {
   }
 
   /** Publishes two Assistants, wires a Squad, admits a Call, returns a live session on it. */
-  async function spine(options: { billingLanguage: string; label: string }) {
+  async function spine(options: {
+    billingLanguage: string;
+    label: string;
+    extractionFields?: unknown[];
+    extractor?: StructuredVariableExtractor;
+  }) {
     const greeterId = await publishedAssistant(`Greeter ${options.label}`, {
       prompt: "GREETER-PROMPT", voiceId: "greeter-voice", language: "en-US",
     });
@@ -140,7 +148,11 @@ describe.sequential("Squad execution spine", () => {
         members: [
           {
             assistantId: greeterId, memberName: "greeter",
-            handoffTools: [{ name: "handoff_to_billing", destinations: [{ kind: "member", toMemberName: "billing" }] }],
+            handoffTools: [{
+              name: "handoff_to_billing",
+              destinations: [{ kind: "member", toMemberName: "billing" }],
+              ...(options.extractionFields ? { variableExtractionPlan: { fields: options.extractionFields } } : {}),
+            }],
           },
           { assistantId: billingId, memberName: "billing" },
         ],
@@ -177,6 +189,7 @@ describe.sequential("Squad execution spine", () => {
       { realtime: fake.realtimeAdapter, transcriber: fake.transcriberAdapter, model: fake.model, voice: fake.voice },
       undefined,
       new RuntimeGraphDirectory(graph, orgId, resolver),
+      options.extractor,
     );
 
     return { ...fake, session, callId, squadId, greeterId, billingId, resolution: resolution!, graph };
@@ -365,5 +378,110 @@ describe.sequential("Squad execution spine", () => {
     // The two answers each came out in their own member's voice.
     expect(spoken.find((request) => request.text === "Greeter speaking.")?.voiceId).toBe("greeter-voice");
     expect(spoken.find((request) => request.text === "Billing speaking.")?.voiceId).toBe("billing-voice");
+  });
+
+  /* ---- variable extraction, against the real admitted graph ---------------- */
+
+  const extractorReturning = (outcome: ExtractionOutcome) => {
+    const stub = {
+      calls: 0,
+      async extract() { stub.calls += 1; return outcome; },
+    };
+    return stub as typeof stub & StructuredVariableExtractor;
+  };
+
+  const dateField = [{ name: "preferredDate", type: "string", description: "when", required: false }];
+
+  it("carries extracted values into the destination member's turn", async () => {
+    const extractor = extractorReturning({ outcome: "extracted", values: { preferredDate: "2026-09-01" } });
+    const h = await spine({
+      billingLanguage: "en-US", label: "extract-success",
+      extractionFields: dateField, extractor,
+    });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoff()] })
+      .mockResolvedValueOnce({ text: "booked", toolCalls: [] });
+
+    await h.session.start();
+    await h.transcript({ text: "book me for September", isFinal: true });
+
+    expect(extractor.calls).toBe(1);
+    // The destination answered, under its own prompt, after extraction ran.
+    expect(h.model.generate.mock.calls.at(-1)![0].systemPrompt).toBe("BILLING-PROMPT");
+  });
+
+  /**
+   * The central acceptance property: the transfer is what the caller asked for, and the
+   * variables are an enrichment of it.
+   */
+  it("still transfers the caller when extraction fails", async () => {
+    const h = await spine({
+      billingLanguage: "en-US", label: "extract-timeout",
+      extractionFields: dateField,
+      extractor: extractorReturning({ outcome: "failed", reason: "provider_timeout" }),
+    });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoff()] })
+      .mockResolvedValueOnce({ text: "transferred anyway", toolCalls: [] });
+
+    await h.session.start();
+    await h.transcript({ text: "billing", isFinal: true });
+
+    expect(h.model.generate.mock.calls.at(-1)![0].systemPrompt).toBe("BILLING-PROMPT");
+    expect(h.realtime.close).not.toHaveBeenCalled();
+  });
+
+  it("does not reach a provider when the admitted plan asks for nothing", async () => {
+    const extractor = extractorReturning({ outcome: "extracted", values: {} });
+    const h = await spine({ billingLanguage: "en-US", label: "extract-empty", extractor });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoff()] })
+      .mockResolvedValueOnce({ text: "hi", toolCalls: [] });
+
+    await h.session.start();
+    await h.transcript({ text: "billing", isFinal: true });
+
+    expect(extractor.calls).toBe(0);
+  });
+
+  /**
+   * The extraction plan is part of the routing frozen at admission. Editing the Squad after a
+   * Call is admitted must not change what that Call extracts, for the same reason it must not
+   * change where the caller is sent.
+   */
+  it("uses the admitted extraction plan after the Squad's plan is changed", async () => {
+    const extractor = extractorReturning({ outcome: "extracted", values: { preferredDate: "2026-09-01" } });
+    const h = await spine({
+      billingLanguage: "en-US", label: "extract-frozen",
+      extractionFields: dateField, extractor,
+    });
+
+    // Remove the extraction plan from the live Squad, mid-call.
+    const current = await inject({ method: "GET", url: `/dashboard/v1/squads/${h.squadId}`, headers: { cookie } });
+    const rewired = await inject({
+      method: "PUT", url: `/dashboard/v1/squads/${h.squadId}/composition`,
+      headers: { cookie, "if-match": current.headers.etag as string },
+      payload: {
+        entryMemberName: "greeter",
+        members: [
+          {
+            assistantId: h.greeterId, memberName: "greeter",
+            handoffTools: [{ name: "handoff_to_billing", destinations: [{ kind: "member", toMemberName: "billing" }] }],
+          },
+          { assistantId: h.billingId, memberName: "billing" },
+        ],
+      },
+    });
+    expect(rewired.statusCode).toBe(200);
+
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoff()] })
+      .mockResolvedValueOnce({ text: "booked", toolCalls: [] });
+
+    await h.session.start();
+    await h.transcript({ text: "billing", isFinal: true });
+
+    // The running Call still extracts, because its plan was frozen with its routing.
+    expect(extractor.calls).toBe(1);
   });
 });

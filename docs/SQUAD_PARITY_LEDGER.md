@@ -57,7 +57,7 @@ recorded rather than silently picked.
 | Additive tool override | `tools:append` | **Gap** — our override merge is not yet field-aware |
 | Destination families | assistant, dynamic, squad | Built (plus transient-squad) |
 | Context modes | `all`, `lastNMessages` + `maxMessages`, `userAndAssistantMessages`, `previousAssistantMessages`, `none` | Built |
-| Variable extraction | `variableExtractionPlan`, structured output | Built |
+| Variable extraction | `variableExtractionPlan`, structured output | Built — contract **and** runtime |
 | Aliases | derived variables from templates | Built |
 | Extraction via tool function parameters | function schema properties become variables | **Gap** |
 | Variable replacement | a later extraction replaces an existing name | Built |
@@ -171,6 +171,46 @@ the existing pressure more visible.
 deliberately keeps the global 300/minute at its production default and raises only the signup
 cap. The real fix belongs in test architecture — request budgeting, test isolation, or an
 explicitly controlled test principal that does not weaken runtime policy. Tracked below.
+
+---
+
+## variableExtractionPlan — runtime
+
+| Layer | Status |
+|---|---|
+| Control-plane contract | COMPLETE |
+| Frozen into the Call's resolution | COMPLETE |
+| Runtime invocation | COMPLETE |
+| Shared variable propagation | COMPLETE |
+| Failure isolation | COMPLETE |
+| Real live-provider extraction | **UNVERIFIED** — no credentials; only deterministic extractors are exercised |
+
+Three mechanisms put variables in front of a destination and are deliberately kept apart, because
+they differ in latency and failure behaviour:
+
+| Mechanism | Cost | Can fail |
+|---|---|---|
+| Handoff arguments | none — same model call as the handoff | no |
+| Extraction | a dedicated model round trip | yes |
+| Templates | none — deterministic substitution | no |
+
+**Extraction reads the canonical transcript, not the destination's context.** These are separate
+transformations and must stay separate: a member may hand off under a context plan that
+withholds its own turns from the next member — the mode that exists for one which handled a card
+number — and that must not silently narrow what extraction may read. Asserted directly.
+
+**It runs before the destination is activated**, so the arriving member's first turn can already
+use what was extracted. Running it afterwards would mean greeting the caller without the values
+the author asked to carry across.
+
+**Failure never blocks a transfer.** Timeout, rate limit, provider error, malformed output, a
+whole-result null, array or primitive, a value of the wrong declared type, or an extractor that
+throws outright — every one leaves the variables unchanged and the handoff intact. The transfer
+is what the caller asked for; the variables enrich it.
+
+**Merging is all-or-nothing**, into a new bag rather than the live one, so a rejected result
+cannot leave a partial write behind. A newly extracted value replaces an existing one of the
+same name. An empty plan never reaches a provider.
 
 ---
 

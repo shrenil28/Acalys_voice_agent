@@ -7,6 +7,10 @@ import { buildRuntimeToolSet, type RuntimeToolSet } from "./runtime-tools.js";
 import { planHandoff, type HandoffState } from "./runtime-handoff.js";
 import type { SquadRuntimeDirectory } from "./runtime-squad-directory.js";
 import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
+import {
+  mergeExtracted, readExtractionPlan, transcriptSnapshot, validateExtraction,
+  type StructuredVariableExtractor,
+} from "./runtime-variable-extraction.js";
 
 export type AdmittedAssistantRuntime = {
   /** Carried so the worker can resolve org-scoped Tools without a second lookup. */
@@ -101,6 +105,8 @@ export class RuntimeSession {
     tools?: RuntimeToolSet,
     /** Present only for a Squad Call. A lone Assistant has no members to hand off to. */
     private readonly squad?: SquadRuntimeDirectory,
+    /** Absent when no handoff in this Squad asks for extraction. */
+    private readonly extractor?: StructuredVariableExtractor,
   ) {
     this.endPromise = new Promise((resolve) => { this.resolveEnd = resolve; });
     // Built once from the admitted version, so the advertised set cannot drift mid-call.
@@ -389,7 +395,13 @@ export class RuntimeSession {
     }
     if (controller.signal.aborted || this.state !== "running") return "aborted";
 
-    await this.applyTransfer(resolved, outcome.context);
+    // BEFORE the destination is activated, so its very first turn can already use what was
+    // extracted. Running it afterwards would mean the member greets the caller without the
+    // values the author asked to carry across.
+    const extracted = await this.extractVariables(tool);
+    if (controller.signal.aborted || this.state !== "running") return "aborted";
+
+    await this.applyTransfer(resolved, { ...outcome.context, variables: extracted });
 
     if (outcome.completeMessage && !controller.signal.aborted && this.state === "running") {
       if (outcome.completeMessage.asSystemHint) {
@@ -404,6 +416,43 @@ export class RuntimeSession {
     }
 
     return { output: `Control passed to ${resolved.memberName}.` };
+  }
+
+  /**
+   * Runs the destination's extraction plan, if it has one.
+   *
+   * Best effort, always. A provider that times out, rate-limits, errors or answers with
+   * something unusable must not stop a caller being transferred -- the handoff is the thing
+   * the caller asked for, and the variables are an enrichment of it. Every failure path
+   * returns the variables the call already had, unchanged.
+   */
+  private async extractVariables(tool: SquadHandoffToolEntity): Promise<Record<string, unknown>> {
+    const fields = readExtractionPlan(tool.variableExtractionPlan);
+    // No plan means no provider call. Paying for a model round trip to extract nothing would
+    // add latency and a failure mode nobody asked for.
+    if (!fields || !this.extractor) return this.variables;
+
+    // Snapshotted here so concurrent runtime work cannot race messages into the request, and
+    // taken from the CANONICAL history -- not the context the destination is about to get,
+    // which may deliberately withhold the outgoing member's own turns.
+    const transcript = transcriptSnapshot(this.messages);
+    const generation = this.handoffState.handoffsSoFar;
+
+    let outcome;
+    try {
+      outcome = await this.extractor.extract({ fields, transcript, signal: new AbortController().signal });
+    } catch {
+      return this.variables;
+    }
+
+    // A late answer must not touch a call that has moved on or ended. Without this, an
+    // extraction begun before a caller hung up could still write into a dead session's state.
+    if (this.state !== "running" || this.handoffState.handoffsSoFar !== generation) return this.variables;
+    if (outcome.outcome !== "extracted") return this.variables;
+
+    const validated = validateExtraction(fields, outcome.values);
+    if (!validated.valid) return this.variables;
+    return mergeExtracted(this.variables, validated.values);
   }
 
   /**
