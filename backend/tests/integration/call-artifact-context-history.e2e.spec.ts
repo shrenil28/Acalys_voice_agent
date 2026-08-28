@@ -193,7 +193,7 @@ describe.sequential("Call artifact context history", () => {
   afterAll(async () => { await app?.close(); });
 
   async function publishedAssistant(name: string, transcriptPlan: {
-    enabled: boolean; assistantName?: string; userName?: string;
+    enabled: boolean; assistantName?: string; userName?: string; loggingEnabled?: boolean;
   }, owner: Owner = primary): Promise<string> {
     const created = await inject({
       method: "POST", url: "/dashboard/v1/assistants", headers: { cookie: owner.cookie }, payload: { name },
@@ -210,6 +210,9 @@ describe.sequential("Call artifact context history", () => {
           assistantName: transcriptPlan.assistantName ?? "",
           userName: transcriptPlan.userName ?? "",
         },
+        ...(transcriptPlan.loggingEnabled === undefined
+          ? {}
+          : { loggingEnabled: transcriptPlan.loggingEnabled }),
       },
     });
     expect(advanced.statusCode).toBe(200);
@@ -1761,6 +1764,223 @@ describe.sequential("Call artifact context history", () => {
       const prefix = rows.slice(0, membership.length);
       expect(prefix.map((row) => row.id)).toEqual(membership.map((row) => row.artifactMessageId));
     });
+
+    /**
+     * A -> B -> C where B's words are unavailable.
+     *
+     * The whole design exists for this shape: the second handoff's projection is computed over
+     * a live history that still contains B, and the durable record must express that selection
+     * WITHOUT reaching further back to make up for what B was not allowed to leave behind.
+     */
+    async function threeMemberCall(label: string, options: {
+      secondPlan?: Record<string, unknown>;
+      middleCaptures?: boolean;
+      middleSpeaks?: boolean;
+      loggingEnabled?: boolean;
+    } = {}) {
+      const logging = options.loggingEnabled === undefined
+        ? {}
+        : { loggingEnabled: options.loggingEnabled };
+      const aId = await publishedAssistant(`Trio A ${label}`, {
+        enabled: true, assistantName: "Concierge", userName: "Guest", ...logging,
+      });
+      const bId = await publishedAssistant(`Trio B ${label}`, {
+        enabled: options.middleCaptures ?? false, assistantName: "Payments", userName: "Guest", ...logging,
+      });
+      const cId = await publishedAssistant(`Trio C ${label}`, {
+        enabled: true, assistantName: "Confirmation", userName: "Guest", ...logging,
+      });
+      const created = await inject({
+        method: "POST", url: "/dashboard/v1/squads", headers: { cookie: primary.cookie },
+        payload: {
+          name: `Trio squad ${label}`,
+          entryMemberName: "a",
+          members: [
+            {
+              assistantId: aId, memberName: "a",
+              handoffTools: [{
+                name: "to_b",
+                destinations: [{ kind: "member", toMemberName: "b" }],
+                contextEngineeringPlan: {
+                  historyMode: "full", includePreviousSystemPrompt: false, variableMode: "all",
+                },
+              }],
+            },
+            {
+              assistantId: bId, memberName: "b",
+              handoffTools: [{
+                name: "to_c",
+                destinations: [{ kind: "member", toMemberName: "c" }],
+                contextEngineeringPlan: options.secondPlan ?? {
+                  historyMode: "full", includePreviousSystemPrompt: false, variableMode: "all",
+                },
+              }],
+            },
+            { assistantId: cId, memberName: "c" },
+          ],
+        },
+      });
+      expect(created.statusCode).toBe(201);
+      const squadId = json<any>(created).id as string;
+
+      const live = await readSquadCall(squadId, `trio-${label}`);
+      const toB = () => ({ text: "Passing you to payments.", toolCalls: [{ callId: "b1", name: "to_b", arguments: "{}" }] });
+      const toC = () => ({ text: "Passing you to confirmation.", toolCalls: [{ callId: "c1", name: "to_c", arguments: "{}" }] });
+      const done = () => ({ text: "All confirmed.", toolCalls: [] });
+      const middle = () => ({ text: "Card noted, ending 4242.", toolCalls: [] });
+
+      const harness = sessionHarness({
+        replies: options.middleSpeaks === false
+          ? [toB, toC, done]
+          : [toB, middle, toC, done],
+      });
+      const session = new RuntimeSession(
+        live.claim.admission, harness.adapters, undefined, live.directory, undefined,
+        live.sink, undefined, live.claim.attempt, snapshots, live.authority,
+      );
+      await session.start();
+      await harness.say("I want to settle my bill");
+      if (options.middleSpeaks !== false) await harness.say("here is my card");
+      const end = session.waitForEnd();
+      await session.stop();
+      await end;
+      return { callId: live.callId, session };
+    }
+
+    it("never backfills an older message to replace one the middle member could not keep", async () => {
+      // last-n over the LIVE history selects B's turns; B captured nothing, so those references
+      // simply do not exist. Recomputing last-n over the durable rows instead would reach past
+      // them into A's segment and surface messages C was never shown.
+      const { callId } = await threeMemberCall("backfill", {
+        secondPlan: {
+          historyMode: "last-n", lastMessageCount: 2,
+          includePreviousSystemPrompt: false, variableMode: "all",
+        },
+      });
+      const { boundaries, snapshots: snapshotRows, membership } = await structureOf(callId);
+      expect(boundaries.map((row) => row.handoffNumber)).toEqual([1, 2]);
+      const second = snapshotRows.find((row) => row.handoffGeneration === 2)!;
+      const carried = membership.filter((row) => row.snapshotId === second.id);
+
+      const durable = await messagesOf(callId);
+      const generationOfId = new Map(durable.map((row) => [row.id, row.handoffGeneration]));
+      // Whatever survived, none of it may come from the suppressed segment -- there is nothing
+      // there to come from -- and the count can only shrink relative to the plan's own N.
+      expect(carried.length).toBeLessThanOrEqual(2);
+      for (const row of carried) {
+        expect(generationOfId.get(row.artifactMessageId)).not.toBe(1);
+      }
+
+      // Compared as a WHOLE, never sliced by the length being asserted: with the projection
+      // retaining nothing, a slice of its own length matches the empty list no matter what the
+      // selector actually returned, and a recompute that invented a prefix would sail through.
+      const rows = await selector.selectFinalContext({ orgId: primary.orgId, callId });
+      const finalSegment = durable.filter((row) => row.handoffGeneration === 2).map((row) => row.id);
+      expect(rows.map((row) => row.id)).toEqual([
+        ...carried.map((row) => row.artifactMessageId),
+        ...finalSegment,
+      ]);
+    });
+
+    it("keeps the suppressed middle member out of both readings entirely", async () => {
+      const { callId } = await threeMemberCall("suppressed-middle");
+      const full = await selector.selectFullHistory({ orgId: primary.orgId, callId });
+      const final = await selector.selectFinalContext({ orgId: primary.orgId, callId });
+      for (const rows of [full, final]) {
+        expect(rows.every((row) => row.handoffGeneration !== 1)).toBe(true);
+        expect(JSON.stringify(rows)).not.toContain("4242");
+      }
+      // The runtime still reasoned about it: the structure records the transfer B made.
+      const { boundaries } = await structureOf(callId);
+      expect(boundaries.map((row) => [row.fromMemberName, row.toMemberName]))
+        .toEqual([["a", "b"], ["b", "c"]]);
+    });
+
+    it("keeps two distinct boundaries when the middle member says nothing at all", async () => {
+      const { callId } = await threeMemberCall("silent-middle", {
+        middleCaptures: true, middleSpeaks: false,
+      });
+      const { boundaries, snapshots: snapshotRows } = await structureOf(callId);
+      expect(boundaries.map((row) => row.handoffNumber)).toEqual([1, 2]);
+      expect(snapshotRows.map((row) => row.handoffGeneration)).toEqual([1, 2]);
+      expect(new Set(snapshotRows.map((row) => row.id)).size).toBe(2);
+    });
+
+    it("preserves every handoff's own snapshot rather than overwriting it", async () => {
+      const { callId } = await threeMemberCall("survives", { middleCaptures: true });
+      const { snapshots: snapshotRows, membership } = await structureOf(callId);
+      expect(snapshotRows).toHaveLength(2);
+      // Each generation keeps its own membership; the later handoff must not have rewritten
+      // the earlier one's, which is what a snapshot keyed only by Call would do.
+      const bySnapshot = new Map<string, number>();
+      for (const row of membership) bySnapshot.set(row.snapshotId, (bySnapshot.get(row.snapshotId) ?? 0) + 1);
+      expect(bySnapshot.size).toBe(2);
+    });
+
+    it("includes everything committed after the last handoff in the final context", async () => {
+      const { callId } = await threeMemberCall("suffix", { middleCaptures: true });
+      const rows = await selector.selectFinalContext({ orgId: primary.orgId, callId });
+      const durable = await messagesOf(callId);
+      const finalSegment = durable.filter((row) => row.handoffGeneration === 2);
+      expect(finalSegment.length).toBeGreaterThan(0);
+      for (const row of finalSegment) expect(rows.map((entry) => entry.id)).toContain(row.id);
+    });
+
+    it("records a boundary for a member whose customer logging is off", async () => {
+      // Structural handoff truth is not a customer artifact producer. A member that contributes
+      // no timeline still participates in the SHAPE of the Call.
+      const { callId } = await threeMemberCall("logging-off", { loggingEnabled: false });
+      const { boundaries } = await structureOf(callId);
+      expect(boundaries).toHaveLength(2);
+      expect(boundaries.every((row) => row.state === "completed")).toBe(true);
+    });
+
+    it("stores membership as references, never as copied content", async () => {
+      const { callId } = await threeMemberCall("refs", { middleCaptures: true });
+      const columns = await db.db.execute(sql`
+        SELECT column_name FROM information_schema.columns
+        WHERE table_name = 'call_artifact_context_snapshot_messages'
+      `) as unknown as Array<{ column_name: string }>;
+      const names = [...columns].map((row) => row.column_name).sort();
+      // Exactly the reference tuple. A content, role or payload column here would mean the
+      // substrate had been duplicated and could drift.
+      expect(names).toEqual(["artifact_message_id", "call_id", "ordinal", "org_id", "snapshot_id"]);
+      void callId;
+    });
+
+    for (const [mode, extra] of [
+      ["full", {}],
+      ["none", {}],
+      ["user-assistant", {}],
+      ["previous-assistant", {}],
+      ["last-n", { lastMessageCount: 2 }],
+      // Acalys accepts `summary` and it currently behaves exactly like `none` -- summaryRequired
+      // has no consumers. Pinned as observed behaviour ONLY; it is not a verified Vapi mode and
+      // nothing here implements one.
+      ["summary", { summaryPrompt: "Condense the call." }],
+    ] as Array<[string, Record<string, unknown>]>) {
+      it(`derives a coherent final context after a ${mode} handoff`, async () => {
+        const { callId } = await threeMemberCall(`mode-${mode}`, {
+          middleCaptures: true,
+          secondPlan: {
+            historyMode: mode, includePreviousSystemPrompt: false, variableMode: "all", ...extra,
+          },
+        });
+        expect(await selector.checkIntegrity({ orgId: primary.orgId, callId })).toEqual({ valid: true });
+
+        const { snapshots: snapshotRows, membership } = await structureOf(callId);
+        const second = snapshotRows.find((row) => row.handoffGeneration === 2)!;
+        const carried = membership.filter((row) => row.snapshotId === second.id);
+        const rows = await selector.selectFinalContext({ orgId: primary.orgId, callId });
+
+        // Whatever the mode selected, the artifact reproduces exactly that prefix and then the
+        // final segment -- never a recomputation.
+        expect(rows.slice(0, carried.length).map((row) => row.id))
+          .toEqual(carried.map((row) => row.artifactMessageId));
+        if (mode === "none" || mode === "summary") expect(carried).toHaveLength(0);
+        if (mode === "last-n") expect(carried.length).toBeLessThanOrEqual(2);
+      });
+    }
 
     describe.sequential("integrity, which always fails closed", () => {
       it("accepts a well-formed Call", async () => {
