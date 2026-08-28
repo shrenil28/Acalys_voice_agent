@@ -1259,6 +1259,90 @@ export const callArtifactLogEvents = pgTable(
   ],
 );
 
+/**
+ * Durable structural handoff truth.
+ *
+ * Independent of every customer artifact toggle: a member may keep its words private and still
+ * appear here, because this describes the SHAPE of the Call, not its content. Only
+ * `state: "completed"` proves the runtime transition actually linearized -- a surviving
+ * `"prepared"` row means the process died before the transfer, and nothing ever promotes it.
+ */
+export const callHandoffBoundaries = pgTable(
+  "call_handoff_boundaries",
+  {
+    /** Deterministic: derived from (orgId, callId, handoffNumber), so a retry cannot duplicate. */
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    state: text("state").$type<"prepared" | "completed">().notNull().default("prepared"),
+    handoffNumber: integer("handoff_number").notNull(),
+    fromMemberName: text("from_member_name"),
+    toMemberName: text("to_member_name"),
+    contextPlanType: text("context_plan_type").notNull(),
+    contextPlanSafeParameters: jsonb("context_plan_safe_parameters").$type<Record<string, unknown>>().notNull().default({}),
+    /**
+     * The session's COMMIT ORDINAL when this handoff was prepared -- not a durable row's
+     * `sequence`. The two diverge whenever capture was suppressed, because the ordinal advances
+     * for every committed message while only permitted ones become rows. Provenance only; the
+     * selector uses `handoffGeneration` and never reads this.
+     */
+    outgoingGenerationLastCommitOrdinal: integer("outgoing_generation_last_commit_ordinal"),
+    boundaryExecutionAttempt: integer("boundary_execution_attempt").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    unique("call_handoff_boundaries_number_uidx").on(table.callId, table.handoffNumber),
+    index("call_handoff_boundaries_ordered_idx").on(table.orgId, table.callId, table.handoffNumber),
+  ],
+);
+
+/** One per handoff boundary, written in the SAME transaction as it. */
+export const callArtifactContextSnapshots = pgTable(
+  "call_artifact_context_snapshots",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    handoffBoundaryId: text("handoff_boundary_id").notNull(),
+    /** The generation this membership feeds INTO. Authoritative for the final-context selector. */
+    handoffGeneration: integer("handoff_generation").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    unique("call_artifact_context_snapshots_generation_uidx").on(table.callId, table.handoffGeneration),
+    unique("call_artifact_context_snapshots_boundary_uidx").on(table.handoffBoundaryId),
+    /** The composite-FK target membership references; keyed on the Call, not just the org. */
+    unique("call_artifact_context_snapshots_org_call_id_uidx").on(table.orgId, table.callId, table.id),
+  ],
+);
+
+/**
+ * Ordered references. Never copies. A suppressed message has no row here at all.
+ *
+ * `orgId`/`callId` are denormalized so both foreign keys can include the Call: independent
+ * single-column FKs would each validate while still letting a snapshot from one Call reference
+ * a message from another. Those composite FKs live in migration 0044 -- Drizzle's
+ * `references()` helper does not express multi-column keys, the same split `callArtifactMessages`
+ * already has.
+ */
+export const callArtifactContextSnapshotMessages = pgTable(
+  "call_artifact_context_snapshot_messages",
+  {
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    snapshotId: text("snapshot_id").notNull(),
+    artifactMessageId: text("artifact_message_id").notNull(),
+    /** Position among the references that survived capture policy, contiguous from 1. */
+    ordinal: integer("ordinal").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.snapshotId, table.ordinal] }),
+    unique("call_artifact_context_snapshot_messages_message_uidx").on(table.snapshotId, table.artifactMessageId),
+    index("call_artifact_context_snapshot_messages_message_idx").on(table.artifactMessageId),
+  ],
+);
+
 export const callDispatchJobs = pgTable(
   "call_dispatch_jobs",
   {
