@@ -297,6 +297,8 @@ describe.sequential("durable Call transcript artifact", () => {
       ordinal: 1,
       role: "user",
       content: "Repeat me",
+      // No handoff is involved in a retry of the opening segment.
+      handoffGeneration: 0,
       memberName: null,
       assistantVersionId: call.resolvedAssistantVersionId,
       plan: { enabled: true, assistantName: "AI", userName: "User", evidence: { source: "admitted_assistant_version", assistantVersionId: call.resolvedAssistantVersionId } },
@@ -336,6 +338,7 @@ describe.sequential("durable Call transcript artifact", () => {
       ordinal: 1,
       role: "user",
       content: "First attempt",
+      handoffGeneration: 0,
       memberName: null,
       assistantVersionId: call.resolvedAssistantVersionId,
       plan: { enabled: true, assistantName: "AI", userName: "User", evidence: { source: "admitted_assistant_version", assistantVersionId: call.resolvedAssistantVersionId } },
@@ -741,6 +744,7 @@ describe.sequential("durable Call transcript artifact", () => {
 
     await sink.capture({
       ordinal: 1, role: "user", content: "x".repeat(262_145),
+      handoffGeneration: 0,
       memberName: null, assistantVersionId: call.resolvedAssistantVersionId,
       plan, msFromStart: 1,
     });

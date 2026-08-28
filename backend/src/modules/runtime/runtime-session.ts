@@ -14,6 +14,7 @@ import {
 } from "./runtime-variable-extraction.js";
 import { renderTemplate } from "./runtime-template.js";
 import type { RuntimeMessageSink } from "./transcript/runtime-message-sink.js";
+import { deriveArtifactMessageId } from "./transcript/transcript-identity.js";
 import { deriveEffectiveTranscriptPlan, type EffectiveTranscriptPlan } from "./transcript/transcript-plan.js";
 import { deriveEffectiveLoggingPlan, type EffectiveLoggingPlan } from "./logging/log-plan.js";
 import { normalizeLogErrorCode, type CallArtifactLogEventType, type CallArtifactLogOutcome } from "./logging/call-artifact-log-events.js";
@@ -245,7 +246,25 @@ export class RuntimeSession {
      * reports crashes, lease losses and failures through the platform's own channels.
      */
     private readonly artifactLog: CallArtifactLogger = NOOP_CALL_ARTIFACT_LOGGER,
+    /**
+     * Which execution attempt this session is.
+     *
+     * Part of every committed message's logical identity, so the session has to know it rather
+     * than leaving it to the sink: the id must exist in memory the moment a message is
+     * committed, not only when it is persisted.
+     *
+     * Defaulted so the unit tests -- which retain nothing and therefore cannot mint a
+     * conflicting identity -- keep constructing a session with four arguments. A session that
+     * DOES retain is checked below instead of trusted.
+     */
+    private readonly executionAttempt: number = 1,
   ) {
+    // A session that retains anything must agree with its producers about which attempt it is.
+    // Defaulting silently here would mint logical identities under attempt 1 while the sink
+    // wrote rows under attempt 2 -- the same utterance recorded twice, or a collision.
+    if (messageSink && !(Number.isInteger(executionAttempt) && executionAttempt >= 1)) {
+      throw new Error("A RuntimeSession with a message sink requires its real execution attempt.");
+    }
     this.endPromise = new Promise((resolve) => { this.resolveEnd = resolve; });
     // Built once from the admitted version, so the advertised set cannot drift mid-call.
     this.active = admission.snapshot;
@@ -406,13 +425,25 @@ export class RuntimeSession {
     message: RuntimeConversationMessage,
     options: { artifactRole?: "user" | "assistant" | "tool" | "system"; durationMs?: number } = {},
   ): Promise<void> {
-    this.commitOrdinal += 1;
     // Identity is minted here rather than at the sink, because this boundary is the only place
     // that knows a message's position in the conversation before any handoff reshapes it. The
     // ordinal is monotonic for the life of the session, so it stays unique across transfers
-    // even though the context array is replaced by one. Still a placeholder rather than the
-    // durable artifact id, which a later step derives at this same line.
-    this.messages.push({ logicalMessageId: `pending:${this.commitOrdinal}`, message });
+    // even though the context array is replaced by one.
+    //
+    // It is the SAME derivation the durable producer uses, from the same tuple, so the id held
+    // in memory and the id of the row that message becomes are one string rather than two that
+    // have to be reconciled. That is what lets a projected context be recorded as references
+    // without a lookup -- and it is derived from the ordinal, never the text, because "Okay."
+    // is an ordinary thing for a caller to say twice.
+    const ordinal = this.commitOrdinal + 1;
+    const logicalMessageId = deriveArtifactMessageId({
+      orgId: this.admission.orgId,
+      callId: this.admission.callId,
+      executionAttempt: this.executionAttempt,
+      ordinal,
+    });
+    this.messages.push({ logicalMessageId, message });
+    this.commitOrdinal = ordinal;
     /**
      * The same commit boundary feeds two INDEPENDENT products.
      *
@@ -445,6 +476,11 @@ export class RuntimeSession {
         // Read at commit time, so a handoff that happens later cannot retroactively change
         // whether this message was permitted -- in either direction.
         plan: this.activeTranscriptPlan,
+        // Same reason, and the same reading of the same counter. A single sequence cutoff
+        // could not stand in for it: one model turn commits its tool call under the outgoing
+        // member and the tool result under the arriving one, and a context plan that filters
+        // by role leaves a segment that is not a contiguous run of sequences to begin with.
+        handoffGeneration: this.handoffState.handoffsSoFar,
         msFromStart: this.elapsedMs(),
       });
     } catch {

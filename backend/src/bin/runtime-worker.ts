@@ -227,7 +227,11 @@ async function execute(ctx: JobContext): Promise<void> {
         openaiApiKey: config.OPENAI_API_KEY,
         managedVoiceModel: config.ACALYS_MANAGED_VOICE_MODEL,
       }),
-    }, toolSet, directory, undefined, messageSink, artifactLogger);
+    }, toolSet, directory, undefined, messageSink, artifactLogger,
+    // The same attempt the sink above was bound to. Every committed message's logical
+    // identity carries it, so a session that disagreed with its own producer would mint
+    // ids for rows that were written under a different attempt.
+    claim.attempt);
     await runtime.start();
     /**
      * Converge recording once the media session is live.

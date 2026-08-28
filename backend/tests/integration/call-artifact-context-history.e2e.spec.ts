@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
-import { asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
-import { callArtifactMessages } from "../../src/common/db/schema.js";
+import { callArtifactMessages, callRuntimeResolutions } from "../../src/common/db/schema.js";
 import type { TransportDispatchInput } from "../../src/modules/calls/call-transport-provider.js";
 import { RuntimeExecutionService } from "../../src/modules/runtime/runtime-execution.service.js";
 import { RuntimeProvisioningService } from "../../src/modules/runtime/runtime-provisioning.service.js";
@@ -11,7 +11,11 @@ import type {
   EnsureRuntimeAgentDispatchInput, EnsureRuntimeRoomInput, MintRuntimeParticipantInput, RuntimeRoomAdapter,
 } from "../../src/modules/runtime/runtime-room-adapter.js";
 import { RuntimeSession } from "../../src/modules/runtime/runtime-session.js";
+import { RuntimeGraphDirectory } from "../../src/modules/runtime/runtime-graph-directory.js";
+import { RuntimeSquadResolutionService } from "../../src/modules/runtime/runtime-squad-resolution.service.js";
+import type { RuntimeContextMessage } from "../../src/modules/runtime/runtime-adapters.js";
 import { TranscriptCaptureService } from "../../src/modules/runtime/transcript/transcript-capture.service.js";
+import { deriveArtifactMessageId } from "../../src/modules/runtime/transcript/transcript-identity.js";
 import { deriveEffectiveTranscriptPlan } from "../../src/modules/runtime/transcript/transcript-plan.js";
 import { sessionHarness } from "../helpers/runtime-session-harness.js";
 import { createIntegrationApp, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
@@ -35,6 +39,19 @@ const PASSWORD = "correct-horse-battery-staple";
 const GREETING = "Hello, how can I help you today?";
 
 function json<T>(response: { body: string }): T { return JSON.parse(response.body) as T; }
+
+/**
+ * The session's own identity envelopes.
+ *
+ * Reached directly because the identity minted at the commit boundary deliberately has no
+ * public accessor: `history()` unwraps to the provider-facing message, which is exactly the
+ * property the model-request assertions depend on. The join Round 4D.1 is built on is only
+ * sound if the in-memory id and the durable row id are the SAME string, so a test has to be
+ * able to see the in-memory one.
+ */
+function envelopesOf(session: RuntimeSession): readonly RuntimeContextMessage[] {
+  return (session as unknown as { messages: readonly RuntimeContextMessage[] }).messages;
+}
 
 /** Who a fixture Call belongs to. Threaded explicitly so a second organization is expressible. */
 type Owner = { cookie: string; orgId: string };
@@ -105,6 +122,7 @@ describe.sequential("Call artifact context history", () => {
   let executions: RuntimeExecutionService;
   let provisioning: RuntimeProvisioningService;
   let transcripts: TranscriptCaptureService;
+  let squadResolver: RuntimeSquadResolutionService;
   let primary: Owner;
 
   const inject = (options: Parameters<NestFastifyApplication["inject"]>[0]) =>
@@ -128,6 +146,7 @@ describe.sequential("Call artifact context history", () => {
     db = app.get(Database);
     executions = app.get(RuntimeExecutionService);
     transcripts = app.get(TranscriptCaptureService);
+    squadResolver = app.get(RuntimeSquadResolutionService);
     provisioning = new RuntimeProvisioningService(db, new FakeRoomAdapter(), app.get(RuntimeToolResolutionService));
     primary = await signup("context-history-owner@example.com", "Context History Org");
   });
@@ -215,13 +234,15 @@ describe.sequential("Call artifact context history", () => {
 
     const harness = sessionHarness({ replies: input.replies ?? [] });
     const session = new RuntimeSession(
-      claim.admission, harness.adapters, undefined, undefined, undefined, sink,
+      // The attempt is threaded through rather than defaulted, because it is part of every
+      // committed message's logical identity and the sink above was bound to this same one.
+      claim.admission, harness.adapters, undefined, undefined, undefined, sink, undefined, claim.attempt,
     );
     await session.start();
     for (const utterance of input.utterances) await harness.say(utterance);
     const history = session.history();
     await session.stop();
-    return { call, claim, artifact, harness, plan, history };
+    return { call, claim, artifact, harness, plan, history, session, sink };
   }
 
   async function messagesOf(callId: string) {
@@ -425,6 +446,247 @@ describe.sequential("Call artifact context history", () => {
           db.db.execute(mutation), "23514", "call_handoff_boundaries_immutable_chk",
         );
       }
+    });
+  });
+
+  /**
+   * Generation and identity, stamped at the REAL commit boundary of an A -> B Squad handoff.
+   *
+   * The transcript suite's Squad fixture deliberately makes the arriving member private, which
+   * leaves generation 1 with no durable rows at all. Generation stamping needs the opposite
+   * fixture: both segments retained, so the boundary between them is observable in the table
+   * rather than inferred from an absence.
+   */
+  describe.sequential("generation and identity at the commit boundary", () => {
+    const FAREWELL = "One moment, connecting you to payments.";
+    const ARRIVAL = "Payments here, what can I settle for you?";
+    const TOOL_TURN = "Let me pass you across.";
+
+    let squadCallId = "";
+    let squadRequests: ReadonlyArray<{ messages: readonly unknown[] }> = [];
+    let squadSpoken: readonly string[] = [];
+
+    beforeAll(async () => {
+      const greeterId = await publishedAssistant("Generation concierge", {
+        enabled: true, assistantName: "Concierge", userName: "Guest",
+      });
+      const paymentsId = await publishedAssistant("Generation payments", {
+        enabled: true, assistantName: "Payments", userName: "Guest",
+      });
+
+      const squad = await inject({
+        method: "POST", url: "/dashboard/v1/squads", headers: { cookie: primary.cookie },
+        payload: {
+          name: "Generation stamping squad",
+          entryMemberName: "greeter",
+          members: [
+            {
+              assistantId: greeterId, memberName: "greeter",
+              handoffTools: [{
+                name: "handoff_to_payments",
+                destinations: [{ kind: "member", toMemberName: "payments" }],
+                // The request-start line is spoken while the outgoing member still holds the
+                // call; the request-complete hint is handed to the arriving member after the
+                // transfer. Only the second reaches the commit boundary today -- see the
+                // assertions below, which pin both halves of that.
+                messages: [
+                  { type: "request-start", variants: [{ contentMode: "custom", content: FAREWELL }] },
+                  {
+                    type: "request-complete", role: "system",
+                    variants: [{ contentMode: "custom", content: ARRIVAL }],
+                  },
+                ],
+              }],
+            },
+            { assistantId: paymentsId, memberName: "payments" },
+          ],
+        },
+      });
+      expect(squad.statusCode).toBe(201);
+
+      const created = await inject({
+        method: "POST", url: "/dashboard/v1/calls", headers: { cookie: primary.cookie },
+        payload: { transport: { type: "web" }, squadId: json<any>(squad).id },
+      });
+      expect(created.statusCode).toBe(201);
+      const call = json<any>(created);
+      squadCallId = call.id as string;
+
+      const [resolution] = await db.db.select().from(callRuntimeResolutions)
+        .where(and(
+          eq(callRuntimeResolutions.orgId, primary.orgId),
+          eq(callRuntimeResolutions.callId, call.id),
+        )).limit(1);
+      const graph = await squadResolver.resolveAdmittedSquad(primary.orgId, {
+        squadId: resolution!.squadId!,
+        entryMemberName: resolution!.squadEntryMemberName!,
+        overrides: resolution!.squadOverrides,
+        policy: resolution!.squadPolicy,
+        members: resolution!.squadMembers,
+      });
+      const entry = graph.members.find((member) => member.memberName === "greeter")!;
+      const admission = {
+        orgId: primary.orgId, callId: call.id, sessionId: "rts_generation_squad",
+        assistantVersionId: resolution!.assistantVersionId,
+        snapshot: entry.snapshot,
+      };
+      const plan = deriveEffectiveTranscriptPlan({
+        assistantVersionId: admission.assistantVersionId, snapshot: admission.snapshot,
+      });
+      expect(plan.enabled).toBe(true);
+      const artifact = await transcripts.ensureArtifact({ orgId: primary.orgId, callId: call.id, plan });
+      const sink = transcripts.createSink({
+        orgId: primary.orgId, callId: call.id, artifactId: artifact.artifactId, executionAttempt: 1,
+      });
+
+      let handedOff = false;
+      const harness = sessionHarness({
+        replies: [
+          () => ({
+            text: TOOL_TURN,
+            toolCalls: [{ callId: "c1", name: "handoff_to_payments", arguments: "{}" }],
+          }),
+          () => { handedOff = true; return { text: "Your balance is settled.", toolCalls: [] }; },
+        ],
+      });
+      const session = new RuntimeSession(
+        admission, harness.adapters, undefined,
+        new RuntimeGraphDirectory(graph, primary.orgId, squadResolver), undefined, sink,
+        undefined, 1,
+      );
+      await session.start();
+      await harness.say("I need to pay my bill");
+      await harness.say("Take the card on file");
+      await session.stop();
+      expect(handedOff).toBe(true);
+      squadRequests = harness.modelRequests;
+      squadSpoken = harness.spoken;
+    });
+
+    it("stamps the outgoing generation on the farewell and the arriving generation after transfer", async () => {
+      const rows = await messagesOf(squadCallId);
+      const generations = rows.map((row) => row.handoffGeneration);
+
+      // Monotonic, starts at 0, and increments exactly once for one applied handoff.
+      expect(generations.length).toBeGreaterThan(0);
+      expect(generations[0]).toBe(0);
+      expect(Math.max(...generations)).toBe(1);
+      expect([...generations].sort((a, b) => a - b)).toEqual(generations);
+
+      // THE discriminating pair. Both come out of ONE model turn at adjacent commit ordinals,
+      // and they land on opposite sides of the transfer: the tool-call-bearing message is the
+      // outgoing member asking to leave, the result is the arriving member already holding the
+      // call. The attribution is the stamp read at commit time, never anything reconstructed
+      // from row order afterwards.
+      expect(rows.find((row) => row.content === TOOL_TURN))
+        .toMatchObject({ role: "assistant", memberName: "greeter", handoffGeneration: 0 });
+      expect(rows.find((row) => row.role === "tool"))
+        .toMatchObject({ memberName: "payments", handoffGeneration: 1 });
+
+      // The arriving member's own completion hint, committed after the transfer.
+      expect(rows.find((row) => row.content === ARRIVAL))
+        .toMatchObject({ role: "system", memberName: "payments", handoffGeneration: 1 });
+
+      // Stated as a whole-segment claim, so it cannot pass by accident on two lucky rows.
+      expect(rows.filter((row) => row.memberName === "greeter").every((row) => row.handoffGeneration === 0))
+        .toBe(true);
+      expect(rows.filter((row) => row.memberName === "payments").every((row) => row.handoffGeneration === 1))
+        .toBe(true);
+      expect(rows.some((row) => row.memberName === "payments")).toBe(true);
+
+      // The outgoing member's spoken farewell is real audio the caller heard, and it is
+      // deliberately NOT committed: `performHandoff` speaks it with `record: false` because the
+      // assistant turn carrying the handoff tool call is already in history. The frozen design
+      // note describes it as a committed generation-G message; the runtime does not commit it
+      // at all, so there is nothing for the stamp to get wrong. Pinned here so a later change
+      // that starts recording it has to come back and decide its generation on purpose.
+      expect(squadSpoken).toContain(FAREWELL);
+      expect(rows.some((row) => row.content === FAREWELL)).toBe(false);
+    });
+
+    it("never puts a logical identity or a generation into a model request", () => {
+      // The provider-facing wire type is deliberately free of Acalys persistence identifiers.
+      // Asserted on the literal requests the adapter received, because that is the only place
+      // the claim can actually be falsified.
+      expect(squadRequests.length).toBeGreaterThan(0);
+      const rendered = JSON.stringify(squadRequests);
+      expect(rendered).not.toContain("logicalMessageId");
+      expect(rendered).not.toContain("handoffGeneration");
+      expect(rendered).not.toContain("cmsg_");
+      expect(rendered).not.toContain("pending:");
+      for (const request of squadRequests) {
+        for (const message of request.messages) {
+          expect(Object.keys(message as object).sort()).toEqual(
+            Object.keys(message as object)
+              .filter((key) => ["role", "content", "toolCalls", "toolCallId", "isError"].includes(key))
+              .sort(),
+          );
+        }
+      }
+    });
+
+    it("gives two identical utterances distinct identities, in memory and durably", async () => {
+      /**
+       * Identity is pinned to the commit ordinal, never to the text.
+       *
+       * "Okay." is an ordinary thing to say twice in one Call, and a content-derived identity
+       * would silently collapse the second one into the first -- losing a real turn while
+       * looking like successful deduplication. The same invariant 4B already protects for the
+       * durable row now has to hold for the in-memory envelope as well, because Task 6's
+       * membership join relies on the two being the SAME string.
+       */
+      const assistantId = await publishedAssistant("Repeated utterance", { enabled: true });
+      const { call, claim, session } = await runConversation({
+        assistantId, workerId: "worker-repeated-utterance",
+        utterances: ["Okay.", "Okay."], replies: ["Okay.", "Okay."],
+      });
+
+      const rows = await messagesOf(call.id);
+      expect(rows.map((row) => row.content)).toEqual([GREETING, "Okay.", "Okay.", "Okay.", "Okay."]);
+      expect(rows.map((row) => row.role)).toEqual(["assistant", "user", "assistant", "user", "assistant"]);
+
+      const durableIds = rows.map((row) => row.id);
+      expect(new Set(durableIds).size).toBe(durableIds.length);
+
+      const memoryIds = envelopesOf(session).map((entry) => entry.logicalMessageId);
+      expect(new Set(memoryIds).size).toBe(memoryIds.length);
+
+      // The load-bearing claim: the id minted in memory IS the durable row's id. Task 6 joins
+      // projected identities against captured rows with no lookup, which is only sound if these
+      // are produced by one derivation rather than two that happen to agree.
+      expect(memoryIds).toEqual(durableIds);
+      expect(durableIds).toEqual(rows.map((row) => deriveArtifactMessageId({
+        orgId: primary.orgId,
+        callId: call.id,
+        executionAttempt: claim.attempt,
+        ordinal: row.sequence,
+      })));
+    });
+
+    it("refuses a session that retains messages without a real execution attempt", async () => {
+      const assistantId = await publishedAssistant("Attempt guard", { enabled: true });
+      const { call, claim } = await liveCall(assistantId, "worker-attempt-guard", primary);
+      const plan = deriveEffectiveTranscriptPlan({
+        assistantVersionId: claim.admission.assistantVersionId,
+        snapshot: claim.admission.snapshot,
+      });
+      const artifact = await transcripts.ensureArtifact({ orgId: primary.orgId, callId: call.id, plan });
+      const sink = transcripts.createSink({
+        orgId: primary.orgId, callId: call.id, artifactId: artifact.artifactId, executionAttempt: claim.attempt,
+      });
+      const harness = sessionHarness({ replies: [] });
+
+      // A session that retains has to agree with its producers about which attempt it is.
+      // Accepting a bad one would mint identities under a different attempt than the sink
+      // wrote rows under -- the same utterance recorded twice, or a collision across attempts.
+      for (const attempt of [0, -1, 1.5, Number.NaN]) {
+        expect(() => new RuntimeSession(
+          claim.admission, harness.adapters, undefined, undefined, undefined, sink, undefined, attempt,
+        )).toThrow(/execution attempt/i);
+      }
+
+      // Non-vacuous: a session with NO durable collaborator is still free to run without one.
+      expect(() => new RuntimeSession(claim.admission, harness.adapters)).not.toThrow();
     });
   });
 });

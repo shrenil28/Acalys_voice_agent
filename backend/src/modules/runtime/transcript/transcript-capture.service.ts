@@ -120,6 +120,10 @@ export class TranscriptCaptureService {
         isError: message.isError === true,
         memberName: message.memberName,
         assistantVersionId: message.assistantVersionId,
+        // Carried from the commit boundary rather than computed here. The producer sees one
+        // message at a time and has no view of the handoff that reshaped the conversation
+        // around it, so deriving the segment on this side could only ever guess.
+        handoffGeneration: message.handoffGeneration,
         // Resolved now and stored, so renaming an Assistant later cannot relabel history.
         speakerLabel: resolveSpeakerLabel(message.plan, message.role),
         msFromStart: message.msFromStart,

@@ -42,6 +42,16 @@ export type CommittedRuntimeMessage = {
   readonly assistantVersionId: string | null;
   /** The effective plan AT COMMIT TIME. A later handoff cannot retroactively change it. */
   readonly plan: EffectiveTranscriptPlan;
+  /**
+   * The Squad member segment active at commit time.
+   *
+   * Read here rather than derived later for the same reason `plan` is: a handoff that happens
+   * afterwards must not retroactively reassign what was already said to the member that
+   * followed. Nothing downstream can recover it from row order either -- a context plan that
+   * filters by role instead of slicing a prefix leaves a segment that is not contiguous in
+   * sequence at all, so there is no cutoff to compare against.
+   */
+  readonly handoffGeneration: number;
   /** Milliseconds from session start on a monotonic clock, never a wall clock. */
   readonly msFromStart: number;
 };
