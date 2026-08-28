@@ -220,7 +220,7 @@ describe.sequential("durable Call recording lifecycle", () => {
     const recording = coordinator(provider, storage);
 
     const artifact = await establish(recording, claim);
-    expect(artifact.desiredRecording).toBe(false);
+    expect(artifact.desiredCapture).toBe(false);
 
     const converged = await recording.converge(authority, { orgId, callId: call.id });
     expect(converged.settled).toBe(true);
@@ -245,7 +245,7 @@ describe.sequential("durable Call recording lifecycle", () => {
     const recording = coordinator(provider, storage);
 
     const artifact = await establish(recording, claim);
-    expect(artifact.desiredRecording).toBe(true);
+    expect(artifact.desiredCapture).toBe(true);
 
     const started = await recording.converge(authority, { orgId, callId: call.id });
     expect(started.settled).toBe(true);
@@ -270,7 +270,7 @@ describe.sequential("durable Call recording lifecycle", () => {
     expect(closed[0]!.endedAt).not.toBeNull();
     expect(closed[0]!.durationMs).toBe(5_000);
     expect(provider.stopCalls).toHaveLength(1);
-    expect(await artifactOf(call.id)).toMatchObject({ state: "finalized", desiredRecording: true });
+    expect(await artifactOf(call.id)).toMatchObject({ state: "finalized", desiredCapture: true });
   });
 
   it("adopts the external operation a crashed worker left behind instead of starting a second", async () => {
@@ -321,7 +321,7 @@ describe.sequential("durable Call recording lifecycle", () => {
 
     // The recorder stops, and the acknowledgement is lost.
     provider.crashAfterStop = true;
-    const lost = await recording.convergeOnce(authority, { orgId, callId: call.id, desiredRecording: false });
+    const lost = await recording.convergeOnce(authority, { orgId, callId: call.id, desiredCapture: false });
     expect(lost.action).toBe("deferred");
     const stranded = await segmentsOf(call.id);
     expect(stranded[0]).toMatchObject({ state: "stopping" });
@@ -351,13 +351,13 @@ describe.sequential("durable Call recording lifecycle", () => {
     // own lease token. Identity is checked as well as the token, so it is refused.
     await expect(recording.converge(
       { ...authority, workerId: "worker-race-two", jobId: "job-worker-race-two" },
-      { orgId, callId: call.id, desiredRecording: false },
+      { orgId, callId: call.id, desiredCapture: false },
     )).rejects.toMatchObject({ code: "RUNTIME_EXECUTION_LEASE_STALE" });
 
     // The right identity with the wrong token is refused too.
     await expect(recording.converge(
       { ...authority, leaseToken: "A".repeat(43) },
-      { orgId, callId: call.id, desiredRecording: false },
+      { orgId, callId: call.id, desiredCapture: false },
     )).rejects.toMatchObject({ code: "RUNTIME_EXECUTION_LEASE_STALE" });
 
     // And the reconciler is refused outright while a live worker owns the Call: the worker
@@ -390,7 +390,7 @@ describe.sequential("durable Call recording lifecycle", () => {
       kind: "execution", sessionId: session.id, attempt: first.attempt,
       workerId: "worker-takeover-one", jobId: "job-one", leaseToken: first.leaseToken,
     };
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await new Promise<void>((resolve) => { setTimeout(resolve, 40); });
 
     const second = await executions.claim(session.id, "worker-takeover-two", "job-two");
     const secondAuthority: RecordingAuthority = {
@@ -442,13 +442,13 @@ describe.sequential("durable Call recording lifecycle", () => {
 
     // The live Call is unaffected: the artifact was frozen at admission.
     const after = await recording.converge(authority, { orgId, callId: call.id });
-    expect(after.desiredRecording).toBe(true);
+    expect(after.desiredCapture).toBe(true);
     expect(after.segmentState).toBe("active");
-    expect(await artifactOf(call.id)).toMatchObject({ desiredRecording: true, state: "recording" });
+    expect(await artifactOf(call.id)).toMatchObject({ desiredCapture: true, state: "recording" });
 
     // And the frozen policy cannot be rewritten, even through direct SQL.
     expect(await failureMessage(db.db.update(callArtifacts)
-      .set({ desiredRecording: false })
+      .set({ desiredCapture: false })
       .where(eq(callArtifacts.callId, call.id)))).toMatch(/admitted recording policy .* is immutable/i);
 
     await recording.finalizeCall(authority, { orgId, callId: call.id });

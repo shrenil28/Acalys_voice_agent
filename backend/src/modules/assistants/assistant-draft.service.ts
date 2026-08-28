@@ -1,3 +1,4 @@
+import { liveAdvancedFromSnapshot } from "./assistant-version.schemas.js";
 import { Injectable } from "@nestjs/common";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
@@ -120,7 +121,7 @@ export class AssistantDraftService {
         ? AnalysisConfigSchema.parse({ ...snapshot.analysis, ...split.assistant.analysis })
         : snapshot.analysis;
 
-      let nextAdvanced = snapshot.advanced;
+      let nextAdvanced = liveAdvancedFromSnapshot(snapshot.advanced);
       let replacementSecret: string | undefined;
       if (split.assistant.advanced) {
         const parsed = AdvancedConfigSchema.parse({

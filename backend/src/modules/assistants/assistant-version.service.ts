@@ -31,6 +31,7 @@ import {
   type CreateAssistantVersionInput,
   type PatchAssistantVersionInput,
   type PublishAssistantDraftInput,
+  liveAdvancedFromSnapshot,
 } from "./assistant-version.schemas.js";
 import type { AssistantDraftDiff, AssistantVersionDetail, AssistantVersionDiff, AssistantVersionSummary } from "./assistant-version.types.js";
 import { comparableAssistantSnapshots, diffJson, userVisibleAssistantSnapshot } from "./assistant-version-diff.js";
@@ -655,7 +656,7 @@ export class AssistantVersionService {
           model: snapshot.model,
           voice: snapshot.voice,
           analysis: snapshot.analysis,
-          advanced: snapshot.advanced,
+          advanced: liveAdvancedFromSnapshot(snapshot.advanced),
           runtimeServer: state.runtimeServer,
           runtimeServerCredentialId: state.runtimeServerCredentialId,
         } : {}),
@@ -834,7 +835,7 @@ export class AssistantVersionService {
         model: selectedSnapshot.model,
         voice: selectedSnapshot.voice,
         analysis: selectedSnapshot.analysis,
-        advanced: selectedSnapshot.advanced,
+        advanced: liveAdvancedFromSnapshot(selectedSnapshot.advanced),
         publishedVersionId: versionId,
         publishedAt: now,
         version: version.label,
@@ -951,7 +952,7 @@ export class AssistantVersionService {
           model: snapshot.model,
           voice: snapshot.voice,
           analysis: snapshot.analysis,
-          advanced: snapshot.advanced,
+          advanced: liveAdvancedFromSnapshot(snapshot.advanced),
           revision: nextRevision,
           updatedAt: now,
         }).where(and(
@@ -1023,7 +1024,7 @@ export class AssistantVersionService {
         model: restoredSnapshot.model,
         voice: restoredSnapshot.voice,
         analysis: restoredSnapshot.analysis,
-        advanced: restoredSnapshot.advanced,
+        advanced: liveAdvancedFromSnapshot(restoredSnapshot.advanced),
         runtimeServer: restoredRuntimeServer,
         // A credential revoked since that version was published must not be silently
         // reattached by a restore; the operator reattaches deliberately. Restoring

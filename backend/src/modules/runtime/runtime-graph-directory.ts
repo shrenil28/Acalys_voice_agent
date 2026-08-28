@@ -117,7 +117,12 @@ export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
     // Counted only on a successful entry, so a refused or unresolvable Squad does not consume
     // depth the caller never actually descended.
     if (enteredSquad) this.depth += 1;
-    return { memberName: member.memberName, snapshot: member.snapshot, enteredSquad };
+    return {
+      memberName: member.memberName,
+      snapshot: member.snapshot,
+      assistantVersionId: member.assistantVersionId,
+      enteredSquad,
+    };
   }
 
   private async resolveSquad(squadId: string, entryMemberName: string | null): Promise<ResolvedHandoffTarget | null> {

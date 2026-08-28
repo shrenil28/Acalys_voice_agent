@@ -39,6 +39,14 @@ export type ResolvedHandoffTarget = {
   /** The published version that will run. */
   snapshot: AssistantVersionSnapshot;
   /**
+   * The published version's identity, when there is one.
+   *
+   * Null for a transient member, whose configuration is inline and was never published. Carried
+   * so a captured artifact message can name the exact configuration that produced it -- member
+   * name alone is mutable, and a rename would orphan the provenance.
+   */
+  assistantVersionId?: string | null;
+  /**
    * Whether this handoff moved the call into a different Squad.
    *
    * Tracked because Squad-to-Squad nesting is bounded separately from the handoff count: ten

@@ -89,6 +89,7 @@ function baseAssistant(id: string, name: string, now: string): AcalysAssistant {
       maxDurationSeconds: 600,
       backgroundSound: "off",
       recordingEnabled: true,
+      transcriptPlan: { enabled: true, assistantName: "", userName: "" },
       privacyMode: false,
       serverUrl: "",
       serverUrlSecret: "",

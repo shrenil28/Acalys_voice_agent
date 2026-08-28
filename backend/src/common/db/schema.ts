@@ -31,7 +31,7 @@ export const callStatusEnum = pgEnum("call_status", ["scheduled", "queued", "rin
 export const callDispatchJobStateEnum = pgEnum("call_dispatch_job_state", ["pending", "leased", "dispatched", "retry_wait", "completed", "dead_letter", "cancelled"]);
 export const callDispatchAttemptStateEnum = pgEnum("call_dispatch_attempt_state", ["leased", "dispatched", "retry_wait", "expired", "completed", "dead_letter", "cancelled"]);
 export const runtimeSessionStateEnum = pgEnum("runtime_session_state", ["provisioning", "ready", "active", "failed", "ended"]);
-export const callArtifactKindEnum = pgEnum("call_artifact_kind", ["recording"]);
+export const callArtifactKindEnum = pgEnum("call_artifact_kind", ["recording", "transcript"]);
 export const callArtifactStateEnum = pgEnum("call_artifact_state", ["pending", "recording", "finalizing", "finalized", "failed"]);
 export const callRecordingSegmentStateEnum = pgEnum("call_recording_segment_state", [
   "planned", "starting", "active", "stopping", "finalized", "failed", "abandoned", "cancelled",
@@ -242,11 +242,18 @@ export type AnalysisConfig = {
   successEvaluationRubric: "NumericScore" | "Checklist" | "Descriptive";
 };
 
+export type TranscriptPlanStored = {
+  enabled: boolean;
+  assistantName: string;
+  userName: string;
+};
+
 export type AdvancedConfigStored = {
   silenceTimeoutSeconds: number;
   maxDurationSeconds: number;
   backgroundSound: "off" | "office" | "cafe" | "rain";
   recordingEnabled: boolean;
+  transcriptPlan: TranscriptPlanStored;
   privacyMode: boolean;
 };
 
@@ -1046,9 +1053,12 @@ export const runtimeSessions = pgTable(
 /**
  * Durable per-Call artifact truth.
  *
- * `desiredRecording` is derived ONCE from the admitted (frozen) Assistant policy and is then
- * immutable: editing the Assistant mid-Call cannot retroactively change whether this Call was
- * being recorded. The database refuses to rewrite it.
+ * `desiredCapture` is derived ONCE from the admitted (frozen) Assistant policy and is then
+ * immutable: editing the Assistant mid-Call cannot retroactively change what this Call was
+ * admitted to produce. The database refuses to rewrite it.
+ *
+ * One row per kind per Call. The column is named for the artifact's intent rather than for
+ * recording specifically, because transcript is the second kind and logging will be the third.
  */
 export const callArtifacts = pgTable(
   "call_artifacts",
@@ -1060,7 +1070,7 @@ export const callArtifacts = pgTable(
     kind: callArtifactKindEnum("kind").notNull(),
     state: callArtifactStateEnum("state").notNull().default("pending"),
     /** The DESIRED side of the desired/observed/durable invariant. Frozen at admission. */
-    desiredRecording: boolean("desired_recording").notNull(),
+    desiredCapture: boolean("desired_capture").notNull(),
     /** Frozen evidence of the policy this was derived from. Read by humans, never by decisions. */
     admittedPlan: jsonb("admitted_plan").$type<Record<string, unknown>>().notNull().default({}),
     /** Logical profile name only -- never a bucket, endpoint, key or credential. */
@@ -1129,6 +1139,58 @@ export const callRecordingSegments = pgTable(
     /** The one-active-segment invariant; the partial index itself lives in migration 0040. */
     uniqueIndex("call_recording_segments_single_open_uidx").on(table.artifactId)
       .where(sql`${table.state} IN ('planned', 'starting', 'active', 'stopping')`),
+  ],
+);
+
+/**
+ * The durable, append-only conversation substrate.
+ *
+ * ONE source of truth. `transcript`, `messages` and OpenAI-formatted views are renderings over
+ * these rows -- never three independently stored copies that can drift apart.
+ *
+ * Only messages whose effective artifact policy permitted capture are here. That is the whole
+ * point: a Squad member configured for privacy is still fully reasoned about by the runtime and
+ * still leaves nothing durable behind.
+ */
+export const callArtifactMessages = pgTable(
+  "call_artifact_messages",
+  {
+    /** Derived from (org, call, attempt, ordinal) BEFORE the write, so a retry cannot duplicate. */
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    artifactId: text("artifact_id").notNull(),
+    /** A re-claimed execution restarts the conversation, so its messages are new, not duplicates. */
+    executionAttempt: integer("execution_attempt").notNull(),
+    /**
+     * The commit ordinal within the attempt. Every committed runtime message takes the next
+     * one whether or not policy permitted capturing it, so a gap here honestly marks where a
+     * member with capture disabled was speaking.
+     */
+    sequence: integer("sequence").notNull(),
+    role: text("role").$type<"user" | "assistant" | "tool" | "system">().notNull(),
+    content: text("content").notNull(),
+    toolCalls: jsonb("tool_calls").$type<Array<Record<string, unknown>> | null>(),
+    toolCallId: text("tool_call_id"),
+    isError: boolean("is_error").notNull().default(false),
+    /** Capture-time provenance: which member said it, under which frozen version. */
+    memberName: text("member_name"),
+    assistantVersionId: text("assistant_version_id"),
+    /**
+     * Resolved at capture and stored, while `role` keeps the semantic identity. Renaming an
+     * Assistant later must not retroactively relabel what was already said.
+     */
+    speakerLabel: text("speaker_label"),
+    /** Milliseconds from the authoritative session start. One monotonic timeline per Call. */
+    msFromStart: bigint("ms_from_start", { mode: "number" }).notNull(),
+    durationMs: bigint("duration_ms", { mode: "number" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    /** Exact-once by logical identity, never by content: "Okay." may legitimately be said twice. */
+    unique("call_artifact_messages_logical_uidx").on(table.callId, table.executionAttempt, table.sequence),
+    index("call_artifact_messages_ordered_idx").on(table.orgId, table.callId, table.executionAttempt, table.sequence),
+    index("call_artifact_messages_artifact_idx").on(table.artifactId, table.sequence),
   ],
 );
 

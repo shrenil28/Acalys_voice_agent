@@ -5,13 +5,15 @@ import type {
 } from "./runtime-adapters.js";
 import { buildRuntimeToolSet, MAX_EFFECTIVE_RUNTIME_TOOLS, type RuntimeToolSet } from "./runtime-tools.js";
 import { planHandoff, type HandoffState } from "./runtime-handoff.js";
-import type { SquadRuntimeDirectory } from "./runtime-squad-directory.js";
+import type { ResolvedHandoffTarget, SquadRuntimeDirectory } from "./runtime-squad-directory.js";
 import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
 import {
   mergeExtracted, readExtractionPlan, transcriptSnapshot, validateExtraction,
   type StructuredVariableExtractor,
 } from "./runtime-variable-extraction.js";
 import { renderTemplate } from "./runtime-template.js";
+import type { RuntimeMessageSink } from "./transcript/runtime-message-sink.js";
+import { deriveEffectiveTranscriptPlan, type EffectiveTranscriptPlan } from "./transcript/transcript-plan.js";
 
 export type AdmittedAssistantRuntime = {
   /** Carried so the worker can resolve org-scoped Tools without a second lookup. */
@@ -150,6 +152,30 @@ export class RuntimeSession {
   /** Variables the call has accumulated, carried across handoffs by the context plan. */
   private variables: Record<string, unknown> = {};
   private handoffState: HandoffState = { handoffsSoFar: 0, squadDepth: 0, handoverIndex: 0 };
+  /**
+   * The published version behind the member currently holding the call.
+   *
+   * Null once a transient member takes over: its configuration is inline and was never
+   * published, so there is no version to name.
+   */
+  private activeAssistantVersionId: string | null;
+  /** The effective transcript policy of the member currently holding the call. */
+  private activeTranscriptPlan: EffectiveTranscriptPlan;
+  /**
+   * Commit order for this execution attempt.
+   *
+   * Advanced for EVERY committed message, including ones policy forbids capturing, so a
+   * captured message's logical identity does not depend on what was said -- and not retained --
+   * before it.
+   */
+  private commitOrdinal = 0;
+  /**
+   * Monotonic session origin.
+   *
+   * `process.hrtime.bigint()` rather than a wall clock: an NTP correction mid-call must not be
+   * able to give one message a smaller offset than a message that came before it.
+   */
+  private originNs: bigint | null = null;
 
   constructor(
     private readonly admission: AdmittedAssistantRuntime,
@@ -163,6 +189,13 @@ export class RuntimeSession {
     private readonly squad?: SquadRuntimeDirectory,
     /** Absent when no handoff in this Squad asks for extraction. */
     private readonly extractor?: StructuredVariableExtractor,
+    /**
+     * Where committed messages go, when anything is retaining them.
+     *
+     * Optional on purpose: a session with no sink is a fully working session that simply keeps
+     * nothing, which is exactly what the unit tests and a storage-less deployment need.
+     */
+    private readonly messageSink?: RuntimeMessageSink,
   ) {
     this.endPromise = new Promise((resolve) => { this.resolveEnd = resolve; });
     // Built once from the admitted version, so the advertised set cannot drift mid-call.
@@ -171,6 +204,13 @@ export class RuntimeSession {
     // and never looks one up.
     this.activeMemberName = squad?.entryMemberName() ?? "";
     this.tools = tools ?? buildRuntimeToolSet(admission.snapshot);
+    this.activeAssistantVersionId = admission.assistantVersionId;
+    // Derived from the ADMITTED snapshot. An edit published mid-call cannot reach it, which is
+    // what makes "the policy this Call was admitted with" true rather than aspirational.
+    this.activeTranscriptPlan = deriveEffectiveTranscriptPlan({
+      assistantVersionId: admission.assistantVersionId,
+      snapshot: admission.snapshot,
+    });
   }
 
   history(): readonly RuntimeConversationMessage[] {
@@ -216,6 +256,9 @@ export class RuntimeSession {
     this.transcriber!.onError((error) => this.handleAdapterFailure(error));
     this.armMaxDuration();
     this.armSilenceTimeout();
+    // The Call's one authoritative timeline starts here, before the first word can be spoken,
+    // so every message offset is measured against the same origin.
+    this.originNs ??= process.hrtime.bigint();
 
     try {
       if (snapshot.model.firstMessageMode === "assistant-speaks-first" && snapshot.model.firstMessage.trim()) {
@@ -262,6 +305,52 @@ export class RuntimeSession {
     }
   }
 
+  /**
+   * THE commit boundary.
+   *
+   * Every conversational message the runtime accepts as authoritative passes through here, and
+   * nothing else appends to `messages`. One boundary rather than six scattered pushes is what
+   * keeps the durable artifact and the model's own view of the conversation from drifting: the
+   * producer sees exactly what history sees, at the moment history sees it.
+   *
+   * `artifactRole` overrides the runtime role for capture only. A handoff completion hint is
+   * fed to the model as a user turn so the destination acts on it, but nobody said it, and
+   * putting it in the caller's mouth in every rendering built over these rows would be a lie.
+   */
+  private async commitMessage(
+    message: RuntimeConversationMessage,
+    options: { artifactRole?: "user" | "assistant" | "tool" | "system"; durationMs?: number } = {},
+  ): Promise<void> {
+    this.messages.push(message);
+    if (!this.messageSink) return;
+    this.commitOrdinal += 1;
+    try {
+      await this.messageSink.capture({
+        ordinal: this.commitOrdinal,
+        role: options.artifactRole ?? message.role,
+        content: message.content,
+        ...(message.toolCalls ? { toolCalls: message.toolCalls } : {}),
+        ...(message.toolCallId ? { toolCallId: message.toolCallId } : {}),
+        ...(message.isError ? { isError: message.isError } : {}),
+        memberName: this.activeMemberName || null,
+        assistantVersionId: this.activeAssistantVersionId,
+        // Read at commit time, so a handoff that happens later cannot retroactively change
+        // whether this message was permitted -- in either direction.
+        plan: this.activeTranscriptPlan,
+        msFromStart: this.elapsedMs(),
+      });
+    } catch {
+      // A sink is not allowed to end a conversation. The contract says it absorbs its own
+      // failures; this is the belt for a sink that breaks it.
+    }
+  }
+
+  /** Milliseconds since the session began, on a clock that cannot run backwards. */
+  private elapsedMs(): number {
+    if (this.originNs === null) return 0;
+    return Number((process.hrtime.bigint() - this.originNs) / 1_000_000n);
+  }
+
   private async acceptTranscript(transcript: RuntimeTranscript): Promise<void> {
     if (this.state !== "running" || !transcript.text.trim()) return;
     // Any transcript with words in it means the caller is speaking, so it holds the silence
@@ -275,7 +364,7 @@ export class RuntimeSession {
     const text = transcript.text.trim();
     const work = this.inputTail.then(async () => {
       if (this.state !== "running") return;
-      this.messages.push({ role: "user", content: text });
+      await this.commitMessage({ role: "user", content: text });
       await this.generateAndSpeak();
     });
     this.inputTail = work.catch(async (error) => {
@@ -351,7 +440,7 @@ export class RuntimeSession {
 
       // Recorded before the tools run, so a failure part-way through still leaves the model
       // able to see what it had asked for.
-      this.messages.push({ role: "assistant", content: text, toolCalls: response.toolCalls });
+      await this.commitMessage({ role: "assistant", content: text, toolCalls: response.toolCalls });
 
       let endsCall = false;
       for (const call of response.toolCalls) {
@@ -361,7 +450,7 @@ export class RuntimeSession {
         if (handoff) {
           const result = await this.performHandoff(handoff, call.arguments, controller);
           if (result === "aborted") return;
-          this.messages.push({
+          await this.commitMessage({
             role: "tool",
             toolCallId: call.callId,
             content: result.output,
@@ -372,7 +461,7 @@ export class RuntimeSession {
         }
         const outcome = await effective.tools.execute(call);
         if (controller.signal.aborted || this.state !== "running") return;
-        this.messages.push({
+        await this.commitMessage({
           role: "tool",
           toolCallId: call.callId,
           content: outcome.output,
@@ -494,8 +583,13 @@ export class RuntimeSession {
 
     if (outcome.completeMessage && !controller.signal.aborted && this.state === "running") {
       if (outcome.completeMessage.asSystemHint) {
-        // A system hint is for the model to act on, not for the caller to hear.
-        this.messages.push({ role: "user", content: outcome.completeMessage.text });
+        // A system hint is for the model to act on, not for the caller to hear. It enters
+        // history as a user turn because that is what makes the destination act on it, and is
+        // captured as `system` because no participant said it.
+        await this.commitMessage(
+          { role: "user", content: outcome.completeMessage.text },
+          { artifactRole: "system" },
+        );
       } else {
         await this.respond(outcome.completeMessage.text, false, controller);
       }
@@ -553,7 +647,7 @@ export class RuntimeSession {
    * SPOKEN afterwards.
    */
   private async applyTransfer(
-    resolved: { memberName: string; snapshot: AssistantVersionSnapshot; enteredSquad: boolean },
+    resolved: ResolvedHandoffTarget,
     context: { messages: RuntimeConversationMessage[]; variables: Record<string, unknown> },
   ): Promise<void> {
     const previous = this.active;
@@ -563,6 +657,16 @@ export class RuntimeSession {
     // leaking into the arriving member's request.
     this.tools = buildRuntimeToolSet(resolved.snapshot);
     this.activeMemberName = resolved.memberName;
+    // Provenance and policy move with the member, from ITS frozen snapshot. This is what makes
+    // a Squad able to run one member with capture on and the next with it off, and what makes
+    // Round 4E's A -> B -> C transitions a matter of configuration rather than new code.
+    this.activeAssistantVersionId = resolved.assistantVersionId ?? null;
+    this.activeTranscriptPlan = deriveEffectiveTranscriptPlan({
+      assistantVersionId: resolved.assistantVersionId ?? this.admission.assistantVersionId,
+      snapshot: resolved.snapshot,
+    });
+    // Replaced wholesale, and deliberately NOT re-committed: these are the same messages
+    // re-scoped for the arriving member, not new things anybody said.
     this.messages.length = 0;
     this.messages.push(...context.messages);
     this.variables = context.variables;
@@ -631,7 +735,7 @@ export class RuntimeSession {
         throw new Error("Voice adapter completed without emitting audio.");
       }
       if (!controller.signal.aborted && this.state === "running" && record) {
-        this.messages.push({ role: "assistant", content: normalized });
+        await this.commitMessage({ role: "assistant", content: normalized });
       }
     } catch (error) {
       // Some SDKs reject with provider-specific errors instead of AbortError after cancellation.

@@ -161,6 +161,13 @@ transitions.
 
 ---
 
+## Changed after acceptance
+
+Round 4B renamed `call_artifacts.desired_recording` to `desired_capture` (migration `0041`).
+The column always meant "what the admitted policy asked this artifact to do", and transcript is
+the second kind of artifact to need it. Nothing else about 4A.1 changed, and the full recording
+suite was re-run unchanged.
+
 ## Next
 
 **4A.2** — a production `RecordingStorage` and the `LiveKitRecordingOutputResolver` that turns a

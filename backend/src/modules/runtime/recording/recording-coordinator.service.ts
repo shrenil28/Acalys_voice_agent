@@ -67,7 +67,7 @@ export type RecordingConvergenceAction =
 
 export type RecordingConvergenceResult = {
   readonly artifactId: string;
-  readonly desiredRecording: boolean;
+  readonly desiredCapture: boolean;
   readonly artifactState: CallArtifactState;
   readonly segmentState: RecordingSegmentState | null;
   /** What this pass actually did. `none` means the three states already agreed. */
@@ -139,14 +139,14 @@ export class RecordingCoordinatorService {
     orgId: string;
     callId: string;
     plan: EffectiveRecordingPlan;
-  }): Promise<{ artifactId: string; desiredRecording: boolean; created: boolean }> {
+  }): Promise<{ artifactId: string; desiredCapture: boolean; created: boolean }> {
     const artifactId = deriveCallArtifactId({ orgId: input.orgId, callId: input.callId, kind: "recording" });
     const inserted = await this.database.db.insert(callArtifacts).values({
       id: artifactId,
       orgId: input.orgId,
       callId: input.callId,
       kind: "recording",
-      desiredRecording: input.plan.recordingEnabled,
+      desiredCapture: input.plan.recordingEnabled,
       admittedPlan: {
         recordingEnabled: input.plan.recordingEnabled,
         format: input.plan.format,
@@ -158,12 +158,12 @@ export class RecordingCoordinatorService {
     }).onConflictDoNothing({ target: callArtifacts.id }).returning({ id: callArtifacts.id });
 
     if (inserted.length > 0) {
-      return { artifactId, desiredRecording: input.plan.recordingEnabled, created: true };
+      return { artifactId, desiredCapture: input.plan.recordingEnabled, created: true };
     }
     const [existing] = await this.database.db.select().from(callArtifacts)
       .where(and(eq(callArtifacts.orgId, input.orgId), eq(callArtifacts.id, artifactId))).limit(1);
     if (!existing) throw Errors.conflict("CALL_ARTIFACT_CONFLICT", "The Call artifact could not be established.");
-    return { artifactId, desiredRecording: existing.desiredRecording, created: false };
+    return { artifactId, desiredCapture: existing.desiredCapture, created: false };
   }
 
   /**
@@ -175,7 +175,7 @@ export class RecordingCoordinatorService {
    */
   async convergeOnce(
     authority: RecordingAuthority,
-    input: { orgId: string; callId: string; desiredRecording?: boolean },
+    input: { orgId: string; callId: string; desiredCapture?: boolean },
   ): Promise<RecordingConvergenceResult> {
     const plan = await this.planAction(authority, input);
     if (plan.kind === "resolved") return plan.result;
@@ -191,7 +191,7 @@ export class RecordingCoordinatorService {
    */
   async converge(
     authority: RecordingAuthority,
-    input: { orgId: string; callId: string; desiredRecording?: boolean; maxPasses?: number },
+    input: { orgId: string; callId: string; desiredCapture?: boolean; maxPasses?: number },
   ): Promise<RecordingConvergenceResult> {
     const maxPasses = Math.max(1, Math.min(16, input.maxPasses ?? 6));
     let last: RecordingConvergenceResult | null = null;
@@ -213,7 +213,7 @@ export class RecordingCoordinatorService {
     authority: RecordingAuthority,
     input: { orgId: string; callId: string; maxPasses?: number },
   ): Promise<RecordingConvergenceResult> {
-    const converged = await this.converge(authority, { ...input, desiredRecording: false });
+    const converged = await this.converge(authority, { ...input, desiredCapture: false });
     if (!converged.settled) return converged;
     return this.closeArtifact(authority, input);
   }
@@ -240,7 +240,7 @@ export class RecordingCoordinatorService {
 
   private async planAction(
     authority: RecordingAuthority,
-    input: { orgId: string; callId: string; desiredRecording?: boolean },
+    input: { orgId: string; callId: string; desiredCapture?: boolean },
   ): Promise<PlannedAction> {
     return this.database.db.transaction(async (tx) => {
       await lockTextKeys(tx, [callRecordingConvergenceKey(input.orgId, input.callId)]);
@@ -253,7 +253,7 @@ export class RecordingCoordinatorService {
        * be NARROWED at runtime: ending a Call can stop recording, but nothing at runtime can
        * start recording a Call that was admitted with recording off.
        */
-      const desired = artifact.desiredRecording && (input.desiredRecording ?? true);
+      const desired = artifact.desiredCapture && (input.desiredCapture ?? true);
       const openSegment = await this.findOpenSegment(tx, artifact);
 
       if (!openSegment) {
@@ -720,7 +720,7 @@ export class RecordingCoordinatorService {
       // be recorded would hide the failure behind a success.
       const usable = segments.some((row) => row.state === "finalized");
       const attempted = segments.some((row) => row.state !== "cancelled");
-      const failed = artifact.desiredRecording && attempted && !usable;
+      const failed = artifact.desiredCapture && attempted && !usable;
 
       if (artifact.state !== "finalizing") {
         await tx.update(callArtifacts).set({ state: "finalizing", updatedAt: now })
@@ -889,7 +889,7 @@ export class RecordingCoordinatorService {
       kind: "resolved",
       result: {
         artifactId: artifact.id,
-        desiredRecording: artifact.desiredRecording,
+        desiredCapture: artifact.desiredCapture,
         artifactState: artifact.state as CallArtifactState,
         segmentState: (segment?.state as RecordingSegmentState | undefined) ?? null,
         action,
@@ -917,7 +917,7 @@ export class RecordingCoordinatorService {
     const settled = desired ? open?.state === "active" : open === null;
     return {
       artifactId: current.id,
-      desiredRecording: desired,
+      desiredCapture: desired,
       artifactState: current.state as CallArtifactState,
       segmentState: (open?.state as RecordingSegmentState | undefined) ?? null,
       action,

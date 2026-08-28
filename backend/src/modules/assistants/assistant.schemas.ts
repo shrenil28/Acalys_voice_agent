@@ -50,11 +50,30 @@ export const AnalysisConfigSchema = z.object({
   successEvaluationRubric: z.enum(["NumericScore", "Checklist", "Descriptive"]),
 }).strict();
 
+/**
+ * Per-Assistant transcript capture.
+ *
+ * `enabled: false` is a privacy control, not a formatting one: it stops committed conversation
+ * content reaching any durable artifact for as long as this Assistant is the active member.
+ * The runtime still reasons over the full conversation -- model execution, handoff logic and
+ * variable extraction are unaffected -- which is what makes a Squad able to take a payment
+ * through one member without that member's turns being retained.
+ *
+ * The speaker names are display labels captured at the moment a message is stored, so renaming
+ * an Assistant later cannot relabel history.
+ */
+export const TranscriptPlanSchema = z.object({
+  enabled: z.boolean(),
+  assistantName: z.string().trim().max(256),
+  userName: z.string().trim().max(256),
+}).strict();
+
 export const AdvancedConfigSchema = z.object({
   silenceTimeoutSeconds: z.number().int().min(1).max(3_600),
   maxDurationSeconds: z.number().int().min(1).max(86_400),
   backgroundSound: z.enum(["off", "office", "cafe", "rain"]),
   recordingEnabled: z.boolean(),
+  transcriptPlan: TranscriptPlanSchema,
   privacyMode: z.boolean(),
   serverUrlSecret: z.string().max(8_192),
 }).strict();

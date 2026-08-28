@@ -39,6 +39,7 @@ export const DEFAULT_ADVANCED: AdvancedConfigStored = {
   maxDurationSeconds: 600,
   backgroundSound: "off",
   recordingEnabled: true,
+  transcriptPlan: { enabled: true, assistantName: "", userName: "" },
   privacyMode: false,
 };
 

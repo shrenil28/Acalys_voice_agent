@@ -1043,7 +1043,17 @@ export function AssistantAdvancedTab({ assistantId, advanced, onUpdateAdvanced }
   const audioRecording = advanced.recordingEnabled;
   const setAudioRecording = (value: boolean) => onUpdateAdvanced({ recordingEnabled: value });
   const [logging, setLogging] = useState(true);
-  const [transcript, setTranscript] = useState(true);
+  // Backed by the Assistant's persisted transcript plan, not local state: this toggle is a
+  // privacy control that the runtime honours per Squad member.
+  const transcript = advanced.transcriptPlan?.enabled ?? true;
+  const setTranscript = (value: boolean) =>
+    onUpdateAdvanced({
+      transcriptPlan: {
+        enabled: value,
+        assistantName: advanced.transcriptPlan?.assistantName ?? "",
+        userName: advanced.transcriptPlan?.userName ?? "",
+      },
+    });
   const [recordingFormat, setRecordingFormat] = useState("WAV");
   const [videoRecording, setVideoRecording] = useState(false);
 

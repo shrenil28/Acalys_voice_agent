@@ -18,6 +18,7 @@ import { RecordingCoordinatorService } from "./recording/recording-coordinator.s
 import { RecordingReconciliationService } from "./recording/recording-reconciliation.service.js";
 import { RUNTIME_RECORDING_PROVIDER, UnavailableRecordingProvider } from "./recording/recording-provider.js";
 import { RECORDING_STORAGE, UnavailableRecordingStorage } from "./recording/recording-storage.js";
+import { TranscriptCaptureService } from "./transcript/transcript-capture.service.js";
 
 @Module({
   imports: [SquadModule, AssistantModule, DurableJobModule],
@@ -52,6 +53,7 @@ import { RECORDING_STORAGE, UnavailableRecordingStorage } from "./recording/reco
     },
     RecordingCoordinatorService,
     RecordingReconciliationService,
+    TranscriptCaptureService,
     WebRuntimeAdmissionService,
     RuntimeProvisioningService,
     RuntimeExecutionService,
@@ -72,6 +74,7 @@ import { RECORDING_STORAGE, UnavailableRecordingStorage } from "./recording/reco
     RUNTIME_RECORDING_PROVIDER,
     RecordingCoordinatorService,
     RecordingReconciliationService,
+    TranscriptCaptureService,
     WebRuntimeAdmissionService,
     RuntimeProvisioningService,
     RuntimeExecutionService,

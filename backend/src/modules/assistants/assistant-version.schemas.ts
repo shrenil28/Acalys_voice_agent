@@ -2,6 +2,7 @@ import { z } from "zod";
 import { RuntimeServerSnapshotSchema } from "./runtime-server.schemas.js";
 import {
   AdvancedConfigSchema,
+  TranscriptPlanSchema,
   AnalysisConfigSchema,
   FileBindingSchema,
   ModelConfigSchema,
@@ -37,8 +38,19 @@ const AssistantVersionSnapshotBaseSchema = z.object({
    * unreadable, undiffable and unrestorable. It is accepted and ignored: the current
    * destination is read from `runtimeServer`, and the legacy value is upcast on read.
    */
-  advanced: AdvancedConfigSchema.omit({ serverUrlSecret: true })
-    .extend({ serverUrl: z.string().max(2_048).optional() }),
+  advanced: AdvancedConfigSchema.omit({ serverUrlSecret: true, transcriptPlan: true })
+    .extend({
+      serverUrl: z.string().max(2_048).optional(),
+      /**
+       * OPTIONAL, and deliberately without a Zod default.
+       *
+       * A snapshot's content hash covers exactly the JSON that was published. A default here
+       * would inject this key while parsing, change the canonical form, and fail the integrity
+       * check on every version published before transcript plans existed. Absent is upcast on
+       * read instead -- to enabled, because that is what those Calls actually ran under.
+       */
+      transcriptPlan: TranscriptPlanSchema.optional(),
+    }),
   /**
    * The Runtime Server configuration frozen at publish, plus the credential IDENTITY that
    * was attached. The credential's secret is never copied here: the runtime resolves it
@@ -106,3 +118,25 @@ export type AssistantVersionSnapshot = z.infer<typeof AssistantVersionSnapshotSc
 export type CreateAssistantVersionInput = z.infer<typeof CreateAssistantVersionSchema>;
 export type PatchAssistantVersionInput = z.infer<typeof PatchAssistantVersionSchema>;
 export type PublishAssistantDraftInput = z.infer<typeof PublishAssistantDraftSchema>;
+
+/**
+ * Upcast an immutable snapshot's advanced configuration into a LIVE one.
+ *
+ * A snapshot published before transcript plans existed carries no `transcriptPlan`, and it
+ * never will: its content hash covers exactly the JSON that was published, so rewriting it
+ * would break its integrity check. Live configuration, by contrast, must always carry a
+ * concrete plan for the editor to render and for publishing to freeze.
+ *
+ * So the gap is closed HERE, at the one boundary where snapshot content becomes live
+ * configuration -- restore, draft-from-version, and publish materialisation. It upcasts to
+ * enabled because that is what those versions actually ran under: transcript capture could not
+ * be disabled when they were published.
+ */
+export function liveAdvancedFromSnapshot(
+  advanced: AssistantVersionSnapshot["advanced"],
+): AssistantVersionSnapshot["advanced"] & { transcriptPlan: { enabled: boolean; assistantName: string; userName: string } } {
+  return {
+    ...advanced,
+    transcriptPlan: advanced.transcriptPlan ?? { enabled: true, assistantName: "", userName: "" },
+  };
+}

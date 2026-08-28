@@ -52,11 +52,26 @@ export type AnalysisConfig = {
   successEvaluationRubric: "NumericScore" | "Checklist" | "Descriptive";
 };
 
+/**
+ * Per-Assistant transcript capture.
+ *
+ * `enabled: false` is a privacy control: nothing this Assistant says or hears reaches a
+ * durable transcript for as long as it is the active member of a Squad. The conversation is
+ * still fully available to the model, so disabling it changes what is retained, never what
+ * the Assistant can do.
+ */
+export type TranscriptPlan = {
+  enabled: boolean;
+  assistantName: string;
+  userName: string;
+};
+
 export type AdvancedConfig = {
   silenceTimeoutSeconds: number;
   maxDurationSeconds: number;
   backgroundSound: "off" | "office" | "cafe" | "rain";
   recordingEnabled: boolean;
+  transcriptPlan: TranscriptPlan;
   privacyMode: boolean;
   serverUrl: string;
   serverUrlSecret: string;

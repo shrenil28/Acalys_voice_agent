@@ -13,6 +13,8 @@ import { RuntimeExecutionService } from "../modules/runtime/runtime-execution.se
 import { RecordingCoordinatorService, type RecordingAuthority } from "../modules/runtime/recording/recording-coordinator.service.js";
 import { RecordingReconciliationService } from "../modules/runtime/recording/recording-reconciliation.service.js";
 import { deriveEffectiveRecordingPlan } from "../modules/runtime/recording/recording-plan.js";
+import { TranscriptCaptureService } from "../modules/runtime/transcript/transcript-capture.service.js";
+import { deriveEffectiveTranscriptPlan } from "../modules/runtime/transcript/transcript-plan.js";
 import { RuntimeToolResolutionService } from "../modules/runtime/runtime-tool-resolution.service.js";
 import { PinnedHttpToolClient } from "../modules/runtime/runtime-http-tool-client.js";
 import { buildRuntimeToolSet, runtimeToolSetIssues } from "../modules/runtime/runtime-tools.js";
@@ -126,6 +128,28 @@ async function execute(ctx: JobContext): Promise<void> {
         .arm(claim.admission.orgId, claim.admission.callId);
     }
 
+    /**
+     * The durable transcript artifact, established from the same ADMITTED snapshot.
+     *
+     * The sink is bound to THIS execution attempt: a re-claimed execution restarts the
+     * conversation, and its messages are new rather than replays of the previous attempt's.
+     */
+    const transcripts = application.get(TranscriptCaptureService);
+    const transcriptArtifact = await transcripts.ensureArtifact({
+      orgId: claim.admission.orgId,
+      callId: claim.admission.callId,
+      plan: deriveEffectiveTranscriptPlan({
+        assistantVersionId: claim.admission.assistantVersionId,
+        snapshot: claim.admission.snapshot,
+      }),
+    });
+    const messageSink = transcripts.createSink({
+      orgId: claim.admission.orgId,
+      callId: claim.admission.callId,
+      artifactId: transcriptArtifact.artifactId,
+      executionAttempt: claim.attempt,
+    });
+
     // Resolve again immediately before execution and before joining the room. Provisioning
     // already checked this contract, but a credential can be rotated/deleted or an encrypted
     // row can be damaged between dispatch and worker claim. A caller must not join a runtime
@@ -173,7 +197,7 @@ async function execute(ctx: JobContext): Promise<void> {
         openaiApiKey: config.OPENAI_API_KEY,
         managedVoiceModel: config.ACALYS_MANAGED_VOICE_MODEL,
       }),
-    }, toolSet, directory);
+    }, toolSet, directory, undefined, messageSink);
     await runtime.start();
     /**
      * Converge recording once the media session is live.
@@ -183,7 +207,7 @@ async function execute(ctx: JobContext): Promise<void> {
      * artifact reports it, which is the honest outcome for a Call that happened but was not
      * recorded.
      */
-    if (artifact.desiredRecording) {
+    if (artifact.desiredCapture) {
       await recording.converge(recordingAuthority, {
         orgId: claim.admission.orgId,
         callId: claim.admission.callId,
@@ -202,6 +226,12 @@ async function execute(ctx: JobContext): Promise<void> {
      * the Call itself stuck.
      */
     await recording.finalizeCall(recordingAuthority, {
+      orgId: claim.admission.orgId,
+      callId: claim.admission.callId,
+    }).catch(() => undefined);
+    // Closes the transcript artifact. Every message it holds was already durable when it was
+    // captured, so this records completeness rather than flushing anything.
+    await application.get(TranscriptCaptureService).finalize({
       orgId: claim.admission.orgId,
       callId: claim.admission.callId,
     }).catch(() => undefined);
