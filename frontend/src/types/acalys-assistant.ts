@@ -72,6 +72,13 @@ export type AdvancedConfig = {
   backgroundSound: "off" | "office" | "cafe" | "rain";
   recordingEnabled: boolean;
   transcriptPlan: TranscriptPlan;
+  /**
+   * Detailed customer Call logging.
+   *
+   * Disabling it stops this Assistant's portion of the customer-visible Call timeline. It does
+   * not reduce Acalys' own operational monitoring.
+   */
+  loggingEnabled: boolean;
   privacyMode: boolean;
   serverUrl: string;
   serverUrlSecret: string;

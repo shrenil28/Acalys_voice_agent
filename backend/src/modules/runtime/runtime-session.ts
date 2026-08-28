@@ -14,6 +14,9 @@ import {
 import { renderTemplate } from "./runtime-template.js";
 import type { RuntimeMessageSink } from "./transcript/runtime-message-sink.js";
 import { deriveEffectiveTranscriptPlan, type EffectiveTranscriptPlan } from "./transcript/transcript-plan.js";
+import { deriveEffectiveLoggingPlan, type EffectiveLoggingPlan } from "./logging/log-plan.js";
+import { normalizeLogErrorCode, type CallArtifactLogEventType, type CallArtifactLogOutcome } from "./logging/call-artifact-log-events.js";
+import { NOOP_CALL_ARTIFACT_LOGGER, type CallArtifactLogger } from "./logging/call-artifact-logger.js";
 
 export type AdmittedAssistantRuntime = {
   /** Carried so the worker can resolve org-scoped Tools without a second lookup. */
@@ -53,6 +56,26 @@ export type RuntimeSessionEnd = {
 
 type SessionState = "new" | "starting" | "running" | "stopping" | "stopped";
 const MAX_MODEL_RESPONSE_CHARACTERS = 250_000;
+
+/**
+ * Reduce a runtime identifier to something safe to use as a logical event key.
+ *
+ * A model-supplied tool-call id is a foreign string that reaches a database CHECK constraint.
+ * Normalizing it here means a strange one produces an ugly key rather than a rejected event or
+ * an injected value.
+ */
+function sanitizeLogicalKeyPart(value: string): string {
+  const cleaned = value.toLowerCase().replace(/[^a-z0-9._-]+/g, "_").slice(0, 64);
+  return cleaned || "unknown";
+}
+
+/** One log event type per artifact-facing conversation role. */
+const CONVERSATION_LOG_EVENTS: Readonly<Record<"user" | "assistant" | "tool" | "system", CallArtifactLogEventType>> = {
+  user: "conversation.user.committed",
+  assistant: "conversation.assistant.committed",
+  tool: "conversation.tool_result.committed",
+  system: "conversation.system.committed",
+};
 /**
  * How many model round trips one caller turn may take.
  *
@@ -162,6 +185,17 @@ export class RuntimeSession {
   /** The effective transcript policy of the member currently holding the call. */
   private activeTranscriptPlan: EffectiveTranscriptPlan;
   /**
+   * The effective CUSTOMER logging policy of the member currently holding the call.
+   *
+   * Entirely independent of the transcript policy. An Assistant may keep its words private
+   * while still contributing timing and failure events, or the reverse.
+   */
+  private activeLoggingPlan: EffectiveLoggingPlan;
+  /** Turn counter, so a model request has a stable logical identity across retries. */
+  private turnOrdinal = 0;
+  /** Response counter, giving each spoken utterance a stable logical identity. */
+  private responseOrdinal = 0;
+  /**
    * Commit order for this execution attempt.
    *
    * Advanced for EVERY committed message, including ones policy forbids capturing, so a
@@ -196,6 +230,13 @@ export class RuntimeSession {
      * nothing, which is exactly what the unit tests and a storage-less deployment need.
      */
     private readonly messageSink?: RuntimeMessageSink,
+    /**
+     * The customer Call log boundary.
+     *
+     * Deliberately NOT Acalys' operational telemetry. A session given the no-op logger still
+     * reports crashes, lease losses and failures through the platform's own channels.
+     */
+    private readonly artifactLog: CallArtifactLogger = NOOP_CALL_ARTIFACT_LOGGER,
   ) {
     this.endPromise = new Promise((resolve) => { this.resolveEnd = resolve; });
     // Built once from the admitted version, so the advertised set cannot drift mid-call.
@@ -211,6 +252,15 @@ export class RuntimeSession {
       assistantVersionId: admission.assistantVersionId,
       snapshot: admission.snapshot,
     });
+    this.activeLoggingPlan = deriveEffectiveLoggingPlan({
+      assistantVersionId: admission.assistantVersionId,
+      snapshot: admission.snapshot,
+    });
+  }
+
+  /** Whether the member currently holding the call may produce customer log events. */
+  loggingEnabled(): boolean {
+    return this.activeLoggingPlan.enabled;
   }
 
   history(): readonly RuntimeConversationMessage[] {
@@ -259,6 +309,13 @@ export class RuntimeSession {
     // The Call's one authoritative timeline starts here, before the first word can be spoken,
     // so every message offset is measured against the same origin.
     this.originNs ??= process.hrtime.bigint();
+    await this.logEvent("call.runtime.started", "session:started", {
+      outcome: "success",
+      payload: {
+        ...(this.activeMemberName ? { memberName: this.activeMemberName } : {}),
+        squad: this.squad !== undefined,
+      },
+    });
 
     try {
       if (snapshot.model.firstMessageMode === "assistant-speaks-first" && snapshot.model.firstMessage.trim()) {
@@ -279,6 +336,19 @@ export class RuntimeSession {
   async stop(): Promise<void> { await this.finish("stopped"); }
 
   private async handleAdapterFailure(error: Error): Promise<void> {
+    /**
+     * Recorded in the CUSTOMER artifact as a normalized code with no provider text.
+     *
+     * The operational side of this failure is not affected by any artifact policy: the session
+     * terminalizes through `finish`, and `RuntimeExecutionService.finish` writes the sanitized
+     * diagnostic to `runtime_sessions.failure_code`/`failure_message` regardless of what this
+     * Assistant's logging policy says.
+     */
+    await this.logEvent("runtime.adapter.failed", `adapter.failed:${this.elapsedMs()}`, {
+      outcome: "failed",
+      errorCode: "runtime_adapter_failed",
+      payload: { adapter: "runtime" },
+    });
     if (this.state !== "running") return;
     await this.finish("failed", error);
   }
@@ -322,8 +392,26 @@ export class RuntimeSession {
     options: { artifactRole?: "user" | "assistant" | "tool" | "system"; durationMs?: number } = {},
   ): Promise<void> {
     this.messages.push(message);
-    if (!this.messageSink) return;
     this.commitOrdinal += 1;
+    /**
+     * The same commit boundary feeds two INDEPENDENT products.
+     *
+     * The transcript producer keeps what was said, under the transcript policy. The log
+     * producer keeps that it happened and how big it was, under the logging policy. Neither
+     * flag may control the other: an Assistant can keep its words private while still
+     * contributing a timeline, or contribute words and no timeline.
+     */
+    const artifactRole = options.artifactRole ?? message.role;
+    await this.logEvent(CONVERSATION_LOG_EVENTS[artifactRole], `conversation.commit:${this.commitOrdinal}`, {
+      outcome: "success",
+      payload: {
+        ordinal: this.commitOrdinal,
+        characterCount: message.content.length,
+        ...(message.toolCalls ? { toolCallCount: message.toolCalls.length } : {}),
+        ...(message.isError === true ? { isError: true } : {}),
+      },
+    });
+    if (!this.messageSink) return;
     try {
       await this.messageSink.capture({
         ordinal: this.commitOrdinal,
@@ -342,6 +430,38 @@ export class RuntimeSession {
     } catch {
       // A sink is not allowed to end a conversation. The contract says it absorbs its own
       // failures; this is the belt for a sink that breaks it.
+    }
+  }
+
+  /**
+   * Emit one customer log event.
+   *
+   * Provenance -- member, version, offset -- is attached here rather than by each call site, so
+   * an event cannot be recorded against the wrong member by forgetting to pass it. The policy
+   * gate lives in the producer, which reads `loggingEnabled()` at append time.
+   */
+  private async logEvent(
+    type: CallArtifactLogEventType,
+    logicalKey: string,
+    detail: {
+      outcome?: CallArtifactLogOutcome;
+      errorCode?: string;
+      durationMs?: number;
+      payload?: Record<string, unknown>;
+    } = {},
+  ): Promise<void> {
+    try {
+      await this.artifactLog.append({
+        type,
+        logicalKey,
+        memberName: this.activeMemberName || null,
+        assistantVersionId: this.activeAssistantVersionId,
+        msFromStart: this.elapsedMs(),
+        ...detail,
+      });
+    } catch {
+      // A logger is not allowed to end a conversation. The contract says it absorbs its own
+      // failures; this is the belt for one that breaks it.
     }
   }
 
@@ -401,6 +521,7 @@ export class RuntimeSession {
   }
 
   private async runTurn(controller: AbortController): Promise<void> {
+    this.turnOrdinal += 1;
     for (let iteration = 0; iteration < MAX_TOOL_ITERATIONS; iteration += 1) {
       // Read on every iteration, not once before the loop: a handoff inside this turn changes
       // who is answering, and a destructure at the top would keep talking as the member who
@@ -408,6 +529,20 @@ export class RuntimeSession {
       const { model } = this.active;
       const effective = this.effectiveTurnTools();
       let response: RuntimeModelResponse;
+      // Identifies this exact model round trip, so a retried append cannot record it twice.
+      const requestKey = `model.turn:${this.turnOrdinal}:${iteration}`;
+      const requestStartedAt = Date.now();
+      await this.logEvent("model.request.started", `${requestKey}:started`, {
+        payload: {
+          turn: this.turnOrdinal,
+          iteration,
+          model: model.model,
+          provider: model.provider,
+          // Counts, never contents. The prompt and the conversation are not the log's business.
+          messageCount: this.messages.length,
+          toolCount: effective.tools.definitions.length,
+        },
+      });
       try {
         response = await this.adapters.model.generate({
           // Rendered per turn against what the call currently holds, so a value extracted
@@ -421,9 +556,29 @@ export class RuntimeSession {
           ...(effective.tools.definitions.length ? { tools: effective.tools.definitions } : {}),
         }, controller.signal);
       } catch (error) {
+        await this.logEvent("model.request.failed", `${requestKey}:failed`, {
+          outcome: controller.signal.aborted ? "aborted" : "failed",
+          // A normalized code, never the provider's own text: that can carry a request body,
+          // a URL with a query string, or an Authorization header.
+          errorCode: controller.signal.aborted ? "aborted" : "model_request_failed",
+          durationMs: Date.now() - requestStartedAt,
+          payload: { turn: this.turnOrdinal, iteration, model: model.model, provider: model.provider },
+        });
         if (controller.signal.aborted) return;
         throw error;
       }
+      await this.logEvent("model.request.completed", `${requestKey}:completed`, {
+        outcome: "success",
+        durationMs: Date.now() - requestStartedAt,
+        payload: {
+          turn: this.turnOrdinal,
+          iteration,
+          model: model.model,
+          provider: model.provider,
+          characterCount: response.text.length,
+          toolCallCount: response.toolCalls.length,
+        },
+      });
       // An adapter may resolve after abort. Never allow that stale result into TTS or history.
       if (controller.signal.aborted || this.state !== "running") return;
 
@@ -459,7 +614,32 @@ export class RuntimeSession {
           endsCall = endsCall || result.endsCall === true;
           continue;
         }
+        // The model's own call id is the stable logical identity of this execution. Two
+        // identical tool calls in one turn are two events, and this is what keeps them apart.
+        const toolKey = `tool.call:${sanitizeLogicalKeyPart(call.callId)}`;
+        const toolStartedAt = Date.now();
+        await this.logEvent("tool.execution.started", `${toolKey}:started`, {
+          payload: { toolName: call.name },
+        });
         const outcome = await effective.tools.execute(call);
+        await this.logEvent(
+          outcome.isError ? "tool.execution.failed" : "tool.execution.completed",
+          `${toolKey}:${outcome.isError ? "failed" : "completed"}`,
+          {
+            outcome: outcome.isError ? "failed" : "success",
+            // The tool boundary returns { output, isError, endsCall } and genuinely does not
+            // surface an upstream status. A more specific code here would be invented.
+            ...(outcome.isError ? { errorCode: "tool_reported_error" } : {}),
+            durationMs: Date.now() - toolStartedAt,
+            payload: {
+              toolName: call.name,
+              // The LENGTH of the result. Never the result: a tool response is exactly where a
+              // customer's secret would be.
+              characterCount: outcome.output.length,
+              ...(outcome.endsCall === true ? { endsCall: true } : {}),
+            },
+          },
+        );
         if (controller.signal.aborted || this.state !== "running") return;
         await this.commitMessage({
           role: "tool",
@@ -535,6 +715,14 @@ export class RuntimeSession {
       return { output: "This handoff has no destination configured.", isError: true };
     }
 
+    // The handoff generation is stable across retries of the same transfer.
+    const handoffKey = `handoff:${this.handoffState.handoffsSoFar + 1}`;
+    const fromMember = this.activeMemberName || null;
+    const handoffStartedAt = Date.now();
+    await this.logEvent("handoff.started", `${handoffKey}:started`, {
+      payload: { toolName: tool.name, ...(fromMember ? { fromMember } : {}) },
+    });
+
     const outcome = planHandoff({
       tool,
       destination,
@@ -545,6 +733,16 @@ export class RuntimeSession {
       systemPrompt: this.active.model.systemPrompt,
     });
 
+    if (outcome.decision === "rejected" || outcome.decision === "unsupported" || outcome.decision === "limit-reached") {
+      // `planHandoff` already speaks a closed vocabulary, so the log inherits a normalized
+      // decision rather than needing one invented for it.
+      await this.logEvent("handoff.rejected", `${handoffKey}:rejected`, {
+        outcome: "rejected",
+        errorCode: normalizeLogErrorCode(`handoff_${outcome.decision}`),
+        durationMs: Date.now() - handoffStartedAt,
+        payload: { toolName: tool.name, ...(fromMember ? { fromMember } : {}), decision: outcome.decision },
+      });
+    }
     if (outcome.decision === "rejected") {
       if (outcome.spoken) await this.respond(outcome.spoken, false, controller);
       return { output: "The handoff was declined for this conversation.", isError: true };
@@ -567,6 +765,12 @@ export class RuntimeSession {
 
     const resolved = await this.squad.resolveTarget(outcome.target);
     if (!resolved) {
+      await this.logEvent("handoff.failed", `${handoffKey}:failed`, {
+        outcome: "failed",
+        errorCode: "handoff_destination_unresolved",
+        durationMs: Date.now() - handoffStartedAt,
+        payload: { toolName: tool.name, ...(fromMember ? { fromMember } : {}) },
+      });
       // A member that no longer exists is a failed handoff the assistant can talk around, not
       // a reason to drop a caller.
       return { output: "The intended assistant is unavailable.", isError: true };
@@ -580,6 +784,25 @@ export class RuntimeSession {
     if (controller.signal.aborted || this.state !== "running") return "aborted";
 
     await this.applyTransfer(resolved, { ...outcome.context, variables: extracted });
+    /**
+     * Emitted AFTER the transfer, so it is recorded under the ARRIVING member's policy.
+     *
+     * That is the honest attribution: the event says who the caller is now talking to, so a
+     * member configured for privacy must be the one that decides whether its own arrival is
+     * disclosed. Emitting before the swap would let a permissive member announce a private
+     * one's involvement.
+     */
+    await this.logEvent("handoff.completed", `${handoffKey}:completed`, {
+      outcome: "success",
+      durationMs: Date.now() - handoffStartedAt,
+      payload: {
+        toolName: tool.name,
+        ...(fromMember ? { fromMember } : {}),
+        toMember: resolved.memberName,
+        enteredSquad: resolved.enteredSquad,
+        handoffNumber: this.handoffState.handoffsSoFar,
+      },
+    });
 
     if (outcome.completeMessage && !controller.signal.aborted && this.state === "running") {
       if (outcome.completeMessage.asSystemHint) {
@@ -621,11 +844,26 @@ export class RuntimeSession {
     const transcript = transcriptSnapshot(this.messages);
     const generation = this.handoffState.handoffsSoFar;
 
+    const extractionKey = `extraction:${generation + 1}`;
     let outcome;
     try {
       outcome = await this.extractor.extract({ fields, transcript, signal: new AbortController().signal });
     } catch {
+      await this.logEvent("handoff.extraction.failed", `${extractionKey}:failed`, {
+        outcome: "failed",
+        errorCode: "extraction_provider_error",
+        payload: { fieldCount: fields.length },
+      });
       return this.variables;
+    }
+    if (outcome.outcome !== "extracted") {
+      // `ExtractionFailure` is already a closed, low-cardinality vocabulary chosen to be a
+      // metric label, so the log reuses it rather than inventing a parallel one.
+      await this.logEvent("handoff.extraction.failed", `${extractionKey}:failed`, {
+        outcome: "failed",
+        errorCode: normalizeLogErrorCode(outcome.reason, "extraction_failed"),
+        payload: { fieldCount: fields.length },
+      });
     }
 
     // A late answer must not touch a call that has moved on or ended. Without this, an
@@ -634,7 +872,19 @@ export class RuntimeSession {
     if (outcome.outcome !== "extracted") return this.variables;
 
     const validated = validateExtraction(fields, outcome.values);
-    if (!validated.valid) return this.variables;
+    if (!validated.valid) {
+      await this.logEvent("handoff.extraction.failed", `${extractionKey}:failed`, {
+        outcome: "failed",
+        errorCode: "extraction_schema_validation_failed",
+        payload: { fieldCount: fields.length },
+      });
+      return this.variables;
+    }
+    await this.logEvent("handoff.extraction.completed", `${extractionKey}:completed`, {
+      outcome: "success",
+      // How many values were carried across, never which values or what they contain.
+      payload: { fieldCount: fields.length, extractedCount: Object.keys(validated.values).length },
+    });
     return mergeExtracted(this.variables, validated.values);
   }
 
@@ -665,6 +915,10 @@ export class RuntimeSession {
       assistantVersionId: resolved.assistantVersionId ?? this.admission.assistantVersionId,
       snapshot: resolved.snapshot,
     });
+    this.activeLoggingPlan = deriveEffectiveLoggingPlan({
+      assistantVersionId: resolved.assistantVersionId ?? this.admission.assistantVersionId,
+      snapshot: resolved.snapshot,
+    });
     // Replaced wholesale, and deliberately NOT re-committed: these are the same messages
     // re-scoped for the arriving member, not new things anybody said.
     this.messages.length = 0;
@@ -691,6 +945,14 @@ export class RuntimeSession {
       model: resolved.snapshot.transcriber.model,
       language: resolved.snapshot.transcriber.language,
     }, new AbortController().signal);
+    await this.logEvent("transcriber.replaced", `transcriber.replaced:${this.handoffState.handoffsSoFar}`, {
+      outcome: "success",
+      payload: {
+        toMember: resolved.memberName,
+        model: resolved.snapshot.transcriber.model,
+        language: resolved.snapshot.transcriber.language,
+      },
+    });
     const retired = this.transcriber;
     this.transcriber = replacement;
     replacement.onTranscript((transcript) => this.acceptTranscript(transcript));
@@ -709,6 +971,9 @@ export class RuntimeSession {
     const controller = existing ?? await this.beginResponse();
     const owned = existing === undefined;
     const { voice } = this.active;
+    this.responseOrdinal += 1;
+    const voiceKey = `voice:${this.responseOrdinal}`;
+    const voiceStartedAt = Date.now();
     let audioFrames = 0;
     try {
       for await (const frame of this.adapters.voice.synthesize({
@@ -734,10 +999,23 @@ export class RuntimeSession {
       if (!controller.signal.aborted && this.state === "running" && audioFrames === 0) {
         throw new Error("Voice adapter completed without emitting audio.");
       }
+      await this.logEvent("voice.synthesis.completed", `${voiceKey}:completed`, {
+        outcome: controller.signal.aborted ? "aborted" : "success",
+        durationMs: Date.now() - voiceStartedAt,
+        // Frame count and text LENGTH. What was spoken belongs to the transcript, under the
+        // transcript's own policy.
+        payload: { frameCount: audioFrames, characterCount: normalized.length },
+      });
       if (!controller.signal.aborted && this.state === "running" && record) {
         await this.commitMessage({ role: "assistant", content: normalized });
       }
     } catch (error) {
+      await this.logEvent("voice.synthesis.failed", `${voiceKey}:failed`, {
+        outcome: controller.signal.aborted ? "aborted" : "failed",
+        errorCode: controller.signal.aborted ? "aborted" : "voice_synthesis_failed",
+        durationMs: Date.now() - voiceStartedAt,
+        payload: { characterCount: normalized.length },
+      });
       // Some SDKs reject with provider-specific errors instead of AbortError after cancellation.
       // The controller, not an SDK error class, is authoritative for local interruption intent.
       if (!controller.signal.aborted) throw error;
@@ -787,9 +1065,25 @@ export class RuntimeSession {
   }
 
   private async finish(reason: RuntimeSessionEnd["reason"], error?: Error): Promise<void> {
+    // AFTER the idempotency guards. A second `finish` must not emit a second terminal event:
+    // the logical key would dedupe the row, but it would still consume an append position.
     if (this.ending) return this.ending;
     if (this.state === "stopped") return;
     this.state = "stopping";
+    /**
+     * The last customer log event, emitted under the FINAL member's policy.
+     *
+     * Note what happens when that member has logging disabled: the customer artifact has no
+     * terminal event, which is correct -- the artifact stops where the policy stopped. The
+     * Call's own terminal truth is not lost; it lives in `calls` and `runtime_sessions`, which
+     * no artifact policy can reach.
+     */
+    await this.logEvent("call.runtime.finished", "session:finished", {
+      outcome: reason === "failed" ? "failed" : "success",
+      ...(reason === "failed" ? { errorCode: "runtime_failed" } : {}),
+      durationMs: this.elapsedMs(),
+      payload: { reason, messageCount: this.commitOrdinal, handoffCount: this.handoffState.handoffsSoFar },
+    });
     this.startup?.abort();
     if (this.maxDurationTimer) clearTimeout(this.maxDurationTimer);
     this.maxDurationTimer = null;

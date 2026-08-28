@@ -74,6 +74,14 @@ export const AdvancedConfigSchema = z.object({
   backgroundSound: z.enum(["off", "office", "cafe", "rain"]),
   recordingEnabled: z.boolean(),
   transcriptPlan: TranscriptPlanSchema,
+  /**
+   * Detailed CUSTOMER Call logging.
+   *
+   * `false` stops the customer-visible artifact timeline for as long as this Assistant is the
+   * active member. It does NOT reduce Acalys' own operational telemetry: a crash, a lost lease
+   * or a security violation is recorded regardless, through channels this flag does not reach.
+   */
+  loggingEnabled: z.boolean(),
   privacyMode: z.boolean(),
   serverUrlSecret: z.string().max(8_192),
 }).strict();

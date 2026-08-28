@@ -38,7 +38,7 @@ const AssistantVersionSnapshotBaseSchema = z.object({
    * unreadable, undiffable and unrestorable. It is accepted and ignored: the current
    * destination is read from `runtimeServer`, and the legacy value is upcast on read.
    */
-  advanced: AdvancedConfigSchema.omit({ serverUrlSecret: true, transcriptPlan: true })
+  advanced: AdvancedConfigSchema.omit({ serverUrlSecret: true, transcriptPlan: true, loggingEnabled: true })
     .extend({
       serverUrl: z.string().max(2_048).optional(),
       /**
@@ -50,6 +50,8 @@ const AssistantVersionSnapshotBaseSchema = z.object({
        * read instead -- to enabled, because that is what those Calls actually ran under.
        */
       transcriptPlan: TranscriptPlanSchema.optional(),
+      /** Optional and defaultless for the same integrity reason as `transcriptPlan`. */
+      loggingEnabled: z.boolean().optional(),
     }),
   /**
    * The Runtime Server configuration frozen at publish, plus the credential IDENTITY that
@@ -134,9 +136,13 @@ export type PublishAssistantDraftInput = z.infer<typeof PublishAssistantDraftSch
  */
 export function liveAdvancedFromSnapshot(
   advanced: AssistantVersionSnapshot["advanced"],
-): AssistantVersionSnapshot["advanced"] & { transcriptPlan: { enabled: boolean; assistantName: string; userName: string } } {
+): AssistantVersionSnapshot["advanced"] & {
+  transcriptPlan: { enabled: boolean; assistantName: string; userName: string };
+  loggingEnabled: boolean;
+} {
   return {
     ...advanced,
     transcriptPlan: advanced.transcriptPlan ?? { enabled: true, assistantName: "", userName: "" },
+    loggingEnabled: advanced.loggingEnabled ?? true,
   };
 }

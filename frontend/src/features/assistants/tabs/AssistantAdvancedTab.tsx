@@ -1042,7 +1042,10 @@ export function AssistantAdvancedTab({ assistantId, advanced, onUpdateAdvanced }
   // Recording & Artifacts
   const audioRecording = advanced.recordingEnabled;
   const setAudioRecording = (value: boolean) => onUpdateAdvanced({ recordingEnabled: value });
-  const [logging, setLogging] = useState(true);
+  // Backed by the Assistant's persisted logging policy, not local state: the runtime honours
+  // it per Squad member.
+  const logging = advanced.loggingEnabled ?? true;
+  const setLogging = (value: boolean) => onUpdateAdvanced({ loggingEnabled: value });
   // Backed by the Assistant's persisted transcript plan, not local state: this toggle is a
   // privacy control that the runtime honours per Squad member.
   const transcript = advanced.transcriptPlan?.enabled ?? true;

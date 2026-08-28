@@ -1,7 +1,7 @@
 import { deriveArtifactId } from "../artifacts/derived-identity.js";
 
 /** Exactly one artifact of a kind per Call, so (org, call, kind) fully determines it. */
-export function deriveCallArtifactId(input: { orgId: string; callId: string; kind: "recording" | "transcript" }): string {
+export function deriveCallArtifactId(input: { orgId: string; callId: string; kind: "recording" | "transcript" | "log" }): string {
   return deriveArtifactId("cart", "acalys.artifact.v1", [input.orgId, input.callId, input.kind]);
 }
 

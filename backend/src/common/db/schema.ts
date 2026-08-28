@@ -31,7 +31,7 @@ export const callStatusEnum = pgEnum("call_status", ["scheduled", "queued", "rin
 export const callDispatchJobStateEnum = pgEnum("call_dispatch_job_state", ["pending", "leased", "dispatched", "retry_wait", "completed", "dead_letter", "cancelled"]);
 export const callDispatchAttemptStateEnum = pgEnum("call_dispatch_attempt_state", ["leased", "dispatched", "retry_wait", "expired", "completed", "dead_letter", "cancelled"]);
 export const runtimeSessionStateEnum = pgEnum("runtime_session_state", ["provisioning", "ready", "active", "failed", "ended"]);
-export const callArtifactKindEnum = pgEnum("call_artifact_kind", ["recording", "transcript"]);
+export const callArtifactKindEnum = pgEnum("call_artifact_kind", ["recording", "transcript", "log"]);
 export const callArtifactStateEnum = pgEnum("call_artifact_state", ["pending", "recording", "finalizing", "finalized", "failed"]);
 export const callRecordingSegmentStateEnum = pgEnum("call_recording_segment_state", [
   "planned", "starting", "active", "stopping", "finalized", "failed", "abandoned", "cancelled",
@@ -254,6 +254,7 @@ export type AdvancedConfigStored = {
   backgroundSound: "off" | "office" | "cafe" | "rain";
   recordingEnabled: boolean;
   transcriptPlan: TranscriptPlanStored;
+  loggingEnabled: boolean;
   privacyMode: boolean;
 };
 
@@ -1191,6 +1192,55 @@ export const callArtifactMessages = pgTable(
     unique("call_artifact_messages_logical_uidx").on(table.callId, table.executionAttempt, table.sequence),
     index("call_artifact_messages_ordered_idx").on(table.orgId, table.callId, table.executionAttempt, table.sequence),
     index("call_artifact_messages_artifact_idx").on(table.artifactId, table.sequence),
+  ],
+);
+
+/**
+ * The customer-facing structured Call log.
+ *
+ * Gated by `loggingEnabled`, and independent of both transcript capture and recording. NOT
+ * Acalys' operational telemetry: worker crashes, lease losses, security events and
+ * dead-lettered jobs are recorded through their own channels and are never suppressed by an
+ * Assistant's artifact policy.
+ *
+ * Nothing here comes from captured application output. Only allowlisted, deliberately
+ * constructed runtime events reach this table, and the allowlist is a database CHECK.
+ */
+export const callArtifactLogEvents = pgTable(
+  "call_artifact_log_events",
+  {
+    /** Derived from (org, call, attempt, logical key) BEFORE the write, so a retry cannot duplicate. */
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    artifactId: text("artifact_id").notNull(),
+    executionAttempt: integer("execution_attempt").notNull(),
+    /**
+     * THE ordering authority. Wall-clock milliseconds are not: two asynchronous runtime
+     * operations can finish inside the same millisecond, and a clock correction can reorder
+     * them outright.
+     */
+    sequence: integer("sequence").notNull(),
+    /** The runtime operation's stable identity plus its phase -- never the payload or clock. */
+    logicalEventKey: text("logical_event_key").notNull(),
+    eventType: text("event_type").notNull(),
+    eventSchemaVersion: integer("event_schema_version").notNull().default(1),
+    memberName: text("member_name"),
+    assistantVersionId: text("assistant_version_id"),
+    msFromStart: bigint("ms_from_start", { mode: "number" }).notNull(),
+    durationMs: bigint("duration_ms", { mode: "number" }),
+    /** Normalized, low cardinality. Never raw provider text. */
+    outcome: text("outcome").$type<"success" | "failed" | "rejected" | "aborted" | "skipped" | null>(),
+    errorCode: text("error_code"),
+    /** Sanitized metadata only: counts, durations, names. Never prompts, bodies or headers. */
+    payload: jsonb("payload").$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    unique("call_artifact_log_events_logical_uidx").on(table.callId, table.executionAttempt, table.logicalEventKey),
+    unique("call_artifact_log_events_sequence_uidx").on(table.callId, table.executionAttempt, table.sequence),
+    index("call_artifact_log_events_ordered_idx").on(table.orgId, table.callId, table.executionAttempt, table.sequence),
+    index("call_artifact_log_events_artifact_idx").on(table.artifactId, table.sequence),
   ],
 );
 

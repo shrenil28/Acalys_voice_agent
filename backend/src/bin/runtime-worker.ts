@@ -15,6 +15,8 @@ import { RecordingReconciliationService } from "../modules/runtime/recording/rec
 import { deriveEffectiveRecordingPlan } from "../modules/runtime/recording/recording-plan.js";
 import { TranscriptCaptureService } from "../modules/runtime/transcript/transcript-capture.service.js";
 import { deriveEffectiveTranscriptPlan } from "../modules/runtime/transcript/transcript-plan.js";
+import { LogCaptureService } from "../modules/runtime/logging/log-capture.service.js";
+import { deriveEffectiveLoggingPlan } from "../modules/runtime/logging/log-plan.js";
 import { RuntimeToolResolutionService } from "../modules/runtime/runtime-tool-resolution.service.js";
 import { PinnedHttpToolClient } from "../modules/runtime/runtime-http-tool-client.js";
 import { buildRuntimeToolSet, runtimeToolSetIssues } from "../modules/runtime/runtime-tools.js";
@@ -150,6 +152,34 @@ async function execute(ctx: JobContext): Promise<void> {
       executionAttempt: claim.attempt,
     });
 
+    /**
+     * The customer Call log artifact, from the same ADMITTED snapshot.
+     *
+     * Independent of the transcript: an Assistant may keep its words private while still
+     * contributing a timeline, or the reverse. Neither flag controls the other.
+     */
+    const logs = application.get(LogCaptureService);
+    const logArtifact = await logs.ensureArtifact({
+      orgId: claim.admission.orgId,
+      callId: claim.admission.callId,
+      plan: deriveEffectiveLoggingPlan({
+        assistantVersionId: claim.admission.assistantVersionId,
+        snapshot: claim.admission.snapshot,
+      }),
+    });
+    /**
+     * The gate reads the session's CURRENT member at append time, through a closure rather
+     * than a captured value -- the logger is constructed before the session exists, and the
+     * answer legitimately changes at every handoff. It fails closed while the session is not
+     * yet built, so nothing can be recorded before a policy is known.
+     */
+    const artifactLogger = logs.createLogger({
+      orgId: claim.admission.orgId,
+      callId: claim.admission.callId,
+      artifactId: logArtifact.artifactId,
+      executionAttempt: claim.attempt,
+    }, () => runtime?.loggingEnabled() ?? false);
+
     // Resolve again immediately before execution and before joining the room. Provisioning
     // already checked this contract, but a credential can be rotated/deleted or an encrypted
     // row can be damaged between dispatch and worker claim. A caller must not join a runtime
@@ -197,7 +227,7 @@ async function execute(ctx: JobContext): Promise<void> {
         openaiApiKey: config.OPENAI_API_KEY,
         managedVoiceModel: config.ACALYS_MANAGED_VOICE_MODEL,
       }),
-    }, toolSet, directory, undefined, messageSink);
+    }, toolSet, directory, undefined, messageSink, artifactLogger);
     await runtime.start();
     /**
      * Converge recording once the media session is live.
@@ -232,6 +262,11 @@ async function execute(ctx: JobContext): Promise<void> {
     // Closes the transcript artifact. Every message it holds was already durable when it was
     // captured, so this records completeness rather than flushing anything.
     await application.get(TranscriptCaptureService).finalize({
+      orgId: claim.admission.orgId,
+      callId: claim.admission.callId,
+    }).catch(() => undefined);
+    // Records completeness; every event it holds was already durable when it was appended.
+    await application.get(LogCaptureService).finalize({
       orgId: claim.admission.orgId,
       callId: claim.admission.callId,
     }).catch(() => undefined);

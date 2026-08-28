@@ -90,6 +90,7 @@ function baseAssistant(id: string, name: string, now: string): AcalysAssistant {
       backgroundSound: "off",
       recordingEnabled: true,
       transcriptPlan: { enabled: true, assistantName: "", userName: "" },
+      loggingEnabled: true,
       privacyMode: false,
       serverUrl: "",
       serverUrlSecret: "",
