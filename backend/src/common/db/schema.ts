@@ -1178,6 +1178,15 @@ export const callArtifactMessages = pgTable(
     memberName: text("member_name"),
     assistantVersionId: text("assistant_version_id"),
     /**
+     * Which Squad member segment committed this. 0 until the first applied handoff.
+     *
+     * Stamped at commit time from the session's own handoff counter, exactly like `memberName`.
+     * This -- not a sequence cutoff -- is what the final-context selector filters on, because
+     * the outgoing member's farewell commits after its context projection has already run and
+     * would otherwise be attributed to the member that followed.
+     */
+    handoffGeneration: integer("handoff_generation").notNull().default(0),
+    /**
      * Resolved at capture and stored, while `role` keeps the semantic identity. Renaming an
      * Assistant later must not retroactively relabel what was already said.
      */
@@ -1192,6 +1201,12 @@ export const callArtifactMessages = pgTable(
     unique("call_artifact_messages_logical_uidx").on(table.callId, table.executionAttempt, table.sequence),
     index("call_artifact_messages_ordered_idx").on(table.orgId, table.callId, table.executionAttempt, table.sequence),
     index("call_artifact_messages_artifact_idx").on(table.artifactId, table.sequence),
+    index("call_artifact_messages_generation_idx").on(table.orgId, table.callId, table.handoffGeneration, table.sequence),
+    /**
+     * The composite-FK target context membership references. Keyed on the Call as well as the
+     * organization, so a snapshot cannot reference a message from a different Call.
+     */
+    unique("call_artifact_messages_org_call_id_uidx").on(table.orgId, table.callId, table.id),
   ],
 );
 
