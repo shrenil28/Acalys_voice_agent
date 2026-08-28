@@ -3,7 +3,7 @@ import type {
   SquadHandoffDestinationEntity,
   SquadHandoffToolEntity,
 } from "../../src/modules/squads/squad.types.js";
-import type { RuntimeConversationMessage } from "../../src/modules/runtime/runtime-adapters.js";
+import type { RuntimeContextMessage } from "../../src/modules/runtime/runtime-adapters.js";
 import { applyVariableAliases, planHandoff } from "../../src/modules/runtime/runtime-handoff.js";
 
 /**
@@ -44,11 +44,12 @@ const tool = (over: Partial<SquadHandoffToolEntity> = {}): SquadHandoffToolEntit
   ...over,
 });
 
-const messages: RuntimeConversationMessage[] = [
-  { role: "user", content: "hello" },
-  { role: "assistant", content: "hi" },
-  { role: "user", content: "my card is 4111" },
-  { role: "assistant", content: "done" },
+// Envelopes, because that is what the session holds; the decisions below read only the content.
+const messages: RuntimeContextMessage[] = [
+  { logicalMessageId: "m1", message: { role: "user", content: "hello" } },
+  { logicalMessageId: "m2", message: { role: "assistant", content: "hi" } },
+  { logicalMessageId: "m3", message: { role: "user", content: "my card is 4111" } },
+  { logicalMessageId: "m4", message: { role: "assistant", content: "done" } },
 ];
 
 const plan = (over: Partial<Parameters<typeof planHandoff>[0]> = {}) =>
@@ -212,7 +213,7 @@ describe("context and messages", () => {
         contextEngineeringPlan: { historyMode: "previous-assistant", includePreviousSystemPrompt: false, variableMode: "all" },
       }),
     });
-    const context = (outcome as { context: { messages: RuntimeConversationMessage[] } }).context;
+    const context = (outcome as { context: { messages: RuntimeContextMessage[] } }).context;
     expect(context.messages).toHaveLength(2);
     expect(JSON.stringify(context.messages)).not.toContain("4111");
   });

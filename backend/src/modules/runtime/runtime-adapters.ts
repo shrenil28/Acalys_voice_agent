@@ -45,6 +45,21 @@ export type RuntimeConversationMessage = {
   isError?: boolean;
 };
 
+/**
+ * A conversation message plus its durable logical identity.
+ *
+ * The identity is INTERNAL. `RuntimeConversationMessage` above is what a provider sees, and it
+ * deliberately stays free of Acalys persistence identifiers -- sending our row ids to an LLM
+ * would leak internal structure into a third party's logs for no benefit.
+ *
+ * Kept as one envelope rather than a parallel id array because two arrays that must stay in
+ * lockstep eventually will not, and the failure would silently mis-attribute conversation.
+ */
+export type RuntimeContextMessage = {
+  readonly logicalMessageId: string;
+  readonly message: RuntimeConversationMessage;
+};
+
 export type RuntimeModelResponse = {
   text: string;
   toolCalls: readonly RuntimeToolCall[];

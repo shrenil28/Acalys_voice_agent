@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { RuntimeConversationMessage } from "../../src/modules/runtime/runtime-adapters.js";
+import type { RuntimeContextMessage, RuntimeConversationMessage } from "../../src/modules/runtime/runtime-adapters.js";
 import {
   projectContext,
   projectVariables,
@@ -14,7 +14,7 @@ import {
  * specifically not meant to.
  */
 
-const history: RuntimeConversationMessage[] = [
+const spoken: RuntimeConversationMessage[] = [
   { role: "user", content: "hello" },
   { role: "assistant", content: "hi, how can I help" },
   // The handover point is here: everything below belongs to the CURRENT member.
@@ -23,6 +23,12 @@ const history: RuntimeConversationMessage[] = [
   { role: "tool", content: "{\"ok\":true}", toolCallId: "c1" },
   { role: "assistant", content: "that went through" },
 ];
+
+// The projection works on identity envelopes; what each mode selects is unchanged by that.
+const history: RuntimeContextMessage[] = spoken.map((message, index) => ({
+  logicalMessageId: `m${index + 1}`,
+  message,
+}));
 
 const HANDOVER_INDEX = 2;
 
@@ -48,7 +54,7 @@ describe("history modes", () => {
   it("last-n carries only the most recent messages", () => {
     const projected = project({ historyMode: "last-n", lastMessageCount: 2 }).messages;
     expect(projected).toHaveLength(2);
-    expect(projected.at(-1)!.content).toBe("that went through");
+    expect(projected.at(-1)!.message.content).toBe("that went through");
   });
 
   it("last-n without a count carries one message rather than everything", () => {
@@ -58,8 +64,8 @@ describe("history modes", () => {
 
   it("user-assistant keeps the spoken conversation and drops tool traffic", () => {
     const projected = project({ historyMode: "user-assistant" }).messages;
-    expect(projected.map((message) => message.role)).toEqual(["user", "assistant", "user", "assistant"]);
-    expect(projected.some((message) => message.toolCalls?.length)).toBe(false);
+    expect(projected.map((entry) => entry.message.role)).toEqual(["user", "assistant", "user", "assistant"]);
+    expect(projected.some((entry) => entry.message.toolCalls?.length)).toBe(false);
     expect(JSON.stringify(projected)).not.toContain("ok");
   });
 
@@ -87,8 +93,8 @@ describe("history modes", () => {
   it("copies messages rather than sharing them", () => {
     // The next member must not be able to mutate the call's own history.
     const projected = project().messages;
-    projected[0]!.content = "tampered";
-    expect(history[0]!.content).toBe("hello");
+    projected[0]!.message.content = "tampered";
+    expect(history[0]!.message.content).toBe("hello");
   });
 });
 
@@ -100,7 +106,7 @@ describe("the previous system prompt", () => {
   it("is carried separately when asked for, not as a conversation turn", () => {
     const projected = project({ includePreviousSystemPrompt: true });
     expect(projected.previousSystemPrompt).toBe("you are the billing agent");
-    expect(projected.messages.some((message) => message.content.includes("billing agent"))).toBe(false);
+    expect(projected.messages.some((entry) => entry.message.content.includes("billing agent"))).toBe(false);
   });
 });
 

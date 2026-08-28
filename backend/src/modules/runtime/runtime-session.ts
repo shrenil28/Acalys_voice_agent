@@ -1,7 +1,8 @@
 import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import type {
-  ModelAdapter, RealtimeAdapter, RealtimeSession, RuntimeConversationMessage, RuntimeModelResponse,
-  RuntimeToolDefinition, RuntimeTranscript, TranscriberAdapter, TranscriberSession, VoiceAdapter,
+  ModelAdapter, RealtimeAdapter, RealtimeSession, RuntimeContextMessage, RuntimeConversationMessage,
+  RuntimeModelResponse, RuntimeToolDefinition, RuntimeTranscript, TranscriberAdapter, TranscriberSession,
+  VoiceAdapter,
 } from "./runtime-adapters.js";
 import { buildRuntimeToolSet, MAX_EFFECTIVE_RUNTIME_TOOLS, type RuntimeToolSet } from "./runtime-tools.js";
 import { planHandoff, type HandoffState } from "./runtime-handoff.js";
@@ -151,7 +152,14 @@ export class RuntimeSession {
   private state: SessionState = "new";
   private realtime: RealtimeSession | null = null;
   private transcriber: TranscriberSession | null = null;
-  private readonly messages: RuntimeConversationMessage[] = [];
+  /**
+   * The live conversation, held as identity envelopes.
+   *
+   * One array rather than messages plus a parallel id list: two arrays that have to stay in
+   * lockstep across slicing handoff projections eventually will not, and a drift here would
+   * attribute a caller's words to the wrong durable row.
+   */
+  private readonly messages: RuntimeContextMessage[] = [];
   private inputTail: Promise<void> = Promise.resolve();
   private response: AbortController | null = null;
   private startup: AbortController | null = null;
@@ -263,8 +271,15 @@ export class RuntimeSession {
     return this.activeLoggingPlan.enabled;
   }
 
+  /**
+   * The conversation as anything outside the session sees it.
+   *
+   * Unwrapped deliberately: the logical identity is an internal persistence concern, and this
+   * is the value that goes on to a model provider and to variable extraction. Neither has any
+   * use for an Acalys row id, and one of them is a third party.
+   */
   history(): readonly RuntimeConversationMessage[] {
-    return this.messages.map((message) => ({ ...message }));
+    return this.messages.map((entry) => ({ ...entry.message }));
   }
 
   async start(): Promise<void> {
@@ -391,8 +406,13 @@ export class RuntimeSession {
     message: RuntimeConversationMessage,
     options: { artifactRole?: "user" | "assistant" | "tool" | "system"; durationMs?: number } = {},
   ): Promise<void> {
-    this.messages.push(message);
     this.commitOrdinal += 1;
+    // Identity is minted here rather than at the sink, because this boundary is the only place
+    // that knows a message's position in the conversation before any handoff reshapes it. The
+    // ordinal is monotonic for the life of the session, so it stays unique across transfers
+    // even though the context array is replaced by one. Still a placeholder rather than the
+    // durable artifact id, which a later step derives at this same line.
+    this.messages.push({ logicalMessageId: `pending:${this.commitOrdinal}`, message });
     /**
      * The same commit boundary feeds two INDEPENDENT products.
      *
@@ -841,7 +861,7 @@ export class RuntimeSession {
     // Snapshotted here so concurrent runtime work cannot race messages into the request, and
     // taken from the CANONICAL history -- not the context the destination is about to get,
     // which may deliberately withhold the outgoing member's own turns.
-    const transcript = transcriptSnapshot(this.messages);
+    const transcript = transcriptSnapshot(this.messages.map((entry) => entry.message));
     const generation = this.handoffState.handoffsSoFar;
 
     const extractionKey = `extraction:${generation + 1}`;
@@ -898,7 +918,7 @@ export class RuntimeSession {
    */
   private async applyTransfer(
     resolved: ResolvedHandoffTarget,
-    context: { messages: RuntimeConversationMessage[]; variables: Record<string, unknown> },
+    context: { messages: readonly RuntimeContextMessage[]; variables: Record<string, unknown> },
   ): Promise<void> {
     const previous = this.active;
     this.active = resolved.snapshot;

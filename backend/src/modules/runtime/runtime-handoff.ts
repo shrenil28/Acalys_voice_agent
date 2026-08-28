@@ -10,7 +10,7 @@ import type {
   SquadHandoffDestinationEntity,
   SquadHandoffToolEntity,
 } from "../squads/squad.types.js";
-import type { RuntimeConversationMessage } from "./runtime-adapters.js";
+import type { RuntimeContextMessage } from "./runtime-adapters.js";
 import { evaluateConditions, type ConditionContext } from "./runtime-conditions.js";
 import { projectContext, type ContextPlan, type ContextProjection } from "./runtime-context-plan.js";
 import { renderTemplate } from "./runtime-template.js";
@@ -62,7 +62,7 @@ export type PlanHandoffInput = {
   destination: SquadHandoffDestinationEntity;
   policy: Record<string, unknown>;
   state: HandoffState;
-  messages: readonly RuntimeConversationMessage[];
+  messages: readonly RuntimeContextMessage[];
   variables: Record<string, unknown>;
   /** The current member's system prompt, for plans that carry it forward. */
   systemPrompt?: string;
@@ -152,7 +152,9 @@ export function planHandoff(input: PlanHandoffInput): HandoffOutcome {
   const language = input.language ?? "";
   const variables = applyVariableAliases(input.tool.variableAliases, input.variables);
   const conditionContext: ConditionContext = {
-    messages: input.messages.map((message) => ({ role: message.role, content: message.content })),
+    // Conditions read what was said, not which row said it: the envelope's identity is a
+    // persistence concern and has no business shaping a handoff decision.
+    messages: input.messages.map((entry) => ({ role: entry.message.role, content: entry.message.content })),
     variables,
   };
 

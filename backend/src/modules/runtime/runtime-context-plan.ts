@@ -1,4 +1,4 @@
-import type { RuntimeConversationMessage } from "./runtime-adapters.js";
+import type { RuntimeContextMessage } from "./runtime-adapters.js";
 
 /**
  * What the next member of a Squad sees when control passes to it.
@@ -19,7 +19,14 @@ export type ContextPlan = {
 };
 
 export type ContextProjection = {
-  messages: RuntimeConversationMessage[];
+  /**
+   * Carried as identity envelopes, not bare wire messages.
+   *
+   * What the arriving member sees is also what a durable context snapshot has to be able to
+   * name later. Re-deriving that identity downstream would mean matching on content, which
+   * stops being reliable the moment two turns say the same thing.
+   */
+  messages: RuntimeContextMessage[];
   variables: Record<string, unknown>;
   /** Set when the plan asks for a summary the runtime must produce before the handoff lands. */
   summaryRequired: boolean;
@@ -34,9 +41,10 @@ export type ContextProjection = {
 };
 
 /** The spoken conversation only -- no tool calls and no tool results. */
-function spokenOnly(messages: readonly RuntimeConversationMessage[]): RuntimeConversationMessage[] {
+function spokenOnly(messages: readonly RuntimeContextMessage[]): RuntimeContextMessage[] {
   return messages.filter(
-    (message) => (message.role === "user" || message.role === "assistant") && !message.toolCalls?.length,
+    (entry) => (entry.message.role === "user" || entry.message.role === "assistant")
+      && !entry.message.toolCalls?.length,
   );
 }
 
@@ -49,12 +57,12 @@ function spokenOnly(messages: readonly RuntimeConversationMessage[]): RuntimeCon
  */
 export function projectContext(
   plan: ContextPlan,
-  messages: readonly RuntimeConversationMessage[],
+  messages: readonly RuntimeContextMessage[],
   variables: Record<string, unknown>,
   handoverIndex: number,
   previousSystemPrompt = "",
 ): ContextProjection {
-  const carried = ((): RuntimeConversationMessage[] => {
+  const carried = ((): RuntimeContextMessage[] => {
     switch (plan.historyMode) {
       case "none":
         return [];
@@ -78,7 +86,13 @@ export function projectContext(
   })();
 
   return {
-    messages: carried.map((message) => ({ ...message })),
+    // Copied so the arriving member cannot mutate the call's own history, and copied only one
+    // level deep on purpose: the identity is the whole point of the envelope and must survive
+    // the copy unchanged.
+    messages: carried.map((entry) => ({
+      logicalMessageId: entry.logicalMessageId,
+      message: { ...entry.message },
+    })),
     variables: projectVariables(plan, variables),
     summaryRequired: plan.historyMode === "summary",
     ...(plan.includePreviousSystemPrompt && previousSystemPrompt
