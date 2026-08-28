@@ -12,7 +12,9 @@ import type {
 } from "../squads/squad.types.js";
 import type { RuntimeContextMessage } from "./runtime-adapters.js";
 import { evaluateConditions, type ConditionContext } from "./runtime-conditions.js";
-import { projectContext, type ContextPlan, type ContextProjection } from "./runtime-context-plan.js";
+import {
+  projectContext, type ContextPlan, type ContextProjection, type HistoryMode,
+} from "./runtime-context-plan.js";
 import { renderTemplate } from "./runtime-template.js";
 
 /**
@@ -51,6 +53,16 @@ export type HandoffOutcome =
       decision: "transfer";
       target: HandoffTarget;
       context: ContextProjection;
+      /**
+       * The resolved plan, as durable structural truth rather than as a projection.
+       *
+       * Surfaced here because `performHandoff` records WHY the arriving member saw what it saw,
+       * and reading the raw stored plan again there would let a Squad edited mid-call describe
+       * a transfer that ran under the frozen one.
+       */
+      contextPlanType: HistoryMode;
+      /** The allowlisted plan parameters only. Never `selectedVariables`, never content. */
+      contextPlanSafeParameters: Record<string, unknown>;
       /** Spoken before control moves; `blocking` means finish speaking first. */
       startMessage: { text: string; blocking: boolean } | null;
       /** Spoken once control has moved. */
@@ -83,6 +95,23 @@ function parseContextPlan(plan: Record<string, unknown>): ContextPlan {
   return parsed.success
     ? (parsed.data as ContextPlan)
     : { historyMode: "full", includePreviousSystemPrompt: false, variableMode: "all" };
+}
+
+/**
+ * The subset of a resolved `ContextPlan` that may reach a durable column.
+ *
+ * An allowlist built by NAMING the three safe fields, not by removing the unsafe one:
+ * `selectedVariables` carries variable names, and a field added to `ContextPlan` later would
+ * otherwise start travelling into the artifact the day it was introduced. `ContextSnapshotService`
+ * applies the identical allowlist again on the write side, because a structural record must not
+ * depend on every future caller having remembered to filter first.
+ */
+function safeContextPlanParameters(plan: ContextPlan): Record<string, unknown> {
+  return {
+    includePreviousSystemPrompt: plan.includePreviousSystemPrompt,
+    variableMode: plan.variableMode,
+    ...(plan.lastMessageCount === undefined ? {} : { lastMessageCount: plan.lastMessageCount }),
+  };
 }
 
 /**
@@ -202,6 +231,8 @@ export function planHandoff(input: PlanHandoffInput): HandoffOutcome {
   return {
     decision: "transfer",
     target,
+    contextPlanType: contextPlan.historyMode,
+    contextPlanSafeParameters: safeContextPlanParameters(contextPlan),
     context: projectContext(
       contextPlan,
       input.messages,

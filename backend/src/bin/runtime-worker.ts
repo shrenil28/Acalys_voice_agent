@@ -16,6 +16,7 @@ import { deriveEffectiveRecordingPlan } from "../modules/runtime/recording/recor
 import { TranscriptCaptureService } from "../modules/runtime/transcript/transcript-capture.service.js";
 import { deriveEffectiveTranscriptPlan } from "../modules/runtime/transcript/transcript-plan.js";
 import { LogCaptureService } from "../modules/runtime/logging/log-capture.service.js";
+import { ContextSnapshotService } from "../modules/runtime/context-history/context-snapshot.service.js";
 import { deriveEffectiveLoggingPlan } from "../modules/runtime/logging/log-plan.js";
 import { RuntimeToolResolutionService } from "../modules/runtime/runtime-tool-resolution.service.js";
 import { PinnedHttpToolClient } from "../modules/runtime/runtime-http-tool-client.js";
@@ -180,6 +181,14 @@ async function execute(ctx: JobContext): Promise<void> {
       executionAttempt: claim.attempt,
     }, () => runtime?.loggingEnabled() ?? false);
 
+    /**
+     * Durable structural handoff truth, fenced by the SAME authority the heartbeat and the
+     * terminal report already use. Deliberately not a second, equivalent-looking object: one
+     * lost lease has to invalidate the structural writes and the heartbeat together, and two
+     * authorities would eventually disagree about which execution owns this Call.
+     */
+    const contextHistory = application.get(ContextSnapshotService);
+
     // Resolve again immediately before execution and before joining the room. Provisioning
     // already checked this contract, but a credential can be rotated/deleted or an encrypted
     // row can be damaged between dispatch and worker claim. A caller must not join a runtime
@@ -231,7 +240,9 @@ async function execute(ctx: JobContext): Promise<void> {
     // The same attempt the sink above was bound to. Every committed message's logical
     // identity carries it, so a session that disagreed with its own producer would mint
     // ids for rows that were written under a different attempt.
-    claim.attempt);
+    claim.attempt,
+    contextHistory,
+    authority);
     await runtime.start();
     /**
      * Converge recording once the media session is live.

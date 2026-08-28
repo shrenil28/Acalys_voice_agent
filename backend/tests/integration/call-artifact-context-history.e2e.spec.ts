@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
+import { Errors } from "../../src/common/errors/api-error.js";
 import {
   callArtifactContextSnapshotMessages, callArtifactContextSnapshots, callArtifactMessages,
   callHandoffBoundaries, callRuntimeResolutions, runtimeSessions,
@@ -19,8 +20,13 @@ import { RuntimeSquadResolutionService } from "../../src/modules/runtime/runtime
 import type { RuntimeContextMessage } from "../../src/modules/runtime/runtime-adapters.js";
 import type { RuntimeExecutionAuthority } from "../../src/modules/runtime/runtime-execution-fence.js";
 import {
-  ContextSnapshotService, type PrepareHandoffStructureInput,
+  ContextSnapshotService,
+  type CompleteHandoffStructureInput,
+  type PrepareHandoffStructureInput,
 } from "../../src/modules/runtime/context-history/context-snapshot.service.js";
+import type {
+  RuntimeContextHistorySink,
+} from "../../src/modules/runtime/context-history/runtime-context-history-sink.js";
 import {
   deriveContextSnapshotId, deriveHandoffBoundaryId,
 } from "../../src/modules/runtime/context-history/context-history-identity.js";
@@ -61,6 +67,17 @@ function json<T>(response: { body: string }): T { return JSON.parse(response.bod
  */
 function envelopesOf(session: RuntimeSession): readonly RuntimeContextMessage[] {
   return (session as unknown as { messages: readonly RuntimeContextMessage[] }).messages;
+}
+
+/**
+ * The member currently holding the call.
+ *
+ * Private for the same reason `messages` is -- it is runtime state, not an artifact -- but it is
+ * the only place the claim "the caller was NOT transferred" can actually be falsified, so the
+ * ownership tests read it directly rather than inferring it from what happened to be captured.
+ */
+function activeMemberOf(session: RuntimeSession): string {
+  return (session as unknown as { activeMemberName: string }).activeMemberName;
 }
 
 /** Who a fixture Call belongs to. Threaded explicitly so a second organization is expressible. */
@@ -261,6 +278,20 @@ describe.sequential("Call artifact context history", () => {
     return db.db.select().from(callArtifactMessages)
       .where(eq(callArtifactMessages.callId, callId))
       .orderBy(asc(callArtifactMessages.executionAttempt), asc(callArtifactMessages.sequence));
+  }
+
+  /** Every structural row this Call produced, in the order the selectors will read them. */
+  async function structureOf(callId: string) {
+    const boundaries = await db.db.select().from(callHandoffBoundaries)
+      .where(eq(callHandoffBoundaries.callId, callId))
+      .orderBy(asc(callHandoffBoundaries.handoffNumber));
+    const snapshotRows = await db.db.select().from(callArtifactContextSnapshots)
+      .where(eq(callArtifactContextSnapshots.callId, callId))
+      .orderBy(asc(callArtifactContextSnapshots.handoffGeneration));
+    const membership = await db.db.select().from(callArtifactContextSnapshotMessages)
+      .where(eq(callArtifactContextSnapshotMessages.callId, callId))
+      .orderBy(asc(callArtifactContextSnapshotMessages.snapshotId), asc(callArtifactContextSnapshotMessages.ordinal));
+    return { boundaries, snapshots: snapshotRows, membership };
   }
 
   it("stamps a default handoff generation of 0 on captured messages", async () => {
@@ -760,19 +791,6 @@ describe.sequential("Call artifact context history", () => {
       };
     }
 
-    async function structureOf(callId: string) {
-      const boundaries = await db.db.select().from(callHandoffBoundaries)
-        .where(eq(callHandoffBoundaries.callId, callId))
-        .orderBy(asc(callHandoffBoundaries.handoffNumber));
-      const snapshotRows = await db.db.select().from(callArtifactContextSnapshots)
-        .where(eq(callArtifactContextSnapshots.callId, callId))
-        .orderBy(asc(callArtifactContextSnapshots.handoffGeneration));
-      const membership = await db.db.select().from(callArtifactContextSnapshotMessages)
-        .where(eq(callArtifactContextSnapshotMessages.callId, callId))
-        .orderBy(asc(callArtifactContextSnapshotMessages.snapshotId), asc(callArtifactContextSnapshotMessages.ordinal));
-      return { boundaries, snapshots: snapshotRows, membership };
-    }
-
     it("keeps only capture-allowed references, in the projected order, numbered from 1", async () => {
       const { callId, authority, messageIds } = await fixture("membership");
 
@@ -1068,6 +1086,429 @@ describe.sequential("Call artifact context history", () => {
         authority, callId, projectedMessageIds: [messageIds[0]!, messageIds[0]!],
       }))).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
       expect((await structureOf(callId)).boundaries).toHaveLength(0);
+    });
+  });
+  /**
+   * The live transfer with structural persistence wired around it exactly as the worker wires
+   * it: a real leased execution, the real `ContextSnapshotService`, the real `performHandoff`.
+   *
+   * Two claims are under test and they pull in opposite directions. An artifact-side database
+   * fault must NOT strand a caller with the wrong Assistant -- the conversation outranks its
+   * record. A FENCE failure must, because a worker that has lost its lease going on to mutate a
+   * live Call is precisely what the fence exists to prevent. A single blanket `catch` around
+   * `prepare()` satisfies the first and destroys the second, so both are pinned here.
+   */
+  describe.sequential("structural truth around the live transfer", () => {
+    const FAREWELL = "One moment, connecting you to payments.";
+    const ARRIVAL = "Payments here, what can I settle for you?";
+    const OPENING = "I need to pay my bill";
+
+    const toPayments = (text: string) => () => ({
+      text, toolCalls: [{ callId: "c1", name: "handoff_to_payments", arguments: "{}" }],
+    });
+    const toGreeter = (text: string) => () => ({
+      text, toolCalls: [{ callId: "c2", name: "handoff_to_greeter", arguments: "{}" }],
+    });
+    const settled = () => ({ text: "Your balance is settled.", toolCalls: [] });
+
+    /** A driver-level fault: no `code`, nothing structural to classify, purely a bad write. */
+    const driverFault = () => new Error("connection terminated unexpectedly");
+
+    async function handoffSquad(label: string, options: {
+      contextEngineeringPlan?: Record<string, unknown>;
+      rejectionPlan?: Record<string, unknown>;
+      handoffPolicy?: Record<string, unknown>;
+      returnTool?: boolean;
+    } = {}): Promise<string> {
+      const greeterId = await publishedAssistant(`Transfer greeter ${label}`, {
+        enabled: true, assistantName: "Concierge", userName: "Guest",
+      });
+      const paymentsId = await publishedAssistant(`Transfer payments ${label}`, {
+        enabled: true, assistantName: "Payments", userName: "Guest",
+      });
+      const response = await inject({
+        method: "POST", url: "/dashboard/v1/squads", headers: { cookie: primary.cookie },
+        payload: {
+          name: `Transfer squad ${label}`,
+          entryMemberName: "greeter",
+          ...(options.handoffPolicy ? { handoffPolicy: options.handoffPolicy } : {}),
+          members: [
+            {
+              assistantId: greeterId, memberName: "greeter",
+              handoffTools: [{
+                name: "handoff_to_payments",
+                destinations: [{ kind: "member", toMemberName: "payments" }],
+                contextEngineeringPlan: options.contextEngineeringPlan ?? {
+                  historyMode: "full", includePreviousSystemPrompt: false, variableMode: "all",
+                },
+                ...(options.rejectionPlan ? { rejectionPlan: options.rejectionPlan } : {}),
+                messages: [
+                  { type: "request-start", variants: [{ contentMode: "custom", content: FAREWELL }] },
+                  {
+                    type: "request-complete", role: "system",
+                    variants: [{ contentMode: "custom", content: ARRIVAL }],
+                  },
+                ],
+              }],
+            },
+            {
+              assistantId: paymentsId, memberName: "payments",
+              ...(options.returnTool
+                ? {
+                    handoffTools: [{
+                      name: "handoff_to_greeter",
+                      destinations: [{ kind: "member", toMemberName: "greeter" }],
+                      contextEngineeringPlan: {
+                        historyMode: "full", includePreviousSystemPrompt: false, variableMode: "all",
+                      },
+                    }],
+                  }
+                : {}),
+            },
+          ],
+        },
+      });
+      expect(response.statusCode).toBe(201);
+      return json<any>(response).id as string;
+    }
+
+    /**
+     * A Squad Call carried all the way to a live, leased execution.
+     *
+     * Provisioned and claimed for real rather than hand-built, because the whole point of the
+     * fence is that it reads `runtime_sessions` -- a fabricated session id would make every
+     * ownership assertion below vacuous.
+     */
+    async function liveSquadCall(input: { squadId: string; workerId: string; priorAttempts?: number }) {
+      const created = await inject({
+        method: "POST", url: "/dashboard/v1/calls", headers: { cookie: primary.cookie },
+        payload: { transport: { type: "web" }, squadId: input.squadId },
+      });
+      expect(created.statusCode).toBe(201);
+      const call = json<any>(created);
+      const provisioned = await provisioning.provision(dispatchInput(call, primary));
+
+      // Burn attempts on purpose where a test asks for it, so "the attempt recorded is the
+      // claim's" cannot pass on a hardcoded 1.
+      for (let index = 0; index < (input.priorAttempts ?? 0); index += 1) {
+        await executions.claim(provisioned.id, `${input.workerId}-prior-${index}`, `job-prior-${index}`, { leaseMs: 10 });
+        await new Promise<void>((resolve) => { setTimeout(resolve, 40); });
+      }
+
+      const claim = await executions.claim(provisioned.id, input.workerId, `job-${input.workerId}`);
+      const graph = await squadResolver.resolveAdmittedSquad(primary.orgId, claim.admission.squad!);
+      const plan = deriveEffectiveTranscriptPlan({
+        assistantVersionId: claim.admission.assistantVersionId,
+        snapshot: claim.admission.snapshot,
+      });
+      expect(plan.enabled).toBe(true);
+      const artifact = await transcripts.ensureArtifact({ orgId: primary.orgId, callId: call.id, plan });
+      const sink = transcripts.createSink({
+        orgId: primary.orgId, callId: call.id, artifactId: artifact.artifactId, executionAttempt: claim.attempt,
+      });
+      const authority: RuntimeExecutionAuthority = {
+        sessionId: provisioned.id,
+        attempt: claim.attempt,
+        workerId: input.workerId,
+        jobId: `job-${input.workerId}`,
+        leaseToken: claim.leaseToken,
+      };
+      return {
+        callId: call.id as string,
+        claim,
+        sink,
+        authority,
+        directory: new RuntimeGraphDirectory(graph, primary.orgId, squadResolver),
+      };
+    }
+
+    /** Drives one conversation through the REAL session, wired the way the worker wires it. */
+    async function runTransfer(input: {
+      squadId: string;
+      workerId: string;
+      replies: Array<() => { text: string; toolCalls: Array<{ callId: string; name: string; arguments: string }> }>;
+      contextHistory?: RuntimeContextHistorySink;
+      authority?: (real: RuntimeExecutionAuthority) => RuntimeExecutionAuthority;
+      utterances?: string[];
+      priorAttempts?: number;
+    }) {
+      const live = await liveSquadCall({
+        squadId: input.squadId, workerId: input.workerId, ...(input.priorAttempts ? { priorAttempts: input.priorAttempts } : {}),
+      });
+      const harness = sessionHarness({ replies: input.replies });
+      const session = new RuntimeSession(
+        live.claim.admission, harness.adapters, undefined, live.directory, undefined,
+        live.sink, undefined, live.claim.attempt,
+        input.contextHistory ?? snapshots,
+        input.authority ? input.authority(live.authority) : live.authority,
+      );
+      await session.start();
+      for (const utterance of input.utterances ?? [OPENING]) await harness.say(utterance);
+      const end = session.waitForEnd();
+      await session.stop();
+      return { ...live, session, harness, end: await end };
+    }
+
+    it("records exactly one completed boundary carrying the members and plan the transfer used", async () => {
+      const squadId = await handoffSquad("completed");
+      const { callId, claim, session, harness } = await runTransfer({
+        squadId, workerId: "worker-transfer-completed",
+        replies: [toPayments("Passing you across."), settled],
+      });
+
+      expect(activeMemberOf(session)).toBe("payments");
+      expect(harness.spoken).toContain(FAREWELL);
+
+      const { boundaries, snapshots: snapshotRows, membership } = await structureOf(callId);
+      expect(boundaries).toHaveLength(1);
+      expect(boundaries[0]).toMatchObject({
+        state: "completed",
+        handoffNumber: 1,
+        fromMemberName: "greeter",
+        toMemberName: "payments",
+        contextPlanType: "full",
+        boundaryExecutionAttempt: claim.attempt,
+      });
+      // Only the allowlisted plan parameters, and only the ones the plan actually carries.
+      expect(boundaries[0]!.contextPlanSafeParameters)
+        .toEqual({ includePreviousSystemPrompt: false, variableMode: "all" });
+
+      expect(snapshotRows).toHaveLength(1);
+      expect(snapshotRows[0]).toMatchObject({
+        handoffBoundaryId: boundaries[0]!.id,
+        handoffGeneration: 1,
+      });
+      expect(membership.length).toBeGreaterThan(0);
+      expect(membership.every((row) => row.orgId === primary.orgId && row.callId === callId)).toBe(true);
+    });
+
+    it("records the claim's own attempt, and completes under the attempt that prepared", async () => {
+      const squadId = await handoffSquad("attempt");
+      const prepared: PrepareHandoffStructureInput[] = [];
+      const completed: CompleteHandoffStructureInput[] = [];
+      const recording: RuntimeContextHistorySink = {
+        async prepare(input) { prepared.push(input); return snapshots.prepare(input); },
+        async complete(input) { completed.push(input); return snapshots.complete(input); },
+      };
+
+      // A displaced first claim makes this the SECOND attempt, so a hardcoded 1 anywhere in the
+      // wiring fails here instead of passing by coincidence.
+      const { callId, claim } = await runTransfer({
+        squadId, workerId: "worker-transfer-attempt", priorAttempts: 1,
+        contextHistory: recording,
+        replies: [toPayments("Passing you across."), settled],
+      });
+      expect(claim.attempt).toBe(2);
+
+      expect(prepared).toHaveLength(1);
+      expect(prepared[0]!.executionAttempt).toBe(claim.attempt);
+      expect(prepared[0]!.authority.attempt).toBe(claim.attempt);
+      expect(prepared[0]!.authority.sessionId).toBe(claim.admission.sessionId);
+      expect(completed).toHaveLength(1);
+      expect(completed[0]!.authority.attempt).toBe(prepared[0]!.authority.attempt);
+      expect(completed[0]!.handoffNumber).toBe(prepared[0]!.handoffNumber);
+
+      const { boundaries } = await structureOf(callId);
+      expect(boundaries[0]).toMatchObject({ state: "completed", boundaryExecutionAttempt: claim.attempt });
+    });
+
+    it("takes membership from the projection captured BEFORE the swap, not after it", async () => {
+      const squadId = await handoffSquad("projection", {
+        contextEngineeringPlan: {
+          historyMode: "last-n",
+          lastMessageCount: 2,
+          includePreviousSystemPrompt: true,
+          variableMode: "selected",
+          selectedVariables: ["cardNumber"],
+        },
+      });
+      const { callId, session } = await runTransfer({
+        squadId, workerId: "worker-transfer-projection",
+        replies: [toPayments("Passing you across."), settled],
+      });
+      expect(activeMemberOf(session)).toBe("payments");
+
+      const rows = await messagesOf(callId);
+      const outgoing = rows.filter((row) => row.handoffGeneration === 0);
+      const arriving = rows.filter((row) => row.handoffGeneration === 1);
+      expect(outgoing.length).toBeGreaterThan(2);
+      expect(arriving.length).toBeGreaterThan(0);
+
+      const { boundaries, membership } = await structureOf(callId);
+      // The literal last two of what the model held when the projection ran -- not the last two
+      // rows of the Call, which now include the arriving member's own turns.
+      expect(membership.map((row) => row.artifactMessageId)).toEqual(outgoing.slice(-2).map((row) => row.id));
+      expect(membership.map((row) => row.ordinal)).toEqual([1, 2]);
+      for (const row of arriving) {
+        expect(membership.some((entry) => entry.artifactMessageId === row.id)).toBe(false);
+      }
+
+      // The provenance ordinal is the outgoing generation's, so a prepare that had run AFTER
+      // the swap would record a larger one and a bumped handoff number.
+      expect(boundaries[0]).toMatchObject({
+        handoffNumber: 1,
+        contextPlanType: "last-n",
+        outgoingGenerationLastCommitOrdinal: outgoing.length,
+      });
+      expect(boundaries[0]!.contextPlanSafeParameters)
+        .toEqual({ includePreviousSystemPrompt: true, lastMessageCount: 2, variableMode: "selected" });
+      expect(JSON.stringify(boundaries[0])).not.toContain("cardNumber");
+    });
+
+    it("still transfers the caller when structural persistence fails on an ordinary fault", async () => {
+      // A live conversation outranks its artifact: neither a driver-level fault nor a
+      // structural conflict may leave the caller talking to the member that said goodbye.
+      for (const [label, failure] of [
+        ["driver", driverFault],
+        ["conflict", () => Errors.conflict("HANDOFF_BOUNDARY_CONFLICT", "A different handoff was already recorded.")],
+      ] as const) {
+        const squadId = await handoffSquad(`persistence-${label}`);
+        const { callId, session } = await runTransfer({
+          squadId, workerId: `worker-transfer-persist-${label}`,
+          contextHistory: {
+            async prepare() { throw failure(); },
+            async complete() { throw failure(); },
+          },
+          replies: [toPayments("Passing you across."), settled],
+        });
+
+        expect(activeMemberOf(session)).toBe("payments");
+        const rows = await messagesOf(callId);
+        expect(rows.some((row) => row.memberName === "payments" && row.handoffGeneration === 1)).toBe(true);
+        expect((await structureOf(callId)).boundaries).toHaveLength(0);
+      }
+    });
+
+    it("leaves the boundary prepared when only completion fails, never falsely completed", async () => {
+      const squadId = await handoffSquad("completion-fault");
+      const { callId, session } = await runTransfer({
+        squadId, workerId: "worker-transfer-completion-fault",
+        contextHistory: {
+          prepare: (input) => snapshots.prepare(input),
+          async complete() { throw driverFault(); },
+        },
+        replies: [toPayments("Passing you across."), settled],
+      });
+
+      expect(activeMemberOf(session)).toBe("payments");
+      const { boundaries, membership } = await structureOf(callId);
+      expect(boundaries).toHaveLength(1);
+      // `prepared` is the honest record: the write that would have proven the transition never
+      // landed, and nothing in 4D is authorized to promote it afterwards.
+      expect(boundaries[0]!.state).toBe("prepared");
+      expect(membership.length).toBeGreaterThan(0);
+    });
+
+    it("refuses to transfer at all when the execution has lost the Call", async () => {
+      const squadId = await handoffSquad("stale-authority");
+      // Well-formed, and wrong. Only the live row can tell it apart from the real token, which
+      // is what makes this the fence rather than a shape check.
+      const { callId, session, end } = await runTransfer({
+        squadId, workerId: "worker-transfer-stale",
+        authority: (real) => ({ ...real, leaseToken: "A".repeat(43) }),
+        replies: [toPayments("Passing you across."), settled],
+      });
+
+      // THE discriminating assertion for the ownership/persistence split: a swallowed fence
+      // failure would leave the caller on "payments" here.
+      expect(activeMemberOf(session)).toBe("greeter");
+      expect(end.reason).toBe("failed");
+
+      const rows = await messagesOf(callId);
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows.every((row) => row.handoffGeneration === 0)).toBe(true);
+      expect(rows.every((row) => row.memberName === "greeter")).toBe(true);
+      expect(rows.some((row) => row.content === ARRIVAL)).toBe(false);
+      expect((await structureOf(callId)).boundaries).toHaveLength(0);
+    });
+
+    it("writes no boundary and bumps no generation for a handoff that never happened", async () => {
+      const squadId = await handoffSquad("rejected", {
+        rejectionPlan: {
+          mode: "on-condition",
+          conditions: [{ kind: "template", expression: "true" }],
+          operator: "and",
+          message: "I cannot transfer you right now.",
+        },
+      });
+      const { callId, session } = await runTransfer({
+        squadId, workerId: "worker-transfer-rejected",
+        replies: [toPayments("Passing you across."), settled],
+      });
+
+      expect(activeMemberOf(session)).toBe("greeter");
+      const { boundaries, snapshots: snapshotRows, membership } = await structureOf(callId);
+      expect(boundaries).toHaveLength(0);
+      expect(snapshotRows).toHaveLength(0);
+      expect(membership).toHaveLength(0);
+      expect((await messagesOf(callId)).every((row) => row.handoffGeneration === 0)).toBe(true);
+    });
+
+    it("writes no second boundary for a handoff refused by the policy limit", async () => {
+      const squadId = await handoffSquad("limit", { returnTool: true, handoffPolicy: { maxHandoffsPerCall: 1 } });
+      const { callId, session } = await runTransfer({
+        squadId, workerId: "worker-transfer-limit",
+        replies: [toPayments("Passing you across."), toGreeter("Back to the front desk."), settled],
+      });
+
+      // The first transfer happened; the second was refused, so the caller stays on payments.
+      expect(activeMemberOf(session)).toBe("payments");
+      const { boundaries, snapshots: snapshotRows } = await structureOf(callId);
+      expect(boundaries).toHaveLength(1);
+      expect(boundaries[0]).toMatchObject({ state: "completed", handoffNumber: 1 });
+      expect(snapshotRows).toHaveLength(1);
+      expect(Math.max(...(await messagesOf(callId)).map((row) => row.handoffGeneration))).toBe(1);
+    });
+
+    it("gives A -> B -> A two distinct boundaries and three generations", async () => {
+      const squadId = await handoffSquad("round-trip", { returnTool: true });
+      const { callId, session } = await runTransfer({
+        squadId, workerId: "worker-transfer-round-trip",
+        replies: [toPayments("Passing you across."), toGreeter("Back to the front desk."), settled],
+      });
+
+      expect(activeMemberOf(session)).toBe("greeter");
+      const { boundaries, snapshots: snapshotRows, membership } = await structureOf(callId);
+      // Two transfers, not one merged record: the member NAME repeats and the generation does
+      // not, which is exactly the collapse a name-keyed history would produce.
+      expect(boundaries.map((row) => row.handoffNumber)).toEqual([1, 2]);
+      expect(boundaries.every((row) => row.state === "completed")).toBe(true);
+      expect(boundaries.map((row) => [row.fromMemberName, row.toMemberName]))
+        .toEqual([["greeter", "payments"], ["payments", "greeter"]]);
+      expect(new Set(boundaries.map((row) => row.id)).size).toBe(2);
+      expect(snapshotRows.map((row) => row.handoffGeneration)).toEqual([1, 2]);
+      expect(new Set(membership.map((row) => row.snapshotId)).size).toBe(2);
+
+      const rows = await messagesOf(callId);
+      const generations = rows.map((row) => row.handoffGeneration);
+      expect([...new Set(generations)].sort((a, b) => a - b)).toEqual([0, 1, 2]);
+      expect([...generations].sort((a, b) => a - b)).toEqual(generations);
+      expect(rows.filter((row) => row.memberName === "greeter").map((row) => row.handoffGeneration))
+        .toEqual(expect.arrayContaining([0, 2]));
+    });
+
+    it("never lets structural identity or fencing material reach a model request", async () => {
+      const squadId = await handoffSquad("provider-payload", { returnTool: true });
+      const { harness } = await runTransfer({
+        squadId, workerId: "worker-transfer-provider-payload",
+        replies: [toPayments("Passing you across."), toGreeter("Back to the front desk."), settled],
+      });
+
+      expect(harness.modelRequests.length).toBeGreaterThan(0);
+      const rendered = JSON.stringify(harness.modelRequests);
+      for (const leak of [
+        "logicalMessageId", "handoffGeneration", "boundaryId", "executionAttempt",
+        "leaseToken", "cmsg_", "chb_", "ccs_", "handoffNumber",
+      ]) {
+        expect(rendered).not.toContain(leak);
+      }
+      for (const request of harness.modelRequests) {
+        for (const message of request.messages) {
+          expect(Object.keys(message as object).every(
+            (key) => ["role", "content", "toolCalls", "toolCallId", "isError"].includes(key),
+          )).toBe(true);
+        }
+      }
     });
   });
 });

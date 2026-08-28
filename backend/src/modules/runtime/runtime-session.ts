@@ -19,6 +19,10 @@ import { deriveEffectiveTranscriptPlan, type EffectiveTranscriptPlan } from "./t
 import { deriveEffectiveLoggingPlan, type EffectiveLoggingPlan } from "./logging/log-plan.js";
 import { normalizeLogErrorCode, type CallArtifactLogEventType, type CallArtifactLogOutcome } from "./logging/call-artifact-log-events.js";
 import { NOOP_CALL_ARTIFACT_LOGGER, type CallArtifactLogger } from "./logging/call-artifact-logger.js";
+import {
+  isExecutionOwnershipFailure, type RuntimeContextHistorySink,
+} from "./context-history/runtime-context-history-sink.js";
+import type { RuntimeExecutionAuthority } from "./runtime-execution-fence.js";
 
 export type AdmittedAssistantRuntime = {
   /** Carried so the worker can resolve org-scoped Tools without a second lookup. */
@@ -258,12 +262,34 @@ export class RuntimeSession {
      * DOES retain is checked below instead of trusted.
      */
     private readonly executionAttempt: number = 1,
+    /**
+     * Where structural handoff truth goes. Absent in unit tests, which retain nothing.
+     *
+     * A seam rather than the service, so a session stays constructible without a database --
+     * the same reason `messageSink` is one.
+     */
+    private readonly contextHistory?: RuntimeContextHistorySink,
+    /**
+     * This execution's fencing authority.
+     *
+     * The session did not previously hold one: the worker owned it and used it for heartbeat
+     * and finish. Structural handoff writes need it for exactly the same reason those do -- a
+     * worker that has lost its lease must not be able to write this Call's history, and must
+     * not go on transferring its caller either.
+     */
+    private readonly executionAuthority?: RuntimeExecutionAuthority,
   ) {
     // A session that retains anything must agree with its producers about which attempt it is.
     // Defaulting silently here would mint logical identities under attempt 1 while the sink
     // wrote rows under attempt 2 -- the same utterance recorded twice, or a collision.
     if (messageSink && !(Number.isInteger(executionAttempt) && executionAttempt >= 1)) {
       throw new Error("A RuntimeSession with a message sink requires its real execution attempt.");
+    }
+    // Half-wired is worse than unwired: structural writes would be skipped silently, and the
+    // read side cannot tell "never configured" apart from "configured and lost". Both absent
+    // and both present are the only compositions that describe something true.
+    if (contextHistory && !executionAuthority) {
+      throw new Error("A RuntimeSession with a context history sink requires an execution authority.");
     }
     this.endPromise = new Promise((resolve) => { this.resolveEnd = resolve; });
     // Built once from the admitted version, so the advertised set cannot drift mid-call.
@@ -839,7 +865,27 @@ export class RuntimeSession {
     const extracted = await this.extractVariables(tool);
     if (controller.signal.aborted || this.state !== "running") return "aborted";
 
+    /**
+     * Structural truth is written BEFORE the in-memory swap: a record must never be able to
+     * claim a handoff the live session had not yet performed.
+     */
+    const handoffNumber = this.handoffState.handoffsSoFar + 1;
+    const prepared = await this.prepareHandoffStructure({
+      handoffNumber,
+      fromMemberName: fromMember,
+      toMemberName: resolved.memberName,
+      contextPlanType: outcome.contextPlanType,
+      contextPlanSafeParameters: outcome.contextPlanSafeParameters,
+      projectedMessageIds: outcome.context.messages.map((entry) => entry.logicalMessageId),
+    });
+
     await this.applyTransfer(resolved, { ...outcome.context, variables: extracted });
+
+    // Only now has the transition actually linearized, and this live execution is the only
+    // thing that knows it. Skipped when nothing was prepared: there is no boundary to promote,
+    // and asking to promote one that was never written would report success for a record the
+    // read side will correctly see as missing.
+    if (prepared) await this.completeHandoffStructure(handoffNumber);
     /**
      * Emitted AFTER the transfer, so it is recorded under the ARRIVING member's policy.
      *
@@ -878,6 +924,79 @@ export class RuntimeSession {
     }
 
     return { output: `Control passed to ${resolved.memberName}.` };
+  }
+
+  /**
+   * Records what the arriving member is about to be shown, before it is shown.
+   *
+   * The two ways this can fail are deliberately NOT handled the same way, and conflating them
+   * with one blanket catch would be a real defect rather than a stylistic one:
+   *
+   * - A PERSISTENCE fault -- a driver error, a constraint, a structural conflict -- is
+   *   best-effort. A live conversation outranks its artifact, exactly as transcript and log
+   *   capture already are, so the caller is transferred anyway and the missing boundary reads
+   *   as a degraded artifact through the read-side integrity check.
+   * - An OWNERSHIP failure is not best-effort at all. It says this execution no longer holds
+   *   the Call, and a worker without a lease must not go on mutating a session another worker
+   *   has taken over. Swallowing it would let a lease-less worker keep driving a live caller,
+   *   which is the single thing the execution fence exists to prevent.
+   *
+   * Returns whether a boundary genuinely exists, so a swallowed persistence fault can never
+   * lead to a completion write against a record that was never written.
+   */
+  private async prepareHandoffStructure(input: {
+    handoffNumber: number;
+    fromMemberName: string | null;
+    toMemberName: string;
+    contextPlanType: string;
+    contextPlanSafeParameters: Record<string, unknown>;
+    projectedMessageIds: readonly string[];
+  }): Promise<boolean> {
+    if (!this.contextHistory || !this.executionAuthority) return false;
+    try {
+      const boundary = await this.contextHistory.prepare({
+        authority: this.executionAuthority,
+        orgId: this.admission.orgId,
+        callId: this.admission.callId,
+        handoffNumber: input.handoffNumber,
+        executionAttempt: this.executionAttempt,
+        fromMemberName: input.fromMemberName,
+        toMemberName: input.toMemberName,
+        contextPlanType: input.contextPlanType,
+        contextPlanSafeParameters: input.contextPlanSafeParameters,
+        // The session's commit ordinal, which counts suppressed messages too -- provenance for
+        // the outgoing segment, never the selector's cutoff.
+        outgoingGenerationLastCommitOrdinal: this.commitOrdinal,
+        projectedMessageIds: input.projectedMessageIds,
+      });
+      return boundary !== null;
+    } catch (error) {
+      if (isExecutionOwnershipFailure(error)) throw error;
+      return false;
+    }
+  }
+
+  /**
+   * Promotes the boundary now that `applyTransfer` has returned.
+   *
+   * The same split as preparation, one step later. A persistence fault leaves the boundary
+   * `prepared`, which is the honest record rather than a lost one: nothing in this design is
+   * authorized to promote it afterwards, so a surviving `prepared` row correctly reads as
+   * degraded. An ownership failure means the Call was taken over between the swap and this
+   * write, and this execution has no business continuing to drive it.
+   */
+  private async completeHandoffStructure(handoffNumber: number): Promise<void> {
+    if (!this.contextHistory || !this.executionAuthority) return;
+    try {
+      await this.contextHistory.complete({
+        authority: this.executionAuthority,
+        orgId: this.admission.orgId,
+        callId: this.admission.callId,
+        handoffNumber,
+      });
+    } catch (error) {
+      if (isExecutionOwnershipFailure(error)) throw error;
+    }
   }
 
   /**
