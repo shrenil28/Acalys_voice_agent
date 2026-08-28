@@ -20,6 +20,14 @@ import { RuntimeSquadResolutionService } from "../../src/modules/runtime/runtime
 import type { RuntimeContextMessage } from "../../src/modules/runtime/runtime-adapters.js";
 import type { RuntimeExecutionAuthority } from "../../src/modules/runtime/runtime-execution-fence.js";
 import {
+  ArtifactHistorySelectorService,
+  HistoryDegradedError,
+} from "../../src/modules/runtime/context-history/artifact-history-selector.service.js";
+import {
+  FullMessageHistoryPolicyUnresolvedError,
+  resolveFullMessageHistoryEffective,
+} from "../../src/modules/runtime/context-history/full-message-history-policy.js";
+import {
   ContextSnapshotService,
   type CompleteHandoffStructureInput,
   type PrepareHandoffStructureInput,
@@ -151,6 +159,7 @@ describe.sequential("Call artifact context history", () => {
   let transcripts: TranscriptCaptureService;
   let squadResolver: RuntimeSquadResolutionService;
   let snapshots: ContextSnapshotService;
+  let selector: ArtifactHistorySelectorService;
   let primary: Owner;
 
   const inject = (options: Parameters<NestFastifyApplication["inject"]>[0]) =>
@@ -176,6 +185,7 @@ describe.sequential("Call artifact context history", () => {
     transcripts = app.get(TranscriptCaptureService);
     squadResolver = app.get(RuntimeSquadResolutionService);
     snapshots = app.get(ContextSnapshotService);
+    selector = app.get(ArtifactHistorySelectorService);
     provisioning = new RuntimeProvisioningService(db, new FakeRoomAdapter(), app.get(RuntimeToolResolutionService));
     primary = await signup("context-history-owner@example.com", "Context History Org");
   });
@@ -1511,4 +1521,346 @@ describe.sequential("Call artifact context history", () => {
       }
     });
   });
+  describe.sequential("reading the two history modes", () => {
+    const OPENING = "I need to pay my bill";
+    const toPayments = (text: string) => () => ({
+      text, toolCalls: [{ callId: "c1", name: "handoff_to_payments", arguments: "{}" }],
+    });
+    const settled = () => ({ text: "Your balance is settled.", toolCalls: [] });
+    const toGreeter = (text: string) => () => ({
+      text, toolCalls: [{ callId: "c2", name: "handoff_to_greeter", arguments: "{}" }],
+    });
+
+    /**
+     * The sibling block's helper lives in its own scope, so this block builds its own rather
+     * than widening one describe's fixtures into another's.
+     */
+    async function readSquadCall(squadId: string, workerId: string) {
+      const created = await inject({
+        method: "POST", url: "/dashboard/v1/calls", headers: { cookie: primary.cookie },
+        payload: { transport: { type: "web" }, squadId },
+      });
+      expect(created.statusCode).toBe(201);
+      const call = json<any>(created);
+      const provisioned = await provisioning.provision(dispatchInput(call, primary));
+      const claim = await executions.claim(provisioned.id, workerId, `job-${workerId}`);
+      const graph = await squadResolver.resolveAdmittedSquad(primary.orgId, claim.admission.squad!);
+      const plan = deriveEffectiveTranscriptPlan({
+        assistantVersionId: claim.admission.assistantVersionId,
+        snapshot: claim.admission.snapshot,
+      });
+      const artifact = await transcripts.ensureArtifact({ orgId: primary.orgId, callId: call.id, plan });
+      const sink = transcripts.createSink({
+        orgId: primary.orgId, callId: call.id, artifactId: artifact.artifactId, executionAttempt: claim.attempt,
+      });
+      const authority: RuntimeExecutionAuthority = {
+        sessionId: provisioned.id, attempt: claim.attempt,
+        workerId, jobId: `job-${workerId}`, leaseToken: claim.leaseToken,
+      };
+      return {
+        callId: call.id as string, claim, sink, authority,
+        directory: new RuntimeGraphDirectory(graph, primary.orgId, squadResolver),
+      };
+    }
+
+    async function transferredCall(label: string, options: {
+      contextEngineeringPlan?: Record<string, unknown>;
+      paymentsCaptures?: boolean;
+      contextHistory?: (real: ContextSnapshotService) => RuntimeContextHistorySink;
+      returnTool?: boolean;
+    } = {}) {
+      const greeterId = await publishedAssistant(`Read greeter ${label}`, {
+        enabled: true, assistantName: "Concierge", userName: "Guest",
+      });
+      // A member whose capture is OFF leaves no rows at all -- the discriminator the whole
+      // final-context design exists for.
+      const paymentsId = await publishedAssistant(`Read payments ${label}`, {
+        enabled: options.paymentsCaptures ?? true, assistantName: "Payments", userName: "Guest",
+      });
+      const created = await inject({
+        method: "POST", url: "/dashboard/v1/squads", headers: { cookie: primary.cookie },
+        payload: {
+          name: `Read squad ${label}`,
+          entryMemberName: "greeter",
+          members: [
+            {
+              assistantId: greeterId, memberName: "greeter",
+              handoffTools: [{
+                name: "handoff_to_payments",
+                destinations: [{ kind: "member", toMemberName: "payments" }],
+                contextEngineeringPlan: options.contextEngineeringPlan ?? {
+                  historyMode: "full", includePreviousSystemPrompt: false, variableMode: "all",
+                },
+              }],
+            },
+            {
+              assistantId: paymentsId, memberName: "payments",
+              ...(options.returnTool
+                ? {
+                    handoffTools: [{
+                      name: "handoff_to_greeter",
+                      destinations: [{ kind: "member", toMemberName: "greeter" }],
+                      contextEngineeringPlan: {
+                        historyMode: "full", includePreviousSystemPrompt: false, variableMode: "all",
+                      },
+                    }],
+                  }
+                : {}),
+            },
+          ],
+        },
+      });
+      expect(created.statusCode).toBe(201);
+      const squadId = json<any>(created).id as string;
+
+      const live = await readSquadCall(squadId, `read-${label}`);
+      const harness = sessionHarness({
+        replies: options.returnTool
+          ? [toPayments("Connecting you."), toGreeter("Back to the front desk."), settled]
+          : [toPayments("Connecting you."), settled],
+      });
+      const session = new RuntimeSession(
+        live.claim.admission, harness.adapters, undefined, live.directory, undefined,
+        live.sink, undefined, live.claim.attempt,
+        options.contextHistory ? options.contextHistory(snapshots) : snapshots,
+        live.authority,
+      );
+      await session.start();
+      // One utterance drives every reply: the turn loop keeps calling the model while the
+      // previous response carried tool calls, so a round trip is three replies to one thing
+      // the caller said, not three things.
+      await harness.say(OPENING);
+      if (!options.returnTool) await harness.say("Card ending 4242 please");
+      const end = session.waitForEnd();
+      await session.stop();
+      await end;
+      return { callId: live.callId as string, squadId };
+    }
+
+    it("returns every capture-allowed message for full history, in Call order", async () => {
+      const { callId } = await transferredCall("full");
+      const rows = await selector.selectFullHistory({ orgId: primary.orgId, callId });
+      const durable = await messagesOf(callId);
+      expect(rows.map((row) => row.id)).toEqual(durable.map((row) => row.id));
+      // Both segments are present: full history does not stop at a handoff.
+      expect(new Set(rows.map((row) => row.handoffGeneration))).toEqual(new Set([0, 1]));
+    });
+
+    it("returns the carried prefix plus the arriving segment for final context", async () => {
+      const { callId } = await transferredCall("final");
+      const rows = await selector.selectFinalContext({ orgId: primary.orgId, callId });
+
+      const [snapshot] = await db.db.select().from(callArtifactContextSnapshots)
+        .where(eq(callArtifactContextSnapshots.callId, callId));
+      const membership = await db.db.select().from(callArtifactContextSnapshotMessages)
+        .where(eq(callArtifactContextSnapshotMessages.snapshotId, snapshot!.id))
+        .orderBy(asc(callArtifactContextSnapshotMessages.ordinal));
+      const suffix = (await messagesOf(callId)).filter((row) => row.handoffGeneration === 1);
+
+      expect(rows.map((row) => row.id)).toEqual([
+        ...membership.map((row) => row.artifactMessageId),
+        ...suffix.map((row) => row.id),
+      ]);
+    });
+
+    it("uses the snapshot's generation when the arriving member captured nothing at all", async () => {
+      // THE discriminator. Generation 1 has zero rows, so inferring the suffix generation from
+      // the last durable row would resolve to 0 and drag the greeter's whole segment back in.
+      const { callId } = await transferredCall("suppressed", { paymentsCaptures: false });
+      const durable = await messagesOf(callId);
+      expect(durable.every((row) => row.handoffGeneration === 0)).toBe(true);
+
+      const [snapshot] = await db.db.select().from(callArtifactContextSnapshots)
+        .where(eq(callArtifactContextSnapshots.callId, callId));
+      expect(snapshot!.handoffGeneration).toBe(1);
+
+      const membership = await db.db.select().from(callArtifactContextSnapshotMessages)
+        .where(eq(callArtifactContextSnapshotMessages.snapshotId, snapshot!.id))
+        .orderBy(asc(callArtifactContextSnapshotMessages.ordinal));
+      const rows = await selector.selectFinalContext({ orgId: primary.orgId, callId });
+      expect(rows.map((row) => row.id)).toEqual(membership.map((row) => row.artifactMessageId));
+    });
+
+    it("makes final context and full history identical for a Call that never handed off", async () => {
+      const assistantId = await publishedAssistant("Read solo", {
+        enabled: true, assistantName: "Solo", userName: "Guest",
+      });
+      const { call } = await runConversation({
+        assistantId, workerId: "read-solo", utterances: ["hello there"],
+      });
+      const full = await selector.selectFullHistory({ orgId: primary.orgId, callId: call.id });
+      const final = await selector.selectFinalContext({ orgId: primary.orgId, callId: call.id });
+      expect(final.map((row) => row.id)).toEqual(full.map((row) => row.id));
+      expect(full.length).toBeGreaterThan(0);
+    });
+
+    it("returns nothing rather than inventing anything for a Call that said nothing", async () => {
+      const assistantId = await publishedAssistant("Read empty", {
+        enabled: false, assistantName: "Quiet", userName: "Guest",
+      });
+      const { call } = await runConversation({
+        assistantId, workerId: "read-empty", utterances: [],
+      });
+      expect(await selector.selectFullHistory({ orgId: primary.orgId, callId: call.id })).toEqual([]);
+      expect(await selector.selectFinalContext({ orgId: primary.orgId, callId: call.id })).toEqual([]);
+    });
+
+    it("never treats an execution attempt as a conversation boundary", async () => {
+      // A real Call cannot reach a second attempt with conversation in it -- a failed execution
+      // is permanently terminal -- so the row is planted directly. The point is the RULE: an
+      // attempt is internal ownership bookkeeping, and a selector that filtered to the latest
+      // one would silently drop the earlier half of a Call if that ever became reachable.
+      const { callId } = await transferredCall("attempts");
+      const existing = await messagesOf(callId);
+      expect(existing.length).toBeGreaterThan(0);
+      const planted = deriveArtifactMessageId({
+        orgId: primary.orgId, callId, executionAttempt: 2, ordinal: 1,
+      });
+      await db.db.insert(callArtifactMessages).values({
+        id: planted,
+        orgId: primary.orgId,
+        callId,
+        artifactId: existing[0]!.artifactId,
+        executionAttempt: 2,
+        sequence: 1,
+        role: "user",
+        content: "a second attempt said this",
+        isError: false,
+        memberName: existing[0]!.memberName,
+        assistantVersionId: existing[0]!.assistantVersionId,
+        handoffGeneration: 0,
+        msFromStart: 10,
+      });
+
+      const rows = await selector.selectFullHistory({ orgId: primary.orgId, callId });
+      // Both attempts, ordered by attempt then sequence -- not the latest attempt alone.
+      expect(rows.map((row) => row.id)).toContain(planted);
+      expect(rows.length).toBe(existing.length + 1);
+      expect(rows.at(-1)!.id).toBe(planted);
+    });
+
+    it("never returns another organization's rows", async () => {
+      const { callId } = await transferredCall("tenant");
+      const outsider = await signup("read-outsider@example.com", "Read Outsider Org");
+      expect(await selector.selectFullHistory({ orgId: outsider.orgId, callId })).toEqual([]);
+      // The structural rows are org-scoped too, so the foreign read finds no boundary and must
+      // not be able to reach this Call's messages by any route.
+      expect(await selector.selectFinalContext({ orgId: outsider.orgId, callId })).toEqual([]);
+    });
+
+    it("orders the prefix by snapshot ordinal, not by whatever the database returns", async () => {
+      const { callId } = await transferredCall("ordering");
+      const [snapshot] = await db.db.select().from(callArtifactContextSnapshots)
+        .where(eq(callArtifactContextSnapshots.callId, callId));
+      const membership = await db.db.select().from(callArtifactContextSnapshotMessages)
+        .where(eq(callArtifactContextSnapshotMessages.snapshotId, snapshot!.id))
+        .orderBy(asc(callArtifactContextSnapshotMessages.ordinal));
+      expect(membership.length).toBeGreaterThan(1);
+
+      const rows = await selector.selectFinalContext({ orgId: primary.orgId, callId });
+      const prefix = rows.slice(0, membership.length);
+      expect(prefix.map((row) => row.id)).toEqual(membership.map((row) => row.artifactMessageId));
+    });
+
+    describe.sequential("integrity, which always fails closed", () => {
+      it("accepts a well-formed Call", async () => {
+        const { callId } = await transferredCall("ok");
+        expect(await selector.checkIntegrity({ orgId: primary.orgId, callId })).toEqual({ valid: true });
+      });
+
+      it("refuses a surviving prepared boundary instead of reading past it", async () => {
+        // Produced the way a crash actually produces it: preparation lands, the transfer
+        // happens, and the completion write never does. Editing a completed row back to
+        // `prepared` is refused by the trigger Task 2 shipped, so that is asserted separately
+        // rather than used to manufacture the state.
+        const { callId } = await transferredCall("prepared", {
+          contextHistory: (real) => ({
+            prepare: (input) => real.prepare(input),
+            complete: async () => { throw new Error("connection terminated unexpectedly"); },
+          }),
+        });
+        const [boundary] = await db.db.select().from(callHandoffBoundaries)
+          .where(eq(callHandoffBoundaries.callId, callId));
+        expect(boundary!.state).toBe("prepared");
+
+        const result = await selector.checkIntegrity({ orgId: primary.orgId, callId });
+        expect(result).toEqual({ valid: false, reason: "prepared_boundary" });
+        await expect(selector.selectFinalContext({ orgId: primary.orgId, callId }))
+          .rejects.toBeInstanceOf(HistoryDegradedError);
+      });
+
+      it("refuses a completed boundary whose snapshot was destroyed", async () => {
+        const { callId } = await transferredCall("nosnap");
+        await db.db.execute(sql`
+          DELETE FROM call_artifact_context_snapshots WHERE call_id = ${callId}
+        `);
+        expect(await selector.checkIntegrity({ orgId: primary.orgId, callId }))
+          .toEqual({ valid: false, reason: "missing_snapshot" });
+        // The wrong failure direction would be to call this "no handoff" and return everything.
+        await expect(selector.selectFinalContext({ orgId: primary.orgId, callId }))
+          .rejects.toBeInstanceOf(HistoryDegradedError);
+      });
+
+      it("refuses a gap an endpoint comparison would not notice", async () => {
+        // A -> B -> A leaves boundaries 1 and 2. Removing the FIRST leaves [2]: the highest
+        // completed number and the highest message generation still agree at 2, so only a
+        // contiguity check notices anything is missing. The surviving boundary keeps its own
+        // snapshot, so this cannot pass by way of missing_snapshot instead.
+        const { callId } = await transferredCall("gap", { returnTool: true });
+        const before = await db.db.select().from(callHandoffBoundaries)
+          .where(eq(callHandoffBoundaries.callId, callId))
+          .orderBy(asc(callHandoffBoundaries.handoffNumber));
+        expect(before.map((row) => row.handoffNumber)).toEqual([1, 2]);
+        expect(before.every((row) => row.state === "completed")).toBe(true);
+
+        await db.db.execute(sql`
+          DELETE FROM call_handoff_boundaries WHERE call_id = ${callId} AND handoff_number = 1
+        `);
+        const after = await db.db.select().from(callHandoffBoundaries)
+          .where(eq(callHandoffBoundaries.callId, callId));
+        expect(after.map((row) => row.handoffNumber)).toEqual([2]);
+        const survivingSnapshots = await db.db.select().from(callArtifactContextSnapshots)
+          .where(eq(callArtifactContextSnapshots.callId, callId));
+        expect(survivingSnapshots).toHaveLength(1);
+
+        expect(await selector.checkIntegrity({ orgId: primary.orgId, callId }))
+          .toEqual({ valid: false, reason: "boundary_gap" });
+        await expect(selector.selectFinalContext({ orgId: primary.orgId, callId }))
+          .rejects.toBeInstanceOf(HistoryDegradedError);
+      });
+
+      it("refuses when messages carry a generation no completed boundary explains", async () => {
+        const { callId } = await transferredCall("overrun");
+        await db.db.execute(sql`
+          DELETE FROM call_artifact_context_snapshots WHERE call_id = ${callId}
+        `);
+        await db.db.execute(sql`DELETE FROM call_handoff_boundaries WHERE call_id = ${callId}`);
+        // Generation-1 rows survive with nothing structural describing that segment.
+        expect(await selector.checkIntegrity({ orgId: primary.orgId, callId }))
+          .toEqual({ valid: false, reason: "generation_overrun" });
+        await expect(selector.selectFinalContext({ orgId: primary.orgId, callId }))
+          .rejects.toBeInstanceOf(HistoryDegradedError);
+      });
+
+      it("leaves full history readable while final context is degraded", async () => {
+        const { callId } = await transferredCall("degraded-full");
+        await db.db.execute(sql`
+          DELETE FROM call_artifact_context_snapshots WHERE call_id = ${callId}
+        `);
+        // Full history asks nothing of the structural record, so damage there must not
+        // suppress the mode that never depended on it.
+        expect((await selector.selectFullHistory({ orgId: primary.orgId, callId })).length)
+          .toBeGreaterThan(0);
+      });
+    });
+
+    it("refuses to answer which mode a Squad Call should use", () => {
+      // 4D.2 is blocked on Vapi precedence. The seam must be unusable rather than usably
+      // wrong: a stub returning false is indistinguishable from a researched answer.
+      expect(() => resolveFullMessageHistoryEffective({
+        entryMemberValue: true, visitedMemberValues: [true, false], squadOverrideValue: undefined,
+      })).toThrow(FullMessageHistoryPolicyUnresolvedError);
+    });
+  });
+
 });

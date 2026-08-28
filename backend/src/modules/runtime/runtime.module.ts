@@ -20,6 +20,7 @@ import { RUNTIME_RECORDING_PROVIDER, UnavailableRecordingProvider } from "./reco
 import { RECORDING_STORAGE, UnavailableRecordingStorage } from "./recording/recording-storage.js";
 import { TranscriptCaptureService } from "./transcript/transcript-capture.service.js";
 import { LogCaptureService } from "./logging/log-capture.service.js";
+import { ArtifactHistorySelectorService } from "./context-history/artifact-history-selector.service.js";
 import { ContextSnapshotService } from "./context-history/context-snapshot.service.js";
 
 @Module({
@@ -57,6 +58,7 @@ import { ContextSnapshotService } from "./context-history/context-snapshot.servi
     RecordingReconciliationService,
     TranscriptCaptureService,
     LogCaptureService,
+    ArtifactHistorySelectorService,
     ContextSnapshotService,
     WebRuntimeAdmissionService,
     RuntimeProvisioningService,
@@ -80,6 +82,7 @@ import { ContextSnapshotService } from "./context-history/context-snapshot.servi
     RecordingReconciliationService,
     TranscriptCaptureService,
     LogCaptureService,
+    ArtifactHistorySelectorService,
     ContextSnapshotService,
     WebRuntimeAdmissionService,
     RuntimeProvisioningService,
