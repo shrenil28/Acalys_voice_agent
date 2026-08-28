@@ -175,7 +175,10 @@ punctuation and falls back for anything containing whitespace or URL syntax.
   and was deliberately not built accidentally inside 4C.
 - **Provider-level tool error detail is not available.** The tool boundary returns no upstream
   status, so `tool_reported_error` is as specific as the runtime can honestly be.
-- **`fullMessageHistoryEnabled` is untouched.** 4C decides nothing about what "full history"
+- **`fullMessageHistoryEnabled` is untouched by 4C.** (4D.1 has since built the substrate that
+  makes both readings possible; the flag itself is still NOT wired to the Assistant contract,
+  and which member's value governs a Squad Call remains UNKNOWN. See
+  `docs/CONTEXT_HISTORY_PRIMITIVE_LEDGER.md`.) 4C decides nothing about what "full history"
   means.
 
 ---
@@ -190,7 +193,8 @@ punctuation and falls back for anything containing whitespace or URL syntax.
 4C.1 durable structured log primitive          PASS
 4C.2 log export / storage / logUrl             DEFERRED
 
-4D   artifactPlan / fullMessageHistory         NEXT
+4D.1 artifact context history primitive        PASS
+4D.2 artifactPlan / fullMessageHistory         OPEN -- Vapi precedence UNKNOWN
 4E   combined active-member artifact transitions OPEN
 4F   artifact contract / finalization sweep    OPEN
 

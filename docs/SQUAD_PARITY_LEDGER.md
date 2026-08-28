@@ -380,12 +380,51 @@ that was not advertised in the preceding request.
 
 ---
 
-## Squad artifact-plan transitions — BLOCKED
+## Squad artifact-plan transitions — SUPERSEDED by Round 4
 
-There is no runtime artifact subsystem to transition. Audited from execution rather than from
-the Assistant schema, on 28 August 2026.
+The table below was written on 28 August 2026, BEFORE Round 4 built the artifact subsystem. It
+is kept as the audit that motivated that round; every row marked NOT_IMPLEMENTED there has since
+changed except the two that are still genuinely open. Current status:
 
-| Behaviour | Status |
+| Behaviour | Status now |
+|---|---|
+| Recording lifecycle | **PASS** (4A.1) — storage/live Egress still DEFERRED (4A.2) |
+| Transcript persistence | **PASS** (4B) — `docs/TRANSCRIPT_PRIMITIVE_LEDGER.md` |
+| Per-member runtime logging | **PASS** (4C.1) — export/`logUrl` DEFERRED (4C.2) |
+| Message-history persistence | **PASS** (4D.1) — `docs/CONTEXT_HISTORY_PRIMITIVE_LEDGER.md` |
+| `fullMessageHistoryEnabled` | **STILL NOT IN THE CONTRACT** — 4D.1 built the substrate and the selectors; the flag is not wired to the Assistant contract, and which member's value governs a Squad Call is UNKNOWN (4D.2) |
+| Post-call analysis stage | NOT_IMPLEMENTED — 4D.1's selector is reusable by one; nothing consumes it |
+| Artifact finalization | Partial — per-kind finalization exists; the public contract is 4F |
+
+### `historyMode: "summary"` — a parity question, not just a gap
+
+Found during 4D.1 and deliberately left unresolved. The two halves must not be conflated:
+
+```
+Vapi parity status
+  NOT VERIFIED. Current official Handoff documentation lists exactly five
+  contextEngineeringPlan modes -- all, lastNMessages, userAndAssistantMessages,
+  previousAssistantMessages, none. `summary` is not among them (direct fetch,
+  2026-08-28).
+
+Acalys runtime fact
+  Accepted by the schema, and `summaryPrompt` is required when it is selected.
+  It behaves exactly like `none`: projectContext() returns an empty carried set
+  and `summaryRequired` has ZERO consumers anywhere in the backend, so no
+  summary is ever generated. Pinned by test as observed behaviour.
+
+Action
+  A separate parity/deprecation decision. Check current Vapi's actual API/OpenAPI
+  schema before anyone builds summary generation: if it does not exist there, this
+  is an Acalys-only non-parity mode and the right move is planning its removal,
+  NOT building synthetic-summary infrastructure to make it "work".
+```
+
+---
+
+### The original pre-Round-4 audit, kept for provenance
+
+| Behaviour | Status (as audited 28 Aug 2026) |
 |---|---|
 | Recording lifecycle | NOT_IMPLEMENTED — no egress API is used anywhere |
 | Transcript persistence | NOT_IMPLEMENTED — no transcript is ever written |

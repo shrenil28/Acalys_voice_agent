@@ -178,7 +178,9 @@ in the tests, not in the implementation.
   it, but the exact response shapes have not been verified against the current reference API,
   and a "close enough" DTO would be worse than none.
 - **Tool and system message families are stored but their artifact-surface behaviour is
-  unverified.** They are captured into the substrate so `messagesOpenAIFormatted` remains
+  unverified.** (4D.1 settled which of them belong to a Call's FINAL CONTEXT -- see
+  `docs/CONTEXT_HISTORY_PRIMITIVE_LEDGER.md` -- but not which belong in a rendered transcript,
+  which stays a 4F question.) They are captured into the substrate so `messagesOpenAIFormatted` remains
   derivable later. Which of them belong in a rendered transcript is a 4D/4F question.
 - **An interrupted assistant utterance produces no message at all**, in history or the
   transcript. `respond()` records only after audio has been fully spoken. That is pre-existing
@@ -195,8 +197,11 @@ in the tests, not in the implementation.
 4B   transcript artifact primitive            PASS
      live provider STT transcript E2E         UNVERIFIED
 
-4C   logging runtime                          OPEN
-4D   fullMessageHistory/artifact semantics    OPEN
+4C.1 logging runtime                          PASS
+4C.2 log export / storage / logUrl            DEFERRED
+
+4D.1 artifact context history primitive       PASS
+4D.2 fullMessageHistoryEnabled contract       OPEN -- Vapi precedence UNKNOWN
 4E   Squad artifact transitions               OPEN
 
 Overall Round 4                               OPEN
