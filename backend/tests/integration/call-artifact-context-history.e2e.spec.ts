@@ -2,7 +2,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
-import { callArtifactMessages, callRuntimeResolutions } from "../../src/common/db/schema.js";
+import {
+  callArtifactContextSnapshotMessages, callArtifactContextSnapshots, callArtifactMessages,
+  callHandoffBoundaries, callRuntimeResolutions, runtimeSessions,
+} from "../../src/common/db/schema.js";
 import type { TransportDispatchInput } from "../../src/modules/calls/call-transport-provider.js";
 import { RuntimeExecutionService } from "../../src/modules/runtime/runtime-execution.service.js";
 import { RuntimeProvisioningService } from "../../src/modules/runtime/runtime-provisioning.service.js";
@@ -14,6 +17,13 @@ import { RuntimeSession } from "../../src/modules/runtime/runtime-session.js";
 import { RuntimeGraphDirectory } from "../../src/modules/runtime/runtime-graph-directory.js";
 import { RuntimeSquadResolutionService } from "../../src/modules/runtime/runtime-squad-resolution.service.js";
 import type { RuntimeContextMessage } from "../../src/modules/runtime/runtime-adapters.js";
+import type { RuntimeExecutionAuthority } from "../../src/modules/runtime/runtime-execution-fence.js";
+import {
+  ContextSnapshotService, type PrepareHandoffStructureInput,
+} from "../../src/modules/runtime/context-history/context-snapshot.service.js";
+import {
+  deriveContextSnapshotId, deriveHandoffBoundaryId,
+} from "../../src/modules/runtime/context-history/context-history-identity.js";
 import { TranscriptCaptureService } from "../../src/modules/runtime/transcript/transcript-capture.service.js";
 import { deriveArtifactMessageId } from "../../src/modules/runtime/transcript/transcript-identity.js";
 import { deriveEffectiveTranscriptPlan } from "../../src/modules/runtime/transcript/transcript-plan.js";
@@ -123,6 +133,7 @@ describe.sequential("Call artifact context history", () => {
   let provisioning: RuntimeProvisioningService;
   let transcripts: TranscriptCaptureService;
   let squadResolver: RuntimeSquadResolutionService;
+  let snapshots: ContextSnapshotService;
   let primary: Owner;
 
   const inject = (options: Parameters<NestFastifyApplication["inject"]>[0]) =>
@@ -147,6 +158,7 @@ describe.sequential("Call artifact context history", () => {
     executions = app.get(RuntimeExecutionService);
     transcripts = app.get(TranscriptCaptureService);
     squadResolver = app.get(RuntimeSquadResolutionService);
+    snapshots = app.get(ContextSnapshotService);
     provisioning = new RuntimeProvisioningService(db, new FakeRoomAdapter(), app.get(RuntimeToolResolutionService));
     primary = await signup("context-history-owner@example.com", "Context History Org");
   });
@@ -687,6 +699,375 @@ describe.sequential("Call artifact context history", () => {
 
       // Non-vacuous: a session with NO durable collaborator is still free to run without one.
       expect(() => new RuntimeSession(claim.admission, harness.adapters)).not.toThrow();
+    });
+  });
+
+  /**
+   * The write side of structural history, driven through the real service against real
+   * PostgreSQL: prepare/complete, the live execution fence, and the write-time privacy filter.
+   *
+   * The claim under test is not "a happy-path handoff is recorded". It is that a RETRY cannot
+   * rewrite what the destination member was shown, that a worker which no longer owns the Call
+   * cannot write structural truth about it at all, and that a suppressed message leaves no
+   * trace of any kind -- including the trace an ordinal gap would be.
+   */
+  describe.sequential("fenced structural persistence", () => {
+    const SUPPRESSED_ID = "cmsg_neverpersisted000000";
+
+    function authorityOf(
+      claim: { admission: { sessionId: string }; attempt: number }, workerId: string,
+    ): RuntimeExecutionAuthority {
+      return {
+        sessionId: claim.admission.sessionId,
+        attempt: claim.attempt,
+        workerId,
+        jobId: `job-${workerId}`,
+        leaseToken: (claim as unknown as { leaseToken: string }).leaseToken,
+      };
+    }
+
+    /** A Call with real captured messages whose execution still holds a live, unexpired lease. */
+    async function fixture(label: string) {
+      const assistantId = await publishedAssistant(`Structural ${label}`, { enabled: true });
+      const workerId = `worker-structural-${label}`;
+      const { call, claim } = await runConversation({
+        assistantId, workerId, utterances: ["First thing", "Second thing"],
+        replies: ["Noted.", "Understood."],
+      });
+      const rows = await messagesOf(call.id);
+      return {
+        callId: call.id as string,
+        claim,
+        authority: authorityOf(claim, workerId),
+        messageIds: rows.map((row) => row.id),
+      };
+    }
+
+    function prepareInput(
+      overrides: Partial<PrepareHandoffStructureInput>
+        & Pick<PrepareHandoffStructureInput, "authority" | "callId" | "projectedMessageIds">,
+    ): PrepareHandoffStructureInput {
+      return {
+        orgId: primary.orgId,
+        handoffNumber: 1,
+        executionAttempt: overrides.authority.attempt,
+        fromMemberName: "Concierge",
+        toMemberName: "Payments",
+        contextPlanType: "last-n",
+        contextPlanSafeParameters: { lastMessageCount: 2 },
+        outgoingGenerationLastCommitOrdinal: 3,
+        ...overrides,
+      };
+    }
+
+    async function structureOf(callId: string) {
+      const boundaries = await db.db.select().from(callHandoffBoundaries)
+        .where(eq(callHandoffBoundaries.callId, callId))
+        .orderBy(asc(callHandoffBoundaries.handoffNumber));
+      const snapshotRows = await db.db.select().from(callArtifactContextSnapshots)
+        .where(eq(callArtifactContextSnapshots.callId, callId))
+        .orderBy(asc(callArtifactContextSnapshots.handoffGeneration));
+      const membership = await db.db.select().from(callArtifactContextSnapshotMessages)
+        .where(eq(callArtifactContextSnapshotMessages.callId, callId))
+        .orderBy(asc(callArtifactContextSnapshotMessages.snapshotId), asc(callArtifactContextSnapshotMessages.ordinal));
+      return { boundaries, snapshots: snapshotRows, membership };
+    }
+
+    it("keeps only capture-allowed references, in the projected order, numbered from 1", async () => {
+      const { callId, authority, messageIds } = await fixture("membership");
+
+      // A suppressed identity is placed BETWEEN two retained ones, and the retained pair is
+      // given in an order that is not their durable sequence. Both halves matter: the filter
+      // must not renumber around the survivors' own ordering, and the gap the suppressed id
+      // would leave must close completely.
+      const projected = [messageIds[2]!, SUPPRESSED_ID, messageIds[0]!];
+      const result = await snapshots.prepare(prepareInput({
+        authority, callId, projectedMessageIds: projected,
+      }));
+      expect(result).toEqual({ boundaryId: deriveHandoffBoundaryId({
+        orgId: primary.orgId, callId, handoffNumber: 1,
+      }) });
+
+      const { boundaries, snapshots: snapshotRows, membership } = await structureOf(callId);
+      expect(membership.map((row) => row.artifactMessageId)).toEqual([messageIds[2], messageIds[0]]);
+      expect(membership.map((row) => row.ordinal)).toEqual([1, 2]);
+      expect(membership.every((row) => row.orgId === primary.orgId && row.callId === callId)).toBe(true);
+
+      // References only. Nothing that could carry conversation content came along.
+      expect(Object.keys(membership[0]!).sort())
+        .toEqual(["artifactMessageId", "callId", "ordinal", "orgId", "snapshotId"]);
+      expect(JSON.stringify(membership)).not.toContain("First thing");
+
+      // The suppressed identity has no row of ANY kind -- not a placeholder, not a tombstone.
+      expect(JSON.stringify({ boundaries, snapshotRows, membership })).not.toContain(SUPPRESSED_ID);
+
+      expect(snapshotRows).toHaveLength(1);
+      expect(snapshotRows[0]).toMatchObject({
+        id: deriveContextSnapshotId({ orgId: primary.orgId, callId, handoffNumber: 1 }),
+        handoffBoundaryId: boundaries[0]!.id,
+        handoffGeneration: 1,
+      });
+    });
+
+    it("leaves a prepared boundary prepared until completion is proven", async () => {
+      const { callId, authority, messageIds } = await fixture("prepared-state");
+      await snapshots.prepare(prepareInput({ authority, callId, projectedMessageIds: [messageIds[0]!] }));
+
+      const { boundaries } = await structureOf(callId);
+      expect(boundaries).toHaveLength(1);
+      expect(boundaries[0]).toMatchObject({
+        state: "prepared",
+        handoffNumber: 1,
+        fromMemberName: "Concierge",
+        toMemberName: "Payments",
+        contextPlanType: "last-n",
+        outgoingGenerationLastCommitOrdinal: 3,
+        boundaryExecutionAttempt: authority.attempt,
+      });
+    });
+
+    it("is idempotent for an identical retry", async () => {
+      const { callId, authority, messageIds } = await fixture("idempotent");
+      const input = prepareInput({
+        authority, callId, projectedMessageIds: [messageIds[0]!, SUPPRESSED_ID, messageIds[1]!],
+      });
+
+      const first = await snapshots.prepare(input);
+      const before = JSON.stringify(await structureOf(callId));
+      const second = await snapshots.prepare(input);
+      const after = await structureOf(callId);
+
+      expect(second).toEqual(first);
+      expect(after.membership).toHaveLength(2);
+      expect(JSON.stringify(after)).toBe(before);
+    });
+
+    it("refuses a retry that carries a different handoff", async () => {
+      const { callId, authority, messageIds } = await fixture("conflict");
+      const input = prepareInput({ authority, callId, projectedMessageIds: [messageIds[0]!] });
+      await snapshots.prepare(input);
+      const before = JSON.stringify(await structureOf(callId));
+
+      // Every field the boundary freezes, one at a time. A single combined case would pass on
+      // whichever comparison happens to be checked first.
+      const divergences: Array<Partial<PrepareHandoffStructureInput>> = [
+        { toMemberName: "SomeoneElse" },
+        { fromMemberName: null },
+        { contextPlanType: "full" },
+        { contextPlanSafeParameters: { lastMessageCount: 99 } },
+        { outgoingGenerationLastCommitOrdinal: 4 },
+      ];
+      for (const divergence of divergences) {
+        await expect(snapshots.prepare({ ...input, ...divergence }))
+          .rejects.toMatchObject({ code: "HANDOFF_BOUNDARY_CONFLICT" });
+      }
+
+      // The recorded attempt is not free-floating: it must be the preparing execution's own,
+      // so a mismatch is refused before it can reach the comparison at all.
+      await expect(snapshots.prepare({ ...input, executionAttempt: authority.attempt + 1 }))
+        .rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+
+      expect(JSON.stringify(await structureOf(callId))).toBe(before);
+    });
+
+    it("refuses a retry whose surviving membership differs and never extends the recorded one", async () => {
+      const { callId, authority, messageIds } = await fixture("membership-conflict");
+      const input = prepareInput({
+        authority, callId, projectedMessageIds: [messageIds[0]!, messageIds[1]!],
+      });
+      await snapshots.prepare(input);
+      const before = JSON.stringify(await structureOf(callId));
+
+      // A late retry carrying MORE captured messages must not append them at higher ordinals.
+      await expect(snapshots.prepare({
+        ...input, projectedMessageIds: [...input.projectedMessageIds, messageIds[2]!],
+      })).rejects.toMatchObject({ code: "HANDOFF_BOUNDARY_CONFLICT" });
+
+      // Fewer, and reordered, are equally a different record.
+      await expect(snapshots.prepare({ ...input, projectedMessageIds: [messageIds[0]!] }))
+        .rejects.toMatchObject({ code: "HANDOFF_BOUNDARY_CONFLICT" });
+      await expect(snapshots.prepare({ ...input, projectedMessageIds: [messageIds[1]!, messageIds[0]!] }))
+        .rejects.toMatchObject({ code: "HANDOFF_BOUNDARY_CONFLICT" });
+
+      expect(JSON.stringify(await structureOf(callId))).toBe(before);
+
+      // A retry differing ONLY in identities nobody was permitted to capture produces the
+      // byte-identical record, so it is honestly idempotent rather than a conflict. The raw
+      // projection is deliberately never stored, so there is nothing else it could compare.
+      await snapshots.prepare({ ...input, projectedMessageIds: [...input.projectedMessageIds, SUPPRESSED_ID] });
+      expect(JSON.stringify(await structureOf(callId))).toBe(before);
+    });
+
+    it("converges two concurrent preparations onto exactly one record", async () => {
+      const { callId, authority, messageIds } = await fixture("concurrent");
+      const input = prepareInput({
+        authority, callId, projectedMessageIds: [messageIds[0]!, messageIds[1]!, messageIds[2]!],
+      });
+
+      // Genuinely concurrent transactions against real PostgreSQL, not two sequential awaits.
+      const [left, right] = await Promise.all([snapshots.prepare(input), snapshots.prepare(input)]);
+      expect(left).toEqual(right);
+
+      const { boundaries, snapshots: snapshotRows, membership } = await structureOf(callId);
+      expect(boundaries).toHaveLength(1);
+      expect(snapshotRows).toHaveLength(1);
+      expect(membership.map((row) => row.ordinal)).toEqual([1, 2, 3]);
+      expect(membership.map((row) => row.artifactMessageId)).toEqual(messageIds.slice(0, 3));
+    });
+
+    it("refuses preparation and completion from an execution that no longer owns the Call", async () => {
+      const { callId, authority, messageIds } = await fixture("stale");
+      const input = prepareInput({ authority, callId, projectedMessageIds: [messageIds[0]!] });
+
+      // A well-formed but wrong lease token. Shape validation alone cannot tell it apart from
+      // the real one; only the live row can, which is exactly what makes this discriminating.
+      const forgedToken = { ...authority, leaseToken: "A".repeat(43) };
+      // The owner's own token presented by a worker that never claimed this session.
+      const forgedIdentity = { ...authority, workerId: "worker-impostor", jobId: "job-impostor" };
+
+      for (const stale of [forgedToken, forgedIdentity]) {
+        await expect(snapshots.prepare({ ...input, authority: stale }))
+          .rejects.toMatchObject({ code: "RUNTIME_EXECUTION_LEASE_STALE" });
+      }
+      expect((await structureOf(callId)).boundaries).toHaveLength(0);
+
+      await snapshots.prepare(input);
+      for (const stale of [forgedToken, forgedIdentity]) {
+        await expect(snapshots.complete({
+          authority: stale, orgId: primary.orgId, callId, handoffNumber: 1,
+        })).rejects.toMatchObject({ code: "RUNTIME_EXECUTION_LEASE_STALE" });
+      }
+      expect((await structureOf(callId)).boundaries[0]).toMatchObject({ state: "prepared" });
+    });
+
+    it("completes once for the preparing execution and stays terminal on an ambiguous retry", async () => {
+      const { callId, authority, messageIds } = await fixture("complete");
+      await snapshots.prepare(prepareInput({ authority, callId, projectedMessageIds: [messageIds[0]!] }));
+      const completion = { authority, orgId: primary.orgId, callId, handoffNumber: 1 };
+
+      await snapshots.complete(completion);
+      const settled = await structureOf(callId);
+      expect(settled.boundaries[0]).toMatchObject({ state: "completed" });
+
+      // The caller of an ambiguous write cannot tell whether its update landed. Finding its own
+      // boundary already terminal IS the answer, and the database trigger would refuse any
+      // attempt to reopen it, so a retry must resolve rather than fight the trigger.
+      await snapshots.complete(completion);
+      await snapshots.complete(completion);
+      const after = await structureOf(callId);
+      expect(after.boundaries[0]).toMatchObject({ state: "completed" });
+      expect(after.boundaries).toHaveLength(1);
+      expect(after.membership).toHaveLength(1);
+    });
+
+    it("never lets a successor execution promote a boundary its predecessor prepared", async () => {
+      const assistantId = await publishedAssistant("Structural takeover", { enabled: true });
+      const created = await inject({
+        method: "POST", url: "/dashboard/v1/calls", headers: { cookie: primary.cookie },
+        payload: { transport: { type: "web" }, assistantId },
+      });
+      expect(created.statusCode).toBe(201);
+      const call = json<any>(created);
+      const session = await provisioning.provision(dispatchInput(call, primary));
+
+      // The first worker prepares, then its lease expires without it ever terminalizing.
+      const first = await executions.claim(session.id, "worker-takeover-one", "job-worker-takeover-one", { leaseMs: 10 });
+      const firstAuthority: RuntimeExecutionAuthority = {
+        sessionId: session.id, attempt: first.attempt,
+        workerId: "worker-takeover-one", jobId: "job-worker-takeover-one", leaseToken: first.leaseToken,
+      };
+      await snapshots.prepare(prepareInput({
+        authority: firstAuthority, callId: call.id, projectedMessageIds: [],
+      }));
+      await new Promise<void>((resolve) => { setTimeout(resolve, 40); });
+
+      const second = await executions.claim(session.id, "worker-takeover-two", "job-worker-takeover-two");
+      const secondAuthority: RuntimeExecutionAuthority = {
+        sessionId: session.id, attempt: second.attempt,
+        workerId: "worker-takeover-two", jobId: "job-worker-takeover-two", leaseToken: second.leaseToken,
+      };
+
+      // The displaced worker is refused outright: it no longer owns the Call.
+      await expect(snapshots.complete({
+        authority: firstAuthority, orgId: primary.orgId, callId: call.id, handoffNumber: 1,
+      })).rejects.toMatchObject({ code: "RUNTIME_EXECUTION_LEASE_STALE" });
+
+      // And the successor holds a perfectly live lease, which is precisely why the live fence
+      // alone is not enough. It never ran this transfer, so it may not claim the transfer
+      // linearized -- a prepared row whose owner died stays prepared permanently.
+      await expect(snapshots.complete({
+        authority: secondAuthority, orgId: primary.orgId, callId: call.id, handoffNumber: 1,
+      })).rejects.toMatchObject({ code: "HANDOFF_BOUNDARY_EXECUTION_STALE" });
+
+      const { boundaries } = await structureOf(call.id);
+      expect(boundaries[0]).toMatchObject({ state: "prepared", boundaryExecutionAttempt: first.attempt });
+      expect(await db.db.select({ id: runtimeSessions.id }).from(runtimeSessions)
+        .where(eq(runtimeSessions.id, session.id))).toHaveLength(1);
+    });
+
+    it("persists only allowlisted context-plan parameters", async () => {
+      const { callId, authority, messageIds } = await fixture("safe-parameters");
+
+      await snapshots.prepare(prepareInput({
+        authority, callId, handoffNumber: 1, projectedMessageIds: [messageIds[0]!],
+        contextPlanSafeParameters: {
+          lastMessageCount: 2,
+          variableMode: "selected",
+          includePreviousSystemPrompt: true,
+          // Everything below is either conversation content or a channel for it, and none of
+          // it may reach a durable column no matter how the caller labels it.
+          selectedVariables: ["cardNumber", "medicalRecordId"],
+          summaryPrompt: "Summarise the caller's card number.",
+          previousSystemPrompt: "You are handling PAN 4111 1111 1111 1111.",
+          messages: [{ role: "user", content: "My card is 4111 1111 1111 1111." }],
+        },
+      }));
+
+      const first = (await structureOf(callId)).boundaries[0]!;
+      expect(first.contextPlanSafeParameters).toEqual({
+        includePreviousSystemPrompt: true, lastMessageCount: 2, variableMode: "selected",
+      });
+      const rendered = JSON.stringify(first);
+      for (const leak of ["selectedVariables", "cardNumber", "4111", "summaryPrompt", "previousSystemPrompt"]) {
+        expect(rendered).not.toContain(leak);
+      }
+
+      // An allowlisted KEY holding an unexpected value is dropped too: a name-only allowlist
+      // would still let this jsonb column become a free-form content channel.
+      await snapshots.prepare(prepareInput({
+        authority, callId, handoffNumber: 2, projectedMessageIds: [messageIds[1]!],
+        contextPlanSafeParameters: {
+          lastMessageCount: { $note: "My card is 4111 1111 1111 1111." },
+          variableMode: "everything",
+          includePreviousSystemPrompt: "Summarise the caller's card number.",
+        },
+      }));
+      const second = (await structureOf(callId)).boundaries[1]!;
+      expect(second.contextPlanSafeParameters).toEqual({});
+      expect(JSON.stringify(second)).not.toContain("4111");
+    });
+
+    it("records a boundary with no membership when nothing projected survived capture", async () => {
+      const { callId, authority } = await fixture("fully-suppressed");
+      await snapshots.prepare(prepareInput({
+        authority, callId, contextPlanType: "none",
+        projectedMessageIds: [SUPPRESSED_ID, "cmsg_alsoneverpersisted00"],
+      }));
+
+      // Structure survives even when every message in it was private: the shape of the Call is
+      // not gated on any content policy, and an empty membership is a legal, honest record.
+      const { boundaries, snapshots: snapshotRows, membership } = await structureOf(callId);
+      expect(boundaries).toHaveLength(1);
+      expect(snapshotRows).toHaveLength(1);
+      expect(membership).toHaveLength(0);
+    });
+
+    it("refuses a projection that names the same message twice", async () => {
+      const { callId, authority, messageIds } = await fixture("duplicate-projection");
+      await expect(snapshots.prepare(prepareInput({
+        authority, callId, projectedMessageIds: [messageIds[0]!, messageIds[0]!],
+      }))).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+      expect((await structureOf(callId)).boundaries).toHaveLength(0);
     });
   });
 });
