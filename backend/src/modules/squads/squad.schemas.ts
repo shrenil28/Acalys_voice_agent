@@ -98,7 +98,7 @@ function withProtoKeyGuard<T extends z.ZodTypeAny>(schema: T) {
 
 export const SquadVariableSchema = z
   .object({
-    name: NonEmpty(120),
+    name: z.string().trim().regex(/^[A-Za-z_][A-Za-z0-9_]{0,119}$/, "Variable names must be identifiers."),
     value: Text(4000).default(""),
   })
   .strict();
@@ -308,94 +308,6 @@ export const HandoffMessageSchema = z
   });
 
 /* -------------------------------------------------------------------------- */
-/* Destinations                                                                */
-/* -------------------------------------------------------------------------- */
-
-/**
- * Where a handoff can send control.
- *
- * A discriminated union rather than one wide optional object: the database has a
- * CHECK that permits exactly one field set per kind, and a schema that accepted
- * `{kind: "member", server: {...}}` would produce a request that always fails at
- * the constraint with a database error instead of a field-level one.
- */
-/**
- * Configuration layered onto whatever a destination resolves to.
- *
- * Three layers can apply to one member: the Squad's own overrides, the member's, and the
- * destination's. Precedence is MOST SPECIFIC WINS -- destination over member over squad --
- * because the destination is the only one that knows why this particular handoff is happening.
- * The same member reached from "billing escalation" and from "general enquiry" can legitimately
- * need different settings, and that is exactly what a member-level override cannot express.
- */
-const DestinationOverridesSchema = OverrideObject.default({});
-
-export const HandoffDestinationSchema = z.discriminatedUnion("kind", [
-  z
-    .object({
-      kind: z.literal("member"),
-      /** Members are addressed by name, so a transient member is reachable. */
-      toMemberName: NonEmpty(120),
-      /** Applied to the destination member for this handoff only. */
-      assistantOverrides: DestinationOverridesSchema,
-      condition: Text(4000).default(""),
-      message: Text(4000).default(""),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("dynamic"),
-      /** Asked at call time which member to hand off to. */
-      server: JsonObject,
-      /**
-       * Extra arguments the model fills in and the server receives alongside the call context
-       * -- caller intent, sentiment, an issue category. This is what lets a routing server
-       * make a decision the Squad author could not enumerate in advance.
-       */
-      parameters: JsonObject.default({}),
-      assistantOverrides: DestinationOverridesSchema,
-      condition: Text(4000).default(""),
-      message: Text(4000).default(""),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("squad"),
-      toSquadId: NonEmpty(100),
-      /**
-       * Which member of the target Squad answers. Optional: omitted, the caller lands on that
-       * Squad's own entry member, which is what its author already decided.
-       */
-      entryMemberName: NonEmpty(120).optional(),
-      /** Applied across every member of the target Squad. */
-      squadOverrides: DestinationOverridesSchema,
-      /** Applied to the entry member specifically, on top of the Squad-wide overrides. */
-      assistantOverrides: DestinationOverridesSchema,
-      condition: Text(4000).default(""),
-      message: Text(4000).default(""),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("transient-squad"),
-      /**
-       * A Squad defined inline, with no saved identity.
-       *
-       * Deliberately depth-bounded at the API: a transient Squad's members may carry handoff
-       * tools of their own, and without a limit one request could describe an arbitrarily deep
-       * tree that only reveals its size when a live call walks into it.
-       */
-      squad: JsonObject,
-      entryMemberName: NonEmpty(120).optional(),
-      squadOverrides: DestinationOverridesSchema,
-      assistantOverrides: DestinationOverridesSchema,
-      condition: Text(4000).default(""),
-      message: Text(4000).default(""),
-    })
-    .strict(),
-]);
-
-/* -------------------------------------------------------------------------- */
 /* Handoff plans                                                               */
 /* -------------------------------------------------------------------------- */
 
@@ -481,32 +393,145 @@ export const ContextEngineeringPlanSchema = z
  * Named and typed rather than free-form, because the receiving member's prompt refers to these
  * by name -- an extraction whose shape the control plane never checked is a template variable
  * that renders as `undefined` mid-call.
+ *
+ * Composite on purpose. A caller who reads out a delivery address, or lists three order
+ * numbers, produces one value with structure, and flattening that into `address_line_1`,
+ * `address_line_2` ... makes the author enumerate in advance something the conversation
+ * decides. `object` carries named `fields`; `array` carries the `items` an element may look
+ * like. Both are bounded in depth and in total node count, because a plan is walked on a live
+ * turn and an unbounded tree is a way to make one expensive.
  */
-export const VariableExtractionFieldSchema = z
-  .object({
-    name: z
-      .string()
-      .trim()
-      .min(1)
-      .max(120)
-      .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Must be a valid variable name."),
-    type: z.enum(["string", "number", "boolean"]).default("string"),
-    /** What the model should look for. Without it, extraction is guesswork. */
-    description: Text(2000).default(""),
-    required: z.boolean().default(false),
-    /** Constrains a string field to a fixed set. */
-    enumValues: z.array(NonEmpty(200)).max(50).optional(),
-  })
-  .strict()
-  .superRefine((value, ctx) => {
-    if (value.enumValues !== undefined && value.type !== "string") {
+export const VARIABLE_EXTRACTION_TYPES = [
+  "string",
+  "number",
+  "integer",
+  "boolean",
+  "object",
+  "array",
+] as const;
+
+export type VariableExtractionType = (typeof VARIABLE_EXTRACTION_TYPES)[number];
+
+export type VariableExtractionField = {
+  /**
+   * The key the value is stored under.
+   *
+   * Required and identifier-shaped wherever it is a KEY -- at the top level of a plan and
+   * inside an object's `fields`. Array elements are positional and have no key, so an item's
+   * name is a label the editor shows and nothing reads back; it may be empty.
+   */
+  name: string;
+  type: VariableExtractionType;
+  description: string;
+  required: boolean;
+  /** Constrains a string field to a fixed set. */
+  enumValues?: string[];
+  /** `object` only: the named properties the value carries. Empty means unconstrained. */
+  fields?: VariableExtractionField[];
+  /**
+   * `array` only: what an element may look like.
+   *
+   * A list rather than a single schema because the editor lets an author describe more than
+   * one acceptable element shape. Semantics are ALTERNATIVES, not positions: an element must
+   * match at least one entry. One entry -- the ordinary case -- is therefore exactly
+   * "every element looks like this", and zero entries is "any element".
+   */
+  items?: VariableExtractionField[];
+};
+
+/** Bounded so a plan cannot be nested deeply enough to be expensive to walk on a live turn. */
+export const MAX_EXTRACTION_DEPTH = 5;
+/** Bounded across the WHOLE tree, so nesting cannot be used to smuggle past the field cap. */
+export const MAX_EXTRACTION_NODES = 500;
+const MAX_EXTRACTION_CHILDREN = 100;
+
+const EXTRACTION_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Rejects a child list whose names are absent, malformed, or repeated. */
+function assertNamedChildren(
+  children: readonly VariableExtractionField[],
+  ctx: z.RefinementCtx,
+  path: (string | number)[],
+): void {
+  const seen = new Set<string>();
+  children.forEach((child, index) => {
+    if (!EXTRACTION_NAME.test(child.name)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "enumValues applies only to string fields.",
-        path: ["enumValues"],
+        message: "Must be a valid variable name.",
+        path: [...path, index, "name"],
+      });
+      return;
+    }
+    if (seen.has(child.name)) {
+      // Two fields with one name cannot both be read back.
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Duplicate extracted variable "${child.name}".`,
+        path: [...path, index, "name"],
       });
     }
+    seen.add(child.name);
   });
+}
+
+export const VariableExtractionFieldSchema: z.ZodType<VariableExtractionField> = z.lazy(() =>
+  z
+    .object({
+      // Not identifier-checked here: whether this node's name is a key or a label depends on
+      // where it sits, and only the parent knows that. The parent checks it.
+      name: Text(120).default(""),
+      type: z.enum(VARIABLE_EXTRACTION_TYPES).default("string"),
+      /** What the model should look for. Without it, extraction is guesswork. */
+      description: Text(2000).default(""),
+      required: z.boolean().default(false),
+      enumValues: z.array(NonEmpty(200)).max(50).optional(),
+      fields: z.array(VariableExtractionFieldSchema).max(MAX_EXTRACTION_CHILDREN).optional(),
+      items: z.array(VariableExtractionFieldSchema).max(MAX_EXTRACTION_CHILDREN).optional(),
+    })
+    .strict()
+    .superRefine((value, ctx) => {
+      if (value.enumValues !== undefined && value.type !== "string") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "enumValues applies only to string fields.",
+          path: ["enumValues"],
+        });
+      }
+      // A child list on a scalar is configuration that could never be read: storing it is how
+      // an author ends up believing they described a shape the runtime never sees.
+      if (value.fields !== undefined && value.type !== "object") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "fields applies only to object fields.",
+          path: ["fields"],
+        });
+      }
+      if (value.items !== undefined && value.type !== "array") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "items applies only to array fields.",
+          path: ["items"],
+        });
+      }
+      if (value.type === "object" && value.fields) {
+        assertNamedChildren(value.fields, ctx, ["fields"]);
+      }
+    }),
+);
+
+/** How deep a plan's tree goes, counting the field itself as one level. */
+export function extractionDepth(field: VariableExtractionField): number {
+  const children = [...(field.fields ?? []), ...(field.items ?? [])];
+  if (children.length === 0) return 1;
+  return 1 + Math.max(...children.map(extractionDepth));
+}
+
+/** How many nodes a plan's tree holds in total. */
+export function extractionNodeCount(field: VariableExtractionField): number {
+  const children = [...(field.fields ?? []), ...(field.items ?? [])];
+  return 1 + children.reduce((total, child) => total + extractionNodeCount(child), 0);
+}
 
 export const VariableExtractionPlanSchema = z
   .object({
@@ -514,18 +539,26 @@ export const VariableExtractionPlanSchema = z
   })
   .strict()
   .superRefine((value, ctx) => {
-    const seen = new Set<string>();
+    assertNamedChildren(value.fields, ctx, ["fields"]);
+
     value.fields.forEach((field, index) => {
-      if (seen.has(field.name)) {
-        // Two fields with one name cannot both be read back.
+      if (extractionDepth(field) > MAX_EXTRACTION_DEPTH) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          message: `Duplicate extracted variable "${field.name}".`,
-          path: ["fields", index, "name"],
+          message: `Extracted variables may not nest more than ${MAX_EXTRACTION_DEPTH} levels deep.`,
+          path: ["fields", index],
         });
       }
-      seen.add(field.name);
     });
+
+    const nodes = value.fields.reduce((total, field) => total + extractionNodeCount(field), 0);
+    if (nodes > MAX_EXTRACTION_NODES) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `An extraction plan may not describe more than ${MAX_EXTRACTION_NODES} values.`,
+        path: ["fields"],
+      });
+    }
   });
 
 /**
@@ -568,6 +601,116 @@ export const RejectionPlanSchema = z
   });
 
 /* -------------------------------------------------------------------------- */
+/* Destinations                                                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Where a handoff can send control.
+ *
+ * A discriminated union rather than one wide optional object: the database has a
+ * CHECK that permits exactly one field set per kind, and a schema that accepted
+ * `{kind: "member", server: {...}}` would produce a request that always fails at
+ * the constraint with a database error instead of a field-level one.
+ */
+/**
+ * Configuration layered onto whatever a destination resolves to.
+ *
+ * Three layers can apply to one member: the Squad's own overrides, the member's, and the
+ * destination's. Precedence is MOST SPECIFIC WINS -- destination over member over squad --
+ * because the destination is the only one that knows why this particular handoff is happening.
+ * The same member reached from "billing escalation" and from "general enquiry" can legitimately
+ * need different settings, and that is exactly what a member-level override cannot express.
+ */
+const DestinationOverridesSchema = OverrideObject.default({});
+
+/**
+ * The two plans a destination may state for itself.
+ *
+ * Optional, and absent is NOT the same as empty. Absent means "whatever the tool says", which
+ * is what every handoff configured before this existed means and must keep meaning. An empty
+ * plan is a decision -- carry no history, extract nothing -- and a destination that made that
+ * decision must not silently inherit the tool's instead.
+ *
+ * Precedence is the same most-specific-wins rule the overrides already follow: the destination
+ * knows why THIS handoff is happening, and the same member reached from "billing escalation"
+ * and from "general enquiry" can legitimately need a different slice of the conversation and a
+ * different set of values carried across.
+ */
+const DestinationPlanFields = {
+  contextEngineeringPlan: ContextEngineeringPlanSchema.optional(),
+  variableExtractionPlan: VariableExtractionPlanSchema.optional(),
+} as const;
+
+export const HandoffDestinationSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("member"),
+      /** Members are addressed by name, so a transient member is reachable. */
+      toMemberName: NonEmpty(120),
+      /** Applied to the destination member for this handoff only. */
+      assistantOverrides: DestinationOverridesSchema,
+      ...DestinationPlanFields,
+      condition: Text(4000).default(""),
+      message: Text(4000).default(""),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("dynamic"),
+      /** Asked at call time which member to hand off to. */
+      server: JsonObject,
+      /**
+       * Extra arguments the model fills in and the server receives alongside the call context
+       * -- caller intent, sentiment, an issue category. This is what lets a routing server
+       * make a decision the Squad author could not enumerate in advance.
+       */
+      parameters: JsonObject.default({}),
+      assistantOverrides: DestinationOverridesSchema,
+      ...DestinationPlanFields,
+      condition: Text(4000).default(""),
+      message: Text(4000).default(""),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("squad"),
+      toSquadId: NonEmpty(100),
+      /**
+       * Which member of the target Squad answers. Optional: omitted, the caller lands on that
+       * Squad's own entry member, which is what its author already decided.
+       */
+      entryMemberName: NonEmpty(120).optional(),
+      /** Applied across every member of the target Squad. */
+      squadOverrides: DestinationOverridesSchema,
+      /** Applied to the entry member specifically, on top of the Squad-wide overrides. */
+      assistantOverrides: DestinationOverridesSchema,
+      ...DestinationPlanFields,
+      condition: Text(4000).default(""),
+      message: Text(4000).default(""),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("transient-squad"),
+      /**
+       * A Squad defined inline, with no saved identity.
+       *
+       * Deliberately depth-bounded at the API: a transient Squad's members may carry handoff
+       * tools of their own, and without a limit one request could describe an arbitrarily deep
+       * tree that only reveals its size when a live call walks into it.
+       */
+      squad: JsonObject,
+      entryMemberName: NonEmpty(120).optional(),
+      squadOverrides: DestinationOverridesSchema,
+      assistantOverrides: DestinationOverridesSchema,
+      ...DestinationPlanFields,
+      condition: Text(4000).default(""),
+      message: Text(4000).default(""),
+    })
+    .strict(),
+]);
+
+/* -------------------------------------------------------------------------- */
 /* Handoff tools                                                               */
 /* -------------------------------------------------------------------------- */
 
@@ -581,7 +724,7 @@ export const RejectionPlanSchema = z
  */
 export const VariableAliasSchema = z
   .object({
-    name: NonEmpty(120),
+    name: z.string().trim().regex(/^[A-Za-z][A-Za-z0-9_]{0,39}$/, "Alias names must start with a letter and be at most 40 letters, numbers, or underscores."),
     /** Evaluated against the call's variables. */
     expression: z.string().min(1).max(4000),
   })
@@ -599,6 +742,7 @@ export const HandoffToolSchema = z
       .min(1)
       .max(120)
       .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Must be a valid function name."),
+    parameters: z.record(z.string().min(1).max(128), z.unknown()).default({ type: "object", properties: {}, additionalProperties: false }),
     /** Spoken when the runtime returns no result of its own. */
     defaultResultMessage: Text(4000).default(""),
     messages: z.array(HandoffMessageSchema).max(HANDOFF_MESSAGE_TYPES.length).default([]),

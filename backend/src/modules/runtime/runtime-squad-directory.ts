@@ -1,6 +1,7 @@
 import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
 import type { HandoffTarget } from "./runtime-handoff.js";
+import type { RuntimeVariableSource } from "./runtime-variable-bag.js";
 
 /**
  * What a live session needs to know about the Squad it is running.
@@ -19,6 +20,12 @@ export interface SquadRuntimeDirectory {
 
   /** Tool-only member and Squad overrides, applied in that order. */
   toolOverridesFor(memberName: string): AssistantVersionSnapshot["tools"];
+
+  /** Variable layers for a member, in increasing precedence order. */
+  variableOverridesFor?(memberName: string): ReadonlyArray<{
+    source: Extract<RuntimeVariableSource, "SQUAD_OVERRIDE" | "MEMBER_OVERRIDE">;
+    values: Record<string, unknown>;
+  }>;
 
   /** The Squad's operator-configured limits, as stored. */
   policy(): Record<string, unknown>;
@@ -53,4 +60,9 @@ export type ResolvedHandoffTarget = {
    * transfers inside one Squad is a busy call, three Squads deep is a structure nobody meant.
    */
   enteredSquad: boolean;
+  /** Destination/member/Squad static values, in increasing precedence order. */
+  variableOverrides?: ReadonlyArray<{
+    source: Extract<RuntimeVariableSource, "SQUAD_OVERRIDE" | "MEMBER_OVERRIDE">;
+    values: Record<string, unknown>;
+  }>;
 };

@@ -184,6 +184,153 @@ describe.sequential("squads production vertical slice", () => {
     expect(delayed.timingMilliseconds).toBe(4000);
   });
 
+  /* ---- per-destination plans ------------------------------------------- */
+
+  /**
+   * One handoff tool wired to several members is the ordinary case the canvas draws, and those
+   * members rarely want the same slice of the conversation. The plans therefore layer:
+   * destination over tool, most specific wins -- the same rule the overrides already follow.
+   */
+  it("round-trips a destination's own context and extraction plans, nesting included", async () => {
+    const created = await createSquad(ownerCookie, {
+      name: "Destination Plans",
+      members: [
+        {
+          assistantId: alphaId,
+          memberName: "greeter",
+          handoffTools: [
+            {
+              name: "handoff_to_specialist",
+              contextEngineeringPlan: { historyMode: "full" },
+              destinations: [
+                {
+                  kind: "member",
+                  toMemberName: "specialist",
+                  contextEngineeringPlan: { historyMode: "last-n", lastMessageCount: 6 },
+                  variableExtractionPlan: {
+                    fields: [
+                      {
+                        name: "address",
+                        type: "object",
+                        description: "Where to deliver",
+                        required: true,
+                        fields: [{ name: "postcode", type: "string", required: true }],
+                      },
+                      {
+                        name: "order_numbers",
+                        type: "array",
+                        items: [{ name: "", type: "integer" }],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        { assistantId: betaId, memberName: "specialist" },
+      ],
+    });
+    expect(created.statusCode).toBe(201);
+
+    // Re-read rather than trusting the create response: the assertion is that it PERSISTED.
+    const fetched = await inject({
+      method: "GET",
+      url: `/dashboard/v1/squads/${json<any>(created).id}`,
+      headers: { cookie: ownerCookie },
+    });
+    expect(fetched.statusCode).toBe(200);
+
+    const destination = json<any>(fetched).members
+      .find((m: any) => m.memberName === "greeter").handoffTools[0].destinations[0];
+
+    expect(destination.contextEngineeringPlan).toMatchObject({
+      historyMode: "last-n",
+      lastMessageCount: 6,
+    });
+    const [address, orders] = destination.variableExtractionPlan.fields;
+    expect(address).toMatchObject({ type: "object", required: true });
+    expect(address.fields[0]).toMatchObject({ name: "postcode", required: true });
+    // Split by type on the way in and out, so an object's properties never come back as the
+    // elements of an array.
+    expect(address.items).toBeUndefined();
+    expect(orders).toMatchObject({ type: "array" });
+    expect(orders.items[0]).toMatchObject({ type: "integer" });
+  });
+
+  /**
+   * Absent is not empty. A destination that said nothing inherits the tool's plan -- which is
+   * what every handoff configured before these columns existed means -- while one that stated
+   * an empty plan decided to extract nothing. Collapsing the two rewrites configuration.
+   */
+  it("stores an omitted destination plan as absent rather than empty", async () => {
+    const created = await createSquad(ownerCookie, {
+      name: "Inherited Plans",
+      members: [
+        {
+          assistantId: alphaId,
+          memberName: "greeter",
+          handoffTools: [
+            {
+              name: "handoff_to_specialist",
+              destinations: [
+                { kind: "member", toMemberName: "specialist" },
+                {
+                  kind: "member",
+                  toMemberName: "specialist",
+                  variableExtractionPlan: { fields: [] },
+                },
+              ],
+            },
+          ],
+        },
+        { assistantId: betaId, memberName: "specialist" },
+      ],
+    });
+    expect(created.statusCode).toBe(201);
+
+    const fetched = await inject({
+      method: "GET",
+      url: `/dashboard/v1/squads/${json<any>(created).id}`,
+      headers: { cookie: ownerCookie },
+    });
+    const destinations = json<any>(fetched).members
+      .find((m: any) => m.memberName === "greeter").handoffTools[0].destinations;
+
+    expect(destinations[0].contextEngineeringPlan).toBeNull();
+    expect(destinations[0].variableExtractionPlan).toBeNull();
+    expect(destinations[1].variableExtractionPlan).toEqual({ fields: [] });
+  });
+
+  it("refuses an extraction field whose children the type cannot hold", async () => {
+    const response = await createSquad(ownerCookie, {
+      name: "Bad Extraction",
+      members: [
+        {
+          assistantId: alphaId,
+          memberName: "greeter",
+          handoffTools: [
+            {
+              name: "handoff_to_specialist",
+              destinations: [
+                {
+                  kind: "member",
+                  toMemberName: "specialist",
+                  variableExtractionPlan: {
+                    // A scalar with properties is configuration the runtime could never read.
+                    fields: [{ name: "postcode", type: "string", fields: [{ name: "inner" }] }],
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        { assistantId: betaId, memberName: "specialist" },
+      ],
+    });
+    expect(response.statusCode).toBe(422);
+  });
+
   it("refuses two sections for the same phase", async () => {
     const response = await createSquad(ownerCookie, {
       name: "Duplicate Phase",

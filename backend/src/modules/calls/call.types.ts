@@ -24,6 +24,7 @@ export type CallEntity = {
   phoneNumberId?: string;
   customer?: CallCustomer;
   assistantOverrides: Record<string, unknown>;
+  artifact?: { variableValues: Record<string, unknown> };
   schedulePlan?: { earliestAt: string; latestAt?: string };
   cost: number;
   duration: number | null;

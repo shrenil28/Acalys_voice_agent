@@ -26,6 +26,7 @@ export function serializeCall(
     ...(row.phoneNumberId ? { phoneNumberId: row.phoneNumberId } : {}),
     ...(customer ? { customer } : {}),
     assistantOverrides: row.assistantOverrides,
+    ...(row.artifactVariableValues ? { artifact: { variableValues: row.artifactVariableValues } } : {}),
     ...(row.scheduleEarliestAt ? {
       schedulePlan: {
         earliestAt: row.scheduleEarliestAt.toISOString(),

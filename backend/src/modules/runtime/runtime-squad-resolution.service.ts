@@ -78,6 +78,7 @@ export type RuntimeSquadGraph = {
   members: readonly RuntimeSquadMember[];
   /** Squad-wide overrides, the outermost layer. */
   overrides: Record<string, unknown>;
+  variables?: ReadonlyArray<{ name: string; value: string }>;
   policy: Record<string, unknown>;
 };
 
@@ -108,6 +109,7 @@ export class RuntimeSquadResolutionService {
       squadId: string;
       entryMemberName: string;
       overrides?: Record<string, unknown>;
+      variables?: ReadonlyArray<{ name: string; value: string }>;
       policy?: Record<string, unknown>;
       members: ReadonlyArray<{
         memberName: string;
@@ -180,6 +182,7 @@ export class RuntimeSquadResolutionService {
       entryMemberName: admitted.entryMemberName,
       members,
       overrides: admitted.overrides ?? {},
+      variables: admitted.variables ?? [],
       policy: admitted.policy ?? {},
     };
   }
@@ -219,6 +222,7 @@ export class RuntimeSquadResolutionService {
       entryMemberName: entity.entryMemberName,
       members,
       overrides: entity.overrides,
+      variables: entity.variables as Array<{ name: string; value: string }>,
       policy: entity.handoffPolicy,
     };
   }
@@ -263,6 +267,7 @@ export class RuntimeSquadResolutionService {
       entryMemberName,
       members,
       overrides: {},
+      variables: [],
       // A transient Squad does not carry its own limits: the admitted Squad's policy governs
       // the whole call, so an inline definition cannot raise a ceiling the operator set.
       policy: {},

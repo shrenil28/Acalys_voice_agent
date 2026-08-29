@@ -364,6 +364,7 @@ export class CallService {
     squadId: string;
     entryMemberName: string;
     overrides: Record<string, unknown>;
+    variables: Array<{ name: string; value: string }>;
     policy: Record<string, unknown>;
     members: Array<{
       memberName: string;
@@ -377,6 +378,7 @@ export class CallService {
     const [squad] = await tx.select({
       entryAssistantId: squads.entryAssistantId,
       overrides: squads.overrides,
+      variables: squads.variables,
       policy: squads.handoffPolicy,
     }).from(squads).where(and(
       eq(squads.orgId, orgId),
@@ -429,6 +431,10 @@ export class CallService {
           parameters: destination.parameters ?? {},
           assistantOverrides: destination.assistantOverrides ?? {},
           squadOverrides: destination.squadOverrides ?? {},
+          // Frozen with the same NULL-inherits meaning the live row carries, so a Squad edited
+          // mid-call cannot change which plan an in-flight transfer runs under.
+          contextEngineeringPlan: destination.contextEngineeringPlan ?? null,
+          variableExtractionPlan: destination.variableExtractionPlan ?? null,
           condition: destination.condition,
           message: destination.message,
         },
@@ -441,6 +447,7 @@ export class CallService {
         {
           id: tool.id,
           name: tool.name,
+          parameters: tool.functionParameters ?? { type: "object", properties: {}, additionalProperties: false },
           defaultResultMessage: tool.defaultResultMessage,
           messages: tool.messages,
           rejectionPlan: tool.rejectionPlan,
@@ -498,6 +505,7 @@ export class CallService {
       squadId,
       entryMemberName,
       overrides: squad.overrides ?? {},
+      variables: squad.variables ?? [],
       policy: squad.policy ?? {},
       members: resolved,
     };
@@ -511,6 +519,7 @@ export class CallService {
       squadId: string;
       entryMemberName: string;
       overrides: Record<string, unknown>;
+      variables: Array<{ name: string; value: string }>;
       policy: Record<string, unknown>;
       members: Array<{
         memberName: string;
@@ -541,6 +550,7 @@ export class CallService {
             squadId: squadGraph.squadId,
             squadEntryMemberName: squadGraph.entryMemberName,
             squadOverrides: squadGraph.overrides,
+            squadVariables: squadGraph.variables,
             squadPolicy: squadGraph.policy,
             squadMembers: squadGraph.members,
           }

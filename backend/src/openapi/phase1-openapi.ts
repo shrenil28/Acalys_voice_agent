@@ -57,6 +57,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     { name: "Public Squads" },
     { name: "Calls" },
     { name: "Dashboard Calls" },
+    { name: "Runtime Variables" },
   ],
   paths: {
     "/livez": { get: { tags: ["Health"], summary: "Liveness probe", responses: { "200": { description: "Process is alive" } } } },
@@ -213,6 +214,19 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     },
     "/dashboard/v1/catalog/providers": {
       get: { tags: ["Provider Catalogue"], summary: "List enabled stable provider families", description: "This endpoint intentionally lists stable provider families/capabilities only. Volatile model and voice inventories are synchronized separately in later catalogues.", security: dashboardSecurity, parameters: [{ name: "kind", in: "query", schema: { type: "string", enum: ["transcriber", "model", "voice", "phone"] } }], responses: { "200": { description: "Provider catalogue", content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/ProviderCatalogEntry" } } } } }, "422": errorResponse("Invalid provider kind") } },
+    },
+
+    "/dashboard/v1/variables/catalog": {
+      get: {
+        tags: ["Runtime Variables"],
+        summary: "List built-in runtime variable metadata",
+        description: "The authoritative catalogue of platform-supplied Liquid variables the runtime resolves from real call data. It is metadata only -- paths, labels and classification -- and never carries a live call's variable values. The dashboard prompt editor reads this so its suggestions cannot drift from what the runtime actually supplies.",
+        security: dashboardSecurity,
+        responses: {
+          "200": { description: "Built-in variable catalogue", content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/RuntimeVariableCatalogEntry" } } } } },
+          "403": errorResponse("Missing assistant:read"),
+        },
+      },
     },
 
     "/dashboard/v1/assistant-folders": {
@@ -425,6 +439,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       ...TOOL_SCHEMAS,
       ...CALL_SCHEMAS,
       ...SQUAD_SCHEMAS,
+      RuntimeVariableCatalogEntry: { type: "object", additionalProperties: false, required: ["path", "label", "description", "source", "builtIn", "callerValueRequired", "scope", "valueType", "trust", "sensitivity"], description: "One platform-supplied variable the runtime resolves itself. Because callerValueRequired is always false here, a dashboard test-call dialog must not ask an operator to supply any of these.", properties: { path: { type: "string", example: "customer.number", description: "Canonical Liquid path, case-sensitive, as written inside {{ }}." }, label: { type: "string" }, description: { type: "string" }, source: { type: "string", enum: ["built-in"] }, builtIn: ({ type: "boolean", const: true } as any), callerValueRequired: ({ type: "boolean", const: false } as any), scope: { type: "string", enum: ["call"] }, valueType: { type: "string", enum: ["string"] }, trust: { type: "string", enum: ["server"], description: "Server-derived. Model-produced and externally supplied variables never carry this classification." }, sensitivity: { type: "string", enum: ["public", "personal", "identifier"] } } },
       CreatePublicAssistantDraftRequest: {
         type: "object",
         additionalProperties: false,

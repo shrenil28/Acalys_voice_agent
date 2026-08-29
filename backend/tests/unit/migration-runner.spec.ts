@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { migrationChecksum, stripNonTopLevelSql, validateMigrationSource } from "../../src/bin/migrate.js";
+import { migrationChecksum, stripNonTopLevelSql, validateMigrationSequence, validateMigrationSource } from "../../src/bin/migrate.js";
 
 describe("migration runner contracts", () => {
+  it("rejects sequence numbers reused by parallel migrations", () => {
+    expect(() => validateMigrationSequence(["0045_one.sql", "0045_two.sql"]))
+      .toThrow(/sequence 0045 is claimed/);
+    expect(() => validateMigrationSequence(["0045_one.sql", "0046_two.sql"]))
+      .not.toThrow();
+  });
   it("uses deterministic SHA-256 checksums", () => {
     expect(migrationChecksum("SELECT 1;"))
       .toBe("17db4fd369edb9244b9f91d9aeed145c3d04ad8ba6e95d06247f07a63527d11a");
@@ -44,6 +50,7 @@ describe("migration runner contracts", () => {
     const { readdir, readFile } = await import("node:fs/promises");
     const migrationDir = new URL("../../migrations/", import.meta.url);
     const files = (await readdir(migrationDir)).filter((file) => file.endsWith(".sql"));
+    expect(() => validateMigrationSequence(files)).not.toThrow();
     for (const filename of files) {
       const contents = await readFile(new URL(filename, migrationDir), "utf8");
       expect(() => validateMigrationSource(filename, contents), filename).not.toThrow();

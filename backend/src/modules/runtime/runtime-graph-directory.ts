@@ -8,6 +8,7 @@ import type { AssistantVersionSnapshot } from "../assistants/assistant-version.s
 /** Matches the Squad handoff policy default, so an unset limit still bounds the call. */
 const DEFAULT_MAX_SQUAD_NESTING = 5;
 import type { RuntimeDynamicDestinationService } from "./runtime-dynamic-destination.service.js";
+import { readVariableValues } from "./runtime-variable-bag.js";
 
 /**
  * The directory a live session talks to, backed by the graph frozen at admission.
@@ -62,6 +63,16 @@ export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
     ];
   }
 
+  variableOverridesFor(memberName: string) {
+    const member = this.current.members.find((candidate) => candidate.memberName === memberName);
+    const declared = Object.fromEntries((this.current.variables ?? []).map((variable) => [variable.name, variable.value]));
+    return [
+      { source: "SQUAD_OVERRIDE" as const, values: declared },
+      { source: "MEMBER_OVERRIDE" as const, values: readVariableValues(member?.assistantOverrides) },
+      { source: "SQUAD_OVERRIDE" as const, values: readVariableValues(this.current.overrides) },
+    ];
+  }
+
   policy(): Record<string, unknown> {
     // The admitted Squad's policy governs the whole call. A Squad entered mid-conversation
     // must not be able to raise the ceiling the operator set on the call that started it.
@@ -69,9 +80,18 @@ export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
   }
 
   async resolveTarget(target: HandoffTarget): Promise<ResolvedHandoffTarget | null> {
-    if (target.kind === "member") return this.resolveMember(this.current, target.memberName, false);
-    if (target.kind === "squad") return this.resolveSquad(target.squadId, target.entryMemberName);
-    if (target.kind === "transient-squad") return this.resolveTransient(target.squad, target.entryMemberName);
+    if (target.kind === "member") {
+      const resolved = this.resolveMember(this.current, target.memberName, false);
+      return resolved ? this.withDestinationOverrides(resolved, target.assistantOverrides) : null;
+    }
+    if (target.kind === "squad") {
+      const resolved = await this.resolveSquad(target.squadId, target.entryMemberName);
+      return resolved ? this.withDestinationOverrides(resolved, target.assistantOverrides, target.squadOverrides) : null;
+    }
+    if (target.kind === "transient-squad") {
+      const resolved = await this.resolveTransient(target.squad, target.entryMemberName);
+      return resolved ? this.withDestinationOverrides(resolved, target.assistantOverrides, target.squadOverrides) : null;
+    }
     return this.resolveDynamic(target.server, target.parameters);
   }
 
@@ -122,6 +142,22 @@ export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
       snapshot: member.snapshot,
       assistantVersionId: member.assistantVersionId,
       enteredSquad,
+      variableOverrides: this.variableOverridesFor(memberName),
+    };
+  }
+
+  private withDestinationOverrides(
+    resolved: ResolvedHandoffTarget,
+    assistantOverrides: Record<string, unknown>,
+    squadOverrides?: Record<string, unknown>,
+  ): ResolvedHandoffTarget {
+    return {
+      ...resolved,
+      variableOverrides: [
+        ...(resolved.variableOverrides ?? []),
+        ...(squadOverrides ? [{ source: "SQUAD_OVERRIDE" as const, values: readVariableValues(squadOverrides) }] : []),
+        { source: "MEMBER_OVERRIDE" as const, values: readVariableValues(assistantOverrides) },
+      ],
     };
   }
 

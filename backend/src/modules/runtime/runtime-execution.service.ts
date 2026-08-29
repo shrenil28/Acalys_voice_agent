@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { runtimeSessionAdmissionKey, lockTextKeys } from "../../common/db/advisory-lock.js";
 import { databaseAuthorityNow } from "../../common/db/authority-time.js";
 import { Database } from "../../common/db/database.js";
-import { assistantVersions, callRuntimeResolutions, calls, runtimeSessions } from "../../common/db/schema.js";
+import { assistantVersions, callRuntimeResolutions, calls, phoneNumbers, runtimeSessions } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js";
 import { randomToken, sha256 } from "../../common/security/hashing.js";
@@ -53,6 +53,17 @@ export class RuntimeExecutionService {
         eq(calls.orgId, identity.orgId), eq(calls.id, identity.callId),
       )).limit(1).for("update");
       if (!call) throw Errors.notFound("call");
+      const [phoneNumber] = call.phoneNumberId
+        ? await tx.select({
+            id: phoneNumbers.id,
+            number: phoneNumbers.number,
+            name: phoneNumbers.name,
+            provider: phoneNumbers.provider,
+          }).from(phoneNumbers).where(and(
+            eq(phoneNumbers.orgId, call.orgId),
+            eq(phoneNumbers.id, call.phoneNumberId),
+          )).limit(1)
+        : [];
       const [session] = await tx.select().from(runtimeSessions).where(and(
         eq(runtimeSessions.orgId, identity.orgId), eq(runtimeSessions.id, sessionId),
       )).limit(1).for("update");
@@ -109,6 +120,21 @@ export class RuntimeExecutionService {
           sessionId: session.id,
           assistantVersionId: version.id,
           snapshot,
+          assistantOverrides: call.assistantOverrides,
+          customer: call.customer,
+          call: {
+            type: call.type,
+            status: call.status,
+            assistantId: call.assistantId,
+            ...(call.startedAt ? { startedAt: call.startedAt.toISOString() } : {}),
+          },
+          assistant: { id: call.assistantId, name: snapshot.name },
+          ...(phoneNumber ? { phoneNumber } : {}),
+          transport: {
+            type: call.type === "webCall" ? "web" : "phone",
+            conversationType: "voice",
+            ...(phoneNumber?.provider ? { provider: phoneNumber.provider } : {}),
+          },
           // Read from the durable resolution, never from current Squad state.
           ...(resolution.squadId && resolution.squadEntryMemberName
             ? {
@@ -116,6 +142,7 @@ export class RuntimeExecutionService {
                   squadId: resolution.squadId,
                   entryMemberName: resolution.squadEntryMemberName,
                   overrides: resolution.squadOverrides,
+                  variables: resolution.squadVariables,
                   policy: resolution.squadPolicy,
                   members: resolution.squadMembers,
                 },
@@ -191,6 +218,11 @@ export class RuntimeExecutionService {
         updatedAt: now,
       }).where(eq(runtimeSessions.id, session.id)).returning();
       if (!terminal) throw new Error("Runtime execution terminal update did not return a row.");
+      await tx.update(calls).set({
+        artifactVariableValues: outcome.variableValues ?? null,
+        artifactVariableProvenance: outcome.variableProvenance ?? null,
+        updatedAt: now,
+      }).where(and(eq(calls.orgId, session.orgId), eq(calls.id, session.callId)));
       return { state: terminal.state as "ended" | "failed", alreadyTerminal: false };
     });
   }

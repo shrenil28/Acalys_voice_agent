@@ -285,6 +285,15 @@ export const SQUAD_SCHEMAS: Record<string, any> = {
     properties: {
       kind: { type: "string", enum: ["member"] },
       toMemberName: { type: "string", minLength: 1, maxLength: 120 },
+      assistantOverrides: jsonObject("Destination-specific Assistant overrides. Liquid strings nested in variableValues remain literal."),
+      contextEngineeringPlan: {
+        allOf: [{ $ref: "#/components/schemas/ContextEngineeringPlan" }],
+        description: "Overrides the handoff tool's plan for this destination only. Omitted inherits the tool's; an empty object is an explicit plan, not an absent one.",
+      },
+      variableExtractionPlan: {
+        allOf: [{ $ref: "#/components/schemas/VariableExtractionPlan" }],
+        description: "Overrides the handoff tool's plan for this destination only. Omitted inherits the tool's; an empty object extracts nothing.",
+      },
       condition: { type: "string", maxLength: 4000, default: "" },
       message: { type: "string", maxLength: 4000, default: "" },
     },
@@ -297,19 +306,39 @@ export const SQUAD_SCHEMAS: Record<string, any> = {
     properties: {
       kind: { type: "string", enum: ["dynamic"] },
       server: jsonObject("Server configuration consulted at call time."),
+      parameters: jsonObject("Extra values sent to the dynamic routing server."),
+      assistantOverrides: jsonObject("Overrides applied after the routing server selects a member."),
+      contextEngineeringPlan: {
+        allOf: [{ $ref: "#/components/schemas/ContextEngineeringPlan" }],
+        description: "Overrides the handoff tool's plan for this destination only. Omitted inherits the tool's; an empty object is an explicit plan, not an absent one.",
+      },
+      variableExtractionPlan: {
+        allOf: [{ $ref: "#/components/schemas/VariableExtractionPlan" }],
+        description: "Overrides the handoff tool's plan for this destination only. Omitted inherits the tool's; an empty object extracts nothing.",
+      },
       condition: { type: "string", maxLength: 4000, default: "" },
       message: { type: "string", maxLength: 4000, default: "" },
     },
   },
   HandoffDestinationSquad: {
     type: "object",
-    required: ["kind", "toSquadId", "entryMemberName"],
+    required: ["kind", "toSquadId"],
     additionalProperties: false,
     description: "Hand off into another Squad, entering at a named member of that Squad.",
     properties: {
       kind: { type: "string", enum: ["squad"] },
       toSquadId: { type: "string", minLength: 1, maxLength: 100 },
       entryMemberName: { type: "string", minLength: 1, maxLength: 120 },
+      squadOverrides: jsonObject("Overrides applied across the destination Squad."),
+      assistantOverrides: jsonObject("Overrides applied to the destination entry member."),
+      contextEngineeringPlan: {
+        allOf: [{ $ref: "#/components/schemas/ContextEngineeringPlan" }],
+        description: "Overrides the handoff tool's plan for this destination only. Omitted inherits the tool's; an empty object is an explicit plan, not an absent one.",
+      },
+      variableExtractionPlan: {
+        allOf: [{ $ref: "#/components/schemas/VariableExtractionPlan" }],
+        description: "Overrides the handoff tool's plan for this destination only. Omitted inherits the tool's; an empty object extracts nothing.",
+      },
       condition: { type: "string", maxLength: 4000, default: "" },
       message: { type: "string", maxLength: 4000, default: "" },
     },
@@ -327,11 +356,22 @@ export const SQUAD_SCHEMAS: Record<string, any> = {
         pattern: "^[A-Za-z_][A-Za-z0-9_]*$",
         description: "Tool-call name. The model emits it verbatim, so it must be a valid function identifier.",
       },
+      parameters: { type: "object", additionalProperties: true, description: "JSON Schema for LLM-supplied handoff arguments. The destination selector is routing-only; other arguments enter the shared variable bag." },
       defaultResultMessage: { type: "string", maxLength: 4000, default: "", description: "Spoken when the runtime returns no result of its own." },
       messages: { type: "array", maxItems: 4, items: { $ref: "#/components/schemas/HandoffMessage" }, description: "At most one section per phase." },
       rejectionPlan: { $ref: "#/components/schemas/RejectionPlan" },
       contextEngineeringPlan: { $ref: "#/components/schemas/ContextEngineeringPlan" },
       variableExtractionPlan: { $ref: "#/components/schemas/VariableExtractionPlan" },
+      variableAliases: {
+        type: "array", maxItems: 100,
+        items: {
+          type: "object", additionalProperties: false, required: ["name", "expression"],
+          properties: {
+            name: { type: "string", pattern: "^[A-Za-z][A-Za-z0-9_]{0,39}$" },
+            expression: { type: "string", maxLength: 4000 },
+          },
+        },
+      },
       destinations: { type: "array", maxItems: 50, items: { $ref: "#/components/schemas/HandoffDestination" } },
     },
   },
@@ -342,7 +382,7 @@ export const SQUAD_SCHEMAS: Record<string, any> = {
     description:
       "What moves with the caller when control passes to another member. A handoff is not a new call -- the caller must not have to repeat themselves -- but carrying the whole transcript into every member defeats the other half of a Squad, which is that each member gets a small context it can be good at. An empty object means carry everything.",
     properties: {
-      historyMode: { type: "string", enum: ["full", "none", "last-n", "summary"], default: "full" },
+      historyMode: { type: "string", enum: ["full", "none", "last-n", "summary", "user-assistant", "previous-assistant"], default: "full" },
       lastMessageCount: { type: "integer", minimum: 1, maximum: 200, description: "Required by last-n; rejected otherwise." },
       summaryPrompt: { type: "string", maxLength: 4000, description: "Required by summary: how the prior conversation is condensed." },
       includePreviousSystemPrompt: { type: "boolean", default: false },
@@ -359,12 +399,31 @@ export const SQUAD_SCHEMAS: Record<string, any> = {
     type: "object",
     required: ["name"],
     additionalProperties: false,
+    description:
+      "One extracted value. Composite types describe values that have shape: object carries named fields, array carries the shapes an element may take. A plan may not nest more than 5 levels deep or describe more than 500 values in total.",
     properties: {
-      name: { type: "string", minLength: 1, maxLength: 120, pattern: "^[A-Za-z_][A-Za-z0-9_]*$", description: "The receiving member's prompt refers to this by name." },
-      type: { type: "string", enum: ["string", "number", "boolean"], default: "string" },
+      name: {
+        type: "string",
+        maxLength: 120,
+        description:
+          "The key the value is stored under. Required and identifier-shaped (^[A-Za-z_][A-Za-z0-9_]*$) at the top level of a plan and inside an object's fields. Array elements are positional, so an item's name is a label only and may be empty.",
+      },
+      type: { type: "string", enum: ["string", "number", "integer", "boolean", "object", "array"], default: "string" },
       description: { type: "string", maxLength: 2000, default: "", description: "What the model should look for." },
       required: { type: "boolean", default: false },
       enumValues: { type: "array", maxItems: 50, items: { type: "string", minLength: 1, maxLength: 200 }, description: "String fields only." },
+      fields: {
+        type: "array",
+        maxItems: 100,
+        items: { $ref: "#/components/schemas/VariableExtractionField" },
+        description: "Object fields only: the named properties the value carries. Absent or empty leaves the object unconstrained.",
+      },
+      items: {
+        type: "array",
+        maxItems: 100,
+        items: { $ref: "#/components/schemas/VariableExtractionField" },
+        description: "Array fields only: the shapes an element may take, as ALTERNATIVES rather than positions. One entry means every element looks like that; none means any element.",
+      },
     },
   },
   VariableExtractionPlan: {

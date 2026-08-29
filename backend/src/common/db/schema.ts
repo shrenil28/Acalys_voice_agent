@@ -572,6 +572,8 @@ export const squadHandoffTools = pgTable(
     variableExtractionPlan: jsonb("variable_extraction_plan").$type<Record<string, unknown>>().notNull().default({}),
     /** Derived variables: a name plus an expression evaluated against what the call holds. */
     variableAliases: jsonb("variable_aliases").$type<unknown[]>().notNull().default([]),
+    /** JSON Schema for model-supplied handoff arguments, which become call variables. */
+    functionParameters: jsonb("function_parameters").$type<Record<string, unknown>>().notNull().default({ type: "object", properties: {}, additionalProperties: false }),
     /** Spoken when the runtime returns no result of its own. */
     defaultResultMessage: text("default_result_message").notNull().default(""),
     position: integer("position").notNull().default(0),
@@ -619,6 +621,15 @@ export const squadHandoffDestinations = pgTable(
     /** Most-specific-wins layering: destination over member over Squad. */
     assistantOverrides: jsonb("assistant_overrides").$type<Record<string, unknown>>().notNull().default({}),
     squadOverrides: jsonb("squad_overrides").$type<Record<string, unknown>>().notNull().default({}),
+    /**
+     * Per-destination plans, layered over the handoff tool's own.
+     *
+     * Nullable because absent and empty mean different things: NULL inherits the tool's plan,
+     * `{}` is a destination that decided to carry no history / extract nothing. Defaulting
+     * these to `{}` would silently turn every existing destination into the second.
+     */
+    contextEngineeringPlan: jsonb("context_engineering_plan").$type<Record<string, unknown>>(),
+    variableExtractionPlan: jsonb("variable_extraction_plan").$type<Record<string, unknown>>(),
     condition: text("condition").notNull().default(""),
     message: text("message").notNull().default(""),
     position: integer("position").notNull().default(0),
@@ -932,6 +943,8 @@ export const calls = pgTable(
     phoneNumberId: text("phone_number_id").references(() => phoneNumbers.id, { onDelete: "restrict" }),
     customer: jsonb("customer").$type<Record<string, unknown> | null>(),
     assistantOverrides: jsonb("assistant_overrides").$type<Record<string, unknown>>().notNull().default({}),
+    artifactVariableValues: jsonb("artifact_variable_values").$type<Record<string, unknown> | null>(),
+    artifactVariableProvenance: jsonb("artifact_variable_provenance").$type<Record<string, unknown> | null>(),
     scheduleEarliestAt: timestamp("schedule_earliest_at", { withTimezone: true, mode: "date" }),
     scheduleLatestAt: timestamp("schedule_latest_at", { withTimezone: true, mode: "date" }),
     costMicros: bigint("cost_micros", { mode: "number" }).notNull().default(0),
@@ -981,6 +994,7 @@ export const callRuntimeResolutions = pgTable(
     squadId: text("squad_id"),
     squadEntryMemberName: text("squad_entry_member_name"),
     squadOverrides: jsonb("squad_overrides").$type<Record<string, unknown>>().notNull().default({}),
+    squadVariables: jsonb("squad_variables").$type<Array<{ name: string; value: string }>>().notNull().default([]),
     squadPolicy: jsonb("squad_policy").$type<Record<string, unknown>>().notNull().default({}),
     /**
      * Every admitted member, and the handoff topology frozen with it.

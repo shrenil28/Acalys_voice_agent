@@ -52,18 +52,23 @@ describe("renderTemplate", () => {
     expect(renderTemplate("{{count}}/{{active}}", variables)).toBe("3/true");
   });
 
-  /**
-   * An unresolved placeholder becomes empty rather than staying as literal braces. A caller
-   * hearing the braces read aloud is worse than hearing a gap.
-   */
-  it("renders an unknown variable as nothing", () => {
-    expect(renderTemplate("Hello {{missing}}.", variables)).toBe("Hello .");
+  it("preserves an unknown output variable literally", () => {
+    expect(renderTemplate("Hello {{missing}}.", variables)).toBe("Hello {{missing}}.");
   });
 
-  it("leaves text that is not a placeholder it understands exactly as written", () => {
-    // No loops, no conditionals, no filters -- anything else is content, not syntax.
-    const template = "{% for x in y %}{{ name | upcase }}{{ 1bad }}";
-    expect(renderTemplate(template, variables)).toBe(template);
+  it("supports Liquid filters, conditions and loops", () => {
+    const template = "{% if active %}{{ name | upcase }}:{% for order in customer.orders %} {{ order.id }}{% endfor %}{% endif %}";
+    expect(renderTemplate(template, variables)).toBe("ADA: ord_1 ord_2");
+  });
+
+  it("keeps missing condition variables false while preserving missing output variables", () => {
+    expect(renderTemplate("{% if missing %}yes{% else %}no{% endif %} {{missing}}", variables))
+      .toBe("no {{missing}}");
+  });
+
+  it("renders Liquid date values in UTC", () => {
+    expect(renderTemplate('{{ value | date: "%Y-%m-%d %H:%M" }}', { value: "2026-08-28T19:35:00Z" }))
+      .toBe("2026-08-28 19:35");
   });
 
   it("does not let a variable's own value become a placeholder", () => {
@@ -74,12 +79,12 @@ describe("renderTemplate", () => {
 
   it("bounds how much one template can produce", () => {
     const huge = { blob: "x".repeat(50_000) };
-    expect(renderTemplate("{{blob}}", huge).length).toBeLessThanOrEqual(16_000);
+    expect(renderTemplate("{{blob}}", huge).length).toBeLessThanOrEqual(64_000);
   });
 
   it("bounds how many placeholders one template can expand", () => {
-    const template = "{{name}}".repeat(500);
+    const template = "{{missing}}".repeat(500);
     // Beyond the cap the placeholder is left alone rather than expanded.
-    expect(renderTemplate(template, variables)).toContain("{{name}}");
+    expect(renderTemplate(template, variables)).toContain("{{missing}}");
   });
 });

@@ -5,14 +5,19 @@ import type {
   VoiceAdapter,
 } from "./runtime-adapters.js";
 import { buildRuntimeToolSet, MAX_EFFECTIVE_RUNTIME_TOOLS, type RuntimeToolSet } from "./runtime-tools.js";
-import { planHandoff, type HandoffState } from "./runtime-handoff.js";
+import { applyVariableAliases, planHandoff, resolveContextPlan, type HandoffState } from "./runtime-handoff.js";
 import type { ResolvedHandoffTarget, SquadRuntimeDirectory } from "./runtime-squad-directory.js";
-import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
+import type {
+  SquadHandoffDestinationEntity,
+  SquadHandoffToolEntity,
+} from "../squads/squad.types.js";
 import {
-  mergeExtracted, readExtractionPlan, transcriptSnapshot, validateExtraction,
+  resolveExtractionPlan, transcriptSnapshot, validateExtraction,
   type StructuredVariableExtractor,
 } from "./runtime-variable-extraction.js";
 import { renderTemplate } from "./runtime-template.js";
+import { RuntimeVariableBag, readVariableValues } from "./runtime-variable-bag.js";
+import { projectContext } from "./runtime-context-plan.js";
 import type { RuntimeMessageSink } from "./transcript/runtime-message-sink.js";
 import { deriveArtifactMessageId } from "./transcript/transcript-identity.js";
 import { deriveEffectiveTranscriptPlan, type EffectiveTranscriptPlan } from "./transcript/transcript-plan.js";
@@ -38,6 +43,7 @@ export type AdmittedAssistantRuntime = {
     squadId: string;
     entryMemberName: string;
     overrides: Record<string, unknown>;
+    variables?: ReadonlyArray<{ name: string; value: string }>;
     policy: Record<string, unknown>;
     members: ReadonlyArray<{
       memberName: string;
@@ -53,11 +59,20 @@ export type AdmittedAssistantRuntime = {
   sessionId: string;
   assistantVersionId: string;
   snapshot: AssistantVersionSnapshot;
+  /** Call-start inputs frozen on the Call row. */
+  assistantOverrides?: Record<string, unknown>;
+  customer?: Record<string, unknown> | null;
+  call?: Record<string, unknown>;
+  assistant?: Record<string, unknown>;
+  phoneNumber?: Record<string, unknown> | null;
+  transport?: Record<string, unknown>;
 };
 
 export type RuntimeSessionEnd = {
   reason: "participant_left" | "stopped" | "failed" | "max_duration" | "silence_timeout" | "assistant_ended";
   error?: Error;
+  variableValues?: Record<string, unknown>;
+  variableProvenance?: Record<string, unknown>;
 };
 
 type SessionState = "new" | "starting" | "running" | "stopping" | "stopped";
@@ -105,6 +120,7 @@ function destinationKey(destination: SquadHandoffToolEntity["destinations"][numb
 
 function handoffDefinition(tool: SquadHandoffToolEntity): RuntimeToolDefinition {
   const choices = tool.destinations.map(destinationKey);
+  const configured = tool.parameters ?? { type: "object", properties: {}, additionalProperties: false };
   const description = tool.destinations
     .map((destination) => destination.condition.trim() || destination.message.trim())
     .filter(Boolean)
@@ -114,18 +130,19 @@ function handoffDefinition(tool: SquadHandoffToolEntity): RuntimeToolDefinition 
     description: description || `Hand off this conversation using ${tool.name}.`,
     parameters: choices.length > 1
       ? {
+          ...configured,
           type: "object",
           properties: {
+            ...(configured.properties && typeof configured.properties === "object" ? configured.properties as object : {}),
             destination: {
               type: "string",
               description: "The destination to hand off the call to.",
               enum: choices,
             },
           },
-          required: ["destination"],
-          additionalProperties: false,
+          required: [...new Set([...(Array.isArray(configured.required) ? configured.required.filter((name): name is string => typeof name === "string") : []), "destination"])],
         }
-      : { type: "object", properties: {}, additionalProperties: false },
+      : configured,
   };
 }
 
@@ -144,6 +161,44 @@ function selectDestination(
   const choice = (parsed as Record<string, unknown>).destination;
   if (typeof choice !== "string") return undefined;
   return tool.destinations.find((destination) => destinationKey(destination) === choice);
+}
+
+function parseHandoffArguments(argumentsJson: string): Record<string, unknown> | null {
+  if (!argumentsJson.trim() || Buffer.byteLength(argumentsJson, "utf8") > 64 * 1024) return {};
+  try {
+    const value: unknown = JSON.parse(argumentsJson);
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const output: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value)) {
+      if (["__proto__", "prototype", "constructor"].includes(key)) continue;
+      output[key] = structuredClone(child);
+    }
+    return output;
+  } catch {
+    return null;
+  }
+}
+
+function handoffArgumentsMatchSchema(args: Record<string, unknown>, rawSchema: Record<string, unknown> | undefined): boolean {
+  const schema = rawSchema ?? { type: "object", properties: {}, additionalProperties: false };
+  if (schema.type !== "object" || !schema.properties || typeof schema.properties !== "object" || Array.isArray(schema.properties)) return false;
+  const properties = schema.properties as Record<string, unknown>;
+  const required = Array.isArray(schema.required) ? schema.required : [];
+  if (required.some((name) => typeof name !== "string" || !Object.hasOwn(args, name))) return false;
+  if (schema.additionalProperties === false && Object.keys(args).some((name) => !Object.hasOwn(properties, name))) return false;
+  for (const [name, value] of Object.entries(args)) {
+    const definition = properties[name];
+    if (definition === undefined) continue;
+    if (!definition || typeof definition !== "object" || Array.isArray(definition)) return false;
+    const type = (definition as Record<string, unknown>).type;
+    if (type === "string" && typeof value !== "string") return false;
+    if (type === "number" && !(typeof value === "number" && Number.isFinite(value))) return false;
+    if (type === "integer" && !(typeof value === "number" && Number.isInteger(value))) return false;
+    if (type === "boolean" && typeof value !== "boolean") return false;
+    if (type === "array" && !Array.isArray(value)) return false;
+    if (type === "object" && !(value !== null && typeof value === "object" && !Array.isArray(value))) return false;
+  }
+  return true;
 }
 
 /**
@@ -185,8 +240,8 @@ export class RuntimeSession {
   private active: AssistantVersionSnapshot;
   /** How this member is addressed inside its Squad. */
   private activeMemberName = "";
-  /** Variables the call has accumulated, carried across handoffs by the context plan. */
-  private variables: Record<string, unknown> = {};
+  /** The one variable store used by prompts, Tools and every Squad member. */
+  private readonly variableBag: RuntimeVariableBag;
   private handoffState: HandoffState = { handoffsSoFar: 0, squadDepth: 0, handoverIndex: 0 };
   /**
    * The published version behind the member currently holding the call.
@@ -204,6 +259,8 @@ export class RuntimeSession {
    * while still contributing timing and failure events, or the reverse.
    */
   private activeLoggingPlan: EffectiveLoggingPlan;
+  /** Once any active member requires ZDR, this Call never persists its variable bag. */
+  private zeroDataRetention = false;
   /** Turn counter, so a model request has a stable logical identity across retries. */
   private turnOrdinal = 0;
   /** Response counter, giving each spoken utterance a stable logical identity. */
@@ -297,7 +354,34 @@ export class RuntimeSession {
     // A Squad Call starts on the member the graph names; a lone Assistant has no member name
     // and never looks one up.
     this.activeMemberName = squad?.entryMemberName() ?? "";
-    this.tools = tools ?? buildRuntimeToolSet(admission.snapshot);
+    this.variableBag = tools?.variableBag ?? new RuntimeVariableBag();
+    this.variableBag.merge({
+      call: { id: admission.callId, ...(admission.call ?? {}) },
+      assistant: { id: admission.assistantVersionId, ...(admission.assistant ?? {}) },
+      ...(admission.customer ? { customer: admission.customer } : {}),
+      ...(admission.phoneNumber ? { phoneNumber: admission.phoneNumber } : {}),
+      ...(admission.transport ? { transport: admission.transport } : {}),
+      runtime: { sessionId: admission.sessionId },
+    }, { source: "SYSTEM", trust: "server", allowProtected: true, operationId: "call-built-ins" });
+    // Keyed by position, not by source: a Squad's declared `variables` and its global
+    // `membersOverrides` are both SQUAD_OVERRIDE, and a source-keyed operation id would
+    // collapse them into one write so the later, higher-precedence layer never applied.
+    // The layer list is deterministic, so the index stays stable across a retry.
+    for (const [index, layer] of (squad?.variableOverridesFor?.(this.activeMemberName) ?? []).entries()) {
+      this.variableBag.merge(layer.values, { source: layer.source, trust: "operator", operationId: `entry:${index}:${layer.source}` });
+    }
+    this.variableBag.merge(readVariableValues(admission.assistantOverrides), {
+      source: "CALL_INPUT",
+      trust: "operator",
+      operationId: "call-input",
+    });
+    this.tools = tools ?? buildRuntimeToolSet(admission.snapshot, {
+      tools: [],
+      // Unused without reusable Tools; present so every inline-only set still shares the bag.
+      client: { send: async () => ({ outcome: "error" as const, reason: "not_configured" as const }) },
+      context: { callId: admission.callId, sessionId: admission.sessionId },
+      variableBag: this.variableBag,
+    });
     this.activeAssistantVersionId = admission.assistantVersionId;
     // Derived from the ADMITTED snapshot. An edit published mid-call cannot reach it, which is
     // what makes "the policy this Call was admitted with" true rather than aspirational.
@@ -309,6 +393,7 @@ export class RuntimeSession {
       assistantVersionId: admission.assistantVersionId,
       snapshot: admission.snapshot,
     });
+    this.zeroDataRetention = admission.snapshot.advanced.privacyMode;
   }
 
   /** Whether the member currently holding the call may produce customer log events. */
@@ -326,6 +411,8 @@ export class RuntimeSession {
   history(): readonly RuntimeConversationMessage[] {
     return this.messages.map((entry) => ({ ...entry.message }));
   }
+
+  variableValues(): Record<string, unknown> { return this.variableBag.snapshot(); }
 
   async start(): Promise<void> {
     if (this.state !== "new") throw new Error("Runtime session can only be started once.");
@@ -379,7 +466,7 @@ export class RuntimeSession {
 
     try {
       if (snapshot.model.firstMessageMode === "assistant-speaks-first" && snapshot.model.firstMessage.trim()) {
-        await this.respond(snapshot.model.firstMessage, true);
+        await this.respond(renderTemplate(snapshot.model.firstMessage, this.variableBag.snapshot()), true);
       } else if (snapshot.model.firstMessageMode === "assistant-speaks-first-with-model-generated-message") {
         await this.generateAndSpeak();
       }
@@ -630,7 +717,7 @@ export class RuntimeSession {
           // Rendered per turn against what the call currently holds, so a value extracted
           // during the handoff is already in front of the member on its very first turn.
           // The frozen snapshot is never written to: this produces an execution view of it.
-          systemPrompt: renderTemplate(model.systemPrompt, this.variables),
+          systemPrompt: renderTemplate(model.systemPrompt, this.variableBag.snapshot()),
           messages: this.history(),
           model: model.model,
           temperature: model.temperature,
@@ -750,7 +837,11 @@ export class RuntimeSession {
   private effectiveTurnTools(): { tools: RuntimeToolSet; handoffs: ReadonlyMap<string, SquadHandoffToolEntity> } {
     const appended = this.squad?.toolOverridesFor(this.activeMemberName) ?? [];
     const appendedSet = appended.length
-      ? buildRuntimeToolSet({ ...this.active, tools: appended })
+      ? buildRuntimeToolSet({ ...this.active, tools: appended }, {
+          tools: [],
+          client: { send: async () => ({ outcome: "error" as const, reason: "not_configured" as const }) },
+          variableBag: this.variableBag,
+        })
       : null;
     // A destination-less handoff has no executable plan, so it must not be offered to a model.
     const handoffList = (this.squad?.handoffToolsFor(this.activeMemberName) ?? [])
@@ -773,6 +864,7 @@ export class RuntimeSession {
       handoffs,
       tools: {
         definitions,
+        variableBag: this.variableBag,
         execute: (call) => appendedSet?.definitions.some((definition) => definition.name === call.name)
           ? appendedSet.execute(call)
           : this.tools.execute(call),
@@ -797,6 +889,28 @@ export class RuntimeSession {
       return { output: "This handoff has no destination configured.", isError: true };
     }
 
+    const handoffArguments = parseHandoffArguments(argumentsJson);
+    if (!handoffArguments) return { output: "The handoff arguments were not valid JSON.", isError: true };
+    // Validate exactly the schema advertised to the model. For multi-destination tools that
+    // schema includes the runtime-injected routing selector even when additionalProperties is
+    // false. Only after validation is routing control removed from the variable payload.
+    const advertisedSchema = handoffDefinition(tool).parameters;
+    const advertisedProperties = advertisedSchema.properties && typeof advertisedSchema.properties === "object"
+      ? advertisedSchema.properties as Record<string, unknown>
+      : {};
+    const validationArguments = tool.destinations.length === 1 && !Object.hasOwn(advertisedProperties, "destination")
+      ? Object.fromEntries(Object.entries(handoffArguments).filter(([name]) => name !== "destination"))
+      : handoffArguments;
+    if (!handoffArgumentsMatchSchema(validationArguments, advertisedSchema)) {
+      return { output: "The handoff arguments did not satisfy the published schema.", isError: true };
+    }
+    delete handoffArguments.destination;
+    this.variableBag.merge(handoffArguments, {
+      source: "HANDOFF_ARGUMENT",
+      trust: "model",
+      operationId: `handoff-arguments:${this.handoffState.handoffsSoFar + 1}`,
+    });
+
     // The handoff generation is stable across retries of the same transfer.
     const handoffKey = `handoff:${this.handoffState.handoffsSoFar + 1}`;
     const fromMember = this.activeMemberName || null;
@@ -811,7 +925,7 @@ export class RuntimeSession {
       policy: this.squad.policy(),
       state: this.handoffState,
       messages: this.messages,
-      variables: this.variables,
+      variables: this.variableBag.snapshot(),
       systemPrompt: this.active.model.systemPrompt,
     });
 
@@ -862,8 +976,35 @@ export class RuntimeSession {
     // BEFORE the destination is activated, so its very first turn can already use what was
     // extracted. Running it afterwards would mean the member greets the caller without the
     // values the author asked to carry across.
-    const extracted = await this.extractVariables(tool);
+    await this.extractVariables(tool, destination);
+    const aliased = applyVariableAliases(tool.variableAliases, this.variableBag.snapshot());
+    for (const alias of tool.variableAliases) {
+      if (!alias || typeof alias !== "object") continue;
+      const name = (alias as Record<string, unknown>).name;
+      if (typeof name === "string" && Object.hasOwn(aliased, name)) {
+        this.variableBag.set(name, aliased[name], {
+          source: "ALIAS",
+          trust: "operator",
+          operationId: `handoff-alias:${this.handoffState.handoffsSoFar + 1}:${name}`,
+        });
+      }
+    }
+    for (const [index, layer] of (resolved.variableOverrides ?? []).entries()) {
+      this.variableBag.merge(layer.values, {
+        source: layer.source,
+        trust: "operator",
+        operationId: `destination:${this.handoffState.handoffsSoFar + 1}:${index}:${layer.source}`,
+      });
+    }
     if (controller.signal.aborted || this.state !== "running") return "aborted";
+
+    const projected = projectContext(
+      resolveContextPlan({ tool, destination }),
+      this.messages,
+      this.variableBag.snapshot(),
+      this.handoffState.handoverIndex,
+      this.active.model.systemPrompt,
+    );
 
     /**
      * Structural truth is written BEFORE the in-memory swap: a record must never be able to
@@ -876,10 +1017,10 @@ export class RuntimeSession {
       toMemberName: resolved.memberName,
       contextPlanType: outcome.contextPlanType,
       contextPlanSafeParameters: outcome.contextPlanSafeParameters,
-      projectedMessageIds: outcome.context.messages.map((entry) => entry.logicalMessageId),
+      projectedMessageIds: projected.messages.map((entry) => entry.logicalMessageId),
     });
 
-    await this.applyTransfer(resolved, { ...outcome.context, variables: extracted });
+    await this.applyTransfer(resolved, projected);
 
     // Only now has the transition actually linearized, and this live execution is the only
     // thing that knows it. Skipped when nothing was prepared: there is no boundary to promote,
@@ -1007,11 +1148,16 @@ export class RuntimeSession {
    * the caller asked for, and the variables are an enrichment of it. Every failure path
    * returns the variables the call already had, unchanged.
    */
-  private async extractVariables(tool: SquadHandoffToolEntity): Promise<Record<string, unknown>> {
-    const fields = readExtractionPlan(tool.variableExtractionPlan);
+  private async extractVariables(
+    tool: SquadHandoffToolEntity,
+    destination: SquadHandoffDestinationEntity,
+  ): Promise<void> {
+    // The destination's plan wins where it stated one -- the same most-specific-wins rule the
+    // context plan and the overrides follow.
+    const fields = resolveExtractionPlan(tool, destination);
     // No plan means no provider call. Paying for a model round trip to extract nothing would
     // add latency and a failure mode nobody asked for.
-    if (!fields || !this.extractor) return this.variables;
+    if (!fields || !this.extractor) return;
 
     // Snapshotted here so concurrent runtime work cannot race messages into the request, and
     // taken from the CANONICAL history -- not the context the destination is about to get,
@@ -1029,7 +1175,7 @@ export class RuntimeSession {
         errorCode: "extraction_provider_error",
         payload: { fieldCount: fields.length },
       });
-      return this.variables;
+      return;
     }
     if (outcome.outcome !== "extracted") {
       // `ExtractionFailure` is already a closed, low-cardinality vocabulary chosen to be a
@@ -1043,8 +1189,8 @@ export class RuntimeSession {
 
     // A late answer must not touch a call that has moved on or ended. Without this, an
     // extraction begun before a caller hung up could still write into a dead session's state.
-    if (this.state !== "running" || this.handoffState.handoffsSoFar !== generation) return this.variables;
-    if (outcome.outcome !== "extracted") return this.variables;
+    if (this.state !== "running" || this.handoffState.handoffsSoFar !== generation) return;
+    if (outcome.outcome !== "extracted") return;
 
     const validated = validateExtraction(fields, outcome.values);
     if (!validated.valid) {
@@ -1053,14 +1199,18 @@ export class RuntimeSession {
         errorCode: "extraction_schema_validation_failed",
         payload: { fieldCount: fields.length },
       });
-      return this.variables;
+      return;
     }
     await this.logEvent("handoff.extraction.completed", `${extractionKey}:completed`, {
       outcome: "success",
       // How many values were carried across, never which values or what they contain.
       payload: { fieldCount: fields.length, extractedCount: Object.keys(validated.values).length },
     });
-    return mergeExtracted(this.variables, validated.values);
+    this.variableBag.merge(validated.values, {
+      source: "HANDOFF_EXTRACTION",
+      trust: "model",
+      operationId: `handoff-extraction:${generation + 1}`,
+    });
   }
 
   /**
@@ -1077,10 +1227,23 @@ export class RuntimeSession {
   ): Promise<void> {
     const previous = this.active;
     this.active = resolved.snapshot;
+    this.variableBag.merge({ assistant: {
+      id: resolved.assistantVersionId ?? resolved.memberName,
+      name: resolved.snapshot.name,
+    } }, {
+      source: "SYSTEM",
+      trust: "server",
+      allowProtected: true,
+      operationId: `active-assistant:${this.handoffState.handoffsSoFar + 1}`,
+    });
     // A transfer changes the saved Assistant tool set as well as prompt/voice/transcriber.
     // Rebuilding from the resolved frozen snapshot prevents the outgoing member's tools from
     // leaking into the arriving member's request.
-    this.tools = buildRuntimeToolSet(resolved.snapshot);
+    this.tools = buildRuntimeToolSet(resolved.snapshot, {
+      tools: [],
+      client: { send: async () => ({ outcome: "error" as const, reason: "not_configured" as const }) },
+      variableBag: this.variableBag,
+    });
     this.activeMemberName = resolved.memberName;
     // Provenance and policy move with the member, from ITS frozen snapshot. This is what makes
     // a Squad able to run one member with capture on and the next with it off, and what makes
@@ -1094,11 +1257,11 @@ export class RuntimeSession {
       assistantVersionId: resolved.assistantVersionId ?? this.admission.assistantVersionId,
       snapshot: resolved.snapshot,
     });
+    this.zeroDataRetention ||= resolved.snapshot.advanced.privacyMode;
     // Replaced wholesale, and deliberately NOT re-committed: these are the same messages
     // re-scoped for the arriving member, not new things anybody said.
     this.messages.length = 0;
     this.messages.push(...context.messages);
-    this.variables = context.variables;
     this.handoffState = {
       handoffsSoFar: this.handoffState.handoffsSoFar + 1,
       squadDepth: this.handoffState.squadDepth + (resolved.enteredSquad ? 1 : 0),
@@ -1271,7 +1434,17 @@ export class RuntimeSession {
       await this.opening;
       await Promise.allSettled([this.transcriber?.close(), this.realtime?.close()]);
       this.state = "stopped";
-      this.resolveEnd({ reason, ...(error ? { error } : {}) });
+      const result: RuntimeSessionEnd = { reason, ...(error ? { error } : {}) };
+      // Kept non-enumerable for backward-compatible event/result serialization. The execution
+      // fence can read them, while adapters that historically serialized `{reason,error}` do
+      // not suddenly publish variable data on an unrelated channel.
+      if (!this.zeroDataRetention) {
+        Object.defineProperties(result, {
+          variableValues: { value: this.variableBag.artifactValues(), enumerable: false },
+          variableProvenance: { value: this.variableBag.provenance(), enumerable: false },
+        });
+      }
+      this.resolveEnd(result);
     })();
     return this.ending;
   }

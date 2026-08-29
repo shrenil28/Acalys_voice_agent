@@ -17,6 +17,14 @@ export type SquadHandoffDestinationEntity = {
   /** Layered configuration; most specific wins -- destination over member over Squad. */
   assistantOverrides: Record<string, unknown>;
   squadOverrides: Record<string, unknown>;
+  /**
+   * Plans stated by this destination, layered over the tool's.
+   *
+   * `null` inherits the tool's plan; an object -- including an empty one -- replaces it. The
+   * two are not interchangeable: an empty plan is a decision to carry nothing.
+   */
+  contextEngineeringPlan: Record<string, unknown> | null;
+  variableExtractionPlan: Record<string, unknown> | null;
   condition: string;
   message: string;
 };
@@ -24,6 +32,7 @@ export type SquadHandoffDestinationEntity = {
 export type SquadHandoffToolEntity = {
   id: string;
   name: string;
+  parameters?: Record<string, unknown>;
   /** Spoken when the runtime returns no result of its own. */
   defaultResultMessage: string;
   messages: Record<string, unknown>[];

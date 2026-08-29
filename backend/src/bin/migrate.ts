@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import postgres from "postgres";
 import { env } from "../config/env.js";
 
-const MIGRATION_FILE = /^\d{4}_[a-z0-9][a-z0-9_-]*\.sql$/;
+const MIGRATION_FILE = /^(\d{4})_[a-z0-9][a-z0-9_-]*\.sql$/;
 const TX_CONTROL = /^\s*(BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK)\b/im;
 const LOCK_NAME = "acalys:schema-migrations";
 
@@ -133,6 +133,18 @@ export function validateMigrationSource(filename: string, contents: string): voi
   }
 }
 
+/** Refuse parallel branches that reuse one sequence number under different filenames. */
+export function validateMigrationSequence(files: readonly string[]): void {
+  const bySequence = new Map<string, string>();
+  for (const filename of files) {
+    const sequence = MIGRATION_FILE.exec(filename)?.[1];
+    if (!sequence) continue;
+    const prior = bySequence.get(sequence);
+    if (prior) throw new Error(`Migration sequence ${sequence} is claimed by both ${prior} and ${filename}.`);
+    bySequence.set(sequence, filename);
+  }
+}
+
 export async function runMigrations(databaseUrl = env().DATABASE_URL): Promise<void> {
   const client = postgres(databaseUrl, {
     max: 1,
@@ -162,6 +174,7 @@ export async function runMigrations(databaseUrl = env().DATABASE_URL): Promise<v
       .sort((left, right) => left.localeCompare(right));
 
     if (files.length === 0) throw new Error(`No SQL migrations found in ${migrationDir}`);
+    validateMigrationSequence(files);
 
     const contentsByFile = new Map<string, { contents: string; checksum: string }>();
     for (const filename of files) {

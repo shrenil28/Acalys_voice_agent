@@ -222,6 +222,10 @@ export class SquadService {
         parameters: row.parameters ?? {},
         assistantOverrides: row.assistantOverrides ?? {},
         squadOverrides: row.squadOverrides ?? {},
+        // `?? null` rather than `?? {}`: an absent plan inherits the tool's, and an empty one
+        // does not. Collapsing them here would erase the distinction the column exists for.
+        contextEngineeringPlan: row.contextEngineeringPlan ?? null,
+        variableExtractionPlan: row.variableExtractionPlan ?? null,
         condition: row.condition,
         message: row.message,
       });
@@ -234,6 +238,7 @@ export class SquadService {
       list.push({
         id: row.id,
         name: row.name,
+        parameters: row.functionParameters ?? { type: "object", properties: {}, additionalProperties: false },
         defaultResultMessage: row.defaultResultMessage,
         messages: row.messages,
         rejectionPlan: row.rejectionPlan,
@@ -645,6 +650,7 @@ export class SquadService {
           orgId,
           squadMemberId: memberId,
           name: tool.name,
+          functionParameters: tool.parameters,
           defaultResultMessage: tool.defaultResultMessage,
           messages: tool.messages as Record<string, unknown>[],
           rejectionPlan: tool.rejectionPlan,
@@ -685,6 +691,9 @@ export class SquadService {
               destination.kind === "squad" || destination.kind === "transient-squad"
                 ? destination.squadOverrides
                 : {},
+            // Omitted by the client stays NULL, which is what inherits the tool's plan.
+            contextEngineeringPlan: destination.contextEngineeringPlan ?? null,
+            variableExtractionPlan: destination.variableExtractionPlan ?? null,
             condition: destination.condition,
             message: destination.message,
             position: destinationIndex,

@@ -48,7 +48,9 @@ function handoffTool(over: Partial<SquadHandoffToolEntity> = {}): SquadHandoffTo
     destinations: [{
       id: "sqhd_1", kind: "member", toMemberName: "specialist", toAssistantId: "asst_2",
       toSquadId: null, entryMemberName: null, server: null, transientSquad: null,
-      parameters: {}, assistantOverrides: {}, squadOverrides: {}, condition: "", message: "One moment.",
+      parameters: {}, assistantOverrides: {}, squadOverrides: {},
+      contextEngineeringPlan: null, variableExtractionPlan: null,
+      condition: "", message: "One moment.",
     }],
     ...over,
   };
@@ -64,6 +66,8 @@ function harness(options: {
   entrySnapshot?: AssistantVersionSnapshot;
   handoffToolsFor?: (memberName: string) => SquadHandoffToolEntity[];
   toolOverridesFor?: (memberName: string) => AssistantVersionSnapshot["tools"];
+  callVariables?: Record<string, unknown>;
+  variableOverridesFor?: SquadRuntimeDirectory["variableOverridesFor"];
 } = {}) {
   let transcriptHandler: (value: RuntimeTranscript) => void | Promise<void> = () => undefined;
   const transcriberSessions: TranscriberSession[] = [];
@@ -109,12 +113,17 @@ function harness(options: {
     entryMemberName: () => "greeter",
     handoffToolsFor: (memberName) => options.handoffToolsFor?.(memberName) ?? options.tools ?? [handoffTool()],
     toolOverridesFor: (memberName) => options.toolOverridesFor?.(memberName) ?? [],
+    ...(options.variableOverridesFor ? { variableOverridesFor: options.variableOverridesFor } : {}),
     policy: () => options.policy ?? {},
     resolveTarget,
   };
 
   const session = new RuntimeSession(
-    { orgId: "org", callId: "call", sessionId: "session", assistantVersionId: "v1", snapshot: options.entrySnapshot ?? snapshot("greeter") },
+    {
+      orgId: "org", callId: "call", sessionId: "session", assistantVersionId: "v1",
+      snapshot: options.entrySnapshot ?? snapshot("greeter"),
+      assistantOverrides: { variableValues: options.callVariables ?? {} },
+    },
     { realtime: { open: vi.fn(async () => realtime) }, transcriber: transcriberAdapter, model, voice },
     undefined,
     directory,
@@ -385,6 +394,54 @@ describe("variable extraction during a handoff", () => {
     expect(h.model.generate).toHaveBeenCalledTimes(2);
   });
 
+  it("carries call input, handoff arguments, extraction and aliases into the destination and artifact", async () => {
+    const entry = snapshot("greeter", { model: {
+      ...snapshot("greeter").model,
+      systemPrompt: "Welcome to {{companyName}} ({{customerTier}}).",
+    } });
+    const target = snapshot("scheduler", { model: {
+      ...snapshot("scheduler").model,
+      systemPrompt: "Book {{fullName}} at {{companyName}} on {{appointmentDate}} {{appointmentTime}} for {{intent}}.",
+    } });
+    const tool = withPlan([
+      { name: "firstName", type: "string", description: "first name", required: true },
+      { name: "lastName", type: "string", description: "last name", required: true },
+      { name: "appointmentDate", type: "string", description: "date", required: true },
+      { name: "appointmentTime", type: "string", description: "time", required: true },
+    ]);
+    tool.parameters = {
+      type: "object",
+      properties: { destination: { type: "string" }, intent: { type: "string" } },
+      required: ["destination", "intent"],
+      additionalProperties: false,
+    };
+    tool.variableAliases = [{ name: "fullName", expression: "{{firstName}} {{lastName}}" }];
+    const extractor = extractorReturning({
+      outcome: "extracted",
+      values: { firstName: "Jane", lastName: "Doe", appointmentDate: "2026-09-01", appointmentTime: "10:30" },
+    });
+    const h = harness({
+      tools: [tool], extractor, entrySnapshot: entry, targetSnapshot: target,
+      callVariables: { companyName: "Acalys", customerTier: "Premium" },
+    });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [{ ...handoffCall(), arguments: '{"intent":"schedule","destination":"specialist"}' }] })
+      .mockResolvedValueOnce({ text: "booked", toolCalls: [] });
+
+    await h.session.start();
+    await h.transcript({ text: "I am Jane Doe and want September first at 10:30", isFinal: true });
+
+    expect(h.model.generate.mock.calls[0]![0].systemPrompt).toBe("Welcome to Acalys (Premium).");
+    expect(h.model.generate.mock.calls[1]![0].systemPrompt)
+      .toBe("Book Jane Doe at Acalys on 2026-09-01 10:30 for schedule.");
+    expect(h.session.variableValues()).toMatchObject({
+      companyName: "Acalys", customerTier: "Premium", intent: "schedule", fullName: "Jane Doe",
+      appointmentDate: "2026-09-01", appointmentTime: "10:30",
+    });
+    expect(entry.model.systemPrompt).toContain("{{companyName}}");
+    expect(target.model.systemPrompt).toContain("{{fullName}}");
+  });
+
   it("does not call a provider when the plan asks for nothing", async () => {
     const extractor = extractorReturning({ outcome: "extracted", values: {} });
     const h = harness({ tools: [handoffTool()], extractor });
@@ -474,5 +531,105 @@ describe("variable extraction during a handoff", () => {
     const seen = JSON.stringify(extractor.lastTranscript);
     expect(seen).toContain("4111");
     expect(seen).toContain("now transfer me");
+  });
+});
+
+/**
+ * The directory hands the session variable layers "in increasing precedence order", and two of
+ * those layers legitimately share a source: a Squad declares `variables` and also carries a
+ * global `membersOverrides`, both SQUAD_OVERRIDE. Keying the per-layer idempotency guard by
+ * source alone collapses them into one operation, so every later layer is dropped as a replay.
+ * That silently reverses Vapi's documented member-then-global precedence, which is why the
+ * ordering is asserted here rather than left to the merge rule in the bag.
+ */
+describe("entry variable override precedence", () => {
+  const layers = (over: Record<string, Record<string, unknown>> = {}) => () => [
+    { source: "SQUAD_OVERRIDE" as const, values: { tier: "declared", declaredOnly: "kept", ...over.declared } },
+    { source: "MEMBER_OVERRIDE" as const, values: { tier: "member", memberOnly: "kept", ...over.member } },
+    { source: "SQUAD_OVERRIDE" as const, values: { tier: "global", globalOnly: "kept", ...over.global } },
+  ];
+
+  it("applies every layer, with the global Squad override winning over the member override", () => {
+    const h = harness({ variableOverridesFor: layers() });
+
+    expect(h.session.variableValues()).toMatchObject({
+      tier: "global",
+      declaredOnly: "kept",
+      memberOnly: "kept",
+      globalOnly: "kept",
+    });
+  });
+
+  it("lets a call-level variableValues win over every configured layer", () => {
+    const h = harness({ variableOverridesFor: layers(), callVariables: { tier: "call" } });
+
+    expect(h.session.variableValues().tier).toBe("call");
+  });
+
+  it("keeps a falsey layer value rather than falling back to the layer beneath it", () => {
+    const h = harness({
+      variableOverridesFor: layers({ global: { tier: "", zero: 0, off: false } }),
+    });
+
+    expect(h.session.variableValues()).toMatchObject({ tier: "", zero: 0, off: false });
+  });
+});
+
+/**
+ * The same layer-collision risk exists at a handoff: a Squad destination contributes the
+ * target member's own layers plus the destination's `squadOverrides` and `assistantOverrides`,
+ * so SQUAD_OVERRIDE and MEMBER_OVERRIDE each appear more than once in one resolved target.
+ */
+describe("destination variable override precedence", () => {
+  it("applies every destination layer in order instead of collapsing repeated sources", async () => {
+    const h = harness({
+      target: {
+        memberName: "specialist",
+        snapshot: snapshot("specialist"),
+        enteredSquad: true,
+        variableOverrides: [
+          { source: "SQUAD_OVERRIDE", values: { tier: "target-declared", a: "1" } },
+          { source: "MEMBER_OVERRIDE", values: { tier: "target-member", b: "2" } },
+          { source: "SQUAD_OVERRIDE", values: { tier: "destination-squad", c: "3" } },
+          { source: "MEMBER_OVERRIDE", values: { tier: "destination-assistant", d: "4" } },
+        ],
+      },
+    });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "here", toolCalls: [] });
+
+    await h.session.start();
+    await h.transcript({ text: "transfer me", isFinal: true });
+
+    expect(h.session.variableValues()).toMatchObject({
+      tier: "destination-assistant", a: "1", b: "2", c: "3", d: "4",
+    });
+  });
+
+  /**
+   * A Liquid string configured in a destination's static `variableValues` stays literal --
+   * Vapi does not resolve it at handoff time, so resolving it here would leak a real caller
+   * number into a value an operator wrote as a placeholder.
+   */
+  it("keeps a Liquid string in a destination override literal", async () => {
+    const h = harness({
+      target: {
+        memberName: "specialist",
+        snapshot: snapshot("specialist"),
+        enteredSquad: false,
+        variableOverrides: [
+          { source: "MEMBER_OVERRIDE", values: { verifiedCaller: "{{ customer.number }}" } },
+        ],
+      },
+    });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "here", toolCalls: [] });
+
+    await h.session.start();
+    await h.transcript({ text: "transfer me", isFinal: true });
+
+    expect(h.session.variableValues().verifiedCaller).toBe("{{ customer.number }}");
   });
 });

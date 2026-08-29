@@ -98,6 +98,24 @@ function parseContextPlan(plan: Record<string, unknown>): ContextPlan {
 }
 
 /**
+ * Which context plan a transfer runs under: the destination's if it stated one, else the tool's.
+ *
+ * Most-specific-wins, the same rule the overrides follow, and for the same reason -- the
+ * destination is the only layer that knows why THIS handoff is happening. A member reached from
+ * "billing escalation" may need the whole conversation where the same member reached from
+ * "general enquiry" needs only the last few turns.
+ *
+ * `null` inherits; an empty object does NOT. A destination that stated `{}` decided to carry
+ * the defaults explicitly, and treating that as "unset" would ignore a decision the author made.
+ */
+export function resolveContextPlan(input: {
+  tool: Pick<SquadHandoffToolEntity, "contextEngineeringPlan">;
+  destination: Pick<SquadHandoffDestinationEntity, "contextEngineeringPlan">;
+}): ContextPlan {
+  return parseContextPlan(input.destination.contextEngineeringPlan ?? input.tool.contextEngineeringPlan);
+}
+
+/**
  * The subset of a resolved `ContextPlan` that may reach a durable column.
  *
  * An allowlist built by NAMING the three safe fields, not by removing the unsafe one:
@@ -179,7 +197,9 @@ export function applyVariableAliases(
 export function planHandoff(input: PlanHandoffInput): HandoffOutcome {
   const policy = parsePolicy(input.policy);
   const language = input.language ?? "";
-  const variables = applyVariableAliases(input.tool.variableAliases, input.variables);
+  // Aliases are a write stage, not a planning stage. The session applies them after dedicated
+  // extraction, so an alias can depend on an extracted value and every later member sees it.
+  const variables = input.variables;
   const conditionContext: ConditionContext = {
     // Conditions read what was said, not which row said it: the envelope's identity is a
     // persistence concern and has no business shaping a handoff decision.
@@ -222,7 +242,7 @@ export function planHandoff(input: PlanHandoffInput): HandoffOutcome {
     };
   }
 
-  const contextPlan = parseContextPlan(input.tool.contextEngineeringPlan);
+  const contextPlan = resolveContextPlan(input);
   const start = messageFor(input.tool, "request-start", conditionContext, language);
   const complete = messageFor(input.tool, "request-complete", conditionContext, language);
   const startVariant = start ? selectVariant(start, language, variables) : null;

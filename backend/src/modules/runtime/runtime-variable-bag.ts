@@ -1,0 +1,146 @@
+/** The single mutable variable store for one Call. */
+export type RuntimeVariableSource =
+  | "SYSTEM"
+  | "SQUAD_OVERRIDE"
+  | "MEMBER_OVERRIDE"
+  | "CALL_INPUT"
+  | "HANDOFF_ARGUMENT"
+  | "HANDOFF_EXTRACTION"
+  | "TOOL_EXTRACTION"
+  | "ALIAS";
+
+export type RuntimeVariableTrust = "server" | "operator" | "model" | "external";
+
+export type RuntimeVariableProvenance = {
+  source: RuntimeVariableSource;
+  trust: RuntimeVariableTrust;
+  sequence: number;
+  operationId?: string;
+};
+
+export type RuntimeVariableWrite = {
+  source: RuntimeVariableSource;
+  trust: RuntimeVariableTrust;
+  operationId?: string;
+  /** Only SYSTEM writes may opt into changing server-owned namespaces. */
+  allowProtected?: boolean;
+};
+
+const PROTECTED_ROOTS = new Set(["call", "assistant", "customer", "phoneNumber", "transport"]);
+const DYNAMIC_ROOTS = new Set(["now", "currentDateTime", "date", "time", "year", "month", "day"]);
+const POLLUTING = new Set(["__proto__", "prototype", "constructor"]);
+const MAX_DEPTH = 20;
+const MAX_KEYS = 2_000;
+
+function copySafe(value: unknown, depth = 0, counter = { value: 0 }): unknown {
+  if (depth > MAX_DEPTH) throw new Error("Runtime variable value exceeds the nesting limit.");
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => copySafe(item, depth + 1, counter));
+  const output: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (POLLUTING.has(key)) continue;
+    counter.value += 1;
+    if (counter.value > MAX_KEYS) throw new Error("Runtime variable value exceeds the key limit.");
+    output[key] = copySafe(child, depth + 1, counter);
+  }
+  return output;
+}
+
+function pathParts(path: string): string[] | null {
+  const normalized = path.startsWith("$.") ? path.slice(2) : path;
+  if (!normalized || normalized.length > 512) return null;
+  const parts = normalized.split(".");
+  return parts.every((part) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(part) && !POLLUTING.has(part))
+    ? parts
+    : null;
+}
+
+function utcValues(now: Date): Record<string, unknown> {
+  const iso = now.toISOString();
+  return {
+    now: iso,
+    currentDateTime: iso,
+    date: iso.slice(0, 10),
+    time: iso.slice(11, 19),
+    year: String(now.getUTCFullYear()),
+    month: String(now.getUTCMonth() + 1).padStart(2, "0"),
+    day: String(now.getUTCDate()).padStart(2, "0"),
+  };
+}
+
+export class RuntimeVariableBag {
+  private readonly values: Record<string, unknown> = {};
+  private readonly provenanceByPath = new Map<string, RuntimeVariableProvenance[]>();
+  private readonly operations = new Set<string>();
+  private sequence = 0;
+
+  merge(input: Record<string, unknown> | null | undefined, write: RuntimeVariableWrite): void {
+    if (!input) return;
+    if (write.operationId && this.operations.has(write.operationId)) return;
+    // Deliberately the unguarded write: one merge is ONE operation covering many keys, so
+    // claiming the id per key would make the second key look like a replay of the first.
+    for (const [key, value] of Object.entries(input)) this.write(key, value, write);
+    if (write.operationId) this.operations.add(write.operationId);
+  }
+
+  /**
+   * A single write that claims its own operation identity.
+   *
+   * Both callers -- handoff aliases and tool response extraction -- pass an id derived from the
+   * handoff generation or the tool-call id precisely so a replay is a no-op. That id used to be
+   * accepted and ignored, which is worse than not taking one: a duplicate tool callback
+   * re-applied its extracted values, and a self-referential alias compounded on every replay,
+   * while the call site read as though it were protected.
+   */
+  set(path: string, value: unknown, write: RuntimeVariableWrite): boolean {
+    if (write.operationId && this.operations.has(write.operationId)) return false;
+    const written = this.write(path, value, write);
+    if (written && write.operationId) this.operations.add(write.operationId);
+    return written;
+  }
+
+  private write(path: string, value: unknown, write: RuntimeVariableWrite): boolean {
+    const parts = pathParts(path);
+    if (!parts) return false;
+    const root = parts[0]!;
+    if (DYNAMIC_ROOTS.has(root)) return false;
+    if (PROTECTED_ROOTS.has(root) && !(write.source === "SYSTEM" && write.allowProtected === true)) return false;
+
+    let current = this.values;
+    for (const part of parts.slice(0, -1)) {
+      const existing = current[part];
+      if (!existing || typeof existing !== "object" || Array.isArray(existing)) current[part] = {};
+      current = current[part] as Record<string, unknown>;
+    }
+    current[parts.at(-1)!] = copySafe(value);
+    const canonicalPath = parts.join(".");
+    const provenance = this.provenanceByPath.get(canonicalPath) ?? [];
+    provenance.push({
+      source: write.source,
+      trust: write.trust,
+      sequence: ++this.sequence,
+      ...(write.operationId ? { operationId: write.operationId } : {}),
+    });
+    this.provenanceByPath.set(canonicalPath, provenance);
+    return true;
+  }
+
+  snapshot(now: Date = new Date()): Record<string, unknown> {
+    return { ...(copySafe(this.values) as Record<string, unknown>), ...utcValues(now) };
+  }
+
+  /** Dynamic clock values are execution conveniences, not persisted Call variables. */
+  artifactValues(): Record<string, unknown> {
+    return copySafe(this.values) as Record<string, unknown>;
+  }
+
+  provenance(): Record<string, readonly RuntimeVariableProvenance[]> {
+    return Object.fromEntries([...this.provenanceByPath].map(([path, entries]) => [path, entries.map((entry) => ({ ...entry }))]));
+  }
+}
+
+export function readVariableValues(overrides: Record<string, unknown> | null | undefined): Record<string, unknown> {
+  const value = overrides?.variableValues;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return copySafe(value) as Record<string, unknown>;
+}

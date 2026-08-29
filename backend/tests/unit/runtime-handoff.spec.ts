@@ -26,6 +26,8 @@ const destination = (over: Partial<SquadHandoffDestinationEntity> = {}): SquadHa
   parameters: {},
   assistantOverrides: {},
   squadOverrides: {},
+  contextEngineeringPlan: null,
+  variableExtractionPlan: null,
   condition: "",
   message: "One moment.",
   ...over,
@@ -216,6 +218,47 @@ describe("context and messages", () => {
     const context = (outcome as { context: { messages: RuntimeContextMessage[] } }).context;
     expect(context.messages).toHaveLength(2);
     expect(JSON.stringify(context.messages)).not.toContain("4111");
+  });
+
+  /**
+   * The destination is the only layer that knows why THIS handoff is happening. The same
+   * member reached from "billing escalation" and from "general enquiry" can legitimately need
+   * a different slice of the conversation, which a tool-level plan cannot express.
+   */
+  it("prefers the destination's context plan over the tool's", () => {
+    const outcome = plan({
+      tool: tool({
+        contextEngineeringPlan: { historyMode: "full", includePreviousSystemPrompt: false, variableMode: "all" },
+      }),
+      destination: destination({
+        contextEngineeringPlan: {
+          historyMode: "previous-assistant",
+          includePreviousSystemPrompt: false,
+          variableMode: "all",
+        },
+      }),
+    });
+    expect(outcome).toMatchObject({ contextPlanType: "previous-assistant" });
+  });
+
+  it("inherits the tool's plan only when the destination states none", () => {
+    const carryEverything = tool({
+      contextEngineeringPlan: { historyMode: "full", includePreviousSystemPrompt: false, variableMode: "all" },
+    });
+
+    expect(plan({ tool: carryEverything, destination: destination({ contextEngineeringPlan: null }) }))
+      .toMatchObject({ contextPlanType: "full" });
+
+    // An empty plan is a DECISION -- carry the defaults -- not the absence of one. Treating it
+    // as unset would ignore a choice the author made.
+    expect(
+      plan({
+        tool: carryEverything,
+        destination: destination({
+          contextEngineeringPlan: { historyMode: "none", includePreviousSystemPrompt: false, variableMode: "all" },
+        }),
+      }),
+    ).toMatchObject({ contextPlanType: "none" });
   });
 
   it("renders a start message and reports whether it blocks the transfer", () => {

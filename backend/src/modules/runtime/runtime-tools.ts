@@ -3,6 +3,8 @@ import type { AssistantVersionSnapshot } from "../assistants/assistant-version.s
 import type { RuntimeToolCall, RuntimeToolDefinition } from "./runtime-adapters.js";
 import type { RuntimeHttpToolClient } from "./runtime-http-tool-client.js";
 import type { ResolvedRuntimeTool } from "./runtime-tool-resolution.service.js";
+import { renderTemplate, readTemplatePath } from "./runtime-template.js";
+import { RuntimeVariableBag } from "./runtime-variable-bag.js";
 
 /**
  * Tool types this runtime can actually execute.
@@ -30,6 +32,8 @@ export type RuntimeToolOutcome = {
 
 export type RuntimeToolSet = {
   definitions: readonly RuntimeToolDefinition[];
+  /** The same call-scoped bag used by prompts and handoffs. */
+  variableBag?: RuntimeVariableBag;
   execute(call: RuntimeToolCall): Promise<RuntimeToolOutcome>;
 };
 
@@ -135,6 +139,7 @@ export function buildRuntimeToolSet(
     tools: readonly ResolvedRuntimeTool[];
     client: RuntimeHttpToolClient;
     context?: { callId: string; sessionId: string };
+    variableBag?: RuntimeVariableBag;
   },
 ): RuntimeToolSet {
   if (runtimeToolSetIssues(snapshot, http?.tools).length > 0) {
@@ -157,11 +162,16 @@ export function buildRuntimeToolSet(
   // Reusable HTTP Tools resolved from the version this Call was admitted with. Added after the
   // inline tools. Name uniqueness was asserted above, so nothing admitted is silently dropped.
   const httpByName = new Map<string, ResolvedRuntimeTool>();
-  /** Per-call state: never shared between callers, workers or admitted versions. */
-  const variables = new Map<string, unknown>([
-    ["call.id", http?.context?.callId ?? ""],
-    ["runtime.sessionId", http?.context?.sessionId ?? ""],
-  ]);
+  /** Per-call state: shared with this Call's prompts/handoffs, never with another caller. */
+  const variableBag = http?.variableBag ?? new RuntimeVariableBag();
+  if (http?.context) {
+    variableBag.merge({ call: { id: http.context.callId }, runtime: { sessionId: http.context.sessionId } }, {
+      source: "SYSTEM",
+      trust: "server",
+      allowProtected: true,
+      operationId: "runtime-tool-context",
+    });
+  }
   const oauthTokens = new Map<string, { value: string; expiresAt: number }>();
   for (const resolved of http?.tools ?? []) {
     httpByName.set(resolved.name, resolved);
@@ -174,10 +184,11 @@ export function buildRuntimeToolSet(
 
   return {
     definitions,
+    variableBag,
     async execute(call: RuntimeToolCall): Promise<RuntimeToolOutcome> {
       const remote = httpByName.get(call.name);
       if (remote && http) {
-        return executeHttpTool(remote, call, http.client, variables, oauthTokens, http.context);
+        return executeHttpTool(remote, call, http.client, variableBag, oauthTokens, http.context);
       }
       const tool = byName.get(call.name);
       // A model can emit a name that was never advertised. That is a model error, not a
@@ -213,7 +224,7 @@ async function executeHttpTool(
   tool: ResolvedRuntimeTool,
   call: RuntimeToolCall,
   client: RuntimeHttpToolClient,
-  variables: Map<string, unknown>,
+  variables: RuntimeVariableBag,
   oauthTokens: Map<string, { value: string; expiresAt: number }>,
   context?: { callId: string; sessionId: string },
 ): Promise<RuntimeToolOutcome> {
@@ -282,7 +293,7 @@ async function executeHttpTool(
   const suffix = result.truncated ? " (response truncated)" : "";
   const succeeded = result.statusCode >= 200 && result.statusCode < 300;
   if (succeeded && (tool.responseVariables.length > 0 || tool.aliases.length > 0)) {
-    const extractionFailure = extractResponseVariables(tool, result.body, result.truncated, variables);
+    const extractionFailure = extractResponseVariables(tool, result.body, result.truncated, variables, call.callId);
     if (extractionFailure) {
       return {
         output: `HTTP ${result.statusCode} - response variable contract failed: ${extractionFailure}`,
@@ -298,7 +309,6 @@ async function executeHttpTool(
 
 const INVALID_VALUE = Symbol("invalid-runtime-tool-value");
 const MISSING = Symbol("missing-runtime-tool-value");
-const TEMPLATE = /{{\s*([A-Za-z_][A-Za-z0-9_.-]{0,255})\s*}}/g;
 const FULL_TEMPLATE = /^\s*{{\s*([A-Za-z_][A-Za-z0-9_.-]{0,255})\s*}}\s*$/;
 
 /**
@@ -341,7 +351,7 @@ function matchesJsonSchemaType(value: unknown, type: unknown): boolean {
 
 function resolveStaticField(
   field: ResolvedRuntimeTool["staticFields"][number],
-  variables: Map<string, unknown>,
+  variables: RuntimeVariableBag,
 ): unknown | typeof INVALID_VALUE {
   let raw: unknown = field.value;
   if (field.type === "Object") {
@@ -350,9 +360,9 @@ function resolveStaticField(
     } catch {
       return INVALID_VALUE;
     }
-    raw = renderNested(raw, variables);
+    raw = renderNested(raw, variables.snapshot());
   } else {
-    raw = renderString(field.value, variables);
+    raw = renderString(field.value, variables.snapshot());
   }
   if (raw === INVALID_VALUE) return raw;
 
@@ -374,7 +384,7 @@ function resolveStaticField(
   return raw !== null && typeof raw === "object" && !Array.isArray(raw) ? raw : INVALID_VALUE;
 }
 
-function renderNested(value: unknown, variables: Map<string, unknown>): unknown | typeof INVALID_VALUE {
+function renderNested(value: unknown, variables: Record<string, unknown>): unknown | typeof INVALID_VALUE {
   if (typeof value === "string") return renderString(value, variables);
   if (Array.isArray(value)) {
     const rendered = value.map((item) => renderNested(item, variables));
@@ -393,20 +403,14 @@ function renderNested(value: unknown, variables: Map<string, unknown>): unknown 
   return value;
 }
 
-function renderString(value: string, variables: Map<string, unknown>): unknown | typeof INVALID_VALUE {
+function renderString(value: string, variables: Record<string, unknown>): unknown | typeof INVALID_VALUE {
   const full = FULL_TEMPLATE.exec(value);
-  if (full) return variables.has(full[1]!) ? variables.get(full[1]!) : INVALID_VALUE;
-
-  let missing = false;
-  const rendered = value.replace(TEMPLATE, (_match, name: string) => {
-    if (!variables.has(name)) {
-      missing = true;
-      return "";
-    }
-    const replacement = variables.get(name);
-    return typeof replacement === "string" ? replacement : JSON.stringify(replacement);
-  });
-  return missing ? INVALID_VALUE : rendered;
+  if (full && !value.includes("|")) {
+    const exact = readTemplatePath(variables, full[1]!);
+    return exact === undefined ? INVALID_VALUE : exact;
+  }
+  const rendered = renderTemplate(value, variables);
+  return /{{[\s\S]*}}/.test(rendered) ? INVALID_VALUE : rendered;
 }
 
 /**
@@ -560,7 +564,8 @@ function extractResponseVariables(
   tool: ResolvedRuntimeTool,
   body: string,
   truncated: boolean,
-  variables: Map<string, unknown>,
+  variables: RuntimeVariableBag,
+  toolCallId: string,
 ): string | null {
   if (truncated) return "the body was truncated";
   let payload: unknown;
@@ -585,7 +590,13 @@ function extractResponseVariables(
     const value = readPath(payload, normalizePath(alias.from));
     if (value !== MISSING) pending.set(alias.to, value);
   }
-  for (const [name, value] of pending) variables.set(name, value);
+  for (const [name, value] of pending) {
+    variables.set(name, value, {
+      source: "TOOL_EXTRACTION",
+      trust: "external",
+      operationId: `tool:${tool.versionId}:${toolCallId}:${name}`,
+    });
+  }
   return null;
 }
 

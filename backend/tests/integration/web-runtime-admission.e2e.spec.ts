@@ -191,8 +191,15 @@ describe.sequential("durable web runtime authority", () => {
     })).rejects.toMatchObject({ code: "RUNTIME_EXECUTION_LEASE_STALE" });
     await executions.finish({
       sessionId: session.id, attempt: claim.attempt, workerId: "runtime-worker-1", jobId: "livekit-job-1", leaseToken: claim.leaseToken,
-    }, { reason: "participant_left" });
+    }, {
+      reason: "participant_left",
+      variableValues: { customerName: "Jane", bookingSummary: "Jane requested Tuesday" },
+      variableProvenance: { customerName: [{ source: "HANDOFF_EXTRACTION", sequence: 4 }] },
+    });
     expect(await new RuntimeProvisioningService(db, rooms, toolResolution).status(`acalys-call-${call.id}`, session.id)).toEqual({ status: "completed", endedReason: "runtime_participant_left" });
+    const readback = await app.getHttpAdapter().getInstance().inject({ method: "GET", url: `/dashboard/v1/calls/${call.id}`, headers: { cookie } });
+    expect(readback.statusCode).toBe(200);
+    expect(json<any>(readback).artifact).toEqual({ variableValues: { customerName: "Jane", bookingSummary: "Jane requested Tuesday" } });
   });
 
   it("recovers only an actually expired execution lease with a new fenced generation", async () => {

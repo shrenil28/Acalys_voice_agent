@@ -162,3 +162,103 @@ describe("transcriptSnapshot", () => {
     expect(transcriptSnapshot([message("x".repeat(50_000))])[0]!.content.length).toBeLessThanOrEqual(8_000);
   });
 });
+
+/**
+ * Composite extraction.
+ *
+ * A caller who reads out an address or lists three order numbers produces one value with
+ * structure. The cases that matter are the ones where accepting the wrong shape would put a
+ * value into a later member's prompt that renders as something the author never described.
+ */
+describe("composite extraction fields", () => {
+  const field = (over: Partial<ExtractionField>): ExtractionField => ({
+    name: "value", type: "string", description: "", required: false, ...over,
+  }) as ExtractionField;
+
+  it("reads a nested plan and keeps children only where the type can hold them", () => {
+    const plan = readExtractionPlan({
+      fields: [
+        {
+          name: "address",
+          type: "object",
+          fields: [{ name: "postcode", type: "string", required: true }],
+        },
+        { name: "orders", type: "array", items: [{ name: "", type: "integer" }] },
+      ],
+    });
+
+    expect(plan?.[0]?.fields?.[0]).toMatchObject({ name: "postcode", required: true });
+    expect(plan?.[0]?.items).toBeUndefined();
+    expect(plan?.[1]?.items?.[0]).toMatchObject({ type: "integer" });
+    expect(plan?.[1]?.fields).toBeUndefined();
+  });
+
+  it("refuses a plan nested deeper than the runtime will walk on a live turn", () => {
+    // Six levels: one past the bound. A deep tree is walked per handoff, so the limit is what
+    // stops a stored plan from making a live turn expensive.
+    const wrap = (levels: number) => {
+      let nested: Record<string, unknown> = { name: "leaf", type: "string" };
+      for (let depth = 1; depth < levels; depth += 1) {
+        nested = { name: `level${depth}`, type: "object", fields: [nested] };
+      }
+      return { fields: [nested] };
+    };
+
+    // Asserted on both sides of the bound: a test that only proves rejection would still pass
+    // if nesting had been refused outright.
+    expect(readExtractionPlan(wrap(5))).not.toBeNull();
+    expect(readExtractionPlan(wrap(6))).toBeNull();
+  });
+
+  it("separates integer from number rather than treating both as numeric", () => {
+    const integer = [field({ name: "count", type: "integer" })];
+    expect(validateExtraction(integer, { count: 3 })).toEqual({ valid: true, values: { count: 3 } });
+    // 3.5 is a perfectly good number and a wrong answer to "how many".
+    expect(validateExtraction(integer, { count: 3.5 })).toMatchObject({ valid: false });
+    expect(validateExtraction(integer, { count: Number.NaN })).toMatchObject({ valid: false });
+  });
+
+  it("validates an object's declared properties and leaves undeclared ones alone", () => {
+    const declared = [
+      field({
+        name: "address",
+        type: "object",
+        fields: [
+          field({ name: "postcode", type: "string", required: true }),
+          field({ name: "floor", type: "integer" }),
+        ],
+      }),
+    ];
+
+    expect(validateExtraction(declared, { address: { postcode: "SW1", extra: "ignored" } }))
+      .toMatchObject({ valid: true });
+    // A required property that never arrived is the case the author asked to be told about.
+    expect(validateExtraction(declared, { address: { floor: 2 } })).toMatchObject({ valid: false });
+    expect(validateExtraction(declared, { address: { postcode: "SW1", floor: 1.5 } }))
+      .toMatchObject({ valid: false });
+    expect(validateExtraction(declared, { address: ["SW1"] })).toMatchObject({ valid: false });
+  });
+
+  it("treats array item shapes as alternatives, not positions", () => {
+    const either = [
+      field({
+        name: "refs",
+        type: "array",
+        items: [field({ type: "integer" }), field({ type: "string" })],
+      }),
+    ];
+    expect(validateExtraction(either, { refs: [1, "two", 3] })).toMatchObject({ valid: true });
+    expect(validateExtraction(either, { refs: [1, true] })).toMatchObject({ valid: false });
+    // A null element is not an absent key: there is no name for it to be missing under.
+    expect(validateExtraction(either, { refs: [null] })).toMatchObject({ valid: false });
+  });
+
+  it("refuses a polluting key nested inside an extracted object", () => {
+    // This value is merged into the call's variable bag as part of its parent, so the guard
+    // has to hold at every level rather than only at the top.
+    const nested = [
+      field({ name: "meta", type: "object", fields: [field({ name: "__proto__" })] }),
+    ];
+    expect(validateExtraction(nested, { meta: { ["__proto__"]: "x" } })).toMatchObject({ valid: false });
+  });
+});
