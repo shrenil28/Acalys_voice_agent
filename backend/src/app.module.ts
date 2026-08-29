@@ -7,6 +7,7 @@ import { AssistantFolderModule } from "./modules/assistant-folders/folder.module
 import { AssistantModule } from "./modules/assistants/assistant.module.js";
 import { SquadModule } from "./modules/squads/squad.module.js";
 import { AuthModule } from "./modules/auth/auth.module.js";
+import { SessionMaintenanceModule } from "./modules/auth/session-maintenance.module.js";
 import { HealthModule } from "./modules/health/health.module.js";
 import { CredentialModule } from "./modules/credentials/credential.module.js";
 import { ProviderCatalogModule } from "./modules/provider-catalog/provider-catalog.module.js";
@@ -23,6 +24,7 @@ import { RuntimeVariableCatalogModule } from "./modules/runtime/runtime-variable
     SecurityModule,
     HealthModule,
     AuthModule,
+    SessionMaintenanceModule,
     ApiKeyModule,
     AssistantFolderModule,
     AssistantModule,
