@@ -39,6 +39,29 @@ export type DashboardCall = {
   phoneNumberDeleted: boolean;
 };
 
+export type WebRuntimeAdmission = {
+  sessionId: string;
+  provider: "livekit";
+  serverUrl: string;
+  participantToken: string;
+  expiresAt: string;
+};
+
+export async function createWebCall(
+  target: { assistantId: string } | { squadId: string },
+  variableValues: Record<string, string>,
+): Promise<{ id: string }> {
+  return api.post<{ id: string }>("/calls", {
+    ...target,
+    transport: { type: "web" },
+    assistantOverrides: { variableValues },
+  });
+}
+
+export async function admitWebCall(callId: string): Promise<WebRuntimeAdmission> {
+  return api.post<WebRuntimeAdmission>(`/calls/${encodeURIComponent(callId)}/web-session`, {});
+}
+
 export type CallsListQuery = {
   id?: string;
   assistantIds?: string[];

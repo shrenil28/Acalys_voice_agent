@@ -2,9 +2,10 @@
 
 import { useState } from "react";
 import Image from "next/image";
-import { Check, Copy, ExternalLink, MoreVertical, Play, Trash2, Wrench, X, Shuffle } from "lucide-react";
+import { Check, Copy, ExternalLink, ListStart, MoreVertical, Play, Trash2, Wrench, X, Shuffle } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Dropdown, InfoDot, Slider, Toggle, useDismiss } from "../assistants/panel-primitives";
+import { useResizablePanel } from "./resizable-panel";
 import type { AcalysAssistant } from "@/types/acalys-assistant";
 import type {
   SquadMember,
@@ -13,6 +14,8 @@ import type {
   SquadMemberTranscriberOverride,
   SquadMemberVoiceOverride,
 } from "@/types/acalys-squad";
+import { VariableTemplateEditor } from "@/features/variables/VariableTemplateEditor";
+import type { VariableSuggestion } from "@/features/variables/variable-catalog";
 
 const ICONS_BASE = "/assets/assistants/icons";
 
@@ -110,23 +113,37 @@ const LANGUAGES = [
 export function SquadMemberInspector({
   member,
   assistant,
+  isEntry,
   onChange,
   onEditAssistant,
+  onSetAsEntry,
   onRemove,
   onClose,
+  variableSuggestions,
 }: {
   member: SquadMember;
   /** The saved Assistant this member points at; null if it has since been deleted. */
   assistant: AcalysAssistant | null;
+  /** Whether calls already start here, so the action that would change nothing is not offered. */
+  isEntry: boolean;
   onChange: (overrides: SquadMemberOverrides) => void;
   onEditAssistant: () => void;
+  onSetAsEntry: () => void;
   onRemove: () => void;
   onClose: () => void;
+  variableSuggestions?: readonly VariableSuggestion[];
 }) {
   const [tab, setTab] = useState<Tab>("model");
   const [copied, setCopied] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useDismiss(menuOpen, () => setMenuOpen(false));
+  const { width, handle } = useResizablePanel({
+    storageKey: "member-inspector",
+    defaultWidth: 600,
+    minWidth: 460,
+    maxWidth: 1000,
+    edge: "left",
+  });
 
   const o = member.overrides;
 
@@ -177,9 +194,11 @@ export function SquadMemberInspector({
   return (
     <aside
       aria-label={`${member.assistantName} member settings`}
-      className="absolute bottom-0 right-0 top-0 z-20 flex w-[600px] flex-col border-l border-zinc-800 bg-neutral-950"
+      style={{ width }}
+      className="absolute bottom-0 right-0 top-0 z-20 flex flex-col border-l border-[#242427] bg-[#0F0F11]"
     >
-      <div className="flex items-start justify-between gap-3 border-b border-zinc-800 px-6 py-4">
+      {handle}
+      <div className="flex items-start justify-between gap-3 border-b border-[#242427] px-6 py-4">
         <div className="min-w-0">
           <h2 className="truncate text-base font-semibold text-white">
             {o.name?.trim() || member.assistantName}
@@ -220,7 +239,22 @@ export function SquadMemberInspector({
               <MoreVertical className="h-4 w-4" />
             </button>
             {menuOpen ? (
-              <div className="absolute right-0 top-8 z-[80] w-52 rounded-md border border-zinc-700 bg-neutral-900 py-1 shadow-2xl">
+              <div className="absolute right-0 top-8 z-[80] w-56 rounded-md border border-zinc-700 bg-neutral-900 py-1 shadow-2xl">
+                {/* Hidden rather than disabled when this member already starts the call:
+                    an action that would change nothing is not a choice worth offering. */}
+                {isEntry ? null : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onSetAsEntry();
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-sm text-white transition-colors hover:bg-zinc-800"
+                  >
+                    <ListStart className="h-4 w-4" />
+                    Set as first member
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -325,21 +359,23 @@ export function SquadMemberInspector({
               </div>
 
               <Labelled label="First Message">
-                <textarea
+                <VariableTemplateEditor
                   value={firstMessage}
-                  onChange={(e) => setModel({ firstMessage: e.target.value })}
+                  onChange={(value) => setModel({ firstMessage: value })}
                   rows={3}
-                  aria-label="First message"
+                  ariaLabel="First message"
+                  suggestions={variableSuggestions}
                   className={cn(INPUT, "resize-y")}
                 />
               </Labelled>
 
               <Labelled label="Prompt">
-                <textarea
+                <VariableTemplateEditor
                   value={prompt}
-                  onChange={(e) => setModel({ prompt: e.target.value })}
+                  onChange={(value) => setModel({ prompt: value })}
                   rows={9}
-                  aria-label="Prompt"
+                  ariaLabel="Prompt"
+                  suggestions={variableSuggestions}
                   className={cn(INPUT, "resize-y font-mono text-xs leading-5")}
                 />
               </Labelled>

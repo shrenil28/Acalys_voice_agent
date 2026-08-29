@@ -103,10 +103,11 @@ export const DEFAULT_VOICEMAIL: VoicemailConfig = {
   beepDetection: false,
 };
 
-export type SchemaPropertyType = "string" | "number" | "boolean" | "object" | "array";
+export type SchemaPropertyType = "string" | "integer" | "number" | "boolean" | "object" | "array";
 
 export const SCHEMA_PROPERTY_TYPES: SchemaPropertyType[] = [
   "string",
+  "integer",
   "number",
   "boolean",
   "object",

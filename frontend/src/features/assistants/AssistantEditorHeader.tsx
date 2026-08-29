@@ -27,6 +27,16 @@ type AssistantEditorHeaderProps = {
   onTalkAction: (action: TalkAction) => void;
   onViewFullHistory: () => void;
   onOpenComposer: () => void;
+  /**
+   * Publish the Assistant so a call can actually run it.
+   *
+   * The runtime resolves calls against the published version and refuses an Assistant with
+   * none -- including one reached as a Squad member. This button rendered as a disabled label
+   * for the whole life of the editor, so an Assistant created in the dashboard could never be
+   * called and the only symptom was a conflict raised at call time.
+   */
+  onPublish: () => void | Promise<void>;
+  publishing?: boolean;
   versions: AssistantVersion[];
 };
 
@@ -50,6 +60,8 @@ export function AssistantEditorHeader({
   onTalkAction,
   onViewFullHistory,
   onOpenComposer,
+  onPublish,
+  publishing = false,
   versions,
 }: AssistantEditorHeaderProps) {
   const [isEditingName, setIsEditingName] = useState(false);
@@ -278,9 +290,10 @@ export function AssistantEditorHeader({
           <div className="group items-stretch shadow-[rgba(0,0,0,0)_0px_0px_0px_0px,rgba(0,0,0,0)_0px_0px_0px_0px,rgba(0,0,0,0)_0px_0px_0px_0px] box-border text-white/60 inline-flex h-8 border overflow-hidden rounded-md border-solid border-white/20">
             <button
               type="button"
-              disabled
-              aria-label="Published"
-              className="items-center bg-transparent gap-x-1.5 flex text-sm font-medium justify-center leading-5 min-w-[auto] opacity-60 pointer-events-none gap-y-1.5 text-center w-8 p-0 md:w-auto md:px-3 hover:bg-zinc-800"
+              disabled={publishing}
+              aria-label={publishing ? "Publishing" : "Publish"}
+              onClick={() => void onPublish()}
+              className="items-center bg-transparent gap-x-1.5 flex cursor-pointer text-sm font-medium justify-center leading-5 min-w-[auto] gap-y-1.5 text-center w-8 p-0 disabled:cursor-default disabled:opacity-60 md:w-auto md:px-3 hover:bg-zinc-800"
             >
               <span className="items-center box-border flex justify-center min-w-[auto] md:hidden md:min-h-0 md:min-w-0">
                 <Image src={`${ICONS_BASE}/icon-38.svg`} alt="" width={14} height={14} className="box-border h-3.5 w-3.5" />
@@ -290,7 +303,7 @@ export function AssistantEditorHeader({
               </span>
               <span className="items-center box-border hidden justify-center min-h-0 min-w-[62px] md:flex md:min-h-[auto]">
                 <span className="box-border inline min-h-0 min-w-0 md:block md:min-h-[auto] md:min-w-[auto]">
-                  <span className="box-border inline-block blur-0">Published</span>
+                  <span className="box-border inline-block blur-0">{publishing ? "Publishing…" : "Publish"}</span>
                 </span>
               </span>
             </button>

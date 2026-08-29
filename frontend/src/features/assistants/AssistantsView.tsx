@@ -10,6 +10,9 @@ import { AssistantsListPanel, type Assistant as ListAssistant } from "@/features
 import { AssistantEditorHeader } from "@/features/assistants/AssistantEditorHeader";
 import { AssistantEditorTabs, type AssistantEditorTabId } from "@/features/assistants/AssistantEditorTabs";
 import { AssistantsEmptyState } from "./AssistantsEmptyState";
+import { Toast, useToast } from "@/features/monitoring/issue-ui";
+import { publishAssistant } from "@/lib/api/assistants";
+import { messageOf } from "@/lib/api/client";
 import { assistantProvidersLabel } from "./assistant-templates";
 
 import { AssistantMainTab } from "./tabs/AssistantMainTab";
@@ -30,6 +33,9 @@ import { TranscriberSettingsPanel } from "./TranscriberSettingsPanel";
 import { ModelSettingsPanel } from "./ModelSettingsPanel";
 import { VoiceSettingsPanel } from "./VoiceSettingsPanel";
 import { ActiveCallModal } from "./ActiveCallModal";
+import { TestCallVariablesDialog } from "./TestCallVariablesDialog";
+import { requiredExternalVariables, useVariableCatalog } from "@/features/variables/variable-catalog";
+import type { WebRuntimeAdmission } from "@/lib/api/calls";
 import {
   ChatPanel,
   ComposerPanel,
@@ -61,6 +67,11 @@ export function AssistantsView({ assistantId }: { assistantId?: string } = {}) {
    * with, kept working here and rewritten to the path form by the effect below.
    */
   const requestedAssistantId = assistantId ?? searchParams.get("assistant") ?? undefined;
+  const [testCallOpen, setTestCallOpen] = useState(false);
+  const [publishing, setPublishing] = useState(false);
+  const { toast, show, dismiss } = useToast();
+  const [activeAdmission, setActiveAdmission] = useState<WebRuntimeAdmission | null>(null);
+  const [activeCallId, setActiveCallId] = useState<string | null>(null);
 
   const {
     assistants,
@@ -93,6 +104,13 @@ export function AssistantsView({ assistantId }: { assistantId?: string } = {}) {
   // Tool attachments are server state, not component state. They were previously held here
   // and thrown away on unmount, so attaching a Tool changed nothing the runtime would see.
   const assistantTools = useAssistantTools(selectedAssistant?.id ?? null);
+  const variableCatalog = useVariableCatalog();
+  const requiredTestVariables = useMemo(() => selectedAssistant ? requiredExternalVariables([
+    selectedAssistant.model.systemPrompt,
+    selectedAssistant.model.firstMessage,
+    selectedAssistant.analysis.summaryPrompt,
+    selectedAssistant.analysis.successEvaluationPrompt,
+  ], variableCatalog) : [], [selectedAssistant, variableCatalog]);
 
   const toolCatalogue = useMemo<AssistantTool[]>(
     () => assistantTools.catalogue.map((tool) => ({
@@ -236,6 +254,26 @@ export function AssistantsView({ assistantId }: { assistantId?: string } = {}) {
     updateAssistant(selectedAssistant.id, { name: trimmed });
   };
 
+  /**
+   * Publish, so the Assistant can actually be called.
+   *
+   * Reported through the toast rather than an inline banner: publishing is initiated from the
+   * header, and the result has to be visible from wherever the author happens to be looking --
+   * including from inside the test-call dialog that raised the "not published" conflict.
+   */
+  const handlePublish = async () => {
+    if (publishing) return;
+    setPublishing(true);
+    try {
+      await publishAssistant(selectedAssistant.id);
+      show("Assistant published", "This version is now the one calls will run.");
+    } catch (error) {
+      show("Publish failed", messageOf(error), "error");
+    } finally {
+      setPublishing(false);
+    }
+  };
+
   const handleMoreAction = async (action: MoreAction) => {
     if (action === "configuration" || action === "version-history") {
       setHeaderPanel(action);
@@ -293,8 +331,10 @@ export function AssistantsView({ assistantId }: { assistantId?: string } = {}) {
               version: selectedAssistant.version,
             }}
             onRename={handleRenameAssistant}
+            onPublish={handlePublish}
+            publishing={publishing}
             onToggleListPanel={() => setIsListPanelCollapsed((collapsed) => !collapsed)}
-            onStartCall={() => setIsCallActive(true)}
+            onStartCall={() => setTestCallOpen(true)}
             onMoreAction={handleMoreAction}
             onTalkAction={handleTalkAction}
             onViewFullHistory={() => setHeaderPanel("version-history")}
@@ -437,10 +477,31 @@ export function AssistantsView({ assistantId }: { assistantId?: string } = {}) {
 
       {showVariables ? <VariablesPopover onClose={() => setShowVariables(false)} /> : null}
 
+      {testCallOpen ? (
+        <TestCallVariablesDialog
+          target={{ assistantId: selectedAssistant.id }}
+          requiredVariables={requiredTestVariables}
+          onClose={() => setTestCallOpen(false)}
+          onError={(title, message) => show(title, message, "error")}
+          onConnected={(callId, admission) => {
+            setActiveCallId(callId);
+            setActiveAdmission(admission);
+            setTestCallOpen(false);
+            setIsCallActive(true);
+          }}
+        />
+      ) : null}
+
       <ActiveCallModal
         isOpen={isCallActive}
         assistant={selectedAssistant}
-        onClose={() => setIsCallActive(false)}
+        admission={activeAdmission}
+        callId={activeCallId}
+        onClose={() => {
+          setIsCallActive(false);
+          setActiveAdmission(null);
+          setActiveCallId(null);
+        }}
       />
 
       {isDeleteModalOpen ? (
@@ -487,6 +548,8 @@ export function AssistantsView({ assistantId }: { assistantId?: string } = {}) {
           </div>
         </div>
       ) : null}
+
+      <Toast toast={toast} onDismiss={dismiss} />
     </div>
   );
 }

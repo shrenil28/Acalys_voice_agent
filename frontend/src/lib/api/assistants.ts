@@ -254,6 +254,33 @@ export async function patchAssistant(
   return withRevision(await api.patchMeta<DashboardAssistant>(path(assistantId), updates, revision));
 }
 
+/**
+ * Publish the Assistant, making it usable by a call.
+ *
+ * The runtime resolves a call against the PUBLISHED version and refuses an Assistant that has
+ * none -- including one reached as a Squad member -- so without this the editor could build an
+ * Assistant that no call, test call or Squad could ever run. The endpoint existed from the
+ * start; nothing in the dashboard reached it.
+ *
+ * This is Quick Publish: no reviewToken, so the caller's draft is snapshotted as-is. The
+ * revision goes out as If-Match, so publishing from stale state fails the precondition rather
+ * than shipping a version the author never reviewed.
+ */
+export async function publishAssistant(
+  assistantId: string,
+  revision?: string,
+): Promise<AssistantSaveResult> {
+  const response = await api.postMeta<{ assistant: DashboardAssistant; createdVersion: boolean }>(
+    `${path(assistantId)}/publish`,
+    {},
+    revision,
+  );
+  return {
+    assistant: response.data.assistant,
+    ...(response.etag ? { revision: response.etag } : {}),
+  };
+}
+
 /** Save one configuration section into the caller's draft. */
 export async function patchAssistantSection(
   assistantId: string,

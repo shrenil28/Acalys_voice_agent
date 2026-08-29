@@ -5,6 +5,7 @@ import Image from "next/image";
 import { ChevronDown, Maximize2, Minimize2 } from "lucide-react";
 import { AcalysAssistant, ConfigCardSection } from "@/types/acalys-assistant";
 import { cn } from "@/lib/utils";
+import { VariableTemplateEditor } from "@/features/variables/VariableTemplateEditor";
 
 type AssistantMainTabProps = {
   assistant: AcalysAssistant;
@@ -418,6 +419,7 @@ function SystemPromptPanel({
   isComposerOpen,
   onCloseComposer,
   textareaClassName,
+  editorContainerClassName,
 }: {
   value: string;
   onChange: (v: string) => void;
@@ -427,6 +429,8 @@ function SystemPromptPanel({
   isComposerOpen?: boolean;
   onCloseComposer?: () => void;
   textareaClassName: string;
+  /** Sizing for the editor's wrapper, which is what the surrounding layout actually sees. */
+  editorContainerClassName?: string;
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -523,10 +527,12 @@ function SystemPromptPanel({
         </div>
       ) : null}
 
-      <textarea
+      <VariableTemplateEditor
         value={value}
-        onChange={(e) => onChange(e.target.value)}
+        onChange={onChange}
+        ariaLabel="System prompt"
         className={textareaClassName}
+        containerClassName={editorContainerClassName}
       />
     </>
   );
@@ -860,10 +866,11 @@ export function AssistantMainTab({
           </div>
         </div>
 
-        <textarea
+        <VariableTemplateEditor
           value={assistant.model.firstMessage}
-          onChange={(e) => onUpdateModel({ firstMessage: e.target.value })}
-          className="flex min-h-[72px] w-full resize-none rounded-md border border-zinc-800 bg-black px-3 py-2 text-sm leading-5 text-white outline-none focus-visible:border-teal-500"
+          onChange={(firstMessage) => onUpdateModel({ firstMessage })}
+          ariaLabel="First message"
+          className="min-h-[72px] w-full resize-none rounded-md border border-zinc-800 bg-black px-3 py-2 text-sm leading-5 text-white outline-none focus-visible:border-teal-500"
         />
       </div>
 
@@ -877,7 +884,7 @@ export function AssistantMainTab({
           onOpenComposer={onOpenComposer}
           isComposerOpen={isComposerOpen}
           onCloseComposer={onCloseComposer}
-          textareaClassName="relative flex h-[260px] w-full resize-none rounded-md border border-zinc-800 bg-black px-3 py-2 text-sm leading-5 text-white outline-none focus-visible:border-teal-500"
+          textareaClassName="h-[260px] w-full resize-none rounded-md border border-zinc-800 bg-black px-3 py-2 text-sm leading-5 text-white outline-none focus-visible:border-teal-500"
         />
       </div>
 
@@ -910,7 +917,10 @@ export function AssistantMainTab({
               onChange={(v) => onUpdateModel({ systemPrompt: v })}
               expanded
               onToggleExpand={() => setIsPromptExpanded(false)}
-              textareaClassName="flex-1 resize-none rounded-md border border-teal-500/60 bg-black px-3 py-2 text-sm leading-5 text-white outline-none"
+              // `min-h-0` so the wrapper may shrink inside the flex column instead of being
+              // forced to its content height and pushing the dialog's own bounds.
+              editorContainerClassName="flex min-h-0 flex-1"
+              textareaClassName="h-full w-full resize-none rounded-md border border-teal-500/60 bg-black px-3 py-2 text-sm leading-5 text-white outline-none"
             />
           </div>
         </div>

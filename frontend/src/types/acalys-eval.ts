@@ -1,3 +1,5 @@
+import { liquidVariables, renderLiquidPreview, valuesFromPaths } from "@/features/variables/liquid-template";
+
 /**
  * Evaluations — scripted conversations replayed against an assistant or squad,
  * where the assistant's turns are either mocked or graded.
@@ -92,15 +94,14 @@ export type EvalVariable = {
 
 /** `{{name}}` placeholders referenced by a piece of text. */
 export function referencedVariables(text: string): string[] {
-  return [...text.matchAll(/{{\s*([\w.-]+)\s*}}/g)].map((match) => match[1]);
+  return liquidVariables(text);
 }
 
 /** Applies the enabled variables; disabled ones are left as placeholders. */
 export function applyVariables(text: string, variables: EvalVariable[]): string {
-  return text.replace(/{{\s*([\w.-]+)\s*}}/g, (whole, key: string) => {
-    const variable = variables.find((v) => v.key === key && v.enabled && v.value !== "");
-    return variable ? variable.value : whole;
-  });
+  return renderLiquidPreview(text, valuesFromPaths(
+    variables.filter((variable) => variable.enabled && variable.value !== ""),
+  ));
 }
 
 /** One line of the transcript a run produced, snapshotted at run time. */

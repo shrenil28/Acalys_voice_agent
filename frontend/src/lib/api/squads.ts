@@ -3,6 +3,9 @@ import {
   DEFAULT_SQUAD_OVERRIDES,
   HANDOFF_MESSAGE_TYPES,
   type AcalysSquad,
+  type ExtractionField,
+  type ExtractionType,
+  type SquadContextPlan,
   type HandoffMessageSection,
   type HandoffMessageType,
   type SquadDestination,
@@ -21,13 +24,34 @@ type WireVariant = { contentMode: "default" | "none" | "custom"; content: string
 
 type WireMessage = { type: HandoffMessageType; variants: WireVariant[]; timingMilliseconds?: number };
 
+/** One field of a stored extraction plan. Recursive: objects carry `fields`, arrays `items`. */
+type WireExtractionField = {
+  name: string;
+  type: ExtractionType;
+  description?: string;
+  required?: boolean;
+  enumValues?: string[];
+  fields?: WireExtractionField[];
+  items?: WireExtractionField[];
+};
+
+type WireExtractionPlan = { fields?: WireExtractionField[] };
+
 type WireDestination = {
   id: string;
-  kind: "member" | "dynamic" | "squad";
+  kind: "member" | "dynamic" | "squad" | "transient-squad";
   toMemberName: string | null;
   toSquadId: string | null;
   entryMemberName: string | null;
   server: Record<string, unknown> | null;
+  /** The inline Squad definition, present only on a transient-squad destination. */
+  transientSquad?: Record<string, unknown> | null;
+  parameters?: Record<string, unknown>;
+  assistantOverrides?: Record<string, unknown>;
+  squadOverrides?: Record<string, unknown>;
+  /** Null inherits the tool's plan; an object -- even an empty one -- replaces it. */
+  contextEngineeringPlan: Record<string, unknown> | null;
+  variableExtractionPlan: WireExtractionPlan | null;
   condition: string;
   message: string;
 };
@@ -35,11 +59,13 @@ type WireDestination = {
 type WireTool = {
   id: string;
   name: string;
+  parameters?: Record<string, unknown>;
   defaultResultMessage: string;
   messages: WireMessage[];
   rejectionPlan: Record<string, unknown>;
   contextEngineeringPlan: Record<string, unknown>;
   variableExtractionPlan: Record<string, unknown>;
+  variableAliases?: Array<{ name: string; expression: string }>;
   destinations: WireDestination[];
 };
 
@@ -88,15 +114,74 @@ function toSquadOverrides(raw: Record<string, unknown>): SquadOverrides {
   };
 }
 
+/**
+ * A stored extraction field as the editor holds it.
+ *
+ * `fields` and `items` collapse into one `children` list because the editor renders both as
+ * nested rows and the type already says which one they are. They are split apart again on the
+ * way out, so an object never round-trips into an array.
+ */
+function toExtractionField(wire: WireExtractionField): ExtractionField {
+  const children = wire.type === "object" ? wire.fields : wire.type === "array" ? wire.items : undefined;
+  return {
+    // Local to list rendering. The server does not store per-field ids, so one is minted per load.
+    id: crypto.randomUUID(),
+    name: wire.name ?? "",
+    type: wire.type ?? "string",
+    description: wire.description ?? "",
+    required: wire.required ?? false,
+    children: (children ?? []).map(toExtractionField),
+  };
+}
+
+function toExtraction(plan: WireExtractionPlan | null): ExtractionField[] | null {
+  // Null and an empty plan are different answers: null inherits the tool's, `{}` extracts
+  // nothing. Only the first may become "unset" in the editor.
+  if (plan === null || plan === undefined) return null;
+  return (plan.fields ?? []).map(toExtractionField);
+}
+
+function toContextPlan(plan: Record<string, unknown> | null): SquadContextPlan | null {
+  if (plan === null || plan === undefined) return null;
+  const raw = plan as Partial<SquadContextPlan>;
+  return {
+    historyMode: raw.historyMode ?? "full",
+    ...(raw.lastMessageCount === undefined ? {} : { lastMessageCount: raw.lastMessageCount }),
+    ...(raw.summaryPrompt === undefined ? {} : { summaryPrompt: raw.summaryPrompt }),
+    includePreviousSystemPrompt: raw.includePreviousSystemPrompt ?? false,
+    variableMode: raw.variableMode ?? "all",
+    // Carried through untouched: the editor has no picker for it, and dropping it here would
+    // erase the selection on the next save of an unrelated change.
+    ...(raw.selectedVariables === undefined ? {} : { selectedVariables: raw.selectedVariables }),
+  };
+}
+
 function toDestination(wire: WireDestination): SquadDestination {
-  const base = { id: wire.id, condition: wire.condition, message: wire.message };
-  if (wire.kind === "dynamic") return { ...base, kind: "dynamic", server: wire.server ?? {} };
+  const base = {
+    id: wire.id,
+    contextPlan: toContextPlan(wire.contextEngineeringPlan ?? null),
+    extraction: toExtraction(wire.variableExtractionPlan ?? null),
+    condition: wire.condition,
+    message: wire.message,
+    assistantOverrides: wire.assistantOverrides ?? {},
+  };
+  if (wire.kind === "dynamic") return { ...base, kind: "dynamic", server: wire.server ?? {}, parameters: wire.parameters ?? {} };
   if (wire.kind === "squad") {
     return {
       ...base,
       kind: "squad",
       toSquadId: wire.toSquadId ?? "",
       entryMemberName: wire.entryMemberName ?? "",
+      squadOverrides: wire.squadOverrides ?? {},
+    };
+  }
+  if (wire.kind === "transient-squad") {
+    return {
+      ...base,
+      kind: "transient-squad",
+      squad: wire.transientSquad ?? {},
+      entryMemberName: wire.entryMemberName ?? "",
+      squadOverrides: wire.squadOverrides ?? {},
     };
   }
   return { ...base, kind: "member", toMemberName: wire.toMemberName ?? "" };
@@ -120,12 +205,14 @@ function toTool(wire: WireTool): SquadHandoffTool {
   return {
     id: wire.id,
     name: wire.name,
+    parameters: wire.parameters ?? { type: "object", properties: {}, additionalProperties: false },
     defaultResultMessage: wire.defaultResultMessage,
     messages: wire.messages.map(toMessageSection),
     destinations: wire.destinations.map(toDestination),
     rejectionPlan: wire.rejectionPlan,
     contextEngineeringPlan: wire.contextEngineeringPlan,
     variableExtractionPlan: wire.variableExtractionPlan,
+    variableAliases: wire.variableAliases ?? [],
   };
 }
 
@@ -172,14 +259,61 @@ export function toEditorSquad(
 /* Editor -> wire                                                              */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * An editor field on its way back to the control plane.
+ *
+ * Children are re-split by type, and a child list is emitted ONLY for the type that can hold
+ * one: the server refuses `fields` on a scalar, so sending children left behind by a type
+ * change would fail the save rather than quietly ignoring them.
+ */
+function fromExtractionField(field: ExtractionField): WireExtractionField {
+  const children = field.children.map(fromExtractionField);
+  return {
+    name: field.name,
+    type: field.type,
+    description: field.description,
+    required: field.required,
+    ...(field.type === "object" ? { fields: children } : {}),
+    ...(field.type === "array" ? { items: children } : {}),
+  };
+}
+
+/** `entryMemberName` is optional on the wire but non-empty when present. */
+function entryMember(name: string): { entryMemberName?: string } {
+  return name.trim() ? { entryMemberName: name } : {};
+}
+
 function fromDestination(destination: SquadDestination) {
-  const base = { condition: destination.condition, message: destination.message };
-  if (destination.kind === "dynamic") return { kind: "dynamic" as const, server: destination.server, ...base };
+  const base = {
+    // Omitted rather than sent as null: the field is optional on the wire, and absent is what
+    // the control plane reads as "inherit the tool's plan".
+    ...(destination.contextPlan === null ? {} : { contextEngineeringPlan: destination.contextPlan }),
+    ...(destination.extraction === null
+      ? {}
+      : { variableExtractionPlan: { fields: destination.extraction.map(fromExtractionField) } }),
+    condition: destination.condition,
+    message: destination.message,
+    assistantOverrides: destination.assistantOverrides,
+  };
+  if (destination.kind === "dynamic") return { kind: "dynamic" as const, server: destination.server, parameters: destination.parameters, ...base };
   if (destination.kind === "squad") {
     return {
       kind: "squad" as const,
       toSquadId: destination.toSquadId,
-      entryMemberName: destination.entryMemberName,
+      // Omitted when blank rather than sent as "": the field is optional on the wire but
+      // non-empty when present, so an empty string is REJECTED and made every Squad
+      // destination without an explicit entry member unsavable from the editor.
+      ...entryMember(destination.entryMemberName),
+      squadOverrides: destination.squadOverrides,
+      ...base,
+    };
+  }
+  if (destination.kind === "transient-squad") {
+    return {
+      kind: "transient-squad" as const,
+      squad: destination.squad,
+      ...entryMember(destination.entryMemberName),
+      squadOverrides: destination.squadOverrides,
       ...base,
     };
   }
@@ -219,11 +353,13 @@ function fromMessages(sections: HandoffMessageSection[]): WireMessage[] {
 function fromTool(tool: SquadHandoffTool) {
   return {
     name: tool.name,
+    parameters: tool.parameters,
     defaultResultMessage: tool.defaultResultMessage,
     messages: fromMessages(tool.messages),
     rejectionPlan: tool.rejectionPlan,
     contextEngineeringPlan: tool.contextEngineeringPlan,
     variableExtractionPlan: tool.variableExtractionPlan,
+    variableAliases: tool.variableAliases,
     destinations: tool.destinations.map(fromDestination),
   };
 }

@@ -6,6 +6,7 @@ import { ToolCard } from "./ToolCard";
 import { SchemaBuilder } from "./SchemaBuilder";
 import { AddButton, LinkButton, ResponseBodyCard, RowDelete } from "./FunctionSections";
 import { Checkbox, TextArea, TextInput } from "./tool-form";
+import { VariableTemplateEditor } from "@/features/variables/VariableTemplateEditor";
 import {
   HTTP_METHODS,
   STATIC_BODY_FIELD_TYPES,
@@ -253,7 +254,7 @@ export function ApiRequestSections({
                   }
                   ariaLabel="Field type"
                 />
-                <TextInput
+                <VariableTemplateEditor
                   value={field.value}
                   onChange={(v) =>
                     set({
@@ -264,6 +265,8 @@ export function ApiRequestSections({
                   }
                   placeholder="Value or {{ variable }}"
                   ariaLabel="Field value"
+                  rows={1}
+                  className="min-h-9 w-full resize-y rounded-md border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm outline-none transition-colors placeholder:text-white/40 hover:border-zinc-700 focus:border-teal-500/60"
                 />
                 <RowDelete
                   label="Delete field"

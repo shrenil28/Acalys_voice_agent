@@ -266,7 +266,7 @@ export function BoardsView() {
         />
       ) : null}
 
-      <Toast toast={toast} onDismiss={dismiss} tone="success" />
+      <Toast toast={toast} onDismiss={dismiss} />
     </div>
   );
 }

@@ -69,6 +69,14 @@ export type SquadsStore = {
   createSquad: (name: string, firstMemberAssistantId: string) => Promise<AcalysSquad | null>;
   deleteSquad: (id: string) => Promise<void>;
   renameSquad: (id: string, name: string) => void;
+  /**
+   * Moves the entry point to another member.
+   *
+   * Named rather than positional. The entry member used to be `members[0]`, which made
+   * reordering the canvas silently move where every call began -- the Squad still has an
+   * explicit `entryMemberName`, and this is what sets it.
+   */
+  setEntryMember: (squadId: string, memberName: string) => void;
   addMember: (squadId: string, assistantId: string) => void;
   removeMember: (squadId: string, memberId: string) => void;
   updateMember: (squadId: string, memberId: string, updates: Partial<SquadMember>) => void;
@@ -226,6 +234,18 @@ export function useSquadsStore(): SquadsStore {
 
   const renameSquad = useCallback(
     (id: string, name: string) => editSquad(id, (squad) => ({ ...squad, name })),
+    [editSquad],
+  );
+
+  const setEntryMember = useCallback(
+    (squadId: string, memberName: string) =>
+      editSquad(squadId, (squad) =>
+        // Guarded against a name no member holds: the server refuses a composition whose entry
+        // is absent, and a silent no-op here is better than a save that fails later.
+        squad.members.some((member) => member.memberName === memberName)
+          ? { ...squad, entryMemberName: memberName }
+          : squad,
+      ),
     [editSquad],
   );
 
@@ -412,6 +432,7 @@ export function useSquadsStore(): SquadsStore {
     createSquad,
     deleteSquad,
     renameSquad,
+    setEntryMember,
     addMember,
     removeMember,
     updateMember,

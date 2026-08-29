@@ -1,4 +1,103 @@
 /**
+ * How much of the conversation moves with the caller.
+ *
+ * A handoff is not a new call -- the caller must not have to repeat themselves -- but carrying
+ * the whole transcript into every member defeats the other half of a Squad, which is that each
+ * member gets a small context it can be good at.
+ */
+export const CONTEXT_HISTORY_MODES = [
+  { value: "full", label: "All" },
+  { value: "last-n", label: "Last N Messages" },
+  { value: "user-assistant", label: "User & Assistant Messages" },
+  { value: "previous-assistant", label: "Previous Assistant Messages" },
+  { value: "none", label: "None" },
+] as const;
+
+/**
+ * Condensing the prior conversation instead of replaying it.
+ *
+ * Not offered in the picker by default, and deliberately so -- it is the one mode that needs a
+ * prompt written before it means anything. It is still listed when a destination already uses
+ * it, because a mode the editor cannot display is a mode the next save silently rewrites.
+ */
+export const SUMMARY_HISTORY_MODE = { value: "summary", label: "Summary" } as const;
+
+export type ContextHistoryMode =
+  | (typeof CONTEXT_HISTORY_MODES)[number]["value"]
+  | typeof SUMMARY_HISTORY_MODE.value;
+
+export type SquadContextPlan = {
+  historyMode: ContextHistoryMode;
+  /** `last-n` only. */
+  lastMessageCount?: number;
+  /** `summary` only. */
+  summaryPrompt?: string;
+  includePreviousSystemPrompt: boolean;
+  variableMode: "all" | "none" | "selected";
+  /** `selected` only. */
+  selectedVariables?: string[];
+};
+
+export const DEFAULT_CONTEXT_PLAN: SquadContextPlan = {
+  historyMode: "full",
+  includePreviousSystemPrompt: false,
+  variableMode: "all",
+};
+
+/** The types an extracted variable may take. Composite types carry children. */
+export const EXTRACTION_TYPES = [
+  { value: "string", label: "String", dot: "bg-blue-400" },
+  { value: "number", label: "Number", dot: "bg-emerald-400" },
+  { value: "integer", label: "Integer", dot: "bg-emerald-400" },
+  { value: "boolean", label: "Boolean", dot: "bg-fuchsia-400" },
+  { value: "object", label: "Object", dot: "bg-orange-400" },
+  { value: "array", label: "Array", dot: "bg-red-400" },
+] as const;
+
+export type ExtractionType = (typeof EXTRACTION_TYPES)[number]["value"];
+
+/**
+ * One value the handoff should pull out of the conversation.
+ *
+ * Recursive, because a caller who reads out an address or lists three order numbers produces
+ * one value with structure. `fields` are an object's named properties; `items` are the shapes
+ * an array element may take -- alternatives, not positions, so one entry means "every element
+ * looks like this".
+ */
+export type ExtractionField = {
+  id: string;
+  /** A key for a property, a label for an array item -- which is decided by where it sits. */
+  name: string;
+  type: ExtractionType;
+  description: string;
+  required: boolean;
+  children: ExtractionField[];
+};
+
+export function newExtractionField(): ExtractionField {
+  return { id: crypto.randomUUID(), name: "", type: "string", description: "", required: false, children: [] };
+}
+
+export type SquadDestinationBase = {
+  id: string;
+  /**
+   * What this destination states for itself, layered over the handoff tool's plans.
+   *
+   * `null` is NOT an empty plan. Null inherits the tool's -- which is what every handoff
+   * configured before these existed means -- while an empty plan is a decision to carry no
+   * history or extract nothing. Collapsing the two would rewrite configuration on save.
+   */
+  contextPlan: SquadContextPlan | null;
+  extraction: ExtractionField[] | null;
+  /** What the routing model matches on, and what the editor labels "Description". */
+  condition: string;
+  /** Spoken before the transfer lands. */
+  message: string;
+  /** Destination-specific static overrides. Liquid strings in variableValues stay literal. */
+  assistantOverrides: Record<string, unknown>;
+};
+
+/**
  * Where a handoff sends control.
  *
  * Tagged by kind rather than being a single "target assistant" field, because the
@@ -9,18 +108,24 @@
  * Members are addressed by NAME, not by Assistant id: a transient member has no
  * saved Assistant to point at, so an id-based reference could not reach it.
  */
-export type SquadDestinationBase = {
-  id: string;
-  /** What the routing model matches on. */
-  condition: string;
-  /** Spoken before the transfer lands. */
-  message: string;
-};
-
 export type SquadDestination =
   | (SquadDestinationBase & { kind: "member"; toMemberName: string })
-  | (SquadDestinationBase & { kind: "dynamic"; server: Record<string, unknown> })
-  | (SquadDestinationBase & { kind: "squad"; toSquadId: string; entryMemberName: string });
+  | (SquadDestinationBase & { kind: "dynamic"; server: Record<string, unknown>; parameters: Record<string, unknown> })
+  | (SquadDestinationBase & { kind: "squad"; toSquadId: string; entryMemberName: string; squadOverrides: Record<string, unknown> })
+  /**
+   * A Squad defined inline, with no saved identity.
+   *
+   * The editor has no builder for one, but the control plane accepts it and the runtime
+   * executes it, so it is modelled here to survive a round trip. Without this arm the mapping
+   * fell through to `member` and a load-then-save rewrote the destination into a member with
+   * no name -- which the API then rejected, making the whole Squad unsavable.
+   */
+  | (SquadDestinationBase & {
+      kind: "transient-squad";
+      squad: Record<string, unknown>;
+      entryMemberName: string;
+      squadOverrides: Record<string, unknown>;
+    });
 
 /**
  * When a handoff tool speaks, relative to the transfer it is performing.
@@ -76,6 +181,7 @@ export type HandoffMessageSection = {
 export type SquadHandoffTool = {
   id: string;
   name: string;
+  parameters: Record<string, unknown>;
   /** Spoken when the runtime returns no result of its own. */
   defaultResultMessage: string;
   messages: HandoffMessageSection[];
@@ -90,6 +196,7 @@ export type SquadHandoffTool = {
   rejectionPlan: Record<string, unknown>;
   contextEngineeringPlan: Record<string, unknown>;
   variableExtractionPlan: Record<string, unknown>;
+  variableAliases: Array<{ name: string; expression: string }>;
 };
 
 /**
@@ -209,12 +316,14 @@ export function newHandoffTool(name = "handoff_to_assistant"): SquadHandoffTool 
   return {
     id: crypto.randomUUID(),
     name,
+    parameters: { type: "object", properties: {}, additionalProperties: false },
     defaultResultMessage: "",
     messages: [],
     destinations: [],
     rejectionPlan: {},
     contextEngineeringPlan: {},
     variableExtractionPlan: {},
+    variableAliases: [],
   };
 }
 
@@ -225,7 +334,18 @@ export function newHandoffMessageVariant(): HandoffMessageVariant {
 
 /** A member destination as drawn on the canvas, so every call site agrees on the shape. */
 export function newMemberDestination(toMemberName: string): SquadDestination {
-  return { id: crypto.randomUUID(), kind: "member", toMemberName, condition: "", message: "" };
+  return {
+    id: crypto.randomUUID(),
+    kind: "member",
+    toMemberName,
+    // Null, not an empty plan: a wire the user just drew has stated nothing, so it inherits
+    // whatever the tool already does rather than silently narrowing it to nothing.
+    contextPlan: null,
+    extraction: null,
+    condition: "",
+    message: "",
+    assistantOverrides: {},
+  };
 }
 
 /**

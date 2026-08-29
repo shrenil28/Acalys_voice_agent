@@ -5,7 +5,7 @@
  * badge, severity and status chips, and the toast that confirms a status change.
  */
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { CircleAlert, Cpu, Server, ShieldCheck, Sparkles, TriangleAlert } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { MonitorCategory } from "@/types/acalys-monitor";
@@ -79,37 +79,61 @@ export function StatusPill({ status, className }: { status: IssueStatus; classNa
   );
 }
 
-export type ToastMessage = { title: string; body: string };
+export type ToastTone = "success" | "error";
+export type ToastMessage = { title: string; body: string; tone: ToastTone };
 
-/** Fire-and-forget confirmation, dismissed on its own after a few seconds. */
+/**
+ * How long a message stays up.
+ *
+ * A failure is not a confirmation: it usually names something the reader has to act on, and
+ * three seconds is not long enough to read a sentence and decide what to do about it.
+ */
+const DISMISS_AFTER_MS: Record<ToastTone, number> = { success: 3_400, error: 8_000 };
+
+/** Fire-and-forget notification, dismissed on its own after a few seconds. */
 export function useToast() {
   const [toast, setToast] = useState<ToastMessage | null>(null);
+  const timer = useRef<number | undefined>(undefined);
 
-  const show = useCallback((title: string, body: string) => {
-    setToast({ title, body });
-    window.setTimeout(() => setToast(null), 3400);
+  const show = useCallback((title: string, body: string, tone: ToastTone = "success") => {
+    // A second message must not inherit the first one's timer, or it vanishes early.
+    if (timer.current !== undefined) window.clearTimeout(timer.current);
+    setToast({ title, body, tone });
+    timer.current = window.setTimeout(() => setToast(null), DISMISS_AFTER_MS[tone]);
   }, []);
 
-  return { toast, show, dismiss: useCallback(() => setToast(null), []) };
+  const dismiss = useCallback(() => {
+    if (timer.current !== undefined) window.clearTimeout(timer.current);
+    setToast(null);
+  }, []);
+
+  useEffect(() => () => {
+    // A timer that outlives the component would call setState on an unmounted tree.
+    if (timer.current !== undefined) window.clearTimeout(timer.current);
+  }, []);
+
+  return { toast, show, dismiss };
 }
 
-export function Toast({
-  toast,
-  onDismiss,
-}: {
-  toast: ToastMessage | null;
-  onDismiss: () => void;
-  tone?: string;
-}) {
+export function Toast({ toast, onDismiss }: { toast: ToastMessage | null; onDismiss: () => void }) {
   if (!toast) return null;
+  const failed = toast.tone === "error";
   return (
     <div
-      role="status"
+      // Announced assertively when something went wrong: a failure the reader has to act on
+      // should not wait politely behind whatever else is being read out.
+      role={failed ? "alert" : "status"}
+      aria-live={failed ? "assertive" : "polite"}
       onClick={onDismiss}
-      className="modal-rise-in fixed bottom-5 right-5 z-[95] w-[320px] cursor-pointer rounded-lg border border-zinc-800 bg-neutral-900 px-4 py-3 shadow-2xl"
+      className={cn(
+        "modal-rise-in fixed bottom-5 right-5 z-[120] w-[320px] cursor-pointer rounded-lg border px-4 py-3 shadow-2xl",
+        // Above every dialog, so an error raised by a modal action is visible without the
+        // modal having to render an error surface of its own.
+        failed ? "border-red-500/40 bg-[#2A1416]" : "border-zinc-800 bg-neutral-900",
+      )}
     >
-      <p className="text-sm font-medium text-white/90">{toast.title}</p>
-      <p className="mt-0.5 text-sm text-white/55">{toast.body}</p>
+      <p className={cn("text-sm font-medium", failed ? "text-red-100" : "text-white/90")}>{toast.title}</p>
+      <p className={cn("mt-0.5 text-sm", failed ? "text-red-200/75" : "text-white/55")}>{toast.body}</p>
     </div>
   );
 }

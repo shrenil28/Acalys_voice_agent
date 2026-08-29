@@ -1,142 +1,94 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Mic, MicOff, PhoneOff, MessageSquare, Volume2, GripHorizontal } from "lucide-react";
-import { AcalysAssistant } from "@/types/acalys-assistant";
+import { useEffect, useRef, useState } from "react";
+import { GripHorizontal, Loader2, Mic, MicOff, PhoneOff, Volume2 } from "lucide-react";
+import { Room, RoomEvent, Track, type RemoteTrack } from "livekit-client";
+import type { WebRuntimeAdmission } from "@/lib/api/calls";
 
-type ActiveCallModalProps = {
+export function ActiveCallModal({
+  isOpen,
+  assistant,
+  admission,
+  callId,
+  onClose,
+}: {
   isOpen: boolean;
-  assistant: AcalysAssistant;
+  assistant: { name: string };
+  admission: WebRuntimeAdmission | null;
+  callId: string | null;
   onClose: () => void;
-};
-
-export function ActiveCallModal({ isOpen, assistant, onClose }: ActiveCallModalProps) {
+}) {
+  const roomRef = useRef<Room | null>(null);
+  const audioRoot = useRef<HTMLDivElement>(null);
   const [seconds, setSeconds] = useState(0);
   const [isMuted, setIsMuted] = useState(false);
-  const [showTranscript, setShowTranscript] = useState(false);
-  const [userResponded, setUserResponded] = useState(false);
+  const [status, setStatus] = useState<"connecting" | "connected" | "failed">("connecting");
+  const [error, setError] = useState("");
 
   useEffect(() => {
-    if (!isOpen) return;
-
-    const timer = setInterval(() => {
-      setSeconds((prev) => prev + 1);
-    }, 1000);
-
-    const timeout = setTimeout(() => {
-      setUserResponded(true);
-    }, 5000);
-
-    return () => {
-      clearInterval(timer);
-      clearTimeout(timeout);
+    if (!isOpen || !admission) return;
+    const room = new Room({ adaptiveStream: true, dynacast: true });
+    roomRef.current = room;
+    const attach = (track: RemoteTrack) => {
+      if (track.kind === Track.Kind.Audio && audioRoot.current) audioRoot.current.appendChild(track.attach());
     };
-  }, [isOpen]);
+    room.on(RoomEvent.TrackSubscribed, attach);
+    room.on(RoomEvent.Disconnected, () => setStatus("failed"));
+    void room.connect(admission.serverUrl, admission.participantToken)
+      .then(async () => {
+        await room.localParticipant.setMicrophoneEnabled(true);
+        setStatus("connected");
+      })
+      .catch((caught: unknown) => {
+        setError(caught instanceof Error ? caught.message : "Could not connect to the call room.");
+        setStatus("failed");
+      });
+    return () => {
+      room.off(RoomEvent.TrackSubscribed, attach);
+      void room.disconnect();
+      roomRef.current = null;
+    };
+  }, [admission, isOpen]);
 
-  if (!isOpen) return null;
+  useEffect(() => {
+    if (!isOpen || status !== "connected") return;
+    const timer = globalThis.setInterval(() => setSeconds((value) => value + 1), 1_000);
+    return () => globalThis.clearInterval(timer);
+  }, [isOpen, status]);
 
-  const messages: { role: "assistant" | "user"; text: string }[] = [
-    {
-      role: "assistant",
-      text: assistant.model.firstMessage || `Hello! This is ${assistant.name}. How can I assist you today?`,
-    },
-    ...(userResponded
-      ? [{ role: "user" as const, text: "Hi! I'd like to ask a quick question about your available scheduling slots." }]
-      : []),
-  ];
+  if (!isOpen || !admission) return null;
+  const formatTime = (total: number) => `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
 
-  const formatTime = (totalSeconds: number) => {
-    const mins = Math.floor(totalSeconds / 60);
-    const secs = totalSeconds % 60;
-    return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
+  const toggleMute = async () => {
+    const muted = !isMuted;
+    setIsMuted(muted);
+    await roomRef.current?.localParticipant.setMicrophoneEnabled(!muted);
+  };
+  const end = () => {
+    void roomRef.current?.disconnect();
+    onClose();
   };
 
   return (
-    <div className="fixed bottom-6 right-6 z-50 w-80 bg-zinc-900/95 border border-zinc-800 backdrop-blur-md rounded-xl shadow-2xl overflow-hidden text-zinc-100 animate-in fade-in slide-in-from-bottom-4 duration-200">
-      {/* Top Drag/Header Bar */}
-      <div className="flex items-center justify-between px-3 py-2 border-b border-zinc-800 bg-zinc-950/60 select-none">
-        <div className="flex items-center gap-1.5 text-zinc-400 text-xs font-semibold tracking-wider uppercase">
-          <GripHorizontal className="w-3.5 h-3.5" />
-          <span>Active Web Call</span>
-        </div>
-        <button
-          type="button"
-          onClick={() => setShowTranscript(!showTranscript)}
-          className={`p-1 rounded text-xs transition-colors ${
-            showTranscript ? "text-teal-400 bg-teal-500/10" : "text-zinc-400 hover:text-white"
-          }`}
-          title="Toggle Call Transcript"
-        >
-          <MessageSquare className="w-3.5 h-3.5" />
-        </button>
+    <div className="fixed bottom-6 right-6 z-[95] w-80 overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/95 text-zinc-100 shadow-2xl backdrop-blur-md">
+      <div ref={audioRoot} className="hidden" />
+      <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-950/60 px-3 py-2">
+        <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-400"><GripHorizontal className="h-3.5 w-3.5" /><span>Web call</span></div>
+        <span className="max-w-32 truncate font-mono text-[9px] text-white/30" title={callId ?? undefined}>{callId}</span>
       </div>
-
-      {/* Main Status Area */}
-      <div className="p-4 flex items-center justify-between">
+      <div className="flex items-center justify-between p-4">
         <div className="flex items-center gap-3">
-          {/* Animated Waveform Icon */}
-          <div className="w-10 h-10 rounded-full bg-teal-500/10 border border-teal-500/30 flex items-center justify-center text-teal-400 relative">
-            <Volume2 className="w-5 h-5 animate-pulse" />
-            <span className="absolute -top-0.5 -right-0.5 flex h-3 w-3">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-teal-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-3 w-3 bg-teal-500"></span>
-            </span>
+          <div className="relative flex h-10 w-10 items-center justify-center rounded-full border border-teal-500/30 bg-teal-500/10 text-teal-400">
+            {status === "connecting" ? <Loader2 className="h-5 w-5 animate-spin" /> : <Volume2 className="h-5 w-5" />}
           </div>
-
-          <div>
-            <h4 className="text-sm font-semibold text-white leading-tight">{assistant.name}</h4>
-            <div className="flex items-center gap-2 mt-0.5">
-              <span className="text-xs font-mono text-teal-400">{formatTime(seconds)}</span>
-              <span className="text-[10px] text-zinc-500 uppercase tracking-wider">• Live Audio</span>
-            </div>
-          </div>
+          <div><h4 className="text-sm font-semibold text-white">{assistant.name}</h4><div className="mt-0.5 flex items-center gap-2"><span className="font-mono text-xs text-teal-400">{formatTime(seconds)}</span><span className="text-[10px] uppercase tracking-wider text-zinc-500">{status}</span></div></div>
         </div>
-
-        {/* Call Controls */}
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setIsMuted(!isMuted)}
-            className={`p-2 rounded-lg transition-colors ${
-              isMuted
-                ? "bg-red-500/20 text-red-400 border border-red-500/30"
-                : "bg-zinc-800 text-zinc-300 hover:text-white hover:bg-zinc-700"
-            }`}
-            title={isMuted ? "Unmute Microphone" : "Mute Microphone"}
-          >
-            {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-2 rounded-lg bg-red-500 hover:bg-red-600 text-white shadow-lg transition-colors"
-            title="End Web Call"
-          >
-            <PhoneOff className="w-4 h-4" />
-          </button>
+          <button type="button" disabled={status !== "connected"} onClick={() => void toggleMute()} className={`rounded-lg p-2 ${isMuted ? "border border-red-500/30 bg-red-500/20 text-red-400" : "bg-zinc-800 text-zinc-300"}`} title={isMuted ? "Unmute microphone" : "Mute microphone"}>{isMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}</button>
+          <button type="button" onClick={end} className="rounded-lg bg-red-500 p-2 text-white hover:bg-red-600" title="End web call"><PhoneOff className="h-4 w-4" /></button>
         </div>
       </div>
-
-      {/* Transcript Drawer */}
-      {showTranscript && (
-        <div className="border-t border-zinc-800 bg-zinc-950/80 p-3 max-h-48 overflow-y-auto space-y-2 text-xs">
-          {messages.map((msg, i) => (
-            <div
-              key={i}
-              className={`p-2 rounded-lg ${
-                msg.role === "assistant"
-                  ? "bg-teal-500/10 border border-teal-500/20 text-teal-100 ml-0 mr-4"
-                  : "bg-zinc-800 text-zinc-200 ml-4 mr-0"
-              }`}
-            >
-              <div className="font-semibold text-[10px] uppercase mb-0.5 opacity-60">
-                {msg.role === "assistant" ? assistant.name : "User"}
-              </div>
-              <p>{msg.text}</p>
-            </div>
-          ))}
-        </div>
-      )}
+      {error ? <p role="alert" className="border-t border-red-500/20 bg-red-500/10 px-4 py-2 text-xs text-red-200">{error}</p> : null}
     </div>
   );
 }

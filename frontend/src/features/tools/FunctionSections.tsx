@@ -19,6 +19,7 @@ import { Dropdown, Slider, Toggle } from "../assistants/panel-primitives";
 import { ToolCard } from "./ToolCard";
 import { ParametersCard } from "./ToolExecutionSections";
 import { Checkbox, TextArea, TextInput } from "./tool-form";
+import { VariableTemplateEditor } from "@/features/variables/VariableTemplateEditor";
 import {
   STATIC_BODY_FIELD_TYPES,
   createHttpHeader,
@@ -98,7 +99,7 @@ export function FunctionSections({
                   }
                   ariaLabel="Field type"
                 />
-                <TextInput
+                <VariableTemplateEditor
                   value={field.value}
                   onChange={(v) =>
                     set({
@@ -109,6 +110,8 @@ export function FunctionSections({
                   }
                   placeholder="Value or {{ variable }}"
                   ariaLabel="Field value"
+                  rows={1}
+                  className="min-h-9 w-full resize-y rounded-md border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm outline-none transition-colors placeholder:text-white/40 hover:border-zinc-700 focus:border-teal-500/60"
                 />
                 <RowDelete
                   label="Delete field"
