@@ -36,6 +36,13 @@ TEST_DATABASE_URL=postgres://acalys:acalys@127.0.0.1:5432/acalys npm run test:in
 
 The integration harness recreates the public schema; never point it at shared or production data.
 
+Backend suites are transformed by SWC (`unplugin-swc` in `vitest.config.ts`), not by Vitest's
+default esbuild. Nest resolves a constructor parameter typed as a class from the
+`design:paramtypes` metadata that `emitDecoratorMetadata` emits, and esbuild does not implement
+that option -- it drops the metadata silently, so the container fails to build and Nest's
+`abortOnError` turns that into a bare "Worker exited unexpectedly" with no message. Removing the
+SWC plugin makes every suite that boots the application fail that way.
+
 ## Frontend
 
 Current baseline gate:
