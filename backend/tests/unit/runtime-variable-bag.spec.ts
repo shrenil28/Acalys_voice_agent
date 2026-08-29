@@ -80,4 +80,75 @@ describe("RuntimeVariableBag", () => {
     expect(bag.artifactValues()).toEqual({ safe: 1 });
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
+
+  /**
+   * Vapi's own model: values injected at call creation are Tier 1 "for the entire call", and the
+   * bag should be treated as immutable mid-call for security purposes. Handoff arguments and
+   * extraction are Tier 3 and explicitly "not a security boundary".
+   *
+   * PROTECTED_ROOTS only defends the signalling namespaces (`call`, `customer`, ...). An
+   * operator value injected under an ORDINARY name -- which is exactly what call-creation
+   * variableValues are for -- has no namespace to hide behind, so trust is the only thing that
+   * can defend it.
+   */
+  it("does not let a model-derived write silently replace an operator value", () => {
+    const bag = new RuntimeVariableBag();
+    bag.merge({ accountId: "TRUSTED-123", tier: "gold" }, { source: "CALL_INPUT", trust: "operator" });
+
+    const accepted = bag.set("accountId", "ATTACKER-999", {
+      source: "HANDOFF_ARGUMENT", trust: "model", operationId: "handoff:1",
+    });
+
+    expect(accepted).toBe(false);
+    expect(bag.snapshot()).toMatchObject({ accountId: "TRUSTED-123", tier: "gold" });
+  });
+
+  it("does not let extraction downgrade an operator value either", () => {
+    const bag = new RuntimeVariableBag();
+    bag.merge({ orderId: "OP-1" }, { source: "CALL_INPUT", trust: "operator" });
+    bag.merge({ orderId: "MODEL-1" }, { source: "HANDOFF_EXTRACTION", trust: "model" });
+    expect(bag.snapshot()).toMatchObject({ orderId: "OP-1" });
+  });
+
+  it("still lets a model value create a name nobody trusted yet, and refine its own", () => {
+    // Non-vacuity: the rule is about DEFENDING trusted names, not freezing the bag.
+    const bag = new RuntimeVariableBag();
+    expect(bag.set("intent", "billing", { source: "HANDOFF_ARGUMENT", trust: "model" })).toBe(true);
+    expect(bag.set("intent", "refunds", { source: "HANDOFF_EXTRACTION", trust: "model" })).toBe(true);
+    expect(bag.snapshot()).toMatchObject({ intent: "refunds" });
+  });
+
+  it("lets a more trusted writer correct a less trusted one", () => {
+    const bag = new RuntimeVariableBag();
+    bag.set("accountId", "GUESSED", { source: "HANDOFF_ARGUMENT", trust: "model" });
+    expect(bag.set("accountId", "AUTHORITATIVE", { source: "CALL_INPUT", trust: "operator" })).toBe(true);
+    expect(bag.snapshot()).toMatchObject({ accountId: "AUTHORITATIVE" });
+  });
+
+  it("cannot get underneath a trusted value by writing a deeper path", () => {
+    const bag = new RuntimeVariableBag();
+    bag.merge({ account: { id: "TRUSTED", tier: "gold" } }, { source: "CALL_INPUT", trust: "operator" });
+    // `account.id` has no provenance entry of its own -- only `account` does -- so an
+    // exact-path check would wave this through.
+    expect(bag.set("account.id", "FORGED", { source: "HANDOFF_ARGUMENT", trust: "model" })).toBe(false);
+    expect(bag.snapshot()).toMatchObject({ account: { id: "TRUSTED", tier: "gold" } });
+  });
+
+  it("cannot replace a subtree containing a trusted value by writing the parent", () => {
+    const bag = new RuntimeVariableBag();
+    bag.set("account.id", "TRUSTED", { source: "CALL_INPUT", trust: "operator" });
+    expect(bag.set("account", { id: "FORGED" }, { source: "HANDOFF_EXTRACTION", trust: "model" })).toBe(false);
+    expect(bag.snapshot()).toMatchObject({ account: { id: "TRUSTED" } });
+  });
+
+  it("keeps a tool response below an operator value but above a model guess", () => {
+    // "Only as trusted as the tool that produced them": server-fetched, third-party authored.
+    const bag = new RuntimeVariableBag();
+    bag.merge({ email: "ops@example.com" }, { source: "CALL_INPUT", trust: "operator" });
+    expect(bag.set("email", "tool@example.com", { source: "TOOL_EXTRACTION", trust: "external" })).toBe(false);
+
+    bag.set("guess", "model-said", { source: "HANDOFF_ARGUMENT", trust: "model" });
+    expect(bag.set("guess", "tool-said", { source: "TOOL_EXTRACTION", trust: "external" })).toBe(true);
+    expect(bag.snapshot()).toMatchObject({ email: "ops@example.com", guess: "tool-said" });
+  });
 });

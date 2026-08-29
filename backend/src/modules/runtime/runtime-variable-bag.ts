@@ -26,6 +26,27 @@ export type RuntimeVariableWrite = {
   allowProtected?: boolean;
 };
 
+/**
+ * How far a writer is allowed to overrule another writer at the same name.
+ *
+ * `PROTECTED_ROOTS` below defends the SIGNALLING namespaces, and it is the only defence a
+ * namespace can offer. But the values an operator injects when creating a Call are ordinary
+ * names -- `accountId`, `tier`, `orderId` -- chosen by the customer, so there is no namespace to
+ * put them behind. Trust is the only thing that can defend those, which is why it is enforced
+ * here rather than merely recorded in provenance.
+ *
+ * `external` sits below `operator` on purpose: a tool response is server-fetched but
+ * third-party-authored, so it may correct a model's guess and may not overrule a value the
+ * operator stated. A transformation never raises trust -- an alias is worth exactly what its
+ * source was worth.
+ */
+const TRUST_RANK: Record<RuntimeVariableTrust, number> = {
+  server: 4,
+  operator: 3,
+  external: 2,
+  model: 1,
+};
+
 const PROTECTED_ROOTS = new Set(["call", "assistant", "customer", "phoneNumber", "transport"]);
 const DYNAMIC_ROOTS = new Set(["now", "currentDateTime", "date", "time", "year", "month", "day"]);
 const POLLUTING = new Set(["__proto__", "prototype", "constructor"]);
@@ -99,12 +120,46 @@ export class RuntimeVariableBag {
     return written;
   }
 
+  /**
+   * The strongest trust already standing anywhere this write would disturb.
+   *
+   * Checked over the exact path AND its ancestors AND its descendants, because the value a
+   * name holds can be reached from three directions. Comparing only the exact path would leave
+   * two open doors: writing `account.id` to get underneath a trusted `account`, and writing
+   * `account` wholesale to replace a subtree containing a trusted `account.id`.
+   */
+  private strongestTrustAt(canonicalPath: string): number {
+    let strongest = 0;
+    for (const [existingPath, entries] of this.provenanceByPath) {
+      const related = existingPath === canonicalPath
+        || existingPath.startsWith(`${canonicalPath}.`)
+        || canonicalPath.startsWith(`${existingPath}.`);
+      if (!related) continue;
+      for (const entry of entries) {
+        const rank = TRUST_RANK[entry.trust];
+        if (rank > strongest) strongest = rank;
+      }
+    }
+    return strongest;
+  }
+
   private write(path: string, value: unknown, write: RuntimeVariableWrite): boolean {
     const parts = pathParts(path);
     if (!parts) return false;
     const root = parts[0]!;
     if (DYNAMIC_ROOTS.has(root)) return false;
     if (PROTECTED_ROOTS.has(root) && !(write.source === "SYSTEM" && write.allowProtected === true)) return false;
+
+    /**
+     * A less trusted writer may not overrule a more trusted one.
+     *
+     * Refused rather than recorded-and-ignored: the runtime keeps whatever the trusted writer
+     * said, and a caller that wanted to know can see `false`. Equal trust still writes, so a
+     * member override can still refine an earlier override and a model can still correct its
+     * own earlier guess -- this defends trusted names, it does not freeze the bag.
+     */
+    const canonical = parts.join(".");
+    if (TRUST_RANK[write.trust] < this.strongestTrustAt(canonical)) return false;
 
     let current = this.values;
     for (const part of parts.slice(0, -1)) {
@@ -113,15 +168,14 @@ export class RuntimeVariableBag {
       current = current[part] as Record<string, unknown>;
     }
     current[parts.at(-1)!] = copySafe(value);
-    const canonicalPath = parts.join(".");
-    const provenance = this.provenanceByPath.get(canonicalPath) ?? [];
+    const provenance = this.provenanceByPath.get(canonical) ?? [];
     provenance.push({
       source: write.source,
       trust: write.trust,
       sequence: ++this.sequence,
       ...(write.operationId ? { operationId: write.operationId } : {}),
     });
-    this.provenanceByPath.set(canonicalPath, provenance);
+    this.provenanceByPath.set(canonical, provenance);
     return true;
   }
 
