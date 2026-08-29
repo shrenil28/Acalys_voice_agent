@@ -87,4 +87,37 @@ describe("renderTemplate", () => {
     // Beyond the cap the placeholder is left alone rather than expanded.
     expect(renderTemplate(template, variables)).toContain("{{missing}}");
   });
+
+  /**
+   * Templates are authored by tenants and rendered server-side, so the partial tags are a file
+   * read primitive unless the engine is denied a filesystem.
+   *
+   * `dynamicPartials: false` only stops a VARIABLE filename. A literal one still resolved
+   * against the working directory, which is where .env lives, and the rendered result reaches a
+   * caller's ear, the model provider, an outbound tool body and the Call artifact.
+   */
+  it("cannot read a file through a partial tag", () => {
+    for (const template of [
+      "{% include package.json %}",
+      "{% render package.json %}",
+      "{% layout package.json %}",
+      "{% include .env %}",
+      "{% include src/config/env.ts %}",
+      "{% include ../../../etc/hostname %}",
+    ]) {
+      const rendered = renderTemplate(template, variables);
+      // The tag is inert: it renders to nothing or is left as authored, never to file content.
+      expect(rendered).not.toMatch(/@acalys\/backend/);
+      expect(rendered).not.toMatch(/DATABASE_URL|REDIS_URL|SHARED_SECRET/);
+      expect(rendered).not.toMatch(/compilerOptions/);
+    }
+  });
+
+  it("still renders ordinary variables and conditionals", () => {
+    // Non-vacuity for the test above: denying partials must not disable the engine.
+    expect(renderTemplate("Hello {{name}}", variables)).toBe("Hello Ada");
+    expect(renderTemplate("{% if active %}yes{% endif %}", variables)).toBe("yes");
+    expect(renderTemplate("{% for order in customer.orders %}{{order.id}};{% endfor %}", variables))
+      .toBe("ord_1;ord_2;");
+  });
 });

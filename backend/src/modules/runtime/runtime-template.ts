@@ -6,6 +6,33 @@ const MAX_RENDERED_LENGTH = 64_000;
 const MAX_OUTPUT_TAGS = 250;
 const POLLUTING = new Set(["__proto__", "constructor", "prototype"]);
 
+/**
+ * Liquid's partial tags are a file-read primitive, and this engine must never have one.
+ *
+ * `dynamicPartials: false` only stops a VARIABLE filename; a literal one still resolved against
+ * the working directory, so `{% include .env %}` returned real secrets. Templates here are
+ * authored by tenants and rendered into a spoken message, a system prompt, an outbound tool
+ * body and the Call artifact, which are four different ways for that content to leave.
+ *
+ * Denied at the filesystem rather than by pattern-matching the tags: a denylist has to
+ * anticipate every spelling (`include`, `render`, `layout`, whitespace control, future tags),
+ * while an engine that cannot open a file has nothing to spell.
+ */
+const NO_PARTIALS_ROOT = "/nonexistent/acalys/partials";
+const denyPartial = (): never => {
+  throw new Error("Liquid partials are disabled.");
+};
+const noPartialsFs = {
+  readFileSync: denyPartial,
+  readFile: async (): Promise<string> => denyPartial(),
+  existsSync: () => false,
+  exists: async () => false,
+  resolve: (_dir: string, file: string) => file,
+  dirname: (file: string) => file,
+  contains: async () => false,
+  sep: "/",
+};
+
 const engine = new Liquid({
   ownPropertyOnly: true,
   strictFilters: true,
@@ -18,6 +45,8 @@ const engine = new Liquid({
   memoryLimit: 2_000_000,
   dynamicPartials: false,
   relativeReference: false,
+  root: NO_PARTIALS_ROOT,
+  fs: noPartialsFs,
 });
 
 /** Splits a safe dotted/array path for compatibility with older call configurations. */
