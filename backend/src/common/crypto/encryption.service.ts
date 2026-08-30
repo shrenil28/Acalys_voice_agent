@@ -12,20 +12,36 @@ export type EncryptedValue = {
 
 @Injectable()
 export class EncryptionService {
-  private readonly keyring: EncryptionKeyring;
+  private keyring: EncryptionKeyring;
 
   /**
-   * The keyring is injectable so a caller can encrypt or decrypt under a version other than the
-   * deployment's active one -- which is exactly what a re-encryption backfill has to do. It
-   * defaults to the configured ring, so ordinary callers are unaffected.
+   * Deliberately takes NO constructor argument.
+   *
+   * Nest resolves providers from `design:paramtypes`, so a parameter typed `EncryptionKeyring`
+   * -- optional or not -- makes the container try to resolve a provider nobody registered, and
+   * application creation aborts. Callers that need a different ring use `withKeyring` below.
    */
-  constructor(keyring?: EncryptionKeyring) {
+  constructor() {
     const config = env();
-    this.keyring = keyring ?? parseKeyring({
+    this.keyring = parseKeyring({
       masterKeyBase64: config.CREDENTIAL_MASTER_KEY_BASE64,
       additional: config.CREDENTIAL_KEYRING,
       activeVersion: config.CREDENTIAL_ACTIVE_KEY_VERSION,
     });
+  }
+
+  /**
+   * An instance bound to an explicit keyring rather than the deployment's configuration.
+   *
+   * A re-encryption backfill needs exactly this: read under the version a row records, write
+   * under the version it is migrating to. Kept off the container on purpose -- a second
+   * registered encryption provider is how a service ends up quietly encrypting under the wrong
+   * key.
+   */
+  static withKeyring(keyring: EncryptionKeyring): EncryptionService {
+    const service = new EncryptionService();
+    service.keyring = keyring;
+    return service;
   }
 
   /** The version new ciphertext is written under. A backfill reads this to know its target. */

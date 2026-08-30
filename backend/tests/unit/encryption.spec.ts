@@ -29,8 +29,8 @@ describe("credential envelope encryption", () => {
   });
 
   it("stamps the active key version rather than a literal", () => {
-    const v1 = new EncryptionService(parseKeyring({ masterKeyBase64: KEY_1 }));
-    const v2 = new EncryptionService(parseKeyring({
+    const v1 = EncryptionService.withKeyring(parseKeyring({ masterKeyBase64: KEY_1 }));
+    const v2 = EncryptionService.withKeyring(parseKeyring({
       masterKeyBase64: KEY_1, additional: `2:${KEY_2}`, activeVersion: 2,
     }));
     expect(v1.encrypt("secret", "aad").keyVersion).toBe(1);
@@ -39,11 +39,11 @@ describe("credential envelope encryption", () => {
 
   it("decrypts a row under the version the row records, not the active one", () => {
     // The rotation property: after the write key moves to 2, every v1 row must still open.
-    const before = new EncryptionService(parseKeyring({ masterKeyBase64: KEY_1 }));
+    const before = EncryptionService.withKeyring(parseKeyring({ masterKeyBase64: KEY_1 }));
     const legacy = before.encrypt("older-secret", "org_1:cred_1");
     expect(legacy.keyVersion).toBe(1);
 
-    const after = new EncryptionService(parseKeyring({
+    const after = EncryptionService.withKeyring(parseKeyring({
       masterKeyBase64: KEY_1, additional: `2:${KEY_2}`, activeVersion: 2,
     }));
     expect(after.decrypt(legacy, "org_1:cred_1")).toBe("older-secret");
@@ -53,9 +53,9 @@ describe("credential envelope encryption", () => {
   it("refuses a version the deployment no longer holds instead of guessing", () => {
     // Retiring a key while a row still needs it must be loud. Falling back to the active key
     // would report this as corrupt ciphertext and send an operator hunting damaged rows.
-    const before = new EncryptionService(parseKeyring({ masterKeyBase64: KEY_1 }));
+    const before = EncryptionService.withKeyring(parseKeyring({ masterKeyBase64: KEY_1 }));
     const legacy = before.encrypt("stranded", "aad");
-    const retired = new EncryptionService(parseKeyring({
+    const retired = EncryptionService.withKeyring(parseKeyring({
       masterKeyBase64: KEY_2, activeVersion: 1,
     }));
     // KEY_2 now occupies version 1, so the tag check must fail rather than silently returning
@@ -65,7 +65,7 @@ describe("credential envelope encryption", () => {
   });
 
   it("keeps an unknown version distinct from a tampered ciphertext", () => {
-    const service = new EncryptionService(parseKeyring({
+    const service = EncryptionService.withKeyring(parseKeyring({
       masterKeyBase64: KEY_1, additional: `2:${KEY_2}`, activeVersion: 2,
     }));
     const encrypted = service.encrypt("secret", "aad");
@@ -77,7 +77,7 @@ describe("credential envelope encryption", () => {
   });
 
   it("exposes the active version so a backfill knows its target", () => {
-    const service = new EncryptionService(parseKeyring({
+    const service = EncryptionService.withKeyring(parseKeyring({
       masterKeyBase64: KEY_1, additional: `2:${KEY_2}`, activeVersion: 2,
     }));
     expect(service.activeKeyVersion).toBe(2);
