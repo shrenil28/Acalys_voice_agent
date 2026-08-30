@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { parseKeyring } from "../common/crypto/encryption-keyring.js";
 
 const EnvSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
@@ -21,6 +22,15 @@ const EnvSchema = z.object({
   AUTH_LOGIN_FAILURE_WINDOW_SECONDS: z.coerce.number().int().min(60).max(86_400).default(600),
   AUTH_LOGIN_THROTTLE_KEY_SECRET: z.string().default(""),
   CREDENTIAL_MASTER_KEY_BASE64: z.string().min(1),
+  /**
+   * Additional decryption keys as `version:base64key` pairs, comma separated.
+   *
+   * Empty for a deployment that has never rotated: the master key above is version 1, which is
+   * what every existing row already records.
+   */
+  CREDENTIAL_KEYRING: z.string().default(""),
+  /** Which version new ciphertext is written under. Must be present in the keyring. */
+  CREDENTIAL_ACTIVE_KEY_VERSION: z.coerce.number().int().min(1).max(99_999).default(1),
   DISPATCH_ORCHESTRATOR_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   DISPATCH_ORCHESTRATOR_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60_000).default(2_000),
   DISPATCH_ORCHESTRATOR_MAX_CLAIMS_PER_TICK: z.coerce.number().int().min(1).max(200).default(10),
@@ -161,10 +171,13 @@ export function env(): AppEnv {
     throw new Error(`Invalid environment configuration:\n${message}`);
   }
 
-  const key = Buffer.from(parsed.data.CREDENTIAL_MASTER_KEY_BASE64, "base64");
-  if (key.length !== 32) {
-    throw new Error("CREDENTIAL_MASTER_KEY_BASE64 must decode to exactly 32 bytes");
-  }
+  // Built at boot so a keyring that is missing its active key, holds a duplicate version or
+  // carries unusable material fails before traffic arrives -- not later, on one row, under load.
+  parseKeyring({
+    masterKeyBase64: parsed.data.CREDENTIAL_MASTER_KEY_BASE64,
+    additional: parsed.data.CREDENTIAL_KEYRING,
+    activeVersion: parsed.data.CREDENTIAL_ACTIVE_KEY_VERSION,
+  });
 
   cached = parsed.data;
   return cached;
