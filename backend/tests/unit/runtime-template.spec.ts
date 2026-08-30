@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
+import { symlinkSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   parseTemplatePath,
   readTemplatePath,
   renderTemplate,
 } from "../../src/modules/runtime/runtime-template.js";
+import * as templateModule from "../../src/modules/runtime/runtime-template.js";
 
 /**
  * Rendering runs on a live turn against data a caller and a model can influence, so the
@@ -96,21 +100,62 @@ describe("renderTemplate", () => {
    * against the working directory, which is where .env lives, and the rendered result reaches a
    * caller's ear, the model provider, an outbound tool body and the Call artifact.
    */
-  it("cannot read a file through a partial tag", () => {
-    for (const template of [
-      "{% include package.json %}",
-      "{% render package.json %}",
-      "{% layout package.json %}",
-      "{% include .env %}",
-      "{% include src/config/env.ts %}",
-      "{% include ../../../etc/hostname %}",
-    ]) {
+  it("cannot read a file through a partial tag, however it is spelled", () => {
+    // The point is NOT that each spelling is filtered. It is that every route ends at an FS
+    // adapter that refuses, so a spelling nobody anticipated fails the same way.
+    const templates = [
+      // literal names in the working directory, where .env lives
+      "{% include package.json %}", "{% render package.json %}", "{% layout package.json %}",
+      "{% include .env %}", "{% render .env %}",
+      "{% include 'package.json' %}", '{% include "package.json" %}',
+      // whitespace control
+      "{%- include .env -%}", "{%-include .env-%}",
+      // relative traversal
+      "{% include ../../../etc/hostname %}", "{% include ./../.env %}",
+      "{% include ../backend/.env %}",
+      // absolute
+      "{% include /etc/hostname %}", "{% include /proc/self/environ %}",
+      // encoded and double-encoded traversal
+      "{% include %2e%2e%2f%2e%2e%2fetc%2fhostname %}",
+      "{% include %252e%252e%252fetc%252fhostname %}",
+      "{% include ..%2fetc%2fhostname %}",
+      // backslash
+      "{% include ..\\..\\.env %}", "{% include ..\\/.env %}",
+      // null byte and extension confusion
+      "{% include .env\u0000.liquid %}", "{% include .env.liquid %}",
+      // nested / repeated
+      "{% include package.json %}{% render .env %}",
+      "{% for i in (1..2) %}{% include .env %}{% endfor %}",
+    ];
+    for (const template of templates) {
       const rendered = renderTemplate(template, variables);
-      // The tag is inert: it renders to nothing or is left as authored, never to file content.
-      expect(rendered).not.toMatch(/@acalys\/backend/);
-      expect(rendered).not.toMatch(/DATABASE_URL|REDIS_URL|SHARED_SECRET/);
-      expect(rendered).not.toMatch(/compilerOptions/);
+      expect(rendered, template).not.toMatch(/@acalys\/backend/);
+      expect(rendered, template).not.toMatch(/DATABASE_URL|REDIS_URL|CREDENTIAL_MASTER_KEY|SHARED_SECRET|THROTTLE_KEY_SECRET/);
+      expect(rendered, template).not.toMatch(/compilerOptions|BEGIN [A-Z ]*PRIVATE KEY/);
     }
+  });
+
+  it("cannot follow a symlink that points outside the project", () => {
+    const link = join(tmpdir(), `acalys-lfi-${process.pid}.link`);
+    try {
+      try { unlinkSync(link); } catch { /* first run */ }
+      symlinkSync("/etc/hostname", link);
+      const rendered = renderTemplate(`{% include ${link} %}`, variables);
+      // Nothing resolves, so there is no link to follow.
+      expect(rendered).toBe(`{% include ${link} %}`);
+    } finally {
+      try { unlinkSync(link); } catch { /* already gone */ }
+    }
+  });
+
+  it("exposes no template API that takes a file path", () => {
+    // A render-from-file entry point would bypass the tag route entirely, so the module must
+    // not grow one without this test being reconsidered.
+    const surface = Object.keys(templateModule).sort();
+    expect(surface).toEqual([
+      "parseTemplatePath", "readTemplatePath", "referencedTemplateVariables",
+      "renderTemplate", "validateTemplate",
+    ]);
   });
 
   it("still renders ordinary variables and conditionals", () => {
