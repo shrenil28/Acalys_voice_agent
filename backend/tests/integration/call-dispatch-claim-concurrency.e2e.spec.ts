@@ -19,6 +19,7 @@ import {
   endCallViaService,
   readJob,
   setConcurrencyLimit,
+  databaseNow,
   waitUntilDatabaseTime,
 } from "../helpers/dispatcher-phase1b21.js";
 
@@ -447,10 +448,13 @@ describe.sequential("Phase 1B.2.1 claim transaction rollback injection", () => {
   it.each(faultPoints)("rolls back every claim-owned mutation at %s and permits a healthy retry", async (faultAt) => {
     harness = await createDispatcherHarness();
     const tenant = await createTenant(harness, `fault-${faultAt}`);
-    // A short future window keeps this a real 'scheduled' Call (so the fault points inside the
-    // scheduled-admission runtime-resolution branch are actually reached) while only costing a
-    // brief real wait, instead of a caller-controlled clock the database no longer honors.
-    const earliest = new Date(Date.now() + 1_000);
+    // A real 'scheduled' Call, so the fault points inside the scheduled-admission
+    // runtime-resolution branch are actually reached. The window is measured on the DATABASE
+    // clock, which is the one `create` judges it against, and is wide enough to survive the
+    // request latency of a loaded suite. `schedule_earliest_at` is immutable once written, so
+    // this margin is the only chance to get it right -- the previous one second, taken from
+    // the application clock, was routinely gone before the request landed.
+    const earliest = new Date((await databaseNow(harness)).getTime() + 5_000);
     const call = await createScheduledCall(harness, tenant, earliest, new Date(earliest.getTime() + 3_600_000), { number: "+14155553301" });
     await waitUntilDatabaseTime(harness, earliest);
 

@@ -9,6 +9,7 @@ import {
   createWebCall,
   dispatcherState,
   setPendingJobAttemptBudget,
+  databaseNow,
   waitUntilDatabaseTime,
 } from "../helpers/dispatcher-phase1b21.js";
 
@@ -237,7 +238,12 @@ describe.sequential("Phase 1B.2.2 dispatcher failure authority", () => {
   it("canonicalizes schedule-expired retry causality while preserving the reported payload", async () => {
     harness = await createDispatcherHarness();
     const tenant = await createTenant(harness, "failure-schedule-cause");
-    const claimedAt = new Date(Date.now() + 100);
+    // Measured on the DATABASE clock, which is the one `create` judges `earliestAt` against.
+    // The 100ms this used to allow was routinely gone before the request landed under load, so
+    // a legitimately scheduled Call was refused as already past (422). The window between
+    // earliest and latest stays 500ms because THAT is what this test is about -- a retry that
+    // lands after the schedule expires.
+    const claimedAt = new Date((await databaseNow(harness)).getTime() + 5_000);
     const call = await createScheduledCall(
       harness,
       tenant,

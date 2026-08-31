@@ -226,6 +226,25 @@ export async function dispatcherState(harness: DispatcherHarness, callId: string
   return { call: calls[0], job: jobs[0], attempts, leases, resolutions, allocation: allocation[0] };
 }
 
+/**
+ * The database's own clock, which is the only one `CallService.create` consults.
+ *
+ * A scheduled Call must be created with `earliestAt` in the future, and the server compares it
+ * against `databaseAuthorityNow(tx)` -- not the test process's clock. Deriving the window from
+ * `Date.now()` therefore staked the test on two assumptions at once: that the two clocks agree,
+ * and that the request arrives before the margin elapses. Under full-suite load the second one
+ * failed, `create` correctly refused a Call whose window had already passed (422), and every
+ * assertion after it collapsed.
+ *
+ * The window cannot be repaired after the fact: `calls.schedule_earliest_at` is immutable by
+ * design (migrations/0011_calls_core.sql), because a Call's requested window is historical
+ * truth. So the margin has to be right at creation, measured on the clock that judges it.
+ */
+export async function databaseNow(harness: DispatcherHarness): Promise<Date> {
+  const [row] = await harness.sql<{ now: Date }[]>`SELECT clock_timestamp() AS now`;
+  return row!.now;
+}
+
 export async function setJobEligibility(harness: DispatcherHarness, callId: string, at: Date): Promise<void> {
   await harness.sql`
     UPDATE call_dispatch_jobs SET next_eligible_at = ${at.toISOString()}, updated_at = now() WHERE call_id = ${callId}
