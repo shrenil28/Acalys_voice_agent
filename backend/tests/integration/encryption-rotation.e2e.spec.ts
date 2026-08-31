@@ -1,0 +1,235 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { NestFastifyApplication } from "@nestjs/platform-fastify";
+import { sql } from "drizzle-orm";
+import { Database } from "../../src/common/db/database.js";
+import { EncryptionRotationService } from "../../src/common/crypto/encryption-rotation.service.js";
+import { EncryptionService } from "../../src/common/crypto/encryption.service.js";
+import { parseKeyring } from "../../src/common/crypto/encryption-keyring.js";
+import { ENCRYPTED_DOMAINS } from "../../src/common/crypto/encrypted-domain-registry.js";
+import { credentialAad } from "../../src/modules/credentials/credential.service.js";
+import { createIntegrationApp, recreateTestDatabase } from "../helpers/integration-app.js";
+
+/**
+ * Master-key rotation against real PostgreSQL.
+ *
+ * The defect this whole subsystem answers: `keyVersion` was written as a hardcoded 1 and never
+ * read, so the key could not be rotated at all -- replacing it would have made every stored
+ * ciphertext permanently unreadable. These tests are about the two properties that make a
+ * rotation safe to actually run: a row is only ever migrated by the key it names, and a tenant
+ * editing a secret mid-migration always wins.
+ */
+
+const KEY_1 = Buffer.alloc(32, 1).toString("base64");
+const KEY_2 = Buffer.alloc(32, 2).toString("base64");
+
+const ringV1 = parseKeyring({ masterKeyBase64: KEY_1 });
+const ringV2 = parseKeyring({ masterKeyBase64: KEY_1, additional: `2:${KEY_2}`, activeVersion: 2 });
+
+describe.sequential("encryption key rotation", () => {
+  let app: NestFastifyApplication;
+  let db: Database;
+  let rotation: EncryptionRotationService;
+
+  beforeAll(async () => {
+    await recreateTestDatabase();
+    app = await createIntegrationApp();
+    db = app.get(Database);
+    // Bound to a two-key ring writing under v2, which is the state a real rotation is in.
+    rotation = EncryptionRotationService.withKeyring(db, ringV2);
+  }, 120_000);
+
+  afterAll(async () => { await app?.close(); });
+
+  /** A credential row written directly, under whichever key version the test needs. */
+  async function seedCredential(id: string, orgId: string, secret: string, keyring: typeof ringV1) {
+    const encrypted = EncryptionService.withKeyring(keyring).encrypt(secret, credentialAad(orgId, id));
+    await db.db.execute(sql`
+      INSERT INTO organizations (id, name, slug) VALUES (${orgId}, ${"Org " + orgId}, ${orgId})
+      ON CONFLICT (id) DO NOTHING
+    `);
+    await db.db.execute(sql`
+      INSERT INTO organization_credentials
+        (id, org_id, name, normalized_name, kind, client_secret_ciphertext,
+         client_secret_iv, client_secret_tag, key_version)
+      VALUES (${id}, ${orgId}, ${"cred " + id}, ${"cred " + id}, ${"bearer"},
+              ${encrypted.ciphertext}, ${encrypted.iv}, ${encrypted.tag}, ${encrypted.keyVersion})
+    `);
+    return encrypted;
+  }
+
+  async function readCredential(id: string) {
+    const [row] = await db.db.execute(sql`
+      SELECT client_secret_ciphertext AS ciphertext, client_secret_iv AS iv,
+             client_secret_tag AS tag, key_version AS "keyVersion", org_id AS "orgId"
+      FROM organization_credentials WHERE id = ${id}
+    `) as unknown as Array<{ ciphertext: string; iv: string; tag: string; keyVersion: number; orgId: string }>;
+    return row!;
+  }
+
+  it("counts by key version without emitting anything secret", async () => {
+    const report = await rotation.preflight();
+    // Every registered domain is reported, whether or not it holds rows.
+    expect(report.domains.map((domain) => domain.domain).sort())
+      .toEqual(ENCRYPTED_DOMAINS.map((domain) => domain.name).sort());
+
+    const printed = JSON.stringify(report);
+    // A preflight is what somebody pastes into a ticket, so it must be safe to paste.
+    expect(printed).not.toMatch(/ciphertext|[A-Za-z0-9_-]{40,}/);
+    for (const domain of report.domains) {
+      for (const count of Object.values(domain.byVersion)) expect(typeof count).toBe("number");
+    }
+  });
+
+  it("reports a seeded v1 row and stops v1 being retired while it exists", async () => {
+    await seedCredential("cred_r1", "org_rot_1", "secret-one", ringV1);
+    const report = await rotation.preflight();
+    const credentials = report.domains.find((domain) => domain.domain === "organization_credentials")!;
+    expect(credentials.byVersion[1]).toBeGreaterThanOrEqual(1);
+    await expect(rotation.assertRetirable(1)).rejects.toThrow(/still in use/i);
+  });
+
+  it("re-encrypts a v1 row to the active version, preserving the plaintext", async () => {
+    // The row must open under key 1 and, afterwards, under key 2 -- with the SAME secret.
+    const before = await readCredential("cred_r1");
+    expect(before.keyVersion).toBe(1);
+
+    const outcome = await rotation.reencryptBatch("organization_credentials", 1, 50);
+    expect(outcome.reencrypted).toBeGreaterThanOrEqual(1);
+    expect(outcome.skippedConcurrent).toBe(0);
+
+    const after = await readCredential("cred_r1");
+    expect(after.keyVersion).toBe(2);
+    expect(after.ciphertext).not.toBe(before.ciphertext);
+    const plaintext = EncryptionService.withKeyring(ringV2)
+      .decrypt(after, credentialAad(after.orgId, "cred_r1"));
+    expect(plaintext).toBe("secret-one");
+  });
+
+  it("never overwrites a secret a tenant changed while the backfill was running", async () => {
+    // THE operational race. The backfill reads C1/v1; a tenant rewrites the row; the
+    // compare-and-set must find nothing to update and leave the newer value alone.
+    await seedCredential("cred_race", "org_rot_2", "original-secret", ringV1);
+    const read = await readCredential("cred_race");
+    expect(read.keyVersion).toBe(1);
+
+    const tenantWrite = EncryptionService.withKeyring(ringV2)
+      .encrypt("tenant-updated-secret", credentialAad("org_rot_2", "cred_race"));
+    await db.db.execute(sql`
+      UPDATE organization_credentials
+      SET client_secret_ciphertext = ${tenantWrite.ciphertext},
+          client_secret_iv = ${tenantWrite.iv},
+          client_secret_tag = ${tenantWrite.tag},
+          key_version = ${tenantWrite.keyVersion}
+      WHERE id = ${"cred_race"}
+    `);
+
+    // The backfill now runs against a row that has moved underneath it.
+    const outcome = await rotation.reencryptBatch("organization_credentials", 1, 50);
+    expect(outcome.reencrypted).toBe(0);
+
+    const after = await readCredential("cred_race");
+    expect(after.keyVersion).toBe(2);
+    const plaintext = EncryptionService.withKeyring(ringV2)
+      .decrypt(after, credentialAad("org_rot_2", "cred_race"));
+    // The tenant's value survived; the stale plaintext was not written over it.
+    expect(plaintext).toBe("tenant-updated-secret");
+  });
+
+
+  it("refuses the write when the row changed between the read and the update", async () => {
+    // The CAS predicate can only be reached in this window. A writer that changes a secret
+    // BEFORE the batch runs is already excluded by the key_version filter, so arranging the
+    // race there proves nothing about the predicate itself.
+    //
+    // This models a rolling deployment: a node still configured to write v1 rewrites the secret
+    // while a node on v2 is draining v1. The ciphertext moves and the version does not, so
+    // key_version alone would not notice -- only comparing the ciphertext we actually read does.
+    await seedCredential("cred_window", "org_rot_4", "before-the-window", ringV1);
+
+    const outcome = await rotation.reencryptBatch("organization_credentials", 1, 50, async (row) => {
+      if (row.id !== "cred_window") return;
+      const interloper = EncryptionService.withKeyring(ringV1)
+        .encrypt("written-during-the-window", credentialAad("org_rot_4", "cred_window"));
+      await db.db.execute(sql`
+        UPDATE organization_credentials
+        SET client_secret_ciphertext = ${interloper.ciphertext},
+            client_secret_iv = ${interloper.iv},
+            client_secret_tag = ${interloper.tag},
+            key_version = ${1}
+        WHERE id = ${"cred_window"}
+      `);
+    });
+
+    expect(outcome.scanned).toBeGreaterThanOrEqual(1);
+    expect(outcome.skippedConcurrent).toBeGreaterThanOrEqual(1);
+
+    const after = await readCredential("cred_window");
+    // The interloper's value survived untouched: not re-encrypted, not reverted.
+    expect(after.keyVersion).toBe(1);
+    const plaintext = EncryptionService.withKeyring(ringV1)
+      .decrypt(after, credentialAad("org_rot_4", "cred_window"));
+    expect(plaintext).toBe("written-during-the-window");
+  });
+
+  it("refuses the write when another migrator already moved the row off the source version", async () => {
+    // Two backfill workers racing. The loser must not write a second time.
+    await seedCredential("cred_two", "org_rot_5", "raced-secret", ringV1);
+
+    const outcome = await rotation.reencryptBatch("organization_credentials", 1, 50, async (row) => {
+      if (row.id !== "cred_two") return;
+      const other = EncryptionService.withKeyring(ringV2)
+        .encrypt("raced-secret", credentialAad("org_rot_5", "cred_two"));
+      await db.db.execute(sql`
+        UPDATE organization_credentials
+        SET client_secret_ciphertext = ${other.ciphertext},
+            client_secret_iv = ${other.iv},
+            client_secret_tag = ${other.tag},
+            key_version = ${2}
+        WHERE id = ${"cred_two"}
+      `);
+    });
+
+    expect(outcome.skippedConcurrent).toBeGreaterThanOrEqual(1);
+    const after = await readCredential("cred_two");
+    expect(after.keyVersion).toBe(2);
+    expect(EncryptionService.withKeyring(ringV2)
+      .decrypt(after, credentialAad("org_rot_5", "cred_two"))).toBe("raced-secret");
+  });
+
+  it("is resumable and idempotent: a second drain finds nothing left", async () => {
+    await seedCredential("cred_r2", "org_rot_3", "secret-two", ringV1);
+    const first = await rotation.reencryptBatch("organization_credentials", 1, 1);
+    expect(first.reencrypted).toBe(1);
+    const second = await rotation.reencryptBatch("organization_credentials", 1, 50);
+    expect(second.scanned).toBe(0);
+    expect(second.reencrypted).toBe(0);
+  });
+
+  it("permits retirement only once no row anywhere still needs the key", async () => {
+    await rotation.reencryptAll(1, 100);
+    const report = await rotation.preflight();
+    for (const domain of report.domains) expect(domain.byVersion[1] ?? 0).toBe(0);
+    await expect(rotation.assertRetirable(1)).resolves.toBeUndefined();
+    // The active key can never be retired, however empty the old one is.
+    await expect(rotation.assertRetirable(2)).rejects.toThrow(/active write version/i);
+  });
+
+  it("refuses to migrate from a key the deployment does not hold", async () => {
+    await expect(rotation.reencryptBatch("organization_credentials", 7, 10)).rejects.toThrow();
+  });
+
+  it("registers every encrypted column the schema actually has", async () => {
+    // The completeness gate. A new encrypted column that nobody registers would be invisible to
+    // the preflight, and the old key would be retired on a count that never included it.
+    const columns = await db.db.execute(sql`
+      SELECT table_name, column_name FROM information_schema.columns
+      WHERE table_schema = 'public' AND column_name LIKE '%key_version%'
+    `) as unknown as Array<{ table_name: string; column_name: string }>;
+
+    const registered = new Set(ENCRYPTED_DOMAINS.map((domain) => `${domain.table}.${domain.keyVersionColumn}`));
+    const found = columns.map((row) => `${row.table_name}.${row.column_name}`);
+    expect(found.length).toBeGreaterThan(0);
+    for (const column of found) expect(registered.has(column), `${column} is not registered`).toBe(true);
+    expect(registered.size).toBe(found.length);
+  });
+});
