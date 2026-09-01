@@ -242,7 +242,23 @@ async function execute(ctx: JobContext): Promise<void> {
     // ids for rows that were written under a different attempt.
     claim.attempt,
     contextHistory,
-    authority);
+    authority,
+    /**
+     * Recording desire, restated at every transfer from the arriving member's frozen plan.
+     *
+     * The coordinator already owns convergence and the segment model; the session only says
+     * what the active member wants. Before this, recording was decided once from the ENTRY
+     * member below and never revisited, so a Squad member that disabled it was recorded anyway.
+     */
+    {
+      converge: async (input) => {
+        await recording.converge({ kind: "execution", ...input.authority }, {
+          orgId: input.orgId,
+          callId: input.callId,
+          desiredCapture: input.desiredCapture,
+        });
+      },
+    });
     await runtime.start();
     /**
      * Converge recording once the media session is live.

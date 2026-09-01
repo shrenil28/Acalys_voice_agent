@@ -22,6 +22,8 @@ import type { RuntimeMessageSink } from "./transcript/runtime-message-sink.js";
 import { deriveArtifactMessageId } from "./transcript/transcript-identity.js";
 import { deriveEffectiveTranscriptPlan, type EffectiveTranscriptPlan } from "./transcript/transcript-plan.js";
 import { deriveEffectiveLoggingPlan, type EffectiveLoggingPlan } from "./logging/log-plan.js";
+import { deriveEffectiveRecordingPlan } from "./recording/recording-plan.js";
+import type { RuntimeRecordingSink } from "./recording/runtime-recording-sink.js";
 import { normalizeLogErrorCode, type CallArtifactLogEventType, type CallArtifactLogOutcome } from "./logging/call-artifact-log-events.js";
 import { NOOP_CALL_ARTIFACT_LOGGER, type CallArtifactLogger } from "./logging/call-artifact-logger.js";
 import {
@@ -335,6 +337,14 @@ export class RuntimeSession {
      * not go on transferring its caller either.
      */
     private readonly executionAuthority?: RuntimeExecutionAuthority,
+    /**
+     * Where recording desire is stated. Absent in unit tests, which record nothing.
+     *
+     * Recording used to be decided once, in the worker, from the ENTRY member -- so a Squad
+     * whose payment member disabled it kept recording straight through that member. The other
+     * two producers were already re-derived per member; this closes the odd one out.
+     */
+    private readonly recording?: RuntimeRecordingSink,
   ) {
     // A session that retains anything must agree with its producers about which attempt it is.
     // Defaulting silently here would mint logical identities under attempt 1 while the sink
@@ -1141,6 +1151,36 @@ export class RuntimeSession {
   }
 
   /**
+   * State what the ARRIVING member's frozen policy wants recorded.
+   *
+   * Read from that member's own admitted snapshot, never from the Assistant's current
+   * configuration: a Call records under the policy it was admitted with, and an operator
+   * toggling recording mid-call must not retroactively change what was captured.
+   *
+   * Best effort, like the transcript and log producers. A provider or database fault degrades
+   * the artifact; it does not drop a live caller mid-transfer. An ownership failure is the
+   * exception and propagates, because a worker that has lost its lease must not keep driving
+   * this Call -- the same split the structural handoff writes use.
+   */
+  private async convergeRecordingDesire(resolved: ResolvedHandoffTarget): Promise<void> {
+    if (!this.recording || !this.executionAuthority) return;
+    const plan = deriveEffectiveRecordingPlan({
+      assistantVersionId: resolved.assistantVersionId ?? this.admission.assistantVersionId,
+      snapshot: resolved.snapshot,
+    });
+    try {
+      await this.recording.converge({
+        authority: this.executionAuthority,
+        orgId: this.admission.orgId,
+        callId: this.admission.callId,
+        desiredCapture: plan.recordingEnabled,
+      });
+    } catch (error) {
+      if (isExecutionOwnershipFailure(error)) throw error;
+    }
+  }
+
+  /**
    * Runs the destination's extraction plan, if it has one.
    *
    * Best effort, always. A provider that times out, rate-limits, errors or answers with
@@ -1258,6 +1298,7 @@ export class RuntimeSession {
       snapshot: resolved.snapshot,
     });
     this.zeroDataRetention ||= resolved.snapshot.advanced.privacyMode;
+    await this.convergeRecordingDesire(resolved);
     // Replaced wholesale, and deliberately NOT re-committed: these are the same messages
     // re-scoped for the arriving member, not new things anybody said.
     this.messages.length = 0;
