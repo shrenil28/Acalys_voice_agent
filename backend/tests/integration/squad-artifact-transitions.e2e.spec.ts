@@ -2,7 +2,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import { asc, eq } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
-import { callArtifactMessages, callHandoffBoundaries, callRecordingSegments } from "../../src/common/db/schema.js";
+import {
+  callArtifactLogEvents, callArtifactMessages, callHandoffBoundaries, callRecordingSegments,
+} from "../../src/common/db/schema.js";
 import { RecordingCoordinatorService } from "../../src/modules/runtime/recording/recording-coordinator.service.js";
 import { deriveEffectiveRecordingPlan } from "../../src/modules/runtime/recording/recording-plan.js";
 import { RuntimeExecutionService } from "../../src/modules/runtime/runtime-execution.service.js";
@@ -13,6 +15,8 @@ import { RuntimeGraphDirectory } from "../../src/modules/runtime/runtime-graph-d
 import { RuntimeSession } from "../../src/modules/runtime/runtime-session.js";
 import type { RuntimeExecutionAuthority } from "../../src/modules/runtime/runtime-execution-fence.js";
 import { ContextSnapshotService } from "../../src/modules/runtime/context-history/context-snapshot.service.js";
+import { LogCaptureService } from "../../src/modules/runtime/logging/log-capture.service.js";
+import { deriveEffectiveLoggingPlan } from "../../src/modules/runtime/logging/log-plan.js";
 import { TranscriptCaptureService } from "../../src/modules/runtime/transcript/transcript-capture.service.js";
 import { deriveEffectiveTranscriptPlan } from "../../src/modules/runtime/transcript/transcript-plan.js";
 import type {
@@ -68,6 +72,7 @@ describe.sequential("Squad artifact-plan transitions", () => {
   let transcripts: TranscriptCaptureService;
   let squadResolver: RuntimeSquadResolutionService;
   let snapshots: ContextSnapshotService;
+  let logs: LogCaptureService;
   let provisioning: RuntimeProvisioningService;
   let cookie: string;
   let orgId: string;
@@ -80,6 +85,7 @@ describe.sequential("Squad artifact-plan transitions", () => {
     transcripts = app.get(TranscriptCaptureService);
     squadResolver = app.get(RuntimeSquadResolutionService);
     snapshots = app.get(ContextSnapshotService);
+    logs = app.get(LogCaptureService);
     provisioning = new RuntimeProvisioningService(db, new FakeRoomAdapter(), app.get(RuntimeToolResolutionService));
 
     const signup = await inject({
@@ -220,11 +226,144 @@ describe.sequential("Squad artifact-plan transitions", () => {
         () => ({ text: "All confirmed.", toolCalls: [] }),
       ],
     });
+    const logArtifact = await logs.ensureArtifact({
+      orgId, callId: call.id,
+      plan: deriveEffectiveLoggingPlan({
+        assistantVersionId: claim.admission.assistantVersionId, snapshot: claim.admission.snapshot,
+      }),
+    });
+    let live: RuntimeSession | undefined;
+    // The gate reads the CURRENT member at append time, exactly as the worker wires it.
+    const artifactLogger = logs.createLogger(
+      { orgId, callId: call.id, artifactId: logArtifact.artifactId, executionAttempt: claim.attempt },
+      () => live?.loggingEnabled() ?? false,
+    );
+    const session = new RuntimeSession(
+      claim.admission, harness.adapters, undefined,
+      new RuntimeGraphDirectory(graph, orgId, squadResolver), undefined,
+      sink, artifactLogger, claim.attempt, snapshots, authority,
+      // The seam the worker will wire: desire restated from each arriving member's own plan.
+      {
+        converge: async (input) => {
+          await recording.converge({ kind: "execution", ...input.authority }, {
+            orgId: input.orgId, callId: input.callId, desiredCapture: input.desiredCapture,
+          });
+        },
+      },
+    );
+    live = session;
+    await session.start();
+    await harness.say(OPENING);
+    const end = session.waitForEnd();
+    await session.stop();
+    await end;
+
+    return { callId: call.id as string, recording, authority };
+  }
+
+
+  /** A two-member Squad whose recording flags are set independently of the other producers. */
+  async function twoMemberSquad(
+    label: string,
+    recording: { first: boolean; second: boolean },
+    options: { rejectAlways?: boolean; returnTool?: boolean } = {},
+  ) {
+    const one = await member(`One ${label}`, { recording: recording.first, transcript: true, logging: true });
+    const two = await member(`Two ${label}`, { recording: recording.second, transcript: true, logging: true });
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/squads", headers: { cookie },
+      payload: {
+        name: `Pair ${label}`,
+        entryMemberName: "one",
+        members: [
+          {
+            assistantId: one, memberName: "one",
+            handoffTools: [{
+              name: "to_two",
+              destinations: [{ kind: "member", toMemberName: "two" }],
+              contextEngineeringPlan: { historyMode: "full", includePreviousSystemPrompt: false, variableMode: "all" },
+              ...(options.rejectAlways
+                ? {
+                    rejectionPlan: {
+                      mode: "on-condition",
+                      operator: "and",
+                      conditions: [{ kind: "template", expression: "true", negate: false }],
+                      message: "Not transferring this call.",
+                    },
+                  }
+                : {}),
+            }],
+          },
+          {
+            assistantId: two, memberName: "two",
+            ...(options.returnTool
+              ? {
+                  handoffTools: [{
+                    name: "to_one",
+                    destinations: [{ kind: "member", toMemberName: "one" }],
+                    contextEngineeringPlan: {
+                      historyMode: "full", includePreviousSystemPrompt: false, variableMode: "all",
+                    },
+                  }],
+                }
+              : {}),
+          },
+        ],
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    return { squadId: json<any>(created).id as string, oneId: one, twoId: two };
+  }
+
+  /** One transfer through the real session, with recording wired as the worker wires it. */
+  async function runTwoMember(squadId: string, label: string, options: {
+    replies?: Array<() => { text: string; toolCalls: Array<{ callId: string; name: string; arguments: string }> }>;
+    beforeTransfer?: () => Promise<void>;
+  } = {}) {
+    const createdCall = await inject({
+      method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+      payload: { transport: { type: "web" }, squadId },
+    });
+    expect(createdCall.statusCode).toBe(201);
+    const call = json<any>(createdCall);
+    const provisioned = await provisioning.provision(dispatchInput(call));
+    const claim = await executions.claim(provisioned.id, `w2-${label}`, `j2-${label}`);
+    const authority: RuntimeExecutionAuthority = {
+      sessionId: provisioned.id, attempt: claim.attempt,
+      workerId: `w2-${label}`, jobId: `j2-${label}`, leaseToken: claim.leaseToken,
+    };
+    const recording = new RecordingCoordinatorService(
+      db, new DeterministicRecordingProvider(), new DeterministicRecordingStorage(),
+    );
+    const entryPlan = deriveEffectiveRecordingPlan({
+      assistantVersionId: claim.admission.assistantVersionId, snapshot: claim.admission.snapshot,
+    });
+    await recording.ensureArtifact({ orgId, callId: call.id, plan: entryPlan });
+    await recording.converge({ kind: "execution", ...authority }, {
+      orgId, callId: call.id, desiredCapture: entryPlan.recordingEnabled,
+    });
+
+    const transcriptPlan = deriveEffectiveTranscriptPlan({
+      assistantVersionId: claim.admission.assistantVersionId, snapshot: claim.admission.snapshot,
+    });
+    const artifact = await transcripts.ensureArtifact({ orgId, callId: call.id, plan: transcriptPlan });
+    const sink = transcripts.createSink({
+      orgId, callId: call.id, artifactId: artifact.artifactId, executionAttempt: claim.attempt,
+    });
+    const graph = await squadResolver.resolveAdmittedSquad(orgId, claim.admission.squad!);
+    // Anything the test wants to change AFTER admission happens here: the frozen snapshot is
+    // already captured, so a later edit must not reach this Call.
+    if (options.beforeTransfer) await options.beforeTransfer();
+    const harness = sessionHarness({
+      replies: options.replies ?? [
+        () => ({ text: "Transferring.", toolCalls: [{ callId: "p1", name: "to_two", arguments: "{}" }] }),
+        () => ({ text: "Done.", toolCalls: [] }),
+      ],
+    });
     const session = new RuntimeSession(
       claim.admission, harness.adapters, undefined,
       new RuntimeGraphDirectory(graph, orgId, squadResolver), undefined,
       sink, undefined, claim.attempt, snapshots, authority,
-      // The seam the worker will wire: desire restated from each arriving member's own plan.
       {
         converge: async (input) => {
           await recording.converge({ kind: "execution", ...input.authority }, {
@@ -238,14 +377,25 @@ describe.sequential("Squad artifact-plan transitions", () => {
     const end = session.waitForEnd();
     await session.stop();
     await end;
-
-    return { callId: call.id as string, recording, authority };
+    return { callId: call.id as string, segments: await segmentsOf(call.id), session };
   }
 
   async function segmentsOf(callId: string) {
     return db.db.select().from(callRecordingSegments)
       .where(eq(callRecordingSegments.callId, callId))
       .orderBy(asc(callRecordingSegments.sequence));
+  }
+
+  async function logsOf(callId: string) {
+    return db.db.select().from(callArtifactLogEvents)
+      .where(eq(callArtifactLogEvents.callId, callId))
+      .orderBy(asc(callArtifactLogEvents.createdAt));
+  }
+
+  async function boundariesOf(callId: string) {
+    return db.db.select().from(callHandoffBoundaries)
+      .where(eq(callHandoffBoundaries.callId, callId))
+      .orderBy(asc(callHandoffBoundaries.handoffNumber));
   }
 
   async function messagesOf(callId: string) {
@@ -275,6 +425,113 @@ describe.sequential("Squad artifact-plan transitions", () => {
     expect(segments.length).toBeGreaterThanOrEqual(2);
     const stopped = segments.filter((segment) => segment.endedAt !== null);
     expect(stopped.length).toBeGreaterThanOrEqual(1);
+  });
+
+
+  it("keeps customer logging following its own flag, in the opposite shape to transcript", async () => {
+    // A logs OFF while B and C log ON -- the inverse of the transcript matrix. A producer
+    // reading a sibling's flag would show transcript's shape here instead.
+    const { callId } = await runTransitions("logging");
+    const members = new Set((await logsOf(callId)).map((row) => row.memberName));
+    expect(members.has("b")).toBe(true);
+    expect(members.has("c")).toBe(true);
+    // A contributes no customer timeline at all, though it is the member that records.
+    expect(members.has("a")).toBe(false);
+  });
+
+  it("never infers who was visited from a producer that can be switched off", async () => {
+    // The separation 4D exists to protect: structural truth says three members were visited,
+    // while every producer legitimately shows a different subset.
+    const { callId } = await runTransitions("separation");
+    const boundaries = await boundariesOf(callId);
+    expect(boundaries.map((row) => row.toMemberName)).toEqual(["b", "c"]);
+    expect(boundaries.every((row) => row.state === "completed")).toBe(true);
+
+    const transcriptMembers = new Set((await messagesOf(callId)).map((row) => row.memberName));
+    const logMembers = new Set((await logsOf(callId)).map((row) => row.memberName));
+    // Neither producer's membership equals the set of members actually visited.
+    expect(transcriptMembers.has("c")).toBe(false);
+    expect(logMembers.has("a")).toBe(false);
+  });
+
+  it("does not start a second segment when the arriving member also records", async () => {
+    // Idempotent desire. A -> B where both record: restating `true` must converge to the state
+    // already held rather than stopping and starting capture for no reason.
+    const { squadId } = await twoMemberSquad("idempotent", { first: true, second: true });
+    const { callId, segments } = await runTwoMember(squadId, "idempotent");
+    expect(segments.length).toBe(1);
+    expect(await boundariesOf(callId)).toHaveLength(1);
+  });
+
+  it("does not stop twice when the arriving member also has recording off", async () => {
+    // The mirror case: `false -> false` must not emit a duplicate stop.
+    const { squadId } = await twoMemberSquad("already-off", { first: false, second: false });
+    const { segments } = await runTwoMember(squadId, "already-off");
+    expect(segments.filter((segment) => segment.endedAt !== null).length).toBeLessThanOrEqual(1);
+  });
+
+
+  it("changes no producer state when the handoff is refused", async () => {
+    // A refused transfer is not a transition. Nothing may move: no boundary, no generation
+    // bump, and recording stays under the member that is still holding the call.
+    const { squadId } = await twoMemberSquad("rejected", { first: true, second: false }, { rejectAlways: true });
+    const { callId, segments } = await runTwoMember(squadId, "rejected");
+
+    expect(await boundariesOf(callId)).toHaveLength(0);
+    expect((await messagesOf(callId)).every((row) => row.handoffGeneration === 0)).toBe(true);
+    // The arriving member would have stopped recording. It never arrived, so capture continues.
+    expect(segments).toHaveLength(1);
+    expect(segments[0]!.endedAt).toBeNull();
+  });
+
+  it("uses the policy frozen at admission, not the Assistant as edited mid-call", async () => {
+    // The arriving member records at admission. It is switched OFF while the Call is live, and
+    // the transfer must still record -- a Call runs under the policy it was admitted with, and
+    // an operator toggling a flag must not retroactively change what was captured.
+    const { squadId, twoId } = await twoMemberSquad("frozen", { first: true, second: true });
+    const { segments } = await runTwoMember(squadId, "frozen", {
+      beforeTransfer: async () => {
+        const fetched = await inject({
+          method: "GET", url: `/dashboard/v1/assistants/${twoId}`, headers: { cookie },
+        });
+        const patched = await inject({
+          method: "PATCH", url: `/dashboard/v1/assistants/${twoId}/advanced`,
+          headers: { cookie, "if-match": fetched.headers.etag as string },
+          payload: { recordingEnabled: false },
+        });
+        expect(patched.statusCode).toBe(200);
+        const republished = await inject({
+          method: "POST", url: `/dashboard/v1/assistants/${twoId}/publish`,
+          headers: { cookie, "if-match": patched.headers.etag as string }, payload: {},
+        });
+        expect(republished.statusCode).toBe(200);
+      },
+    });
+
+    // Still one continuous segment: the live edit did not reach this Call.
+    expect(segments).toHaveLength(1);
+    expect(segments[0]!.endedAt).toBeNull();
+  });
+
+  it("treats a return to the first member as a new visit, not a resumption", async () => {
+    // one(rec ON) -> two(rec OFF) -> one(rec ON). The second visit to `one` is its own
+    // generation and its own segment; nothing merges merely because the member name repeats.
+    const { squadId } = await twoMemberSquad("round-trip", { first: true, second: false }, { returnTool: true });
+    const { callId, segments } = await runTwoMember(squadId, "round-trip", {
+      replies: [
+        () => ({ text: "Over to two.", toolCalls: [{ callId: "r1", name: "to_two", arguments: "{}" }] }),
+        () => ({ text: "Back to one.", toolCalls: [{ callId: "r2", name: "to_one", arguments: "{}" }] }),
+        () => ({ text: "Done.", toolCalls: [] }),
+      ],
+    });
+
+    const boundaries = await boundariesOf(callId);
+    expect(boundaries.map((row) => [row.fromMemberName, row.toMemberName]))
+      .toEqual([["one", "two"], ["two", "one"]]);
+    // Generations, not member names, are what distinguish the two visits.
+    expect(boundaries.map((row) => row.handoffNumber)).toEqual([1, 2]);
+    // Recording ran, stopped for `two`, and started again as a SECOND segment.
+    expect(segments.length).toBeGreaterThanOrEqual(2);
   });
 
   it("keeps transcript following its own flag, not recording's", async () => {
