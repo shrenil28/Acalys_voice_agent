@@ -25,6 +25,7 @@ export class EncryptionService {
     const config = env();
     this.keyring = parseKeyring({
       masterKeyBase64: config.CREDENTIAL_MASTER_KEY_BASE64,
+      masterKeyVersion: config.CREDENTIAL_MASTER_KEY_VERSION,
       additional: config.CREDENTIAL_KEYRING,
       activeVersion: config.CREDENTIAL_ACTIVE_KEY_VERSION,
     });

@@ -78,11 +78,25 @@ function decodeKey(base64: string, label: string): Buffer {
  */
 export function parseKeyring(input: {
   masterKeyBase64: string;
+  /**
+   * Which version the master key material IS. Defaults to 1, which every existing row records.
+   *
+   * Configurable because otherwise version 1 could never be retired: if this variable always
+   * meant "version 1", the ring would always contain a version 1 key, and the final phase of a
+   * rotation -- removing the old key entirely -- would be unreachable. After a completed
+   * rotation an operator moves the new material here and declares it version 2, and version 1
+   * ceases to exist.
+   */
+  masterKeyVersion?: number | undefined;
   additional?: string | undefined;
   activeVersion?: number | undefined;
 }): EncryptionKeyring {
+  const masterVersion = input.masterKeyVersion ?? 1;
+  if (!Number.isInteger(masterVersion) || masterVersion < 1 || masterVersion > 99_999) {
+    throw new Error("CREDENTIAL_MASTER_KEY_VERSION must be a positive integer.");
+  }
   const keys = new Map<number, Buffer>();
-  keys.set(1, decodeKey(input.masterKeyBase64, "CREDENTIAL_MASTER_KEY_BASE64"));
+  keys.set(masterVersion, decodeKey(input.masterKeyBase64, "CREDENTIAL_MASTER_KEY_BASE64"));
 
   for (const entry of (input.additional ?? "").split(",").map((part) => part.trim()).filter(Boolean)) {
     const separator = entry.indexOf(":");
@@ -100,5 +114,5 @@ export function parseKeyring(input: {
     keys.set(version, decodeKey(material, `Keyring key version ${version}`));
   }
 
-  return new EncryptionKeyring(keys, input.activeVersion ?? 1);
+  return new EncryptionKeyring(keys, input.activeVersion ?? masterVersion);
 }

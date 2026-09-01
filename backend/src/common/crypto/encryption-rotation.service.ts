@@ -67,6 +67,7 @@ export class EncryptionRotationService {
     const config = env();
     return parseKeyring({
       masterKeyBase64: config.CREDENTIAL_MASTER_KEY_BASE64,
+      masterKeyVersion: config.CREDENTIAL_MASTER_KEY_VERSION,
       additional: config.CREDENTIAL_KEYRING,
       activeVersion: config.CREDENTIAL_ACTIVE_KEY_VERSION,
     });

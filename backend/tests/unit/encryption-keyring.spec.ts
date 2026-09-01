@@ -99,3 +99,31 @@ describe("EncryptionKeyring construction guards", () => {
     expect(() => new EncryptionKeyring(new Map(), 1)).toThrow();
   });
 });
+
+describe("retiring a version", () => {
+  it("lets the master key declare a version other than 1, so version 1 can cease to exist", () => {
+    // Without this the final phase of a rotation is unreachable: CREDENTIAL_MASTER_KEY_BASE64
+    // would always mean version 1, so a ring would always contain one, and the old key could
+    // never actually be removed.
+    const retired = parseKeyring({ masterKeyBase64: KEY_2, masterKeyVersion: 2 });
+    expect(retired.versions()).toEqual([2]);
+    expect(retired.activeVersion).toBe(2);
+    expect(() => retired.keyFor(1)).toThrow(UnknownKeyVersionError);
+  });
+
+  it("defaults the active version to the master key's own version", () => {
+    expect(parseKeyring({ masterKeyBase64: KEY_2, masterKeyVersion: 2 }).activeVersion).toBe(2);
+  });
+
+  it("still refuses a duplicate when an additional key repeats the master's version", () => {
+    expect(() => parseKeyring({
+      masterKeyBase64: KEY_2, masterKeyVersion: 2, additional: `2:${KEY_1}`,
+    })).toThrow(/duplicate/i);
+  });
+
+  it("rejects a master key version that is not a positive integer", () => {
+    for (const version of [0, -1, 1.5, Number.NaN]) {
+      expect(() => parseKeyring({ masterKeyBase64: KEY_1, masterKeyVersion: version })).toThrow();
+    }
+  });
+});

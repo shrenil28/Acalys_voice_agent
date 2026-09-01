@@ -29,6 +29,12 @@ const EnvSchema = z.object({
    * what every existing row already records.
    */
   CREDENTIAL_KEYRING: z.string().default(""),
+  /**
+   * Which version CREDENTIAL_MASTER_KEY_BASE64 holds. 1 unless a rotation has completed and the
+   * old key has been retired, at which point the new material moves into that variable under
+   * its own version and the old one stops existing.
+   */
+  CREDENTIAL_MASTER_KEY_VERSION: z.coerce.number().int().min(1).max(99_999).default(1),
   /** Which version new ciphertext is written under. Must be present in the keyring. */
   CREDENTIAL_ACTIVE_KEY_VERSION: z.coerce.number().int().min(1).max(99_999).default(1),
   DISPATCH_ORCHESTRATOR_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
@@ -175,6 +181,7 @@ export function env(): AppEnv {
   // carries unusable material fails before traffic arrives -- not later, on one row, under load.
   parseKeyring({
     masterKeyBase64: parsed.data.CREDENTIAL_MASTER_KEY_BASE64,
+    masterKeyVersion: parsed.data.CREDENTIAL_MASTER_KEY_VERSION,
     additional: parsed.data.CREDENTIAL_KEYRING,
     activeVersion: parsed.data.CREDENTIAL_ACTIVE_KEY_VERSION,
   });
