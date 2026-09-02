@@ -218,8 +218,49 @@ timeout padding, and no claim of environmental flake until it is demonstrated ra
 
 | Item | Status |
 |---|---|
-| `4D.2` — `fullMessageHistoryEnabled` effective precedence | **OPEN**, blocked on an observable Vapi behaviour probe (no credentials) |
+| `4D.2` — `fullMessageHistoryEnabled` effective precedence | **UNBLOCKED** — see below. Ready to implement |
 | Secret rotation from the Liquid LFI incident | **OPEN**, none executed — see `docs/SECURITY_INCIDENT_LIQUID_LFI.md` |
 | Encryption master-key rotation, Phases B→E | **OPEN**, procedure written and unexecuted — see `docs/RUNBOOK_ENCRYPTION_KEY_ROTATION.md` |
 
 Neither of the last two is artifact work, and neither is blocked by anything in 4E.
+
+---
+
+## 4D.2 unblocked — precedence is structural, not behavioural
+
+Recorded because the round was parked on this, and the reason it was parked turned out to be
+wrong.
+
+`fullMessageHistoryEnabled` was treated as blocked on observing Vapi's live runtime. It is not
+observable behaviour at all: the field is declared in exactly one schema, `ArtifactPlan`, and
+`ArtifactPlan` attaches per-assistant and per-member. Resolution is therefore **member-scoped and
+statically determinable before a call starts**. A live-call probe could not have revealed anything
+a schema read did not, and would have cost credits to learn less.
+
+Their layering, from the published schema and the `membersOverrides` description:
+
+```
+Assistant.artifactPlan                       base
+members[n].assistantOverrides.artifactPlan   applied first
+membersOverrides.artifactPlan                applied second, as a global override -- wins
+Call.artifactPlan                            call level
+```
+
+### Acalys' rule, decided
+
+```
+fullMessageHistoryEnabled
+→ the ACTIVE member's effective value
+→ resolved from the admitted snapshot, frozen at admission
+→ never re-read from live storage mid-Call
+```
+
+This is the same shape as recording, transcript and logging after 4E, which is the point: an
+artifact policy that resolved differently from its three siblings would be the surprising
+outcome, not the consistent one.
+
+### Deliberately not adopted
+
+Vapi's squad-level `membersOverrides`, which beats per-member settings, has no Acalys equivalent.
+That is a capability to weigh on its own merits, not a gap to backfill from a competitor's
+schema. Noted here so the omission is a decision on the record rather than an oversight.
