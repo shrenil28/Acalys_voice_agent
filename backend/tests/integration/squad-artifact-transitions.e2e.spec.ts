@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, sql } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
 import {
   callArtifactLogEvents, callArtifactMessages, callHandoffBoundaries, callRecordingSegments,
@@ -319,6 +319,13 @@ describe.sequential("Squad artifact-plan transitions", () => {
   async function runTwoMember(squadId: string, label: string, options: {
     replies?: Array<() => { text: string; toolCalls: Array<{ callId: string; name: string; arguments: string }> }>;
     beforeTransfer?: () => Promise<void>;
+    /**
+     * Runs inside the structural-prepare window, i.e. AFTER the boundary is written and BEFORE
+     * applyTransfer. The existing context-history seam already sits exactly there, so a race
+     * can be driven deterministically without adding a lifecycle hook to the session.
+     */
+    duringPrepare?: () => Promise<void>;
+    expectThrow?: boolean;
   } = {}) {
     const createdCall = await inject({
       method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
@@ -360,10 +367,32 @@ describe.sequential("Squad artifact-plan transitions", () => {
         () => ({ text: "Done.", toolCalls: [] }),
       ],
     });
+    const logArtifact2 = await logs.ensureArtifact({
+      orgId, callId: call.id,
+      plan: deriveEffectiveLoggingPlan({
+        assistantVersionId: claim.admission.assistantVersionId, snapshot: claim.admission.snapshot,
+      }),
+    });
+    let live2: RuntimeSession | undefined;
+    const artifactLogger2 = logs.createLogger(
+      { orgId, callId: call.id, artifactId: logArtifact2.artifactId, executionAttempt: claim.attempt },
+      () => live2?.loggingEnabled() ?? false,
+    );
     const session = new RuntimeSession(
       claim.admission, harness.adapters, undefined,
       new RuntimeGraphDirectory(graph, orgId, squadResolver), undefined,
-      sink, undefined, claim.attempt, snapshots, authority,
+      sink, artifactLogger2, claim.attempt,
+      options.duringPrepare
+        ? {
+            prepare: async (input) => {
+              const result = await snapshots.prepare(input);
+              await options.duringPrepare!();
+              return result;
+            },
+            complete: (input) => snapshots.complete(input),
+          }
+        : snapshots,
+      authority,
       {
         converge: async (input) => {
           await recording.converge({ kind: "execution", ...input.authority }, {
@@ -372,12 +401,19 @@ describe.sequential("Squad artifact-plan transitions", () => {
         },
       },
     );
+    live2 = session;
     await session.start();
-    await harness.say(OPENING);
+    let thrown: unknown;
+    try {
+      await harness.say(OPENING);
+    } catch (error) {
+      thrown = error;
+    }
     const end = session.waitForEnd();
     await session.stop();
-    await end;
-    return { callId: call.id as string, segments: await segmentsOf(call.id), session };
+    await end.catch(() => undefined);
+    if (options.expectThrow) expect(thrown).toBeTruthy();
+    return { callId: call.id as string, segments: await segmentsOf(call.id), session, thrown };
   }
 
   async function segmentsOf(callId: string) {
@@ -533,6 +569,88 @@ describe.sequential("Squad artifact-plan transitions", () => {
     // Recording ran, stopped for `two`, and started again as a SECOND segment.
     expect(segments.length).toBeGreaterThanOrEqual(2);
   });
+
+
+  it("transfers to a member whose saved Assistant was deleted after admission", async () => {
+    // The frozen snapshot is the Call's Assistant. Deleting the saved row must not reach a Call
+    // already admitted against it -- and the arriving member's artifact policy must still be
+    // ITS policy, not a fallback to the entry member or to a default.
+    const { squadId, twoId } = await twoMemberSquad("deleted", { first: true, second: false });
+    const { callId, segments } = await runTwoMember(squadId, "deleted", {
+      beforeTransfer: async () => {
+        const fetched = await inject({
+          method: "GET", url: `/dashboard/v1/assistants/${twoId}`, headers: { cookie },
+        });
+        const deleted = await inject({
+          method: "DELETE", url: `/dashboard/v1/assistants/${twoId}`,
+          headers: { cookie, "if-match": fetched.headers.etag as string },
+        });
+        expect([200, 204]).toContain(deleted.statusCode);
+      },
+    });
+
+    // The transfer happened against frozen state.
+    const boundaries = await boundariesOf(callId);
+    expect(boundaries.map((row) => row.toMemberName)).toEqual(["two"]);
+    // And `two` disabled recording, so capture stopped -- proving the arriving member's own
+    // policy was used rather than the entry member's or a default.
+    expect(segments).toHaveLength(1);
+    expect(segments[0]!.endedAt).not.toBeNull();
+  });
+
+  it("leaves every producer with the current member when a dynamic destination cannot resolve", async () => {
+    // Distinct from a refusal: the handoff was permitted, the destination simply could not be
+    // determined. Nothing may move on the strength of a transfer that did not happen.
+    const one = await member("Dyn one", { recording: true, transcript: true, logging: true });
+    const two = await member("Dyn two", { recording: false, transcript: true, logging: true });
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/squads", headers: { cookie },
+      payload: {
+        name: "Dynamic failure",
+        entryMemberName: "one",
+        members: [
+          {
+            assistantId: one, memberName: "one",
+            handoffTools: [{
+              name: "to_dynamic",
+              destinations: [{
+                kind: "dynamic",
+                // Unroutable on purpose: resolution fails rather than returning a member.
+                server: { url: "https://routing.invalid.localhost/decide" },
+                parameters: {},
+              }],
+              contextEngineeringPlan: {
+                historyMode: "full", includePreviousSystemPrompt: false, variableMode: "all",
+              },
+            }],
+          },
+          { assistantId: two, memberName: "two" },
+        ],
+      },
+    });
+    expect(created.statusCode).toBe(201);
+
+    const { callId, segments } = await runTwoMember(json<any>(created).id, "dynamic", {
+      replies: [
+        () => ({ text: "Routing.", toolCalls: [{ callId: "d1", name: "to_dynamic", arguments: "{}" }] }),
+        () => ({ text: "Staying here.", toolCalls: [] }),
+      ],
+    });
+
+    // Non-vacuity: the handoff was genuinely ATTEMPTED and then failed to resolve. Without
+    // this, zero boundaries would also be the result of the tool never being called at all,
+    // and the test would pass against a runtime that never tried.
+    const attempted = (await logsOf(callId)).filter((row) => row.eventType.startsWith("handoff."));
+    expect(attempted.map((row) => row.eventType)).toContain("handoff.started");
+    expect(attempted.some((row) => row.eventType === "handoff.completed")).toBe(false);
+
+    // No structural transition, no generation bump, and capture still under `one`.
+    expect(await boundariesOf(callId)).toHaveLength(0);
+    expect((await messagesOf(callId)).every((row) => row.handoffGeneration === 0)).toBe(true);
+    expect(segments).toHaveLength(1);
+    expect(segments[0]!.endedAt).toBeNull();
+  });
+
 
   it("keeps transcript following its own flag, not recording's", async () => {
     // A and B capture, C does not. If transcript were reading recordingEnabled it would show
