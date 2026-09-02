@@ -316,6 +316,15 @@ describe.sequential("Squad artifact-plan transitions", () => {
   }
 
   /** One transfer through the real session, with recording wired as the worker wires it. */
+  /**
+   * Two narrow, test-only interleaving seams live here: `duringPrepare` and
+   * `beforeRecordingRestatement`. Neither is a production lifecycle hook.
+   *
+   * NO THIRD SEAM without first refactoring this runner's test orchestration boundary. Two are
+   * still understandable; a third turns the runner into an ad-hoc state machine. If another race
+   * needs deterministic interleaving, move to one explicit transition-observer object rather than
+   * accumulating positional callbacks. See docs/ROUND_4E_ARTIFACT_MEMBER_AWARENESS_LEDGER.md.
+   */
   async function runTwoMember(squadId: string, label: string, options: {
     replies?: Array<() => { text: string; toolCalls: Array<{ callId: string; name: string; arguments: string }> }>;
     beforeTransfer?: () => Promise<void>;
