@@ -3,7 +3,7 @@ import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import { asc, eq, sql } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
 import {
-  callArtifactLogEvents, callArtifactMessages, callHandoffBoundaries, callRecordingSegments,
+  callArtifactLogEvents, callArtifactMessages, callArtifacts, callHandoffBoundaries, callRecordingSegments,
 } from "../../src/common/db/schema.js";
 import { RecordingCoordinatorService } from "../../src/modules/runtime/recording/recording-coordinator.service.js";
 import { deriveEffectiveRecordingPlan } from "../../src/modules/runtime/recording/recording-plan.js";
@@ -325,6 +325,17 @@ describe.sequential("Squad artifact-plan transitions", () => {
      * can be driven deterministically without adding a lifecycle hook to the session.
      */
     duringPrepare?: () => Promise<void>;
+    /**
+     * Runs immediately BEFORE the destination recording restatement reaches the coordinator,
+     * which is the precise point 4E.1 introduced. The sink is already a test-supplied lambda,
+     * so this needs no lifecycle hook in the session itself.
+     */
+    beforeRecordingRestatement?: (ctx: {
+      sessionId: string; callId: string;
+      authority: RuntimeExecutionAuthority; recording: RecordingCoordinatorService;
+    }) => Promise<void>;
+    /** A tiny lease, so an expired-lease recovery becomes reachable without waiting. */
+    leaseMs?: number;
     expectThrow?: boolean;
   } = {}) {
     const createdCall = await inject({
@@ -334,14 +345,16 @@ describe.sequential("Squad artifact-plan transitions", () => {
     expect(createdCall.statusCode).toBe(201);
     const call = json<any>(createdCall);
     const provisioned = await provisioning.provision(dispatchInput(call));
-    const claim = await executions.claim(provisioned.id, `w2-${label}`, `j2-${label}`);
+    const claim = await executions.claim(
+      provisioned.id, `w2-${label}`, `j2-${label}`,
+      options.leaseMs ? { leaseMs: options.leaseMs } : {},
+    );
     const authority: RuntimeExecutionAuthority = {
       sessionId: provisioned.id, attempt: claim.attempt,
       workerId: `w2-${label}`, jobId: `j2-${label}`, leaseToken: claim.leaseToken,
     };
-    const recording = new RecordingCoordinatorService(
-      db, new DeterministicRecordingProvider(), new DeterministicRecordingStorage(),
-    );
+    const provider = new DeterministicRecordingProvider();
+    const recording = new RecordingCoordinatorService(db, provider, new DeterministicRecordingStorage());
     const entryPlan = deriveEffectiveRecordingPlan({
       assistantVersionId: claim.admission.assistantVersionId, snapshot: claim.admission.snapshot,
     });
@@ -395,6 +408,11 @@ describe.sequential("Squad artifact-plan transitions", () => {
       authority,
       {
         converge: async (input) => {
+          if (options.beforeRecordingRestatement) {
+            await options.beforeRecordingRestatement({
+              sessionId: provisioned.id, callId: call.id, authority, recording,
+            });
+          }
           await recording.converge({ kind: "execution", ...input.authority }, {
             orgId: input.orgId, callId: input.callId, desiredCapture: input.desiredCapture,
           });
@@ -413,7 +431,10 @@ describe.sequential("Squad artifact-plan transitions", () => {
     await session.stop();
     await end.catch(() => undefined);
     if (options.expectThrow) expect(thrown).toBeTruthy();
-    return { callId: call.id as string, segments: await segmentsOf(call.id), session, thrown };
+    return {
+      callId: call.id as string, segments: await segmentsOf(call.id), session, thrown,
+      sessionId: provisioned.id, authority, provider, recording,
+    };
   }
 
   async function segmentsOf(callId: string) {
@@ -662,5 +683,55 @@ describe.sequential("Squad artifact-plan transitions", () => {
     expect(byGeneration.get(0) ?? 0).toBeGreaterThan(0);
     expect(byGeneration.get(1) ?? 0).toBeGreaterThan(0);
     expect(byGeneration.get(2) ?? 0).toBe(0);
+  });
+
+  it("stops a stale execution restating recording desire for the destination", async () => {
+    // 4E.1 gave the session a new way to reach recording state. If a worker that has lost the
+    // Call can still travel it, the restatement is a side channel into artifact truth.
+    const { squadId } = await twoMemberSquad("stale-restate", { first: true, second: false });
+    let recovered = false;
+    const { segments, provider, thrown } = await runTwoMember(squadId, "stale-restate", {
+      leaseMs: 1,
+      // Ownership is lost the only way the schema permits -- the lease lapses and another
+      // worker recovers the session. A direct UPDATE of the token is rejected outright, so a
+      // probe written that way proves nothing.
+      beforeRecordingRestatement: async ({ sessionId }) => {
+        const takeover = await executions.claim(sessionId, "w2-recover", "j2-recover");
+        expect(takeover.attempt).toBeGreaterThan(0);
+        recovered = true;
+      },
+    });
+    expect(recovered, "the hook never ran, so nothing was tested").toBe(true);
+
+    // Member two disables recording, so an unfenced restatement would stop capture here.
+    // `desiredCapture` is frozen admitted policy and a ceiling, never live desire, so the
+    // observable that actually distinguishes a fenced call is the provider and the segment.
+    expect(provider.stopCalls, "a stale execution reached the provider").toHaveLength(0);
+    expect(segments.filter((row) => row.endedAt === null),
+      "a stale execution ended the running segment").toHaveLength(1);
+    void thrown;
+  });
+
+  it("lets terminal state win over a destination restatement arriving after it", async () => {
+    // Both members record, so a restatement that ignored terminalization would open a NEW
+    // segment for the destination after the Call was already finalized.
+    const { squadId } = await twoMemberSquad("terminal-mid", { first: true, second: true });
+    let finalized = false;
+    const { callId, segments } = await runTwoMember(squadId, "terminal-mid", {
+      beforeRecordingRestatement: async (ctx) => {
+        // The Call ends while the transfer is in flight, before the destination has stated
+        // what it wants recorded.
+        await ctx.recording.finalizeCall({ kind: "execution", ...ctx.authority }, {
+          orgId, callId: ctx.callId,
+        });
+        finalized = true;
+      },
+    });
+    expect(finalized).toBe(true);
+    // The invariant is that terminalization is not undone: no segment is left running, and no
+    // NEW segment is opened for the destination after the Call has already been finalized.
+    expect(segments.every((row) => row.endedAt !== null), "a segment outlived the Call").toBe(true);
+    const [artifact] = await db.db.select().from(callArtifacts).where(eq(callArtifacts.callId, callId));
+    expect(["finalized", "failed"], "terminal state did not win").toContain(artifact!.state);
   });
 });
