@@ -59,15 +59,19 @@ oversight, and must not be silently reversed.
 
 ---
 
-## Status
+## Status — FROZEN
 
-| Category | Status |
+| Item | Status |
 |---|---|
-| Round 4D.2 policy/resolution primitive | **COMPLETE** |
-| Focused verification | *(see Executed)* |
-| Mutation pinning | *(see Mutations)* |
-| **Downstream post-call analysis consumer** | **NOT_IMPLEMENTED** — nothing in production calls this yet |
-| Phase C (Squad override composition) | **NOT STARTED** |
+| 4D.2 configuration field | **PASS** |
+| 4D.2 final-member resolution | **PASS** |
+| 4D.2 selector-choice primitive | **PASS** |
+| 4D.2 fail-closed integrity | **PASS** |
+| Full integration | **PASS** — 55 files / 642 tests |
+| | |
+| Production post-call consumer | **NOT_IMPLEMENTED** |
+| Mid-call entered-Squad freeze | **OPEN** -> Phase C |
+| `summary` parity | **UNKNOWN** |
 
 > The primitive is complete and the boundary is real. **No production path invokes it**, because
 > post-call analysis/artifact finalization does not exist yet (unchanged since 4D.1). This is
@@ -245,8 +249,8 @@ restored and re-verified afterwards.
 | 5 | live Assistant storage read | **1** | "ignores an edit made after admission" |
 | 6 | unresolved destination falls back to entry | **1** | "refuses rather than falling back to the entry member" |
 | 7 | latest-`executionAttempt` filter | **2** *(1 before the fix)* | 4D.1's attempt-boundary test **+ this round's, after strengthening** |
-| 8 | degraded final context falls back to full history | **0 — ESCAPED** | *unreachable; see below* |
-| 8b | **compound**: up-front integrity check removed **and** the fallback added | **4** | all four fail-closed tests, incl. the one added for it |
+| 8 | degraded final context falls back to full history | **0 — NOT_REACHABLE** | *see below* |
+| 8b | **compound**: up-front integrity check removed **and** the fallback added | **4 — CAUGHT** | all four fail-closed tests, incl. the one added for it |
 | 9 | snapshot schema defaults the field | **2** | both hash / upcast tests |
 | 10 | Zod `partial` + `default` hazard restored | **1** | "keeps an existing true through an unrelated patch" |
 
@@ -284,7 +288,45 @@ the structure is degraded, and full history is a strictly larger, wrong answer.
 |---|---|
 | Post-call analysis / artifact finalization consumer | **NOT_IMPLEMENTED** — this primitive is built for it, nothing calls it |
 | Phase C — one canonical effective-member resolver; `membersOverrides`, member and destination overrides; migrate all four producers | **NOT STARTED** |
-| Artifact policy for a member reached inside a mid-call Squad | **FAILS CLOSED** today. Resolving it needs the entered Squad's graph frozen too, which is Phase C persistence work |
+| Artifact policy for a member reached inside a mid-call Squad | **FAILS CLOSED** today. Promoted to a first-class **Phase C acceptance criterion** — see below |
 | `historyMode: "summary"` | Unchanged from 4D.1 — behaves as `none`, parity NOT VERIFIED |
 | Secret rotation from the Liquid LFI incident | **OPEN**, none executed |
 | Encryption master-key rotation, Phases B→E | **OPEN**, procedure written and unexecuted |
+
+---
+
+## Promoted to a Phase C acceptance criterion
+
+Phase B fails closed when a Call's final active member was reached inside a Squad entered
+mid-conversation, because `call_runtime_resolutions` freezes only the ORIGINALLY admitted graph.
+That is not an artifact-history quirk. The same missing state blocks every consumer:
+
+```
+A in Squad 1  ->  handoff into Squad 2  ->  member B in Squad 2
+
+B's effective configuration must be resolvable ENTIRELY from immutable admitted state:
+  recording  transcript  logging  fullMessageHistory
+  model  voice  transcriber  tools  variables  server
+```
+
+with **no live read of Squad 2 mid-call**. Solving it once in **C.4** (freeze the effective member
+configuration at admission, including destination-Squad state) is the correct place; patching it
+inside 4D.2 alone would be the wrong boundary.
+
+---
+
+## Follow-on, landed separately: `3912293`
+
+Investigating the intermittent 4E terminal-state failure surfaced a real defect elsewhere: a
+dead-lettered reconciliation job left the artifact `pending` forever, with no actor remaining.
+`pending` is a claim about the future, and after dead-letter that claim was false.
+
+Fixed by `abandonArtifact()`, applied only on `dead_letter` (a `retry_wait` job still has an
+actor). Recorded here because the investigation began in this round. See the commit and
+`docs/RECORDING_PRIMITIVE_LEDGER.md`.
+
+The 4E test that started it was also reading its own setup wrong -- it discarded `finalizeCall`'s
+return value, so "the hook ran" was read as "finalization succeeded". It now proves its
+precondition. Across four full-suite runs it failed twice, always under load and never in
+isolation; no probe was captured on a failing run, so the precise deferral source remains
+**UNCONFIRMED** rather than asserted.

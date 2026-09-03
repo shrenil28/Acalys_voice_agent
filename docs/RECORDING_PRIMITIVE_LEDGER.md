@@ -177,3 +177,66 @@ fencing and Call lifecycle are designed not to change.
 
 Until an actual storage target and LiveKit Egress have produced a real artifact, live recording
 stays UNVERIFIED and must not be reported otherwise.
+
+---
+
+## `pending` must mean an actor remains — `3912293`, 3 September 2026
+
+Found while investigating an intermittent 4E terminal-state failure. The failure itself was not
+this; this was underneath it.
+
+**The defect.** `arm()` enqueues the reconciliation safety net exactly once per Call, and a
+dead-lettered durable job is never re-claimed. Both exhaustion paths — `maxAttempts` on
+`recording_not_converged`, and the re-arm budget, which dead-letters immediately — reported the
+failure to the job row and left the **artifact** untouched. Probed rather than reasoned about:
+
+```
+artifact { state: "pending", failureCode: null }      job { state: "dead_letter" }
+```
+
+`pending` is a claim about the FUTURE — something is still expected to make progress. After
+dead-letter that claim is false, permanently, to every later reader.
+
+**Why it survived.** The existing dead-letter test asserted only that the artifact was **not**
+`finalized`. That correctly guarded the 4A concern (never claim a recording that does not exist)
+and never asked whether the artifact was terminal at all.
+
+**The fix.** `RecordingCoordinatorService.abandonArtifact()` marks the artifact `failed` with a
+cause, and **only** when `reportFailure` returns `dead_letter`. Not `finalized` — nothing is
+claimed to exist. No timeout, no force-close, no provider call: the recorder's real state is
+precisely what is unknown.
+
+**The database corrected the design.** The first version left segments open, on the assumption
+that migration 0040 forbids only `finalized` above an unresolved segment. It refused:
+
+> `A Call artifact cannot reach failed while a recording segment is still open`
+
+The real invariant is stronger — **no terminal artifact above an unresolved segment**, for either
+terminal state. Open segments now move to `abandoned` in the same transaction, which is already
+this codebase's word for an outcome that is *unknown* rather than failed.
+
+**A boundary, not a gap.** The re-arm budget exhausts precisely BECAUSE a live worker kept holding
+the Call — and a live worker IS a durable actor. The fence refuses the abandonment there and the
+artifact is right to stay non-terminal. Pinned as its own test; an earlier draft asserted the
+opposite and the premise, not the code, was wrong.
+
+| Mutation | Failing tests |
+|---|---|
+| abandonment removed entirely (pre-fix behaviour) | 1 |
+| abandon on any failure rather than only `dead_letter` | 2 |
+| abandon marks `finalized` instead of `failed` | 1 |
+
+### Still open
+
+A Call live past the 480 re-arm budget (~4h) dead-letters its safety net while its worker still
+owns it; if that worker later dies, nothing remains. Pre-existing, requires a 4-hour Call, and
+deliberately not addressed here.
+
+### Unconfirmed
+
+The intermittent 4E failure that led here (`lets terminal state win over a destination restatement`)
+failed twice in four full-suite runs, always under load, never in isolation (3/3 pass). The test
+discarded `finalizeCall`'s return value, so a deferred convergence surfaced as a confusing
+artifact-state mismatch; it now proves its precondition and drives convergence through the same
+production entry point the reconciler uses. **No probe was captured on a failing run**, so the
+precise deferral source is UNCONFIRMED rather than asserted.
