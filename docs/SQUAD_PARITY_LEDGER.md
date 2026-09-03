@@ -501,3 +501,64 @@ So: Acalys still freezes an immutable runtime resolution at admission, because h
 replay demands it — but that stays **internal**. It is not exposed as though it were
 reference behavior. Inventing a public versioning surface would have been a compatibility
 break invented out of tidiness.
+
+---
+
+## Phase C audit — what is already built, and one contradiction — 3 September 2026
+
+Audited before writing C.2/C.3, because the ledger claimed these were "Built". They are, more
+completely than expected, and the audit changed the plan.
+
+### Already built end-to-end — C.2 and C.3 need no new persistence or API
+
+| Layer | Storage | Public API | OpenAPI | Verified |
+|---|---|---|---|---|
+| Squad-wide | `squads.overrides` (jsonb, object-checked) | `membersOverrides`, `memberOverrides` alias in, canonical out | yes | 6/6 tests pass |
+| Per-member | `squad_members.assistant_overrides` | `members[n].assistantOverrides` | yes | " |
+| Destination | `squad_handoff_destinations.squad_overrides` + `assistant_overrides` | destination fields | yes | " |
+
+All three are frozen into `call_runtime_resolutions` at admission. **No migration is required for
+C.2 or C.3**, and building one would have duplicated working storage.
+
+### The real gap is the one the Round 1 note already named
+
+The runtime reads exactly **two** keys out of any override document, both in
+`runtime-graph-directory.ts`:
+
+```
+tools:append      -> readToolAppend()
+variableValues    -> readVariableValues()
+```
+
+`model`, `voice`, `transcriber`, `analysis`, `advanced` (recording / transcript / logging /
+fullMessageHistory) and `name` are validated, stored, frozen into the Call, and **read by
+nothing**. The API therefore publishes fields the backend ignores, which is precisely what a
+parity contract must not do. Closing that is C.5–C.9, not C.2/C.3.
+
+### CONTRADICTION — variable precedence is currently Vapi's, not Acalys'
+
+`RuntimeGraphDirectory.variableOverridesFor()` returns layers in this order:
+
+```
+1. SQUAD_OVERRIDE   declared Squad variables
+2. MEMBER_OVERRIDE  member.assistantOverrides.variableValues
+3. SQUAD_OVERRIDE   squad.overrides.variableValues      <-- applied LAST, therefore WINS
+```
+
+Equal trust means the last write wins, so the squad-wide layer beats the member layer. That is
+**Vapi's global-wins rule**, and it is deliberate and pinned:
+
+> `runtime-session-handoff.spec.ts` — *"applies every layer, with the global Squad override
+> winning over the member override"*, asserting `tier: "global"`.
+
+It directly contradicts the Acalys precedence decided for Phase C and implemented in the C.1
+resolver (`553e20d`), where the member layer beats the squad-wide layer.
+
+A second, smaller one: `withDestinationOverrides()` appends destination `squadOverrides` before
+destination `assistantOverrides`, so the destination's assistant layer wins within a destination —
+also pinned (`tier: "destination-assistant"`).
+
+**Status: OPEN DECISION, not yet acted on.** Migrating the variable consumer in C.6 will reverse
+a currently-tested, currently-shipping behaviour for any Call whose Squad sets `variableValues` at
+both scopes. It is recorded here rather than flipped quietly, because "the resolver says so" is
+not sufficient justification for changing what existing Calls already do.
