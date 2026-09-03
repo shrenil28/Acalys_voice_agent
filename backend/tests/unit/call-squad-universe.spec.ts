@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  MAX_FROZEN_SQUADS_PER_CALL,
+  DEFAULT_SQUAD_UNIVERSE_BUDGET,
+  SquadUniverseTooLargeError,
   computeSquadClosure,
   type SquadClosureNode,
 } from "../../src/modules/calls/call-squad-universe.js";
@@ -24,15 +25,14 @@ const otherTool = (kind: string): SquadHandoffToolEntity => ({
   destinations: [{ kind, toSquadId: "should-not-be-walked", toMemberName: "m" }],
 } as unknown as SquadHandoffToolEntity);
 
-function graph(nodes: Record<string, SquadHandoffToolEntity[]>) {
+function graph(nodes: Record<string, SquadHandoffToolEntity[]>, memberCount = 1) {
   return (squadId: string): SquadClosureNode | undefined =>
-    nodes[squadId] ? { squadId, handoffTools: nodes[squadId]! } : undefined;
+    nodes[squadId] ? { squadId, handoffTools: nodes[squadId]!, memberCount } : undefined;
 }
 
 describe("computeSquadClosure", () => {
   it("freezes the admitted Squad alone when nothing reaches outside it", () => {
-    const result = computeSquadClosure("A", graph({ A: [] }));
-    expect(result).toEqual({ squadIds: ["A"], truncated: false });
+    expect(computeSquadClosure("A", graph({ A: [] }))).toEqual({ squadIds: ["A"] });
   });
 
   it("follows a squad destination into the Squad it names", () => {
@@ -50,7 +50,6 @@ describe("computeSquadClosure", () => {
     // de-duplicates by id rather than trusting the shape.
     const result = computeSquadClosure("A", graph({ A: [squadTool("B")], B: [squadTool("A")] }));
     expect(result.squadIds).toEqual(["A", "B"]);
-    expect(result.truncated).toBe(false);
   });
 
   it("names a Squad reachable by two routes exactly once", () => {
@@ -60,11 +59,17 @@ describe("computeSquadClosure", () => {
     expect(result.squadIds).toEqual(["A", "B", "C", "D"]);
   });
 
-  it("is deterministic, so a retried admission freezes the same universe", () => {
-    const nodes = { A: [squadTool("C", "B")], B: [squadTool("D")], C: [squadTool("D")], D: [] };
-    const first = computeSquadClosure("A", graph(nodes));
-    const second = computeSquadClosure("A", graph(nodes));
-    expect(first.squadIds).toEqual(second.squadIds);
+  it("orders discovery by stable identity, not by the order destinations arrive", () => {
+    /**
+     * Traversal must not inherit PostgreSQL's return order. The same graph presented with its
+     * destinations in the opposite order has to produce the SAME universe ordering, or a retried
+     * admission could freeze an identical universe under a different `origin`/order and stop
+     * being reproducible evidence.
+     */
+    const forward = computeSquadClosure("A", graph({ A: [squadTool("C", "B")], B: [], C: [] }));
+    const reversed = computeSquadClosure("A", graph({ A: [squadTool("B", "C")], B: [], C: [] }));
+    expect(forward.squadIds).toEqual(["A", "B", "C"]);
+    expect(reversed.squadIds).toEqual(forward.squadIds);
   });
 
   it("ignores destination kinds that do not name a saved Squad", () => {
@@ -91,16 +96,39 @@ describe("computeSquadClosure", () => {
     expect(result.squadIds).toEqual(["A", "MISSING"]);
   });
 
-  it("reports truncation rather than silently freezing a partial universe", () => {
+  it("REFUSES rather than truncating when the Squad budget is exceeded", () => {
+    /**
+     * Truncation is the one outcome that must never happen. A universe missing Squads the Call
+     * can still reach sends the runtime back to live storage exactly when the caller takes an
+     * unusual route -- the failure this whole round exists to remove. Refusing the Call is the
+     * honest answer.
+     */
     const nodes: Record<string, SquadHandoffToolEntity[]> = {};
-    const total = MAX_FROZEN_SQUADS_PER_CALL + 10;
+    const total = DEFAULT_SQUAD_UNIVERSE_BUDGET.maxSquads + 10;
     for (let index = 0; index < total; index += 1) {
-      nodes[`S${index}`] = index + 1 < total ? [squadTool(`S${index + 1}`)] : [];
+      nodes[`S${String(index).padStart(4, "0")}`] =
+        index + 1 < total ? [squadTool(`S${String(index + 1).padStart(4, "0")}`)] : [];
     }
-    const result = computeSquadClosure("S0", graph(nodes));
-    expect(result.truncated).toBe(true);
-    expect(result.squadIds).toHaveLength(MAX_FROZEN_SQUADS_PER_CALL);
-    // Truncated is a REPORT, not a fallback: admission must refuse rather than run a Call whose
-    // universe is missing Squads it can still reach.
+    expect(() => computeSquadClosure("S0000", graph(nodes))).toThrow(SquadUniverseTooLargeError);
+  });
+
+  it("budgets MEMBERS as well as Squads, because Squad count is a poor proxy for cost", () => {
+    // One Squad with twenty thousand members is a far larger freeze than fifty Squads with five
+    // each, and a count-only ceiling would wave the first one straight through.
+    const huge = graph({ A: [] }, DEFAULT_SQUAD_UNIVERSE_BUDGET.maxMembers + 1);
+    expect(() => computeSquadClosure("A", huge)).toThrow(SquadUniverseTooLargeError);
+    try {
+      computeSquadClosure("A", huge);
+    } catch (error) {
+      expect((error as SquadUniverseTooLargeError).dimension).toBe("members");
+      // Names the dimension and the limit, never a Squad id or member name, so it is safe to log.
+      expect((error as Error).message).not.toContain("A");
+    }
+  });
+
+  it("budgets DESTINATIONS, which a single Squad can inflate on its own", () => {
+    const many = Array.from({ length: DEFAULT_SQUAD_UNIVERSE_BUDGET.maxDestinations + 1 }, () => null);
+    expect(() => computeSquadClosure("A", graph({ A: [squadTool(...many)] })))
+      .toThrow(SquadUniverseTooLargeError);
   });
 });

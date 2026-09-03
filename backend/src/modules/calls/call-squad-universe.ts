@@ -13,28 +13,62 @@ import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
  */
 
 /**
- * Bounds, because the closure is a graph an operator controls and Squads may reference each
- * other in a cycle.
+ * The admission budget for one Call's frozen universe.
+ *
+ * Named and multi-dimensional rather than a magic Squad count, because Squad count is a poor
+ * proxy for cost: one Squad with twenty thousand members is a far larger freeze than fifty
+ * Squads with five each, and a count-only ceiling would wave the first one through.
  *
  * `maxSquadNestingDepth` bounds how deep a single CALL may descend at runtime; it deliberately
- * does not bound this. A Squad reachable only via a route deeper than the limit still has to be
+ * does not bound this. A Squad reachable only by a route deeper than that limit still has to be
  * frozen, because whether the limit is hit depends on the conversation, and a universe that
  * omitted it would send the runtime back to live storage exactly when the caller took an unusual
- * path. The ceiling here is a resource bound on admission, not a routing rule.
+ * path. This is a resource bound on admission, not a routing rule.
  */
-export const MAX_FROZEN_SQUADS_PER_CALL = 50;
+export type SquadUniverseBudget = {
+  readonly maxSquads: number;
+  readonly maxMembers: number;
+  readonly maxDestinations: number;
+};
+
+export const DEFAULT_SQUAD_UNIVERSE_BUDGET: SquadUniverseBudget = {
+  maxSquads: 50,
+  maxMembers: 1_000,
+  maxDestinations: 5_000,
+};
+
+/**
+ * Raised instead of returning a partial universe.
+ *
+ * Truncation is the one outcome that must never happen here: a universe missing Squads the Call
+ * can still reach sends the runtime back to live control-plane storage exactly when the caller
+ * takes an unusual route -- which is the whole failure this round exists to remove. Refusing the
+ * Call is the honest answer.
+ *
+ * The dimension and the limit are named so an operator can act on it; no Squad id or member name
+ * is carried, so the error is safe to log.
+ */
+export class SquadUniverseTooLargeError extends Error {
+  constructor(
+    readonly dimension: "squads" | "members" | "destinations",
+    readonly limit: number,
+  ) {
+    super(`The Call's Squad resolution graph is too large: more than ${limit} ${dimension}.`);
+    this.name = "SquadUniverseTooLargeError";
+  }
+}
 
 export type SquadClosureNode = {
   readonly squadId: string;
   /** Handoff tools of every member, which is where `squad`-kind destinations live. */
   readonly handoffTools: readonly SquadHandoffToolEntity[];
+  /** Counted against the budget: Squad count alone is a poor proxy for freeze cost. */
+  readonly memberCount: number;
 };
 
 export type SquadClosureResult = {
   /** Squad ids to freeze, admitted Squad first, then discovery order. Deterministic. */
   readonly squadIds: readonly string[];
-  /** True when the bound stopped the walk, so the caller can fail rather than freeze a partial universe. */
-  readonly truncated: boolean;
 };
 
 /**
@@ -53,34 +87,53 @@ export type SquadClosureResult = {
 export function computeSquadClosure(
   admittedSquadId: string,
   load: (squadId: string) => SquadClosureNode | undefined,
+  budget: SquadUniverseBudget = DEFAULT_SQUAD_UNIVERSE_BUDGET,
 ): SquadClosureResult {
   const ordered: string[] = [];
   const seen = new Set<string>();
   const queue: string[] = [admittedSquadId];
+  let members = 0;
+  let destinations = 0;
 
   while (queue.length > 0) {
     const squadId = queue.shift()!;
     if (seen.has(squadId)) continue;
-    if (ordered.length >= MAX_FROZEN_SQUADS_PER_CALL) {
-      return { squadIds: ordered, truncated: true };
-    }
+    if (ordered.length >= budget.maxSquads) throw new SquadUniverseTooLargeError("squads", budget.maxSquads);
     seen.add(squadId);
     ordered.push(squadId);
 
     const node = load(squadId);
-    // A Squad that will not load is the caller's problem to report; the walk records what it
-    // reached and lets admission decide, rather than silently pruning the branch.
+    // A Squad that will not load is still NAMED. Pruning the branch would quietly turn "we froze
+    // everything the Call can reach" into "we froze everything we happened to find"; admission
+    // needs to see it to fail deterministically.
     if (!node) continue;
 
+    members += node.memberCount;
+    if (members > budget.maxMembers) throw new SquadUniverseTooLargeError("members", budget.maxMembers);
+
+    /**
+     * Children are sorted by Squad id before enqueueing.
+     *
+     * Traversal order must not depend on the order PostgreSQL happened to return tools and
+     * destinations in. `IN (...)` and unordered scans have no defined order, so without this a
+     * retried admission could freeze the same universe under a different discovery order -- and
+     * `origin`/ordering would stop being reproducible evidence.
+     */
+    const children: string[] = [];
     for (const tool of node.handoffTools) {
       for (const destination of tool.destinations) {
+        destinations += 1;
+        if (destinations > budget.maxDestinations) {
+          throw new SquadUniverseTooLargeError("destinations", budget.maxDestinations);
+        }
         if (destination.kind !== "squad") continue;
         const target = destination.toSquadId;
         if (!target || seen.has(target)) continue;
-        queue.push(target);
+        children.push(target);
       }
     }
+    for (const child of [...new Set(children)].sort()) queue.push(child);
   }
 
-  return { squadIds: ordered, truncated: false };
+  return { squadIds: ordered };
 }

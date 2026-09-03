@@ -991,6 +991,19 @@ export const organizationConcurrencyLimits = pgTable(
  * Squad-wide `membersOverrides` -- never a pre-resolved effective member. Precedence belongs to the
  * canonical resolver alone; freezing its output would make every future precedence correction a
  * historical-compatibility problem.
+ *
+ * NODES ONLY. Arrival configuration is EDGE state and must never be denormalised onto a node:
+ *
+ * ```
+ *   node   Squad B          members, their assistantOverrides, B's own membersOverrides
+ *   edge   A --> B          that destination's squadOverrides / assistantOverrides
+ *   edge   C --> B          a DIFFERENT destination's overrides, into the same Squad
+ * ```
+ *
+ * Two edges can reach one Squad with different arrival overrides, so a `(call_id, squad_id)` row
+ * cannot represent them and must not try. Edges are already frozen where they belong -- inside
+ * the SOURCE member's `handoffTools[].destinations[]` -- and the canonical resolver takes the
+ * node and the arrival as separate arguments precisely so this stays true.
  */
 export const callRuntimeSquadGraphs = pgTable(
   "call_runtime_squad_graphs",
@@ -1002,7 +1015,16 @@ export const callRuntimeSquadGraphs = pgTable(
     /** `admitted` is the Squad the Call started in; `reachable` was found by walking destinations. */
     origin: text("origin").$type<"admitted" | "reachable">().notNull(),
     entryMemberName: text("entry_member_name").notNull(),
-    /** The Squad-wide override layer: `membersOverrides`. */
+    /**
+     * The Squad's `revision` at freeze time -- the coherence token.
+     *
+     * The application runs at READ COMMITTED, so one transaction is not one snapshot. Every
+     * Squad in a universe is read `FOR SHARE` (which blocks writers, who all bump this column
+     * under the same row lock) and every revision is re-verified before commit, so a stored
+     * universe corresponds to a real point-in-time state rather than a mix of several.
+     */
+    squadRevision: integer("squad_revision").notNull(),
+    /** The Squad-wide override layer: `membersOverrides`. Node state, never arrival state. */
     membersOverrides: jsonb("members_overrides").$type<Record<string, unknown>>().notNull().default({}),
     variables: jsonb("variables").$type<Array<{ name: string; value: string }>>().notNull().default([]),
     policy: jsonb("policy").$type<Record<string, unknown>>().notNull().default({}),

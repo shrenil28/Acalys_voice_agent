@@ -35,13 +35,22 @@ CREATE TABLE call_runtime_squad_graphs (
   policy jsonb NOT NULL DEFAULT '{}'::jsonb,
   members jsonb NOT NULL DEFAULT '[]'::jsonb,
 
-  -- Provenance for the coherence check: every Squad in one universe is frozen from the same
-  -- admission transaction, so a half-old / half-new universe is detectable rather than assumed
-  -- impossible.
+  -- The COHERENCE TOKEN, and the reason this universe can be trusted as one point in time.
+  --
+  -- The application runs at READ COMMITTED, so "inside one transaction" does NOT mean "one
+  -- database snapshot": each statement sees a newer committed state, and a closure spanning
+  -- several reads could otherwise commit Squad A as it was before an edit alongside Squad B as
+  -- it was after one. Every Squad in the closure is therefore read FOR SHARE -- which blocks
+  -- every writer, since all of them bump `squads.revision` under that same row lock -- and its
+  -- revision is recorded here and re-verified before commit. A universe whose stored revisions
+  -- match the live ones is, by construction, a real state the control plane actually had.
+  squad_revision integer NOT NULL,
+
   frozen_at timestamptz NOT NULL DEFAULT now(),
   created_at timestamptz NOT NULL DEFAULT now(),
 
   CONSTRAINT call_runtime_squad_graphs_origin_chk CHECK (origin IN ('admitted', 'reachable')),
+  CONSTRAINT call_runtime_squad_graphs_revision_chk CHECK (squad_revision >= 1),
   CONSTRAINT call_runtime_squad_graphs_overrides_object_chk CHECK (jsonb_typeof(members_overrides) = 'object'),
   CONSTRAINT call_runtime_squad_graphs_variables_array_chk CHECK (jsonb_typeof(variables) = 'array'),
   CONSTRAINT call_runtime_squad_graphs_policy_object_chk CHECK (jsonb_typeof(policy) = 'object'),
