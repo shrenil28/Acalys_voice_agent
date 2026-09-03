@@ -1,3 +1,4 @@
+import { ApiError } from "../../common/errors/api-error.js";
 import type { HandoffTarget } from "./runtime-handoff.js";
 import type { ResolvedHandoffTarget, SquadRuntimeDirectory } from "./runtime-squad-directory.js";
 import type { RuntimeSquadGraph, RuntimeSquadResolutionService } from "./runtime-squad-resolution.service.js";
@@ -37,7 +38,7 @@ export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
     private readonly admitted: RuntimeSquadGraph,
     private readonly orgId?: string,
     /** Absent for a Squad that cannot reach outside itself, which needs no further lookups. */
-    private readonly resolution?: Pick<RuntimeSquadResolutionService, "resolveSavedSquad" | "resolveTransientSquad">,
+    private readonly resolution?: Pick<RuntimeSquadResolutionService, "resolveFrozenSquad" | "resolveTransientSquad">,
     /** Absent when no destination asks a server where to route. */
     private readonly dynamic?: RuntimeDynamicDestinationService,
     /** Supplied so a routing server can decide on what was actually said. */
@@ -164,8 +165,36 @@ export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
   private async resolveSquad(squadId: string, entryMemberName: string | null): Promise<ResolvedHandoffTarget | null> {
     if (!this.resolution || !this.orgId) return null;
     if (this.wouldExceedNesting()) return null;
-    const graph = this.entered.get(squadId) ?? await this.load(() =>
-      this.resolution!.resolveSavedSquad(this.orgId!, squadId, "web"));
+    /**
+     * The FROZEN universe, and nothing else.
+     *
+     * Deliberately not `frozen ?? resolveSavedSquad(...)`, and deliberately not wrapped in the
+     * catch-to-null `load()` helper the transient path uses. A missing frozen node is a degraded
+     * Call resolution, not an ordinary failed handoff: falling back to live storage would hand
+     * the caller whatever the Squad looks like NOW, which is precisely the mid-call mutability
+     * Round C.4 removed. It propagates.
+     */
+    /**
+     * A directory that can be asked to enter a Squad must be able to name its Call.
+     *
+     * Thrown, never returned as `null`. A silent null here is indistinguishable from "the
+     * destination legitimately did not resolve", so a misconfigured directory would look exactly
+     * like an ordinary failed handoff and the Call would carry on against the wrong graph.
+     *
+     * Construction-time enforcement would be better still -- the Call identity currently rides
+     * in the optional `context` parameter, which exists for dynamic routing -- and that
+     * constructor refactor is recorded as follow-up rather than done at the end of this slice.
+     */
+    if (!this.context) {
+      throw new ApiError(
+        409,
+        "RUNTIME_DIRECTORY_CALL_IDENTITY_MISSING",
+        "This runtime directory cannot enter another Squad because it was built without a Call identity.",
+        { squadId },
+      );
+    }
+    const graph = this.entered.get(squadId)
+      ?? await this.resolution.resolveFrozenSquad(this.orgId, this.context.callId, squadId);
     if (!graph) return null;
     this.entered.set(squadId, graph);
     // Omitted entry means the target Squad's own entry member -- what its author already chose.

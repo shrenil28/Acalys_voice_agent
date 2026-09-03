@@ -5,7 +5,7 @@ import { AssistantVersionSnapshotSchema, type AssistantVersionSnapshot } from ".
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
 import { SquadService } from "../squads/squad.service.js";
 import { Database } from "../../common/db/database.js";
-import { assistantVersions } from "../../common/db/schema.js";
+import { assistantVersions, callRuntimeSquadGraphs } from "../../common/db/schema.js";
 import { and, eq, inArray } from "drizzle-orm";
 import { verifyAssistantVersionSnapshot } from "../assistants/assistant-version-integrity.js";
 import type { SquadHandoffToolEntity, SquadMemberEntity } from "../squads/squad.types.js";
@@ -185,6 +185,50 @@ export class RuntimeSquadResolutionService {
       variables: admitted.variables ?? [],
       policy: admitted.policy ?? {},
     };
+  }
+
+  /**
+   * A Squad the Call can reach has no frozen row.
+   *
+   * Raised instead of reading live storage. The whole value of the frozen universe is that a Call
+   * runs the configuration it was admitted with, so "the frozen node is missing" must surface as
+   * a degraded runtime resolution -- never as a helpful fetch of whatever the Squad looks like
+   * now, which is the exact behaviour Round C.4 removed.
+   */
+  static readonly FROZEN_SQUAD_MISSING = "CALL_FROZEN_SQUAD_MISSING";
+
+  /**
+   * The Squad as the CALL was admitted to it, from the frozen universe alone.
+   *
+   * No live `squads` / `squad_members` / destination read happens here, and there is deliberately
+   * no fallback: an absent row is an error, because silently resolving live configuration would
+   * reintroduce exactly the mid-call mutability this round exists to remove.
+   */
+  async resolveFrozenSquad(orgId: string, callId: string, squadId: string): Promise<RuntimeSquadGraph> {
+    const [frozen] = await this.database.db.select().from(callRuntimeSquadGraphs).where(and(
+      eq(callRuntimeSquadGraphs.orgId, orgId),
+      eq(callRuntimeSquadGraphs.callId, callId),
+      eq(callRuntimeSquadGraphs.squadId, squadId),
+    )).limit(1);
+    if (!frozen) {
+      throw new ApiError(
+        409,
+        RuntimeSquadResolutionService.FROZEN_SQUAD_MISSING,
+        "This Call has no frozen configuration for the Squad it is trying to enter.",
+        { squadId },
+      );
+    }
+
+    // Rebuilt through the SAME admitted path a Call's entry Squad uses, so an entered Squad and
+    // the admitted one cannot drift into two different resolution behaviours.
+    return this.resolveAdmittedSquad(orgId, {
+      squadId: frozen.squadId,
+      entryMemberName: frozen.entryMemberName,
+      overrides: frozen.membersOverrides,
+      variables: frozen.variables,
+      policy: frozen.policy,
+      members: frozen.members,
+    });
   }
 
   /**

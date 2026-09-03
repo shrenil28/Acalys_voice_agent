@@ -9,7 +9,9 @@ import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
  * This computes the transitive closure so all of it can be frozen together, in one transaction,
  * from one coherent view of the control plane.
  *
- * Pure traversal: it decides WHICH Squads to freeze and never reads or writes anything itself.
+ * The traversal itself decides WHICH Squads to freeze and never reads or writes anything: the
+ * caller supplies the loader, so the same walk is used by the pure unit tests and by admission
+ * against a real transaction. One traversal implementation, not two that can drift.
  */
 
 /**
@@ -84,11 +86,11 @@ export type SquadClosureResult = {
  * what they resolve to is decided by a routing server mid-call and is unknowable here; that is
  * recorded as the remaining gap rather than guessed at.
  */
-export function computeSquadClosure(
+export async function computeSquadClosure(
   admittedSquadId: string,
-  load: (squadId: string) => SquadClosureNode | undefined,
+  load: (squadId: string) => Promise<SquadClosureNode | undefined> | SquadClosureNode | undefined,
   budget: SquadUniverseBudget = DEFAULT_SQUAD_UNIVERSE_BUDGET,
-): SquadClosureResult {
+): Promise<SquadClosureResult> {
   const ordered: string[] = [];
   const seen = new Set<string>();
   const queue: string[] = [admittedSquadId];
@@ -102,7 +104,7 @@ export function computeSquadClosure(
     seen.add(squadId);
     ordered.push(squadId);
 
-    const node = load(squadId);
+    const node = await load(squadId);
     // A Squad that will not load is still NAMED. Pruning the branch would quietly turn "we froze
     // everything the Call can reach" into "we froze everything we happened to find"; admission
     // needs to see it to fail deterministically.

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import { and, eq } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
-import { callRuntimeResolutions, squadMembers } from "../../src/common/db/schema.js";
+import { callRuntimeResolutions, callRuntimeSquadGraphs, squadMembers } from "../../src/common/db/schema.js";
 import { RuntimeSquadResolutionService } from "../../src/modules/runtime/runtime-squad-resolution.service.js";
 import { RuntimeGraphDirectory } from "../../src/modules/runtime/runtime-graph-directory.js";
 import { createIntegrationApp, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
@@ -411,6 +411,66 @@ describe.sequential("runtime squad resolution", () => {
   });
 
   describe("destinations that reach outside the admitted Squad", () => {
+
+    /**
+     * A source Squad that can genuinely reach the target, and a Call admitted against it.
+     *
+     * Round C.4 made runtime Squad entry read the Call's FROZEN universe, so entering a Squad now
+     * requires two things these tests previously did without: a Call, and a stored `squad`-kind
+     * destination for admission's closure to have walked.
+     *
+     * The second is the important one. These tests used to synthesise a `squad` target that the
+     * source Squad's composition did not contain -- a route production cannot produce for a saved
+     * Squad, since a saved-Squad destination only exists by being stored. Giving the source a real
+     * destination is what makes the fixture describe something admission would actually freeze,
+     * rather than weakening the runtime invariant to keep a synthetic route working.
+     */
+    async function admittedCallReaching(
+      label: string,
+      targetSquadId: string,
+      policy?: Record<string, unknown>,
+    ) {
+      const created = await createSquad({
+        name: `${label} Source`,
+        entryMemberName: "greeter",
+        members: [
+          {
+            assistantId: greeterId,
+            memberName: "greeter",
+            handoffTools: [{
+              name: "handoff_to_squad",
+              destinations: [{ kind: "squad", toSquadId: targetSquadId }],
+            }],
+          },
+          { assistantId: specialistId, memberName: "specialist" },
+        ],
+      });
+      expect(created.statusCode).toBe(201);
+      const sourceSquadId = json<any>(created).id as string;
+
+      const call = await inject({
+        method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+        payload: { transport: { type: "web" }, squadId: sourceSquadId },
+      });
+      expect(call.statusCode).toBe(201);
+      const callId = json<any>(call).id as string;
+
+      // Non-vacuity: admission must genuinely have frozen BOTH Squads, or every assertion below
+      // would be testing the error path rather than the frozen path.
+      const frozen = await db.db.select().from(callRuntimeSquadGraphs)
+        .where(eq(callRuntimeSquadGraphs.callId, callId));
+      expect(frozen.map((row) => row.squadId).sort())
+        .toEqual([sourceSquadId, targetSquadId].sort());
+
+      const frozenGraph = await resolver.resolveFrozenSquad(orgId, callId, sourceSquadId);
+      const graph = policy ? { ...frozenGraph, policy } : frozenGraph;
+      const directory = new RuntimeGraphDirectory(
+        graph, orgId, resolver, undefined,
+        { callId, messages: () => [] },
+      );
+      return { directory, callId, sourceSquadId };
+    }
+
     /** A minimal inline Assistant that passes the same validation a published one did. */
     const inlineAssistant = (name: string) => ({
       schemaVersion: 2, name, reusableTools: [], tools: [], files: [],
@@ -423,8 +483,7 @@ describe.sequential("runtime squad resolution", () => {
 
     it("enters another Squad at its own entry member when none is named", async () => {
       const targetId = await twoMemberSquad("Target Squad");
-      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Source Squad"), "web");
-      const directory = new RuntimeGraphDirectory(graph, orgId, resolver);
+      const { directory } = await admittedCallReaching("Target", targetId);
 
       const resolved = await directory.resolveTarget({
         kind: "squad", squadId: targetId, entryMemberName: null,
@@ -436,8 +495,7 @@ describe.sequential("runtime squad resolution", () => {
 
     it("enters another Squad at a named member", async () => {
       const targetId = await twoMemberSquad("Named Entry Squad");
-      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Named Source"), "web");
-      const directory = new RuntimeGraphDirectory(graph, orgId, resolver);
+      const { directory } = await admittedCallReaching("Named", targetId);
 
       expect(await directory.resolveTarget({
         kind: "squad", squadId: targetId, entryMemberName: "specialist",
@@ -447,8 +505,7 @@ describe.sequential("runtime squad resolution", () => {
 
     it("routes from the entered Squad afterwards, not the one it left", async () => {
       const targetId = await twoMemberSquad("Onward Squad");
-      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Onward Source"), "web");
-      const directory = new RuntimeGraphDirectory(graph, orgId, resolver);
+      const { directory } = await admittedCallReaching("Onward", targetId);
 
       await directory.resolveTarget({
         kind: "squad", squadId: targetId, entryMemberName: null,
@@ -461,8 +518,7 @@ describe.sequential("runtime squad resolution", () => {
     it("keeps the admitted Squad's policy after entering another one", async () => {
       // Otherwise a Squad entered mid-call could raise a ceiling the operator set on the call.
       const targetId = await twoMemberSquad("Policy Target");
-      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Policy Source"), "web");
-      const directory = new RuntimeGraphDirectory(graph, orgId, resolver);
+      const { directory } = await admittedCallReaching("Policy", targetId);
       const before = directory.policy();
 
       await directory.resolveTarget({
@@ -472,16 +528,28 @@ describe.sequential("runtime squad resolution", () => {
       expect(directory.policy()).toEqual(before);
     });
 
-    it("treats a Squad that will not resolve as a failed handoff", async () => {
-      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Dangling Source"), "web");
-      const directory = new RuntimeGraphDirectory(graph, orgId, resolver);
+    it("refuses a Squad absent from the Call's frozen universe, rather than reading it live", async () => {
+      /**
+       * The contract CHANGED in Round C.4, and this test changed with it deliberately.
+       *
+       * It previously asserted `null` -- an ordinary failed handoff -- because the runtime
+       * resolved Squads from live storage and a missing one simply did not load. Now every Squad
+       * a Call may enter is frozen at admission, so a Squad with no frozen node is not a
+       * routing miss: it is a Call whose configuration universe does not describe where it is
+       * being sent. Answering `null` would make that indistinguishable from a destination that
+       * legitimately declined, and answering from live storage is the behaviour this round
+       * removed outright.
+       *
+       * Note this test was previously passing for the wrong reason as well: with the directory
+       * built without a Call identity, EVERY squad target returned null, resolvable or not.
+       */
+      const targetId = await twoMemberSquad("Dangling Target");
+      const { directory } = await admittedCallReaching("Dangling", targetId);
 
-      // Reaching outside the admitted graph means reaching something nobody validated at
-      // admission. The assistant should be able to say so and carry on.
-      expect(await directory.resolveTarget({
-        kind: "squad", squadId: "sqd_does_not_exist", entryMemberName: null,
+      await expect(directory.resolveTarget({
+        kind: "squad", squadId: "sqd_never_frozen_for_this_call", entryMemberName: null,
         squadOverrides: {}, assistantOverrides: {},
-      })).toBeNull();
+      })).rejects.toMatchObject({ code: "CALL_FROZEN_SQUAD_MISSING" });
     });
 
     it("runs an inline Squad written on the destination", async () => {
@@ -527,13 +595,7 @@ describe.sequential("runtime squad resolution", () => {
      */
     it("stops descending once the admitted Squad's nesting limit is reached", async () => {
       const targetId = await twoMemberSquad("Nesting Target");
-      const sourceId = await twoMemberSquad("Nesting Source");
-      const graph = await resolver.resolveSavedSquad(orgId, sourceId, "web");
-      const directory = new RuntimeGraphDirectory(
-        { ...graph, policy: { maxSquadNestingDepth: 2 } },
-        orgId,
-        resolver,
-      );
+      const { directory } = await admittedCallReaching("Nesting", targetId, { maxSquadNestingDepth: 2 });
 
       const enter = () => directory.resolveTarget({
         kind: "squad", squadId: targetId, entryMemberName: null,
@@ -566,17 +628,14 @@ describe.sequential("runtime squad resolution", () => {
     it("does not spend depth on a Squad that never resolved", async () => {
       // A refused entry must not count against the caller's remaining budget.
       const targetId = await twoMemberSquad("Budget Target");
-      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Budget Source"), "web");
-      const directory = new RuntimeGraphDirectory(
-        { ...graph, policy: { maxSquadNestingDepth: 1 } },
-        orgId,
-        resolver,
-      );
+      const { directory } = await admittedCallReaching("Budget", targetId, { maxSquadNestingDepth: 1 });
 
-      expect(await directory.resolveTarget({
-        kind: "squad", squadId: "sqd_does_not_exist", entryMemberName: null,
+      // A Squad outside the frozen universe now RAISES rather than returning null (C.4), so the
+      // refusal is caught here -- what this test is about is that it costs no depth either way.
+      await expect(directory.resolveTarget({
+        kind: "squad", squadId: "sqd_never_frozen_for_this_call", entryMemberName: null,
         squadOverrides: {}, assistantOverrides: {},
-      })).toBeNull();
+      })).rejects.toMatchObject({ code: "CALL_FROZEN_SQUAD_MISSING" });
 
       // The one legitimate entry is still available.
       expect(await directory.resolveTarget({
@@ -587,11 +646,8 @@ describe.sequential("runtime squad resolution", () => {
 
     it("falls back to a bound rather than none when the policy is unusable", async () => {
       const targetId = await twoMemberSquad("Unbounded Target");
-      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Unbounded Source"), "web");
-      const directory = new RuntimeGraphDirectory(
-        { ...graph, policy: { maxSquadNestingDepth: "no limit please" } },
-        orgId,
-        resolver,
+      const { directory } = await admittedCallReaching(
+        "Unbounded", targetId, { maxSquadNestingDepth: "no limit please" },
       );
 
       for (let entered = 0; entered < 5; entered += 1) {

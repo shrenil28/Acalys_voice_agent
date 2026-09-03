@@ -7,7 +7,7 @@ import {
 import { callExecutionIdempotencyKey } from "../../src/modules/calls/call-dispatch-identity.js";
 
 function serviceForPureBoundaryTests() {
-  return new CallDispatcherService({} as never, {} as never, {} as never);
+  return new CallDispatcherService({} as never, {} as never, {} as never, {} as never);
 }
 
 describe("Phase 1B.2.1 dispatcher admission pure boundary", () => {

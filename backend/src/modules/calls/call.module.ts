@@ -10,6 +10,7 @@ import { CallDispatchOrchestratorService } from "./call-dispatch-orchestrator.se
 import { CallDispatcherService } from "./call-dispatcher.service.js";
 import { CALL_TRANSPORT_PROVIDER, type CallTransportProvider } from "./call-transport-provider.js";
 import { CallQueryService } from "./call-query.service.js";
+import { CallSquadUniverseService } from "./call-squad-universe.service.js";
 import { CallService } from "./call.service.js";
 import { RuntimeModule } from "../runtime/runtime.module.js";
 import { env } from "../../config/env.js";
@@ -26,6 +27,7 @@ import { LiveKitWebCallTransportProvider } from "../runtime/livekit-web-call-tra
   ],
   providers: [
     CallService,
+    CallSquadUniverseService,
     CallQueryService,
     CallDispatcherService,
     CallFilterOptionHydrationService,

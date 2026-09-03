@@ -3,7 +3,8 @@ import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import { and, eq, sql } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
 import {
-  assistantVersions, callArtifactMessages, callHandoffBoundaries, callRuntimeResolutions, squadMembers, squads,
+  assistantVersions, callArtifactContextSnapshots, callArtifactMessages, callHandoffBoundaries,
+  callRuntimeResolutions, squadMembers, squads,
 } from "../../src/common/db/schema.js";
 import type { TransportDispatchInput } from "../../src/modules/calls/call-transport-provider.js";
 import { RuntimeExecutionService } from "../../src/modules/runtime/runtime-execution.service.js";
@@ -881,68 +882,58 @@ describe.sequential("Call artifact history resolution", () => {
   describe.sequential("degraded structure fails closed", () => {
     it("refuses rather than falling back to the entry member when the destination is unknown", async () => {
       /**
-       * A REAL Squad-to-Squad handoff, not a hand-edited boundary.
+       * CORRUPTED structural truth, deliberately -- not a supported product path.
        *
-       * `call_runtime_resolutions` freezes only the ORIGINALLY admitted graph, so a member
-       * reached inside a Squad entered mid-conversation has no frozen artifact policy recorded
-       * anywhere. The completed boundary names it correctly; the admitted graph simply does not
-       * contain it. (The first draft of this test tried to fabricate the state by updating
-       * `to_member_name`, which the `call_handoff_boundaries_immutable_chk` trigger correctly
-       * rejects -- the invariant is stronger than the shortcut.)
+       * Two earlier drafts of this test got the fixture wrong in instructive ways. The first used
+       * a saved Squad-to-Squad handoff, which Round C.4 closed: every statically reachable Squad
+       * is now frozen, so its members ARE resolvable and the Call correctly no longer fails
+       * closed. The second used a TRANSIENT Squad, whose members are genuinely unresolvable
+       * today -- but that is a real freezing gap tracked as C.4D, and using it here would have
+       * quietly institutionalised a missing feature as expected degradation.
        *
-       * Falling back to the entry member here would answer with the greeter's `true` for a Call
+       * What this invariant is actually about is a structural record that names a final member
+       * the Call's admitted configuration cannot describe. That is corruption, so the fixture
+       * creates corruption: a completed boundary inserted directly, naming a member no frozen
+       * node contains, which the runtime has no path to produce -- it only writes a boundary for
+       * a transfer it actually performed, to a member it actually resolved.
+       *
+       * Falling back to the entry member here would answer with the greeter's value for a Call
        * whose final member demonstrably was not the greeter.
        */
-      const specialistId = await publishedAssistant("Cross specialist", { fullMessageHistoryEnabled: false });
-      const otherSquad = await inject({
-        method: "POST", url: "/dashboard/v1/squads", headers: { cookie: primary.cookie },
-        payload: {
-          name: "Cross destination squad",
-          entryMemberName: "specialist",
-          members: [{ assistantId: specialistId, memberName: "specialist" }],
-        },
-      });
-      expect(otherSquad.statusCode).toBe(201);
-
-      const greeterId = await publishedAssistant("Cross greeter", { fullMessageHistoryEnabled: true });
-      const originSquad = await inject({
-        method: "POST", url: "/dashboard/v1/squads", headers: { cookie: primary.cookie },
-        payload: {
-          name: "Cross origin squad",
-          entryMemberName: "greeter",
-          members: [{
-            assistantId: greeterId, memberName: "greeter",
-            handoffTools: [{
-              name: "handoff_to_payments",
-              destinations: [{ kind: "squad", toSquadId: json<any>(otherSquad).id }],
-              contextEngineeringPlan: {
-                historyMode: "last-n", lastMessageCount: 1,
-                includePreviousSystemPrompt: false, variableMode: "all",
-              },
-              messages: [
-                { type: "request-start", variants: [{ contentMode: "custom", content: FAREWELL }] },
-                { type: "request-complete", role: "system", variants: [{ contentMode: "custom", content: ARRIVAL }] },
-              ],
-            }],
-          }],
-        },
-      });
-      expect(originSquad.statusCode).toBe(201);
-
+      const squad = await historySquad("corrupt-destination", { greeter: true, payments: false });
       const live = await runTransfer({
-        squadId: json<any>(originSquad).id as string,
-        workerId: "worker-cross-squad",
-        replies: [toPayments("Passing you across."), settled],
+        squadId: squad.squadId, workerId: "worker-corrupt-destination", replies: [settled],
       });
-      const boundaries = await db.db.select().from(callHandoffBoundaries)
-        .where(eq(callHandoffBoundaries.callId, live.callId));
-      // Non-vacuity: the cross-Squad transfer genuinely happened, and landed on a member the
-      // admitted resolution does not describe.
-      expect(boundaries.map((row) => row.state)).toEqual(["completed"]);
-      expect(boundaries[0]!.toMemberName).toBe("specialist");
-      const [frozen] = await db.db.select().from(callRuntimeResolutions)
-        .where(eq(callRuntimeResolutions.callId, live.callId));
-      expect(frozen!.squadMembers.map((member) => member.memberName)).toEqual(["greeter"]);
+      // No real handoff happened, so the boundary below is the ONLY structural claim on record.
+      expect(await db.db.select().from(callHandoffBoundaries)
+        .where(eq(callHandoffBoundaries.callId, live.callId))).toHaveLength(0);
+
+      const rows = await messagesOf(live.callId);
+      const boundaryId = `hb_corrupt_${live.callId}`;
+      await db.db.insert(callHandoffBoundaries).values({
+        id: boundaryId,
+        orgId: primary.orgId,
+        callId: live.callId,
+        state: "completed",
+        handoffNumber: 1,
+        fromMemberName: "greeter",
+        toMemberName: "a-member-this-Call-never-admitted",
+        contextPlanType: "last-n",
+        contextPlanSafeParameters: {},
+        outgoingGenerationLastCommitOrdinal: rows.length,
+        boundaryExecutionAttempt: live.claim.attempt,
+      });
+      // Paired in the same shape a real transfer writes, so the failure below is specifically
+      // "this member cannot be resolved" and not the integrity check firing first.
+      await db.db.insert(callArtifactContextSnapshots).values({
+        id: `cs_corrupt_${live.callId}`,
+        orgId: primary.orgId,
+        callId: live.callId,
+        handoffBoundaryId: boundaryId,
+        handoffGeneration: 1,
+      });
+      expect(await selector.checkIntegrity({ orgId: primary.orgId, callId: live.callId }))
+        .toEqual({ valid: true });
 
       await expect(resolution.resolveHistorySelection({ orgId: primary.orgId, callId: live.callId }))
         .rejects.toBeInstanceOf(FinalActiveMemberUnresolvedError);

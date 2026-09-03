@@ -17,6 +17,7 @@ import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js"
 import { constantTimeEqual, randomToken, sha256Hex } from "../../common/security/hashing.js";
 import { newId } from "../../common/security/ids.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
+import { CallSquadUniverseService } from "./call-squad-universe.service.js";
 import { CallService } from "./call.service.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import type { OrganizationScopedEventType } from "../../common/events/event-catalog.js";
@@ -119,6 +120,7 @@ export class CallDispatcherService {
     private readonly database: Database,
     private readonly assistantRuntime: AssistantRuntimeResolver,
     private readonly callService: CallService,
+    private readonly squadUniverse: CallSquadUniverseService,
   ) {}
 
   async claimNext(
@@ -835,6 +837,13 @@ export class CallDispatcherService {
           [resolution] = await tx.insert(callRuntimeResolutions)
             .values(this.callService.runtimeResolutionValues(call.id, runtime, admissionAuthorityNow, squadGraph))
             .returning();
+          // Round C.4: the whole reachable Squad universe, frozen atomically with the resolution.
+          if (squadGraph) {
+            await this.squadUniverse.freezeTx(tx, {
+              orgId, callId: call.id, admittedSquadId: squadGraph.squadId,
+              loadSquad: (squadId) => this.callService.resolveSquadGraphTx(tx, orgId, squadId, "outbound"),
+            });
+          }
           this.injectClaimFault(faultAt, "after_runtime_resolution");
 
           await this.callService.transitionTx(tx, orgId, call.id, "queued", {
@@ -879,6 +888,12 @@ export class CallDispatcherService {
             },
           ];
           [resolution] = await tx.insert(callRuntimeResolutions).values(values).returning();
+          if (squadGraph) {
+            await this.squadUniverse.freezeTx(tx, {
+              orgId, callId: call.id, admittedSquadId: squadGraph.squadId,
+              loadSquad: (squadId) => this.callService.resolveSquadGraphTx(tx, orgId, squadId, "outbound"),
+            });
+          }
           this.injectClaimFault(faultAt, "after_runtime_resolution");
         } catch (error) {
           if (error instanceof DispatchClaimFaultInjectedError) throw error;

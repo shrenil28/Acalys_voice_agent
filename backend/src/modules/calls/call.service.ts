@@ -18,6 +18,7 @@ import {
 } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import type { Principal } from "../../common/http/request-context.js";
+import { CallSquadUniverseService } from "./call-squad-universe.service.js";
 import { newId } from "../../common/security/ids.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
 import type { AssistantRuntimeConfiguration } from "../assistants/assistant-runtime.types.js";
@@ -54,6 +55,7 @@ export class CallService {
   constructor(
     private readonly database: Database,
     private readonly assistantRuntime: AssistantRuntimeResolver,
+    private readonly squadUniverse: CallSquadUniverseService,
   ) {}
 
   async create(
@@ -153,6 +155,23 @@ export class CallService {
           await tx.insert(callRuntimeResolutions).values(
             plans.map(({ callId }) => this.runtimeResolutionValues(callId, runtime!, now, squadGraph)),
           );
+          /**
+           * Round C.4: freeze the whole reachable Squad universe, not only the admitted Squad.
+           *
+           * Inside this same transaction, so a Call has either its entire static universe or
+           * none of it -- there is no state in which some Squads are frozen and the rest would
+           * fall back to live control-plane storage.
+           */
+          if (squadGraph) {
+            for (const { callId } of plans) {
+              await this.squadUniverse.freezeTx(tx, {
+                orgId,
+                callId,
+                admittedSquadId: squadGraph.squadId,
+                loadSquad: (squadId) => this.resolveSquadGraphTx(tx, orgId, squadId, isWeb ? "web" : "outbound"),
+              });
+            }
+          }
         }
         await tx.insert(callDispatchJobs).values(plans.map(({ callId }) => ({
           id: newId("callDispatchJob"),
@@ -362,6 +381,8 @@ export class CallService {
     entryAssistantIdOverride?: string,
   ): Promise<{
     squadId: string;
+    /** The coherence token, re-verified before a frozen universe is committed. */
+    revision: number;
     entryMemberName: string;
     overrides: Record<string, unknown>;
     variables: Array<{ name: string; value: string }>;
@@ -377,6 +398,7 @@ export class CallService {
   }> {
     const [squad] = await tx.select({
       entryAssistantId: squads.entryAssistantId,
+      revision: squads.revision,
       overrides: squads.overrides,
       variables: squads.variables,
       policy: squads.handoffPolicy,
@@ -503,6 +525,7 @@ export class CallService {
     }
     return {
       squadId,
+      revision: squad.revision,
       entryMemberName,
       overrides: squad.overrides ?? {},
       variables: squad.variables ?? [],
