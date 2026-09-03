@@ -26,7 +26,7 @@ import {
 } from "../../common/http/request-context.js";
 import { PermissionGuard } from "../../common/security/permission.guard.js";
 import { DashboardOriginGuard } from "../../common/security/dashboard-origin.guard.js";
-import { parseWith } from "../../common/validation/zod.js";
+import { parseWith, patchPartial } from "../../common/validation/zod.js";
 import { ApiKeyAuthGuard } from "../api-keys/api-key-auth.guard.js";
 import { SessionAuthGuard } from "../auth/session-auth.guard.js";
 import {
@@ -60,8 +60,15 @@ const MoveSchema = z.object({
   beforeAssistantId: z.string().trim().min(1).max(100).nullable().default(null),
 }).strict();
 
+/**
+ * A PATCH section body: only the fields the caller actually sent, and at least one of them.
+ *
+ * Built on `patchPartial` rather than `.partial()` because a defaulted field survives
+ * `.partial()` and would be injected into the patch, overwriting the stored value with the
+ * schema default on every unrelated update. See `common/validation/zod.ts`.
+ */
 function nonEmptyPartial<T extends z.ZodRawShape>(schema: z.ZodObject<T>) {
-  return schema.partial().refine((value) => Object.keys(value).length > 0, { message: "At least one field must be provided." });
+  return patchPartial(schema).refine((value) => Object.keys(value).length > 0, { message: "At least one field must be provided." });
 }
 
 function assertApiKeyAssistantAccess(principal: Principal, assistantId: string): void {

@@ -24,7 +24,6 @@ import {
   HistoryDegradedError,
 } from "../../src/modules/runtime/context-history/artifact-history-selector.service.js";
 import {
-  FullMessageHistoryPolicyUnresolvedError,
   resolveFullMessageHistoryEffective,
 } from "../../src/modules/runtime/context-history/full-message-history-policy.js";
 import {
@@ -2074,12 +2073,13 @@ describe.sequential("Call artifact context history", () => {
       });
     });
 
-    it("refuses to answer which mode a Squad Call should use", () => {
-      // 4D.2 is blocked on Vapi precedence. The seam must be unusable rather than usably
-      // wrong: a stub returning false is indistinguishable from a researched answer.
-      expect(() => resolveFullMessageHistoryEffective({
-        entryMemberValue: true, visitedMemberValues: [true, false], squadOverrideValue: undefined,
-      })).toThrow(FullMessageHistoryPolicyUnresolvedError);
+    it("maps a resolved history policy onto one of these two selectors and nothing else", () => {
+      // Round 4D.2 closed the seam this test used to assert was deliberately unusable. Which
+      // member's value reaches it, and what happens when no member can be identified, belong
+      // to `call-artifact-history-resolution.e2e.spec.ts`; what is pinned HERE is only that
+      // the two modes map onto the two selectors this file proves.
+      expect(resolveFullMessageHistoryEffective(true)).toBe("full");
+      expect(resolveFullMessageHistoryEffective(false)).toBe("final");
     });
   });
 

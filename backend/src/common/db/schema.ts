@@ -256,6 +256,7 @@ export type AdvancedConfigStored = {
   transcriptPlan: TranscriptPlanStored;
   loggingEnabled: boolean;
   privacyMode: boolean;
+  fullMessageHistoryEnabled: boolean;
 };
 
 export const tools = pgTable(

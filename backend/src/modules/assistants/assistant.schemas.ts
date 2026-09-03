@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { isPublicHttpsUrl } from "../../common/security/outbound-http.js";
 import { RuntimeServerConfigPatchSchema } from "./runtime-server.schemas.js";
+import { patchPartial } from "../../common/validation/zod.js";
 
 export const TranscriberConfigSchema = z.object({
   provider: z.enum(["deepgram", "assembly-ai", "whisper", "gladia", "speechmatics"]),
@@ -83,6 +84,18 @@ export const AdvancedConfigSchema = z.object({
    */
   loggingEnabled: z.boolean(),
   privacyMode: z.boolean(),
+  /**
+   * Whether a Squad Call's artifact/history read carries the complete cross-Assistant
+   * conversation (`true`) or only the final active member's actual context (`false`, the
+   * documented default). Round 4D.2: the resolver reads this off the FINAL active member's
+   * frozen admitted value, never any other member's, never live storage.
+   *
+   * Defaulted here rather than on the immutable version-snapshot schema: a live row missing
+   * the key (created before this field existed) is legitimately unset, and the documented
+   * default is what it must upcast to. A version snapshot's absence is upcast on read instead
+   * (`liveAdvancedFromSnapshot`), so its content hash never changes retroactively.
+   */
+  fullMessageHistoryEnabled: z.boolean().default(false),
   serverUrlSecret: z.string().max(8_192),
 }).strict();
 
@@ -101,7 +114,7 @@ export const CreateAssistantSchema = z.object({
   voice: VoiceConfigSchema.partial().optional(),
   tools: z.array(ToolConfigSchema).max(100).optional(),
   analysis: AnalysisConfigSchema.partial().optional(),
-  advanced: AdvancedConfigSchema.partial().optional(),
+  advanced: patchPartial(AdvancedConfigSchema).optional(),
   /**
    * Optional Assistant-level destination for Acalys PLATFORM webhook events. Empty string
    * clears the override and inherits the organization default.
@@ -155,7 +168,7 @@ export const PatchAssistantSchema = z.object({
   voice: VoiceConfigSchema.partial().optional(),
   tools: z.array(ToolConfigSchema).max(100).optional(),
   analysis: AnalysisConfigSchema.partial().optional(),
-  advanced: AdvancedConfigSchema.partial().optional(),
+  advanced: patchPartial(AdvancedConfigSchema).optional(),
   /**
    * Optional Assistant-level destination for Acalys PLATFORM webhook events. Empty string
    * clears the override and inherits the organization default.

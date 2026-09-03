@@ -42,6 +42,7 @@ export const DEFAULT_ADVANCED: AdvancedConfigStored = {
   transcriptPlan: { enabled: true, assistantName: "", userName: "" },
   loggingEnabled: true,
   privacyMode: false,
+  fullMessageHistoryEnabled: false,
 };
 
 export const DEFAULT_TOOL = {

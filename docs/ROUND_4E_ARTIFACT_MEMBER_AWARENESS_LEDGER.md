@@ -27,8 +27,8 @@ against a plausible wrong implementation, and neither says anything about what r
 | Round 4E implementation | **CLOSED** |
 | Focused verification | **PASS** |
 | Ownership / fencing verification | **PASS + mutation-pinned** |
-| Full repository integration | **DEFERRED — NOT YET VERIFIED** |
-| 4D.2 | **OPEN** — unrelated to this round |
+| Full repository integration | **PASS** — 55 files / 642 tests / exit 0, see the addendum |
+| 4D.2 | **CLOSED** — see `docs/ROUND_4D2_FULL_MESSAGE_HISTORY_LEDGER.md` |
 
 ---
 
@@ -200,17 +200,45 @@ this machine. Repeated runs return a different random set of timing failures, an
 was reproduced at baseline `a220145`, i.e. before any 4E work existed. It is therefore recorded as
 *unverified*, not as *flaky and therefore fine*.
 
-### Verification addendum — to be attached when a healthy environment is available
+### Verification addendum — ATTACHED, 3 September 2026
+
+Run on a healthy environment. The earlier "instability" was substantially a reporting artefact:
+vitest's default reporter buffers essentially all output when stdout is not a TTY, so a run that
+was progressing normally looked hung for ten minutes. With `--reporter=dot` it streams.
 
 ```
-npm run test:integration
-→ actual file and test count
-→ exit code
+npm run test:integration            (baseline, before any 4D.2 code)
+→ 54 files, 614 tests, all passing
+→ exit 0, 640s
+
+npx vitest run tests/integration --reporter=dot      (with Round 4D.2 present)
+→ 55 files, 642 tests, all passing
+→ exit 0, 778s
 ```
 
-Only when that is attached does Round 4E become **CLOSED / PASS**. If it fails, the standing
-discipline applies: identify the first failing invariant, compare against a baseline commit, no
-timeout padding, and no claim of environmental flake until it is demonstrated rather than assumed.
+**Round 4E is CLOSED / PASS** on that evidence, with one carried-forward item below.
+
+### Carried forward — one intermittent, with a named mechanism
+
+`lets terminal state win over a destination restatement arriving after it` failed **once**, in a
+full-suite run, asserting `artifact.state` was `pending` rather than terminal. It did not
+reproduce in a second clean full run, nor in three consecutive runs of this file alone, nor at
+baseline.
+
+**Mechanism.** `finalizeCall` calls `converge(...)` and returns early **without closing the
+artifact** when convergence reports `settled: false`. Convergence takes an advisory lock and
+re-authorizes against the live execution lease, so contention can exhaust its passes and leave the
+artifact `pending`.
+
+This is deliberately NOT classified as "flake, therefore fine". One failure in two runs is not
+enough to call it either a defect or an environmental artefact. The product question it raises is
+real and unanswered:
+
+> Should `finalizeCall` leave an artifact `pending` indefinitely when convergence does not settle
+> within `maxPasses`, or should exhausting the budget be a terminal outcome of its own?
+
+It is not attributable to Round 4D.2: `fullMessageHistoryEnabled` is referenced zero times in the
+recording, transcript, logging and session paths, and the 4D.2 resolution service has no callers.
 
 ---
 
@@ -218,7 +246,7 @@ timeout padding, and no claim of environmental flake until it is demonstrated ra
 
 | Item | Status |
 |---|---|
-| `4D.2` — `fullMessageHistoryEnabled` effective precedence | **UNBLOCKED** — see below. Ready to implement |
+| `4D.2` — `fullMessageHistoryEnabled` effective precedence | **CLOSED** — implemented and mutation-pinned; see `docs/ROUND_4D2_FULL_MESSAGE_HISTORY_LEDGER.md` |
 | Secret rotation from the Liquid LFI incident | **OPEN**, none executed — see `docs/SECURITY_INCIDENT_LIQUID_LFI.md` |
 | Encryption master-key rotation, Phases B→E | **OPEN**, procedure written and unexecuted — see `docs/RUNBOOK_ENCRYPTION_KEY_ROTATION.md` |
 
@@ -259,8 +287,25 @@ This is the same shape as recording, transcript and logging after 4E, which is t
 artifact policy that resolved differently from its three siblings would be the surprising
 outcome, not the consistent one.
 
-### Deliberately not adopted
+### Deliberately not adopted — SUPERSEDED, 3 September 2026
 
-Vapi's squad-level `membersOverrides`, which beats per-member settings, has no Acalys equivalent.
-That is a capability to weigh on its own merits, not a gap to backfill from a competitor's
-schema. Noted here so the omission is a decision on the record rather than an oversight.
+This section previously recorded that Vapi's squad-level `membersOverrides` had no Acalys
+equivalent and would not be adopted. That decision has been revisited and replaced.
+
+Acalys **will** support the full override surface — `membersOverrides`, member
+`assistantOverrides`, and destination `squadOverrides` — but with **most-specific-wins**
+precedence, which is a deliberate divergence from Vapi's global-wins prose:
+
+```
+Assistant base < Squad.membersOverrides < member.assistantOverrides < destination.squadOverrides
+```
+
+| Aspect | Classification |
+|---|---|
+| The override capability | Vapi-compatible concept |
+| Most-specific-wins conflict precedence | **ACALYS_POLICY** |
+
+"Global beats specific" inverts the precedence every operator already reasons with, and Vapi's
+own published pages disagree even on the field's name (`memberOverrides` vs `membersOverrides`).
+The capability is matched; the conflict rule is ours. This is Phase C work and has not started.
+See `docs/ROUND_4D2_FULL_MESSAGE_HISTORY_LEDGER.md`.

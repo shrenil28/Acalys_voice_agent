@@ -38,7 +38,9 @@ const AssistantVersionSnapshotBaseSchema = z.object({
    * unreadable, undiffable and unrestorable. It is accepted and ignored: the current
    * destination is read from `runtimeServer`, and the legacy value is upcast on read.
    */
-  advanced: AdvancedConfigSchema.omit({ serverUrlSecret: true, transcriptPlan: true, loggingEnabled: true })
+  advanced: AdvancedConfigSchema.omit({
+    serverUrlSecret: true, transcriptPlan: true, loggingEnabled: true, fullMessageHistoryEnabled: true,
+  })
     .extend({
       serverUrl: z.string().max(2_048).optional(),
       /**
@@ -52,6 +54,14 @@ const AssistantVersionSnapshotBaseSchema = z.object({
       transcriptPlan: TranscriptPlanSchema.optional(),
       /** Optional and defaultless for the same integrity reason as `transcriptPlan`. */
       loggingEnabled: z.boolean().optional(),
+      /**
+       * Optional and defaultless for the same integrity reason as `transcriptPlan` and
+       * `loggingEnabled` -- a version published before Round 4D.2 carries no opinion, and
+       * upcasting it here would rewrite a historical hash. Absent is upcast to `false` on read
+       * (`liveAdvancedFromSnapshot`), which is also the documented per-Assistant default: those
+       * Calls could not have run any other way, since the field did not exist yet.
+       */
+      fullMessageHistoryEnabled: z.boolean().optional(),
     }),
   /**
    * The Runtime Server configuration frozen at publish, plus the credential IDENTITY that
@@ -139,10 +149,14 @@ export function liveAdvancedFromSnapshot(
 ): AssistantVersionSnapshot["advanced"] & {
   transcriptPlan: { enabled: boolean; assistantName: string; userName: string };
   loggingEnabled: boolean;
+  fullMessageHistoryEnabled: boolean;
 } {
   return {
     ...advanced,
     transcriptPlan: advanced.transcriptPlan ?? { enabled: true, assistantName: "", userName: "" },
     loggingEnabled: advanced.loggingEnabled ?? true,
+    // Upcast to the documented default, never to `true`: unlike transcript/logging, a Call run
+    // before this field existed genuinely ran in final-context mode -- there was no other mode.
+    fullMessageHistoryEnabled: advanced.fullMessageHistoryEnabled ?? false,
   };
 }

@@ -22,6 +22,7 @@ import { TranscriptCaptureService } from "./transcript/transcript-capture.servic
 import { LogCaptureService } from "./logging/log-capture.service.js";
 import { ArtifactHistorySelectorService } from "./context-history/artifact-history-selector.service.js";
 import { ContextSnapshotService } from "./context-history/context-snapshot.service.js";
+import { CallArtifactHistoryResolutionService } from "./context-history/call-artifact-history-resolution.service.js";
 
 @Module({
   imports: [SquadModule, AssistantModule, DurableJobModule],
@@ -60,6 +61,7 @@ import { ContextSnapshotService } from "./context-history/context-snapshot.servi
     LogCaptureService,
     ArtifactHistorySelectorService,
     ContextSnapshotService,
+    CallArtifactHistoryResolutionService,
     WebRuntimeAdmissionService,
     RuntimeProvisioningService,
     RuntimeExecutionService,
@@ -84,6 +86,7 @@ import { ContextSnapshotService } from "./context-history/context-snapshot.servi
     LogCaptureService,
     ArtifactHistorySelectorService,
     ContextSnapshotService,
+    CallArtifactHistoryResolutionService,
     WebRuntimeAdmissionService,
     RuntimeProvisioningService,
     RuntimeExecutionService,
