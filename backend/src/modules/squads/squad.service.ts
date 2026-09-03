@@ -13,6 +13,7 @@ import {
   squadMembers,
   squads,
 } from "../../common/db/schema.js";
+import { canonicalJson } from "../../common/security/canonical-json.js";
 import { Errors } from "../../common/errors/api-error.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import { newId } from "../../common/security/ids.js";
@@ -425,13 +426,22 @@ export class SquadService {
         handoffPolicy: input.handoffPolicy ?? current.handoffPolicy,
       };
 
-      // A no-op must not burn a revision: an editor that saves an unchanged form
-      // would otherwise invalidate every other open editor's ETag for nothing.
-      const unchanged =
-        next.name === current.name &&
-        next.entryAssistantId === current.entryAssistantId &&
-        JSON.stringify(next.overrides) === JSON.stringify(current.overrides) &&
-        JSON.stringify(next.variables) === JSON.stringify(current.variables);
+      /**
+       * A no-op must not burn a revision: an editor that saves an unchanged form would otherwise
+       * invalidate every other open editor's ETag for nothing.
+       *
+       * Compared over EVERY key of `next` rather than a hand-listed subset. The hand-listed
+       * version omitted `handoffPolicy`, so a PATCH that changed only the handoff policy matched
+       * on all four listed fields, took this early return, and was silently DISCARDED -- HTTP
+       * 200, no change, no revision bump. A field added to `next` later would have been the next
+       * one to go missing.
+       *
+       * `canonicalJson` rather than `JSON.stringify`: it sorts keys recursively, so a stored
+       * object and an equal one built in a different key order compare as unchanged instead of
+       * burning a revision for nothing.
+       */
+      const unchanged = Object.entries(next).every(([key, value]) =>
+        canonicalJson(value) === canonicalJson((current as unknown as Record<string, unknown>)[key]));
       if (unchanged) return;
 
       await tx
