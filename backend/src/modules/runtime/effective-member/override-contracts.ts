@@ -11,57 +11,95 @@ import type { RuntimeVariableSource, RuntimeVariableTrust } from "../runtime-var
  */
 
 /**
- * Which layer a value came from.
+ * Two TIERS, and the tier is what decides a conflict.
  *
- * Ordered by Acalys precedence, LOWEST first. The order is the precedence -- there is no second
- * place where it is written down, and no rank number to drift out of sync with it.
+ * ```
+ * base  <  member tier  <  squad-global tier          <-- global wins
+ * ```
+ *
+ * This matches Vapi's published contract: `members[n].assistantOverrides` is applied first, and
+ * `membersOverrides` is then applied globally on top, so the squad-wide layer wins on overlap.
+ * It is also what Acalys already ships and tests for `variableValues`, so it is parity and
+ * continuity at once rather than a trade between them.
+ *
+ * It is deliberately NOT "most specific wins". An earlier draft of this resolver used that rule
+ * (`553e20d`) and it was wrong twice over: it broke the public contract, and the security
+ * argument offered for it conflated PRECEDENCE with TRUST. Those are independent. Which of two
+ * operator-authored layers wins a key says nothing about what either value is worth; provenance
+ * and `RuntimeVariableBag` carry the security property, and they carry it identically whichever
+ * layer wins. See `docs/SQUAD_PARITY_LEDGER.md`.
+ */
+export const OVERRIDE_TIERS = ["base", "member", "squadGlobal"] as const;
+export type OverrideTier = (typeof OVERRIDE_TIERS)[number];
+
+/**
+ * The individual layers, in APPLICATION order, lowest first.
+ *
+ * Two of these are "more local" siblings within a tier rather than a tier of their own. A
+ * destination override does not outrank the tier it belongs to -- it refines it:
+ *
+ * ```
+ *   member tier        memberOverrides          members[n].assistantOverrides
+ *                      destinationAssistant     a destination's assistantOverrides
+ *
+ *   squadGlobal tier   squadMembersOverrides    the Squad's saved membersOverrides
+ *                      destinationSquad         a destination's squadOverrides
+ * ```
+ *
+ * Vapi states that a Squad destination's `squadOverrides` maps onto the destination Squad's
+ * squad-level `membersOverrides`, which is exactly why it belongs in the global tier and not
+ * above it.
  */
 export const OVERRIDE_LAYERS = [
-  /** The admitted Assistant version snapshot. Always present. */
   "base",
-  /** `Squad.membersOverrides` -- squad-wide DEFAULTS in Acalys, applied beneath member overrides. */
-  "squadDefaults",
-  /** `members[n].assistantOverrides` -- this member's own customisation. */
-  "member",
-  /** A handoff destination's `squadOverrides`, where one applied to this visit. */
-  "destination",
+  "memberOverrides",
+  "destinationAssistant",
+  "squadMembersOverrides",
+  "destinationSquad",
 ] as const;
 
 export type OverrideLayer = (typeof OVERRIDE_LAYERS)[number];
 
-/**
- * ACALYS PRECEDENCE: most specific wins.
- *
- * ```
- * base  <  squadDefaults  <  member  <  destination
- * ```
- *
- * This is a deliberate DIVERGENCE from Vapi, recorded rather than accidental. Vapi's published
- * prose describes `membersOverrides` as a global override applied AFTER member overrides, i.e.
- * global-wins. Acalys does not adopt that: "global beats specific" inverts the precedence every
- * operator already reasons with (CSS, environment, Kubernetes, Terraform), and Vapi's own pages
- * disagree even on the field's name (`memberOverrides` on /squads, `membersOverrides` on
- * /squads/handoff). The CAPABILITY is matched; the conflict rule is ours.
- *
- * | Aspect                              | Classification |
- * |-------------------------------------|----------------|
- * | Squad-wide / per-member / per-destination overrides exist | Vapi-compatible concept |
- * | Most-specific-wins conflict precedence | **ACALYS_POLICY** |
- */
+/** The single home of the precedence rule. The resolver walks this array and nothing else. */
 export const OVERRIDE_PRECEDENCE: readonly OverrideLayer[] = OVERRIDE_LAYERS;
+
+export const LAYER_TIER: Readonly<Record<OverrideLayer, OverrideTier>> = {
+  base: "base",
+  memberOverrides: "member",
+  destinationAssistant: "member",
+  squadMembersOverrides: "squadGlobal",
+  destinationSquad: "squadGlobal",
+};
 
 /** An override layer as it is stored: schemaless JSON, never trusted to have a shape. */
 export type OverrideDocument = Record<string, unknown>;
 
+/**
+ * How this member was reached, because the destination SURFACE differs by destination kind.
+ *
+ * Modelled as a discriminated union rather than a bag of optional documents, so a caller cannot
+ * express "an Assistant destination that also carries squadOverrides". Vapi treats these as
+ * different surfaces: an Assistant destination carries `assistantOverrides`, a Squad destination
+ * carries `squadOverrides`. A universal four-link chain would quietly invent a combination the
+ * contract does not define.
+ */
+export type MemberArrival =
+  /** An ordinary member of the Squad the Call is already in. No destination layer applies. */
+  | { readonly kind: "squad-member" }
+  /** Reached through a destination naming an Assistant. Refines the MEMBER tier. */
+  | { readonly kind: "assistant-destination"; readonly assistantOverrides?: OverrideDocument | null }
+  /** Reached by entering a Squad. Refines the SQUAD-GLOBAL tier. */
+  | { readonly kind: "squad-destination"; readonly squadOverrides?: OverrideDocument | null };
+
 export type ResolveEffectiveMemberInput = {
-  /** The frozen admitted Assistant version. */
+  /** The frozen admitted Assistant version for the member being resolved. */
   readonly base: AssistantVersionSnapshot;
-  /** `Squad.membersOverrides`. */
-  readonly squadDefaults?: OverrideDocument | null;
-  /** `members[n].assistantOverrides`. */
+  /** `members[n].assistantOverrides` for this member, within whichever Squad owns it. */
   readonly memberOverrides?: OverrideDocument | null;
-  /** The destination's `squadOverrides` for the visit that reached this member, if any. */
-  readonly destinationOverrides?: OverrideDocument | null;
+  /** The owning Squad's saved `membersOverrides`. For an entered Squad, that Squad's own. */
+  readonly squadMembersOverrides?: OverrideDocument | null;
+  /** How the member was reached. Defaults to an ordinary squad member. */
+  readonly arrival?: MemberArrival;
 };
 
 /**
@@ -81,7 +119,7 @@ export type MergeSemantic =
   | "append"
   /** Kept as ordered layers with provenance, never flattened. See `variableValues`. */
   | "layered"
-  /** Recognised, deliberately NOT applied by this resolver. Carried out as `deferred`. */
+  /** Recognised, deliberately NOT applied by this resolver. Carried out as a rejection. */
   | "deferred";
 
 /**
@@ -93,13 +131,9 @@ export type MergeSemantic =
  * where values were stored, carried through frozen resolution, and read by nothing.
  */
 export type OverrideRejectionReason =
-  /** Not a field Acalys models. Unknown to the schema, so applying it would invent behaviour. */
   | "unknown_field"
-  /** Modelled, but this resolver does not own it yet. The reason names where it lands. */
   | "deferred_to_later_phase"
-  /** The stated value does not match the field's shape, so applying it would corrupt the config. */
   | "invalid_shape"
-  /** A secret-bearing field. Never resolved in a pure, loggable value. See `secrets` below. */
   | "secret_bearing";
 
 export type OverrideRejection = {
@@ -110,10 +144,10 @@ export type OverrideRejection = {
   readonly detail: string;
 };
 
-/** Which layer won a field, for observability that never carries the value itself. */
+/** Which layers contributed to a field, for observability that never carries the value itself. */
 export type FieldProvenance = {
   readonly field: string;
-  /** Lowest-to-highest layers that contributed. `base` alone means nothing overrode it. */
+  /** Lowest-to-highest. `base` alone means nothing overrode it. */
   readonly contributors: readonly OverrideLayer[];
 };
 
@@ -125,9 +159,9 @@ export type FieldProvenance = {
  * in order, so the resolver's job is to preserve the ORDER and the PROVENANCE and to leave the
  * enforcement where it already lives.
  *
- * `trust` here is a property of WHERE the value came from, never of which layer won. A
- * destination override does not become more trustworthy by sitting at the top of the precedence
- * list; it is operator-authored configuration exactly as the squad-wide layer is.
+ * `trust` is a property of WHERE a value came from, never of which layer won. The squad-global
+ * tier does not become more trustworthy by winning, and the member tier does not become less so
+ * by losing; both are operator-authored configuration.
  */
 export type EffectiveVariableLayer = {
   readonly layer: OverrideLayer;
@@ -143,6 +177,6 @@ export type EffectiveMemberConfig = {
   readonly variableLayers: readonly EffectiveVariableLayer[];
   /** Which layers contributed to which fields. Field names only; never values. */
   readonly provenance: readonly FieldProvenance[];
-  /** Stated keys that were not applied, and why. Never silently empty. */
+  /** Stated keys that were not applied, and why. */
   readonly rejected: readonly OverrideRejection[];
 };

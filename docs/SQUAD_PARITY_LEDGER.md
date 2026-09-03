@@ -558,7 +558,60 @@ A second, smaller one: `withDestinationOverrides()` appends destination `squadOv
 destination `assistantOverrides`, so the destination's assistant layer wins within a destination —
 also pinned (`tier: "destination-assistant"`).
 
-**Status: OPEN DECISION, not yet acted on.** Migrating the variable consumer in C.6 will reverse
-a currently-tested, currently-shipping behaviour for any Call whose Squad sets `variableValues` at
-both scopes. It is recorded here rather than flipped quietly, because "the resolver says so" is
-not sufficient justification for changing what existing Calls already do.
+**Status: RESOLVED — the resolver was corrected, not the runtime.**
+
+The contradiction was decided in favour of the shipping behaviour and the public contract. Vapi
+applies `members[n].assistantOverrides` first and `membersOverrides` globally on top, so the
+squad-wide layer wins on overlap; Acalys already implements exactly that for `variableValues`.
+The C.1 resolver was the thing that was wrong.
+
+---
+
+## ACALYS SQUAD OVERRIDE POLICY — locked
+
+```
+Public behaviour   VAPI-COMPATIBLE
+
+Precedence         Assistant base
+                   -> member.assistantOverrides            (member tier)
+                   -> effective Squad-global override      (squad-global tier)
+                      (membersOverrides / applicable squadOverrides)
+                   -> the GLOBAL TIER WINS
+
+Trust              independent provenance model
+                   -> precedence never upgrades trust
+
+Runtime            resolve once from frozen admitted state, no live storage reads
+
+Architecture       one canonical resolver -> all consumers
+```
+
+Destination overrides are modelled by destination KIND rather than as a universal chain, because
+Vapi treats them as different surfaces:
+
+| Arrival | Layer it refines | Tier |
+|---|---|---|
+| ordinary Squad member | — | — |
+| Assistant destination `assistantOverrides` | member layer | **member** |
+| Squad destination `squadOverrides` | squad-wide layer | **squadGlobal** |
+
+A Squad destination's `squadOverrides` maps onto the destination Squad's `membersOverrides`, so it
+refines the global tier rather than sitting above it. An Assistant destination refines the member
+tier and therefore still loses to the global tier — a universal "most local wins" chain would get
+that backwards and break parity.
+
+### `553e20d` superseded
+
+| | |
+|---|---|
+| What it shipped | C.1 initial resolver with **ACALYS_POLICY most-specific-wins** |
+| Superseded by | `<this commit>`, during the C.2/C.3 audit |
+| 1 | Vapi's public contract explicitly specifies global-wins |
+| 2 | the existing Acalys variable runtime already implements global-wins, and tests it |
+| 3 | keeping most-specific-wins would have broken parity AND shipping behaviour, requiring a migration |
+| 4 | the security argument for it conflated PRECEDENCE with TRUST; provenance carries the security property either way |
+
+Reason 4 is the one worth remembering. Which of two operator-authored layers wins a key says
+nothing about what either value is worth. Trust is enforced by provenance in `RuntimeVariableBag`
+and is unaffected by the precedence choice, so precedence should be decided by the public
+contract — which it now is.

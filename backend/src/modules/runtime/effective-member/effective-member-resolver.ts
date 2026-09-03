@@ -10,12 +10,14 @@ import {
   shallowMergeSection,
 } from "./merge-policies.js";
 import {
+  LAYER_TIER,
   OVERRIDE_PRECEDENCE,
   type EffectiveMemberConfig,
   type EffectiveVariableLayer,
   type FieldProvenance,
   type OverrideDocument,
   type OverrideLayer,
+  type MemberArrival,
   type OverrideRejection,
   type ResolveEffectiveMemberInput,
 } from "./override-contracts.js";
@@ -39,10 +41,23 @@ const AppendedToolSchema = ToolConfigSchema.omit({ id: true });
 const SECTION_FIELDS = ["transcriber", "model", "voice", "analysis", "advanced"] as const;
 
 export function resolveEffectiveSquadMember(input: ResolveEffectiveMemberInput): EffectiveMemberConfig {
+  const arrival: MemberArrival = input.arrival ?? { kind: "squad-member" };
+  /**
+   * Built by LAYER, then walked in `OVERRIDE_PRECEDENCE` order below. A destination contributes
+   * to the tier it refines -- an Assistant destination to the member tier, a Squad destination to
+   * the squad-global tier -- so the global tier still wins whichever way the member was reached.
+   */
   const layers: ReadonlyArray<{ layer: OverrideLayer; document: OverrideDocument }> = [
-    { layer: "squadDefaults" as const, document: asDocument(input.squadDefaults) },
-    { layer: "member" as const, document: asDocument(input.memberOverrides) },
-    { layer: "destination" as const, document: asDocument(input.destinationOverrides) },
+    { layer: "memberOverrides" as const, document: asDocument(input.memberOverrides) },
+    {
+      layer: "destinationAssistant" as const,
+      document: arrival.kind === "assistant-destination" ? asDocument(arrival.assistantOverrides) : {},
+    },
+    { layer: "squadMembersOverrides" as const, document: asDocument(input.squadMembersOverrides) },
+    {
+      layer: "destinationSquad" as const,
+      document: arrival.kind === "squad-destination" ? asDocument(arrival.squadOverrides) : {},
+    },
   ];
 
   const rejected: OverrideRejection[] = [];
@@ -178,7 +193,7 @@ export function resolveEffectiveSquadMember(input: ResolveEffectiveMemberInput):
          */
         variableLayers.push({
           layer,
-          source: layer === "member" ? "MEMBER_OVERRIDE" : "SQUAD_OVERRIDE",
+          source: LAYER_TIER[layer] === "member" ? "MEMBER_OVERRIDE" : "SQUAD_OVERRIDE",
           trust: "operator",
           values: { ...value },
         });

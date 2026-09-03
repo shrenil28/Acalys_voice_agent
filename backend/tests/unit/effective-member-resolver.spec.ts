@@ -3,7 +3,9 @@ import {
   resolveEffectiveSquadMember,
 } from "../../src/modules/runtime/effective-member/effective-member-resolver.js";
 import {
+  LAYER_TIER,
   OVERRIDE_PRECEDENCE,
+  OVERRIDE_TIERS,
 } from "../../src/modules/runtime/effective-member/override-contracts.js";
 import type { AssistantVersionSnapshot } from "../../src/modules/assistants/assistant-version.schemas.js";
 
@@ -12,9 +14,9 @@ import type { AssistantVersionSnapshot } from "../../src/modules/assistants/assi
  *
  * The invariant this suite protects:
  *
- *   base < squadDefaults < member < destination, MOST SPECIFIC WINS, with a named merge
- *   semantic per field and no generic deep merge anywhere. Precedence decides which VALUE wins;
- *   it never decides what a value is WORTH.
+ *   base < member tier < squad-global tier -- THE GLOBAL TIER WINS, matching Vapi's published
+ *   contract and what Acalys already ships. A named merge semantic per field, no generic deep
+ *   merge anywhere. Precedence decides which VALUE wins; it never decides what a value is WORTH.
  */
 
 function baseSnapshot(overrides: Record<string, unknown> = {}): AssistantVersionSnapshot {
@@ -48,10 +50,16 @@ const tool = (name: string) => ({
 
 describe("resolveEffectiveSquadMember", () => {
   describe("precedence", () => {
-    it("declares most-specific-wins as the single source of the precedence rule", () => {
-      // Pinned as data rather than prose: the resolver sorts by this array, so a reordering
-      // here IS a precedence change and must be a deliberate one.
-      expect([...OVERRIDE_PRECEDENCE]).toEqual(["base", "squadDefaults", "member", "destination"]);
+    it("declares the tiers and the layer order as the single source of the rule", () => {
+      // Pinned as data: the resolver walks these arrays, so reordering either IS a precedence
+      // change and has to be a deliberate one.
+      expect([...OVERRIDE_TIERS]).toEqual(["base", "member", "squadGlobal"]);
+      expect([...OVERRIDE_PRECEDENCE]).toEqual([
+        "base", "memberOverrides", "destinationAssistant", "squadMembersOverrides", "destinationSquad",
+      ]);
+      // A destination refines the tier it belongs to; it is not a tier of its own.
+      expect(LAYER_TIER.destinationAssistant).toBe("member");
+      expect(LAYER_TIER.destinationSquad).toBe("squadGlobal");
     });
 
     it("returns the base untouched when no layer states anything", () => {
@@ -63,63 +71,162 @@ describe("resolveEffectiveSquadMember", () => {
       expect(result.variableLayers).toEqual([]);
     });
 
-    it("applies squad-wide defaults over the base", () => {
+    it("applies a member override over the base", () => {
       const result = resolveEffectiveSquadMember({
-        base: baseSnapshot(),
-        squadDefaults: { voice: { voiceId: "squad-voice" } },
+        base: baseSnapshot(), memberOverrides: { voice: { voiceId: "member-voice" } },
       });
-      expect(result.snapshot.voice.voiceId).toBe("squad-voice");
+      expect(result.snapshot.voice.voiceId).toBe("member-voice");
       // Unstated keys inherit rather than vanish.
       expect(result.snapshot.voice.provider).toBe("acalys");
       expect(result.snapshot.voice.name).toBe("Elliot");
     });
 
-    it("lets a member override BEAT a squad-wide default", () => {
+    it("lets the squad-wide layer BEAT the member override", () => {
       /**
-       * The Acalys divergence, and the single most important assertion in this file.
+       * The governing assertion of this file, and a deliberate reversal of this resolver's first
+       * draft.
        *
-       * Vapi's published prose applies `membersOverrides` globally AFTER member overrides, so
-       * the squad-wide value would win here. Acalys deliberately does the opposite.
+       * Vapi applies `members[n].assistantOverrides` first and `membersOverrides` globally on
+       * top, so the squad-wide layer wins on overlap. Acalys already shipped and tested exactly
+       * this for `variableValues`; making it the rule for every field is parity and continuity
+       * at once rather than a trade between them.
        */
       const result = resolveEffectiveSquadMember({
         base: baseSnapshot(),
-        squadDefaults: { voice: { voiceId: "squad-voice" } },
         memberOverrides: { voice: { voiceId: "member-voice" } },
+        squadMembersOverrides: { voice: { voiceId: "squad-voice" } },
       });
-      expect(result.snapshot.voice.voiceId).toBe("member-voice");
+      expect(result.snapshot.voice.voiceId).toBe("squad-voice");
       expect(result.provenance).toContainEqual({
-        field: "voice", contributors: ["base", "squadDefaults", "member"],
+        field: "voice", contributors: ["base", "memberOverrides", "squadMembersOverrides"],
       });
     });
 
-    it("lets a destination override beat both", () => {
+    it("keeps a member key the squad-wide layer does not state", () => {
       const result = resolveEffectiveSquadMember({
         base: baseSnapshot(),
-        squadDefaults: { voice: { voiceId: "squad-voice" } },
-        memberOverrides: { voice: { voiceId: "member-voice" } },
-        destinationOverrides: { voice: { voiceId: "destination-voice" } },
+        memberOverrides: { voice: { voiceId: "member-voice", name: "Member" } },
+        squadMembersOverrides: { voice: { voiceId: "squad-voice" } },
       });
+      expect(result.snapshot.voice.voiceId).toBe("squad-voice");
+      // Global-wins settles CONFLICTS; it does not discard the member layer wholesale.
+      expect(result.snapshot.voice.name).toBe("Member");
+    });
+
+    it("lets a Squad destination refine the global tier, still above the member tier", () => {
+      const result = resolveEffectiveSquadMember({
+        base: baseSnapshot(),
+        memberOverrides: { voice: { voiceId: "member-voice" } },
+        squadMembersOverrides: { voice: { voiceId: "squad-voice" } },
+        arrival: { kind: "squad-destination", squadOverrides: { voice: { voiceId: "destination-voice" } } },
+      });
+      // Vapi maps a Squad destination's squadOverrides onto the destination Squad's
+      // membersOverrides, so it is a more local GLOBAL layer -- not a tier above it.
       expect(result.snapshot.voice.voiceId).toBe("destination-voice");
     });
 
-    it("keeps a lower layer's field when a higher layer does not state it", () => {
+    it("lets an Assistant destination refine the MEMBER tier, so the global tier still wins", () => {
       const result = resolveEffectiveSquadMember({
         base: baseSnapshot(),
-        squadDefaults: { voice: { voiceId: "squad-voice", name: "Squad" } },
         memberOverrides: { voice: { voiceId: "member-voice" } },
+        squadMembersOverrides: { voice: { voiceId: "squad-voice" } },
+        arrival: { kind: "assistant-destination", assistantOverrides: { voice: { voiceId: "destination-voice" } } },
       });
-      expect(result.snapshot.voice.voiceId).toBe("member-voice");
-      // Stated only by the squad layer, and it survives the member layer entirely.
-      expect(result.snapshot.voice.name).toBe("Squad");
+      // The destination refines the member tier and therefore loses to the global tier. A
+      // universal "most local wins" chain would answer "destination-voice" here and break parity.
+      expect(result.snapshot.voice.voiceId).toBe("squad-voice");
+    });
+
+    it("applies an Assistant destination over the member's own override within their shared tier", () => {
+      const result = resolveEffectiveSquadMember({
+        base: baseSnapshot(),
+        memberOverrides: { voice: { voiceId: "member-voice", name: "Member" } },
+        arrival: { kind: "assistant-destination", assistantOverrides: { voice: { voiceId: "destination-voice" } } },
+      });
+      expect(result.snapshot.voice.voiceId).toBe("destination-voice");
+      expect(result.snapshot.voice.name).toBe("Member");
+    });
+
+    it("ignores a destination surface that does not belong to how the member was reached", () => {
+      /**
+       * The union makes the wrong combination unsayable at the type level; this pins the runtime
+       * consequence. An Assistant destination has no `squadOverrides` surface in Vapi, so one
+       * arriving through that route contributes nothing rather than being applied anyway.
+       */
+      const result = resolveEffectiveSquadMember({
+        base: baseSnapshot(),
+        arrival: { kind: "assistant-destination", assistantOverrides: null },
+      });
+      expect(result.snapshot.voice.voiceId).toBe("elliot-acalys-001");
+      expect(result.provenance).toEqual([]);
+    });
+
+    it("ignores a stray assistantOverrides riding on a Squad destination", () => {
+      /**
+       * The union forbids this combination at the type level, but the DATABASE does not: every
+       * row in `squad_handoff_destinations` carries BOTH `assistant_overrides` and
+       * `squad_overrides`, so the C.6 wiring will hold both and must choose. Reading whichever
+       * happens to be populated -- rather than the one the destination KIND defines -- is the
+       * shape of that mistake, and it was invisible until this test existed: the mutation that
+       * drops the kind check produced zero failures, because nothing constructed the pair.
+       *
+       * Vapi defines these as different destination surfaces. A Squad destination's surface is
+       * `squadOverrides`; a stray `assistantOverrides` beside it is not part of the contract and
+       * must not be silently promoted into the member tier.
+       */
+      const arrival = {
+        kind: "squad-destination",
+        squadOverrides: { voice: { voiceId: "destination-squad" } },
+        assistantOverrides: { voice: { voiceId: "stray-assistant" } },
+      } as unknown as Parameters<typeof resolveEffectiveSquadMember>[0]["arrival"];
+
+      const result = resolveEffectiveSquadMember({ base: baseSnapshot(), arrival });
+      expect(result.snapshot.voice.voiceId).toBe("destination-squad");
+      expect(result.provenance.find((entry) => entry.field === "voice")?.contributors)
+        .toEqual(["base", "destinationSquad"]);
     });
 
     it("never mutates the inputs it was given", () => {
       const base = baseSnapshot();
       const frozenBaseVoice = { ...base.voice };
-      const squadDefaults = { voice: { voiceId: "squad-voice" } };
-      resolveEffectiveSquadMember({ base, squadDefaults });
+      const squadMembersOverrides = { voice: { voiceId: "squad-voice" } };
+      resolveEffectiveSquadMember({ base, squadMembersOverrides });
       expect(base.voice).toEqual(frozenBaseVoice);
-      expect(squadDefaults).toEqual({ voice: { voiceId: "squad-voice" } });
+      expect(squadMembersOverrides).toEqual({ voice: { voiceId: "squad-voice" } });
+    });
+
+    it("applies global-wins to EVERY field family, not just variables", () => {
+      /**
+       * One precedence engine. Before this round `variableValues` was global-wins in the runtime
+       * while every other field was resolved by nothing at all, so "the rule" had exactly one
+       * instance and no way to be inconsistent. Now it has many.
+       */
+      const result = resolveEffectiveSquadMember({
+        base: baseSnapshot(),
+        memberOverrides: {
+          name: "member-name",
+          model: { temperature: 0.1 },
+          voice: { voiceId: "member-voice" },
+          transcriber: { language: "en-GB" },
+          analysis: { summaryPrompt: "member summary" },
+          advanced: { recordingEnabled: false, fullMessageHistoryEnabled: false },
+        },
+        squadMembersOverrides: {
+          name: "squad-name",
+          model: { temperature: 0.9 },
+          voice: { voiceId: "squad-voice" },
+          transcriber: { language: "fr-FR" },
+          analysis: { summaryPrompt: "squad summary" },
+          advanced: { recordingEnabled: true, fullMessageHistoryEnabled: true },
+        },
+      });
+      expect(result.snapshot.name).toBe("squad-name");
+      expect(result.snapshot.model.temperature).toBe(0.9);
+      expect(result.snapshot.voice.voiceId).toBe("squad-voice");
+      expect(result.snapshot.transcriber.language).toBe("fr-FR");
+      expect(result.snapshot.analysis.summaryPrompt).toBe("squad summary");
+      expect(result.snapshot.advanced.recordingEnabled).toBe(true);
+      expect(result.snapshot.advanced.fullMessageHistoryEnabled).toBe(true);
     });
   });
 
@@ -134,7 +241,7 @@ describe("resolveEffectiveSquadMember", () => {
     it("merges each section independently of the others", () => {
       const result = resolveEffectiveSquadMember({
         base: baseSnapshot(),
-        squadDefaults: { model: { temperature: 0.1 } },
+        squadMembersOverrides: { model: { temperature: 0.1 } },
         memberOverrides: { voice: { voiceId: "member-voice" } },
       });
       expect(result.snapshot.model.temperature).toBe(0.1);
@@ -151,12 +258,13 @@ describe("resolveEffectiveSquadMember", () => {
        */
       const result = resolveEffectiveSquadMember({
         base: baseSnapshot({ tools: [tool("base_tool")] }),
-        squadDefaults: { "tools:append": [tool("squad_tool")] },
         memberOverrides: { "tools:append": [tool("member_tool")] },
-        destinationOverrides: { "tools:append": [tool("destination_tool")] },
+        squadMembersOverrides: { "tools:append": [tool("squad_tool")] },
+        arrival: { kind: "squad-destination", squadOverrides: { "tools:append": [tool("destination_tool")] } },
       });
+      // Application order, which for an append IS the resulting order.
       expect(result.snapshot.tools.map((entry) => entry.name))
-        .toEqual(["base_tool", "squad_tool", "member_tool", "destination_tool"]);
+        .toEqual(["base_tool", "member_tool", "squad_tool", "destination_tool"]);
     });
 
     it("drops only the malformed entries of an append, and says so", () => {
@@ -166,7 +274,7 @@ describe("resolveEffectiveSquadMember", () => {
       });
       expect(result.snapshot.tools.map((entry) => entry.name)).toEqual(["good_tool"]);
       expect(result.rejected).toContainEqual(expect.objectContaining({
-        field: "tools:append", reason: "invalid_shape", layer: "member",
+        field: "tools:append", reason: "invalid_shape", layer: "memberOverrides",
       }));
     });
 
@@ -201,16 +309,17 @@ describe("resolveEffectiveSquadMember", () => {
     it("keeps each layer separate and ordered rather than flattening them", () => {
       const result = resolveEffectiveSquadMember({
         base: baseSnapshot(),
-        squadDefaults: { variableValues: { accountId: "squad", tier: "gold" } },
+        squadMembersOverrides: { variableValues: { accountId: "squad", tier: "gold" } },
         memberOverrides: { variableValues: { accountId: "member" } },
       });
       // NOT merged into one object: flattening would destroy the provenance the bag enforces on.
       expect(result.variableLayers).toEqual([
-        { layer: "squadDefaults", source: "SQUAD_OVERRIDE", trust: "operator", values: { accountId: "squad", tier: "gold" } },
-        { layer: "member", source: "MEMBER_OVERRIDE", trust: "operator", values: { accountId: "member" } },
+        { layer: "memberOverrides", source: "MEMBER_OVERRIDE", trust: "operator", values: { accountId: "member" } },
+        { layer: "squadMembersOverrides", source: "SQUAD_OVERRIDE", trust: "operator", values: { accountId: "squad", tier: "gold" } },
       ]);
       // Ordered lowest-precedence first, which is what makes the later layer win at equal trust.
-      expect(result.variableLayers.map((entry) => entry.layer)).toEqual(["squadDefaults", "member"]);
+      expect(result.variableLayers.map((entry) => entry.layer))
+        .toEqual(["memberOverrides", "squadMembersOverrides"]);
     });
 
     it("gives every configuration layer the SAME trust regardless of precedence", () => {
@@ -225,9 +334,9 @@ describe("resolveEffectiveSquadMember", () => {
        */
       const result = resolveEffectiveSquadMember({
         base: baseSnapshot(),
-        squadDefaults: { variableValues: { a: 1 } },
-        memberOverrides: { variableValues: { a: 2 } },
-        destinationOverrides: { variableValues: { a: 3 } },
+        memberOverrides: { variableValues: { a: 1 } },
+        squadMembersOverrides: { variableValues: { a: 2 } },
+        arrival: { kind: "squad-destination", squadOverrides: { variableValues: { a: 3 } } },
       });
       expect(result.variableLayers.map((entry) => entry.trust)).toEqual(["operator", "operator", "operator"]);
       // And none of them is `server`, which is reserved for values the platform itself derives.
@@ -235,10 +344,10 @@ describe("resolveEffectiveSquadMember", () => {
     });
 
     it("copies variable values rather than aliasing the caller's object", () => {
-      const squadDefaults = { variableValues: { accountId: "squad" } };
-      const result = resolveEffectiveSquadMember({ base: baseSnapshot(), squadDefaults });
+      const squadMembersOverrides = { variableValues: { accountId: "squad" } };
+      const result = resolveEffectiveSquadMember({ base: baseSnapshot(), squadMembersOverrides });
       (result.variableLayers[0]!.values as Record<string, unknown>).accountId = "mutated";
-      expect(squadDefaults.variableValues.accountId).toBe("squad");
+      expect(squadMembersOverrides.variableValues.accountId).toBe("squad");
     });
   });
 
@@ -248,7 +357,7 @@ describe("resolveEffectiveSquadMember", () => {
         base: baseSnapshot(), memberOverrides: { notARealField: true },
       });
       expect(result.rejected).toContainEqual(expect.objectContaining({
-        layer: "member", field: "notARealField", reason: "unknown_field",
+        layer: "memberOverrides", field: "notARealField", reason: "unknown_field",
       }));
     });
 
