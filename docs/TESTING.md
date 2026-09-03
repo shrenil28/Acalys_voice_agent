@@ -65,3 +65,33 @@ npm run test:structure
 ## Clean-build rule
 
 Every checkpoint intended for handoff must be verifiable from an empty dependency directory using committed lockfiles. Existing local `node_modules`, `.next`, `dist`, coverage or TypeScript build-info files must not be packaged as evidence of correctness.
+
+---
+
+## Mutation harness policy — mandatory, project-wide
+
+Adopted 3 September 2026 after a sweep produced **false confidence**: a tangled heredoc leaked
+shell fragments that mutated a source file *before* the sweep took its backups. The backup
+preserved the mutation, the baseline was already failing 8 tests, and almost every mutation
+therefore looked like it discriminated. It was caught only because a mutation that had previously
+produced 1 failure suddenly produced 9.
+
+Every mutation sweep MUST satisfy all three, in order:
+
+```
+before each mutation   the baseline suite is GREEN
+after the mutation     the expected discriminator FAILS
+after restore          the baseline is GREEN again
+```
+
+A sweep that cannot prove its baseline is green reports nothing of value, and a sweep that does
+not re-prove it afterwards cannot claim the tree is clean. Both checks are cheap; the failure
+mode they prevent is a mutation table that looks rigorous and means nothing.
+
+Two corollaries already learned the hard way:
+
+- **A mutation must be verified to have applied.** An anchor that no longer matches produces a
+  silently unmutated run, which is indistinguishable from a passing invariant.
+- **Zero failures is a result, not a pass.** It means the mutation was wrong, unreachable, or the
+  discriminator is missing — and which one it was must be established and recorded. See Round
+  4D.2's `NOT_REACHABLE` entry and C.1's destination-surface escape.
