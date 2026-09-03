@@ -28,6 +28,7 @@ const PREFIX = {
   callBatch: "callb",
   callTransition: "calltr",
   callRuntimeResolution: "callrr",
+  callRuntimeSquadGraph: "callsg",
   callDispatchJob: "calldj",
   callDispatchAttempt: "callda",
   callConcurrencyLease: "callcl",

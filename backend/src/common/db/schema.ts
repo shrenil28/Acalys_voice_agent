@@ -980,6 +980,52 @@ export const organizationConcurrencyLimits = pgTable(
   },
 );
 
+/**
+ * The frozen Squad universe one Call may actually enter.
+ *
+ * `callRuntimeResolutions` freezes the ADMITTED Squad. This freezes every Squad reachable from it
+ * through a `squad`-kind handoff destination, so a Call that hands off into another Squad
+ * mid-conversation resolves it from admitted state rather than from live control-plane storage.
+ *
+ * Holds resolution INPUTS -- per-member base version identities and `assistantOverrides`, plus the
+ * Squad-wide `membersOverrides` -- never a pre-resolved effective member. Precedence belongs to the
+ * canonical resolver alone; freezing its output would make every future precedence correction a
+ * historical-compatibility problem.
+ */
+export const callRuntimeSquadGraphs = pgTable(
+  "call_runtime_squad_graphs",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull().references(() => calls.id, { onDelete: "cascade" }),
+    squadId: text("squad_id").notNull(),
+    /** `admitted` is the Squad the Call started in; `reachable` was found by walking destinations. */
+    origin: text("origin").$type<"admitted" | "reachable">().notNull(),
+    entryMemberName: text("entry_member_name").notNull(),
+    /** The Squad-wide override layer: `membersOverrides`. */
+    membersOverrides: jsonb("members_overrides").$type<Record<string, unknown>>().notNull().default({}),
+    variables: jsonb("variables").$type<Array<{ name: string; value: string }>>().notNull().default([]),
+    policy: jsonb("policy").$type<Record<string, unknown>>().notNull().default({}),
+    members: jsonb("members")
+      .$type<Array<{
+        memberName: string;
+        assistantId: string | null;
+        assistantVersionId: string | null;
+        handoffTools?: unknown[];
+        assistantOverrides?: Record<string, unknown>;
+        transientAssistant?: Record<string, unknown> | null;
+      }>>()
+      .notNull()
+      .default([]),
+    frozenAt: timestamp("frozen_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("call_runtime_squad_graphs_call_squad_uidx").on(table.callId, table.squadId),
+    index("call_runtime_squad_graphs_org_call_idx").on(table.orgId, table.callId),
+  ],
+);
+
 export const callRuntimeResolutions = pgTable(
   "call_runtime_resolutions",
   {
