@@ -25,6 +25,7 @@ import {
   type RuntimeRecordingProvider,
 } from "./recording-provider.js";
 import {
+  canTransitionArtifact,
   canTransitionSegment,
   isRecordingSegmentOpen,
   type CallArtifactState,
@@ -687,6 +688,72 @@ export class RecordingCoordinatorService {
         stopAttempts: current.stopAttempts + 1,
         updatedAt: now,
       }).where(eq(callRecordingSegments.id, segment.id));
+    });
+  }
+
+  /**
+   * Record that no durable actor remains able to converge this artifact.
+   *
+   * `pending` and `recording` are claims about the FUTURE: they say something is still expected
+   * to make progress. Once reconciliation has dead-lettered, that is no longer true, and an
+   * artifact left non-terminal is lying to every reader -- an operator, a billing job, an export
+   * -- about whether it is worth waiting for.
+   *
+   * Deliberately NOT `finalized`: no usable recording is being claimed to exist, and an artifact
+   * that legitimately reached a terminal state already is left exactly as it is. This only
+   * converts "still working on it" into "gave up, and here is why".
+   *
+   * Any still-open segment is moved to `abandoned` in the SAME transaction, which is both what
+   * the state means -- its outcome is unknown, as opposed to `failed` which asserts it did not
+   * work -- and what migration 0040 requires: its deferred trigger forbids a terminal artifact
+   * above an unresolved segment, for `failed` exactly as for `finalized`. (Learned from the
+   * database, which refused an earlier version of this method that left segments open.) Nothing
+   * here contacts the provider: the recorder's real state is precisely what is unknown.
+   */
+  async abandonArtifact(
+    authority: RecordingAuthority,
+    input: { orgId: string; callId: string; failureCode: string; failureMessage: string },
+  ): Promise<{ state: CallArtifactState; changed: boolean; abandonedSegments: number }> {
+    return this.database.db.transaction(async (tx) => {
+      await lockTextKeys(tx, [callRecordingConvergenceKey(input.orgId, input.callId)]);
+      const now = await databaseAuthorityNow(tx);
+      await this.authorize(tx, authority, input, now);
+      const artifact = await this.lockArtifact(tx, input.orgId, input.callId);
+
+      // Already terminal: a later abandonment must not overwrite the real outcome, or a
+      // successful finalization racing a dead-letter would be rewritten as a failure.
+      if (artifact.state === "finalized" || artifact.state === "failed") {
+        return { state: artifact.state as CallArtifactState, changed: false, abandonedSegments: 0 };
+      }
+      if (!canTransitionArtifact(artifact.state as CallArtifactState, "failed")) {
+        return { state: artifact.state as CallArtifactState, changed: false, abandonedSegments: 0 };
+      }
+
+      const segments = await this.readSegments(tx, artifact);
+      let abandonedSegments = 0;
+      for (const segment of segments) {
+        if (!isRecordingSegmentOpen(segment.state as RecordingSegmentState)) continue;
+        // `planned` has no `abandoned` edge -- nothing was ever started, so `cancelled` is the
+        // truthful terminal state for it.
+        const next: RecordingSegmentState =
+          canTransitionSegment(segment.state as RecordingSegmentState, "abandoned") ? "abandoned" : "cancelled";
+        if (!canTransitionSegment(segment.state as RecordingSegmentState, next)) continue;
+        await this.transition(tx, segment, next, authority, now, {
+          endedAt: now,
+          failureCode: input.failureCode,
+          failureMessage: input.failureMessage,
+        });
+        abandonedSegments += 1;
+      }
+
+      await tx.update(callArtifacts).set({
+        state: "failed",
+        finalizedAt: now,
+        failureCode: input.failureCode,
+        failureMessage: input.failureMessage,
+        updatedAt: now,
+      }).where(eq(callArtifacts.id, artifact.id));
+      return { state: "failed", changed: true, abandonedSegments };
     });
   }
 

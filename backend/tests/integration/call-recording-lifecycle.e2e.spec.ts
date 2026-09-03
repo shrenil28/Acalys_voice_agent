@@ -660,10 +660,109 @@ describe.sequential("durable Call recording lifecycle", () => {
     expect(job!.state).toBe("dead_letter");
     expect(job!.attempts).toBe(job!.maxAttempts);
     expect(job!.lastErrorCode).toBe("recording_not_converged");
-    // The segment is still open and honestly unresolved -- never falsely finalized.
+    /**
+     * The segment reaches `abandoned`, not `stopping`.
+     *
+     * It used to be left open here, which read as "still unresolved" -- but nothing was ever
+     * going to resolve it once the job dead-lettered. `abandoned` is the honest terminal state:
+     * its outcome is genuinely unknown, as distinct from `failed` (it did not work) and
+     * `finalized` (it did). Migration 0040 also requires it: no terminal artifact may sit above
+     * an unresolved segment.
+     */
     const stranded = await segmentsOf(call.id);
-    expect(stranded[0]!.state).toBe("stopping");
-    expect(await artifactOf(call.id)).not.toMatchObject({ state: "finalized" });
+    expect(stranded[0]!.state).toBe("abandoned");
+    expect(stranded[0]!.failureCode).toBe("recording_reconciliation_exhausted");
+
+    /**
+     * The artifact must be TERMINAL now, and terminal-as-failed rather than finalized.
+     *
+     * `arm()` runs once per Call and a dead-lettered job is never re-claimed, so at this point
+     * no durable actor remains that could ever converge this artifact. Leaving it `pending`
+     * would make it immortally pending -- an assertion that something is still coming, which is
+     * false, and which every later reader (operator, export, billing) would believe.
+     *
+     * Not `finalized`: no usable recording exists and none is being claimed. The open segment
+     * above is left exactly as it is, as the evidence of what was unresolved.
+     */
+    const abandoned = await artifactOf(call.id);
+    expect(abandoned).toMatchObject({
+      state: "failed",
+      failureCode: "recording_reconciliation_exhausted",
+    });
+    expect(abandoned!.finalizedAt).not.toBeNull();
+  });
+
+  it("does not abandon an artifact whose Call a live worker still owns", async () => {
+    /**
+     * The other exhaustion path, and the boundary of this fix.
+     *
+     * The re-arm budget dead-letters IMMEDIATELY (`retryable: false`), so the safety net is gone
+     * after a single run. But it is exhausted precisely BECAUSE a live worker kept holding the
+     * Call -- and a live worker IS a durable actor. `pending` is still telling the truth here,
+     * so the reconciler's fence refuses the abandonment and the artifact is left alone.
+     *
+     * Getting this backwards would be the worse defect: declaring a Call's recording failed
+     * while the worker that owns it is still recording.
+     */
+    const assistantId = await publishedAssistant("Recording rearm budget", true);
+    const { call, claim, authority } = await liveCall(assistantId, "worker-rearm");
+    const provider = new DeterministicRecordingProvider();
+    const storage = new DeterministicRecordingStorage();
+    const recording = coordinator(provider, storage);
+    const reconciliation = new RecordingReconciliationService(db, jobs, recording);
+
+    await establish(recording, claim);
+    await recording.converge(authority, { orgId, callId: call.id });
+    expect(await artifactOf(call.id)).toMatchObject({ state: "recording" });
+
+    // Enqueued already at the budget, so the very next claim exhausts it.
+    const { jobId } = await jobs.enqueue(orgId, "call.recording.reconcile", { callId: call.id, rearm: 480 }, {
+      availableAt: new Date(Date.now() - 1_000),
+      maxAttempts: 5,
+    });
+    const exhausted = await reconciliation.runOnce("reconciler-rearm");
+    expect(exhausted).toMatchObject({ kind: "exhausted" });
+
+    const [job] = await db.db.select().from(durableJobs).where(eq(durableJobs.id, jobId));
+    expect(job!.state).toBe("dead_letter");
+    expect(job!.lastErrorCode).toBe("recording_reconcile_rearm_budget_exhausted");
+
+    // Untouched: the live worker is still an actor, so the artifact must not be written off.
+    expect(await artifactOf(call.id)).toMatchObject({ state: "recording", failureCode: null });
+    expect((await segmentsOf(call.id))[0]!.state).toBe("active");
+  });
+
+  it("leaves the artifact alone while a retry is still scheduled", async () => {
+    /**
+     * The inverse, and the one that keeps the fix honest: a `retry_wait` job still HAS a durable
+     * actor behind it. Marking the artifact failed here would be the worse error -- declaring
+     * defeat while the retry that would have succeeded is still scheduled.
+     */
+    const assistantId = await publishedAssistant("Recording retry wait", true);
+    const { call, claim, authority, session } = await liveCall(assistantId, "worker-retrywait");
+    const provider = new DeterministicRecordingProvider();
+    const storage = new DeterministicRecordingStorage();
+    const recording = coordinator(provider, storage);
+    const reconciliation = new RecordingReconciliationService(db, jobs, recording);
+
+    await establish(recording, claim);
+    await recording.converge(authority, { orgId, callId: call.id });
+    await executions.finish(
+      { sessionId: session.id, attempt: claim.attempt, workerId: "worker-retrywait", jobId: "job-worker-retrywait", leaseToken: claim.leaseToken },
+      { reason: "participant_left" },
+    );
+
+    const { jobId } = await reconciliation.arm(orgId, call.id, { delayMs: 0 });
+    provider.failDescribe = new Error("recorder unreachable");
+    provider.failStopBeforeEffect = new Error("recorder unreachable");
+    await reconciliation.runOnce("reconciler-retrywait");
+
+    const [job] = await db.db.select().from(durableJobs).where(eq(durableJobs.id, jobId));
+    // Non-vacuity: this really is the retryable branch, not an early dead-letter.
+    expect(job!.state).toBe("retry_wait");
+    expect(job!.attempts).toBeLessThan(job!.maxAttempts);
+    // So the artifact stays non-terminal, because something IS still coming for it.
+    expect(await artifactOf(call.id)).not.toMatchObject({ state: "failed" });
   });
 
   it("derives the artifact identity so a restarted worker finds it instead of duplicating it", async () => {

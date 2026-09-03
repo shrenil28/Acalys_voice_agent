@@ -5,6 +5,7 @@ import { Database } from "../../src/common/db/database.js";
 import {
   callArtifactLogEvents, callArtifactMessages, callArtifacts, callHandoffBoundaries, callRecordingSegments,
 } from "../../src/common/db/schema.js";
+import type { RecordingConvergenceResult } from "../../src/modules/runtime/recording/recording-coordinator.service.js";
 import { RecordingCoordinatorService } from "../../src/modules/runtime/recording/recording-coordinator.service.js";
 import { deriveEffectiveRecordingPlan } from "../../src/modules/runtime/recording/recording-plan.js";
 import { RuntimeExecutionService } from "../../src/modules/runtime/runtime-execution.service.js";
@@ -726,17 +727,44 @@ describe.sequential("Squad artifact-plan transitions", () => {
     // segment for the destination after the Call was already finalized.
     const { squadId } = await twoMemberSquad("terminal-mid", { first: true, second: true });
     let finalized = false;
+    let finalizeResult: RecordingConvergenceResult | null = null;
     const { callId, segments } = await runTwoMember(squadId, "terminal-mid", {
       beforeRecordingRestatement: async (ctx) => {
         // The Call ends while the transfer is in flight, before the destination has stated
         // what it wants recorded.
-        await ctx.recording.finalizeCall({ kind: "execution", ...ctx.authority }, {
+        const finalize = () => ctx.recording.finalizeCall({ kind: "execution", ...ctx.authority }, {
           orgId, callId: ctx.callId,
         });
+        finalizeResult = await finalize();
+        /**
+         * Convergence single-steps, and a legitimate `deferred` pass is not a failure.
+         *
+         * The outgoing member's segment can still be mid-stop at this instant, and one pass
+         * then commits an intent rather than reaching a settled state. In production the
+         * reconciler is what carries that to completion; here nothing arms one, so the pass is
+         * driven to settlement through the same production entry point.
+         *
+         * This is NOT a sleep or a timeout: each pass reads authoritative database state and
+         * acts on it, and the loop stops the moment the state says settled. Before this, the
+         * test asserted terminality after a single pass and failed intermittently under load
+         * for a reason that had nothing to do with the invariant it names.
+         */
+        for (let pass = 0; pass < 5 && !finalizeResult.settled; pass += 1) {
+          finalizeResult = await finalize();
+        }
         finalized = true;
       },
     });
-    expect(finalized).toBe(true);
+    expect(finalized, "the hook never ran, so nothing was tested").toBe(true);
+    /**
+     * The setup must be proven before the consequence is asserted.
+     *
+     * `finalized = true` only ever meant "the hook ran". Reading it as "finalization succeeded"
+     * is how a deferred convergence surfaced twenty lines later as a confusing artifact-state
+     * mismatch instead of saying what actually happened.
+     */
+    expect(finalizeResult, "finalizeCall never returned a result").not.toBeNull();
+    expect(finalizeResult!.settled, `finalization did not settle: ${finalizeResult!.detail ?? finalizeResult!.action}`).toBe(true);
     // The invariant is that terminalization is not undone: no segment is left running, and no
     // NEW segment is opened for the destination after the Call has already been finalized.
     expect(segments.every((row) => row.endedAt !== null), "a segment outlived the Call").toBe(true);

@@ -115,10 +115,14 @@ export class RecordingReconciliationService {
       if (!result.settled) {
         // Terminal Call, still unsettled: a real failure to converge. Let the durable job's own
         // retry and dead-letter path bound it, so the evidence lands somewhere inspectable.
-        await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+        const outcome = await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
           code: "recording_not_converged",
           message: result.detail ?? "Recording did not converge for an ended Call.",
           retryable: true,
+        });
+        await this.abandonIfDeadLettered(outcome.state, authority, claim.orgId, callId, {
+          code: "recording_reconciliation_exhausted",
+          message: "Recording reconciliation exhausted its retry budget without converging.",
         });
         return { kind: "failed", callId, code: "recording_not_converged" };
       }
@@ -136,10 +140,14 @@ export class RecordingReconciliationService {
         // its job, not a failure.
         return this.rearm(claim, callId, rearm, "live_worker");
       }
-      await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+      const outcome = await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
         code: error instanceof ApiError ? error.code : "recording_reconcile_failed",
         message: error instanceof Error ? error.message : "Recording reconciliation failed.",
         retryable: true,
+      });
+      await this.abandonIfDeadLettered(outcome.state, authority, claim.orgId, callId, {
+        code: "recording_reconciliation_exhausted",
+        message: "Recording reconciliation exhausted its retry budget after repeated failures.",
       });
       return {
         kind: "failed",
@@ -163,11 +171,21 @@ export class RecordingReconciliationService {
     reason: "live_worker" | "unsettled",
   ): Promise<RecordingReconcileOutcome> {
     if (rearm >= MAX_REARMS) {
-      await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+      const outcome = await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
         code: "recording_reconcile_rearm_budget_exhausted",
         message: "Recording reconciliation re-armed too many times without reaching a terminal Call.",
         retryable: false,
       });
+      await this.abandonIfDeadLettered(
+        outcome.state,
+        { kind: "reconciler", workerId: "rearm-budget", jobId: claim.jobId },
+        claim.orgId,
+        callId,
+        {
+          code: "recording_reconciliation_rearm_budget_exhausted",
+          message: "Recording reconciliation re-armed to its budget without the Call reaching a terminal state.",
+        },
+      );
       return { kind: "exhausted", callId };
     }
     await this.jobs.reportSuccess(claim.orgId, claim.jobId, claim.leaseToken, { outcome: `rearmed:${reason}` });
@@ -176,6 +194,53 @@ export class RecordingReconciliationService {
       maxAttempts: 5,
     });
     return { kind: "rearmed", callId, reason };
+  }
+
+  /**
+   * When the safety net is gone, say so in the artifact.
+   *
+   * `pending` and `recording` are claims about the FUTURE -- they assert that some durable actor
+   * is still expected to make progress. `arm()` runs exactly once per Call, and a dead-lettered
+   * job is never re-claimed, so once this job dead-letters that assertion is false and nothing
+   * will ever revisit the artifact again. Leaving it non-terminal makes it immortally `pending`,
+   * which misleads every later reader about whether it is worth waiting for.
+   *
+   * Only on `dead_letter`. A `retry_wait` job still has a durable actor behind it, and marking
+   * the artifact failed there would be the far worse error: declaring defeat while the retry
+   * that would have succeeded is still scheduled.
+   *
+   * Best-effort on purpose. This runs after the job has already been failed durably, and the
+   * durable job row is the primary evidence; throwing here would lose the reconciliation outcome
+   * the caller is about to return, to report a secondary bookkeeping failure.
+   */
+  private async abandonIfDeadLettered(
+    jobState: "retry_wait" | "dead_letter",
+    authority: RecordingAuthority,
+    orgId: string,
+    callId: string,
+    failure: { code: string; message: string },
+  ): Promise<void> {
+    if (jobState !== "dead_letter") return;
+    try {
+      await this.coordinator.abandonArtifact(authority, {
+        orgId,
+        callId,
+        failureCode: failure.code,
+        failureMessage: failure.message,
+      });
+    } catch {
+      /**
+       * Deliberately swallowed. Two cases reach here and neither should lose the reconciliation
+       * outcome the caller is about to return:
+       *
+       *   RECORDING_EXECUTION_LEASE_LIVE -- a live worker owns the Call, so it is still a
+       *   durable actor and the artifact is right to stay non-terminal. The fence refusing is
+       *   the correct answer, not an error.
+       *
+       *   anything else -- the durable job row is already the primary, inspectable evidence;
+       *   throwing here would replace it with a secondary bookkeeping failure.
+       */
+    }
   }
 
   private async readContext(
