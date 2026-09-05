@@ -313,3 +313,102 @@ the transfer rather than proceeding without it.
 An arrival keyed deterministically by `(org_id, call_id, handoff_number)` and committed before an
 abort is *replayed*, not re-resolved, when the same handoff is retried. That is the intended
 behaviour for the dynamic case and it falls out of placing the freeze here rather than later.
+
+---
+
+# Decision — arrival identity is an operation id, not the handoff number
+
+`(org_id, call_id, handoff_number)` is rejected. The orphan collision is real and does not depend
+on retries: an arrival may commit at 972 and the Call may abort at 983 before `prepare` ever
+assigns a structural number, so the next legitimate handoff resolves a *different* destination
+while `handoffsSoFar + 1` is still the same value. Keying on it forces either reusing the orphan's
+destination or overwriting immutable history. Neither is acceptable.
+
+```
+logical handoff invocation → operation_id → arrival → boundary → handoff_number
+```
+
+Never the reverse. `handoff_number` is structural sequence; `operation_id` identifies the
+resolution attempt, which may legitimately exist before any boundary does.
+
+## Audit: does a stable logical handoff identity already exist?
+
+Three candidates examined.
+
+| Candidate | Verdict |
+|---|---|
+| `handoffKey` = `handoff:${handoffsSoFar + 1}` (925) | **No.** The same structural counter, carrying the same defect. The existing log correlation key is already weak in exactly this way |
+| `executionAttempt` | **Rejected by design.** Worker recovery must not create a different logical arrival |
+| Model tool-call id — `call.callId` (789) | **Yes, and it is the right one.** Unique per invocation within a Call, and genuinely different when the model initiates another handoff |
+
+`call.callId` is available at the call site but **is not currently threaded into
+`performHandoff(handoff, call.arguments, controller)`**. Passing it is the one prerequisite change
+Task 1 depends on.
+
+```
+operation_id = deriveArrivalOperationId(callId, sourceHandoffGeneration, toolCallId)
+```
+
+`handoffGeneration` is included so the same tool-call id could never collide across generations.
+
+## Finding: no code path currently retries a logical handoff
+
+This bounds what C.4D can honestly claim, and it was worth checking rather than assuming.
+
+- `resolveDynamic` issues **one** bounded request (`timeoutMs`, default 10s). There is no retry
+  loop in `runtime-dynamic-destination.service.ts`
+- There is no mid-call worker failover in this platform; a runtime session is 1:1 with a Call, and
+  an expired-lease takeover does not replay the conversation turn
+
+So the "routing server answers revision 7, then revision 8 on retry" scenario is **not reachable
+through the runtime today**. An ambiguous response leads to a failed handoff, and any subsequent
+attempt is a *new* model tool call — a new `operation_id` — which is the correct outcome.
+
+Therefore, stated precisely:
+
+```
+replay-not-re-resolve   IMPLEMENTED and provable at the service boundary
+                        (freeze twice with one operation_id -> one arrival, no second resolve)
+
+end-to-end ambiguous retry   NOT EXERCISABLE -- nothing retries a logical handoff
+                             The semantics are built so that adding a retry path later is safe,
+                             but this round must not claim to have proven it end to end
+```
+
+That distinction goes in the ledger. Building the semantics is right; claiming verified retry
+behaviour that no path can currently reach would be a fake capability claim.
+
+## Schema for `0048`
+
+```
+call_runtime_arrivals
+  id                            stable internal PK
+  org_id, call_id
+  operation_id                  deterministic logical-handoff identity
+  origin                        static | transient | dynamic
+  destination_kind              assistant | squad
+  frozen_inputs                 jsonb -- resolution INPUTS, never resolved output
+  payload_fingerprint           equality check for conflicting retries
+  source_member_name
+  created_by_execution_attempt  provenance ONLY, never identity
+  created_at
+
+  UNIQUE (org_id, call_id, operation_id)
+  UNIQUE (org_id, call_id, id)          -- composite FK target
+  immutable: UPDATE and DELETE rejected by trigger
+
+call_handoff_boundaries
+  arrival_id                    nullable, for 4D historical compatibility
+  FK (org_id, call_id, arrival_id) -> call_runtime_arrivals (org_id, call_id, id)
+  UNIQUE (arrival_id)           -- one arrival cannot authorize two transfers
+```
+
+Cardinality, deliberately: an arrival may have **zero** boundaries (orphan attempt evidence,
+exactly analogous to a `prepared` boundary with no `completed`), and never more than one.
+
+Identity and content equivalence stay separate: `operation_id` answers *is this the same logical
+handoff*, `payload_fingerprint` answers *is this retry claiming the same immutable fact*. Same
+operation with a conflicting payload fails closed and never updates.
+
+Service invariant for new C.4D handoffs: `arrival_id` MUST be present. 4D boundaries remain
+readable without rewriting history.
