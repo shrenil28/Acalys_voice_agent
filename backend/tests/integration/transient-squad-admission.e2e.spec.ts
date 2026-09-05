@@ -263,4 +263,91 @@ describe.sequential("transient Squad admission", () => {
     expect(node!.squadRevision).toBeNull();
     expect(node!.squadId).toBeNull();
   });
+
+  it("freezes a nested inline Squad reached from a transient member's own handoff", async () => {
+    // Before 3B.2 an inline member had no `handoffTools` at all: it could be arrived at and
+    // never left. Vapi's SquadMemberDTO carries assistantDestinations, so this was a dead end
+    // that a Vapi-valid definition would simply fall into.
+    const inner = { members: [{ memberName: "deep", assistant: inlineAssistant("Deep") }] };
+    const outer = {
+      members: [{
+        memberName: "helper", assistant: inlineAssistant("Helper"),
+        handoffTools: [{ name: "go_deeper", destinations: [{ kind: "transient-squad", squad: inner }] }],
+      }],
+    };
+    const { status, callId } = await admit("Nested", outer);
+    expect(status).toBe(201);
+
+    // BOTH definitions are frozen. Discovering only the outer one would leave the Call able to
+    // reach a node its universe does not describe.
+    const nodes = await transientNodes(callId!);
+    expect(nodes.map((row) => row.transientDigest).sort())
+      .toEqual([deriveTransientSquadId(outer), deriveTransientSquadId(inner)].sort());
+  });
+
+  it("freezes one node when two paths reach the same inline definition", async () => {
+    // A diamond. Deduplicated by digest, so the universe describes each definition once.
+    const shared = { members: [{ memberName: "shared", assistant: inlineAssistant("Shared") }] };
+    const outer = {
+      members: [
+        {
+          memberName: "left", assistant: inlineAssistant("Left"),
+          handoffTools: [{ name: "to_shared", destinations: [{ kind: "transient-squad", squad: shared }] }],
+        },
+        {
+          memberName: "right", assistant: inlineAssistant("Right"),
+          handoffTools: [{ name: "to_shared", destinations: [{ kind: "transient-squad", squad: shared }] }],
+        },
+      ],
+    };
+    const { status, callId } = await admit("Diamond", outer);
+    expect(status).toBe(201);
+
+    const nodes = await transientNodes(callId!);
+    expect(nodes.filter((row) => row.transientDigest === deriveTransientSquadId(shared))).toHaveLength(1);
+    expect(nodes).toHaveLength(2);
+  });
+
+  it("normalizes a transient member's tools into the shape a saved member uses", async () => {
+    // One handoff engine, not one per origin: after admission the runtime cannot tell an inline
+    // member's destinations from a saved member's.
+    const inner = { members: [{ memberName: "deep", assistant: inlineAssistant("Deep") }] };
+    const { callId } = await admit("Shape", {
+      members: [{
+        memberName: "helper", assistant: inlineAssistant("Helper"),
+        handoffTools: [{ name: "go_deeper", destinations: [{ kind: "transient-squad", squad: inner }] }],
+      }],
+    });
+    const nodes = await transientNodes(callId!);
+    const outerNode = nodes.find((row) => row.transientDigest !== deriveTransientSquadId(inner))!;
+    const tool = (outerNode.members as Array<any>)[0].handoffTools[0];
+    expect(tool.id).toEqual(expect.stringMatching(/^sht_/));
+    expect(tool.name).toBe("go_deeper");
+    expect(tool.destinations[0].id).toEqual(expect.stringMatching(/^shd_/));
+    expect(tool.destinations[0].kind).toBe("transient-squad");
+    // Plans and defaults are present, not left undefined for the runtime to guess at.
+    expect(tool.contextEngineeringPlan).toBeDefined();
+    expect(tool.rejectionPlan).toBeDefined();
+  });
+
+  it("derives the same identities when the same definition is admitted twice", async () => {
+    // Minted ids would make two admissions of one definition differ in a field nothing semantic
+    // depends on, and a retried admission would not be reproducible.
+    const definition = {
+      members: [{
+        memberName: "helper", assistant: inlineAssistant("Helper"),
+        handoffTools: [{ name: "noop", destinations: [] }],
+      }],
+    };
+    const first = await admit("Stable A", definition);
+    const second = await admit("Stable B", definition);
+    expect(first.status).toBe(201);
+    expect(second.status).toBe(201);
+
+    const a = (await transientNodes(first.callId!))[0]!;
+    const b = (await transientNodes(second.callId!))[0]!;
+    expect(a.transientDigest).toBe(b.transientDigest);
+    expect((a.members as Array<any>)[0].handoffTools[0].id)
+      .toBe((b.members as Array<any>)[0].handoffTools[0].id);
+  });
 });

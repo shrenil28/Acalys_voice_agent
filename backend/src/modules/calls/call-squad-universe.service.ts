@@ -21,6 +21,7 @@ type TransientFrozenGraph = {
 };
 import {
   DEFAULT_SQUAD_UNIVERSE_BUDGET,
+  SquadUniverseTooLargeError,
   computeSquadClosure,
   type SquadUniverseBudget,
 } from "./call-squad-universe.js";
@@ -178,22 +179,56 @@ export class CallSquadUniverseService {
      */
     const transientIds: string[] = [];
     if (input.resolveTransient) {
-      const declared = new Map<string, Record<string, unknown>>();
+      const budget = input.budget ?? DEFAULT_SQUAD_UNIVERSE_BUDGET;
+      const pending: Array<Record<string, unknown>> = [];
+      const seen = new Set<string>();
+
+      const discover = (tools: readonly SquadHandoffToolEntity[]) => {
+        for (const tool of tools) {
+          for (const destination of tool.destinations) {
+            if (destination.kind !== "transient-squad" || !destination.transientSquad) continue;
+            const digest = deriveTransientSquadId(destination.transientSquad);
+            if (seen.has(digest)) continue;
+            seen.add(digest);
+            pending.push(destination.transientSquad);
+          }
+        }
+      };
+
       for (const squadId of closure.squadIds) {
         const graph = captured.get(squadId);
         if (!graph) continue;
         for (const member of graph.members) {
-          for (const tool of (member.handoffTools ?? []) as SquadHandoffToolEntity[]) {
-            for (const destination of tool.destinations) {
-              if (destination.kind !== "transient-squad" || !destination.transientSquad) continue;
-              declared.set(deriveTransientSquadId(destination.transientSquad), destination.transientSquad);
-            }
-          }
+          discover((member.handoffTools ?? []) as SquadHandoffToolEntity[]);
         }
       }
+
+      /**
+       * A worklist rather than a recursive call, so ONE budget governs the whole expansion.
+       *
+       * A fresh counter per level is the classic way a depth bound stops bounding anything: each
+       * call sees a small number and the aggregate grows without limit. The saved closure and the
+       * inline definitions it reaches expand the same universe, so they are counted together.
+       */
+      const normalized = new Map<string, Awaited<ReturnType<NonNullable<typeof input.resolveTransient>>>>();
+      while (pending.length > 0) {
+        const definition = pending.shift()!;
+        const digest = deriveTransientSquadId(definition);
+        if (closure.squadIds.length + normalized.size >= budget.maxSquads) {
+          throw new SquadUniverseTooLargeError("squads", budget.maxSquads);
+        }
+        const graph = await input.resolveTransient(definition);
+        normalized.set(digest, graph);
+        // Nested inline definitions are discovered from the NORMALIZED members, so a transient
+        // member's own destinations expand the universe exactly as a saved member's do.
+        for (const member of graph.members as ReadonlyArray<{ handoffTools?: unknown[] }>) {
+          discover((member.handoffTools ?? []) as SquadHandoffToolEntity[]);
+        }
+      }
+
       // Sorted, so a retried admission freezes the same universe in the same order.
-      for (const digest of [...declared.keys()].sort()) {
-        const graph = await input.resolveTransient(declared.get(digest)!);
+      for (const digest of [...normalized.keys()].sort()) {
+        const graph = normalized.get(digest)!;
         await tx.insert(callRuntimeSquadGraphs).values({
           id: newId("callRuntimeSquadGraph"),
           orgId: input.orgId,
@@ -207,7 +242,7 @@ export class CallSquadUniverseService {
           policy: graph.policy ?? {},
           /**
            * Stored in the same shape a saved Squad freezes, so `resolveFrozenSquad` reads one
-           * kind of member and a transient node needs no special case downstream. An inline
+           * kind of member and nothing downstream needs a transient special case. An inline
            * member's configuration IS its `transientAssistant`; a member that named a saved
            * Assistant carries the exact version resolved at admission.
            */

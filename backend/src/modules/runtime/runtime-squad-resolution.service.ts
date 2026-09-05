@@ -8,6 +8,7 @@ import { Database } from "../../common/db/database.js";
 import { assistantVersions, callRuntimeSquadGraphs } from "../../common/db/schema.js";
 import { and, eq, inArray, or } from "drizzle-orm";
 import { verifyAssistantVersionSnapshot } from "../assistants/assistant-version-integrity.js";
+import { HandoffToolSchema, MAX_HANDOFF_TOOLS_PER_MEMBER } from "../squads/squad.schemas.js";
 import { createHash } from "node:crypto";
 import { canonicalJson } from "../../common/security/canonical-json.js";
 import { deriveArtifactId } from "./artifacts/derived-identity.js";
@@ -46,6 +47,14 @@ const TransientSquadSchema = z
           assistantId: z.string().trim().min(1).max(100).optional(),
           assistant: AssistantVersionSnapshotSchema.optional(),
           assistantOverrides: z.record(z.string(), z.unknown()).optional(),
+          /**
+           * A transient member's own onward handoffs.
+           *
+           * Vapi's `SquadMemberDTO` carries `assistantDestinations`, so a member defined inline
+           * can hand off like any other. Without this an inline member was a dead end: it could
+           * be arrived at and never left.
+           */
+          handoffTools: z.array(HandoffToolSchema).max(MAX_HANDOFF_TOOLS_PER_MEMBER).default([]),
         }).strict(),
       )
       .min(1)
@@ -410,6 +419,62 @@ export class RuntimeSquadResolutionService {
 }
 
 /**
+ * An inline member's tools, in the entity shape a saved member's tools already have.
+ *
+ * Deliberately NOT a second traversal model: once normalized, the runtime cannot tell an inline
+ * member's destinations from a saved one's, which is the whole point -- there is one handoff
+ * engine, not one per origin.
+ *
+ * Identities are derived rather than minted so a retried admission produces the identical frozen
+ * node. A minted id would make two admissions of the same definition differ in a field nothing
+ * semantic depends on.
+ */
+function normalizeTransientTools(
+  squadDigest: string,
+  memberName: string,
+  tools: ReadonlyArray<z.infer<typeof HandoffToolSchema>>,
+): SquadHandoffToolEntity[] {
+  return tools.map((tool) => ({
+    id: deriveArtifactId("sht", "acalys.squad.transient.tool.v1", [squadDigest, memberName, tool.name]),
+    name: tool.name,
+    parameters: tool.parameters,
+    defaultResultMessage: tool.defaultResultMessage,
+    messages: tool.messages as Record<string, unknown>[],
+    rejectionPlan: tool.rejectionPlan as Record<string, unknown>,
+    contextEngineeringPlan: tool.contextEngineeringPlan as Record<string, unknown>,
+    variableExtractionPlan: tool.variableExtractionPlan as Record<string, unknown>,
+    variableAliases: tool.variableAliases,
+    destinations: tool.destinations.map((destination, index) => ({
+      id: deriveArtifactId("shd", "acalys.squad.transient.destination.v1", [
+        squadDigest, memberName, tool.name, String(index),
+      ]),
+      kind: destination.kind,
+      toMemberName: destination.kind === "member" ? destination.toMemberName : null,
+      // An inline member names siblings by NAME only. There is no org-scoped assistant id to
+      // enforce against, because an inline Squad's members are not saved rows.
+      toAssistantId: null,
+      toSquadId: destination.kind === "squad" ? destination.toSquadId : null,
+      entryMemberName:
+        destination.kind === "squad" || destination.kind === "transient-squad"
+          ? destination.entryMemberName ?? null
+          : null,
+      server: destination.kind === "dynamic" ? destination.server : null,
+      transientSquad: destination.kind === "transient-squad" ? destination.squad : null,
+      parameters: destination.kind === "dynamic" ? destination.parameters : {},
+      assistantOverrides: destination.assistantOverrides,
+      squadOverrides:
+        destination.kind === "squad" || destination.kind === "transient-squad"
+          ? destination.squadOverrides
+          : {},
+      contextEngineeringPlan: destination.contextEngineeringPlan ?? null,
+      variableExtractionPlan: destination.variableExtractionPlan ?? null,
+      condition: destination.condition,
+      message: destination.message,
+    })),
+  }));
+}
+
+/**
  * Normalize one inline Squad definition into a frozen graph. ADMISSION ONLY.
  *
  * A free function taking a resolver callback rather than a service method, so the callers that
@@ -460,7 +525,7 @@ export async function normalizeTransientSquadForAdmission(
           assistantId: member.assistantId,
           assistantVersionId: resolved.assistantVersionId,
           snapshot: resolved.snapshot,
-          handoffTools: [],
+          handoffTools: normalizeTransientTools(squadIdentity, member.memberName, member.handoffTools),
           assistantOverrides: member.assistantOverrides ?? {},
         });
         continue;
@@ -470,7 +535,7 @@ export async function normalizeTransientSquadForAdmission(
         assistantId: null,
         assistantVersionId: null,
         snapshot: member.assistant!,
-        handoffTools: [],
+        handoffTools: normalizeTransientTools(squadIdentity, member.memberName, member.handoffTools),
         assistantOverrides: member.assistantOverrides ?? {},
       });
     }
