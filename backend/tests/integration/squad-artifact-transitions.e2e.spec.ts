@@ -841,4 +841,43 @@ describe.sequential("Squad artifact-plan transitions", () => {
     // genuinely abandoned rather than completed without a record of it.
     expect(segments.filter((row) => row.endedAt === null)).toHaveLength(1);
   });
+
+  it("keeps arrival and boundary truth when every artifact producer is silent", async () => {
+    // The property C.5+ depends on. Structural truth is not an artifact: a Call where recording,
+    // transcription and logging are all disabled still has a configuration history, and the
+    // active member must be resolvable from it with zero producer rows to read.
+    const one = await member("Silent one", { recording: false, transcript: false, logging: false });
+    const two = await member("Silent two", { recording: false, transcript: false, logging: false });
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/squads", headers: { cookie },
+      payload: {
+        name: `Silent ${Math.random().toString(36).slice(2, 7)}`,
+        entryMemberName: "one",
+        members: [
+          {
+            assistantId: one, memberName: "one",
+            handoffTools: [{ name: "to_two", destinations: [{ kind: "member", toMemberName: "two" }] }],
+          },
+          { assistantId: two, memberName: "two" },
+        ],
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const { callId } = await runTwoMember(json<any>(created).id, "silent");
+
+    // Every producer is silent...
+    expect(await segmentsOf(callId)).toHaveLength(0);
+    expect(await messagesOf(callId)).toHaveLength(0);
+    expect(await logsOf(callId)).toHaveLength(0);
+
+    // ...and the structure is complete anyway.
+    const boundaries = await boundariesOf(callId);
+    expect(boundaries).toHaveLength(1);
+    expect(boundaries[0]!.state).toBe("completed");
+    expect(boundaries[0]!.toMemberName).toBe("two");
+    const arrivals = await db.db.select().from(callRuntimeArrivals)
+      .where(eq(callRuntimeArrivals.callId, callId));
+    expect(arrivals).toHaveLength(1);
+    expect(boundaries[0]!.arrivalId).toBe(arrivals[0]!.id);
+  });
 });

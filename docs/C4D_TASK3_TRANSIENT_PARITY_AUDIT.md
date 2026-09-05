@@ -1,3 +1,6 @@
+> **Superseded for status purposes by `docs/ROUND_C4D_ARRIVAL_IDENTITY_LEDGER.md`.**
+> Every finding below is resolved there; this file is kept as the audit record, not the status.
+
 # C.4D Task 3 — transient Squad audit, both gates
 
 Performed before implementation, under the two-gate rule:
