@@ -1014,7 +1014,7 @@ export const callRuntimeSquadGraphs = pgTable(
     /** Null for a transient node, which has no saved Squad to reference. */
     squadId: text("squad_id"),
     /** `admitted` is the Squad the Call started in; `reachable` was found by walking destinations. */
-    origin: text("origin").$type<"admitted" | "reachable" | "transient">().notNull(),
+    origin: text("origin").$type<"admitted" | "reachable" | "transient" | "dynamic">().notNull(),
     /** The digest identity of an inline definition; null for saved nodes. */
     transientDigest: text("transient_digest"),
     entryMemberName: text("entry_member_name").notNull(),

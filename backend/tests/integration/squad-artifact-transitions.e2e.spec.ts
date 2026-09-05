@@ -3,7 +3,8 @@ import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import { asc, eq, sql } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
 import {
-  callArtifactLogEvents, callArtifactMessages, callArtifacts, callHandoffBoundaries, callRecordingSegments,
+  callArtifactLogEvents, callArtifactMessages, callArtifacts, callHandoffBoundaries,
+  callRecordingSegments, callRuntimeArrivals,
 } from "../../src/common/db/schema.js";
 import type { RecordingConvergenceResult } from "../../src/modules/runtime/recording/recording-coordinator.service.js";
 import { RecordingCoordinatorService } from "../../src/modules/runtime/recording/recording-coordinator.service.js";
@@ -16,6 +17,7 @@ import { RuntimeGraphDirectory } from "../../src/modules/runtime/runtime-graph-d
 import { RuntimeSession } from "../../src/modules/runtime/runtime-session.js";
 import type { RuntimeExecutionAuthority } from "../../src/modules/runtime/runtime-execution-fence.js";
 import { ContextSnapshotService } from "../../src/modules/runtime/context-history/context-snapshot.service.js";
+import { ArrivalFreezeService } from "../../src/modules/runtime/arrivals/arrival-freeze.service.js";
 import { LogCaptureService } from "../../src/modules/runtime/logging/log-capture.service.js";
 import { deriveEffectiveLoggingPlan } from "../../src/modules/runtime/logging/log-plan.js";
 import { TranscriptCaptureService } from "../../src/modules/runtime/transcript/transcript-capture.service.js";
@@ -74,6 +76,7 @@ describe.sequential("Squad artifact-plan transitions", () => {
   let squadResolver: RuntimeSquadResolutionService;
   let snapshots: ContextSnapshotService;
   let logs: LogCaptureService;
+  let arrivals: ArrivalFreezeService;
   let provisioning: RuntimeProvisioningService;
   let cookie: string;
   let orgId: string;
@@ -87,6 +90,7 @@ describe.sequential("Squad artifact-plan transitions", () => {
     squadResolver = app.get(RuntimeSquadResolutionService);
     snapshots = app.get(ContextSnapshotService);
     logs = app.get(LogCaptureService);
+    arrivals = app.get(ArrivalFreezeService);
     provisioning = new RuntimeProvisioningService(db, new FakeRoomAdapter(), app.get(RuntimeToolResolutionService));
 
     const signup = await inject({
@@ -251,6 +255,17 @@ describe.sequential("Squad artifact-plan transitions", () => {
           });
         },
       },
+      // Arrival truth, frozen before each transfer. Wired here so the structural boundary can
+      // reference the EXACT arrival that authorized it.
+      {
+        freeze: (input) => arrivals.freeze(input.authority, {
+          orgId: input.orgId, callId: input.callId,
+          sourceHandoffGeneration: input.sourceHandoffGeneration,
+          toolCallId: input.toolCallId, origin: input.origin,
+          destinationKind: input.destinationKind, sourceMemberName: input.sourceMemberName,
+          frozenInputs: input.frozenInputs,
+        }),
+      },
     );
     live = session;
     await session.start();
@@ -344,6 +359,8 @@ describe.sequential("Squad artifact-plan transitions", () => {
       sessionId: string; callId: string;
       authority: RuntimeExecutionAuthority; recording: RecordingCoordinatorService;
     }) => Promise<void>;
+    /** Makes the arrival freeze fail, to prove a transfer cannot proceed without one. */
+    failArrivalFreeze?: boolean;
     /** A tiny lease, so an expired-lease recovery becomes reachable without waiting. */
     leaseMs?: number;
     expectThrow?: boolean;
@@ -425,6 +442,20 @@ describe.sequential("Squad artifact-plan transitions", () => {
           }
           await recording.converge({ kind: "execution", ...input.authority }, {
             orgId: input.orgId, callId: input.callId, desiredCapture: input.desiredCapture,
+          });
+        },
+      },
+      // Arrival truth, frozen before each transfer. Wired here so the structural boundary can
+      // reference the EXACT arrival that authorized it.
+      {
+        freeze: (input) => {
+          if (options.failArrivalFreeze) throw new Error("arrival storage unavailable");
+          return arrivals.freeze(input.authority, {
+            orgId: input.orgId, callId: input.callId,
+            sourceHandoffGeneration: input.sourceHandoffGeneration,
+            toolCallId: input.toolCallId, origin: input.origin,
+            destinationKind: input.destinationKind, sourceMemberName: input.sourceMemberName,
+            frozenInputs: input.frozenInputs,
           });
         },
       },
@@ -770,5 +801,44 @@ describe.sequential("Squad artifact-plan transitions", () => {
     expect(segments.every((row) => row.endedAt !== null), "a segment outlived the Call").toBe(true);
     const [artifact] = await db.db.select().from(callArtifacts).where(eq(callArtifacts.callId, callId));
     expect(["finalized", "failed"], "terminal state did not win").toContain(artifact!.state);
+  });
+
+  it("points each completed boundary at the exact arrival that authorized it", async () => {
+    // What Tasks 1-4 were for. A boundary previously recorded `to_member_name` -- a NAME -- and
+    // two destinations may legitimately share one. The link is now an exact immutable identity.
+    const { squadId } = await twoMemberSquad("arrival-link", { first: true, second: true });
+    const { callId } = await runTwoMember(squadId, "arrival-link");
+
+    const boundaries = await boundariesOf(callId);
+    expect(boundaries).toHaveLength(1);
+    expect(boundaries[0]!.state).toBe("completed");
+    expect(boundaries[0]!.arrivalId).toEqual(expect.stringMatching(/^cra_/));
+
+    const arrivals = await db.db.select().from(callRuntimeArrivals)
+      .where(eq(callRuntimeArrivals.callId, callId));
+    expect(arrivals).toHaveLength(1);
+    // The exact one -- never the newest, never one found by member name or handoff number.
+    expect(boundaries[0]!.arrivalId).toBe(arrivals[0]!.id);
+    // And it describes the destination that was actually taken.
+    expect(arrivals[0]!.destinationKind).toBe("assistant");
+    expect((arrivals[0]!.frozenInputs as { toMemberName: string }).toMemberName).toBe("two");
+  });
+
+  it("does not transfer when arrival truth cannot be frozen", async () => {
+    // The round's invariant, from the failure side: no successful transfer may leave an active
+    // destination without immutable arrival truth. A freeze that cannot commit CANCELS the
+    // transfer rather than proceeding without it.
+    const { squadId } = await twoMemberSquad("arrival-fail", { first: true, second: false });
+    const { callId, segments } = await runTwoMember(squadId, "arrival-fail", {
+      failArrivalFreeze: true,
+    });
+
+    expect(await boundariesOf(callId)).toHaveLength(0);
+    const rows = await db.db.select().from(callRuntimeArrivals)
+      .where(eq(callRuntimeArrivals.callId, callId));
+    expect(rows).toHaveLength(0);
+    // Member one records; member two does not. Capture still running proves the transfer was
+    // genuinely abandoned rather than completed without a record of it.
+    expect(segments.filter((row) => row.endedAt === null)).toHaveLength(1);
   });
 });

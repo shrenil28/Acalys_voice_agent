@@ -21,6 +21,8 @@ import { deriveEffectiveLoggingPlan } from "../modules/runtime/logging/log-plan.
 import { RuntimeToolResolutionService } from "../modules/runtime/runtime-tool-resolution.service.js";
 import { PinnedHttpToolClient } from "../modules/runtime/runtime-http-tool-client.js";
 import { buildRuntimeToolSet, runtimeToolSetIssues } from "../modules/runtime/runtime-tools.js";
+import { ArrivalFreezeService } from "../modules/runtime/arrivals/arrival-freeze.service.js";
+import { DynamicUniverseFreezeService } from "../modules/runtime/arrivals/dynamic-universe-freeze.service.js";
 import { RuntimeSquadResolutionService } from "../modules/runtime/runtime-squad-resolution.service.js";
 import { RuntimeGraphDirectory } from "../modules/runtime/runtime-graph-directory.js";
 import { RuntimeDynamicDestinationService } from "../modules/runtime/runtime-dynamic-destination.service.js";
@@ -225,6 +227,17 @@ async function execute(ctx: JobContext): Promise<void> {
             // Read at ask-time, so a routing server sees what has actually been said.
             messages: () => runtime?.history() ?? [],
           },
+          /**
+           * A routed Squad joins this Call's universe once, under the same live authority that
+           * fences every other runtime mutation. A response that arrives after this worker has
+           * lost the Call is inert: the fence is at the write, not before the request.
+           */
+          (squadId) => application.get(DynamicUniverseFreezeService).admitRoutedSquad(authority, {
+            orgId: claim.admission.orgId,
+            callId: claim.admission.callId,
+            squadId,
+            source: "web",
+          }).then(() => undefined),
         )
       : undefined;
     runtime = new RuntimeSession(claim.admission, {
@@ -258,6 +271,24 @@ async function execute(ctx: JobContext): Promise<void> {
           desiredCapture: input.desiredCapture,
         });
       },
+    },
+    /**
+     * Immutable arrival truth, frozen before any transfer is allowed to happen.
+     *
+     * The same canonical authority the heartbeat, recording and structural persistence use, so a
+     * worker that has lost the Call cannot append to its configuration history.
+     */
+    {
+      freeze: (input) => application.get(ArrivalFreezeService).freeze(input.authority, {
+        orgId: input.orgId,
+        callId: input.callId,
+        sourceHandoffGeneration: input.sourceHandoffGeneration,
+        toolCallId: input.toolCallId,
+        origin: input.origin,
+        destinationKind: input.destinationKind,
+        sourceMemberName: input.sourceMemberName,
+        frozenInputs: input.frozenInputs,
+      }),
     });
     await runtime.start();
     /**

@@ -1,6 +1,7 @@
 import { ApiError } from "../../common/errors/api-error.js";
 import type { HandoffTarget } from "./runtime-handoff.js";
 import type { ResolvedHandoffTarget, SquadRuntimeDirectory } from "./runtime-squad-directory.js";
+import { isExecutionOwnershipFailure } from "./context-history/runtime-context-history-sink.js";
 import { deriveTransientSquadId } from "./runtime-squad-resolution.service.js";
 import type { RuntimeSquadGraph, RuntimeSquadResolutionService } from "./runtime-squad-resolution.service.js";
 import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
@@ -44,6 +45,16 @@ export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
     private readonly dynamic?: RuntimeDynamicDestinationService,
     /** Supplied so a routing server can decide on what was actually said. */
     private readonly context?: { callId: string; messages: () => ReadonlyArray<{ role: string; content: string }> },
+    /**
+     * Admits a dynamically named Squad into this Call's universe, once, under live execution
+     * authority. Supplied by the session because only it holds the authority; absent for a
+     * directory that cannot route dynamically.
+     *
+     * The fence lives on the far side of this seam deliberately: a routing request issued by a
+     * worker that has since lost the Call may still return, and its answer must be inert rather
+     * than merely refused later.
+     */
+    private readonly admitDynamicSquad?: (squadId: string) => Promise<void>,
   ) {
     this.current = admitted;
   }
@@ -122,7 +133,27 @@ export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
     if (outcome.outcome === "resolved") return outcome.target;
     // A Squad still enters through the Squad path, which owns the nesting bound -- a routing
     // server must not be able to sidestep it by naming a Squad directly.
-    if (outcome.outcome === "squad") return this.resolveSquad(outcome.squadId, outcome.entryMemberName);
+    if (outcome.outcome === "squad") {
+      /**
+       * Admitted to the universe BEFORE it is entered.
+       *
+       * A dynamically named Squad has no frozen node -- it was not knowable at admission -- so
+       * without this it resolves to nothing at all. Freezing first is also what makes the
+       * decision replayable: the Call owns the answer from here on, and the routing server is
+       * never consulted again about this transfer.
+       */
+      if (this.admitDynamicSquad) {
+        try {
+          await this.admitDynamicSquad(outcome.squadId);
+        } catch (error) {
+          // An ownership failure is fatal to this worker and must not be softened into a routing
+          // miss; anything else is a handoff that did not happen.
+          if (isExecutionOwnershipFailure(error)) throw error;
+          return null;
+        }
+      }
+      return this.resolveSquad(outcome.squadId, outcome.entryMemberName);
+    }
     // Declined and failed are both a handoff that did not happen. The assistant hears about it
     // and carries on; neither drops the call.
     return null;

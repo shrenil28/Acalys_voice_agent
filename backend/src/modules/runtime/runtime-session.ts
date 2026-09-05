@@ -24,6 +24,7 @@ import { deriveEffectiveTranscriptPlan, type EffectiveTranscriptPlan } from "./t
 import { deriveEffectiveLoggingPlan, type EffectiveLoggingPlan } from "./logging/log-plan.js";
 import { deriveEffectiveRecordingPlan } from "./recording/recording-plan.js";
 import type { RuntimeRecordingSink } from "./recording/runtime-recording-sink.js";
+import type { RuntimeArrivalSink } from "./arrivals/runtime-arrival-sink.js";
 import { normalizeLogErrorCode, type CallArtifactLogEventType, type CallArtifactLogOutcome } from "./logging/call-artifact-log-events.js";
 import { NOOP_CALL_ARTIFACT_LOGGER, type CallArtifactLogger } from "./logging/call-artifact-logger.js";
 import {
@@ -355,6 +356,7 @@ export class RuntimeSession {
      * two producers were already re-derived per member; this closes the odd one out.
      */
     private readonly recording?: RuntimeRecordingSink,
+    private readonly arrivals?: RuntimeArrivalSink,
   ) {
     // A session that retains anything must agree with its producers about which attempt it is.
     // Defaulting silently here would mint logical identities under attempt 1 while the sink
@@ -993,6 +995,72 @@ export class RuntimeSession {
       // a reason to drop a caller.
       return { output: "The intended assistant is unavailable.", isError: true };
     }
+    /**
+     * Immutable arrival truth, frozen BEFORE anything else moves.
+     *
+     * Placed here rather than later because `resolved` is already complete -- it carries the
+     * destination kind, the overrides and any inline definition -- and because the next step
+     * mutates the variable bag. A freeze failure after that would have changed live session
+     * state for a transfer that never happened.
+     *
+     * The invariant: no successful transfer may leave an active destination without arrival
+     * truth. So a freeze that cannot commit CANCELS the transfer; it does not proceed without
+     * it. Ownership failure is fatal and rethrown, exactly as it is for structural persistence.
+     */
+    let arrivalId: string | null = null;
+    if (this.arrivals && this.executionAuthority) {
+      try {
+        const arrival = await this.arrivals.freeze({
+          authority: this.executionAuthority,
+          orgId: this.admission.orgId,
+          callId: this.admission.callId,
+          sourceHandoffGeneration: this.handoffState.handoffsSoFar,
+          toolCallId: invocation.toolCallId,
+          origin: destination.kind === "transient-squad"
+            ? "transient"
+            : destination.kind === "dynamic" ? "dynamic" : "admitted",
+          // The DECLARED kind, from the destination -- never inferred from which fields of the
+          // resolved target happen to be populated. C.1's discrimination is the destination's
+          // own, and inferring it would reintroduce exactly what that round removed.
+          destinationKind: destination.kind === "squad" || destination.kind === "transient-squad"
+            ? "squad"
+            : "assistant",
+          sourceMemberName: fromMember,
+          /**
+           * Resolution INPUTS, never resolved output. The C.4 rule: precedence lives in the
+           * canonical resolver, so freezing an interpretation here would make every future
+           * correction a compatibility problem for Calls already admitted.
+           *
+           * Safe references only -- no decrypted material ever reaches this JSON.
+           */
+          frozenInputs: {
+            destinationId: destination.id,
+            kind: destination.kind,
+            toMemberName: destination.toMemberName,
+            toSquadId: destination.toSquadId,
+            entryMemberName: destination.entryMemberName,
+            transientSquad: destination.transientSquad,
+            assistantOverrides: destination.assistantOverrides,
+            squadOverrides: destination.squadOverrides,
+            resolvedMemberName: resolved.memberName,
+            resolvedAssistantVersionId: resolved.assistantVersionId ?? null,
+          },
+        });
+        arrivalId = arrival.id;
+      } catch (error) {
+        if (isExecutionOwnershipFailure(error)) throw error;
+        await this.logEvent("handoff.failed", `${handoffKey}:failed`, {
+          outcome: "failed",
+          errorCode: "handoff_arrival_not_frozen",
+          durationMs: Date.now() - handoffStartedAt,
+          payload: { toolName: tool.name, ...(fromMember ? { fromMember } : {}) },
+        });
+        // Reported the same way a destination that would not resolve is: a handoff that did not
+        // happen, which the assistant can talk around rather than a reason to drop a caller.
+        return { output: "The intended assistant is unavailable.", isError: true };
+      }
+    }
+
     if (controller.signal.aborted || this.state !== "running") return "aborted";
 
     // BEFORE the destination is activated, so its very first turn can already use what was
@@ -1040,6 +1108,9 @@ export class RuntimeSession {
       contextPlanType: outcome.contextPlanType,
       contextPlanSafeParameters: outcome.contextPlanSafeParameters,
       projectedMessageIds: projected.messages.map((entry) => entry.logicalMessageId),
+      // The EXACT arrival that authorized this transfer. Never inferred from the member name,
+      // the handoff number, or whichever arrival happens to be newest.
+      arrivalId,
     });
 
     await this.applyTransfer(resolved, projected);
@@ -1114,6 +1185,7 @@ export class RuntimeSession {
     contextPlanType: string;
     contextPlanSafeParameters: Record<string, unknown>;
     projectedMessageIds: readonly string[];
+    arrivalId: string | null;
   }): Promise<boolean> {
     if (!this.contextHistory || !this.executionAuthority) return false;
     try {
@@ -1131,6 +1203,7 @@ export class RuntimeSession {
         // the outgoing segment, never the selector's cutoff.
         outgoingGenerationLastCommitOrdinal: this.commitOrdinal,
         projectedMessageIds: input.projectedMessageIds,
+        arrivalId: input.arrivalId,
       });
       return boundary !== null;
     } catch (error) {

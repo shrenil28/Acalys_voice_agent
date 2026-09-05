@@ -23,6 +23,7 @@ import { LogCaptureService } from "./logging/log-capture.service.js";
 import { ArtifactHistorySelectorService } from "./context-history/artifact-history-selector.service.js";
 import { ContextSnapshotService } from "./context-history/context-snapshot.service.js";
 import { ArrivalFreezeService } from "./arrivals/arrival-freeze.service.js";
+import { DynamicUniverseFreezeService } from "./arrivals/dynamic-universe-freeze.service.js";
 import { CallArtifactHistoryResolutionService } from "./context-history/call-artifact-history-resolution.service.js";
 
 @Module({
@@ -63,6 +64,7 @@ import { CallArtifactHistoryResolutionService } from "./context-history/call-art
     ArtifactHistorySelectorService,
     ContextSnapshotService,
     ArrivalFreezeService,
+    DynamicUniverseFreezeService,
     CallArtifactHistoryResolutionService,
     WebRuntimeAdmissionService,
     RuntimeProvisioningService,
@@ -89,6 +91,7 @@ import { CallArtifactHistoryResolutionService } from "./context-history/call-art
     ArtifactHistorySelectorService,
     ContextSnapshotService,
     ArrivalFreezeService,
+    DynamicUniverseFreezeService,
     CallArtifactHistoryResolutionService,
     WebRuntimeAdmissionService,
     RuntimeProvisioningService,

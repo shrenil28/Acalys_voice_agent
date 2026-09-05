@@ -30,6 +30,8 @@ export type PrepareHandoffStructureInput = {
   outgoingGenerationLastCommitOrdinal: number | null;
   /** The literal output of projectContext(), in order, as logical message identities. */
   projectedMessageIds: readonly string[];
+  /** The exact arrival that authorized this transfer. */
+  arrivalId?: string | null;
 };
 
 export type CompleteHandoffStructureInput = {
@@ -221,6 +223,7 @@ export class ContextSnapshotService {
         toMemberName: input.toMemberName,
         contextPlanType: input.contextPlanType,
         contextPlanSafeParameters: safeParameters,
+      arrivalId: input.arrivalId ?? null,
         outgoingGenerationLastCommitOrdinal: input.outgoingGenerationLastCommitOrdinal,
         boundaryExecutionAttempt: input.executionAttempt,
       });
