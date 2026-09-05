@@ -22,6 +22,7 @@ import { TranscriptCaptureService } from "./transcript/transcript-capture.servic
 import { LogCaptureService } from "./logging/log-capture.service.js";
 import { ArtifactHistorySelectorService } from "./context-history/artifact-history-selector.service.js";
 import { ContextSnapshotService } from "./context-history/context-snapshot.service.js";
+import { ArrivalFreezeService } from "./arrivals/arrival-freeze.service.js";
 import { CallArtifactHistoryResolutionService } from "./context-history/call-artifact-history-resolution.service.js";
 
 @Module({
@@ -61,6 +62,7 @@ import { CallArtifactHistoryResolutionService } from "./context-history/call-art
     LogCaptureService,
     ArtifactHistorySelectorService,
     ContextSnapshotService,
+    ArrivalFreezeService,
     CallArtifactHistoryResolutionService,
     WebRuntimeAdmissionService,
     RuntimeProvisioningService,
@@ -86,6 +88,7 @@ import { CallArtifactHistoryResolutionService } from "./context-history/call-art
     LogCaptureService,
     ArtifactHistorySelectorService,
     ContextSnapshotService,
+    ArrivalFreezeService,
     CallArtifactHistoryResolutionService,
     WebRuntimeAdmissionService,
     RuntimeProvisioningService,

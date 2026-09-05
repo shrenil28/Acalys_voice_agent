@@ -165,6 +165,16 @@ function selectDestination(
   return tool.destinations.find((destination) => destinationKey(destination) === choice);
 }
 
+/**
+ * What the model asked for, and WHICH invocation asked. The tool-call id is runtime control
+ * metadata rather than data: it identifies the logical handoff for arrival truth, so it is
+ * carried explicitly instead of being smuggled through the arguments or the variable bag.
+ */
+export type HandoffInvocationContext = {
+  toolCallId: string;
+  arguments: string;
+};
+
 function parseHandoffArguments(argumentsJson: string): Record<string, unknown> | null {
   if (!argumentsJson.trim() || Buffer.byteLength(argumentsJson, "utf8") > 64 * 1024) return {};
   try {
@@ -782,7 +792,9 @@ export class RuntimeSession {
         // decided and applied by the session rather than executed by the tool set.
         const handoff = effective.handoffs.get(call.name);
         if (handoff) {
-          const result = await this.performHandoff(handoff, call.arguments, controller);
+          const result = await this.performHandoff(
+            handoff, { toolCallId: call.callId, arguments: call.arguments }, controller,
+          );
           if (result === "aborted") return;
           await this.commitMessage({
             role: "tool",
@@ -891,15 +903,15 @@ export class RuntimeSession {
    */
   private async performHandoff(
     tool: SquadHandoffToolEntity,
-    argumentsJson: string,
+    invocation: HandoffInvocationContext,
     controller: AbortController,
   ): Promise<{ output: string; isError?: boolean; endsCall?: boolean } | "aborted"> {
-    const destination = selectDestination(tool, argumentsJson);
+    const destination = selectDestination(tool, invocation.arguments);
     if (!destination || !this.squad) {
       return { output: "This handoff has no destination configured.", isError: true };
     }
 
-    const handoffArguments = parseHandoffArguments(argumentsJson);
+    const handoffArguments = parseHandoffArguments(invocation.arguments);
     if (!handoffArguments) return { output: "The handoff arguments were not valid JSON.", isError: true };
     // Validate exactly the schema advertised to the model. For multi-destination tools that
     // schema includes the runtime-injected routing selector even when additionalProperties is
