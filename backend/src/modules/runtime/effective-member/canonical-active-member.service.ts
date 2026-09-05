@@ -2,7 +2,9 @@ import { Injectable } from "@nestjs/common";
 import { and, desc, eq } from "drizzle-orm";
 import { Database } from "../../../common/db/database.js";
 import { ApiError } from "../../../common/errors/api-error.js";
-import { callHandoffBoundaries, callRuntimeArrivals } from "../../../common/db/schema.js";
+import {
+  callHandoffBoundaries, callRuntimeArrivals, callRuntimeResolutions,
+} from "../../../common/db/schema.js";
 import type { AssistantVersionSnapshot } from "../../assistants/assistant-version.schemas.js";
 import { RuntimeSquadResolutionService } from "../runtime-squad-resolution.service.js";
 
@@ -16,7 +18,7 @@ export type CanonicalActiveMember = {
   /** The arrival that made this member active; null while the entry member still holds the Call. */
   arrivalId: string | null;
   /** Structural provenance, for explainability -- never an input to any policy decision. */
-  source: "admitted_entry" | "completed_arrival";
+  source: "admitted_entry" | "completed_arrival" | "pre_arrival_boundary";
 };
 
 /**
@@ -48,8 +50,16 @@ export class CanonicalActiveMemberService {
     callId: string;
     /** The Call's admitted entry, used only while no handoff has completed. */
     entry: { memberName: string; snapshot: AssistantVersionSnapshot; assistantVersionId: string | null };
+    /**
+     * Resolves a member by name within the ADMITTED graph, for Calls that predate arrival truth.
+     * Never consulted when the Call owns any arrival.
+     */
+    resolveLegacyMember?: (memberName: string) => { snapshot: AssistantVersionSnapshot; assistantVersionId: string | null } | undefined;
   }): Promise<CanonicalActiveMember> {
-    const [boundary] = await this.database.db.select({ arrivalId: callHandoffBoundaries.arrivalId })
+    const [boundary] = await this.database.db.select({
+      arrivalId: callHandoffBoundaries.arrivalId,
+      toMemberName: callHandoffBoundaries.toMemberName,
+    })
       .from(callHandoffBoundaries)
       .where(and(
         eq(callHandoffBoundaries.orgId, input.orgId),
@@ -72,17 +82,47 @@ export class CanonicalActiveMemberService {
       };
     }
 
-    /**
-     * A completed transfer that names no arrival cannot be attributed, and there is no safe
-     * guess available.
-     *
-     * Filtering these out instead would silently fall back to an EARLIER member, or to the entry
-     * member -- both of which claim the Call is being served by someone it demonstrably left.
-     * Only boundaries written before C.4D can be in this state, and a Call that spans the
-     * upgrade is exactly where a quiet wrong answer would do the most damage.
-     */
     if (!boundary.arrivalId) {
-      throw new ApiError(409, "RUNTIME_ACTIVE_MEMBER_UNATTRIBUTABLE", "This Call completed a handoff that names no arrival, so its active member cannot be identified.", {});
+      /**
+       * A completed transfer that names no arrival means one of two opposite things, and the
+       * Call itself says which -- it is not inferred.
+       *
+       * Asking "does this Call own any arrivals" was the first attempt and it decays into a
+       * trap: a future bug that stops arrivals being written produces a Call with zero arrivals,
+       * indistinguishable from a historical one, and the compatibility path would quietly absorb
+       * a live regression. Compatibility must not become an escape hatch for corruption.
+       *
+       * So the Call records what it was ADMITTED under. A Call admitted under arrival semantics
+       * that reaches here has a gap in its record, and there is no safe guess: falling back would
+       * claim it is served by a member it demonstrably left.
+       */
+      const [resolution] = await this.database.db
+        .select({ version: callRuntimeResolutions.arrivalTruthVersion })
+        .from(callRuntimeResolutions)
+        .where(and(
+          eq(callRuntimeResolutions.orgId, input.orgId),
+          eq(callRuntimeResolutions.callId, input.callId),
+        )).limit(1);
+      if (resolution?.version != null) {
+        throw new ApiError(409, "RUNTIME_ACTIVE_MEMBER_UNATTRIBUTABLE", "This Call completed a handoff that names no arrival, so its active member cannot be identified.", {});
+      }
+
+      const legacy = boundary.toMemberName ? input.resolveLegacyMember?.(boundary.toMemberName) : undefined;
+      if (!legacy) {
+        return {
+          memberName: input.entry.memberName, snapshot: input.entry.snapshot,
+          assistantVersionId: input.entry.assistantVersionId,
+          squadNodeKey: null, arrivalId: null, source: "admitted_entry",
+        };
+      }
+      return {
+        memberName: boundary.toMemberName!,
+        snapshot: legacy.snapshot,
+        assistantVersionId: legacy.assistantVersionId,
+        squadNodeKey: null,
+        arrivalId: null,
+        source: "pre_arrival_boundary",
+      };
     }
 
     const [arrival] = await this.database.db.select().from(callRuntimeArrivals)

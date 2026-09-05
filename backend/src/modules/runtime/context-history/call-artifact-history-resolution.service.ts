@@ -205,10 +205,19 @@ export class CallArtifactHistoryResolutionService {
         snapshot: entryMember.snapshot,
         assistantVersionId: entryMember.assistantVersionId,
       },
+      // For Calls that predate arrival truth: the admitted graph is the only universe such a
+      // Call can have been in, because leaving it is what would have produced an arrival.
+      resolveLegacyMember: (memberName) => {
+        const found = graph.members.find((candidate) => candidate.memberName === memberName);
+        // A boundary naming a member the admitted graph does not contain is unresolvable, not a
+        // reason to fall back to the entry member: the Call demonstrably left it.
+        if (!found) throw new FinalActiveMemberUnresolvedError(memberName);
+        return { snapshot: found.snapshot, assistantVersionId: found.assistantVersionId };
+      },
     });
 
     return {
-      source: active.source === "completed_arrival" ? "squad_handoff_destination" : "squad_entry_member",
+      source: active.source === "admitted_entry" ? "squad_entry_member" : "squad_handoff_destination",
       memberName: active.memberName,
       assistantVersionId: active.assistantVersionId,
       snapshot: active.snapshot,

@@ -2,7 +2,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import { eq, sql } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
-import { callHandoffBoundaries } from "../../src/common/db/schema.js";
+import {
+  callHandoffBoundaries, callRuntimeArrivals, callRuntimeResolutions,
+} from "../../src/common/db/schema.js";
 import {
   CanonicalActiveMemberService,
 } from "../../src/modules/runtime/effective-member/canonical-active-member.service.js";
@@ -378,5 +380,112 @@ describe.sequential("canonical active member", () => {
     expect(deriveEffectiveRecordingPlan({
       assistantVersionId: transientActive.assistantVersionId, snapshot: transientActive.snapshot,
     }).recordingEnabled).toBe(false);
+  });
+
+  it("fails closed for an arrival-capable Call whose boundary names no arrival, even with zero arrivals", async () => {
+    // M13. The case the "does this Call own any arrivals" heuristic could not see: a Call
+    // admitted under arrival semantics where a write regression means NO arrival was ever
+    // recorded. Indistinguishable from a historical Call by arrival count alone, and absorbing
+    // it as compatibility would hide a live defect.
+    const ctx = await admitted("regressed", [{ name: "a", recording: true }, { name: "b", recording: false }]);
+    await snapshots.prepare({
+      authority: ctx.authority, orgId, callId: ctx.callId, handoffNumber: 1,
+      executionAttempt: ctx.authority.attempt, fromMemberName: "a", toMemberName: "b",
+      contextPlanType: "last-n", contextPlanSafeParameters: {},
+      outgoingGenerationLastCommitOrdinal: 0, projectedMessageIds: [], arrivalId: null,
+    });
+    await snapshots.complete({
+      authority: ctx.authority, orgId, callId: ctx.callId, handoffNumber: 1,
+    });
+
+    // Non-vacuity: the Call really does own no arrivals, and really was admitted under C.4D.
+    const owned = await db.db.select().from(callRuntimeArrivals)
+      .where(eq(callRuntimeArrivals.callId, ctx.callId));
+    expect(owned).toHaveLength(0);
+    const [resolution] = await db.db.select().from(callRuntimeResolutions)
+      .where(eq(callRuntimeResolutions.callId, ctx.callId));
+    expect(resolution!.arrivalTruthVersion).toBe(1);
+
+    await expect(canonical.resolveActive({ orgId, callId: ctx.callId, entry: ctx.entry }))
+      .rejects.toMatchObject({ code: "RUNTIME_ACTIVE_MEMBER_UNATTRIBUTABLE" });
+  });
+
+  it("stays readable for a Call admitted before arrival truth existed", async () => {
+    // M14. The same shape as M13 -- completed boundary, no arrival, zero arrivals owned -- but
+    // from a Call that predates the semantics. Here the boundary's member name is the only
+    // information that exists, and it is sound because leaving the admitted graph is what would
+    // have produced an arrival.
+    //
+    // Built by direct SQL rather than by editing a modern Call: `call_runtime_resolutions` is
+    // immutable, and a historical Call is precisely one whose resolution was written without the
+    // version. Faking it by UPDATE would also be testing a state the database forbids.
+    const ctx = await admitted("legacy-src", [{ name: "a", recording: true }, { name: "b", recording: false }]);
+    const [source] = await db.db.select().from(callRuntimeResolutions)
+      .where(eq(callRuntimeResolutions.callId, ctx.callId));
+    const legacyCallId = `call_legacy_${Math.random().toString(36).slice(2, 10)}`;
+
+    /**
+     * One transaction, because a non-terminal web Call must own a dispatcher job. The Call is
+     * only a valid row once it has walked to a terminal state, so every step has to land before
+     * commit -- the same constraint the upgrade rehearsal had to satisfy.
+     */
+    await db.db.transaction(async (tx) => {
+      await tx.execute(sql`
+        INSERT INTO calls (id, org_id, created_by_actor_type, type, status, assistant_id,
+                           resolved_assistant_version_id, resolved_assistant_version_label)
+        VALUES (${legacyCallId}, ${orgId}, ${"user"}, ${"webCall"}, ${"queued"},
+                ${source!.assistantId}, ${source!.assistantVersionId}, ${source!.assistantVersionLabel})
+      `);
+      // The resolution WITHOUT a version -- what a pre-C.4D admission wrote.
+      await tx.execute(sql`
+        INSERT INTO call_runtime_resolutions
+          (id, org_id, call_id, assistant_id, assistant_version_id, assistant_version_label,
+           selected_by, tool_versions, squad_id, squad_entry_member_name, squad_overrides,
+           squad_variables, squad_policy, squad_members, arrival_truth_version)
+        VALUES (${legacyCallId + "_res"}, ${orgId}, ${legacyCallId}, ${source!.assistantId},
+                ${source!.assistantVersionId}, ${source!.assistantVersionLabel}, ${source!.selectedBy},
+                ${JSON.stringify(source!.toolVersions)}::jsonb, ${source!.squadId},
+                ${source!.squadEntryMemberName}, ${JSON.stringify(source!.squadOverrides)}::jsonb,
+                ${JSON.stringify(source!.squadVariables)}::jsonb, ${JSON.stringify(source!.squadPolicy)}::jsonb,
+                ${JSON.stringify(source!.squadMembers)}::jsonb, ${null})
+      `);
+      await tx.execute(sql`
+        INSERT INTO call_state_transitions (id, org_id, call_id, sequence, from_status, to_status, actor_type)
+        VALUES (${legacyCallId + "_t1"}, ${orgId}, ${legacyCallId}, 1, NULL, ${"queued"}, ${"user"})
+      `);
+      await tx.execute(sql`
+        UPDATE calls SET status = ${"ended"}, ended_at = now(), ended_reason = ${"customer-ended-call"}
+        WHERE id = ${legacyCallId}
+      `);
+      await tx.execute(sql`
+        INSERT INTO call_state_transitions (id, org_id, call_id, sequence, from_status, to_status, actor_type)
+        VALUES (${legacyCallId + "_t2"}, ${orgId}, ${legacyCallId}, 2, ${"queued"}, ${"ended"}, ${"user"})
+      `);
+      await tx.execute(sql`
+        INSERT INTO call_handoff_boundaries
+          (id, org_id, call_id, state, handoff_number, from_member_name, to_member_name,
+           context_plan_type, boundary_execution_attempt, arrival_id)
+        VALUES (${legacyCallId + "_b1"}, ${orgId}, ${legacyCallId}, ${"completed"}, 1, ${"a"}, ${"b"},
+                ${"last-n"}, 1, ${null})
+      `);
+    });
+
+    // Non-vacuity: genuinely a historical Call, and genuinely owning no arrivals.
+    const [legacyResolution] = await db.db.select().from(callRuntimeResolutions)
+      .where(eq(callRuntimeResolutions.callId, legacyCallId));
+    expect(legacyResolution!.arrivalTruthVersion).toBeNull();
+    expect(await db.db.select().from(callRuntimeArrivals)
+      .where(eq(callRuntimeArrivals.callId, legacyCallId))).toHaveLength(0);
+
+    const active = await canonical.resolveActive({
+      orgId, callId: legacyCallId, entry: ctx.entry,
+      resolveLegacyMember: (memberName) => {
+        const found = ctx.graph.members.find((m) => m.memberName === memberName);
+        return found ? { snapshot: found.snapshot, assistantVersionId: found.assistantVersionId } : undefined;
+      },
+    });
+    expect(active.memberName).toBe("b");
+    expect(active.source).toBe("pre_arrival_boundary");
+    expect(active.arrivalId).toBeNull();
   });
 });

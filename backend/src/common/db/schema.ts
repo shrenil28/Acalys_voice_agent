@@ -1062,6 +1062,13 @@ export const callRuntimeResolutions = pgTable(
     assistantVersionId: text("assistant_version_id").notNull().references(() => assistantVersions.id, { onDelete: "restrict" }),
     assistantVersionLabel: text("assistant_version_label").notNull(),
     selectedBy: text("selected_by").notNull(),
+    /**
+     * What arrival semantics this Call was ADMITTED under. Null for Calls that predate them.
+     *
+     * Lets a completed boundary with no arrival be read correctly: normal for a historical Call,
+     * a gap in the record for one admitted under C.4D.
+     */
+    arrivalTruthVersion: integer("arrival_truth_version"),
     toolVersions: jsonb("tool_versions").$type<Array<{ toolId: string; toolVersionId: string; toolVersion: string }>>().notNull().default([]),
     /** Set for a Squad Call: the Squad, the member that answered, and every admitted member. */
     squadId: text("squad_id"),

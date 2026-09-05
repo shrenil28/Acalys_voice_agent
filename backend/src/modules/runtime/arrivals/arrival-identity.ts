@@ -64,3 +64,12 @@ function assertGeneration(generation: number): void {
     throw new Error("A handoff generation must be a non-negative integer.");
   }
 }
+
+/**
+ * The arrival semantics a Call is admitted under, stamped once at admission.
+ *
+ * Recorded so a completed boundary with no arrival can be read correctly: expected for a Call
+ * that predates arrival truth, a gap in the record for one admitted under it. Inferring that
+ * from whether any arrivals exist would let a future write regression pass as a historical Call.
+ */
+export const ARRIVAL_TRUTH_VERSION = 1;

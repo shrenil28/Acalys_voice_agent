@@ -1,4 +1,5 @@
 import { Injectable } from "@nestjs/common";
+import { ARRIVAL_TRUTH_VERSION } from "../runtime/arrivals/arrival-identity.js";
 import { and, asc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { databaseAuthorityNow } from "../../common/db/authority-time.js";
 import { Database } from "../../common/db/database.js";
@@ -568,6 +569,7 @@ export class CallService {
       assistantId: runtime.assistantId,
       assistantVersionId: runtime.assistantVersionId,
       assistantVersionLabel: runtime.assistantVersion,
+      arrivalTruthVersion: ARRIVAL_TRUTH_VERSION,
       selectedBy: runtime.selectedBy,
       toolVersions: runtime.reusableTools.map((tool) => ({
         toolId: tool.toolId,
