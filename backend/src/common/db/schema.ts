@@ -1350,6 +1350,39 @@ export const callArtifactLogEvents = pgTable(
  * `state: "completed"` proves the runtime transition actually linearized -- a surviving
  * `"prepared"` row means the process died before the transfer, and nothing ever promotes it.
  */
+export const callRuntimeArrivals = pgTable(
+  "call_runtime_arrivals",
+  {
+    /** Deterministic, from (org, call, source generation, tool-call id). */
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    /**
+     * The logical identity of the handoff INVOCATION -- not the structural sequence. An arrival
+     * is frozen before its boundary exists, so an aborted handoff leaves one behind while
+     * `handoffsSoFar + 1` is unchanged; keying on that number would collide with the next
+     * legitimate handoff. Independent of the execution attempt by design.
+     */
+    operationId: text("operation_id").notNull(),
+    /** HOW the configuration was obtained, orthogonal to WHAT kind of destination it is. */
+    origin: text("origin").$type<"admitted" | "transient" | "dynamic">().notNull(),
+    destinationKind: text("destination_kind").$type<"assistant" | "squad">().notNull(),
+    sourceMemberName: text("source_member_name"),
+    /** Resolution INPUTS, never resolved output, and never decrypted secret material. */
+    frozenInputs: jsonb("frozen_inputs").$type<Record<string, unknown>>().notNull(),
+    /** Canonical-JSON digest: "is this retry claiming the same fact?" -- not "same handoff?". */
+    payloadFingerprint: text("payload_fingerprint").notNull(),
+    /** Provenance only. Never identity. */
+    createdByExecutionAttempt: integer("created_by_execution_attempt").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    unique("call_runtime_arrivals_operation_uidx").on(table.orgId, table.callId, table.operationId),
+    unique("call_runtime_arrivals_scope_uidx").on(table.orgId, table.callId, table.id),
+    index("call_runtime_arrivals_call_idx").on(table.orgId, table.callId, table.createdAt),
+  ],
+);
+
 export const callHandoffBoundaries = pgTable(
   "call_handoff_boundaries",
   {
@@ -1371,6 +1404,8 @@ export const callHandoffBoundaries = pgTable(
      */
     outgoingGenerationLastCommitOrdinal: integer("outgoing_generation_last_commit_ordinal"),
     boundaryExecutionAttempt: integer("boundary_execution_attempt").notNull(),
+    /** Which arrival this transfer used. Null only for boundaries written before C.4D. */
+    arrivalId: text("arrival_id"),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
   },
