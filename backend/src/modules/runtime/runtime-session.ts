@@ -1132,7 +1132,7 @@ export class RuntimeSession {
      * structural truth: at that point the boundary is still `prepared`, so a canonical lookup
      * would answer with the member the Call just LEFT and restate the wrong policy.
      */
-    await this.adoptActiveMemberPolicies();
+    await this.adoptActiveMemberPolicies(arrivalId);
     await this.convergeRecordingDesire(resolved);
     /**
      * Emitted AFTER the transfer, so it is recorded under the ARRIVING member's policy.
@@ -1270,7 +1270,7 @@ export class RuntimeSession {
    * disagree the record wins. Absent only for sessions constructed without persistence, which is
    * every unit test.
    */
-  private async adoptActiveMemberPolicies(): Promise<void> {
+  private async adoptActiveMemberPolicies(expectedArrivalId: string | null): Promise<void> {
     if (!this.activeMember || !this.executionAuthority) return;
     try {
       const active = await this.activeMember.resolve({
@@ -1278,6 +1278,19 @@ export class RuntimeSession {
         orgId: this.admission.orgId,
         callId: this.admission.callId,
       });
+      /**
+       * Adopted only when the record describes THIS transfer.
+       *
+       * `completeHandoffStructure` swallows a persistence fault by design, so a boundary can
+       * remain `prepared` while the live session has already switched members. Structural truth
+       * is then correct to say the transfer did not linearize -- but the caller is nonetheless
+       * talking to the new member, and capturing that conversation under the PREVIOUS member's
+       * policy would be worse than either answer alone.
+       *
+       * So the record wins only where it actually recorded something; otherwise the plans
+       * `applyTransfer` derived for the member now speaking stand.
+       */
+      if (expectedArrivalId !== null && active.arrivalId !== expectedArrivalId) return;
       this.activeAssistantVersionId = active.assistantVersionId;
       this.activeTranscriptPlan = deriveEffectiveTranscriptPlan({
         assistantVersionId: active.assistantVersionId ?? this.admission.assistantVersionId,

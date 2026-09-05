@@ -21,5 +21,7 @@ export type RuntimeActiveMemberSink = {
     memberName: string;
     snapshot: AssistantVersionSnapshot;
     assistantVersionId: string | null;
+    /** Which arrival made this member active; null while the entry member still holds the Call. */
+    arrivalId: string | null;
   }>;
 };

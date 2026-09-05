@@ -11,7 +11,9 @@ import { ContextSnapshotService } from "../../src/modules/runtime/context-histor
 import { RuntimeExecutionService } from "../../src/modules/runtime/runtime-execution.service.js";
 import { RuntimeProvisioningService } from "../../src/modules/runtime/runtime-provisioning.service.js";
 import { RuntimeToolResolutionService } from "../../src/modules/runtime/runtime-tool-resolution.service.js";
-import { RuntimeSquadResolutionService } from "../../src/modules/runtime/runtime-squad-resolution.service.js";
+import {
+  RuntimeSquadResolutionService, deriveTransientSquadId, normalizeTransientSquadForAdmission,
+} from "../../src/modules/runtime/runtime-squad-resolution.service.js";
 import { deriveEffectiveRecordingPlan } from "../../src/modules/runtime/recording/recording-plan.js";
 import type { RuntimeExecutionAuthority } from "../../src/modules/runtime/runtime-execution-fence.js";
 import type {
@@ -303,6 +305,78 @@ describe.sequential("canonical active member", () => {
     expect(after.assistantVersionId).toBe(before.assistantVersionId);
     expect(deriveEffectiveRecordingPlan({
       assistantVersionId: after.assistantVersionId, snapshot: after.snapshot,
+    }).recordingEnabled).toBe(false);
+  });
+
+  it("distinguishes the same member name across admitted and transient nodes", async () => {
+    // THE discriminator for the whole phase. `specialist` exists in the admitted graph with one
+    // policy and in an inline definition with another. Any name-only lookup, or any fallback to
+    // the admitted graph, resolves the wrong member's policy -- and does so silently.
+    const ctx = await admitted("samename", [
+      { name: "entry", recording: true }, { name: "specialist", recording: true },
+    ]);
+
+    // An inline node whose `specialist` disables recording.
+    const inlineSpecialist = {
+      members: [{
+        memberName: "specialist",
+        assistant: {
+          ...ctx.graph.members.find((m) => m.memberName === "specialist")!.snapshot,
+          advanced: {
+            ...ctx.graph.members.find((m) => m.memberName === "specialist")!.snapshot.advanced,
+            recordingEnabled: false,
+          },
+        },
+      }],
+    };
+    const digest = deriveTransientSquadId(inlineSpecialist);
+    const normalized = await normalizeTransientSquadForAdmission(
+      inlineSpecialist, async () => { throw new Error("no saved reference in this fixture"); },
+    );
+    await db.db.execute(sql`
+      INSERT INTO call_runtime_squad_graphs
+        (id, org_id, call_id, squad_id, transient_digest, origin, entry_member_name,
+         members_overrides, variables, policy, members, squad_revision)
+      VALUES (${"crsg_" + digest.slice(4, 20)}, ${orgId}, ${ctx.callId}, ${null}, ${digest},
+              ${"transient"}, ${"specialist"}, ${"{}"}::jsonb, ${"[]"}::jsonb, ${"{}"}::jsonb,
+              ${JSON.stringify(normalized.members.map((m) => ({
+                memberName: m.memberName, assistantId: null, assistantVersionId: null,
+                transientAssistant: m.snapshot, assistantOverrides: m.assistantOverrides,
+                handoffTools: [],
+              })))}::jsonb, ${null})
+    `);
+
+    // Stage 1: the admitted `specialist` -- recording ON.
+    await transfer(ctx, { toMemberName: "specialist", handoffNumber: 1, toolCallId: "tc-admitted" });
+    const admittedActive = await canonical.resolveActive({ orgId, callId: ctx.callId, entry: ctx.entry });
+    expect(admittedActive.squadNodeKey).toBe(ctx.squadId);
+    expect(deriveEffectiveRecordingPlan({
+      assistantVersionId: admittedActive.assistantVersionId, snapshot: admittedActive.snapshot,
+    }).recordingEnabled).toBe(true);
+
+    // Stage 2: the inline `specialist` -- same name, recording OFF.
+    const arrival = await arrivals.freeze(ctx.authority, {
+      orgId, callId: ctx.callId, sourceHandoffGeneration: 1, toolCallId: "tc-transient",
+      origin: "transient", destinationKind: "squad", sourceMemberName: "specialist",
+      frozenInputs: { resolvedMemberName: "specialist", resolvedSquadNodeKey: digest },
+    });
+    await snapshots.prepare({
+      authority: ctx.authority, orgId, callId: ctx.callId, handoffNumber: 2,
+      executionAttempt: ctx.authority.attempt, fromMemberName: "specialist",
+      toMemberName: "specialist", contextPlanType: "last-n", contextPlanSafeParameters: {},
+      outgoingGenerationLastCommitOrdinal: 0, projectedMessageIds: [], arrivalId: arrival.id,
+    });
+    await snapshots.complete({
+      authority: ctx.authority, orgId, callId: ctx.callId, handoffNumber: 2,
+    });
+
+    const transientActive = await canonical.resolveActive({ orgId, callId: ctx.callId, entry: ctx.entry });
+    expect(transientActive.memberName).toBe("specialist");
+    // Same NAME, different node, different policy. This is the assertion a name-only resolver
+    // cannot satisfy.
+    expect(transientActive.squadNodeKey).toBe(digest);
+    expect(deriveEffectiveRecordingPlan({
+      assistantVersionId: transientActive.assistantVersionId, snapshot: transientActive.snapshot,
     }).recordingEnabled).toBe(false);
   });
 });

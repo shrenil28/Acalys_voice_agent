@@ -45,7 +45,7 @@ classes of finding.
 | Surface | Finding | State |
 |---|---|---|
 | `features/settings/use-settings.ts` | `org.headers` accepts arbitrary names, so `Authorization: Bearer ...` reached storage in plaintext | CLOSED -- sensitive header values are blanked at the boundary |
-| `features/monitoring/use-notifiers.ts` | `NotifierHeader { id, key, value }` is persisted with no sanitization; a notifier carrying an `Authorization` header stores a token in plaintext | **OPEN -- release blocker.** Same defect class, different store. It has its own read/write path, so the settings boundary does not cover it |
+| `features/monitoring/use-notifiers.ts` | `NotifierHeader { id, key, value }` was persisted with no sanitization; a notifier carrying an `Authorization` header stored a token in plaintext | CLOSED -- the module reads through `sanitizeStoredEntry` and writes through `stripSecretBearing`, so a secret-bearing value never reaches storage and an already-stored one is stripped on read. The in-memory list keeps what the user typed for the session; only storage is stripped |
 
 No other storage-writing module names credential fields; the only matches elsewhere are
 comments recording this history.
