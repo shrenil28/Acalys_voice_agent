@@ -4,6 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
 import { callRuntimeResolutions, callRuntimeSquadGraphs, squadMembers } from "../../src/common/db/schema.js";
 import { RuntimeSquadResolutionService } from "../../src/modules/runtime/runtime-squad-resolution.service.js";
+import { deriveTransientSquadId } from "../../src/modules/runtime/runtime-squad-resolution.service.js";
 import { RuntimeGraphDirectory } from "../../src/modules/runtime/runtime-graph-directory.js";
 import { createIntegrationApp, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
 
@@ -471,6 +472,49 @@ describe.sequential("runtime squad resolution", () => {
       return { directory, callId, sourceSquadId };
     }
 
+
+    /**
+     * A Call admitted through a source Squad whose destination carries an INLINE Squad.
+     *
+     * Since C.4D 3B.1 an inline definition is frozen at admission like any other node, so a test
+     * that builds a directory without going through admission is testing a path that no longer
+     * exists.
+     */
+    async function admittedCallReachingInline(
+      label: string,
+      transientSquad: Record<string, unknown>,
+    ) {
+      const created = await createSquad({
+        name: `${label} Inline Source`,
+        entryMemberName: "greeter",
+        members: [
+          {
+            assistantId: greeterId,
+            memberName: "greeter",
+            handoffTools: [{
+              name: "handoff_inline",
+              destinations: [{ kind: "transient-squad", squad: transientSquad }],
+            }],
+          },
+        ],
+      });
+      expect(created.statusCode).toBe(201);
+      const sourceSquadId = json<any>(created).id as string;
+
+      const call = await inject({
+        method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+        payload: { transport: { type: "web" }, squadId: sourceSquadId },
+      });
+      if (call.statusCode !== 201) return { directory: null, callId: null, sourceSquadId, status: call.statusCode };
+      const callId = json<any>(call).id as string;
+
+      const frozenGraph = await resolver.resolveFrozenSquad(orgId, callId, sourceSquadId);
+      const directory = new RuntimeGraphDirectory(
+        frozenGraph, orgId, resolver, undefined, { callId, messages: () => [] },
+      );
+      return { directory, callId, sourceSquadId, status: call.statusCode };
+    }
+
     /** A minimal inline Assistant that passes the same validation a published one did. */
     const inlineAssistant = (name: string) => ({
       schemaVersion: 2, name, reusableTools: [], tools: [], files: [],
@@ -552,38 +596,63 @@ describe.sequential("runtime squad resolution", () => {
       })).rejects.toMatchObject({ code: "CALL_FROZEN_SQUAD_MISSING" });
     });
 
-    it("runs an inline Squad written on the destination", async () => {
-      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Inline Source"), "web");
-      const directory = new RuntimeGraphDirectory(graph, orgId, resolver);
+    it("runs an inline Squad frozen on the destination at admission", async () => {
+      const inline = { members: [{ memberName: "overflow", assistant: inlineAssistant("Overflow") }] };
+      const { directory, callId } = await admittedCallReachingInline("Inline", inline);
+      expect(directory).not.toBeNull();
 
-      const resolved = await directory.resolveTarget({
-        kind: "transient-squad",
-        squad: { members: [{ memberName: "overflow", assistant: inlineAssistant("Overflow") }] },
+      // Non-vacuity: admission must genuinely have frozen the inline definition as its own node,
+      // or the resolution below would be exercising the failure path.
+      const frozen = await db.db.select().from(callRuntimeSquadGraphs)
+        .where(eq(callRuntimeSquadGraphs.callId, callId!));
+      const transientRow = frozen.find((row) => row.origin === "transient");
+      expect(transientRow).toBeDefined();
+      // The two sides must agree on the key, or the runtime silently finds nothing. Admission
+      // digests the definition it stored; the runtime digests the one on the destination.
+      expect(transientRow!.transientDigest).toBe(deriveTransientSquadId(inline));
+
+
+      const resolved = await directory!.resolveTarget({
+        kind: "transient-squad", squad: inline,
         entryMemberName: null, squadOverrides: {}, assistantOverrides: {},
       });
       expect(resolved).toMatchObject({ memberName: "overflow", enteredSquad: true });
       expect(resolved!.snapshot.model.systemPrompt).toBe("Overflow prompt");
     });
 
-    it("refuses an inline Squad that would not pass validation as a real one", async () => {
-      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Bad Inline Source"), "web");
-      const directory = new RuntimeGraphDirectory(graph, orgId, resolver);
-
+    it("refuses an inline Squad that would not pass validation, at ADMISSION", async () => {
+      /**
+       * The assertion moved with the architecture. It used to prove the runtime declined to
+       * resolve a bad inline definition; the runtime no longer resolves inline definitions at
+       * all, so asserting `null` there would pass for every input, valid or not -- the same
+       * false green this file already records once for frozen Squads.
+       *
+       * The refusal now happens where the parsing does, and both halves are proven: admission
+       * fails, and no transient node is left behind.
+       */
       for (const squad of [
         { members: [] },
         { members: [{ memberName: "a", assistant: { nonsense: true } }] },
-        // Two members under one name make the entry selector ambiguous.
         { members: [
           { memberName: "dupe", assistant: inlineAssistant("A") },
           { memberName: "dupe", assistant: inlineAssistant("B") },
         ] },
       ]) {
-        expect(await directory.resolveTarget({
-          kind: "transient-squad", squad: squad as Record<string, unknown>,
-          entryMemberName: null, squadOverrides: {}, assistantOverrides: {},
-        }), JSON.stringify(squad)).toBeNull();
+        const { status, callId } = await admittedCallReachingInline(
+          `Bad ${Math.random().toString(36).slice(2, 8)}`, squad as Record<string, unknown>,
+        );
+        expect(status, JSON.stringify(squad)).not.toBe(201);
+        expect(callId).toBeNull();
       }
+
+      // The positive control, in the same place: a broken helper that rejected everything would
+      // otherwise make the refusals above look correct.
+      const good = await admittedCallReachingInline("Good Control", {
+        members: [{ memberName: "ok", assistant: inlineAssistant("Ok") }],
+      });
+      expect(good.status).toBe(201);
     });
+
 
     /**
      * The nesting bound has to hold whatever route reached the Squad.
@@ -609,20 +678,27 @@ describe.sequential("runtime squad resolution", () => {
     });
 
     it("applies the same bound to inline Squads", async () => {
-      const graph = await resolver.resolveSavedSquad(orgId, await twoMemberSquad("Inline Nesting"), "web");
-      const directory = new RuntimeGraphDirectory(
-        { ...graph, policy: { maxSquadNestingDepth: 1 } },
-        orgId,
-        resolver,
+      // Goes through admission like every other inline definition now does: the bound is a
+      // runtime traversal limit, but the node it refuses to enter must genuinely exist, or the
+      // test would pass on a missing node rather than on the limit.
+      const definition = { members: [{ memberName: "overflow", assistant: inlineAssistant("Overflow") }] };
+      const { directory, callId } = await admittedCallReachingInline("Inline Nesting", definition);
+      expect(directory).not.toBeNull();
+      const frozen = await db.db.select().from(callRuntimeSquadGraphs)
+        .where(eq(callRuntimeSquadGraphs.callId, callId!));
+      expect(frozen.some((row) => row.origin === "transient")).toBe(true);
+
+      const bounded = new RuntimeGraphDirectory(
+        { ...(await resolver.resolveFrozenSquad(orgId, callId!, frozen.find((r) => r.origin !== "transient")!.squadId!)), policy: { maxSquadNestingDepth: 1 } },
+        orgId, resolver, undefined, { callId: callId!, messages: () => [] },
       );
       const inline = {
-        kind: "transient-squad" as const,
-        squad: { members: [{ memberName: "overflow", assistant: inlineAssistant("Overflow") }] },
+        kind: "transient-squad" as const, squad: definition,
         entryMemberName: null, squadOverrides: {}, assistantOverrides: {},
       };
 
-      expect(await directory.resolveTarget(inline)).not.toBeNull();
-      expect(await directory.resolveTarget(inline)).toBeNull();
+      expect(await bounded.resolveTarget(inline)).not.toBeNull();
+      expect(await bounded.resolveTarget(inline)).toBeNull();
     });
 
     it("does not spend depth on a Squad that never resolved", async () => {

@@ -129,7 +129,7 @@ describe.sequential("frozen Call Squad universe", () => {
       const callId = await admit(source);
 
       const frozen = await frozenOf(callId);
-      expect(frozen.map((row) => row.squadId).sort()).toEqual([source, target].sort());
+      expect(frozen.map((row) => row.squadId!).sort()).toEqual([source, target].sort());
       expect(frozen.find((row) => row.squadId === source)!.origin).toBe("admitted");
       expect(frozen.find((row) => row.squadId === target)!.origin).toBe("reachable");
     });
@@ -141,7 +141,7 @@ describe.sequential("frozen Call Squad universe", () => {
 
       for (const row of await frozenOf(callId)) {
         const [live] = await db.db.select({ revision: squads.revision })
-          .from(squads).where(eq(squads.id, row.squadId)).limit(1);
+          .from(squads).where(eq(squads.id, row.squadId!)).limit(1);
         expect(row.squadRevision).toBe(live!.revision);
       }
     });
@@ -274,7 +274,7 @@ describe.sequential("frozen Call Squad universe", () => {
       const mine = await admit(source);
       const other = await admit(await plainSquad("Isolation Other"));
 
-      expect((await frozenOf(mine)).map((row) => row.squadId).sort()).toEqual([source, target].sort());
+      expect((await frozenOf(mine)).map((row) => row.squadId!).sort()).toEqual([source, target].sort());
       await expect(resolver.resolveFrozenSquad(orgId, other, target))
         .rejects.toMatchObject({ code: "CALL_FROZEN_SQUAD_MISSING" });
     });
@@ -556,7 +556,7 @@ describe.sequential("frozen Call Squad universe", () => {
 
       const [row] = (await frozenOf(callId)).filter((entry) => entry.squadId === json<any>(created).id);
       const bytes = JSON.stringify(row);
-      const base = (await resolver.resolveFrozenSquad(orgId, callId, row!.squadId)).members[0]!.snapshot;
+      const base = (await resolver.resolveFrozenSquad(orgId, callId, row!.squadId!)).members[0]!.snapshot;
 
       const layers = {
         base,

@@ -6,7 +6,7 @@ import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolv
 import { SquadService } from "../squads/squad.service.js";
 import { Database } from "../../common/db/database.js";
 import { assistantVersions, callRuntimeSquadGraphs } from "../../common/db/schema.js";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, or } from "drizzle-orm";
 import { verifyAssistantVersionSnapshot } from "../assistants/assistant-version-integrity.js";
 import { createHash } from "node:crypto";
 import { canonicalJson } from "../../common/security/canonical-json.js";
@@ -35,7 +35,16 @@ const TransientSquadSchema = z
       .array(
         z.object({
           memberName: z.string().trim().min(1).max(120),
-          assistant: AssistantVersionSnapshotSchema,
+          /**
+           * EITHER a saved Assistant referenced by id or one defined inline -- the same
+           * either/or a saved Squad member has always had.
+           *
+           * Refusing `assistantId` was safer than an unscoped lookup but still an externally
+           * visible divergence from Vapi's `SquadMemberDTO`. Tenancy is answered by scoping the
+           * lookup to the Call's organization, not by refusing the feature.
+           */
+          assistantId: z.string().trim().min(1).max(100).optional(),
+          assistant: AssistantVersionSnapshotSchema.optional(),
           assistantOverrides: z.record(z.string(), z.unknown()).optional(),
         }).strict(),
       )
@@ -54,6 +63,13 @@ const TransientSquadSchema = z
   .superRefine((value, ctx) => {
     const names = new Set<string>();
     value.members.forEach((member, index) => {
+      if ((member.assistantId !== undefined) === (member.assistant !== undefined)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "A transient Squad member must have exactly one of assistantId or assistant.",
+          path: ["members", index],
+        });
+      }
       if (names.has(member.memberName)) {
         // Two members under one name make the entry selector ambiguous, and silently picking
         // one is how a caller lands somewhere nobody chose.
@@ -103,7 +119,7 @@ export type RuntimeSquadGraph = {
  * Canonical JSON, so key order in the caller's payload cannot change the identity of an
  * otherwise identical Squad.
  */
-function deriveTransientSquadId(definition: unknown): string {
+export function deriveTransientSquadId(definition: unknown): string {
   // Digested first: an identity component may not contain spaces or exceed 256 characters, and
   // a serialized Squad is comfortably both.
   const digest = createHash("sha256").update(canonicalJson(definition), "utf8").digest("hex");
@@ -236,7 +252,12 @@ export class RuntimeSquadResolutionService {
     const [frozen] = await this.database.db.select().from(callRuntimeSquadGraphs).where(and(
       eq(callRuntimeSquadGraphs.orgId, orgId),
       eq(callRuntimeSquadGraphs.callId, callId),
-      eq(callRuntimeSquadGraphs.squadId, squadId),
+      // Either identity: a saved node is addressed by its Squad id, an inline one by the digest
+      // of the definition admission froze. One lookup, so the runtime path is identical for both.
+      or(
+        eq(callRuntimeSquadGraphs.squadId, squadId),
+        eq(callRuntimeSquadGraphs.transientDigest, squadId),
+      ),
     )).limit(1);
     if (!frozen) {
       throw new ApiError(
@@ -250,7 +271,9 @@ export class RuntimeSquadResolutionService {
     // Rebuilt through the SAME admitted path a Call's entry Squad uses, so an entered Squad and
     // the admitted one cannot drift into two different resolution behaviours.
     return this.resolveAdmittedSquad(orgId, {
-      squadId: frozen.squadId,
+      // Whichever identity this node carries. A transient node is addressed by its digest, which
+      // is what the runtime asked for and what a later reader needs to find it again.
+      squadId: frozen.squadId ?? frozen.transientDigest!,
       entryMemberName: frozen.entryMemberName,
       overrides: frozen.membersOverrides,
       variables: frozen.variables,
@@ -310,49 +333,16 @@ export class RuntimeSquadResolutionService {
    * need an organization to scope it to, and a destination that reached into another tenant's
    * Assistants by id is exactly the hole that must not exist. Inline members only.
    */
-  async resolveTransientSquad(squad: Record<string, unknown>): Promise<RuntimeSquadGraph> {
-    const parsed = containsPrototypeKey(squad)
-      ? { success: false as const, error: { issues: [{ message: "Prototype keys are not allowed." }] } }
-      : TransientSquadSchema.safeParse(squad);
-    if (!parsed.success) {
-      throw new ApiError(409, "TRANSIENT_SQUAD_INVALID", "A transient Squad destination is not a valid Squad definition.", {
-        issue: parsed.error.issues[0]?.message ?? "schema validation failed",
-      });
-    }
-
-    const members: RuntimeSquadMember[] = parsed.data.members.map((member) => ({
-      memberName: member.memberName,
-      assistantId: null,
-      assistantVersionId: null,
-      snapshot: member.assistant,
-      handoffTools: [],
-      assistantOverrides: member.assistantOverrides ?? {},
-    }));
-
-    const entryMemberName = parsed.data.entryMemberName ?? members[0]!.memberName;
-    if (!members.some((member) => member.memberName === entryMemberName)) {
-      throw new ApiError(409, "TRANSIENT_SQUAD_ENTRY_MISSING", "The transient Squad's entry member is not one of its members.", {});
-    }
-
-    return {
-      /**
-       * Derived from the definition itself, never from the entry member's NAME.
-       *
-       * Two transient Squads may each legitimately call their entry member `specialist` while
-       * configuring it completely differently. Naming the graph after that member made them
-       * indistinguishable, which is the ambiguity this round exists to remove.
-       */
-      squadId: deriveTransientSquadId(parsed.data),
-      entryMemberName,
-      members,
-      overrides: parsed.data.membersOverrides ?? {},
-      variables: [],
-      // A transient Squad does not carry its own limits: the admitted Squad's policy governs
-      // the whole call, so an inline definition cannot raise a ceiling the operator set.
-      policy: {},
-    };
+  async resolveTransientSquad(input: {
+    orgId: string;
+    source: "inbound" | "outbound" | "web";
+    definition: Record<string, unknown>;
+  }): Promise<RuntimeSquadGraph> {
+    return normalizeTransientSquadForAdmission(
+      input.definition,
+      (assistantId) => this.assistants.resolve(input.orgId, assistantId, { source: input.source }),
+    );
   }
-
   private async resolveMember(
     orgId: string,
     squadId: string,
@@ -416,5 +406,96 @@ export class RuntimeSquadResolutionService {
         }
       }
     }
+  }
+}
+
+/**
+ * Normalize one inline Squad definition into a frozen graph. ADMISSION ONLY.
+ *
+ * A free function taking a resolver callback rather than a service method, so the callers that
+ * already hold an `AssistantRuntimeResolver` -- admission and dispatch -- can use it without
+ * pulling the runtime module into the calls module.
+ *
+ * There is deliberately no runtime counterpart. Everything an inline definition needs is knowable
+ * at admission, so resolving any part of it later would reintroduce the live read C.4 removed.
+ */
+export async function normalizeTransientSquadForAdmission(
+  definition: Record<string, unknown>,
+  resolveAssistant: (assistantId: string) => Promise<{ assistantVersionId: string; snapshot: AssistantVersionSnapshot }>,
+): Promise<RuntimeSquadGraph> {
+  {
+    const squad = definition;
+    const parsed = containsPrototypeKey(squad)
+      ? { success: false as const, error: { issues: [{ message: "Prototype keys are not allowed." }] } }
+      : TransientSquadSchema.safeParse(squad);
+    if (!parsed.success) {
+      throw new ApiError(409, "TRANSIENT_SQUAD_INVALID", "A transient Squad destination is not a valid Squad definition.", {
+        issue: parsed.error.issues[0]?.message ?? "schema validation failed",
+      });
+    }
+
+    /**
+     * Digested from the definition AS DECLARED, not as parsed.
+     *
+     * Admission and the runtime must land on the same key, and the runtime holds only the raw
+     * destination JSON that admission froze. Hashing the raw form means the runtime never has to
+     * parse an inline Squad to find its frozen node -- which is what keeps schema evolution from
+     * silently repointing a Call at a different node.
+     */
+    const squadIdentity = deriveTransientSquadId(squad);
+    const members: RuntimeSquadMember[] = [];
+    for (const member of parsed.data.members) {
+      if (member.assistantId) {
+        /**
+         * Resolved HERE, at admission, and never carried forward as an id to look up later.
+         *
+         * The lookup is constrained by id AND org AND not-deleted, so another tenant's Assistant
+         * takes the same unresolvable path an absent one does -- no observable difference
+         * between a foreign id and a nonexistent one. Capturing the exact version now is also
+         * what stops a republish after admission from changing a Call already in flight.
+         */
+        const resolved = await resolveAssistant(member.assistantId);
+        members.push({
+          memberName: member.memberName,
+          assistantId: member.assistantId,
+          assistantVersionId: resolved.assistantVersionId,
+          snapshot: resolved.snapshot,
+          handoffTools: [],
+          assistantOverrides: member.assistantOverrides ?? {},
+        });
+        continue;
+      }
+      members.push({
+        memberName: member.memberName,
+        assistantId: null,
+        assistantVersionId: null,
+        snapshot: member.assistant!,
+        handoffTools: [],
+        assistantOverrides: member.assistantOverrides ?? {},
+      });
+    }
+
+    const entryMemberName = parsed.data.entryMemberName ?? members[0]!.memberName;
+    if (!members.some((member) => member.memberName === entryMemberName)) {
+      throw new ApiError(409, "TRANSIENT_SQUAD_ENTRY_MISSING", "The transient Squad's entry member is not one of its members.", {});
+    }
+
+    return {
+      /**
+       * Derived from the definition itself, never from the entry member's NAME.
+       *
+       * Two transient Squads may each legitimately call their entry member `specialist` while
+       * configuring it completely differently. Naming the graph after that member made them
+       * indistinguishable, which is the ambiguity this round exists to remove.
+       */
+      squadId: squadIdentity,
+      entryMemberName,
+      members,
+      overrides: parsed.data.membersOverrides ?? {},
+      variables: [],
+      // A transient Squad does not carry its own limits: the admitted Squad's policy governs
+      // the whole call, so an inline definition cannot raise a ceiling the operator set.
+      policy: {},
+    };
   }
 }

@@ -4,6 +4,21 @@ import { callRuntimeSquadGraphs, squads } from "../../common/db/schema.js";
 import { ApiError } from "../../common/errors/api-error.js";
 import { newId } from "../../common/security/ids.js";
 import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
+import { deriveTransientSquadId } from "../runtime/runtime-squad-resolution.service.js";
+
+/**
+ * What a normalized inline Squad contributes to the frozen universe.
+ *
+ * Structurally what a saved Squad contributes, minus `revision`: an inline definition has no
+ * control-plane row to be a revision OF, which is precisely why it needed freezing here.
+ */
+type TransientFrozenGraph = {
+  entryMemberName: string;
+  members: unknown;
+  overrides?: Record<string, unknown>;
+  variables?: unknown;
+  policy?: Record<string, unknown>;
+};
 import {
   DEFAULT_SQUAD_UNIVERSE_BUDGET,
   computeSquadClosure,
@@ -84,6 +99,12 @@ export class CallSquadUniverseService {
       admittedSquadId: string;
       /** Reads and LOCKS one Squad, returning its frozen layers and coherence token. */
       loadSquad: (squadId: string) => Promise<FrozenSquadGraph>;
+      /**
+       * Normalizes one inline Squad definition into a frozen graph, resolving any saved
+       * Assistant it references under this Call's organization. Absent for callers that cannot
+       * reach transient destinations.
+       */
+      resolveTransient?: (definition: Record<string, unknown>) => Promise<TransientFrozenGraph>;
       budget?: SquadUniverseBudget;
     },
   ): Promise<{ frozenSquadIds: string[] }> {
@@ -143,6 +164,70 @@ export class CallSquadUniverseService {
       });
     }
 
-    return { frozenSquadIds: [...closure.squadIds] };
+    /**
+     * Inline Squad definitions become ordinary frozen nodes, keyed by the digest of the
+     * definition as declared.
+     *
+     * Without this an inline Squad was the one piece of configuration still parsed and resolved
+     * at handoff time -- the sole live read left in a runtime that is otherwise frozen-only. It
+     * is knowable now, so it is resolved now.
+     *
+     * Deduplicated by digest: the same definition reached twice in one admission is one node,
+     * which is also what guarantees a saved Assistant it names cannot resolve to two different
+     * versions inside one Call universe.
+     */
+    const transientIds: string[] = [];
+    if (input.resolveTransient) {
+      const declared = new Map<string, Record<string, unknown>>();
+      for (const squadId of closure.squadIds) {
+        const graph = captured.get(squadId);
+        if (!graph) continue;
+        for (const member of graph.members) {
+          for (const tool of (member.handoffTools ?? []) as SquadHandoffToolEntity[]) {
+            for (const destination of tool.destinations) {
+              if (destination.kind !== "transient-squad" || !destination.transientSquad) continue;
+              declared.set(deriveTransientSquadId(destination.transientSquad), destination.transientSquad);
+            }
+          }
+        }
+      }
+      // Sorted, so a retried admission freezes the same universe in the same order.
+      for (const digest of [...declared.keys()].sort()) {
+        const graph = await input.resolveTransient(declared.get(digest)!);
+        await tx.insert(callRuntimeSquadGraphs).values({
+          id: newId("callRuntimeSquadGraph"),
+          orgId: input.orgId,
+          callId: input.callId,
+          squadId: null,
+          transientDigest: digest,
+          origin: "transient",
+          entryMemberName: graph.entryMemberName,
+          membersOverrides: graph.overrides ?? {},
+          variables: graph.variables ?? [],
+          policy: graph.policy ?? {},
+          /**
+           * Stored in the same shape a saved Squad freezes, so `resolveFrozenSquad` reads one
+           * kind of member and a transient node needs no special case downstream. An inline
+           * member's configuration IS its `transientAssistant`; a member that named a saved
+           * Assistant carries the exact version resolved at admission.
+           */
+          members: (graph.members as ReadonlyArray<{
+            memberName: string; assistantId: string | null; assistantVersionId: string | null;
+            snapshot: unknown; assistantOverrides: Record<string, unknown>; handoffTools?: unknown[];
+          }>).map((member) => ({
+            memberName: member.memberName,
+            assistantId: member.assistantId,
+            assistantVersionId: member.assistantVersionId,
+            transientAssistant: member.assistantId ? null : member.snapshot,
+            assistantOverrides: member.assistantOverrides,
+            handoffTools: member.handoffTools ?? [],
+          })),
+          squadRevision: null,
+        });
+        transientIds.push(digest);
+      }
+    }
+
+    return { frozenSquadIds: [...closure.squadIds, ...transientIds] };
   }
 }

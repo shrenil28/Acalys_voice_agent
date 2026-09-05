@@ -17,6 +17,7 @@ import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js"
 import { constantTimeEqual, randomToken, sha256Hex } from "../../common/security/hashing.js";
 import { newId } from "../../common/security/ids.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
+import { normalizeTransientSquadForAdmission } from "../runtime/runtime-squad-resolution.service.js";
 import { CallSquadUniverseService } from "./call-squad-universe.service.js";
 import { CallService } from "./call.service.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
@@ -842,6 +843,10 @@ export class CallDispatcherService {
             await this.squadUniverse.freezeTx(tx, {
               orgId, callId: call.id, admittedSquadId: squadGraph.squadId,
               loadSquad: (squadId) => this.callService.resolveSquadGraphTx(tx, orgId, squadId, "outbound"),
+              resolveTransient: (definition) => normalizeTransientSquadForAdmission(
+                definition,
+                (assistantId) => this.assistantRuntime.resolve(orgId, assistantId, { source: "outbound" }),
+              ),
             });
           }
           this.injectClaimFault(faultAt, "after_runtime_resolution");
@@ -892,6 +897,10 @@ export class CallDispatcherService {
             await this.squadUniverse.freezeTx(tx, {
               orgId, callId: call.id, admittedSquadId: squadGraph.squadId,
               loadSquad: (squadId) => this.callService.resolveSquadGraphTx(tx, orgId, squadId, "outbound"),
+              resolveTransient: (definition) => normalizeTransientSquadForAdmission(
+                definition,
+                (assistantId) => this.assistantRuntime.resolve(orgId, assistantId, { source: "outbound" }),
+              ),
             });
           }
           this.injectClaimFault(faultAt, "after_runtime_resolution");

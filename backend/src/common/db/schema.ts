@@ -1011,9 +1011,12 @@ export const callRuntimeSquadGraphs = pgTable(
     id: text("id").primaryKey(),
     orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
     callId: text("call_id").notNull().references(() => calls.id, { onDelete: "cascade" }),
-    squadId: text("squad_id").notNull(),
+    /** Null for a transient node, which has no saved Squad to reference. */
+    squadId: text("squad_id"),
     /** `admitted` is the Squad the Call started in; `reachable` was found by walking destinations. */
-    origin: text("origin").$type<"admitted" | "reachable">().notNull(),
+    origin: text("origin").$type<"admitted" | "reachable" | "transient">().notNull(),
+    /** The digest identity of an inline definition; null for saved nodes. */
+    transientDigest: text("transient_digest"),
     entryMemberName: text("entry_member_name").notNull(),
     /**
      * The Squad's `revision` at freeze time -- the coherence token.
@@ -1023,7 +1026,8 @@ export const callRuntimeSquadGraphs = pgTable(
      * under the same row lock) and every revision is re-verified before commit, so a stored
      * universe corresponds to a real point-in-time state rather than a mix of several.
      */
-    squadRevision: integer("squad_revision").notNull(),
+    /** Null for a transient node: there is no control-plane row for it to be a revision of. */
+    squadRevision: integer("squad_revision"),
     /** The Squad-wide override layer: `membersOverrides`. Node state, never arrival state. */
     membersOverrides: jsonb("members_overrides").$type<Record<string, unknown>>().notNull().default({}),
     variables: jsonb("variables").$type<Array<{ name: string; value: string }>>().notNull().default([]),

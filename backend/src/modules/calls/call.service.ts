@@ -21,6 +21,7 @@ import type { Principal } from "../../common/http/request-context.js";
 import { CallSquadUniverseService } from "./call-squad-universe.service.js";
 import { newId } from "../../common/security/ids.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
+import { normalizeTransientSquadForAdmission } from "../runtime/runtime-squad-resolution.service.js";
 import type { AssistantRuntimeConfiguration } from "../assistants/assistant-runtime.types.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
 import { callExecutionIdempotencyKey } from "./call-dispatch-identity.js";
@@ -169,6 +170,12 @@ export class CallService {
                 callId,
                 admittedSquadId: squadGraph.squadId,
                 loadSquad: (squadId) => this.resolveSquadGraphTx(tx, orgId, squadId, isWeb ? "web" : "outbound"),
+                resolveTransient: (definition) => normalizeTransientSquadForAdmission(
+                  definition,
+                  (assistantId) => this.assistantRuntime.resolve(
+                    orgId, assistantId, { source: isWeb ? "web" : "outbound" },
+                  ),
+                ),
               });
             }
           }

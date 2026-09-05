@@ -1,6 +1,7 @@
 import { ApiError } from "../../common/errors/api-error.js";
 import type { HandoffTarget } from "./runtime-handoff.js";
 import type { ResolvedHandoffTarget, SquadRuntimeDirectory } from "./runtime-squad-directory.js";
+import { deriveTransientSquadId } from "./runtime-squad-resolution.service.js";
 import type { RuntimeSquadGraph, RuntimeSquadResolutionService } from "./runtime-squad-resolution.service.js";
 import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
 import { ToolConfigSchema } from "../assistants/assistant.schemas.js";
@@ -38,7 +39,7 @@ export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
     private readonly admitted: RuntimeSquadGraph,
     private readonly orgId?: string,
     /** Absent for a Squad that cannot reach outside itself, which needs no further lookups. */
-    private readonly resolution?: Pick<RuntimeSquadResolutionService, "resolveFrozenSquad" | "resolveTransientSquad">,
+    private readonly resolution?: Pick<RuntimeSquadResolutionService, "resolveFrozenSquad">,
     /** Absent when no destination asks a server where to route. */
     private readonly dynamic?: RuntimeDynamicDestinationService,
     /** Supplied so a routing server can decide on what was actually said. */
@@ -205,9 +206,20 @@ export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
     squad: Record<string, unknown>,
     entryMemberName: string | null,
   ): Promise<ResolvedHandoffTarget | null> {
-    if (!this.resolution) return null;
+    if (!this.resolution || !this.orgId || !this.context) return null;
     if (this.wouldExceedNesting()) return null;
-    const graph = await this.load(() => this.resolution!.resolveTransientSquad(squad));
+    /**
+     * An inline Squad is an ordinary frozen universe node, looked up by the digest of the
+     * definition admission froze on this destination.
+     *
+     * It is deliberately NOT parsed or resolved here. Everything an inline definition needs --
+     * including any saved Assistant it references -- was knowable at admission and was resolved
+     * there, so the runtime performs no control-plane read and a republish afterwards cannot
+     * reach a Call already in flight.
+     */
+    const graph = await this.load(() => this.resolution!.resolveFrozenSquad(
+      this.orgId!, this.context!.callId, deriveTransientSquadId(squad),
+    ));
     if (!graph) return null;
     return this.resolveMember(graph, entryMemberName ?? graph.entryMemberName, true);
   }
