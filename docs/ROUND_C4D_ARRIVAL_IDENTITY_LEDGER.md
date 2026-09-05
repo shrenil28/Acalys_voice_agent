@@ -29,7 +29,8 @@ never the reverse.
 | Focused verification | **PASS** |
 | Ownership / fencing verification | **PASS + mutation-pinned** |
 | Vapi parity for the verified transient surface | **CLOSED** |
-| Full repository integration | **NOT RUN in this slice** |
+| Full repository integration | **PASS** — 61 files / 721 tests / exit 0 |
+| Populated-database upgrade rehearsal | **PASS** — 16 checks |
 | C.5 (recording → canonical resolver) | **UNBLOCKED** |
 
 ---
@@ -153,9 +154,8 @@ boundary, while an end-to-end ambiguous retry has no path to reach. The semantic
 that adding a retry path later is safe. Claiming verified retry behaviour would be a fake
 capability claim.
 
-**Full repository integration was not run in this slice.** The last recorded baseline is 57 files
-/ 672 tests / exit 0 at `1aa1611`, which predates C.4D. What ran here is listed per task; a full
-run belongs in the next verification pass.
+**Full repository integration is green at 61 files / 721 tests / exit 0**, replacing the pre-C.4D
+baseline of 57 / 672 at `1aa1611`.
 
 ---
 
@@ -181,7 +181,55 @@ tsc --noEmit                  clean
 
 | Item | Status |
 |---|---|
-| Full repository integration for C.4D | **NOT RUN** |
-| Migrations `0049`–`0051` against a non-empty database | **NOT EXERCISED** — every run recreates the schema |
+| Full repository integration for C.4D | **PASS** — 61 files / 721 tests / exit 0 |
+| Migrations `0049`–`0051` against a non-empty database | **PASS** — see the release baseline below |
 | C.5 recording → canonical resolver | **UNBLOCKED** |
 | Notifier plaintext headers (`SECURITY.md:48`) | **OPEN — release blocker**, unrelated to this round |
+
+
+---
+
+## Release baseline
+
+```
+npm run test:integration        61 files / 721 tests / exit 0
+npm run test:unit              848 tests / 79 files
+npm run lint                   clean
+tsc --noEmit                   clean
+upgrade rehearsal              16 / 16
+read compatibility             green
+```
+
+### Upgrade rehearsal
+
+`scripts/rehearsal/` builds the schema as it stood immediately before `0049`, populates it with
+historical Calls and their append-only transition logs, admitted and reachable frozen Squad
+graphs, one completed boundary and one that only ever prepared, and a second organization for
+isolation. It then applies `0049` → `0051` exactly as the real runner does.
+
+Preserved, and checked rather than assumed:
+
+```
+historical boundaries survive, states and member names unrewritten
+old boundaries carry a null arrival and stay valid
+frozen graphs keep their squad id, gain a null digest, keep their revision
+old origins still satisfy the widened CHECK
+new transient and dynamic nodes insert on POPULATED data
+cross-org arrival references remain impossible
+historical frozen graphs stay immutable through the upgrade
+an existing boundary can adopt an arrival; one arrival cannot authorize two
+```
+
+Afterwards the real migrator reports **51 known, complete** against that database -- a clean
+no-op, which also proves the rehearsal's checksums match production's. The current code then reads
+it through the application's own Drizzle schema: all four origin kinds side by side, and
+historical boundaries both with and without an arrival.
+
+Two corrections were made to the rehearsal itself rather than to the migrations. A probe asserted
+that frozen Squad graphs are writable; they are not, and widening their columns did not weaken
+that. And an edit silently dropped two checks while still reporting green -- caught by comparing
+the printed count, which is the same discipline the round's test failures kept teaching.
+
+**Not claimed:** a full Nest container boot against the upgraded database. The context exits
+during `AppModule` load for an unrelated reason, so compatibility is proven at the data-access
+layer through the application's own schema rather than through a booted container.
