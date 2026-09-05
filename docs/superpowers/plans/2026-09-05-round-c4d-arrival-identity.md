@@ -1,0 +1,247 @@
+# Round C.4D — complete arrival identity
+
+Plan. Not yet executed.
+
+C.4 froze the *static* universe. C.4D closes the two arrival kinds it could not represent, so that
+every legitimate arrival has one immutable, Call-owned identity **before** the first consumer is
+migrated onto the canonical resolver in C.5.
+
+The missing abstraction is not "transient Squad support" or "dynamic Squad support":
+
+> **A completed handoff must durably identify the exact frozen arrival configuration that became
+> active.**
+
+---
+
+## The defect, stated precisely
+
+`call_handoff_boundaries` records `to_member_name` — a **name**. Verified against the schema, not
+assumed. A name is not an identity:
+
+```
+destination X: transient Squad { specialist, artifactPlan = X }
+destination Y: transient Squad { specialist, artifactPlan = Y }
+```
+
+Both legitimately contain `specialist`. After the fact, nothing distinguishes which arrived, so
+the artifact resolver cannot answer *which frozen configuration produced generation 3* without
+guessing from names.
+
+---
+
+## Where it integrates
+
+Audited before proposing any change (`runtime-session.ts`):
+
+```
+ 972   const resolved = await this.squad.resolveTarget(outcome.target)
+1024   prepareHandoffStructure(...)
+1033   applyTransfer(resolved, projected)
+1039   completeHandoffStructure(handoffNumber)
+1301     └── convergeRecordingDesire  (4E.1)
+```
+
+The freeze slots **between 972 and 1024**. Nothing existing is reordered:
+
+```
+resolve destination
+  → freeze arrival            NEW, execution-fenced, committed
+  → prepare boundary          references arrival_id
+  → applyTransfer
+  → complete boundary
+  → restate producers
+```
+
+Invariant: **no successful transfer may result in an active destination that lacks immutable
+arrival truth.** For dynamic destinations the freeze must commit *before* the transfer, never
+after — a post-transfer freeze that fails leaves the Call executing in a universe that cannot be
+reconstructed.
+
+---
+
+## Persistence
+
+`0047` is frozen. Next migration is **`0048`**, forward-only.
+
+New table `call_runtime_arrivals`, with the boundary carrying `arrival_id` rather than absorbing a
+growing destination payload — 4D boundaries are stable structural history and stay that way.
+
+```
+call_runtime_arrivals
+  id                          deterministic: (org_id, call_id, handoff_number)
+  org_id, call_id
+  handoff_number
+  origin                      static | transient | dynamic
+  destination_kind            assistant | squad
+  source_member_name
+  target_saved_resource_id    nullable -- null for transient
+  frozen_inputs               jsonb: resolution INPUTS, never resolved output
+  created_by_execution_attempt
+  created_at
+```
+
+Database invariants, each enforced rather than documented:
+
+- composite `(org_id, call_id)` ownership; no cross-Call or cross-org reference is representable
+- immutable after insert (trigger, in the style of `enforce_runtime_session_dispatch_execution`)
+- deterministic uniqueness — one arrival per logical completed transfer
+- no FK to any mutable live resource
+- `call_handoff_boundaries.arrival_id` → composite FK, so a boundary cannot reference another
+  Call's arrival
+
+**Freeze inputs, never resolved output.** This is the C.4 rule (`553e20d`, corrected in `6fe3f2c`)
+and it applies unchanged: had C.4 frozen an interpretation, the precedence correction would have
+become a historical-compatibility problem for every admitted Call.
+
+**No plaintext secrets.** Arrivals may carry references and provenance only — never decrypted
+material. A transient Assistant definition is validated through the existing snapshot schema
+before it is frozen.
+
+---
+
+## C.4D.1 — transient inline Squad arrival
+
+Simpler, because the definition is already frozen on the source destination (`70712a8`). No fake
+saved-Squad identity is invented and no `(call_id, squad_id)` universe node is created for
+something with no durable Squad id. The transient definition is frozen as an **arrival-owned**
+immutable graph, addressed by `arrival_id`.
+
+```
+last completed boundary → AR1 → transient Squad T → member specialist → frozen ArtifactPlan
+```
+
+Repeated transient destinations must stay distinguishable: `arrivalId(T1) != arrivalId(T2)` even
+when both members are called `specialist`.
+
+## C.4D.2 — dynamic freeze-at-entry
+
+The security- and concurrency-sensitive half.
+
+**Execution-fenced.** Appending an arrival is a mutation of Call runtime truth, so
+`freezeArrival(authority, …)` requires the same canonical `RuntimeExecutionAuthority` used by
+structural prepare/complete, recording, and worker ownership — and asserts it **live**
+(`assertLiveExecutionOwner`), not shape-only. 4E established both that this fence works and that
+`validateExecutionAuthority` alone never reads the database.
+
+Per the Task-7 split, already load-bearing in this codebase:
+
+```
+ordinary persistence/provider failure  → may degrade where designed
+execution ownership failure            → fatal to that worker, never swallowed
+```
+
+**Retry semantics.** A routing server that answers revision 7, then revision 8 after a network
+ambiguity, must not silently change the Call:
+
+```
+no frozen arrival exists  → resolution may execute
+frozen arrival exists     → REPLAY it; do not re-resolve live
+```
+
+Deterministic identity gives retry safety, not permission to rewrite history — the same philosophy
+as 4D structural state. So:
+
+```
+same arrival identity + byte-equivalent inputs      → idempotent success
+same arrival identity + conflicting definition      → fail closed, invariant violation
+```
+
+Never update the old arrival to the newer live definition. The Call already owns the first frozen
+fact. This also stops an external routing endpoint from changing Call behaviour on retry.
+
+**Kind discrimination.** A dynamic response is validated into the discriminated runtime contract
+*before* freezing. C.1's rule holds: `kind=assistant` reads the assistant override surface only,
+`kind=squad` the squad surface only. Behaviour is never decided by "both columns happened to be
+non-null."
+
+---
+
+## RuntimeGraphDirectory identity
+
+`RuntimeGraphDirectory` currently takes Call identity as optional and raises a typed error at
+invocation. C.4D makes arrival resolution strictly more Call-specific, so the runtime composition
+path makes Call identity **non-optional** — illegal states unconstructable rather than caught late.
+
+Scoped deliberately: not the full `ControlPlaneGraphResolver` / `RuntimeGraphDirectory` split,
+which stays a C.6 item. A Nest **composition/boot test** is required, because direct-construction
+unit tests have already hidden a DI bug once in this project (`61c9c8c`, where 782 unit tests
+passed against a non-booting build).
+
+---
+
+## Tasks
+
+| # | Task | Kind |
+|---|---|---|
+| 1 | `0048` migration: `call_runtime_arrivals`, `boundaries.arrival_id`, immutability trigger | schema |
+| 2 | Direct-SQL invariant tests — immutability, composite ownership, cross-Call impossible | test |
+| 3 | Arrival freeze service, execution-fenced, deterministic identity, replay-not-re-resolve | prod |
+| 4 | Transient arrival freeze + resolver (C.4D.1) | prod |
+| 5 | Dynamic freeze-at-entry, validated and committed before transfer (C.4D.2) | prod |
+| 6 | Boundary linkage + ordering wired at `runtime-session.ts:972→1024` | prod |
+| 7 | `RuntimeGraphDirectory` required Call identity + Nest composition test | prod |
+| 8 | Integration suite, 16 cases below | test |
+| 9 | Mutation battery M1–M12 | verification |
+| 10 | C.4D ledger | docs |
+
+## Tests
+
+```
+TRANSIENT
+ 1  two transient Squads both containing "specialist" → distinct arrivals, correct final policy
+ 2  transient definition frozen; later control-plane edits irrelevant
+ 3  repeated A→T→A→T → distinct visits, stable underlying definition
+ 4  transient Assistant vs transient Squad → correct discriminated resolution
+
+DYNAMIC
+ 5  dynamic Squad → frozen before transfer → transfer succeeds
+ 6  freeze fails → transfer does not occur
+ 7  stale execution attempts freeze → rejected, NO arrival row
+ 8  ownership lost after freeze, before transfer → stale worker cannot transfer
+ 9  ambiguous retry after commit → replays frozen arrival, server not re-consulted
+10  same identity + conflicting payload → fail closed
+11  dynamic destination from another org → rejected before freezing
+12  wrong override surface for kind → discriminator holds
+
+HISTORY / ARTIFACT
+13  final transient member controls fullMessageHistoryEnabled
+14  final dynamic-Squad member controls it from frozen state
+15  all three producers disabled → arrival still resolves the member structurally
+16  zero artifact rows → arrival still resolvable
+```
+
+Group 3 is what makes C.5+ safe: arrival identity must be resolvable from **structural** truth
+alone, with every producer silent.
+
+## Mutations
+
+```
+M1  resolve transient member by name only          M7  kind inferred from populated column
+M2  arrival identity not persisted on boundary     M8  live Squad read after dynamic freeze
+M3  transfer before dynamic freeze commits         M9  live Assistant read after transient freeze
+M4  execution fence removed                        M10 same-name transient Squads collapse
+M5  dynamic destination re-resolved on retry       M11 arrival from another org accepted
+M6  conflicting retry overwrites arrival           M12 missing arrival falls back to live
+```
+
+Harness discipline, now project policy (`94ca4fb`): **baseline GREEN → mutate → meaningful failure
+→ restore → baseline GREEN.** A mutation with zero failures is a test gap, never a pass. Tests 7
+and 8 must additionally prove their own precondition — 4E established that a rejected setup
+statement and a real ownership violation are indistinguishable to a test that does not check.
+
+---
+
+## Sequence this unblocks
+
+```
+C.4   static frozen universe          ✅ 1aa1611 (frozen checkpoint)
+C.4D  arrival completeness            THIS PLAN
+C.5   recording → canonical resolver
+C.6   variables / tools / directory identity
+C.7   transcript      C.8  logging     C.9  full message history
+C.16  effective-config fingerprint, including handoffPolicy
+```
+
+C.5 is deliberately boring afterwards: ask the canonical resolver for the active member, derive the
+policy. Migrating recording first would bake an incomplete identity model into the first consumer
+and force a second migration once transient and dynamic arrivals become representable.
