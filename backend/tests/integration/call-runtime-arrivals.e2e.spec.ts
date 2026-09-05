@@ -236,4 +236,39 @@ describe.sequential("call runtime arrivals", () => {
     `) as unknown as Array<{ squadId: string }>;
     expect(orphan!.squadId).toBe("squad_B");
   });
+
+  it("refuses to hard-delete a Call that owns arrivals, as it does for any Call", async () => {
+    // Executed rather than reasoned about, and it corrected the design. `0049` assumed a cascade
+    // would remove arrivals without firing their row trigger; cascades DO fire row triggers, so
+    // the first instinct was to add a pg_trigger_depth() escape for retention.
+    //
+    // That would have been wrong. `call_state_transitions` (0011) already rejects every delete
+    // unconditionally, so a Call cannot be hard-deleted in this schema AT ALL -- with or without
+    // arrivals. Retention here is not delete-based, and giving arrivals an escape the Call's own
+    // transition log does not have would make them the weakest link in Call history.
+    const callId = await makeCall("a");
+    await insertArrival({ id: "cra_ret1", callId, operationId: "cao_ret1" });
+    expect(await rejects(db.db.execute(sql`DELETE FROM calls WHERE id = ${callId}`))).toBe("rejected");
+    // The arrival is untouched, and so is the Call.
+    const rows = await db.db.execute(sql`
+      SELECT id FROM call_runtime_arrivals WHERE id = ${"cra_ret1"}
+    `);
+    expect(rows as unknown as unknown[]).toHaveLength(1);
+  });
+
+  it("refuses a hard organization delete the same way", async () => {
+    // The cascade reaches Calls, and stops at the same append-only boundary.
+    expect(await rejects(db.db.execute(sql`
+      DELETE FROM organizations WHERE id = ${orgs.a!.orgId}
+    `))).toBe("rejected");
+  });
+
+  it("still refuses a direct arrival delete while the Call is alive", async () => {
+    // The row can never be removed on its own, which is the property the trigger exists for.
+    const callId = await makeCall("a");
+    await insertArrival({ id: "cra_ret3", callId, operationId: "cao_ret3" });
+    expect(await rejects(db.db.execute(sql`
+      DELETE FROM call_runtime_arrivals WHERE id = ${"cra_ret3"}
+    `))).toBe("rejected");
+  });
 });
