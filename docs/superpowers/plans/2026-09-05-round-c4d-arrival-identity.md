@@ -245,3 +245,71 @@ C.16  effective-config fingerprint, including handoffPolicy
 C.5 is deliberately boring afterwards: ask the canonical resolver for the active member, derive the
 policy. Migrating recording first would bake an incomplete identity model into the first consumer
 and force a second migration once transient and dynamic arrivals become representable.
+
+---
+
+# Audit of the existing handoff path
+
+Performed before any production change, to place the freeze without disturbing refusal or failure
+semantics that are currently correct. Line numbers are `runtime-session.ts` at `1aa1611`.
+
+```
+ 933  planHandoff(...)                    -> decision
+ 942  rejected | unsupported | limit-reached  -> handoff.rejected logged
+ 952    rejected       -> spoken, isError, call continues
+ 956    unsupported    -> isError, no speech
+ 959    limit-reached  -> spoken, may end call
+ 967  outcome.startMessage spoken WHILE THE CURRENT MEMBER STILL HOLDS THE CALL
+ 971  abort check
+ 972  resolveTarget(outcome.target)       <- transient/dynamic resolution happens HERE
+ 973    null -> handoff.failed, "The intended assistant is unavailable.", call continues
+ 983  abort check
+ 987  extractVariables + aliases + destination variable overrides
+1012  projectContext
+1024  prepareHandoffStructure
+1033  applyTransfer
+1039  completeHandoffStructure
+1301    convergeRecordingDesire   (4E.1)
+```
+
+## Where the freeze goes
+
+**Immediately after `resolveTarget` (972), before `extractVariables` (987).**
+
+`resolved` is complete at 972 — it already carries `variableOverrides`, the destination kind and,
+for transient destinations, the inline definition — so nothing later is required to build the
+frozen inputs. Placing the freeze before variable extraction means a freeze failure leaves the
+**least residue**: `extractVariables` mutates the variable bag and is deliberately ordered before
+activation so the arriving member's first turn can use what was carried across. Freezing after it
+would mean a failed freeze had already mutated live session state for a transfer that never
+happened.
+
+## Semantics that must not change
+
+| Existing behaviour | Constraint on C.4D |
+|---|---|
+| Three refusal decisions, each with a distinct return shape | All return before 972. The freeze must never run for a refusal — a refused handoff has no arrival |
+| `resolveTarget` -> null is a **failed handoff**, not a refusal: the call continues | A freeze failure must behave the same way, not drop the caller |
+| `startMessage` is spoken **before** resolution (967) | The caller may already have heard "transferring you now" when a freeze fails. This is not a regression — today's unresolved-destination path has exactly the same property — but it means the freeze must not introduce a *new* silent dead end |
+| Two abort checks (971, 983) | Preserved. An arrival committed before an abort is orphaned, which is the same shape as 4D's `prepared` boundary with no `completed`: evidence of an attempt, not a claim of one |
+| `extractVariables` runs before activation | The freeze goes before it, not between it and the transfer |
+
+## Failure classification at the freeze
+
+The Task-7 split applies unchanged, and this is the point where getting it wrong would be worst:
+
+```
+execution ownership failure   -> fatal to the worker, rethrown, never degraded
+any other freeze failure      -> NO transfer, call continues, isError
+                                 (same shape as destination-unresolved at 973)
+```
+
+The second line is what enforces the round's invariant: no successful transfer may result in an
+active destination lacking immutable arrival truth. A freeze that cannot commit therefore cancels
+the transfer rather than proceeding without it.
+
+## Consequence for retry
+
+An arrival keyed deterministically by `(org_id, call_id, handoff_number)` and committed before an
+abort is *replayed*, not re-resolved, when the same handoff is retried. That is the intended
+behaviour for the dynamic case and it falls out of placing the freeze here rather than later.
