@@ -174,6 +174,8 @@ export class RuntimeGraphDirectory implements SquadRuntimeDirectory {
       memberName: member.memberName,
       snapshot: member.snapshot,
       assistantVersionId: member.assistantVersionId,
+      // The node this member belongs to. A name alone cannot identify a member across nodes.
+      squadNodeKey: graph.squadId,
       enteredSquad,
       variableOverrides: this.variableOverridesFor(memberName),
     };

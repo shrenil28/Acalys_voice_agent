@@ -1,0 +1,308 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { NestFastifyApplication } from "@nestjs/platform-fastify";
+import { eq, sql } from "drizzle-orm";
+import { Database } from "../../src/common/db/database.js";
+import { callHandoffBoundaries } from "../../src/common/db/schema.js";
+import {
+  CanonicalActiveMemberService,
+} from "../../src/modules/runtime/effective-member/canonical-active-member.service.js";
+import { ArrivalFreezeService } from "../../src/modules/runtime/arrivals/arrival-freeze.service.js";
+import { ContextSnapshotService } from "../../src/modules/runtime/context-history/context-snapshot.service.js";
+import { RuntimeExecutionService } from "../../src/modules/runtime/runtime-execution.service.js";
+import { RuntimeProvisioningService } from "../../src/modules/runtime/runtime-provisioning.service.js";
+import { RuntimeToolResolutionService } from "../../src/modules/runtime/runtime-tool-resolution.service.js";
+import { RuntimeSquadResolutionService } from "../../src/modules/runtime/runtime-squad-resolution.service.js";
+import { deriveEffectiveRecordingPlan } from "../../src/modules/runtime/recording/recording-plan.js";
+import type { RuntimeExecutionAuthority } from "../../src/modules/runtime/runtime-execution-fence.js";
+import type {
+  EnsureRuntimeAgentDispatchInput, EnsureRuntimeRoomInput, MintRuntimeParticipantInput, RuntimeRoomAdapter,
+} from "../../src/modules/runtime/runtime-room-adapter.js";
+import type { TransportDispatchInput } from "../../src/modules/calls/call-transport-provider.js";
+import { createIntegrationApp, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
+
+/**
+ * C.5 — one canonical answer to "who is serving this Call right now".
+ *
+ * The chain, every link exact:
+ *
+ *   latest COMPLETED boundary -> its arrival -> the frozen node and member it names
+ *
+ * The property that makes the consumer migration safe: a consumer must behave identically
+ * however the member was reached. Whether the node was admitted, reachable, transient or
+ * dynamically routed is invisible above the resolver.
+ */
+
+const PASSWORD = "correct-horse-battery-staple";
+
+function json<T>(response: { body: string }): T { return JSON.parse(response.body) as T; }
+
+class FakeRoomAdapter implements RuntimeRoomAdapter {
+  readonly provider = "livekit" as const;
+  readonly serverUrl = "wss://runtime.test.invalid";
+  private dispatches = 0;
+  async ensureRoom(_input: EnsureRuntimeRoomInput): Promise<void> {}
+  async ensureAgentDispatch(_input: EnsureRuntimeAgentDispatchInput): Promise<{ dispatchId: string }> {
+    this.dispatches += 1;
+    return { dispatchId: `AD_cam_${this.dispatches}` };
+  }
+  async mintParticipant(_input: MintRuntimeParticipantInput) {
+    return { participantToken: "signed-token", expiresAt: new Date("2030-01-01T00:05:00.000Z") };
+  }
+  async deleteAgentDispatch(): Promise<void> {}
+  async deleteRoom(): Promise<void> {}
+}
+
+describe.sequential("canonical active member", () => {
+  let app: NestFastifyApplication;
+  let db: Database;
+  let canonical: CanonicalActiveMemberService;
+  let arrivals: ArrivalFreezeService;
+  let snapshots: ContextSnapshotService;
+  let executions: RuntimeExecutionService;
+  let provisioning: RuntimeProvisioningService;
+  let resolution: RuntimeSquadResolutionService;
+  let cookie: string;
+  let orgId: string;
+
+  beforeAll(async () => {
+    await recreateTestDatabase();
+    app = await createIntegrationApp();
+    db = app.get(Database);
+    canonical = app.get(CanonicalActiveMemberService);
+    arrivals = app.get(ArrivalFreezeService);
+    snapshots = app.get(ContextSnapshotService);
+    executions = app.get(RuntimeExecutionService);
+    resolution = app.get(RuntimeSquadResolutionService);
+    provisioning = new RuntimeProvisioningService(db, new FakeRoomAdapter(), app.get(RuntimeToolResolutionService));
+
+    const signup = await inject({
+      method: "POST", url: "/dashboard/v1/auth/signup",
+      payload: { email: "canonical-member@example.com", password: PASSWORD, organizationName: "Canonical Org" },
+    });
+    expect(signup.statusCode).toBe(201);
+    cookie = sessionCookie(signup.headers["set-cookie"]);
+    orgId = json<any>(signup).organization.id;
+  }, 180_000);
+
+  afterAll(async () => { await app?.close(); });
+
+  function inject(options: Parameters<NestFastifyApplication["inject"]>[0]) {
+    return app.getHttpAdapter().getInstance().inject(options as any);
+  }
+
+  async function assistant(name: string, recording: boolean): Promise<string> {
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/assistants", headers: { cookie },
+      payload: { name: `${name} ${Math.random().toString(36).slice(2, 7)}` },
+    });
+    const created2 = json<any>(created);
+    const advanced = await inject({
+      method: "PATCH", url: `/dashboard/v1/assistants/${created2.id}/advanced`,
+      headers: { cookie, "if-match": created.headers.etag as string },
+      payload: { recordingEnabled: recording },
+    });
+    expect(advanced.statusCode).toBe(200);
+    const published = await inject({
+      method: "POST", url: `/dashboard/v1/assistants/${created2.id}/publish`,
+      headers: { cookie, "if-match": advanced.headers.etag as string }, payload: {},
+    });
+    expect(published.statusCode).toBe(200);
+    return created2.id as string;
+  }
+
+  /** A Call admitted into a Squad, with a claimed execution. */
+  async function admitted(label: string, members: Array<{ name: string; recording: boolean }>) {
+    const ids: Record<string, string> = {};
+    for (const m of members) ids[m.name] = await assistant(`${label} ${m.name}`, m.recording);
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/squads", headers: { cookie },
+      payload: {
+        name: `${label} ${Math.random().toString(36).slice(2, 7)}`,
+        entryMemberName: members[0]!.name,
+        members: members.map((m) => ({ assistantId: ids[m.name], memberName: m.name })),
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const squadId = json<any>(created).id as string;
+
+    const call = await inject({
+      method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+      payload: { transport: { type: "web" }, squadId },
+    });
+    expect(call.statusCode).toBe(201);
+    const callBody = json<any>(call);
+    const callId = callBody.id as string;
+
+    const provisioned = await provisioning.provision({
+      attemptId: `att_${label}`, callId, orgId,
+      providerIdempotencyKey: `acalys-call-${callId}`,
+      runtime: {
+        assistantVersionId: callBody.resolvedAssistantVersionId,
+        assistantVersion: callBody.resolvedAssistantVersion,
+        toolVersions: [],
+      },
+    } as unknown as TransportDispatchInput);
+    const claim = await executions.claim(provisioned.id, `w-${label}`, `j-${label}`);
+    const authority: RuntimeExecutionAuthority = {
+      sessionId: provisioned.id, attempt: claim.attempt,
+      workerId: `w-${label}`, jobId: `j-${label}`, leaseToken: claim.leaseToken,
+    };
+    const graph = await resolution.resolveFrozenSquad(orgId, callId, squadId);
+    const memberAssistantIds = ids;
+    const entry = graph.members.find((m) => m.memberName === members[0]!.name)!;
+    return {
+      callId, squadId, authority, claim, graph, memberAssistantIds,
+      entry: {
+        memberName: entry.memberName, snapshot: entry.snapshot,
+        assistantVersionId: entry.assistantVersionId,
+      },
+    };
+  }
+
+  /** Turn recording on for a published Assistant and publish again. */
+  async function republishWithRecording(assistantId: string): Promise<boolean> {
+    const current = await inject({
+      method: "GET", url: `/dashboard/v1/assistants/${assistantId}`, headers: { cookie },
+    });
+    if (current.statusCode !== 200) return false;
+    const advanced = await inject({
+      method: "PATCH", url: `/dashboard/v1/assistants/${assistantId}/advanced`,
+      headers: { cookie, "if-match": current.headers.etag as string },
+      payload: { recordingEnabled: true },
+    });
+    if (advanced.statusCode !== 200) return false;
+    const published = await inject({
+      method: "POST", url: `/dashboard/v1/assistants/${assistantId}/publish`,
+      headers: { cookie, "if-match": advanced.headers.etag as string }, payload: {},
+    });
+    return published.statusCode === 200;
+  }
+
+  /** Freeze an arrival and complete a boundary for it, i.e. a transfer that linearized. */
+  async function transfer(ctx: Awaited<ReturnType<typeof admitted>>, input: {
+    toMemberName: string; handoffNumber: number; toolCallId: string; complete?: boolean;
+  }) {
+    const arrival = await arrivals.freeze(ctx.authority, {
+      orgId, callId: ctx.callId, sourceHandoffGeneration: input.handoffNumber - 1,
+      toolCallId: input.toolCallId, origin: "admitted", destinationKind: "squad",
+      sourceMemberName: ctx.entry.memberName,
+      frozenInputs: {
+        resolvedMemberName: input.toMemberName,
+        resolvedSquadNodeKey: ctx.squadId,
+      },
+    });
+    await snapshots.prepare({
+      authority: ctx.authority, orgId, callId: ctx.callId,
+      handoffNumber: input.handoffNumber, executionAttempt: ctx.authority.attempt,
+      fromMemberName: ctx.entry.memberName, toMemberName: input.toMemberName,
+      contextPlanType: "last-n", contextPlanSafeParameters: {},
+      outgoingGenerationLastCommitOrdinal: 0, projectedMessageIds: [],
+      arrivalId: arrival.id,
+    });
+    if (input.complete !== false) {
+      await snapshots.complete({
+        authority: ctx.authority, orgId, callId: ctx.callId, handoffNumber: input.handoffNumber,
+      });
+    }
+    return arrival;
+  }
+
+  it("serves the admitted entry member before any handoff completes", async () => {
+    const ctx = await admitted("entry", [{ name: "a", recording: true }, { name: "b", recording: false }]);
+    const active = await canonical.resolveActive({ orgId, callId: ctx.callId, entry: ctx.entry });
+    expect(active.memberName).toBe("a");
+    expect(active.source).toBe("admitted_entry");
+    expect(active.arrivalId).toBeNull();
+  });
+
+  it("serves the member a completed arrival names", async () => {
+    const ctx = await admitted("completed", [{ name: "a", recording: true }, { name: "b", recording: false }]);
+    const arrival = await transfer(ctx, { toMemberName: "b", handoffNumber: 1, toolCallId: "tc-1" });
+
+    const active = await canonical.resolveActive({ orgId, callId: ctx.callId, entry: ctx.entry });
+    expect(active.memberName).toBe("b");
+    expect(active.arrivalId).toBe(arrival.id);
+    expect(active.source).toBe("completed_arrival");
+    // And the policy follows the member, not the entry.
+    expect(deriveEffectiveRecordingPlan({
+      assistantVersionId: active.assistantVersionId, snapshot: active.snapshot,
+    }).recordingEnabled).toBe(false);
+  });
+
+  it("keeps the source member active while a boundary is only prepared", async () => {
+    // A prepared boundary records that a transfer was ABOUT to be attempted. Treating it as a
+    // transition would hand the Call to a member it never reached.
+    const ctx = await admitted("prepared", [{ name: "a", recording: true }, { name: "b", recording: false }]);
+    await transfer(ctx, { toMemberName: "b", handoffNumber: 1, toolCallId: "tc-1", complete: false });
+
+    const active = await canonical.resolveActive({ orgId, callId: ctx.callId, entry: ctx.entry });
+    expect(active.memberName).toBe("a");
+    expect(active.source).toBe("admitted_entry");
+  });
+
+  it("never activates an orphan arrival", async () => {
+    // Frozen, then the Call aborted before any boundary referenced it. It is evidence of an
+    // attempt, and must not serve the caller.
+    const ctx = await admitted("orphan", [{ name: "a", recording: true }, { name: "b", recording: false }]);
+    await arrivals.freeze(ctx.authority, {
+      orgId, callId: ctx.callId, sourceHandoffGeneration: 0, toolCallId: "tc-orphan",
+      origin: "admitted", destinationKind: "squad", sourceMemberName: "a",
+      frozenInputs: { resolvedMemberName: "b", resolvedSquadNodeKey: ctx.squadId },
+    });
+    const active = await canonical.resolveActive({ orgId, callId: ctx.callId, entry: ctx.entry });
+    expect(active.memberName).toBe("a");
+    expect(active.arrivalId).toBeNull();
+  });
+
+  it("follows the latest completed handoff, not the newest arrival", async () => {
+    // A later arrival exists but never completed. The Call is served by the last transition that
+    // actually linearized.
+    const ctx = await admitted("latest", [
+      { name: "a", recording: true }, { name: "b", recording: false }, { name: "c", recording: true },
+    ]);
+    await transfer(ctx, { toMemberName: "b", handoffNumber: 1, toolCallId: "tc-1" });
+    await transfer(ctx, { toMemberName: "c", handoffNumber: 2, toolCallId: "tc-2", complete: false });
+
+    const active = await canonical.resolveActive({ orgId, callId: ctx.callId, entry: ctx.entry });
+    expect(active.memberName).toBe("b");
+  });
+
+  it("fails closed on a completed handoff that names no arrival", async () => {
+    // Exposed by a surviving mutation. Skipping such a boundary would fall back to an EARLIER
+    // member or to the entry member -- both of which claim the Call is served by someone it
+    // demonstrably left. Only pre-C.4D boundaries can be in this state, which is precisely where
+    // a quiet wrong answer would do the most damage.
+    const ctx = await admitted("dangling", [{ name: "a", recording: true }, { name: "b", recording: false }]);
+    await transfer(ctx, { toMemberName: "b", handoffNumber: 1, toolCallId: "tc-1" });
+    await db.db.execute(sql`
+      UPDATE call_handoff_boundaries SET arrival_id = NULL WHERE call_id = ${ctx.callId}
+    `);
+    await expect(canonical.resolveActive({ orgId, callId: ctx.callId, entry: ctx.entry }))
+      .rejects.toMatchObject({ code: "RUNTIME_ACTIVE_MEMBER_UNATTRIBUTABLE" });
+
+    // Non-vacuity: the boundary really is completed, so this is the dangerous case and not a
+    // Call that simply never transferred.
+    const [row] = await db.db.select().from(callHandoffBoundaries)
+      .where(eq(callHandoffBoundaries.callId, ctx.callId)).limit(1);
+    expect(row!.state).toBe("completed");
+  });
+
+  it("is unaffected by a republish of the member's Assistant", async () => {
+    // The node is frozen. A control-plane edit after admission cannot reach a running Call.
+    const ctx = await admitted("republish", [{ name: "a", recording: true }, { name: "b", recording: false }]);
+    await transfer(ctx, { toMemberName: "b", handoffNumber: 1, toolCallId: "tc-1" });
+    const before = await canonical.resolveActive({ orgId, callId: ctx.callId, entry: ctx.entry });
+
+    // Republish the member's Assistant with recording turned ON. Asserted rather than
+    // conditional: a lookup that quietly found nothing would make this test pass without ever
+    // republishing anything.
+    const republished = await republishWithRecording(ctx.memberAssistantIds.b!);
+    expect(republished).toBe(true);
+
+    const after = await canonical.resolveActive({ orgId, callId: ctx.callId, entry: ctx.entry });
+    expect(after.assistantVersionId).toBe(before.assistantVersionId);
+    expect(deriveEffectiveRecordingPlan({
+      assistantVersionId: after.assistantVersionId, snapshot: after.snapshot,
+    }).recordingEnabled).toBe(false);
+  });
+});

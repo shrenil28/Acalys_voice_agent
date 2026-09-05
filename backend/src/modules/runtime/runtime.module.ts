@@ -24,6 +24,7 @@ import { ArtifactHistorySelectorService } from "./context-history/artifact-histo
 import { ContextSnapshotService } from "./context-history/context-snapshot.service.js";
 import { ArrivalFreezeService } from "./arrivals/arrival-freeze.service.js";
 import { DynamicUniverseFreezeService } from "./arrivals/dynamic-universe-freeze.service.js";
+import { CanonicalActiveMemberService } from "./effective-member/canonical-active-member.service.js";
 import { CallArtifactHistoryResolutionService } from "./context-history/call-artifact-history-resolution.service.js";
 
 @Module({
@@ -65,6 +66,7 @@ import { CallArtifactHistoryResolutionService } from "./context-history/call-art
     ContextSnapshotService,
     ArrivalFreezeService,
     DynamicUniverseFreezeService,
+    CanonicalActiveMemberService,
     CallArtifactHistoryResolutionService,
     WebRuntimeAdmissionService,
     RuntimeProvisioningService,
@@ -92,6 +94,7 @@ import { CallArtifactHistoryResolutionService } from "./context-history/call-art
     ContextSnapshotService,
     ArrivalFreezeService,
     DynamicUniverseFreezeService,
+    CanonicalActiveMemberService,
     CallArtifactHistoryResolutionService,
     WebRuntimeAdmissionService,
     RuntimeProvisioningService,

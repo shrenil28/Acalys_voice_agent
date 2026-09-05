@@ -54,6 +54,14 @@ export type ResolvedHandoffTarget = {
    */
   assistantVersionId?: string | null;
   /**
+   * WHICH frozen universe node this member belongs to.
+   *
+   * A member name is only unique inside one node -- two transient Squads may each define a
+   * `specialist` -- so a consumer reconstructing the active member later needs the node as well
+   * as the name. Carried here so the arrival can freeze it and nothing has to guess afterwards.
+   */
+  squadNodeKey?: string | null;
+  /**
    * Whether this handoff moved the call into a different Squad.
    *
    * Tracked because Squad-to-Squad nesting is bounded separately from the handoff count: ten

@@ -1044,6 +1044,7 @@ export class RuntimeSession {
             squadOverrides: destination.squadOverrides,
             resolvedMemberName: resolved.memberName,
             resolvedAssistantVersionId: resolved.assistantVersionId ?? null,
+            resolvedSquadNodeKey: resolved.squadNodeKey ?? null,
           },
         });
         arrivalId = arrival.id;

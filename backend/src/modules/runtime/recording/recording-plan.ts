@@ -15,7 +15,13 @@ export type EffectiveRecordingPlan = {
   /** Frozen evidence of what this was derived from, stored verbatim for explainability. */
   readonly evidence: {
     readonly source: "admitted_assistant_version";
-    readonly assistantVersionId: string;
+    /**
+     * Null for a transient member, whose configuration was never published and so has no version
+     * identity. The absence is recorded rather than papered over: a plan derived from an inline
+     * definition has different provenance from one derived from a published version, and a
+     * placeholder id would claim a version that does not exist.
+     */
+    readonly assistantVersionId: string | null;
     readonly recordingEnabled: boolean;
     readonly privacyMode: boolean;
   };
@@ -44,7 +50,7 @@ export const DEFAULT_RECORDING_FORMAT: RecordingFormat = "ogg";
  * reach a live read from inside this function.
  */
 export function deriveEffectiveRecordingPlan(input: {
-  assistantVersionId: string;
+  assistantVersionId: string | null;
   snapshot: AssistantVersionSnapshot;
 }): EffectiveRecordingPlan {
   const advanced = input.snapshot.advanced;
