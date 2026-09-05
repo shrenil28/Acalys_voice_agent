@@ -38,10 +38,12 @@ Squad-global tier applied last (`6fe3f2c` already corrected Acalys to global-win
 | 2 | `TransientSquadSchema` is `.strict()` with no `membersOverrides` key, and `resolveTransientSquad` returns `overrides: {}` | **PARITY GAP.** A saved Squad supports `membersOverrides` (`public-squad.schemas.ts`, `graph.overrides`); an inline one cannot express it at all. Vapi's `CreateSquadDTO` carries it either way, so a Vapi-valid transient Squad is rejected here with `TRANSIENT_SQUAD_INVALID` |
 | 3 | Transient members are built with `handoffTools: []` | **PARITY GAP.** Vapi's `SquadMemberDTO` has `assistantDestinations`, so a transient member can hand off. In Acalys it is a dead end |
 | 4 | `policy: {}` — the admitted Squad's limits govern the whole Call | **ACALYS_POLICY.** Deliberate and documented: an inline definition must not raise a ceiling the operator set. Vapi's transient Squads have no separate limit surface to contradict this |
-| 5 | Saved Assistant references inside a transient Squad are refused | **ACALYS_POLICY.** Resolving one needs an org to scope by, and a destination reaching another tenant's Assistants by id is the hole that must not exist. Vapi's `SquadMemberDTO` does allow `assistantId`; ours deliberately does not |
+| 5 | Saved Assistant references inside a transient Squad are refused | **PARITY GAP -> Task 3B.** Reclassified: Vapi's `SquadMemberDTO` exposes `assistantId`, so a blanket refusal is an externally visible divergence, not a neutral policy. The tenancy concern is real but is solved by org-scoping the lookup, not by refusing it -- a foreign-org Assistant must be observationally identical to a nonexistent one, sharing the same failure shape |
 | 6 | Liquid inside `destination.assistantOverrides.variableValues` | **UNKNOWN.** Vapi's docs state these are not resolved at handoff time. Not verifiable from the schema, and not currently exercised by Acalys. Recorded, not implemented either way |
 
-Findings 4 and 5 are policy divergences we are choosing. They are listed so the divergence is a
+Finding 4 is a policy divergence we are choosing. Finding 5 was first classified that way and is
+corrected above: a universal refusal is safer than an unsafe lookup, but it is still a parity gap,
+and "safer than the wrong alternative" is not the same as "compatible". They are listed so the divergence is a
 decision on the record rather than an accident, per the two-gate rule.
 
 ## The invariant Task 3 must establish
@@ -65,3 +67,36 @@ arrivalId(T1) != arrivalId(T2)
 final active member resolves via boundary -> arrival -> exact inline Squad,
 never from memberName alone
 ```
+
+
+---
+
+## Task 3A — closed
+
+`membersOverrides` is accepted and carried as the Squad-global tier, and a transient Squad's
+identity is now derived from the definition itself rather than from its entry member's name.
+
+Identity is the canonical-JSON digest of the parsed definition, so key order in the caller's
+payload cannot change it while any semantic difference -- including the global override tier --
+does. Two Squads that both call their entry member `specialist` are now distinguishable.
+
+Mutations, all meaningful:
+
+```
+identity from entryMemberName   -> 2 tests fail (the original defect)
+overrides hard-coded to empty   -> 2 tests fail
+membersOverrides dropped        -> 3 tests fail
+```
+
+## Task 3B — required before transient parity may be called complete
+
+```
+transient member assistantDestinations / onward handoff
+nesting and recursion bounds
+same-tenant saved Assistant references, org-scoped
+  foreign-org and nonexistent -> observationally identical, same failure shape
+```
+
+Deliberately excluded from 3A: onward handoff changes runtime traversal, next-hop resolution and
+recursion bounds, which need their own adversarial tests rather than riding along in an
+identity-and-freeze change.

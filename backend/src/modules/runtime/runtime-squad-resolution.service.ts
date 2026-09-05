@@ -8,6 +8,9 @@ import { Database } from "../../common/db/database.js";
 import { assistantVersions, callRuntimeSquadGraphs } from "../../common/db/schema.js";
 import { and, eq, inArray } from "drizzle-orm";
 import { verifyAssistantVersionSnapshot } from "../assistants/assistant-version-integrity.js";
+import { createHash } from "node:crypto";
+import { canonicalJson } from "../../common/security/canonical-json.js";
+import { deriveArtifactId } from "./artifacts/derived-identity.js";
 import type { SquadHandoffToolEntity, SquadMemberEntity } from "../squads/squad.types.js";
 
 /**
@@ -38,6 +41,14 @@ const TransientSquadSchema = z
       )
       .min(1)
       .max(25),
+    /**
+     * The Squad-global override tier, applied LAST by the canonical resolver.
+     *
+     * A saved Squad has always been able to express this; an inline one could not, so a
+     * definition Vapi accepts was rejected here outright. Since an arrival freezes resolution
+     * inputs, a language we refuse to parse is also one we cannot freeze truthfully.
+     */
+    membersOverrides: z.record(z.string(), z.unknown()).optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -81,6 +92,23 @@ export type RuntimeSquadGraph = {
   variables?: ReadonlyArray<{ name: string; value: string }>;
   policy: Record<string, unknown>;
 };
+
+/**
+ * The identity of one inline Squad definition, derived from what it IS.
+ *
+ * Content-derived rather than minted, so the same definition resolves to the same graph id on a
+ * replay while two different definitions can never collide -- including the case that motivated
+ * C.4D, where both name their entry member `specialist`.
+ *
+ * Canonical JSON, so key order in the caller's payload cannot change the identity of an
+ * otherwise identical Squad.
+ */
+function deriveTransientSquadId(definition: unknown): string {
+  // Digested first: an identity component may not contain spaces or exceed 256 characters, and
+  // a serialized Squad is comfortably both.
+  const digest = createHash("sha256").update(canonicalJson(definition), "utf8").digest("hex");
+  return deriveArtifactId("tsq", "acalys.squad.transient.v1", [digest]);
+}
 
 @Injectable()
 export class RuntimeSquadResolutionService {
@@ -307,10 +335,17 @@ export class RuntimeSquadResolutionService {
     }
 
     return {
-      squadId: `transient:${entryMemberName}`,
+      /**
+       * Derived from the definition itself, never from the entry member's NAME.
+       *
+       * Two transient Squads may each legitimately call their entry member `specialist` while
+       * configuring it completely differently. Naming the graph after that member made them
+       * indistinguishable, which is the ambiguity this round exists to remove.
+       */
+      squadId: deriveTransientSquadId(parsed.data),
       entryMemberName,
       members,
-      overrides: {},
+      overrides: parsed.data.membersOverrides ?? {},
       variables: [],
       // A transient Squad does not carry its own limits: the admitted Squad's policy governs
       // the whole call, so an inline definition cannot raise a ceiling the operator set.
