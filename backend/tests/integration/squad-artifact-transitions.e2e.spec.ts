@@ -17,6 +17,8 @@ import { RuntimeGraphDirectory } from "../../src/modules/runtime/runtime-graph-d
 import { RuntimeSession } from "../../src/modules/runtime/runtime-session.js";
 import type { RuntimeExecutionAuthority } from "../../src/modules/runtime/runtime-execution-fence.js";
 import { ContextSnapshotService } from "../../src/modules/runtime/context-history/context-snapshot.service.js";
+import { RecordingRestatementService } from "../../src/modules/runtime/recording/recording-restatement.service.js";
+import { CanonicalActiveMemberService } from "../../src/modules/runtime/effective-member/canonical-active-member.service.js";
 import { ArrivalFreezeService } from "../../src/modules/runtime/arrivals/arrival-freeze.service.js";
 import { LogCaptureService } from "../../src/modules/runtime/logging/log-capture.service.js";
 import { deriveEffectiveLoggingPlan } from "../../src/modules/runtime/logging/log-plan.js";
@@ -249,11 +251,18 @@ describe.sequential("Squad artifact-plan transitions", () => {
       sink, artifactLogger, claim.attempt, snapshots, authority,
       // The seam the worker will wire: desire restated from each arriving member's own plan.
       {
-        converge: async (input) => {
-          await recording.converge({ kind: "execution", ...input.authority }, {
-            orgId: input.orgId, callId: input.callId, desiredCapture: input.desiredCapture,
-          });
-        },
+        // The consumer derives its own policy from the canonical active member. The test
+        // supplies the deterministic coordinator, not a second derivation.
+        restate: (input) => new RecordingRestatementService(
+          app.get(CanonicalActiveMemberService), recording,
+        ).restate(input.authority, {
+          orgId: input.orgId, callId: input.callId,
+          entry: {
+            memberName: claim.admission.squad?.entryMemberName ?? "",
+            snapshot: claim.admission.snapshot,
+            assistantVersionId: claim.admission.assistantVersionId,
+          },
+        }),
       },
       // Arrival truth, frozen before each transfer. Wired here so the structural boundary can
       // reference the EXACT arrival that authorized it.
@@ -434,14 +443,21 @@ describe.sequential("Squad artifact-plan transitions", () => {
         : snapshots,
       authority,
       {
-        converge: async (input) => {
+        restate: async (input) => {
           if (options.beforeRecordingRestatement) {
             await options.beforeRecordingRestatement({
               sessionId: provisioned.id, callId: call.id, authority, recording,
             });
           }
-          await recording.converge({ kind: "execution", ...input.authority }, {
-            orgId: input.orgId, callId: input.callId, desiredCapture: input.desiredCapture,
+          await new RecordingRestatementService(
+            app.get(CanonicalActiveMemberService), recording,
+          ).restate(input.authority, {
+            orgId: input.orgId, callId: input.callId,
+            entry: {
+              memberName: claim.admission.squad?.entryMemberName ?? "",
+              snapshot: claim.admission.snapshot,
+              assistantVersionId: claim.admission.assistantVersionId,
+            },
           });
         },
       },

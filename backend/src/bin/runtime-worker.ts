@@ -21,6 +21,7 @@ import { deriveEffectiveLoggingPlan } from "../modules/runtime/logging/log-plan.
 import { RuntimeToolResolutionService } from "../modules/runtime/runtime-tool-resolution.service.js";
 import { PinnedHttpToolClient } from "../modules/runtime/runtime-http-tool-client.js";
 import { buildRuntimeToolSet, runtimeToolSetIssues } from "../modules/runtime/runtime-tools.js";
+import { RecordingRestatementService } from "../modules/runtime/recording/recording-restatement.service.js";
 import { ArrivalFreezeService } from "../modules/runtime/arrivals/arrival-freeze.service.js";
 import { DynamicUniverseFreezeService } from "../modules/runtime/arrivals/dynamic-universe-freeze.service.js";
 import { RuntimeSquadResolutionService } from "../modules/runtime/runtime-squad-resolution.service.js";
@@ -264,13 +265,15 @@ async function execute(ctx: JobContext): Promise<void> {
      * member below and never revisited, so a Squad member that disabled it was recorded anyway.
      */
     {
-      converge: async (input) => {
-        await recording.converge({ kind: "execution", ...input.authority }, {
-          orgId: input.orgId,
-          callId: input.callId,
-          desiredCapture: input.desiredCapture,
-        });
-      },
+      restate: (input) => application.get(RecordingRestatementService).restate(input.authority, {
+        orgId: input.orgId,
+        callId: input.callId,
+        entry: {
+          memberName: claim.admission.squad?.entryMemberName ?? "",
+          snapshot: claim.admission.snapshot,
+          assistantVersionId: claim.admission.assistantVersionId,
+        },
+      }),
     },
     /**
      * Immutable arrival truth, frozen before any transfer is allowed to happen.

@@ -1121,6 +1121,16 @@ export class RuntimeSession {
     // and asking to promote one that was never written would report success for a record the
     // read side will correctly see as missing.
     if (prepared) await this.completeHandoffStructure(handoffNumber);
+
+    /**
+     * Producers restate AFTER the boundary completes, not inside the transfer.
+     *
+     * It used to run at the end of `applyTransfer`, which was fine while each producer derived
+     * policy from the in-memory target it was handed. It is not fine once policy comes from
+     * structural truth: at that point the boundary is still `prepared`, so a canonical lookup
+     * would answer with the member the Call just LEFT and restate the wrong policy.
+     */
+    await this.convergeRecordingDesire(resolved);
     /**
      * Emitted AFTER the transfer, so it is recorded under the ARRIVING member's policy.
      *
@@ -1248,20 +1258,24 @@ export class RuntimeSession {
    * exception and propagates, because a worker that has lost its lease must not keep driving
    * this Call -- the same split the structural handoff writes use.
    */
-  private async convergeRecordingDesire(resolved: ResolvedHandoffTarget): Promise<void> {
+  /**
+   * Tell the recording consumer the active member may have changed.
+   *
+   * Deliberately carries no policy. The consumer asks the canonical resolver who is serving the
+   * Call and derives its own answer, so there is exactly one place that decides what a member
+   * implies -- the session used to derive it here from the in-memory target, which was a second
+   * implementation of the same rule.
+   */
+  private async convergeRecordingDesire(_resolved: ResolvedHandoffTarget): Promise<void> {
     if (!this.recording || !this.executionAuthority) return;
-    const plan = deriveEffectiveRecordingPlan({
-      assistantVersionId: resolved.assistantVersionId ?? this.admission.assistantVersionId,
-      snapshot: resolved.snapshot,
-    });
     try {
-      await this.recording.converge({
+      await this.recording.restate({
         authority: this.executionAuthority,
         orgId: this.admission.orgId,
         callId: this.admission.callId,
-        desiredCapture: plan.recordingEnabled,
       });
     } catch (error) {
+      // Ownership loss is fatal to this worker; an artifact failure is not worth a live call.
       if (isExecutionOwnershipFailure(error)) throw error;
     }
   }
@@ -1384,7 +1398,6 @@ export class RuntimeSession {
       snapshot: resolved.snapshot,
     });
     this.zeroDataRetention ||= resolved.snapshot.advanced.privacyMode;
-    await this.convergeRecordingDesire(resolved);
     // Replaced wholesale, and deliberately NOT re-committed: these are the same messages
     // re-scoped for the arriving member, not new things anybody said.
     this.messages.length = 0;
