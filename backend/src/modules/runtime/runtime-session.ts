@@ -25,6 +25,7 @@ import { deriveEffectiveLoggingPlan, type EffectiveLoggingPlan } from "./logging
 import { deriveEffectiveRecordingPlan } from "./recording/recording-plan.js";
 import type { RuntimeRecordingSink } from "./recording/runtime-recording-sink.js";
 import type { RuntimeArrivalSink } from "./arrivals/runtime-arrival-sink.js";
+import type { RuntimeActiveMemberSink } from "./effective-member/runtime-active-member-sink.js";
 import { normalizeLogErrorCode, type CallArtifactLogEventType, type CallArtifactLogOutcome } from "./logging/call-artifact-log-events.js";
 import { NOOP_CALL_ARTIFACT_LOGGER, type CallArtifactLogger } from "./logging/call-artifact-logger.js";
 import {
@@ -357,6 +358,7 @@ export class RuntimeSession {
      */
     private readonly recording?: RuntimeRecordingSink,
     private readonly arrivals?: RuntimeArrivalSink,
+    private readonly activeMember?: RuntimeActiveMemberSink,
   ) {
     // A session that retains anything must agree with its producers about which attempt it is.
     // Defaulting silently here would mint logical identities under attempt 1 while the sink
@@ -1130,6 +1132,7 @@ export class RuntimeSession {
      * structural truth: at that point the boundary is still `prepared`, so a canonical lookup
      * would answer with the member the Call just LEFT and restate the wrong policy.
      */
+    await this.adoptActiveMemberPolicies();
     await this.convergeRecordingDesire(resolved);
     /**
      * Emitted AFTER the transfer, so it is recorded under the ARRIVING member's policy.
@@ -1258,6 +1261,39 @@ export class RuntimeSession {
    * exception and propagates, because a worker that has lost its lease must not keep driving
    * this Call -- the same split the structural handoff writes use.
    */
+  /**
+   * Re-derive the per-member capture policies from STRUCTURAL truth once the transfer has
+   * linearized.
+   *
+   * `applyTransfer` sets these from the target it resolved, which is what the session decided to
+   * do. This sets them from what the durable record says actually happened, and when the two can
+   * disagree the record wins. Absent only for sessions constructed without persistence, which is
+   * every unit test.
+   */
+  private async adoptActiveMemberPolicies(): Promise<void> {
+    if (!this.activeMember || !this.executionAuthority) return;
+    try {
+      const active = await this.activeMember.resolve({
+        authority: this.executionAuthority,
+        orgId: this.admission.orgId,
+        callId: this.admission.callId,
+      });
+      this.activeAssistantVersionId = active.assistantVersionId;
+      this.activeTranscriptPlan = deriveEffectiveTranscriptPlan({
+        assistantVersionId: active.assistantVersionId ?? this.admission.assistantVersionId,
+        snapshot: active.snapshot,
+      });
+      this.activeLoggingPlan = deriveEffectiveLoggingPlan({
+        assistantVersionId: active.assistantVersionId ?? this.admission.assistantVersionId,
+        snapshot: active.snapshot,
+      });
+    } catch (error) {
+      // Ownership loss is fatal; anything else leaves the plans the transfer already set, which
+      // is a degraded artifact rather than a reason to drop a live caller.
+      if (isExecutionOwnershipFailure(error)) throw error;
+    }
+  }
+
   /**
    * Tell the recording consumer the active member may have changed.
    *

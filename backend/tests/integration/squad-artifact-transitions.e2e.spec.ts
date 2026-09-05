@@ -275,6 +275,16 @@ describe.sequential("Squad artifact-plan transitions", () => {
           frozenInputs: input.frozenInputs,
         }),
       },
+      {
+        resolve: (input) => app.get(CanonicalActiveMemberService).resolveActive({
+          orgId: input.orgId, callId: input.callId,
+          entry: {
+            memberName: claim.admission.squad?.entryMemberName ?? "",
+            snapshot: claim.admission.snapshot,
+            assistantVersionId: claim.admission.assistantVersionId,
+          },
+        }),
+      },
     );
     live = session;
     await session.start();

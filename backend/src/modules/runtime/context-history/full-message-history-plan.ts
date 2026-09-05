@@ -18,7 +18,7 @@ export type EffectiveFullMessageHistoryPlan = {
   readonly fullMessageHistoryEnabled: boolean;
   readonly evidence: {
     readonly source: "admitted_assistant_version" | "upcast_default";
-    readonly assistantVersionId: string;
+    readonly assistantVersionId: string | null;
   };
 };
 
@@ -29,7 +29,8 @@ export type EffectiveFullMessageHistoryPlan = {
  * history on or off after the Call ends must not retroactively change what its artifact reads.
  */
 export function deriveEffectiveFullMessageHistoryPlan(input: {
-  assistantVersionId: string;
+  /** Null for a transient member, which has no published version to name. */
+  assistantVersionId: string | null;
   snapshot: AssistantVersionSnapshot;
 }): EffectiveFullMessageHistoryPlan {
   const stored = input.snapshot.advanced.fullMessageHistoryEnabled;

@@ -6,6 +6,7 @@ import {
   callHandoffBoundaries,
   callRuntimeResolutions,
 } from "../../../common/db/schema.js";
+import { CanonicalActiveMemberService } from "../effective-member/canonical-active-member.service.js";
 import { Errors } from "../../../common/errors/api-error.js";
 import type { AssistantVersionSnapshot } from "../../assistants/assistant-version.schemas.js";
 import { verifyAssistantVersionSnapshot } from "../../assistants/assistant-version-integrity.js";
@@ -82,6 +83,7 @@ export type ResolvedHistorySelection = {
 @Injectable()
 export class CallArtifactHistoryResolutionService {
   constructor(
+    private readonly canonical: CanonicalActiveMemberService,
     private readonly database: Database,
     private readonly squads: RuntimeSquadResolutionService,
     private readonly selector: ArtifactHistorySelectorService,
@@ -109,9 +111,9 @@ export class CallArtifactHistoryResolutionService {
   async resolveHistorySelection(input: { orgId: string; callId: string }): Promise<ResolvedHistorySelection> {
     const member = await this.resolveFinalActiveMember(input);
     const plan = deriveEffectiveFullMessageHistoryPlan({
-      // Mirrors `RuntimeSession`: a transient member has no published version, so the Call's
-      // own admitted version identifies the evidence. Provenance only -- never read as policy.
-      assistantVersionId: member.assistantVersionId ?? "transient",
+      // A transient member has no published version, and the absence is recorded rather than
+      // filled with a placeholder that would name a version which does not exist.
+      assistantVersionId: member.assistantVersionId,
       snapshot: member.snapshot,
     });
     return { mode: resolveFullMessageHistoryEffective(plan.fullMessageHistoryEnabled), member, plan };
@@ -180,27 +182,36 @@ export class CallArtifactHistoryResolutionService {
       members: resolution.squadMembers,
     });
 
-    /**
-     * No completed handoff at all means the entry member is legitimately still holding the
-     * Call. This is the ordinary single-member Squad Call, not a degraded state -- the same
-     * distinction `selectFinalContext` draws when it finds no boundary.
-     */
-    const finalMemberName = lastCompleted?.toMemberName ?? graph.entryMemberName;
+    const entryMember = graph.members.find((candidate) => candidate.memberName === graph.entryMemberName);
+    if (!entryMember) throw new FinalActiveMemberUnresolvedError(graph.entryMemberName);
 
     /**
-     * Member NAME is a safe key here because it is unique within one admitted graph, enforced
-     * at write time for saved Squads (`squad.schemas.ts`) and at parse time for transient ones
-     * (`TransientSquadSchema`) -- a Call cannot be admitted against a graph with two members
-     * under one name. Pinned by test rather than assumed.
+     * Delegated to the canonical resolver rather than resolved here.
+     *
+     * This used to key on the completed boundary's `to_member_name` against the ADMITTED graph,
+     * justified by member names being unique within one graph. C.4D made that false: a Call can
+     * now complete a handoff into a transient or dynamically routed node, and a member called
+     * `specialist` there is a different member from the `specialist` the Call was admitted with.
+     * Resolving by name would have quietly applied the wrong member's history policy.
+     *
+     * The canonical resolver answers from the arrival the completed boundary names, so the node
+     * is exact and the name is only ever read inside it.
      */
-    const member = graph.members.find((candidate) => candidate.memberName === finalMemberName);
-    if (!member) throw new FinalActiveMemberUnresolvedError(finalMemberName);
+    const active = await this.canonical.resolveActive({
+      orgId: input.orgId,
+      callId: input.callId,
+      entry: {
+        memberName: entryMember.memberName,
+        snapshot: entryMember.snapshot,
+        assistantVersionId: entryMember.assistantVersionId,
+      },
+    });
 
     return {
-      source: lastCompleted ? "squad_handoff_destination" : "squad_entry_member",
-      memberName: member.memberName,
-      assistantVersionId: member.assistantVersionId,
-      snapshot: member.snapshot,
+      source: active.source === "completed_arrival" ? "squad_handoff_destination" : "squad_entry_member",
+      memberName: active.memberName,
+      assistantVersionId: active.assistantVersionId,
+      snapshot: active.snapshot,
     };
   }
 

@@ -21,6 +21,7 @@ import { deriveEffectiveLoggingPlan } from "../modules/runtime/logging/log-plan.
 import { RuntimeToolResolutionService } from "../modules/runtime/runtime-tool-resolution.service.js";
 import { PinnedHttpToolClient } from "../modules/runtime/runtime-http-tool-client.js";
 import { buildRuntimeToolSet, runtimeToolSetIssues } from "../modules/runtime/runtime-tools.js";
+import { CanonicalActiveMemberService } from "../modules/runtime/effective-member/canonical-active-member.service.js";
 import { RecordingRestatementService } from "../modules/runtime/recording/recording-restatement.service.js";
 import { ArrivalFreezeService } from "../modules/runtime/arrivals/arrival-freeze.service.js";
 import { DynamicUniverseFreezeService } from "../modules/runtime/arrivals/dynamic-universe-freeze.service.js";
@@ -291,6 +292,21 @@ async function execute(ctx: JobContext): Promise<void> {
         destinationKind: input.destinationKind,
         sourceMemberName: input.sourceMemberName,
         frozenInputs: input.frozenInputs,
+      }),
+    },
+    /**
+     * Transcript and logging plans re-derived from structural truth after each transfer, so the
+     * durable record -- not the target the session resolved -- decides who is being captured.
+     */
+    {
+      resolve: (input) => application.get(CanonicalActiveMemberService).resolveActive({
+        orgId: input.orgId,
+        callId: input.callId,
+        entry: {
+          memberName: claim.admission.squad?.entryMemberName ?? "",
+          snapshot: claim.admission.snapshot,
+          assistantVersionId: claim.admission.assistantVersionId,
+        },
       }),
     });
     await runtime.start();
