@@ -42,7 +42,7 @@ control-plane resolution to make the shapes match. The invariant is one *source 
 | C.9 — full message history | **CLOSED** — `0043541` |
 | Cross-arrival consumer parity | **PASS** |
 | Full repository integration | **PASS** — 62 files / 731 tests / exit 0 |
-| Nest boot against an upgraded database | **OPEN — release blocker** |
+| Nest boot against an upgraded database | **CLOSED** — see `docs/RELEASE_GATE_R1_UPGRADED_BOOT.md` |
 
 ---
 
@@ -151,7 +151,7 @@ being vulnerable.
 
 | Item | Status |
 |---|---|
-| Nest container boot against an upgraded database | **OPEN — release blocker.** The context exits during `AppModule` load; compatibility is currently proven at the data-access layer instead. Must be root-caused before any production-readiness claim |
+| Nest container boot against an upgraded database | **CLOSED** — not a product defect. The probe ran through `tsx`, where an import cycle resolves differently; the compiled artifact boots against fresh, upgraded and restarted databases. See `docs/RELEASE_GATE_R1_UPGRADED_BOOT.md` |
 
 
 ---
