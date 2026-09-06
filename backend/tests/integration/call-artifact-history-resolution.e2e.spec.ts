@@ -29,6 +29,7 @@ import {
 import {
   resolveFullMessageHistoryEffective,
 } from "../../src/modules/runtime/context-history/full-message-history-policy.js";
+import { ArrivalFreezeService } from "../../src/modules/runtime/arrivals/arrival-freeze.service.js";
 import { ContextSnapshotService } from "../../src/modules/runtime/context-history/context-snapshot.service.js";
 import type {
   RuntimeContextHistorySink,
@@ -92,6 +93,7 @@ describe.sequential("Call artifact history resolution", () => {
   let transcripts: TranscriptCaptureService;
   let squadResolver: RuntimeSquadResolutionService;
   let snapshots: ContextSnapshotService;
+  let arrivals: ArrivalFreezeService;
   let selector: ArtifactHistorySelectorService;
   let resolution: CallArtifactHistoryResolutionService;
   let primary: Owner;
@@ -119,6 +121,7 @@ describe.sequential("Call artifact history resolution", () => {
     transcripts = app.get(TranscriptCaptureService);
     squadResolver = app.get(RuntimeSquadResolutionService);
     snapshots = app.get(ContextSnapshotService);
+    arrivals = app.get(ArrivalFreezeService);
     selector = app.get(ArtifactHistorySelectorService);
     // Resolved from the container rather than constructed, so a provider this service depends
     // on going unregistered fails HERE rather than at application startup in production.
@@ -322,6 +325,20 @@ describe.sequential("Call artifact history resolution", () => {
     const session = new RuntimeSession(
       live.claim.admission, harness.adapters, undefined, live.directory, undefined,
       live.sink, undefined, live.claim.attempt, input.contextHistory ?? snapshots, live.authority,
+      // Arrival truth, as production wires it. Without this the fixture produces Calls admitted
+      // under arrival semantics whose completed boundaries name no arrival -- which the resolver
+      // correctly reads as a gap in the record rather than as history to interpret.
+      undefined,
+      {
+        freeze: (freezeInput) => arrivals.freeze(freezeInput.authority, {
+          orgId: freezeInput.orgId, callId: freezeInput.callId,
+          sourceHandoffGeneration: freezeInput.sourceHandoffGeneration,
+          toolCallId: freezeInput.toolCallId, origin: freezeInput.origin,
+          destinationKind: freezeInput.destinationKind,
+          sourceMemberName: freezeInput.sourceMemberName,
+          frozenInputs: freezeInput.frozenInputs,
+        }),
+      },
     );
     await session.start();
     for (const utterance of input.utterances ?? [OPENING]) await harness.say(utterance);
@@ -910,6 +927,25 @@ describe.sequential("Call artifact history resolution", () => {
 
       const rows = await messagesOf(live.callId);
       const boundaryId = `hb_corrupt_${live.callId}`;
+      /**
+       * The boundary carries a real arrival, and the arrival is what names the impossible
+       * member.
+       *
+       * Without one this Call -- admitted under arrival semantics -- would fail earlier and for
+       * a different reason: a completed transfer with no arrival at all is a gap in the record,
+       * which is a coarser fault than the one this test is about. Attaching the arrival makes
+       * the failure specifically "the record names a member this Call's configuration cannot
+       * describe", which is the invariant being pinned.
+       */
+      const corruptArrival = await arrivals.freeze(live.authority, {
+        orgId: primary.orgId, callId: live.callId, sourceHandoffGeneration: 0,
+        toolCallId: "tc-corrupt", origin: "admitted", destinationKind: "squad",
+        sourceMemberName: "greeter",
+        frozenInputs: {
+          resolvedMemberName: "a-member-this-Call-never-admitted",
+          resolvedSquadNodeKey: squad.squadId,
+        },
+      });
       await db.db.insert(callHandoffBoundaries).values({
         id: boundaryId,
         orgId: primary.orgId,
@@ -922,6 +958,7 @@ describe.sequential("Call artifact history resolution", () => {
         contextPlanSafeParameters: {},
         outgoingGenerationLastCommitOrdinal: rows.length,
         boundaryExecutionAttempt: live.claim.attempt,
+        arrivalId: corruptArrival.id,
       });
       // Paired in the same shape a real transfer writes, so the failure below is specifically
       // "this member cannot be resolved" and not the integrity check firing first.

@@ -7,7 +7,7 @@ import {
   callRuntimeResolutions,
 } from "../../../common/db/schema.js";
 import { CanonicalActiveMemberService } from "../effective-member/canonical-active-member.service.js";
-import { Errors } from "../../../common/errors/api-error.js";
+import { ApiError, Errors } from "../../../common/errors/api-error.js";
 import type { AssistantVersionSnapshot } from "../../assistants/assistant-version.schemas.js";
 import { verifyAssistantVersionSnapshot } from "../../assistants/assistant-version-integrity.js";
 import { RuntimeSquadResolutionService } from "../runtime-squad-resolution.service.js";
@@ -197,7 +197,13 @@ export class CallArtifactHistoryResolutionService {
      * The canonical resolver answers from the arrival the completed boundary names, so the node
      * is exact and the name is only ever read inside it.
      */
-    const active = await this.canonical.resolveActive({
+    /**
+     * The canonical resolver reports an arrival naming a member no frozen node contains with its
+     * own code. Translated here rather than leaked: this service's callers have always been told
+     * "the final active member is not part of this Call's admitted configuration", and letting a
+     * lower layer's error class through would change a public contract for an internal reason.
+     */
+    const active = await this.resolveActiveOrTranslate({
       orgId: input.orgId,
       callId: input.callId,
       entry: {
@@ -222,6 +228,19 @@ export class CallArtifactHistoryResolutionService {
       assistantVersionId: active.assistantVersionId,
       snapshot: active.snapshot,
     };
+  }
+
+  private async resolveActiveOrTranslate(
+    input: Parameters<CanonicalActiveMemberService["resolveActive"]>[0],
+  ): Promise<Awaited<ReturnType<CanonicalActiveMemberService["resolveActive"]>>> {
+    try {
+      return await this.canonical.resolveActive(input);
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "RUNTIME_ACTIVE_MEMBER_MISSING") {
+        throw new FinalActiveMemberUnresolvedError(input.entry.memberName);
+      }
+      throw error;
+    }
   }
 
   /**
