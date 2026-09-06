@@ -41,6 +41,7 @@ control-plane resolution to make the shapes match. The invariant is one *source 
 | C.8 — logging | **CLOSED** — `0043541` |
 | C.9 — full message history | **CLOSED** — `0043541` |
 | Cross-arrival consumer parity | **PASS** |
+| Full repository integration | **PASS** — 62 files / 731 tests / exit 0 |
 | Nest boot against an upgraded database | **OPEN — release blocker** |
 
 ---
@@ -151,3 +152,76 @@ being vulnerable.
 | Item | Status |
 |---|---|
 | Nest container boot against an upgraded database | **OPEN — release blocker.** The context exits during `AppModule` load; compatibility is currently proven at the data-access layer instead. Must be root-caused before any production-readiness claim |
+
+
+---
+
+## Legacy vs arrival-capable — the discriminator that is not a heuristic
+
+A completed boundary with no `arrival_id` has two causes demanding opposite responses. The first
+fix asked *"does this Call own any arrivals"*, which reads correctly today and decays into a trap:
+a future bug that stops arrivals being written produces a Call with zero arrivals,
+indistinguishable from a historical one, and the compatibility path would quietly absorb a live
+regression.
+
+So the Call records what it was **admitted under**, and nothing infers it.
+
+```
+call_runtime_resolutions.arrival_truth_version
+
+NULL   admitted before C.4D          legacy compatibility permitted
+1      admitted under arrival truth  a missing arrival is ALWAYS corruption
+```
+
+Stamped by the shared builder every admission path already uses, and deliberately **not
+backfilled** — existing rows stay NULL, because backfilling would assert those Calls ran under
+semantics that did not exist and turn every historical Call into a corruption report.
+
+```
+boundary has arrival        -> exact node and member
+no arrival + legacy         -> boundary member name within the admitted graph
+                               unknown name -> FinalActiveMemberUnresolvedError, NEVER the entry member
+no arrival + arrival-capable -> fail closed
+```
+
+Both directions pinned: letting an arrival-capable Call take the legacy path fails 2 tests;
+treating a historical Call as corruption fails the compatibility proof.
+
+The historical-Call fixture is built in SQL rather than by editing a modern Call, because the
+schema forbids the shortcut three ways — resolutions are immutable, cannot be written after a Call
+is terminal, and a non-terminal web Call must own a dispatcher job. All three have to be satisfied
+inside one transaction.
+
+---
+
+## What the integration gate caught that focused suites did not
+
+Twice, and both times the focused suites were green.
+
+1. **Fail-closed was too strict.** 14 tests failed because every pre-C.4D Call has a completed
+   boundary with no arrival. The rule was right; its scope was not.
+2. **The history fixtures described a Call the runtime can no longer produce.** They built Calls
+   admitted under arrival semantics whose boundaries named no arrival. The tell was that the suite
+   passed in isolation *before* the marker existed and failed in the full run *after* — the
+   fixtures were wrong, not the resolver, and they now wire the arrival sink as the worker does.
+
+Neither was visible from the focused suites, and the second would have been easy to "fix" by
+weakening the resolver.
+
+## The 401
+
+One `call-dispatch-claim-query-plans` test returned 401 in an earlier full run. It passed in
+isolation (4/4) and the subsequent full run is green at 731/731. Recorded as **non-reproduced**:
+an isolated pass plus a clean full run, not "a known flake". If it recurs, auth and shared-state
+isolation get investigated before anything else closes.
+
+---
+
+## Release baseline
+
+```
+npm run test:integration     62 files / 731 tests / exit 0
+npm run test:unit           848 tests / 79 files
+npm run lint                clean
+tsc --noEmit                clean
+```
