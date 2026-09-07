@@ -1,4 +1,5 @@
 import { Injectable, Logger, type OnModuleDestroy } from "@nestjs/common";
+import { sanitizeDiagnosticMessage } from "../../../common/security/diagnostics.js";
 import { env } from "../../../config/env.js";
 import { DurableJobService, type DurableJobClaim } from "../../durable-jobs/durable-job.service.js";
 import { FILE_INGESTION_JOB_KIND, FILE_PURGE_JOB_KIND } from "../file.service.js";
@@ -60,10 +61,24 @@ export class FileIngestionConsumer implements OnModuleDestroy {
           event: "file_worker_tick_failed",
           component: "file_ingestion_consumer",
           errorName: error instanceof Error ? error.name : typeof error,
+          // The name alone said nothing an operator could act on. Sanitized and bounded, so
+          // a provider or driver message cannot carry customer content into a log line.
+          errorMessage: sanitizeDiagnosticMessage(
+            error instanceof Error ? error.message : error,
+            { fallback: "worker tick failed", limit: 300 },
+          ),
         }))
         .finally(() => this.scheduleNext(workerId, env().FILE_INGESTION_POLL_INTERVAL_MS));
     }, delayMs);
-    this.timer.unref?.();
+    /**
+     * Deliberately NOT unref'd.
+     *
+     * This timer is the only thing keeping the worker process alive: it holds no server
+     * socket, and its database pool opens connections lazily. Unref'ing it made the worker
+     * boot, log that it had started, and exit(0) before its first tick -- a process that
+     * looked healthy in every log and ingested nothing, forever. Shutdown does not need the
+     * unref either: `stop()` clears this timer on SIGINT/SIGTERM and on module destroy.
+     */
   }
 
   /**

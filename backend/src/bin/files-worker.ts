@@ -43,13 +43,14 @@ export async function startFilesWorker(): Promise<{ stop: () => Promise<void> }>
       errorName: error instanceof Error ? error.name : typeof error,
     }));
   }, Math.max(60_000, config.FILE_UPLOAD_WINDOW_SECONDS * 250));
-  reaper.unref();
 
   logger.log({
     event: "files_worker_started", component: "files_worker",
     workerId, storageProvider: config.FILE_STORAGE_PROVIDER, embeddingProvider: config.EMBEDDING_PROVIDER,
   });
 
+  // Neither timer is unref'd: they are what keep this process alive, and `stop()` below is
+  // what ends it. See the note in FileIngestionConsumer.scheduleNext.
   const stop = async (): Promise<void> => {
     clearInterval(reaper);
     consumer.stop();

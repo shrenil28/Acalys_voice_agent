@@ -4,7 +4,7 @@ import { DurableJobModule } from "./modules/durable-jobs/durable-job.module.js";
 import { FileIngestionConsumer } from "./modules/files/ingestion/file-ingestion.consumer.js";
 import { FileIngestionService } from "./modules/files/ingestion/file-ingestion.service.js";
 import { ObjectStorageModule } from "./modules/files/storage/object-storage.module.js";
-import { KnowledgeBaseModule } from "./modules/knowledge-bases/knowledge-base.module.js";
+import { KnowledgeBaseCoreModule } from "./modules/knowledge-bases/knowledge-base-core.module.js";
 
 /**
  * The ingestion worker's container.
@@ -14,9 +14,14 @@ import { KnowledgeBaseModule } from "./modules/knowledge-bases/knowledge-base.mo
  * import is a surface a document-parsing process cannot expose. It also must not import
  * `RuntimeWorkerModule` -- media and ingestion are separate deployables with separate
  * failure domains, which is the whole reason PDF parsing is safe to run here.
+ *
+ * `KnowledgeBaseCoreModule`, not `KnowledgeBaseModule`: the latter declares the controllers
+ * and therefore imports `AuthModule`, which needs Redis and the session machinery. Importing
+ * it here made the worker fail to boot on an unresolvable `RedisService` -- the container
+ * refusing exactly the coupling this process is supposed to avoid.
  */
 @Module({
-  imports: [DatabaseModule, DurableJobModule, ObjectStorageModule, KnowledgeBaseModule],
+  imports: [DatabaseModule, DurableJobModule, ObjectStorageModule, KnowledgeBaseCoreModule],
   providers: [FileIngestionService, FileIngestionConsumer],
 })
 export class FilesWorkerModule {}

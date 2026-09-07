@@ -87,8 +87,19 @@ const BOUNDARY_PATTERNS: readonly RegExp[] = [
   /\s/g,
 ];
 
-/** How far back from the target a boundary may be before splitting flat is better. */
-const BOUNDARY_SEARCH_RATIO = 0.35;
+/**
+ * How far back from the target a boundary may be before splitting flat is better.
+ *
+ * Exported because it determines the WORST-CASE stride, and therefore the largest number of
+ * chunks a document of a given length can legitimately produce. A test that wants to bound
+ * the chunk count has to derive it from this rather than restate it.
+ */
+export const BOUNDARY_SEARCH_RATIO = 0.35;
+
+/** The smallest distance the cursor is guaranteed to advance under a given configuration. */
+export function minimumChunkStride(config: ChunkConfig): number {
+  return Math.max(1, Math.floor(config.targetCharacters * (1 - BOUNDARY_SEARCH_RATIO)) - config.overlapCharacters);
+}
 
 export function chunkDocument(document: ParsedDocument, config: ChunkConfig): ChunkingResult {
   const text = document.text;
@@ -119,6 +130,18 @@ export function chunkDocument(document: ParsedDocument, config: ChunkConfig): Ch
         pageEnd: pages?.end ?? null,
       });
     }
+
+    /**
+     * The document is finished when a chunk reaches its end.
+     *
+     * This check is load-bearing, not tidiness. Overlap only means anything BETWEEN
+     * chunks; applying it after the last one steps the cursor back into text already
+     * covered, and because `Math.max(cursor + 1, ...)` then guarantees progress of a single
+     * character, the loop emits one near-duplicate chunk per character until it reaches the
+     * end. A 170-character document produced 151 chunks that way, and every document -- not
+     * just short ones -- got the same cascade off its final chunk.
+     */
+    if (end >= text.length) break;
 
     // Guaranteed forward progress. `normalizeChunkConfig` already makes the overlap less
     // than half the target, so this max() is a belt-and-braces stop against an infinite

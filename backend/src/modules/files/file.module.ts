@@ -5,11 +5,11 @@ import { FileController } from "./file.controller.js";
 import { FileService } from "./file.service.js";
 import { FileIngestionConsumer } from "./ingestion/file-ingestion.consumer.js";
 import { FileIngestionService } from "./ingestion/file-ingestion.service.js";
-import { KnowledgeBaseModule } from "../knowledge-bases/knowledge-base.module.js";
+import { KnowledgeBaseCoreModule } from "../knowledge-bases/knowledge-base-core.module.js";
 import { ObjectStorageModule } from "./storage/object-storage.module.js";
 
 @Module({
-  imports: [AuthModule, DurableJobModule, ObjectStorageModule, KnowledgeBaseModule],
+  imports: [AuthModule, DurableJobModule, ObjectStorageModule, KnowledgeBaseCoreModule],
   controllers: [FileController],
   providers: [FileService, FileIngestionService, FileIngestionConsumer],
   exports: [FileService, FileIngestionService, FileIngestionConsumer],

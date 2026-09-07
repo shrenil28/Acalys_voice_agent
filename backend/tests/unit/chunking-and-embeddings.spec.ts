@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ChunkConfigError, DEFAULT_CHUNK_CONFIG, MAX_CHUNK_CHARACTERS,
-  chunkDocument, estimateTokens, normalizeChunkConfig,
+  chunkDocument, estimateTokens, minimumChunkStride, normalizeChunkConfig,
 } from "../../src/modules/files/ingestion/chunker.js";
 import { normalizeDocumentText } from "../../src/modules/files/ingestion/parsers/document-parser.js";
 import { TextDocumentParser, jsonDepth } from "../../src/modules/files/ingestion/parsers/text-parser.js";
@@ -60,6 +60,39 @@ describe("chunking", () => {
     }
   });
 
+  /**
+   * Chunk COUNT, not just chunk validity.
+   *
+   * The original tests asserted determinism, dense ordinals and per-chunk metadata, and all
+   * of them passed while the chunker emitted one near-duplicate chunk per character off the
+   * end of every document. Nothing here checked how many chunks a document should produce,
+   * so nothing noticed.
+   */
+  it("produces exactly one chunk for a document shorter than the target", () => {
+    const short = "Customers may request a refund within thirty days of purchase.";
+    const config = normalizeChunkConfig({ targetCharacters: 1_200, overlapCharacters: 150 }, 20_000);
+    const { chunks } = chunkDocument(document(short), config);
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0]!.content).toBe(short);
+  });
+
+  it("does not emit extra chunks off the end of a document", () => {
+    const config = normalizeChunkConfig({ targetCharacters: 300, overlapCharacters: 50 }, 20_000);
+    const { chunks } = chunkDocument(document(prose), config);
+
+    // The bound comes from the WORST-CASE stride, because boundary seeking legitimately
+    // ends a chunk early to land on a sentence break. A tail cascade advances one character
+    // at a time and blows past this by roughly the overlap size.
+    const upperBound = Math.ceil(prose.length / minimumChunkStride(config)) + 1;
+    expect(chunks.length).toBeLessThanOrEqual(upperBound);
+
+    // Exactly one chunk reaches the end of the document.
+    const atEnd = chunks.filter((chunk) => chunk.endOffset >= prose.trimEnd().length);
+    expect(atEnd).toHaveLength(1);
+    // And no two chunks are identical.
+    expect(new Set(chunks.map((chunk) => chunk.checksumSha256)).size).toBe(chunks.length);
+  });
+
   it("honours the chunk ceiling and reports that it truncated", () => {
     const result = chunkDocument(document(prose), normalizeChunkConfig({ targetCharacters: 100, overlapCharacters: 10, maxChunks: 3 }, 20_000));
     expect(result.chunks).toHaveLength(3);
@@ -80,6 +113,9 @@ describe("chunking", () => {
     const result = chunkDocument(document(unbroken), normalizeChunkConfig({ targetCharacters: 200, overlapCharacters: 20 }, 20_000));
     expect(result.chunks.length).toBeGreaterThan(0);
     expect(result.chunks.every((chunk) => chunk.content.length <= 200)).toBe(true);
+    // Bounded, not merely non-empty. Before the tail-cascade fix this was ~200.
+    const config = normalizeChunkConfig({ targetCharacters: 200, overlapCharacters: 20 }, 20_000);
+    expect(result.chunks.length).toBeLessThanOrEqual(Math.ceil(5_000 / minimumChunkStride(config)) + 1);
     expect(chunkDocument(document(""), DEFAULT_CHUNK_CONFIG).chunks).toEqual([]);
     expect(chunkDocument(document("   \n\n  "), DEFAULT_CHUNK_CONFIG).chunks).toEqual([]);
   });

@@ -222,7 +222,8 @@ export class KnowledgeBaseService {
       const [updated] = await tx.update(knowledgeBases).set({
         revision: row.revision + 1,
         // Membership changed, so whatever was indexed no longer describes this Knowledge
-        // Base. An empty membership is `empty`, not `stale`: there is nothing to index.
+        // Base. An empty membership is `empty`; a non-empty one is `stale` until
+        // `enqueueIndex` below commits the job and moves it to `indexing`.
         indexStatus: input.fileIds.length === 0 ? "empty" : "stale",
         indexErrorCode: null,
         indexErrorMessage: null,
@@ -351,6 +352,15 @@ export class KnowledgeBaseService {
     });
   }
 
+  /**
+   * Queues the index job AND records that indexing is under way.
+   *
+   * Both, in one transaction, because `indexing` is a claim about durable state: the job is
+   * committed here, so the work will happen. Leaving the row `stale` until a worker picked
+   * the job up made the status a description of what some process happened to be doing at
+   * that instant rather than of what the system had committed to -- and a dashboard
+   * watching for movement saw none, because nothing was moving yet.
+   */
   private async enqueueIndex(tx: Transaction, orgId: string, knowledgeBaseId: string): Promise<void> {
     // Inserted inside the caller's transaction rather than through DurableJobService, which
     // opens its own: a job that committed while the membership change rolled back would
@@ -360,6 +370,10 @@ export class KnowledgeBaseService {
       VALUES (${newId("durableJob")}, ${orgId}, ${KNOWLEDGE_BASE_INDEX_JOB_KIND},
               ${JSON.stringify({ knowledgeBaseId })}::jsonb, 5)
     `);
+    await tx.update(knowledgeBases).set({
+      indexStatus: "indexing", indexErrorCode: null, indexErrorMessage: null,
+      updatedAt: sql`clock_timestamp()`,
+    }).where(and(eq(knowledgeBases.orgId, orgId), eq(knowledgeBases.id, knowledgeBaseId)));
   }
 
   private async requireLive(orgId: string, id: string): Promise<KnowledgeBaseRow> {
