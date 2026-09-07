@@ -34,7 +34,24 @@ export class HealthController {
    */
   @Get("readyz")
   async readiness(@Res({ passthrough: true }) reply: FastifyReply) {
-    await Promise.all([this.database.healthcheck(), this.redis.healthcheck()]);
+    /**
+     * A dependency outage is Service Unavailable, not an internal fault.
+     *
+     * Letting the healthcheck rejection propagate produced a 500, which contradicts this route's
+     * own documented contract and misdirects an operator: 500 says "this build is broken" and
+     * pages whoever shipped it, while 503 says "a dependency is down, hold traffic". The driver's
+     * message is deliberately discarded rather than reported -- it is a natural place for a host,
+     * port or credential to escape an unauthenticated probe.
+     */
+    const [postgres, redis] = await Promise.all([
+      this.database.healthcheck().then(() => "ok" as const).catch(() => "unavailable" as const),
+      this.redis.healthcheck().then(() => "ok" as const).catch(() => "unavailable" as const),
+    ]);
+    if (postgres !== "ok" || redis !== "ok") {
+      reply.status(503);
+      return { status: "unavailable", checks: { postgres, redis, schema: "unknown" } };
+    }
+
     const schema = await this.schema.check();
     if (schema.state !== "compatible") {
       /**
