@@ -1,3 +1,4 @@
+import { phoneNumberSecretAad } from "../../modules/phone-numbers/phone-number-secret.js";
 import { credentialAad } from "../../modules/credentials/credential.service.js";
 import { assistantDraftSecretAad, assistantSecretAad } from "../../modules/assistants/assistant-secret-aad.js";
 import { toolVersionHeaderAad } from "../../modules/tools/tool-version-integrity.js";
@@ -47,6 +48,18 @@ export type EncryptedDomain = {
 const text = (row: Record<string, unknown>, column: string): string => String(row[column] ?? "");
 
 export const ENCRYPTED_DOMAINS: readonly EncryptedDomain[] = [
+  {
+    name: "phone_number_provider_secret",
+    table: "phone_numbers",
+    ciphertextColumn: "provider_secret_ciphertext",
+    ivColumn: "provider_secret_iv",
+    tagColumn: "provider_secret_tag",
+    keyVersionColumn: "provider_secret_key_version",
+    identityColumns: ["id"],
+    aadColumns: ["org_id"],
+    aad: (row) => phoneNumberSecretAad(text(row, "org_id"), text(row, "id")),
+    nullable: true,
+  },
   {
     name: "organization_webhook_signing_secret",
     table: "organizations",

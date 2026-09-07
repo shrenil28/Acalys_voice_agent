@@ -1,3 +1,4 @@
+import { PhoneNumberModule } from "./modules/phone-numbers/phone-number.module.js";
 import { Module } from "@nestjs/common";
 import { DatabaseModule } from "./common/db/database.module.js";
 import { SecurityModule } from "./common/security/security.module.js";
@@ -20,6 +21,7 @@ import { RuntimeVariableCatalogModule } from "./modules/runtime/runtime-variable
 @Module({
   imports: [
     DatabaseModule,
+    PhoneNumberModule,
     RedisModule,
     SecurityModule,
     HealthModule,

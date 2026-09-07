@@ -2,6 +2,7 @@ import { ulid } from "ulid";
 
 const PREFIX = {
   user: "usr",
+  phoneNumber: "pn",
   organization: "org",
   session: "sess",
   apiKey: "key",

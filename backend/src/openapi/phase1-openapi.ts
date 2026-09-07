@@ -1,3 +1,4 @@
+import { PHONE_NUMBER_PATHS, PHONE_NUMBER_SCHEMAS } from "./phone-number.openapi.js";
 import type { OpenAPIObject } from "@nestjs/swagger";
 import { TOOL_PATHS, TOOL_SCHEMAS } from "./tool.openapi.js";
 import { CALL_PATHS, CALL_SCHEMAS } from "./call.openapi.js";
@@ -46,6 +47,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     { name: "Dashboard Auth" },
     { name: "API Keys" },
     { name: "Credentials" },
+    { name: "Phone Numbers" },
     { name: "Provider Catalogue" },
     { name: "Tools" },
     { name: "Tool Versions" },
@@ -333,6 +335,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     ...TOOL_PATHS,
     ...CALL_PATHS,
     ...SQUAD_PATHS,
+    ...PHONE_NUMBER_PATHS,
 
     "/assistant/{id}/draft": {
       post: {
@@ -439,6 +442,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       ...TOOL_SCHEMAS,
       ...CALL_SCHEMAS,
       ...SQUAD_SCHEMAS,
+      ...PHONE_NUMBER_SCHEMAS,
       RuntimeVariableCatalogEntry: { type: "object", additionalProperties: false, required: ["path", "label", "description", "source", "builtIn", "callerValueRequired", "scope", "valueType", "trust", "sensitivity"], description: "One platform-supplied variable the runtime resolves itself. Because callerValueRequired is always false here, a dashboard test-call dialog must not ask an operator to supply any of these.", properties: { path: { type: "string", example: "customer.number", description: "Canonical Liquid path, case-sensitive, as written inside {{ }}." }, label: { type: "string" }, description: { type: "string" }, source: { type: "string", enum: ["built-in"] }, builtIn: ({ type: "boolean", const: true } as any), callerValueRequired: ({ type: "boolean", const: false } as any), scope: { type: "string", enum: ["call"] }, valueType: { type: "string", enum: ["string"] }, trust: { type: "string", enum: ["server"], description: "Server-derived. Model-produced and externally supplied variables never carry this classification." }, sensitivity: { type: "string", enum: ["public", "personal", "identifier"] } } },
       CreatePublicAssistantDraftRequest: {
         type: "object",

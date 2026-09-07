@@ -9,13 +9,13 @@
  * the dialog under the cursor.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Dropdown, Toggle } from "../assistants/panel-primitives";
 import { CheckboxField, DocsLink, InfoCard, PhoneField, TextField } from "./phone-number-fields";
 import { COUNTRIES, PHONE_PROVIDERS, phoneProviderDef, type Country } from "./phone-number-providers";
-import type { PhoneNumberDraft, PhoneNumberProvider } from "@/types/acalys-phone-number";
+import type { PhoneNumberImport, PhoneNumberProvider } from "@/types/acalys-phone-number";
 import { acalysDocsUrl } from "@/lib/product-links";
 
 /** The SIP domain free Acalys SIP URIs are provisioned under. */
@@ -81,27 +81,13 @@ function canSubmit(provider: PhoneNumberProvider, f: FormState): boolean {
   }
 }
 
-/** A free Acalys number is provisioned for us, so the dialog picks one in the area code. */
-function provisionedNumber(areaCode: string): string {
-  const line = String(Math.floor(Math.random() * 10_000_000)).padStart(7, "0");
-  return `+1${areaCode.trim()}${line}`;
-}
-
-function toDraft(provider: PhoneNumberProvider, f: FormState): PhoneNumberDraft {
+function toImport(provider: PhoneNumberProvider, f: FormState): PhoneNumberImport {
+  const common = { number: f.number.trim(), label: f.label.trim() };
   switch (provider) {
-    case "acalys":
-      return { provider, number: provisionedNumber(f.areaCode), label: f.label, smsEnabled: false };
-    case "acalys-sip":
-      return {
-        provider,
-        number: `sip:${f.sipIdentifier.trim()}@${SIP_DOMAIN}`,
-        label: f.label,
-        smsEnabled: false,
-      };
-    case "twilio":
-      return { provider, number: f.number.trim(), label: f.label, smsEnabled: f.smsEnabled };
-    default:
-      return { provider, number: f.number.trim(), label: f.label, smsEnabled: false };
+    case "twilio": return { ...common, provider, smsEnabled: f.smsEnabled, accountSid: f.accountSid.trim(), authToken: f.authToken };
+    case "vonage": return { ...common, provider, apiKey: f.apiKey, apiSecret: f.apiSecret };
+    case "telnyx": return { ...common, provider, apiKey: f.apiKey };
+    default: throw new Error("This provider needs a provisioning adapter before it can be connected.");
   }
 }
 
@@ -110,8 +96,12 @@ export function ImportPhoneNumberModal({
   onCreate,
 }: {
   onClose: () => void;
-  onCreate: (draft: PhoneNumberDraft) => void;
+  onCreate: (draft: PhoneNumberImport, key: string) => Promise<void>;
 }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const requestKey = useRef<string | null>(null);
+  const submitting = useRef(false);
   const [provider, setProvider] = useState<PhoneNumberProvider>("acalys");
   const [form, setForm] = useState<FormState>(emptyForm);
 
@@ -124,10 +114,23 @@ export function ImportPhoneNumberModal({
   }, [onClose]);
 
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) =>
-    setForm((prev) => ({ ...prev, [key]: value }));
+    { if (!busy) { requestKey.current = null; setForm((prev) => ({ ...prev, [key]: value })); } };
 
   const def = phoneProviderDef(provider);
-  const ready = canSubmit(provider, form);
+  const supported = ["twilio", "vonage", "telnyx"].includes(provider);
+  const ready = supported && canSubmit(provider, form) && !busy;
+  const submit = async () => {
+    if (!ready || submitting.current) return;
+    submitting.current = true;
+    setBusy(true); setError(null);
+    requestKey.current ??= crypto.randomUUID();
+    try {
+      await onCreate(toImport(provider, form), requestKey.current);
+      setForm(emptyForm()); onClose();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not register this number.");
+    } finally { submitting.current = false; setBusy(false); }
+  };
 
   return (
     <div
@@ -152,6 +155,8 @@ export function ImportPhoneNumberModal({
                   type="button"
                   aria-current={active ? "page" : undefined}
                   onClick={() => {
+                    if (busy) return;
+                    requestKey.current = null; setError(null);
                     setProvider(p.id);
                     // Credentials never carry across providers.
                     setForm(emptyForm());
@@ -181,7 +186,9 @@ export function ImportPhoneNumberModal({
           </button>
 
           <div className="hide-scrollbar min-h-0 flex-1 space-y-5 overflow-y-auto px-6 pb-4 pt-6">
-            <ProviderForm provider={provider} form={form} set={set} />
+            {!supported ? <p role="status" className="text-sm text-amber-200">This provider cannot be provisioned by this deployment yet.</p> : <p className="text-sm text-zinc-400">Save your provider connection securely. Calling becomes available after provider routing is connected.</p>}
+            {error ? <p role="alert" className="text-sm text-rose-300">{error}</p> : null}
+            <fieldset disabled={busy} className="space-y-5"><ProviderForm provider={provider} form={form} set={set} /></fieldset>
           </div>
 
           <div className="flex shrink-0 items-center justify-end gap-3 px-6 pb-6 pt-3">
@@ -195,13 +202,10 @@ export function ImportPhoneNumberModal({
             <button
               type="button"
               disabled={!ready}
-              onClick={() => {
-                onCreate(toDraft(provider, form));
-                onClose();
-              }}
+              onClick={() => void submit()}
               className="h-10 cursor-pointer rounded-md bg-teal-600 px-5 text-sm font-semibold text-white transition-colors hover:bg-teal-500 disabled:cursor-not-allowed disabled:opacity-40"
             >
-              {def.submitLabel}
+              {busy ? "Saving…" : def.submitLabel}
             </button>
           </div>
         </div>

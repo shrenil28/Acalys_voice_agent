@@ -19,6 +19,7 @@ type PhoneNumbersListPanelProps = {
   onQueryChange: (query: string) => void;
   onSelect: (id: string) => void;
   onCreate: () => void;
+  canCreate?: boolean;
 };
 
 export function PhoneNumbersListPanel({
@@ -28,6 +29,7 @@ export function PhoneNumbersListPanel({
   onQueryChange,
   onSelect,
   onCreate,
+  canCreate = true,
 }: PhoneNumbersListPanelProps) {
   const [width, setWidth] = useState(DEFAULT_WIDTH);
   const [dragging, setDragging] = useState(false);
@@ -93,6 +95,7 @@ export function PhoneNumbersListPanel({
         <div className="flex flex-col gap-2">
           <button
             type="button"
+            disabled={!canCreate}
             onClick={onCreate}
             className="flex h-8 w-full cursor-pointer items-center justify-center whitespace-nowrap rounded-md border border-zinc-800 bg-neutral-900 px-3 text-xs font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 hover:text-zinc-50"
           >

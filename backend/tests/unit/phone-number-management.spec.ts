@@ -1,0 +1,84 @@
+import { describe, expect, it } from "vitest";
+import { ImportPhoneNumberSchema, UpdatePhoneNumberSchema, PhoneNumberListSchema, phoneNumberSecret } from "../../src/modules/phone-numbers/phone-number.schemas.js";
+import { requiredPhoneRevision } from "../../src/modules/phone-numbers/phone-number.controller.js";
+import { presentPhoneNumber } from "../../src/modules/phone-numbers/phone-number.service.js";
+import { phoneNumberSecretAad } from "../../src/modules/phone-numbers/phone-number-secret.js";
+import { EncryptionService } from "../../src/common/crypto/encryption.service.js";
+import { encryptedDomain } from "../../src/common/crypto/encrypted-domain-registry.js";
+import { permissionsForRole } from "../../src/common/security/permissions.js";
+import { PHONE_NUMBER_SCHEMAS } from "../../src/openapi/phone-number.openapi.js";
+
+const twilio = { provider: "twilio", number: "+14155550123", accountSid: `AC${"a".repeat(32)}`, authToken: "test-provider-secret" };
+
+describe("Phone number registration boundary", () => {
+  it("requires real provider-specific credential input and canonical E.164", () => {
+    expect(ImportPhoneNumberSchema.parse(twilio)).toMatchObject({ label: "", smsEnabled: false });
+    for (const number of ["4155550123", "+012345678", "+1", "+1415\n5550123", "+1234567890123456"]) {
+      expect(ImportPhoneNumberSchema.safeParse({ ...twilio, number }).success).toBe(false);
+    }
+    expect(ImportPhoneNumberSchema.safeParse({ ...twilio, authToken: "" }).success).toBe(false);
+    expect(ImportPhoneNumberSchema.safeParse({ ...twilio, accountSid: "AC123" }).success).toBe(false);
+    expect(ImportPhoneNumberSchema.safeParse({ provider: "telnyx", number: twilio.number, apiKey: "token" }).success).toBe(true);
+  });
+
+  it("rejects spoofed ownership, activation, provider drift and invented provisioning", () => {
+    for (const extra of [{ orgId: "foreign" }, { status: "active" }, { id: "chosen" }, { revision: 4 }]) {
+      expect(ImportPhoneNumberSchema.safeParse({ ...twilio, ...extra }).success).toBe(false);
+    }
+    expect(ImportPhoneNumberSchema.safeParse({ provider: "acalys", areaCode: "415" }).success).toBe(false);
+    expect(ImportPhoneNumberSchema.safeParse({ provider: "telnyx", number: twilio.number, apiKey: "token", authToken: "extra" }).success).toBe(false);
+    expect(UpdatePhoneNumberSchema.safeParse({ provider: "vonage" }).success).toBe(false);
+    expect(UpdatePhoneNumberSchema.safeParse({}).success).toBe(false);
+  });
+
+  it("requires strong, bounded revision preconditions", () => {
+    expect(requiredPhoneRevision('"42"')).toBe(42);
+    for (const value of [undefined, "*", 'W/"1"', '"0"', '"1", "2"', '"9007199254740992"']) {
+      expect(() => requiredPhoneRevision(value)).toThrow();
+    }
+  });
+
+  it("bounds list queries and accepts historical cursor identities", () => {
+    expect(PhoneNumberListSchema.parse({ after: "phone_fixture_1" })).toMatchObject({ limit: 100 });
+    for (const limit of [0, 101, "NaN", 1.5]) expect(PhoneNumberListSchema.safeParse({ limit }).success).toBe(false);
+  });
+
+  it("binds encrypted credentials to the exact tenant and number, with rotation coverage", () => {
+    const service = new EncryptionService();
+    const value = JSON.stringify(phoneNumberSecret(ImportPhoneNumberSchema.parse(twilio)));
+    const encrypted = service.encrypt(value, phoneNumberSecretAad("org_a", "pn_a"));
+    expect(service.decrypt(encrypted, phoneNumberSecretAad("org_a", "pn_a"))).toBe(value);
+    expect(() => service.decrypt(encrypted, phoneNumberSecretAad("org_b", "pn_a"))).toThrow();
+    expect(() => service.decrypt(encrypted, phoneNumberSecretAad("org_a", "pn_b"))).toThrow();
+    const domain = encryptedDomain("phone_number_provider_secret");
+    expect(domain.aad({ org_id: "org_a", id: "pn_a" })).toBe(phoneNumberSecretAad("org_a", "pn_a"));
+    expect(domain.table).toBe("phone_numbers");
+  });
+
+  it("never presents secret material, ciphertext or org identity", () => {
+    const presented = presentPhoneNumber({ id: "pn_test", orgId: "org_a", provider: "twilio", number: twilio.number,
+      sipUri: null, name: "Support", revision: 1, registrationStatus: "requires_setup", smsEnabled: false,
+      providerSecretCiphertext: "ciphertext", providerSecretIv: "iv", providerSecretTag: "tag", providerSecretKeyVersion: 1,
+      deletedAt: null, createdAt: new Date(0), updatedAt: new Date(0) });
+    expect(presented.hasProviderCredentials).toBe(true);
+    expect(Object.keys(presented).sort()).toEqual(["createdAt", "hasProviderCredentials", "id", "label", "number", "provider", "revision", "smsEnabled", "status", "updatedAt"].sort());
+  });
+
+  it("limits credential-bearing registration to owners and admins", () => {
+    expect(permissionsForRole("admin")).toContain("phone_number:write");
+    for (const role of ["editor", "viewer", "billing"] as const) {
+      expect(permissionsForRole(role)).not.toContain("phone_number:write");
+    }
+  });
+
+  it("documents credentials as write-only in every import variant", () => {
+    const schema = PHONE_NUMBER_SCHEMAS.PhoneNumberRegistrationInput;
+    const variants = schema.oneOf ?? schema.anyOf;
+    expect(variants).toHaveLength(3);
+    for (const variant of variants) {
+      for (const field of ["authToken", "apiKey", "apiSecret", "accountSid"]) {
+        if (variant.properties[field]) expect(variant.properties[field].writeOnly).toBe(true);
+      }
+    }
+  });
+});

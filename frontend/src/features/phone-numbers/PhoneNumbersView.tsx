@@ -15,11 +15,19 @@ import { formatLogTime } from "../logs/log-cells";
 import { ImportPhoneNumberModal } from "./ImportPhoneNumberModal";
 import { PhoneNumbersListPanel } from "./PhoneNumbersListPanel";
 import { phoneProviderDef } from "./phone-number-providers";
+import { useAuth } from "@/features/auth/AuthProvider";
 import { usePhoneNumbers } from "@/features/phone-numbers/use-phone-numbers";
 import type { AcalysPhoneNumber } from "@/types/acalys-phone-number";
 
 export function PhoneNumbersView() {
-  const { numbers, hydrated, createNumber, updateNumber, deleteNumber } = usePhoneNumbers();
+  const { session } = useAuth();
+  if (!session) return null;
+  const canWrite = session.permissions.includes("*") || session.permissions.includes("phone_number:write");
+  return <OrganizationPhoneNumbers key={session.organization.id} canWrite={canWrite} />;
+}
+
+function OrganizationPhoneNumbers({ canWrite }: { canWrite: boolean }) {
+  const { numbers, hydrated, error, working, reload, createNumber, updateNumber, deleteNumber } = usePhoneNumbers();
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
@@ -49,12 +57,13 @@ export function PhoneNumbersView() {
     <div className="relative flex h-full w-full overflow-hidden bg-neutral-900 font-sans text-white">
       {!listCollapsed ? (
         <PhoneNumbersListPanel
+          canCreate={canWrite && hydrated && !working}
           numbers={numbers}
           query={query}
           selectedId={selected?.id ?? null}
           onQueryChange={setQuery}
           onSelect={setSelectedId}
-          onCreate={() => setModalOpen(true)}
+          onCreate={() => { if (canWrite && hydrated && !working) setModalOpen(true); }}
         />
       ) : null}
 
@@ -71,6 +80,7 @@ export function PhoneNumbersView() {
 
           <button
             type="button"
+            disabled={!canWrite || !hydrated || working}
             onClick={() => setModalOpen(true)}
             className="ml-auto flex h-8 cursor-pointer items-center gap-1.5 rounded-md bg-teal-600 px-3 text-sm font-medium text-white transition-colors hover:bg-teal-500"
           >
@@ -79,17 +89,19 @@ export function PhoneNumbersView() {
           </button>
         </div>
 
-        {/* Nothing renders until storage is read, so the blurb can't flash. */}
+        {error ? <div role="alert" className="px-6 py-3 text-sm text-rose-300">{error} <button type="button" onClick={reload} className="underline">Retry</button></div> : null}
+        {/* Load server records before showing the empty state. */}
         {!hydrated ? (
           <div className="grow" />
         ) : selected ? (
           <PhoneNumberDetail
+            key={`${selected.id}:${selected.revision}`}
             number={selected}
-            onLabelChange={(label) => updateNumber(selected.id, { label })}
-            onSmsChange={(smsEnabled) => updateNumber(selected.id, { smsEnabled })}
+            disabled={!canWrite || working || selected.status === "legacy"}
+            onLabelChange={async (label) => { await updateNumber(selected, { label }); }}
+            onSmsChange={(smsEnabled) => { void updateNumber(selected, { smsEnabled }).catch(() => {}); }}
             onDelete={() => {
-              deleteNumber(selected.id);
-              setSelectedId(null);
+              void deleteNumber(selected).then(() => setSelectedId(null)).catch(() => {});
             }}
           />
         ) : (
@@ -112,7 +124,7 @@ export function PhoneNumbersView() {
       {modalOpen ? (
         <ImportPhoneNumberModal
           onClose={() => setModalOpen(false)}
-          onCreate={(draft) => setSelectedId(createNumber(draft).id)}
+          onCreate={async (draft, key) => { const created = await createNumber(draft, key); setSelectedId(created.id); }}
         />
       ) : null}
     </div>
@@ -121,16 +133,19 @@ export function PhoneNumbersView() {
 
 function PhoneNumberDetail({
   number,
+  disabled,
   onLabelChange,
   onSmsChange,
   onDelete,
 }: {
   number: AcalysPhoneNumber;
-  onLabelChange: (label: string) => void;
+  disabled: boolean;
+  onLabelChange: (label: string) => Promise<void>;
   onSmsChange: (smsEnabled: boolean) => void;
   onDelete: () => void;
 }) {
   const def = phoneProviderDef(number.provider);
+  const [label, setLabel] = useState(number.label);
 
   return (
     <div className="hide-scrollbar grow overflow-y-auto p-6">
@@ -153,6 +168,7 @@ function PhoneNumberDetail({
           <button
             type="button"
             aria-label={`Delete ${number.number}`}
+            disabled={disabled}
             onClick={onDelete}
             className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-white/40 transition-colors hover:bg-rose-500/10 hover:text-rose-300"
           >
@@ -160,18 +176,24 @@ function PhoneNumberDetail({
           </button>
         </div>
 
+        <p role="status" className="rounded-lg border border-zinc-800 p-4 text-sm text-zinc-400">
+          {number.status === "requires_setup" ? "Setup required — provider routing is not connected. This number cannot place or receive calls through Acalys yet." : "Existing endpoint — provider reconciliation is required before editing."}
+        </p>
         <div>
           <label htmlFor="detail-label" className="mb-2 block text-sm font-medium text-white">
             Label
           </label>
           <input
             id="detail-label"
-            value={number.label}
+            value={label}
+            disabled={disabled}
             placeholder="Label for Phone Number"
-            onChange={(e) => onLabelChange(e.target.value)}
+            onChange={(e) => setLabel(e.target.value)}
             className="h-10 w-full rounded-md border border-zinc-800 bg-neutral-950 px-3 text-sm text-white outline-none transition-colors placeholder:text-zinc-500 hover:border-zinc-700 focus:border-teal-500/60"
           />
         </div>
+
+        <button type="button" disabled={disabled || label === number.label} onClick={() => void onLabelChange(label).catch(() => {})} className="rounded-md border border-zinc-700 px-4 py-2 text-sm disabled:opacity-40">Save label</button>
 
         {number.provider === "twilio" ? (
           <div className="flex items-center justify-between gap-4 rounded-lg border border-zinc-800 bg-white/[0.02] p-4">
@@ -181,7 +203,7 @@ function PhoneNumberDetail({
                 Enable SMS messaging for this phone number
               </p>
             </div>
-            <Toggle on={number.smsEnabled} onChange={onSmsChange} label="SMS enabled" />
+            <Toggle on={number.smsEnabled} onChange={(value) => { if (!disabled) onSmsChange(value); }} label="SMS enabled" />
           </div>
         ) : null}
       </div>

@@ -1,82 +1,72 @@
 "use client";
 
-/**
- * Phone numbers store.
- *
- * Numbers outlive the page that created them, so they live in a
- * localStorage-backed external store — the same shape as the tools, squads,
- * and structured outputs stores.
- */
+import { useCallback, useEffect, useRef, useState } from "react";
+import { phoneNumbersApi } from "@/lib/api/phone-numbers";
+import { AcalysApiError, messageOf } from "@/lib/api/client";
+import type { AcalysPhoneNumber, PhoneNumberImport } from "@/types/acalys-phone-number";
 
-import { useCallback, useSyncExternalStore } from "react";
-import type { AcalysPhoneNumber, PhoneNumberDraft } from "@/types/acalys-phone-number";
-
-const STORAGE_KEY = "acalys.phone-numbers.v1";
-
-const EMPTY: AcalysPhoneNumber[] = [];
-let cache: AcalysPhoneNumber[] | null = null;
-const listeners = new Set<() => void>();
-
-function read(): AcalysPhoneNumber[] {
-  if (cache) return cache;
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    cache = raw ? (JSON.parse(raw) as AcalysPhoneNumber[]) : EMPTY;
-  } catch {
-    // A corrupt entry just means starting from an empty list.
-    cache = EMPTY;
-  }
-  return cache;
-}
-
-function write(next: AcalysPhoneNumber[]) {
-  cache = next;
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // Storage can be full or blocked; the in-memory list still works.
-  }
-  for (const listener of listeners) listener();
-}
-
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
-
-/** The server has no storage, so it renders the empty list. */
-function serverSnapshot(): AcalysPhoneNumber[] {
-  return EMPTY;
-}
-
-const noopSubscribe = () => () => {};
-
+/** The containing view remounts when the authenticated organization changes. */
 export function usePhoneNumbers() {
-  const numbers = useSyncExternalStore(subscribe, read, serverSnapshot);
-  /** False until the client has read storage, so the empty state can't flash. */
-  const hydrated = useSyncExternalStore(
-    noopSubscribe,
-    () => true,
-    () => false,
-  );
+  const [numbers, setNumbers] = useState<AcalysPhoneNumber[]>([]);
+  const [hydrated, setHydrated] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+  const [reloadToken, setReloadToken] = useState(0);
+  const alive = useRef(false);
+  const busy = useRef(false);
+  const mutationGeneration = useRef(0);
+  const reload = useCallback(() => setReloadToken((value) => value + 1), []);
 
-  const createNumber = useCallback((draft: PhoneNumberDraft) => {
-    const number: AcalysPhoneNumber = {
-      ...draft,
-      id: crypto.randomUUID(),
-      createdAt: new Date().toISOString(),
-    };
-    write([number, ...read()]);
-    return number;
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
   }, []);
 
-  const updateNumber = useCallback((id: string, updates: Partial<PhoneNumberDraft>) => {
-    write(read().map((n) => (n.id === id ? { ...n, ...updates } : n)));
-  }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    const generation = mutationGeneration.current;
+    phoneNumbersApi.list(controller.signal).then((rows) => {
+      if (controller.signal.aborted) return;
+      if (generation !== mutationGeneration.current) { reload(); return; }
+      setNumbers(rows); setHydrated(true); setError(null);
+    }).catch((cause: unknown) => {
+      if (controller.signal.aborted) return;
+      setHydrated(true); setError(messageOf(cause));
+    });
+    return () => controller.abort();
+  }, [reloadToken, reload]);
 
-  const deleteNumber = useCallback((id: string) => {
-    write(read().filter((n) => n.id !== id));
-  }, []);
+  const mutate = useCallback(async <T,>(operation: () => Promise<T>, apply: (value: T) => void): Promise<T> => {
+    if (busy.current) throw new Error("Wait for the current phone number change to finish.");
+    busy.current = true; mutationGeneration.current += 1; setWorking(true); setError(null);
+    try {
+      const value = await operation();
+      if (alive.current) apply(value);
+      return value;
+    } catch (cause) {
+      if (alive.current) {
+        setError(messageOf(cause));
+        if (cause instanceof AcalysApiError && cause.status === 412) reload();
+      }
+      throw cause;
+    } finally {
+      mutationGeneration.current += 1;
+      busy.current = false;
+      if (alive.current) setWorking(false);
+    }
+  }, [reload]);
 
-  return { numbers, hydrated, createNumber, updateNumber, deleteNumber };
+  const createNumber = useCallback((draft: PhoneNumberImport, key: string) =>
+    mutate(() => phoneNumbersApi.register(draft, key), (row) =>
+      setNumbers((rows) => [row, ...rows.filter((item) => item.id !== row.id)])), [mutate]);
+
+  const updateNumber = useCallback((number: AcalysPhoneNumber, patch: { label?: string; smsEnabled?: boolean }) =>
+    mutate(() => phoneNumbersApi.update(number, patch), (row) =>
+      setNumbers((rows) => rows.map((item) => item.id === row.id ? row : item))), [mutate]);
+
+  const deleteNumber = useCallback((number: AcalysPhoneNumber) =>
+    mutate(() => phoneNumbersApi.remove(number), () =>
+      setNumbers((rows) => rows.filter((item) => item.id !== number.id))), [mutate]);
+
+  return { numbers, hydrated, error, working, reload, createNumber, updateNumber, deleteNumber };
 }

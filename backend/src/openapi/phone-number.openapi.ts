@@ -1,0 +1,65 @@
+import { z } from "zod";
+import { ImportPhoneNumberSchema, UpdatePhoneNumberSchema } from "../modules/phone-numbers/phone-number.schemas.js";
+
+const response = (description: string) => ({ description, headers: { ETag: { schema: { type: "string" } } },
+  content: { "application/json": { schema: { $ref: "#/components/schemas/PhoneNumberRegistration" } } } });
+const error = (description: string) => ({ description,
+  content: { "application/json": { schema: { $ref: "#/components/schemas/ApiError" } } } });
+const errors = { "401": error("Authentication required"), "403": error("Insufficient permissions"),
+  "404": error("Number not found in the current organization"), "422": error("Validation failed") };
+const common = { tags: ["Phone Numbers"], security: [{ DashboardSession: [] }] };
+const id = { name: "id", in: "path", required: true, schema: { type: "string" } };
+const match = { name: "If-Match", in: "header", required: true, schema: { type: "string", pattern: '^"[1-9][0-9]*"$' } };
+
+export const PHONE_NUMBER_PATHS: Record<string, any> = {
+  "/dashboard/v1/phone-numbers": {
+    get: { ...common, summary: "List phone number registrations", parameters: [
+      { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100, default: 100 } },
+      { name: "after", in: "query", schema: { type: "string", maxLength: 100 } },
+      { name: "search", in: "query", schema: { type: "string", maxLength: 120 } },
+    ], responses: { ...errors, "200": { description: "Page of registrations", content: { "application/json": { schema: {
+      type: "object", required: ["items", "nextCursor"], additionalProperties: false, properties: {
+        items: { type: "array", items: { $ref: "#/components/schemas/PhoneNumberRegistration" } },
+        nextCursor: { type: ["string", "null"] },
+      },
+    } } } } } },
+    post: { ...common, summary: "Register provider credentials for a phone number",
+      description: "Stores an organization-owned registration and encrypted credentials. This does not provision a phone number or activate telephony. The result remains requires_setup and is rejected by Call admission. Requires phone_number:write. Replays return the original safe response for 24 hours; secrets are never returned.",
+      parameters: [{ name: "Idempotency-Key", in: "header", required: true, schema: { type: "string", minLength: 1, maxLength: 255 } }],
+      requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/PhoneNumberRegistrationInput" } } } },
+      responses: { ...errors, "201": response("Registered, awaiting provider routing"), "400": error("Missing Idempotency-Key"), "409": error("Duplicate number or idempotency conflict") },
+    },
+  },
+  "/dashboard/v1/phone-numbers/{id}": {
+    get: { ...common, summary: "Get phone number registration", parameters: [id], responses: { ...errors, "200": response("Registration") } },
+    patch: { ...common, summary: "Update phone number registration", parameters: [id, match],
+      requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/PhoneNumberRegistrationUpdate" } } } },
+      responses: { ...errors, "200": response("Updated"), "400": error("Invalid If-Match"), "409": error("Existing endpoint requires provider reconciliation"), "412": error("Stale revision"), "428": error("If-Match required") },
+    },
+    delete: { ...common, summary: "Remove unactivated registration and erase its credentials", parameters: [id, match],
+      responses: { ...errors, "204": { description: "Registration removed; historical references preserved" }, "400": error("Invalid If-Match"), "409": error("Existing endpoint requires provider reconciliation"), "412": error("Stale revision"), "428": error("If-Match required") },
+    },
+  },
+};
+
+const importSchema = z.toJSONSchema(ImportPhoneNumberSchema, { io: "input" });
+// Credential input is write-only, including in generated API explorers.
+for (const variant of importSchema.oneOf ?? importSchema.anyOf ?? []) {
+  for (const [name, property] of Object.entries(variant.properties ?? {})) {
+    if (["accountSid", "authToken", "apiKey", "apiSecret"].includes(name) && typeof property === "object") property.writeOnly = true;
+  }
+}
+export const PHONE_NUMBER_SCHEMAS: Record<string, any> = {
+  PhoneNumberRegistrationInput: importSchema,
+  PhoneNumberRegistrationUpdate: { ...z.toJSONSchema(UpdatePhoneNumberSchema, { io: "input" }), minProperties: 1 },
+  PhoneNumberRegistration: {
+    type: "object", additionalProperties: false,
+    required: ["id", "provider", "number", "label", "smsEnabled", "revision", "status", "hasProviderCredentials", "createdAt", "updatedAt"],
+    properties: {
+      id: { type: "string" }, provider: { type: "string" }, number: { type: "string" }, label: { type: "string" },
+      smsEnabled: { type: "boolean" }, revision: { type: "integer", minimum: 1 },
+      status: { type: "string", enum: ["legacy", "requires_setup"] }, hasProviderCredentials: { type: "boolean" },
+      createdAt: { type: "string", format: "date-time" }, updatedAt: { type: "string", format: "date-time" },
+    },
+  },
+};

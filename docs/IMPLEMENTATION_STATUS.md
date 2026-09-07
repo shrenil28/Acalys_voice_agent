@@ -1,5 +1,11 @@
 # Implementation Status
 
+> **Current status, 6 September 2026:** This historical ledger is not a release-readiness
+> verdict. The uploaded checkpoint is ahead of GitHub main and already includes Squads/LiveKit
+> runtime work. See [the current integration assessment](BACKEND_INTEGRATION_STATUS_2026-09-06.md)
+> for the source comparison, new phone registration boundary, actual checks and remaining domains.
+> The full application is not yet production-ready.
+
 This file records implemented production behavior, not the number of visible screens.
 
 ## Implemented / materially implemented

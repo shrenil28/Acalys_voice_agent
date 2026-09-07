@@ -664,12 +664,15 @@ export class CallService {
   }
 
   private async assertPhoneNumberTx(tx: any, orgId: string, phoneNumberId: string): Promise<void> {
-    const [row] = await tx.select({ id: phoneNumbers.id }).from(phoneNumbers).where(and(
+    const [row] = await tx.select({ id: phoneNumbers.id, registrationStatus: phoneNumbers.registrationStatus }).from(phoneNumbers).where(and(
       eq(phoneNumbers.id, phoneNumberId),
       eq(phoneNumbers.orgId, orgId),
       isNull(phoneNumbers.deletedAt),
     )).limit(1).for("share");
     if (!row) throw Errors.notFound("phone_number");
+    if (row.registrationStatus === "requires_setup") {
+      throw Errors.conflict("PHONE_NUMBER_NOT_ACTIVE", "Provider routing must be connected before this number can place calls.");
+    }
   }
 
   private async readSubscriptionLimitsTx(tx: any, orgId: string): Promise<SubscriptionLimits> {

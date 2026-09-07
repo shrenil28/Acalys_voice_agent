@@ -30,7 +30,8 @@ export type EventDomain =
   | "tools"
   | "credentials"
   | "calls"
-  | "squads";
+  | "squads"
+  | "phone_numbers";
 
 export type EventVisibility = "customer" | "internal";
 
@@ -91,6 +92,16 @@ export type PlatformEventDefinition = {
  * to an external system, so draft events stay internal too.
  */
 export const PLATFORM_EVENTS = [
+  { type: "phone_number.registered", domain: "phone_numbers", aggregateType: "phone_number",
+    label: "Phone number registered", description: "Phone number registration registered.",
+    visibility: "customer", routingScope: "organization", webhookDeliverable: true },
+  { type: "phone_number.updated", domain: "phone_numbers", aggregateType: "phone_number",
+    label: "Phone number updated", description: "Phone number registration updated.",
+    visibility: "customer", routingScope: "organization", webhookDeliverable: true },
+  { type: "phone_number.deleted", domain: "phone_numbers", aggregateType: "phone_number",
+    label: "Phone number deleted", description: "Phone number registration deleted.",
+    visibility: "customer", routingScope: "organization", webhookDeliverable: true },
+
   // --- Assistant folders -------------------------------------------------------------
   {
     type: "assistant_folder.created",
