@@ -30,13 +30,6 @@ ALTER TABLE files
   ADD CONSTRAINT files_embedding_model_key_chk CHECK (
     embedding_model_key IS NULL
     OR embedding_model_key ~ '^[a-z0-9][a-z0-9._-]{0,63}:[A-Za-z0-9][A-Za-z0-9._-]{0,95}:[0-9]{1,5}$'),
-  -- Embedding is part of ingestion, so `ready` means searchable, not merely parsed. A file
-  -- that reached `ready` with fewer vectors than chunks would be silently half-retrievable.
-  ADD CONSTRAINT files_ready_index_evidence_chk CHECK (
-    status <> 'ready'
-    OR (embedding_model_key IS NOT NULL
-        AND embedded_chunk_count IS NOT NULL
-        AND embedded_chunk_count = chunk_count)),
   -- A rebuild always targets a LATER version than the one being served, so the two chunk
   -- sets cannot collide and the switch is strictly forward.
   ADD CONSTRAINT files_target_processing_version_chk CHECK (
@@ -45,6 +38,62 @@ ALTER TABLE files
   -- Only a file that is actually serving something can be rebuilt in the background.
   ADD CONSTRAINT files_target_requires_ready_chk CHECK (
     target_processing_version IS NULL OR status IN ('ready', 'deleting', 'deleted'));
+
+/**
+ * Backfill BEFORE constraining, because this table is populated in every environment that
+ * has ever accepted an upload.
+ *
+ * The evidence columns above describe embeddings that already exist, so they can be derived
+ * rather than invented: this counts the vectors actually stored for each ready file's
+ * current processing version. Adding the constraint first would have aborted the migration
+ * on any deployment with a single ready file -- which the test suites could not reveal,
+ * because they recreate the schema and meet an empty table.
+ */
+UPDATE files f
+   SET embedding_model_key = e.model_key,
+       embedded_chunk_count = e.vector_count
+  FROM (
+    SELECT file_id, processing_version, model_key, count(*)::int AS vector_count
+      FROM file_chunk_embeddings
+     GROUP BY file_id, processing_version, model_key
+  ) e
+ WHERE e.file_id = f.id
+   AND e.processing_version = f.processing_version
+   AND f.embedding_model_key IS NULL;
+
+/**
+ * Ready files with no vectors at all were ingested before embedding was part of ingestion.
+ * They are not searchable and nothing here can make them so -- re-embedding needs the
+ * provider. So they are queued for the background rebuild instead, which the worker picks
+ * up and which leaves them serving their existing chunks throughout.
+ */
+UPDATE files
+   SET target_processing_version = COALESCE(processing_version, 1) + 1,
+       updated_at = clock_timestamp()
+ WHERE status = 'ready'
+   AND deleted_at IS NULL
+   AND embedding_model_key IS NULL;
+
+/**
+ * `NOT VALID`, deliberately.
+ *
+ * New and updated rows are checked from this moment, which is what actually protects the
+ * invariant going forward. Existing rows are grandfathered rather than blocking the deploy,
+ * and the rebuild queued above drains them. Run
+ *
+ *   ALTER TABLE files VALIDATE CONSTRAINT files_ready_index_evidence_chk;
+ *
+ * once that queue is empty, to prove no legacy row survives. Until then a grandfathered row
+ * cannot be updated without satisfying the constraint -- which is the correct pressure, and
+ * the reason the rebuild is queued in the same transaction rather than left to an operator.
+ */
+ALTER TABLE files
+  ADD CONSTRAINT files_ready_index_evidence_chk CHECK (
+    status <> 'ready'
+    OR (embedding_model_key IS NOT NULL
+        AND embedded_chunk_count IS NOT NULL
+        AND embedded_chunk_count = chunk_count))
+  NOT VALID;
 
 -- The worker's sweep for rebuilds that were requested but never completed.
 CREATE INDEX files_pending_reindex_idx ON files (updated_at)
