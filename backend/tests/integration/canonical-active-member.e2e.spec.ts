@@ -3,7 +3,7 @@ import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import { eq, sql } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
 import {
-  callHandoffBoundaries, callRuntimeArrivals, callRuntimeResolutions,
+  callHandoffBoundaries, callRuntimeArrivals, callRuntimeResolutions, runtimeSessions,
 } from "../../src/common/db/schema.js";
 import {
   CanonicalActiveMemberService,
@@ -115,7 +115,11 @@ describe.sequential("canonical active member", () => {
   }
 
   /** A Call admitted into a Squad, with a claimed execution. */
-  async function admitted(label: string, members: Array<{ name: string; recording: boolean }>) {
+  async function admitted(
+    label: string,
+    members: Array<{ name: string; recording: boolean }>,
+    options: { leaseMs?: number } = {},
+  ) {
     const ids: Record<string, string> = {};
     for (const m of members) ids[m.name] = await assistant(`${label} ${m.name}`, m.recording);
     const created = await inject({
@@ -146,7 +150,10 @@ describe.sequential("canonical active member", () => {
         toolVersions: [],
       },
     } as unknown as TransportDispatchInput);
-    const claim = await executions.claim(provisioned.id, `w-${label}`, `j-${label}`);
+    const claim = await executions.claim(
+      provisioned.id, `w-${label}`, `j-${label}`,
+      options.leaseMs ? { leaseMs: options.leaseMs } : {},
+    );
     const authority: RuntimeExecutionAuthority = {
       sessionId: provisioned.id, attempt: claim.attempt,
       workerId: `w-${label}`, jobId: `j-${label}`, leaseToken: claim.leaseToken,
@@ -487,5 +494,60 @@ describe.sequential("canonical active member", () => {
     expect(active.memberName).toBe("b");
     expect(active.source).toBe("pre_arrival_boundary");
     expect(active.arrivalId).toBeNull();
+  });
+
+  it("reconstructs the active member after a worker restart, from PostgreSQL alone", async () => {
+    /**
+     * The crash-recovery property the whole spine exists for.
+     *
+     * A worker that dies mid-Call leaves nothing behind but rows. Its successor must arrive at
+     * the same member, with the same frozen policy, without any in-memory state and without
+     * re-asking the control plane. If reconstruction needed anything the database does not hold,
+     * a restart would silently resume the Call under a different configuration.
+     */
+    // A deliberately tiny lease: ownership cannot be taken from a live attempt, so an expired
+    // lease is the only way a restart is representable. Moving the lease backwards is refused by
+    // the schema outright.
+    const ctx = await admitted("restart", [
+      { name: "a", recording: true }, { name: "b", recording: false },
+    ], { leaseMs: 1 });
+    // A transfer the first worker performed and completed.
+    const arrival = await transfer(ctx, { toMemberName: "b", handoffNumber: 1, toolCallId: "tc-restart" });
+
+    // The worker dies and a successor recovers the session.
+    const [session] = await db.db.select().from(runtimeSessions)
+      .where(eq(runtimeSessions.callId, ctx.callId)).limit(1);
+    const successor = await executions.claim(session!.id, "w-successor", "j-successor");
+    expect(successor.attempt).toBeGreaterThan(ctx.authority.attempt);
+
+    /**
+     * Reconstruction, with nothing carried over. The entry is read back from the frozen universe
+     * rather than reused from the first worker's context, because a successor genuinely has to
+     * find it -- passing the original object would test the test's memory, not the database.
+     */
+    const frozenGraph = await resolution.resolveFrozenSquad(orgId, ctx.callId, ctx.squadId);
+    const entry = frozenGraph.members.find((m) => m.memberName === "a")!;
+    const active = await canonical.resolveActive({
+      orgId, callId: ctx.callId,
+      entry: {
+        memberName: entry.memberName, snapshot: entry.snapshot,
+        assistantVersionId: entry.assistantVersionId,
+      },
+    });
+
+    // The successor lands on the member the Call actually left off with.
+    expect(active.memberName).toBe("b");
+    expect(active.arrivalId).toBe(arrival.id);
+    expect(active.squadNodeKey).toBe(ctx.squadId);
+    // With that member's own policy -- `b` disables recording, `a` enables it, so resuming as the
+    // entry member would record a Call that must not be recorded.
+    expect(deriveEffectiveRecordingPlan({
+      assistantVersionId: active.assistantVersionId, snapshot: active.snapshot,
+    }).recordingEnabled).toBe(false);
+    // And the new attempt did not change identity: ownership answers who may write, never who
+    // is being served.
+    const [row] = await db.db.select().from(callRuntimeArrivals)
+      .where(eq(callRuntimeArrivals.id, arrival.id));
+    expect(row!.createdByExecutionAttempt).toBe(ctx.authority.attempt);
   });
 });
