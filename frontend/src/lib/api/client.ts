@@ -196,20 +196,18 @@ export const api = {
     request<T>(path, { method: "DELETE", headers: withEtag(etag) }),
   deleteMeta: <T = void>(path: string, etag?: string) =>
     requestMeta<T>(path, { method: "DELETE", headers: withEtag(etag) }),
-  upload: <T>(file: File) =>
-    request<T>("/files", {
-      method: "POST",
-      headers: { "content-type": file.type || "application/octet-stream", "x-file-name": encodeURIComponent(file.name) },
-      body: file,
-    }),
-  uploadToMeta: <T>(path: string, file: File, etag?: string) =>
-    requestMeta<T>(path, {
-      method: "POST",
-      headers: withEtag(etag, {
-        "content-type": file.type || "application/octet-stream",
-        "x-file-name": encodeURIComponent(file.name),
-      }),
-      body: file,
+  /**
+   * Sends raw bytes to an endpoint that reserved them.
+   *
+   * The filename is deliberately NOT a header here. It was supplied when the upload was
+   * initiated and is already recorded server-side; sending it again would create a second
+   * source for it, and the two could disagree.
+   */
+  putBinary: <T>(path: string, body: Blob) =>
+    request<T>(path, {
+      method: "PUT",
+      headers: { "content-type": "application/octet-stream" },
+      body,
     }),
   rawUrl: (path: string) => url(path),
 };
