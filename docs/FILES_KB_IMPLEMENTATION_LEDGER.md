@@ -376,3 +376,22 @@ OCR remains out of scope.
 - **Browser E2E: not executed.** Playwright is configured in the repo; the acceptance flow
   was verified through the running stack over HTTP instead, which is weaker evidence for the
   UI specifically.
+
+---
+
+## Next phase: Website and Text sources
+
+Planned, not built. See **docs/KNOWLEDGE_BASE_SOURCES_PLAN.md**.
+
+The audit for it surfaced one blocker worth recording here, because it reverses a decision
+this slice made deliberately: **a Knowledge Base is currently a set of `fileIds` inside a
+Query Tool's JSON, and a crawled website is not a file.** Collapsing the KB to the inline
+Vapi shape was right when File was the only source; it stops being right the moment there
+are three. Website and Text need a durable `knowledge_sources` row, and that decision has to
+be taken before any of that phase can start.
+
+Three further premises in that phase's brief did not survive the audit and are recorded in
+the plan: there are no `/v2/knowledge-base/*` endpoints to preserve (they do not exist, so
+Vapi KB V2 compatibility is new work rather than a constraint), retrieval is dense-vector
+only rather than hybrid, and there is no document layer or content fingerprint between a
+source and its chunks.
