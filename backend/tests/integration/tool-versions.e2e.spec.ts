@@ -491,4 +491,72 @@ describe.sequential("tool versioning and secret-preserving restore", () => {
     expect(history.map((version: any) => version.label)).toEqual(["v1"]);
   });
 
+  it("refuses to hard-delete a Tool that owns immutable history, while soft deletion still works", async () => {
+    const created = await createTool(app, ownerCookie, "history_outlives_tool");
+    const tool = json<any>(created);
+    const configured = await patchTool(app, ownerCookie, tool.id, created.headers.etag as string, {
+      fn: { serverUrl: "https://hooks.example.com/outlives", headers: [{ name: "X-Key", value: "history-secret" }] },
+    });
+    const published = await publishTool(app, ownerCookie, tool.id, configured.headers.etag as string);
+    expect(json<any>(published).version).toBe("v1");
+
+    const url = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
+    if (!url) throw new Error("TEST_DATABASE_URL or DATABASE_URL is required");
+    const sql = postgres(url, { max: 1, prepare: false });
+    try {
+      // Version history is audit and runtime provenance, not the Tool's own bookkeeping: a Call
+      // resolution names the exact version id that executed. Cascading it away would make
+      // "which configuration actually ran" permanently unanswerable, so a hard delete typed at a
+      // psql prompt must fail loudly rather than succeed quietly.
+      // 23001 restrict_violation, not 23503 foreign_key_violation: the distinction is the point.
+      // 23503 is what NO ACTION raises, and NO ACTION is deferrable -- it can be postponed to
+      // commit and interleaved with other work. RESTRICT refuses at the statement itself.
+      await expect(sql`DELETE FROM tools WHERE id = ${tool.id}`)
+        .rejects.toMatchObject({ code: "23001" });
+
+      const [versionCount] = await sql<{ count: string }[]>`
+        SELECT count(*)::text AS count FROM tool_versions WHERE tool_id = ${tool.id}`;
+      expect(versionCount!.count).toBe("1");
+      const [headerCount] = await sql<{ count: string }[]>`
+        SELECT count(*)::text AS count FROM tool_version_http_headers WHERE tool_id = ${tool.id}`;
+      expect(headerCount!.count).toBe("1");
+
+      // Soft deletion is the supported path and is unaffected. History survives it by design.
+      const removed = await app.getHttpAdapter().getInstance().inject({
+        method: "DELETE", url: `/dashboard/v1/tools/${tool.id}`,
+        headers: { cookie: ownerCookie, "if-match": published.headers.etag as string },
+      });
+      expect(removed.statusCode).toBe(204);
+
+      const [soft] = await sql<{ deleted_at: Date | null }[]>`
+        SELECT deleted_at FROM tools WHERE id = ${tool.id}`;
+      expect(soft!.deleted_at).not.toBeNull();
+      const [afterSoftDelete] = await sql<{ count: string }[]>`
+        SELECT count(*)::text AS count FROM tool_versions WHERE tool_id = ${tool.id}`;
+      expect(afterSoftDelete!.count).toBe("1");
+
+      // Still refused after soft deletion: the row is what the history hangs off.
+      await expect(sql`DELETE FROM tools WHERE id = ${tool.id}`)
+        .rejects.toMatchObject({ code: "23001" });
+    } finally {
+      await sql.end({ timeout: 2 });
+    }
+  });
+
+  it("still allows hard-deleting a Tool that was never published, because it owns no history", async () => {
+    const created = await createTool(app, ownerCookie, "never_published_tool");
+    const tool = json<any>(created);
+
+    const url = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
+    if (!url) throw new Error("TEST_DATABASE_URL or DATABASE_URL is required");
+    const sql = postgres(url, { max: 1, prepare: false });
+    try {
+      // RESTRICT protects history, not Tool rows in general. With no versions there is nothing
+      // to protect, so this must not become an undeletable-row problem for unpublished Tools.
+      const deleted = await sql`DELETE FROM tools WHERE id = ${tool.id} RETURNING id`;
+      expect(deleted).toHaveLength(1);
+    } finally {
+      await sql.end({ timeout: 2 });
+    }
+  });
 });

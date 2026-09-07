@@ -948,6 +948,28 @@ export const calls = pgTable(
     assistantVersionRequested: text("assistant_version_requested"),
     resolvedAssistantVersionId: text("resolved_assistant_version_id").references(() => assistantVersions.id, { onDelete: "restrict" }),
     resolvedAssistantVersionLabel: text("resolved_assistant_version_label"),
+    /**
+     * Whether this Call is still eligible for the one-time legacy Tool re-resolution.
+     *
+     * `false` means it is governed by the durable runtime-resolution contract and may NEVER enter
+     * that path -- either because it was created under the contract, or because its one allowed
+     * compatibility transition already happened. `true` is the closed pre-0056 population.
+     *
+     * Recorded rather than inferred from "does a resolution row exist", because absence is also
+     * what a bug looks like, and a compatibility path keyed on absence would silently re-resolve
+     * a modern Call that had already been admitted against something else.
+     *
+     * Defaulted `false` in the database, so a writer that omits it -- including an older binary
+     * -- can never mint a new eligible Call.
+     */
+    legacyRehydrationEligible: boolean("legacy_rehydration_eligible").notNull().default(false),
+    /**
+     * When the one-time legacy rehydration ran, under 0056+. Write-once, eligible Calls only.
+     *
+     * NULL does NOT prove a Call was never rehydrated: recoveries performed before this column
+     * existed are evidenced by the resolution's LEGACY_CALL_RUNTIME_REHYDRATED warning instead.
+     */
+    runtimeRehydratedAt: timestamp("runtime_rehydrated_at", { withTimezone: true, mode: "date" }),
     phoneNumberId: text("phone_number_id").references(() => phoneNumbers.id, { onDelete: "restrict" }),
     customer: jsonb("customer").$type<Record<string, unknown> | null>(),
     assistantOverrides: jsonb("assistant_overrides").$type<Record<string, unknown>>().notNull().default({}),

@@ -328,6 +328,291 @@ describe.sequential("Phase 1B.2.1 dispatcher claim eligibility", () => {
     expect(byTool.get(latest.tool.id)?.configHash).not.toBe(byTool.get(pinned.tool.id)?.configHash);
   });
 
+  it("resolves a scheduled Call only at admission, and an immediate Call at creation", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "admission-boundary");
+
+    // An immediate Call starts the moment it is created, so creation IS its admission boundary
+    // and the resolution is frozen there.
+    const immediate = await createWebCall(harness, tenant);
+    const immediateState = await dispatcherState(harness, immediate.id);
+    expect(immediateState.call.status).toBe("queued");
+    expect(immediateState.resolutions).toHaveLength(1);
+
+    // A scheduled Call has not started yet. Resolving it now would freeze whatever Latest happened
+    // to be when it was queued, so a Call scheduled for next week would run configuration that was
+    // already superseded. It carries no resolution until the dispatcher admits it.
+    const earliest = new Date(Date.now() + 3_600_000);
+    const scheduled = await createScheduledCall(harness, tenant, earliest, new Date(earliest.getTime() + 60_000), {
+      number: "+14155552701",
+    });
+    const beforeAdmission = await dispatcherState(harness, scheduled.id);
+    expect(beforeAdmission.call.status).toBe("scheduled");
+    expect(beforeAdmission.resolutions).toHaveLength(0);
+
+    await rebaseScheduledWindowsForOrg(harness, tenant.orgId, -5_000, 60_000);
+    const claim = await harness.dispatcher.claimNext("worker.admission-boundary", { now: new Date(0) });
+    expect(claim).toBeTruthy();
+
+    const afterAdmission = await dispatcherState(harness, claim!.callId);
+    expect(afterAdmission.resolutions).toHaveLength(1);
+  });
+
+  /**
+   * The two admission fail-closed guards.
+   *
+   * Both states are already unreachable through any supported path -- the database refuses to
+   * create a resolution for a scheduled Call, and refuses to delete one belonging to an
+   * executable Call. These tests disable the relevant triggers to construct the states anyway,
+   * because the dispatcher guards are the layer that has to hold if a future code path or a
+   * direct operator action ever produces them. In both cases the required behaviour is the same:
+   * refuse the Call. Silently resolving a second time, or inventing a replacement resolution,
+   * would hand a Call configuration it was never admitted against.
+   */
+  const RESOLUTION_TRIGGERS = [
+    "call_runtime_resolutions_validation_trigger",
+    "call_runtime_resolutions_no_delete_trigger",
+    "call_runtime_resolutions_commit_consistency_trigger",
+  ] as const;
+
+  async function withoutResolutionGuards(active: DispatcherHarness, work: () => Promise<void>): Promise<void> {
+    for (const trigger of RESOLUTION_TRIGGERS) {
+      await active.sql.unsafe(`ALTER TABLE call_runtime_resolutions DISABLE TRIGGER ${trigger}`);
+    }
+    try {
+      await work();
+    } finally {
+      for (const trigger of RESOLUTION_TRIGGERS) {
+        await active.sql.unsafe(`ALTER TABLE call_runtime_resolutions ENABLE TRIGGER ${trigger}`);
+      }
+    }
+  }
+
+  it("dead-letters instead of re-resolving when a scheduled Call was resolved before admission", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "premature-resolution");
+    const earliest = new Date(Date.now() + 3_600_000);
+    const scheduled = await createScheduledCall(harness, tenant, earliest, new Date(earliest.getTime() + 60_000), {
+      number: "+14155552702",
+    });
+
+    const [version] = await harness.sql<{ id: string; label: string }[]>`
+      SELECT v.id, v.label FROM assistants a
+      JOIN assistant_versions v ON v.id = a.published_version_id
+      WHERE a.id = ${tenant.assistantId}`;
+
+    await withoutResolutionGuards(harness, async () => {
+      await harness!.sql`
+        INSERT INTO call_runtime_resolutions (id, org_id, call_id, assistant_id, assistant_version_id,
+          assistant_version_label, selected_by, tool_versions, warnings, resolved_at, created_at)
+        VALUES ('callrr_premature', ${tenant.orgId}, ${scheduled.id}, ${tenant.assistantId},
+          ${version!.id}, ${version!.label}, 'current', '[]'::jsonb, '[]'::jsonb, now(), now())`;
+    });
+    expect((await dispatcherState(harness, scheduled.id)).resolutions).toHaveLength(1);
+
+    await rebaseScheduledWindowsForOrg(harness, tenant.orgId, -5_000, 60_000);
+    const claim = await harness.dispatcher.claimNext("worker.premature", { now: new Date(0) });
+    expect(claim).toBeNull();
+
+    const state = await dispatcherState(harness, scheduled.id);
+    expect(state.job.state).toBe("dead_letter");
+    expect(state.job.last_failure_code).toBe("runtime_resolution_premature");
+    expect(state.call.status).toBe("ended");
+    // Exactly the row that was already there. Admission added nothing on top of it.
+    expect(state.resolutions).toHaveLength(1);
+    expect(state.resolutions[0].id).toBe("callrr_premature");
+  });
+
+  it("cannot construct the state the missing-resolution guard exists for", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "missing-resolution");
+    const call = await createWebCall(harness, tenant);
+
+    // `runtime_resolution_missing` is deliberately unreachable defence-in-depth. A queued Call
+    // loses the record of what it was admitted against only if BOTH its resolution row and its
+    // frozen Assistant version go, and the database refuses each independently. Asserting the
+    // refusals is worth more than contriving the state: it proves the dispatcher guard is a last
+    // line rather than the only one, and it fails loudly if a future migration removes a layer.
+    await expect(harness.sql`DELETE FROM call_runtime_resolutions WHERE call_id = ${call.id}`)
+      .rejects.toMatchObject({ code: "23514" });
+
+    await expect(harness.sql`
+      UPDATE calls SET resolved_assistant_version_id = NULL, resolved_assistant_version_label = NULL
+      WHERE id = ${call.id}`).rejects.toMatchObject({ code: "23514" });
+
+    // A queued Call may not exist without an executable resolution identity at all.
+    const [guard] = await harness.sql<{ definition: string }[]>`
+      SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint
+      WHERE conrelid = 'calls'::regclass AND conname = 'calls_executable_resolution_chk'`;
+    expect(guard?.definition).toBeTruthy();
+
+    const state = await dispatcherState(harness, call.id);
+    expect(state.resolutions).toHaveLength(1);
+    expect(state.call.resolved_assistant_version_id).not.toBeNull();
+  });
+
+  /**
+   * Turns a Call into one that genuinely predates durable runtime snapshots.
+   *
+   * The contract column is immutable by trigger precisely so this cannot happen in production;
+   * the trigger is dropped and restored around the edit so the test builds a legacy row without
+   * leaving the schema weaker than it found it.
+   */
+  async function makeLegacyCall(active: DispatcherHarness, callId: string): Promise<void> {
+    await withoutResolutionGuards(active, async () => {
+      await active.sql`DELETE FROM call_runtime_resolutions WHERE call_id = ${callId}`;
+    });
+    await active.sql.unsafe("ALTER TABLE calls DISABLE TRIGGER calls_runtime_rehydration_provenance_trigger");
+    await active.sql.unsafe("ALTER TABLE calls DISABLE TRIGGER calls_identity_and_status_trigger");
+    try {
+      await active.sql`UPDATE calls SET legacy_rehydration_eligible = true WHERE id = ${callId}`;
+    } finally {
+      await active.sql.unsafe("ALTER TABLE calls ENABLE TRIGGER calls_identity_and_status_trigger");
+      await active.sql.unsafe("ALTER TABLE calls ENABLE TRIGGER calls_runtime_rehydration_provenance_trigger");
+    }
+  }
+
+  it("refuses to rehydrate a modern Call, even with its resolution removed", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "modern-no-rehydration");
+    const call = await createWebCall(harness, tenant);
+
+    // The regression this gate exists for. A modern Call keeps its frozen Assistant version, so
+    // the OLD gate -- "queued, and no resolution row" -- would have re-resolved its Tool versions
+    // against today's Latest, silently changing what a Call already admitted against something
+    // else would execute. The contract stamp makes that structurally impossible.
+    await withoutResolutionGuards(harness, async () => {
+      await harness!.sql`DELETE FROM call_runtime_resolutions WHERE call_id = ${call.id}`;
+    });
+    const stripped = await dispatcherState(harness, call.id);
+    expect(stripped.resolutions).toHaveLength(0);
+    expect(stripped.call.legacy_rehydration_eligible).toBe(false);
+    expect(stripped.call.resolved_assistant_version_id).not.toBeNull();
+
+    const claim = await harness.dispatcher.claimNext("worker.modern", { now: new Date(Date.now() + 5_000) });
+    expect(claim).toBeNull();
+
+    const state = await dispatcherState(harness, call.id);
+    expect(state.job.state).toBe("dead_letter");
+    expect(state.job.last_failure_code).toBe("runtime_resolution_missing");
+    expect(state.call.status).toBe("ended");
+    // Refused, not repaired, and no rehydration provenance invented.
+    expect(state.resolutions).toHaveLength(0);
+    expect(state.call.runtime_rehydrated_at).toBeNull();
+  });
+
+  it("rehydrates a genuinely pre-snapshot Call once, stamping durable provenance", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "legacy-rehydration");
+    const call = await createWebCall(harness, tenant);
+    await makeLegacyCall(harness, call.id);
+
+    const claim = await harness.dispatcher.claimNext("worker.legacy", { now: new Date(Date.now() + 5_000) });
+    expect(claim?.callId).toBe(call.id);
+
+    const state = await dispatcherState(harness, call.id);
+    expect(state.resolutions).toHaveLength(1);
+    // Durable provenance of the recovery, on the Call itself.
+    expect(state.call.runtime_rehydrated_at).not.toBeNull();
+    // Not silent: the reason is recorded on the snapshot, and the database accepts only this
+    // exact warning, so it can be neither forged nor omitted.
+    expect(state.resolutions[0].warnings).toEqual([{
+      code: "LEGACY_CALL_RUNTIME_REHYDRATED",
+      message: "This queued Call predates durable Call runtime snapshots; its exact Assistant version was preserved and Tool versions were re-resolved during dispatcher migration recovery.",
+    }]);
+    // The frozen Assistant version is preserved exactly, never re-chosen. Only Tools re-resolve.
+    expect(state.resolutions[0].assistant_version_id).toBe(state.call.resolved_assistant_version_id);
+    expect(state.resolutions[0].assistant_version_label).toBe(state.call.resolved_assistant_version_label);
+  });
+
+  it("routes a pre-resolution-era scheduled Call through normal admission, never rehydration", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "legacy-scheduled");
+    const earliest = new Date(Date.now() + 3_600_000);
+    const scheduled = await createScheduledCall(harness, tenant, earliest, new Date(earliest.getTime() + 60_000), {
+      number: "+14155552704",
+    });
+
+    // Scheduling predates runtime resolutions by two migrations, so 0056 leaves a historical
+    // scheduled Call eligible rather than claiming unproven modern provenance. This proves that
+    // is harmless: status routes it to the scheduled branch, which resolves fresh, so eligibility
+    // is never consulted and the compatibility warning is never stamped.
+    await makeLegacyCall(harness, scheduled.id);
+    expect((await dispatcherState(harness, scheduled.id)).call.legacy_rehydration_eligible).toBe(true);
+
+    await rebaseScheduledWindowsForOrg(harness, tenant.orgId, -5_000, 60_000);
+    const claim = await harness.dispatcher.claimNext("worker.legacy-scheduled", { now: new Date(0) });
+    expect(claim?.callId).toBe(scheduled.id);
+
+    const state = await dispatcherState(harness, scheduled.id);
+    expect(state.resolutions).toHaveLength(1);
+    expect(state.resolutions[0].warnings).toEqual([]);
+    // The one-time latch is untouched, so this Call has not spent its compatibility transition.
+    expect(state.call.runtime_rehydrated_at).toBeNull();
+    expect(state.call.legacy_rehydration_eligible).toBe(true);
+  });
+
+  it("never rehydrates the same Call twice", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "rehydrate-once");
+    const call = await createWebCall(harness, tenant);
+    await makeLegacyCall(harness, call.id);
+
+    expect((await harness.dispatcher.claimNext("worker.first", { now: new Date(Date.now() + 5_000) }))?.callId).toBe(call.id);
+    const afterFirst = await dispatcherState(harness, call.id);
+    const latchedAt = afterFirst.call.runtime_rehydrated_at;
+    expect(latchedAt).not.toBeNull();
+
+    // The latch is one-way at the database level, so recovery cannot be replayed into a second
+    // re-resolution even by a direct write.
+    await expect(harness.sql`UPDATE calls SET runtime_rehydrated_at = NULL WHERE id = ${call.id}`)
+      .rejects.toMatchObject({ code: "23514" });
+    await expect(harness.sql`UPDATE calls SET runtime_rehydrated_at = now() WHERE id = ${call.id}`)
+      .rejects.toMatchObject({ code: "23514" });
+    // ...and eligibility itself is immutable, so "ineligible" cannot be flipped back.
+    await expect(harness.sql`UPDATE calls SET legacy_rehydration_eligible = false WHERE id = ${call.id}`)
+      .rejects.toMatchObject({ code: "23514" });
+
+    expect((await dispatcherState(harness, call.id)).call.runtime_rehydrated_at).toEqual(latchedAt);
+  });
+
+  it("refuses a forged rehydration warning on a Call ineligible for rehydration", async () => {
+    harness = await createDispatcherHarness();
+    const tenant = await createTenant(harness, "forged-rehydration");
+    // A queued Call created by this build: ineligible, and it already owns a resolution, so the
+    // forged row below targets a second Call id that shares its ineligibility.
+    const scheduled = await createWebCall(harness, tenant);
+    await withoutResolutionGuards(harness, async () => {
+      await harness!.sql`DELETE FROM call_runtime_resolutions WHERE call_id = ${scheduled.id}`;
+    });
+    const [version] = await harness.sql<{ id: string; label: string }[]>`
+      SELECT v.id, v.label FROM assistants a
+      JOIN assistant_versions v ON v.id = a.published_version_id
+      WHERE a.id = ${tenant.assistantId}`;
+
+    // The warning is a claim about how a resolution came to exist, so the database checks it
+    // against the Call's provenance rather than trusting the writer. Even with the ordinary
+    // resolution guards disabled, a modern Call cannot be made to look rehydrated.
+    await harness.sql.unsafe("ALTER TABLE call_runtime_resolutions DISABLE TRIGGER call_runtime_resolutions_validation_trigger");
+    try {
+      // Written as a SQL literal: a bound parameter is re-encoded by the driver into a jsonb
+      // STRING rather than an array, which the trigger would correctly treat as carrying no
+      // rehydration claim -- and the test would pass for the wrong reason.
+      await expect(harness!.sql.unsafe(
+        `INSERT INTO call_runtime_resolutions (id, org_id, call_id, assistant_id, assistant_version_id,
+           assistant_version_label, selected_by, tool_versions, warnings, resolved_at, created_at)
+         VALUES ('callrr_forged', '${tenant.orgId}', '${scheduled.id}', '${tenant.assistantId}',
+           '${version!.id}', '${version!.label}', 'current', '[]'::jsonb,
+           '[{"code":"LEGACY_CALL_RUNTIME_REHYDRATED","message":"forged"}]'::jsonb,
+           now(), now())`,
+      )).rejects.toMatchObject({ code: "23514" });
+    } finally {
+      await harness.sql.unsafe("ALTER TABLE call_runtime_resolutions ENABLE TRIGGER call_runtime_resolutions_validation_trigger");
+    }
+
+    expect((await dispatcherState(harness, scheduled.id)).resolutions).toHaveLength(0);
+  });
+
   it("preserves saved Squad identity through dispatcher admission and historical Squad soft deletion", async () => {
     harness = await createDispatcherHarness();
     const tenant = await createTenant(harness, "squad-regression");
