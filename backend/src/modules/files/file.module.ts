@@ -1,0 +1,17 @@
+import { Module } from "@nestjs/common";
+import { AuthModule } from "../auth/auth.module.js";
+import { DurableJobModule } from "../durable-jobs/durable-job.module.js";
+import { FileController } from "./file.controller.js";
+import { FileService } from "./file.service.js";
+import { FileIngestionConsumer } from "./ingestion/file-ingestion.consumer.js";
+import { FileIngestionService } from "./ingestion/file-ingestion.service.js";
+import { KnowledgeBaseModule } from "../knowledge-bases/knowledge-base.module.js";
+import { ObjectStorageModule } from "./storage/object-storage.module.js";
+
+@Module({
+  imports: [AuthModule, DurableJobModule, ObjectStorageModule, KnowledgeBaseModule],
+  controllers: [FileController],
+  providers: [FileService, FileIngestionService, FileIngestionConsumer],
+  exports: [FileService, FileIngestionService, FileIngestionConsumer],
+})
+export class FileModule {}

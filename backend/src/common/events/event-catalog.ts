@@ -31,7 +31,9 @@ export type EventDomain =
   | "credentials"
   | "calls"
   | "squads"
-  | "phone_numbers";
+  | "phone_numbers"
+  | "files"
+  | "knowledge_bases";
 
 export type EventVisibility = "customer" | "internal";
 
@@ -431,6 +433,136 @@ export const PLATFORM_EVENTS = [
     visibility: "customer",
     webhookDeliverable: true,
   },
+
+  // --- Files -------------------------------------------------------------------------
+  /**
+   * `file.created` is internal on purpose. It means "an upload was initiated", which is a
+   * claim about a client's intention, not about anything durable: the upload may be
+   * abandoned and reaped without a byte ever landing. `file.uploaded` is the first fact a
+   * customer integration can act on, because by then the content is stored and verified.
+   */
+  {
+    type: "file.created",
+    domain: "files",
+    aggregateType: "file",
+    label: "File upload initiated",
+    description: "A File record was created and an upload was initiated. Internal: the upload may never complete.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
+    type: "file.uploaded",
+    domain: "files",
+    aggregateType: "file",
+    label: "File uploaded",
+    description: "File content was stored and verified against its declared size and checksum.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+  {
+    type: "file.processing.started",
+    domain: "files",
+    aggregateType: "file",
+    label: "File processing started",
+    description: "Ingestion began parsing and chunking a File. Internal worker mechanics.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
+    type: "file.ready",
+    domain: "files",
+    aggregateType: "file",
+    label: "File ready",
+    description: "A File was parsed and chunked and can be added to a Knowledge Base.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+  {
+    type: "file.failed",
+    domain: "files",
+    aggregateType: "file",
+    label: "File failed",
+    description: "Ingestion failed. Carries the classified error code only, never document content.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+  {
+    type: "file.deleted",
+    domain: "files",
+    aggregateType: "file",
+    label: "File deleted",
+    description: "A File was deleted, removing it from every Knowledge Base that contained it.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+
+  // --- Knowledge Bases -----------------------------------------------------------------
+  {
+    type: "knowledge_base.created",
+    domain: "knowledge_bases",
+    aggregateType: "knowledge_base",
+    label: "Knowledge Base created",
+    description: "A Knowledge Base was created.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+  {
+    type: "knowledge_base.updated",
+    domain: "knowledge_bases",
+    aggregateType: "knowledge_base",
+    label: "Knowledge Base updated",
+    description: "A Knowledge Base's name or description changed.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+  {
+    type: "knowledge_base.deleted",
+    domain: "knowledge_bases",
+    aggregateType: "knowledge_base",
+    label: "Knowledge Base deleted",
+    description: "A Knowledge Base was deleted. Its member Files survive; only the membership is removed.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+  {
+    type: "knowledge_base.files_replaced",
+    domain: "knowledge_bases",
+    aggregateType: "knowledge_base",
+    label: "Knowledge Base files replaced",
+    description: "A Knowledge Base's complete File membership set was replaced.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+  {
+    type: "knowledge_base.index.updated",
+    domain: "knowledge_bases",
+    aggregateType: "knowledge_base",
+    label: "Knowledge Base index updated",
+    description: "A Knowledge Base's index state changed. This is the signal that it is queryable.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+  /**
+   * There is deliberately no `assistant.knowledge_bases.updated`.
+   *
+   * An Assistant does not reference a Knowledge Base; it references a Query Tool that does.
+   * Changing which Knowledge Bases an Assistant can reach is therefore either a Query Tool
+   * change (`tool.updated`) or an Assistant tool-binding change
+   * (`assistant.tool_bindings.updated`), both of which are already registered. Adding a
+   * third event for the same state change would mean subscribers either double-counting it
+   * or having to know which of the three is authoritative.
+   */
 
   // --- Calls: public lifecycle -------------------------------------------------------
   {

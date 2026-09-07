@@ -1,0 +1,484 @@
+import { Injectable } from "@nestjs/common";
+import { and, desc, eq, isNull, lt, sql, type SQL } from "drizzle-orm";
+import { Database } from "../../common/db/database.js";
+import {
+  auditEvents,
+  fileChunks,
+  files,
+  idempotencyKeys,
+  knowledgeBaseFiles,
+  knowledgeBases,
+} from "../../common/db/schema.js";
+import { isPostgresConstraint } from "../../common/db/postgres-error.js";
+import { ApiError, Errors } from "../../common/errors/api-error.js";
+import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
+import type { Principal } from "../../common/http/request-context.js";
+import { newId } from "../../common/security/ids.js";
+import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js";
+import { env } from "../../config/env.js";
+import { DurableJobService } from "../durable-jobs/durable-job.service.js";
+import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
+import { detectFormat, unsupportedFormatMessage } from "./file-content.js";
+import type { FileListQuery, InitiateFileUpload, RenameFile } from "./file.schemas.js";
+import { ObjectStorage, buildStorageKey, sha256Buffer } from "./storage/object-storage.js";
+
+export const FILE_INGESTION_JOB_KIND = "file.ingestion";
+export const FILE_PURGE_JOB_KIND = "file.purge";
+
+type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
+type FileRow = typeof files.$inferSelect;
+type Context = { principal: Principal; requestId?: string };
+
+/**
+ * The customer-visible shape of a File.
+ *
+ * `storageKey` is absent deliberately, and not merely unused: it is the object's address,
+ * and in any backend where key knowledge is a step towards access, returning it converts
+ * "can read this row" into "can name this object". Nothing outside the service and the
+ * storage adapters ever sees it.
+ */
+export function presentFile(row: FileRow) {
+  return {
+    id: row.id,
+    name: row.name,
+    originalFilename: row.originalFilename,
+    mimeType: row.mimeType,
+    sizeBytes: row.sizeBytes,
+    checksumSha256: row.checksumSha256,
+    status: row.status,
+    revision: row.revision,
+    chunkCount: row.chunkCount,
+    textCharCount: row.textCharCount,
+    processingVersion: row.processingVersion,
+    parserId: row.parserId,
+    errorCode: row.errorCode,
+    errorMessage: row.errorMessage,
+    uploadedAt: row.uploadedAt?.toISOString() ?? null,
+    readyAt: row.readyAt?.toISOString() ?? null,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+@Injectable()
+export class FileService {
+  constructor(
+    private readonly database: Database,
+    private readonly storage: ObjectStorage,
+    private readonly jobs: DurableJobService,
+  ) {}
+
+  async list(orgId: string, query: FileListQuery) {
+    const filters: SQL[] = [eq(files.orgId, orgId), isNull(files.deletedAt)];
+    if (query.after) filters.push(lt(files.id, query.after));
+    // `status` is a Zod enum, so this can only ever be one of the seven lifecycle values.
+    if (query.status) filters.push(eq(files.status, query.status));
+    if (query.search) {
+      // Escaped for LIKE, and parameterized -- the pattern never reaches SQL as text.
+      const pattern = `%${query.search.replace(/[\\%_]/g, "\\$&")}%`;
+      filters.push(sql`(${files.name} ILIKE ${pattern} OR ${files.originalFilename} ILIKE ${pattern})`);
+    }
+    const rows = await this.database.db.select().from(files).where(and(...filters))
+      .orderBy(desc(files.id)).limit(query.limit + 1);
+    return {
+      items: rows.slice(0, query.limit).map(presentFile),
+      nextCursor: rows.length > query.limit ? rows[query.limit - 1]!.id : null,
+    };
+  }
+
+  async get(orgId: string, id: string) {
+    return presentFile(await this.requireLive(orgId, id));
+  }
+
+  /**
+   * Step one of two: reserve the resource, do not accept content.
+   *
+   * Split from the upload itself so the durable record exists before any bytes move --
+   * which is what makes an abandoned upload reapable, a retry idempotent, and a partial
+   * transfer detectable. A File in `awaiting_upload` is a reservation, and the response
+   * says where to send the content; issuing it is explicitly not a claim that anything was
+   * received.
+   */
+  async initiateUpload(orgId: string, input: InitiateFileUpload, context: Context, rawKey: string) {
+    let key: string;
+    try {
+      key = validateIdempotencyKey(rawKey);
+    } catch {
+      throw Errors.validation({ idempotencyKey: "Use 1-255 visible ASCII characters." });
+    }
+    const config = env();
+    if (input.sizeBytes > config.FILE_MAX_UPLOAD_BYTES) {
+      throw new ApiError(413, "FILE_TOO_LARGE",
+        `Uploads are limited to ${config.FILE_MAX_UPLOAD_BYTES} bytes.`, { maxBytes: config.FILE_MAX_UPLOAD_BYTES });
+    }
+
+    const hash = requestHash(input);
+    const route = `POST /dashboard/v1/files:${context.principal.actorId}`;
+    return this.database.db.transaction(async (tx) => {
+      // Serializes concurrent retries of the same key before either can insert.
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify([orgId, route, key])}, 0))`);
+      await tx.delete(idempotencyKeys).where(and(
+        eq(idempotencyKeys.orgId, orgId), eq(idempotencyKeys.route, route), eq(idempotencyKeys.key, key),
+        sql`${idempotencyKeys.expiresAt} <= clock_timestamp()`));
+      const [prior] = await tx.select().from(idempotencyKeys).where(and(
+        eq(idempotencyKeys.orgId, orgId), eq(idempotencyKeys.route, route), eq(idempotencyKeys.key, key)));
+      if (prior) {
+        if (prior.requestHash !== hash) {
+          throw Errors.conflict("IDEMPOTENCY_KEY_REUSED", "This key was used for a different upload.");
+        }
+        return prior.responseBody as Awaited<ReturnType<FileService["uploadTarget"]>>;
+      }
+
+      const id = newId("file");
+      const [row] = await tx.insert(files).values({
+        id,
+        orgId,
+        name: input.name ?? input.filename,
+        originalFilename: input.filename,
+        storageProvider: this.storage.provider,
+        // Derived here and nowhere else; the database CHECK re-derives the prefix.
+        storageKey: buildStorageKey(orgId, id),
+        // A placeholder until the bytes are sniffed. It is never trusted for parsing.
+        mimeType: "application/octet-stream",
+        declaredMimeType: input.contentType,
+        status: "awaiting_upload",
+        uploadExpiresAt: sql`clock_timestamp() + make_interval(secs => ${config.FILE_UPLOAD_WINDOW_SECONDS})`,
+        declaredSizeBytes: input.sizeBytes,
+        declaredChecksumSha256: input.checksumSha256 ?? null,
+        createdByUserId: context.principal.authType === "session" ? context.principal.actorId : null,
+      }).returning();
+
+      const result = this.uploadTarget(row!);
+      await this.audit(tx, context, orgId, id, "file.created", { originalFilename: row!.originalFilename });
+      await emitPlatformEvent(tx, { orgId, type: "file.created", aggregateId: id, payload: { id } });
+      await tx.insert(idempotencyKeys).values({
+        id: newId("idempotency"), orgId, route, key, requestHash: hash,
+        resourceType: "file", resourceId: id, responseStatus: 201, responseBody: result,
+        expiresAt: sql`clock_timestamp() + interval '24 hours'`,
+      });
+      return result;
+    });
+  }
+
+  private uploadTarget(row: FileRow) {
+    return {
+      ...presentFile(row),
+      upload: {
+        method: "PUT" as const,
+        /**
+         * A relative path on this API, not a presigned object URL.
+         *
+         * Presigning would hand a browser a credential-bearing URL addressed directly at
+         * the bucket, which only one of the two supported backends can even produce, and
+         * would move size/type verification to a place we do not control. Proxying keeps
+         * storage credentials server-side, keeps the filesystem and S3 backends behaving
+         * identically, and means the bytes are verified by the same process that records
+         * that they were.
+         */
+        url: `/dashboard/v1/files/${row.id}/content`,
+        expiresAt: row.uploadExpiresAt?.toISOString() ?? null,
+      },
+    };
+  }
+
+  /**
+   * Step two: accept, verify and store the content.
+   *
+   * Verification order matters. Size and checksum are checked against what the reservation
+   * declared BEFORE anything is written, so a truncated or substituted transfer never
+   * reaches storage. The content type is then sniffed from the bytes -- the declared one is
+   * recorded and ignored -- and an unsupported format fails here rather than after an
+   * ingestion job has been queued, leased and parsed.
+   */
+  async storeContent(orgId: string, id: string, body: Buffer, context: Context) {
+    const config = env();
+    if (body.byteLength > config.FILE_MAX_UPLOAD_BYTES) {
+      throw new ApiError(413, "FILE_TOO_LARGE",
+        `Uploads are limited to ${config.FILE_MAX_UPLOAD_BYTES} bytes.`, { maxBytes: config.FILE_MAX_UPLOAD_BYTES });
+    }
+
+    const reservation = await this.requireLive(orgId, id);
+    if (reservation.status !== "awaiting_upload") {
+      // A retry of an upload that already landed, byte-identical, is the same request
+      // arriving twice -- answer it the same way rather than making the client reason
+      // about whether their first attempt actually succeeded.
+      if (reservation.checksumSha256 && reservation.checksumSha256 === sha256Buffer(body)) {
+        return presentFile(reservation);
+      }
+      throw Errors.conflict("FILE_ALREADY_UPLOADED", "This file already has stored content.");
+    }
+
+    if (reservation.declaredSizeBytes !== null && reservation.declaredSizeBytes !== body.byteLength) {
+      throw Errors.validation({
+        sizeBytes: `Uploaded ${body.byteLength} bytes but the upload was initiated for ${reservation.declaredSizeBytes}.`,
+      });
+    }
+    const checksum = sha256Buffer(body);
+    if (reservation.declaredChecksumSha256 && reservation.declaredChecksumSha256 !== checksum) {
+      throw Errors.validation({ checksumSha256: "The uploaded content does not match the declared checksum." });
+    }
+
+    const format = detectFormat(body, reservation.originalFilename);
+    if (!format.supported) {
+      /**
+       * The reservation is discarded, not marked failed.
+       *
+       * "failed" is a statement about a File whose content was accepted and could not be
+       * ingested; nothing was stored here, so a failed row would be a durable record of
+       * content that never existed -- and `awaiting_upload -> failed` is not a legal
+       * transition precisely because that state is unreachable. Hard-deleting the row is
+       * safe: it is `awaiting_upload`, so no object, chunk, membership or binding can
+       * reference it, and `file.created` is an internal event with no customer contract.
+       */
+      await this.discardReservation(orgId, id, format.code, context);
+      throw new ApiError(415, "UNSUPPORTED_FILE_FORMAT", unsupportedFormatMessage(format.code), { reason: format.code });
+    }
+
+    await this.storage.put({ key: reservation.storageKey, body, contentType: format.mimeType });
+
+    // Re-read what the store actually holds. Verifying our own in-memory buffer would
+    // prove nothing about what a later read will return, which is the thing ingestion and
+    // download both depend on.
+    const stored = await this.storage.head(reservation.storageKey);
+    if (stored.sizeBytes !== body.byteLength || stored.checksumSha256 !== checksum) {
+      await this.storage.delete(reservation.storageKey).catch(() => {});
+      throw new ApiError(502, "FILE_STORAGE_VERIFICATION_FAILED",
+        "Stored content did not match what was uploaded.", {}, true);
+    }
+
+    try {
+      return await this.database.db.transaction(async (tx) => {
+        const row = await this.lockLive(tx, orgId, id);
+        if (row.status !== "awaiting_upload") {
+          if (row.checksumSha256 === checksum) return presentFile(row);
+          throw Errors.conflict("FILE_ALREADY_UPLOADED", "This file already has stored content.");
+        }
+        const [updated] = await tx.update(files).set({
+          status: "uploaded",
+          sizeBytes: body.byteLength,
+          checksumSha256: checksum,
+          mimeType: format.mimeType,
+          uploadedAt: sql`clock_timestamp()`,
+          uploadExpiresAt: null,
+          revision: row.revision + 1,
+          updatedAt: sql`clock_timestamp()`,
+        }).where(and(eq(files.orgId, orgId), eq(files.id, id))).returning();
+
+        await this.audit(tx, context, orgId, id, "file.uploaded", { sizeBytes: body.byteLength });
+        await emitPlatformEvent(tx, {
+          orgId, type: "file.uploaded", aggregateId: id,
+          payload: { id, sizeBytes: body.byteLength, mimeType: format.mimeType },
+        });
+        await this.enqueueIngestion(tx, orgId, id);
+        return presentFile(updated!);
+      });
+    } catch (error) {
+      // The object is written but the row never left `awaiting_upload`, so nothing
+      // references it. The reaper would eventually collect it; deleting now keeps a
+      // failed commit from leaving a durable orphan in the first place.
+      await this.storage.delete(reservation.storageKey).catch(() => {});
+      throw error;
+    }
+  }
+
+  /**
+   * Enqueues ingestion and records the job id on the File in the same transaction.
+   *
+   * Both halves commit together or neither does: a job that exists without the File
+   * knowing its id cannot be correlated, and a File claiming a job that was never enqueued
+   * would sit in `uploaded` forever with nothing to move it.
+   */
+  private async enqueueIngestion(tx: Transaction, orgId: string, id: string): Promise<void> {
+    const config = env();
+    const jobId = newId("durableJob");
+    // Written through the durable-jobs table directly *inside the caller's transaction*;
+    // DurableJobService.enqueue opens its own, which would let the job commit while the
+    // File update rolls back.
+    await tx.execute(sql`
+      INSERT INTO durable_jobs (id, org_id, kind, payload, max_attempts)
+      VALUES (${jobId}, ${orgId}, ${FILE_INGESTION_JOB_KIND},
+              ${JSON.stringify({ fileId: id })}::jsonb, ${config.FILE_INGESTION_MAX_ATTEMPTS})
+    `);
+    await tx.update(files).set({ ingestionJobId: jobId }).where(and(eq(files.orgId, orgId), eq(files.id, id)));
+  }
+
+  async download(orgId: string, id: string): Promise<{ body: Buffer; row: FileRow }> {
+    const row = await this.requireLive(orgId, id);
+    if (!row.checksumSha256) throw Errors.conflict("FILE_NOT_UPLOADED", "This file has no stored content yet.");
+    const body = await this.storage.get(row.storageKey);
+    // The stored bytes are re-verified on the way out. A silently corrupted or swapped
+    // object is exactly the failure a checksum column exists to catch, and serving it
+    // would make the corruption the customer's problem instead of ours.
+    if (sha256Buffer(body) !== row.checksumSha256) {
+      throw new ApiError(502, "FILE_CONTENT_CORRUPT", "Stored content failed its integrity check.", {}, true);
+    }
+    return { body, row };
+  }
+
+  async rename(orgId: string, id: string, input: RenameFile, revision: number, context: Context) {
+    return this.database.db.transaction(async (tx) => {
+      const row = await this.lockLive(tx, orgId, id);
+      if (row.revision !== revision) throw Errors.preconditionFailed({ currentRevision: row.revision });
+      const [updated] = await tx.update(files).set({
+        name: input.name, revision: row.revision + 1, updatedAt: sql`clock_timestamp()`,
+      }).where(and(eq(files.orgId, orgId), eq(files.id, id))).returning();
+      await this.audit(tx, context, orgId, id, "file.renamed", {});
+      return presentFile(updated!);
+    });
+  }
+
+  /**
+   * Re-runs ingestion for a File that failed.
+   *
+   * Only from `failed`. Retrying a File that is `processing` would put two workers on the
+   * same document, and retrying one that is `ready` would be a re-index -- a different
+   * operation with different consequences for the Knowledge Bases that already contain it.
+   * The processing version advances, so the new attempt's chunks cannot collide with the
+   * partial output of the attempt that failed.
+   */
+  async retryIngestion(orgId: string, id: string, context: Context) {
+    return this.database.db.transaction(async (tx) => {
+      const row = await this.lockLive(tx, orgId, id);
+      if (row.status !== "failed") {
+        throw Errors.conflict("FILE_NOT_RETRYABLE",
+          `Only a failed file can be retried; this file is ${row.status}.`, { status: row.status });
+      }
+      const [updated] = await tx.update(files).set({
+        status: "processing",
+        processingVersion: (row.processingVersion ?? 0) + 1,
+        errorCode: null,
+        errorMessage: null,
+        revision: row.revision + 1,
+        updatedAt: sql`clock_timestamp()`,
+      }).where(and(eq(files.orgId, orgId), eq(files.id, id))).returning();
+      await this.enqueueIngestion(tx, orgId, id);
+      await this.audit(tx, context, orgId, id, "file.ingestion.retried", { processingVersion: updated!.processingVersion });
+      await emitPlatformEvent(tx, {
+        orgId, type: "file.processing.started", aggregateId: id,
+        payload: { id, processingVersion: updated!.processingVersion },
+      });
+      return presentFile(updated!);
+    });
+  }
+
+  /**
+   * Soft-deletes the File, drops it from every Knowledge Base, discards its chunks, and
+   * queues the storage purge.
+   *
+   * The database and the object store cannot commit together, so the order is chosen to
+   * make every crash point recoverable: the row reaches `deleting` first, which removes it
+   * from every read path immediately, and the object is purged by a durable job that can
+   * be retried. A File stuck in `deleting` is visible to operators through
+   * `files_pending_purge_idx`; a File whose object was deleted before the row committed
+   * would be a row promising content that no longer exists.
+   */
+  async remove(orgId: string, id: string, context: Context) {
+    await this.database.db.transaction(async (tx) => {
+      const row = await this.lockLive(tx, orgId, id);
+
+      const memberships = await tx.select({ knowledgeBaseId: knowledgeBaseFiles.knowledgeBaseId })
+        .from(knowledgeBaseFiles)
+        .where(and(eq(knowledgeBaseFiles.orgId, orgId), eq(knowledgeBaseFiles.fileId, id)));
+
+      await tx.delete(knowledgeBaseFiles)
+        .where(and(eq(knowledgeBaseFiles.orgId, orgId), eq(knowledgeBaseFiles.fileId, id)));
+      // Embeddings cascade from the chunks they belong to.
+      await tx.delete(fileChunks).where(and(eq(fileChunks.orgId, orgId), eq(fileChunks.fileId, id)));
+
+      for (const membership of memberships) {
+        await this.markKnowledgeBaseStale(tx, orgId, membership.knowledgeBaseId);
+      }
+
+      await tx.update(files).set({
+        status: "deleting",
+        deletedAt: sql`clock_timestamp()`,
+        chunkCount: null,
+        textCharCount: null,
+        revision: row.revision + 1,
+        updatedAt: sql`clock_timestamp()`,
+      }).where(and(eq(files.orgId, orgId), eq(files.id, id)));
+
+      await this.audit(tx, context, orgId, id, "file.deleted", { knowledgeBases: memberships.length });
+      await emitPlatformEvent(tx, { orgId, type: "file.deleted", aggregateId: id, payload: { id } });
+
+      const jobId = newId("durableJob");
+      await tx.execute(sql`
+        INSERT INTO durable_jobs (id, org_id, kind, payload, max_attempts)
+        VALUES (${jobId}, ${orgId}, ${FILE_PURGE_JOB_KIND}, ${JSON.stringify({ fileId: id })}::jsonb, 10)
+      `);
+    });
+  }
+
+  /**
+   * A Knowledge Base whose membership or member content changed is no longer fully
+   * indexed. Saying so is a fact about the index, so it does not advance `revision`, which
+   * is the concurrency token for customer-initiated edits: bumping it here would make an
+   * unrelated background change invalidate a client's in-flight update.
+   */
+  private async markKnowledgeBaseStale(tx: Transaction, orgId: string, knowledgeBaseId: string): Promise<void> {
+    await tx.update(knowledgeBases).set({
+      indexStatus: sql`CASE WHEN ${knowledgeBases.indexStatus} = 'indexing' THEN 'indexing' ELSE 'stale' END`,
+      fileCount: sql`(SELECT count(*)::int FROM knowledge_base_files
+                      WHERE org_id = ${orgId} AND knowledge_base_id = ${knowledgeBaseId})`,
+      updatedAt: sql`clock_timestamp()`,
+    }).where(and(eq(knowledgeBases.orgId, orgId), eq(knowledgeBases.id, knowledgeBaseId)));
+  }
+
+  /** Removes an `awaiting_upload` row whose content was refused before anything was stored. */
+  private async discardReservation(orgId: string, id: string, code: string, context: Context): Promise<void> {
+    await this.database.db.transaction(async (tx) => {
+      const row = await this.lockLive(tx, orgId, id);
+      if (row.status !== "awaiting_upload") return;
+      await this.audit(tx, context, orgId, id, "file.upload_rejected", { reason: code });
+      await tx.delete(files).where(and(eq(files.orgId, orgId), eq(files.id, id)));
+    });
+  }
+
+  /** Ingestion failure. Only reachable from a state where content was actually accepted. */
+  async markFailed(orgId: string, id: string, code: string, message: string, context: Context): Promise<void> {
+    await this.database.db.transaction(async (tx) => {
+      const row = await this.lockLive(tx, orgId, id);
+      if (row.status !== "uploaded" && row.status !== "processing") return;
+      await tx.update(files).set({
+        status: "failed",
+        errorCode: code,
+        errorMessage: sanitizeDiagnosticMessage(message, { fallback: "ingestion failed", limit: 1000 }),
+        revision: row.revision + 1,
+        updatedAt: sql`clock_timestamp()`,
+      }).where(and(eq(files.orgId, orgId), eq(files.id, id)));
+      await this.audit(tx, context, orgId, id, "file.failed", { errorCode: code });
+      await emitPlatformEvent(tx, { orgId, type: "file.failed", aggregateId: id, payload: { id, errorCode: code } });
+    });
+  }
+
+  private async requireLive(orgId: string, id: string): Promise<FileRow> {
+    const [row] = await this.database.db.select().from(files)
+      .where(and(eq(files.orgId, orgId), eq(files.id, id), isNull(files.deletedAt)));
+    // A foreign organization's file id and a nonexistent one both land here, producing the
+    // same 404. Nothing distinguishes them, so the endpoint is not an existence oracle.
+    if (!row) throw Errors.notFound("file");
+    return row;
+  }
+
+  private async lockLive(tx: Transaction, orgId: string, id: string): Promise<FileRow> {
+    const [row] = await tx.select().from(files)
+      .where(and(eq(files.orgId, orgId), eq(files.id, id), isNull(files.deletedAt))).for("update");
+    if (!row) throw Errors.notFound("file");
+    return row;
+  }
+
+  private async audit(
+    tx: Transaction, context: Context, orgId: string, id: string,
+    action: string, metadata: Record<string, unknown>,
+  ): Promise<void> {
+    await tx.insert(auditEvents).values({
+      id: newId("audit"), orgId,
+      actorType: context.principal.authType === "session" ? "user" : "api_key",
+      actorId: context.principal.actorId,
+      action, resourceType: "file", resourceId: id,
+      requestId: context.requestId,
+      // Identifiers and counts only. Never document text, never a storage key.
+      metadata,
+    });
+  }
+}

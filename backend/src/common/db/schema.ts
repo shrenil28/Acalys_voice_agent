@@ -1789,6 +1789,9 @@ export const files = pgTable(
     declaredMimeType: text("declared_mime_type").notNull(),
     sizeBytes: bigint("size_bytes", { mode: "number" }),
     checksumSha256: text("checksum_sha256"),
+    /** What the reservation promised; compared against the verified values at finalize. */
+    declaredSizeBytes: bigint("declared_size_bytes", { mode: "number" }),
+    declaredChecksumSha256: text("declared_checksum_sha256"),
     source: text("source").notNull().default("upload"),
     status: text("status").$type<FileStatus>().notNull().default("awaiting_upload"),
     revision: integer("revision").notNull().default(1),
@@ -1918,21 +1921,20 @@ export const knowledgeBaseFiles = pgTable(
   ],
 );
 
-export const assistantKnowledgeBases = pgTable(
-  "assistant_knowledge_bases",
+export const queryToolKnowledgeBases = pgTable(
+  "query_tool_knowledge_bases",
   {
     orgId: text("org_id").notNull(),
-    assistantId: text("assistant_id").notNull(),
+    toolId: text("tool_id").notNull(),
     knowledgeBaseId: text("knowledge_base_id").notNull(),
     position: integer("position").notNull().default(0),
-    createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
   },
   (table) => [
-    primaryKey({ columns: [table.assistantId, table.knowledgeBaseId], name: "assistant_knowledge_bases_pkey" }),
-    foreignKey({ columns: [table.orgId, table.assistantId], foreignColumns: [assistants.orgId, assistants.id], name: "assistant_knowledge_bases_org_assistant_fkey" }).onDelete("cascade"),
-    foreignKey({ columns: [table.orgId, table.knowledgeBaseId], foreignColumns: [knowledgeBases.orgId, knowledgeBases.id], name: "assistant_knowledge_bases_org_kb_fkey" }).onDelete("cascade"),
-    uniqueIndex("assistant_knowledge_bases_position_uidx").on(table.assistantId, table.position),
-    index("assistant_knowledge_bases_org_kb_idx").on(table.orgId, table.knowledgeBaseId, table.assistantId),
+    primaryKey({ columns: [table.toolId, table.knowledgeBaseId], name: "query_tool_knowledge_bases_pkey" }),
+    foreignKey({ columns: [table.orgId, table.toolId], foreignColumns: [tools.orgId, tools.id], name: "query_tool_knowledge_bases_org_tool_fkey" }).onDelete("cascade"),
+    foreignKey({ columns: [table.orgId, table.knowledgeBaseId], foreignColumns: [knowledgeBases.orgId, knowledgeBases.id], name: "query_tool_knowledge_bases_org_kb_fkey" }).onDelete("restrict"),
+    uniqueIndex("query_tool_knowledge_bases_position_uidx").on(table.toolId, table.position),
+    index("query_tool_knowledge_bases_org_kb_idx").on(table.orgId, table.knowledgeBaseId, table.toolId),
   ],
 );

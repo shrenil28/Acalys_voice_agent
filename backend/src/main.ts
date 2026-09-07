@@ -14,6 +14,7 @@ import { CallDispatchOrchestratorService } from "./modules/calls/call-dispatch-o
 import { OutboxPublisherService } from "./modules/webhooks/outbox-publisher.service.js";
 import { RedisService } from "./common/redis/redis.service.js";
 import { env } from "./config/env.js";
+import { configureFileUploadBodyParser } from "./modules/files/file-upload-body.js";
 import {
   EDGE_RATE_LIMIT_NAMESPACE,
   EDGE_RATE_LIMIT_WINDOW_MS,
@@ -60,6 +61,7 @@ async function bootstrap(): Promise<void> {
   // Rate limiting is a security control: startup fails closed if the shared Redis store is unavailable.
   await redis.healthcheck();
 
+  configureFileUploadBodyParser(app.getHttpAdapter().getInstance() as never);
   await app.register(cookie as any);
   await app.register(helmet as any, {
     contentSecurityPolicy: false,

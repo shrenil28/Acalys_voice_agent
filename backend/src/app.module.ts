@@ -17,6 +17,8 @@ import { CallModule } from "./modules/calls/call.module.js";
 import { DurableJobModule } from "./modules/durable-jobs/durable-job.module.js";
 import { WebhookModule } from "./modules/webhooks/webhook.module.js";
 import { RuntimeVariableCatalogModule } from "./modules/runtime/runtime-variable-catalog.module.js";
+import { FileModule } from "./modules/files/file.module.js";
+import { KnowledgeBaseModule } from "./modules/knowledge-bases/knowledge-base.module.js";
 
 @Module({
   imports: [
@@ -38,6 +40,8 @@ import { RuntimeVariableCatalogModule } from "./modules/runtime/runtime-variable
     WebhookModule,
     DurableJobModule,
     RuntimeVariableCatalogModule,
+    KnowledgeBaseModule,
+    FileModule,
   ],
 })
 export class AppModule {}

@@ -13,6 +13,8 @@
     "start": "node dist/main.js",
     "runtime:dev": "tsx --env-file=.env src/bin/runtime-worker.ts dev",
     "runtime:start": "node dist/bin/runtime-worker.js start",
+    "files:worker": "tsx --env-file=.env src/bin/files-worker.ts",
+    "files:worker:start": "node dist/bin/files-worker.js",
     "lint": "eslint src tests scripts --max-warnings=0",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",

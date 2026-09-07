@@ -1,0 +1,352 @@
+import { Injectable, Logger } from "@nestjs/common";
+import { and, eq, gte, sql } from "drizzle-orm";
+import { Database } from "../../../common/db/database.js";
+import { fileChunks, files, knowledgeBaseFiles, knowledgeBases } from "../../../common/db/schema.js";
+import { emitPlatformEvent } from "../../../common/events/outbox-emitter.js";
+import { sanitizeDiagnosticMessage } from "../../../common/security/diagnostics.js";
+import { env } from "../../../config/env.js";
+import { detectFormat, unsupportedFormatMessage } from "../file-content.js";
+import { ObjectNotFoundError, ObjectStorage, sha256Buffer } from "../storage/object-storage.js";
+import { chunkDocument, normalizeChunkConfig, type ChunkConfig } from "./chunker.js";
+import { DocumentParseError, type ParsedDocument } from "./parsers/document-parser.js";
+import { parserForFormat } from "./parsers/parser-registry.js";
+
+type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
+
+/** What the consumer needs back: whether to retry, and what to record. */
+export type IngestionOutcome =
+  | { readonly kind: "ingested"; readonly chunkCount: number; readonly processingVersion: number }
+  | { readonly kind: "obsolete"; readonly reason: string }
+  | { readonly kind: "failed"; readonly code: string; readonly retryable: boolean };
+
+/**
+ * Turns stored File content into persisted chunks, or into a classified failure.
+ *
+ * The whole design question here is what happens when a worker dies mid-pipeline, and the
+ * answer is that every step is either idempotent or keyed by the processing version:
+ *
+ *  - Claiming a File advances it to `processing` and fixes a processing version. A retry of
+ *    the SAME attempt reuses that version, so it rewrites its own partial output instead of
+ *    accumulating a second copy alongside it.
+ *  - Chunk rows are write-once and keyed `(file, version, ordinal)`. Re-inserting after a
+ *    crash is `ON CONFLICT DO NOTHING`; the trailing delete then removes any ordinal beyond
+ *    the new chunk count, so a shorter second parse cannot leave the tail of a longer first
+ *    one behind.
+ *  - `ready` is only written in the same transaction that writes the chunk count, and the
+ *    database refuses `ready` without it.
+ *
+ * Nothing important is held in process memory: kill the worker at any line and the next
+ * lease holder reaches the same end state.
+ */
+@Injectable()
+export class FileIngestionService {
+  private readonly logger = new Logger(FileIngestionService.name);
+
+  constructor(private readonly database: Database, private readonly storage: ObjectStorage) {}
+
+  async ingest(orgId: string, fileId: string): Promise<IngestionOutcome> {
+    const claimed = await this.claim(orgId, fileId);
+    if (claimed.kind !== "claimed") return claimed;
+    const { row, processingVersion } = claimed;
+
+    const startedAt = Date.now();
+    let body: Buffer;
+    try {
+      body = await this.storage.get(row.storageKey);
+    } catch (error) {
+      if (error instanceof ObjectNotFoundError) {
+        // The row promises content the store does not have. No number of retries fixes
+        // that, and retrying would burn the whole attempt budget rediscovering it.
+        return this.fail(orgId, fileId, "storage_object_missing",
+          "The stored content for this file could not be found.", false);
+      }
+      return this.fail(orgId, fileId, "storage_unavailable", "Stored content could not be read.", true);
+    }
+
+    // The bytes must still be the bytes the row was accepted for. A mismatch means the
+    // object was replaced or corrupted underneath us, and indexing it would put content
+    // into a Knowledge Base that no longer matches the file the customer uploaded.
+    if (row.checksumSha256 && sha256Buffer(body) !== row.checksumSha256) {
+      return this.fail(orgId, fileId, "content_integrity_failed",
+        "Stored content no longer matches its verified checksum.", false);
+    }
+
+    const format = detectFormat(body, row.originalFilename);
+    if (!format.supported) {
+      return this.fail(orgId, fileId, format.code, unsupportedFormatMessage(format.code), false);
+    }
+
+    const config = env();
+    let document: ParsedDocument;
+    try {
+      document = await parserForFormat(format.format).parse(body, {
+        maxCharacters: config.FILE_MAX_EXTRACTED_CHARACTERS,
+        maxPdfPages: config.FILE_MAX_PDF_PAGES,
+      });
+    } catch (error) {
+      if (error instanceof DocumentParseError) {
+        return this.fail(orgId, fileId, error.code, error.message, error.retryable);
+      }
+      // An unexpected parser fault is retryable: it may be an allocation failure rather
+      // than a property of the document. The attempt budget stops it looping forever.
+      return this.fail(orgId, fileId, "parse_failed", "The document could not be parsed.", true);
+    }
+
+    let chunkConfig: ChunkConfig;
+    try {
+      chunkConfig = normalizeChunkConfig(
+        row.chunkConfig as Partial<ChunkConfig>,
+        config.FILE_MAX_CHUNKS_PER_FILE,
+      );
+    } catch (error) {
+      return this.fail(orgId, fileId, "invalid_chunk_configuration",
+        sanitizeDiagnosticMessage(error instanceof Error ? error.message : error,
+          { fallback: "invalid chunk configuration", limit: 200 }), false);
+    }
+
+    const chunked = chunkDocument(document, chunkConfig);
+    if (chunked.chunks.length === 0) {
+      return this.fail(orgId, fileId, "no_extractable_text", "No text could be extracted from this file.", false);
+    }
+
+    await this.persist(orgId, fileId, processingVersion, document, chunked.chunks, chunkConfig, chunked.truncated);
+
+    this.logger.log({
+      event: "file_ingested",
+      component: "file_ingestion",
+      // Identifiers, counts and durations. No filename, no content, no storage key.
+      orgId,
+      fileId,
+      processingVersion,
+      parserId: document.parserId,
+      chunkCount: chunked.chunks.length,
+      textCharCount: document.text.length,
+      bytesProcessed: body.byteLength,
+      durationMs: Date.now() - startedAt,
+    });
+
+    return { kind: "ingested", chunkCount: chunked.chunks.length, processingVersion };
+  }
+
+  /**
+   * Moves the File into `processing` and fixes the version this attempt writes under.
+   *
+   * A File already in `processing` is a resumed attempt -- its lease expired and the job
+   * came back -- so it keeps its version rather than getting a new one. That is what makes
+   * the chunk writes below converge instead of layering a second copy over the first.
+   */
+  private async claim(orgId: string, fileId: string): Promise<
+    { kind: "claimed"; row: typeof files.$inferSelect; processingVersion: number } | IngestionOutcome
+  > {
+    return this.database.db.transaction(async (tx) => {
+      const [row] = await tx.select().from(files)
+        .where(and(eq(files.orgId, orgId), eq(files.id, fileId))).for("update");
+      if (!row) return { kind: "obsolete" as const, reason: "file_absent" };
+      if (row.status === "deleting" || row.status === "deleted") {
+        return { kind: "obsolete" as const, reason: "file_deleted" };
+      }
+      if (row.status === "ready") return { kind: "obsolete" as const, reason: "already_ready" };
+      if (row.status === "awaiting_upload") return { kind: "obsolete" as const, reason: "awaiting_upload" };
+      if (row.status === "failed") return { kind: "obsolete" as const, reason: "failed" };
+
+      const processingVersion = row.status === "processing"
+        ? (row.processingVersion ?? 1)
+        : (row.processingVersion ?? 0) + 1;
+
+      if (row.status !== "processing") {
+        await tx.update(files).set({
+          status: "processing", processingVersion,
+          ingestionAttempts: row.ingestionAttempts + 1,
+          errorCode: null, errorMessage: null,
+          revision: row.revision + 1, updatedAt: sql`clock_timestamp()`,
+        }).where(and(eq(files.orgId, orgId), eq(files.id, fileId)));
+        await emitPlatformEvent(tx, {
+          orgId, type: "file.processing.started", aggregateId: fileId,
+          payload: { id: fileId, processingVersion },
+        });
+      } else {
+        await tx.update(files).set({
+          ingestionAttempts: row.ingestionAttempts + 1, updatedAt: sql`clock_timestamp()`,
+        }).where(and(eq(files.orgId, orgId), eq(files.id, fileId)));
+      }
+      return { kind: "claimed" as const, row: { ...row, processingVersion }, processingVersion };
+    });
+  }
+
+  private async persist(
+    orgId: string,
+    fileId: string,
+    processingVersion: number,
+    document: ParsedDocument,
+    chunks: ReturnType<typeof chunkDocument>["chunks"],
+    chunkConfig: ChunkConfig,
+    truncated: boolean,
+  ): Promise<void> {
+    await this.database.db.transaction(async (tx) => {
+      const [row] = await tx.select().from(files)
+        .where(and(eq(files.orgId, orgId), eq(files.id, fileId))).for("update");
+      // Deletion or a competing retry may have moved the File while this attempt parsed.
+      // Committing chunks for a version that is no longer current would resurrect content
+      // the customer deleted, so the whole transaction is abandoned instead.
+      if (!row || row.status !== "processing" || row.processingVersion !== processingVersion) return;
+
+      // Batched: one statement per 500 chunks keeps a large document off a single enormous
+      // parameter list without giving up the single-transaction guarantee.
+      for (let start = 0; start < chunks.length; start += 500) {
+        await tx.insert(fileChunks).values(chunks.slice(start, start + 500).map((chunk) => ({
+          orgId, fileId, processingVersion,
+          chunkIndex: chunk.index,
+          content: chunk.content,
+          charCount: chunk.charCount,
+          tokenEstimate: chunk.tokenEstimate,
+          checksumSha256: chunk.checksumSha256,
+          startOffset: chunk.startOffset,
+          endOffset: chunk.endOffset,
+          pageStart: chunk.pageStart,
+          pageEnd: chunk.pageEnd,
+        }))).onConflictDoNothing();
+      }
+
+      // A resumed attempt whose second parse is shorter than its first would otherwise
+      // leave the tail of the first behind, attributed to the same version.
+      await tx.delete(fileChunks).where(and(
+        eq(fileChunks.orgId, orgId), eq(fileChunks.fileId, fileId),
+        eq(fileChunks.processingVersion, processingVersion),
+        gte(fileChunks.chunkIndex, chunks.length),
+      ));
+      // Superseded versions from earlier attempts are no longer reachable by anything.
+      await tx.delete(fileChunks).where(and(
+        eq(fileChunks.orgId, orgId), eq(fileChunks.fileId, fileId),
+        sql`${fileChunks.processingVersion} <> ${processingVersion}`,
+      ));
+
+      const notices = truncated
+        ? [...document.notices, "Chunk budget reached; the document was only partly chunked."]
+        : document.notices;
+
+      await tx.update(files).set({
+        status: "ready",
+        parserId: document.parserId,
+        chunkCount: chunks.length,
+        textCharCount: document.text.length,
+        chunkConfig: { ...chunkConfig, notices: notices.slice(0, 10) },
+        readyAt: sql`clock_timestamp()`,
+        errorCode: null,
+        errorMessage: null,
+        revision: row.revision + 1,
+        updatedAt: sql`clock_timestamp()`,
+      }).where(and(eq(files.orgId, orgId), eq(files.id, fileId)));
+
+      await this.markContainingKnowledgeBasesStale(tx, orgId, fileId);
+
+      await emitPlatformEvent(tx, {
+        orgId, type: "file.ready", aggregateId: fileId,
+        payload: { id: fileId, chunkCount: chunks.length, processingVersion },
+      });
+    });
+  }
+
+  /**
+   * A Knowledge Base holding this File no longer reflects its content once the File has
+   * been re-chunked, so its index is stale until re-indexed. Reported, never silently
+   * ignored: querying a Knowledge Base that thinks it is `ready` against chunks that no
+   * longer exist would return nothing and look like a retrieval bug.
+   */
+  private async markContainingKnowledgeBasesStale(tx: Transaction, orgId: string, fileId: string): Promise<void> {
+    await tx.execute(sql`
+      UPDATE knowledge_bases kb
+         SET index_status = CASE WHEN kb.index_status = 'indexing' THEN 'indexing' ELSE 'stale' END,
+             updated_at = clock_timestamp()
+       WHERE kb.org_id = ${orgId}
+         AND kb.deleted_at IS NULL
+         AND EXISTS (SELECT 1 FROM knowledge_base_files kbf
+                      WHERE kbf.org_id = ${orgId} AND kbf.knowledge_base_id = kb.id AND kbf.file_id = ${fileId})
+    `);
+  }
+
+  private async fail(
+    orgId: string, fileId: string, code: string, message: string, retryable: boolean,
+  ): Promise<IngestionOutcome> {
+    // A retryable failure leaves the File in `processing`: the job will come back, and
+    // flipping to `failed` in between would show the customer a terminal state for an
+    // attempt that is still going to happen. Only a permanent failure is recorded now.
+    if (!retryable) {
+      await this.database.db.transaction(async (tx) => {
+        const [row] = await tx.select().from(files)
+          .where(and(eq(files.orgId, orgId), eq(files.id, fileId))).for("update");
+        if (!row || (row.status !== "processing" && row.status !== "uploaded")) return;
+        await tx.update(files).set({
+          status: "failed",
+          errorCode: code,
+          errorMessage: sanitizeDiagnosticMessage(message, { fallback: "ingestion failed", limit: 1000 }),
+          revision: row.revision + 1,
+          updatedAt: sql`clock_timestamp()`,
+        }).where(and(eq(files.orgId, orgId), eq(files.id, fileId)));
+        await emitPlatformEvent(tx, {
+          orgId, type: "file.failed", aggregateId: fileId, payload: { id: fileId, errorCode: code },
+        });
+      });
+    }
+    this.logger.warn({
+      event: "file_ingestion_failed", component: "file_ingestion",
+      orgId, fileId, errorCode: code, retryable,
+    });
+    return { kind: "failed", code, retryable };
+  }
+
+  /**
+   * Terminal failure handling for a job that exhausted its attempts.
+   *
+   * Without this a File whose every attempt failed retryably stays in `processing`
+   * forever -- the queue has given up but the resource still claims to be working.
+   */
+  async markExhausted(orgId: string, fileId: string, code: string): Promise<void> {
+    await this.fail(orgId, fileId, code, "Ingestion did not succeed within its attempt budget.", false);
+  }
+
+  /** Removes the stored object, then closes the File out. Idempotent at every step. */
+  async purge(orgId: string, fileId: string): Promise<void> {
+    const [row] = await this.database.db.select().from(files)
+      .where(and(eq(files.orgId, orgId), eq(files.id, fileId)));
+    if (!row || row.status === "deleted") return;
+    if (row.status !== "deleting") {
+      // Purging anything that is not on its way out would destroy live content.
+      throw new Error(`Refusing to purge a file in status ${row.status}.`);
+    }
+
+    // Storage first, then the row. The reverse order would mark the File `deleted` while
+    // its object survived, and nothing would ever look for it again -- a permanent orphan.
+    // This way a crash between the two leaves the File in `deleting`, which the purge job
+    // retries and `files_pending_purge_idx` surfaces to operators.
+    await this.storage.delete(row.storageKey);
+
+    await this.database.db.transaction(async (tx) => {
+      const [current] = await tx.select().from(files)
+        .where(and(eq(files.orgId, orgId), eq(files.id, fileId))).for("update");
+      if (!current || current.status !== "deleting") return;
+      await tx.update(files).set({
+        status: "deleted", revision: current.revision + 1, updatedAt: sql`clock_timestamp()`,
+      }).where(and(eq(files.orgId, orgId), eq(files.id, fileId)));
+    });
+  }
+
+  /**
+   * Reclaims upload reservations whose window closed.
+   *
+   * An abandoned `awaiting_upload` row has no object and no references, so it is removed
+   * outright. Content that arrived but never finalized is not reachable here: `storeContent`
+   * deletes its own object on any failure to commit.
+   */
+  async reapAbandonedUploads(limit = 100): Promise<{ reaped: number }> {
+    const result = await this.database.db.execute(sql`
+      DELETE FROM files
+       WHERE id IN (
+         SELECT id FROM files
+          WHERE status = 'awaiting_upload' AND upload_expires_at <= clock_timestamp()
+          ORDER BY upload_expires_at ASC
+          LIMIT ${Math.max(1, Math.min(1000, limit))}
+          FOR UPDATE SKIP LOCKED)
+    `);
+    return { reaped: (result as unknown as { count?: number }).count ?? 0 };
+  }
+}

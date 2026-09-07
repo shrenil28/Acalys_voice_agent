@@ -37,6 +37,8 @@ const PREFIX = {
   durableJob: "djob",
   webhookDelivery: "whd",
   webhookReplay: "whr",
+  file: "file",
+  knowledgeBase: "kb",
 } as const;
 
 export type IdKind = keyof typeof PREFIX;

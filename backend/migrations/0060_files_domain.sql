@@ -19,6 +19,11 @@ CREATE TABLE files (
   declared_mime_type text NOT NULL,
   size_bytes bigint,
   checksum_sha256 text,
+  -- What the upload reservation PROMISED, kept separate from what was verified. Finalize
+  -- compares them; storing both is what makes a truncated or substituted transfer visible
+  -- rather than simply recorded as whatever arrived.
+  declared_size_bytes bigint,
+  declared_checksum_sha256 text,
   source text NOT NULL DEFAULT 'upload',
   status text NOT NULL DEFAULT 'awaiting_upload',
   revision integer NOT NULL DEFAULT 1,
@@ -52,6 +57,14 @@ CREATE TABLE files (
   CONSTRAINT files_name_chk CHECK (char_length(name) BETWEEN 1 AND 255),
   CONSTRAINT files_original_filename_chk CHECK (char_length(original_filename) BETWEEN 1 AND 255),
   CONSTRAINT files_checksum_chk CHECK (checksum_sha256 IS NULL OR checksum_sha256 ~ '^[0-9a-f]{64}$'),
+  CONSTRAINT files_declared_checksum_chk CHECK (declared_checksum_sha256 IS NULL OR declared_checksum_sha256 ~ '^[0-9a-f]{64}$'),
+  CONSTRAINT files_declared_size_chk CHECK (declared_size_bytes IS NULL OR (declared_size_bytes >= 0 AND declared_size_bytes <= 104857600)),
+  -- Verified content must be what was promised. A row can never record a size or digest
+  -- that contradicts the reservation it was accepted under.
+  CONSTRAINT files_declared_size_agreement_chk CHECK (
+    size_bytes IS NULL OR declared_size_bytes IS NULL OR size_bytes = declared_size_bytes),
+  CONSTRAINT files_declared_checksum_agreement_chk CHECK (
+    checksum_sha256 IS NULL OR declared_checksum_sha256 IS NULL OR checksum_sha256 = declared_checksum_sha256),
   -- 100 MiB. A per-organization policy limit can only ever be lower than this ceiling.
   CONSTRAINT files_size_chk CHECK (size_bytes IS NULL OR (size_bytes >= 0 AND size_bytes <= 104857600)),
   CONSTRAINT files_chunk_count_chk CHECK (chunk_count IS NULL OR (chunk_count >= 0 AND chunk_count <= 100000)),
