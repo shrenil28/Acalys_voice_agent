@@ -4,6 +4,7 @@ import {
   bigint,
   boolean,
   check,
+  customType,
   doublePrecision,
   foreignKey,
   index,
@@ -17,6 +18,21 @@ import {
   unique,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
+
+/**
+ * `bytea`, for embedding vectors. Drizzle's pg-core has no built-in binary column, and the
+ * alternative -- a float array column -- would let a vector's stored width disagree with its
+ * declared dimensionality. As raw bytes, the database CHECK `octet_length = dimensions * 4`
+ * makes that disagreement unrepresentable.
+ */
+const customBytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return "bytea";
+  },
+  fromDriver(value) {
+    return Buffer.isBuffer(value) ? value : Buffer.from(value as unknown as Uint8Array);
+  },
+});
 
 const timestamps = {
   createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
@@ -1742,5 +1758,181 @@ export const webhookReplayRequests = pgTable(
   (table) => [
     index("webhook_replay_requests_org_created_idx").on(table.orgId, table.createdAt, table.id),
     index("webhook_replay_requests_event_idx").on(table.outboxEventId),
+  ],
+);
+
+/* ---------------------------------------------------------------------------------------
+ * Files + Knowledge Bases (migrations 0060-0063)
+ *
+ * The database, not this file, is the authority for these tables: the lifecycle triggers
+ * and CHECK constraints in the migrations enforce invariants that Drizzle cannot express.
+ * Columns declared here are the read/write surface; the guarantees live in SQL.
+ * ------------------------------------------------------------------------------------ */
+
+/** File lifecycle. Transitions are allowlisted by the `file_lifecycle_guard` trigger. */
+export const FILE_STATUSES = [
+  "awaiting_upload", "uploaded", "processing", "ready", "failed", "deleting", "deleted",
+] as const;
+export type FileStatus = (typeof FILE_STATUSES)[number];
+
+export const files = pgTable(
+  "files",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    originalFilename: text("original_filename").notNull(),
+    storageProvider: text("storage_provider").notNull(),
+    storageKey: text("storage_key").notNull(),
+    /** Sniffed server-side at finalize. The only MIME the parser selection may trust. */
+    mimeType: text("mime_type").notNull(),
+    declaredMimeType: text("declared_mime_type").notNull(),
+    sizeBytes: bigint("size_bytes", { mode: "number" }),
+    checksumSha256: text("checksum_sha256"),
+    source: text("source").notNull().default("upload"),
+    status: text("status").$type<FileStatus>().notNull().default("awaiting_upload"),
+    revision: integer("revision").notNull().default(1),
+    parserId: text("parser_id"),
+    processingVersion: integer("processing_version"),
+    chunkConfig: jsonb("chunk_config").$type<Record<string, unknown>>().notNull().default({}),
+    chunkCount: integer("chunk_count"),
+    textCharCount: integer("text_char_count"),
+    ingestionJobId: text("ingestion_job_id"),
+    ingestionAttempts: integer("ingestion_attempts").notNull().default(0),
+    errorCode: text("error_code"),
+    errorMessage: text("error_message"),
+    uploadExpiresAt: timestamp("upload_expires_at", { withTimezone: true, mode: "date" }),
+    uploadedAt: timestamp("uploaded_at", { withTimezone: true, mode: "date" }),
+    readyAt: timestamp("ready_at", { withTimezone: true, mode: "date" }),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    ...timestamps,
+  },
+  (table) => [
+    unique("files_org_id_uidx").on(table.orgId, table.id),
+    uniqueIndex("files_storage_key_uidx").on(table.storageKey),
+    index("files_org_live_idx").on(table.orgId, table.id),
+    index("files_org_status_idx").on(table.orgId, table.status, table.id),
+  ],
+);
+
+export const fileChunks = pgTable(
+  "file_chunks",
+  {
+    orgId: text("org_id").notNull(),
+    fileId: text("file_id").notNull(),
+    processingVersion: integer("processing_version").notNull(),
+    chunkIndex: integer("chunk_index").notNull(),
+    content: text("content").notNull(),
+    charCount: integer("char_count").notNull(),
+    tokenEstimate: integer("token_estimate").notNull(),
+    checksumSha256: text("checksum_sha256").notNull(),
+    startOffset: integer("start_offset").notNull(),
+    endOffset: integer("end_offset").notNull(),
+    pageStart: integer("page_start"),
+    pageEnd: integer("page_end"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.fileId, table.processingVersion, table.chunkIndex], name: "file_chunks_pkey" }),
+    foreignKey({ columns: [table.orgId, table.fileId], foreignColumns: [files.orgId, files.id], name: "file_chunks_org_id_file_id_fkey" }).onDelete("cascade"),
+    index("file_chunks_org_file_version_idx").on(table.orgId, table.fileId, table.processingVersion, table.chunkIndex),
+  ],
+);
+
+export const fileChunkEmbeddings = pgTable(
+  "file_chunk_embeddings",
+  {
+    orgId: text("org_id").notNull(),
+    fileId: text("file_id").notNull(),
+    processingVersion: integer("processing_version").notNull(),
+    chunkIndex: integer("chunk_index").notNull(),
+    /** `provider:model:dimensions`. Vectors from different model keys never mix. */
+    modelKey: text("model_key").notNull(),
+    provider: text("provider").notNull(),
+    model: text("model").notNull(),
+    dimensions: integer("dimensions").notNull(),
+    /** Float32 little-endian; `octet_length = dimensions * 4` is a database CHECK. */
+    embedding: customBytea("embedding").notNull(),
+    indexVersion: integer("index_version").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.fileId, table.processingVersion, table.chunkIndex, table.modelKey], name: "file_chunk_embeddings_pkey" }),
+    foreignKey({ columns: [table.fileId, table.processingVersion, table.chunkIndex], foreignColumns: [fileChunks.fileId, fileChunks.processingVersion, fileChunks.chunkIndex], name: "file_chunk_embeddings_chunk_fkey" }).onDelete("cascade"),
+    foreignKey({ columns: [table.orgId, table.fileId], foreignColumns: [files.orgId, files.id], name: "file_chunk_embeddings_org_id_file_id_fkey" }).onDelete("cascade"),
+    index("file_chunk_embeddings_org_model_idx").on(table.orgId, table.modelKey, table.fileId, table.processingVersion, table.chunkIndex),
+  ],
+);
+
+export const KNOWLEDGE_BASE_INDEX_STATUSES = ["empty", "stale", "indexing", "ready", "failed"] as const;
+export type KnowledgeBaseIndexStatus = (typeof KNOWLEDGE_BASE_INDEX_STATUSES)[number];
+
+export const knowledgeBases = pgTable(
+  "knowledge_bases",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    description: text("description").notNull().default(""),
+    status: text("status").$type<"active" | "deleted">().notNull().default("active"),
+    revision: integer("revision").notNull().default(1),
+    embeddingProvider: text("embedding_provider").notNull(),
+    embeddingModel: text("embedding_model").notNull(),
+    embeddingDimensions: integer("embedding_dimensions").notNull(),
+    modelKey: text("model_key").notNull(),
+    indexStatus: text("index_status").$type<KnowledgeBaseIndexStatus>().notNull().default("empty"),
+    indexedChunkCount: integer("indexed_chunk_count").notNull().default(0),
+    indexVersion: integer("index_version").notNull().default(1),
+    lastIndexedAt: timestamp("last_indexed_at", { withTimezone: true, mode: "date" }),
+    indexErrorCode: text("index_error_code"),
+    indexErrorMessage: text("index_error_message"),
+    fileCount: integer("file_count").notNull().default(0),
+    createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    unique("knowledge_bases_org_id_uidx").on(table.orgId, table.id),
+    index("knowledge_bases_org_live_idx").on(table.orgId, table.id),
+  ],
+);
+
+export const knowledgeBaseFiles = pgTable(
+  "knowledge_base_files",
+  {
+    orgId: text("org_id").notNull(),
+    knowledgeBaseId: text("knowledge_base_id").notNull(),
+    fileId: text("file_id").notNull(),
+    position: integer("position").notNull().default(0),
+    indexedProcessingVersion: integer("indexed_processing_version"),
+    addedByUserId: text("added_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.knowledgeBaseId, table.fileId], name: "knowledge_base_files_pkey" }),
+    foreignKey({ columns: [table.orgId, table.knowledgeBaseId], foreignColumns: [knowledgeBases.orgId, knowledgeBases.id], name: "knowledge_base_files_org_kb_fkey" }).onDelete("cascade"),
+    foreignKey({ columns: [table.orgId, table.fileId], foreignColumns: [files.orgId, files.id], name: "knowledge_base_files_org_file_fkey" }).onDelete("cascade"),
+    index("knowledge_base_files_org_kb_idx").on(table.orgId, table.knowledgeBaseId, table.position, table.fileId),
+    index("knowledge_base_files_org_file_idx").on(table.orgId, table.fileId),
+  ],
+);
+
+export const assistantKnowledgeBases = pgTable(
+  "assistant_knowledge_bases",
+  {
+    orgId: text("org_id").notNull(),
+    assistantId: text("assistant_id").notNull(),
+    knowledgeBaseId: text("knowledge_base_id").notNull(),
+    position: integer("position").notNull().default(0),
+    createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.assistantId, table.knowledgeBaseId], name: "assistant_knowledge_bases_pkey" }),
+    foreignKey({ columns: [table.orgId, table.assistantId], foreignColumns: [assistants.orgId, assistants.id], name: "assistant_knowledge_bases_org_assistant_fkey" }).onDelete("cascade"),
+    foreignKey({ columns: [table.orgId, table.knowledgeBaseId], foreignColumns: [knowledgeBases.orgId, knowledgeBases.id], name: "assistant_knowledge_bases_org_kb_fkey" }).onDelete("cascade"),
+    uniqueIndex("assistant_knowledge_bases_position_uidx").on(table.assistantId, table.position),
+    index("assistant_knowledge_bases_org_kb_idx").on(table.orgId, table.knowledgeBaseId, table.assistantId),
   ],
 );
