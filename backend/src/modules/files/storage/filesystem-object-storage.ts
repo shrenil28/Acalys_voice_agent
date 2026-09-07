@@ -33,6 +33,14 @@ export class FilesystemObjectStorage extends ObjectStorage {
     this.root = resolve(root);
   }
 
+  /**
+   * The filesystem has no signed-URL concept, so there is nothing honest to return. The
+   * Files domain falls back to the proxied upload, which every backend supports.
+   */
+  async presignUpload(): Promise<null> {
+    return null;
+  }
+
   async put(input: PutObjectInput): Promise<ObjectMetadata> {
     const path = this.pathFor(input.key);
     await mkdir(dirname(path), { recursive: true });

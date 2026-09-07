@@ -115,6 +115,53 @@ describe.sequential("files + knowledge base tenancy and invariants", () => {
     expect(missing.unavailableFiles[0].reason).toBe(body.unavailableFiles[0].reason);
   });
 
+  /**
+   * The org predicate INSIDE the search scope, tested at the index rather than the API.
+   *
+   * Through HTTP this is unreachable: `resolveFileSet` filters by organization first, so a
+   * foreign id never reaches the index at all -- which is exactly why a mutation removing
+   * the predicate survived the API-level test. It is defence in depth, and defence in depth
+   * that nothing exercises is indistinguishable from defence that was deleted.
+   */
+  it("returns nothing when the index itself is asked for another organization's files", async () => {
+    const { ExactVectorIndex } = await import("../../src/modules/knowledge-bases/index/exact-vector-index.js");
+    const { DeterministicEmbeddingProvider } = await import(
+      "../../src/modules/knowledge-bases/embeddings/deterministic-embedding-provider.js");
+    const { normalizeVector } = await import("../../src/modules/knowledge-bases/embeddings/embedding-provider.js");
+    const { Database } = await import("../../src/common/db/database.js");
+
+    const provider = new DeterministicEmbeddingProvider("acalys-hash-v1", 256);
+    const index = new ExactVectorIndex(app.get(Database));
+    const { vectors } = await provider.embed(["confidential pricing policy"]);
+    const request = {
+      fileIds: [aliceFile.id], modelKey: provider.modelKey, dimensions: 256,
+      query: normalizeVector(vectors[0]!), topK: 5,
+    };
+
+    // Alice's own organization finds it, which is what makes the next assertion meaningful.
+    const owned = await index.search({ ...request, orgId: alice.orgId });
+    expect(owned.hits.length).toBeGreaterThan(0);
+
+    const foreign = await index.search({ ...request, orgId: mallory.orgId });
+    expect(foreign.hits).toEqual([]);
+    expect(foreign.scannedChunks).toBe(0);
+  });
+
+  it("refuses a file that claims to be ready with fewer vectors than chunks", async () => {
+    // `ready` means searchable, not merely parsed. A file with half its embeddings would be
+    // silently half-retrievable, and nothing in a status string would say so.
+    const result = await rejection(() => sql`
+      UPDATE files SET embedded_chunk_count = GREATEST(chunk_count - 1, 0)
+       WHERE id = ${aliceFile.id}`);
+    expect(result?.code).toBe("23514");
+    expect(result?.constraint).toBe("files_ready_index_evidence_chk");
+
+    const missingModel = await rejection(() => sql`
+      UPDATE files SET embedding_model_key = NULL WHERE id = ${aliceFile.id}`);
+    expect(missingModel?.code).toBe("23514");
+    expect(missingModel?.constraint).toBe("files_ready_index_evidence_chk");
+  });
+
   it("retrieves the same file for the organization that owns it", async () => {
     // The control for the test above: without this, an empty result would prove nothing,
     // because it could just mean retrieval is broken for everyone.

@@ -31,8 +31,39 @@ export class ObjectNotFoundError extends Error {
   }
 }
 
+/**
+ * A direct-to-storage upload target.
+ *
+ * Issuing one is explicitly NOT a claim that anything was received: the File stays
+ * `awaiting_upload` until the server has read the stored object back and verified its size,
+ * checksum, media type and malware verdict. That is the whole reason `finalize` exists as a
+ * separate step -- a client saying "I uploaded it" is not evidence.
+ */
+export type PresignedUpload = {
+  readonly url: string;
+  readonly method: "PUT";
+  /** Headers the client MUST send; they are part of what was signed. */
+  readonly headers: Readonly<Record<string, string>>;
+  readonly expiresAt: string;
+};
+
 export abstract class ObjectStorage {
   abstract readonly provider: "filesystem" | "s3";
+
+  /**
+   * A time-limited URL the client may PUT directly to, or `null` where the backend cannot
+   * express one.
+   *
+   * Returning `null` rather than throwing is deliberate: the filesystem adapter genuinely
+   * has no such concept, and the Files domain must be able to ask without knowing which
+   * backend it has. A `null` answer simply means the proxied path is the only one.
+   */
+  abstract presignUpload(input: {
+    readonly key: string;
+    readonly contentType: string;
+    readonly maxBytes: number;
+    readonly expiresInSeconds: number;
+  }): Promise<PresignedUpload | null>;
 
   /** Writes the object and returns the metadata the store itself observed. */
   abstract put(input: PutObjectInput): Promise<ObjectMetadata>;

@@ -2,6 +2,7 @@ import { createHash, createHmac } from "node:crypto";
 import { Injectable } from "@nestjs/common";
 import {
   ObjectNotFoundError,
+  type PresignedUpload,
   ObjectStorage,
   assertSafeStorageKey,
   sha256Buffer,
@@ -40,6 +41,84 @@ export class S3ObjectStorage extends ObjectStorage {
 
   constructor(private readonly config: S3StorageConfig) {
     super();
+  }
+
+  /**
+   * A SigV4 query-signed PUT URL, scoped as tightly as the signature allows.
+   *
+   * Four constraints are signed into it, and each closes a specific hole:
+   *
+   *  - **The key.** Server-derived and part of the canonical request, so the URL addresses
+   *    exactly one object and cannot be repointed at another tenant's prefix.
+   *  - **The method.** `PUT` only. The same URL cannot be used to read or delete.
+   *  - **The expiry.** Minutes, not hours. A leaked URL stops being useful quickly.
+   *  - **`content-length-range` via `x-amz-decoded-content-length`... is NOT available on a
+   *    plain presigned PUT**, so the size ceiling is enforced where it actually can be: the
+   *    server re-reads the stored object at finalize and rejects anything that does not
+   *    match the declared length. Signing `content-type` at least stops the object being
+   *    stored as something other than what was declared.
+   *
+   * What is deliberately not delegated: the decision that the upload succeeded. The client
+   * never tells us it worked -- finalize reads the object back.
+   */
+  async presignUpload(input: {
+    key: string;
+    contentType: string;
+    maxBytes: number;
+    expiresInSeconds: number;
+  }): Promise<PresignedUpload> {
+    const safeKey = assertSafeStorageKey(input.key);
+    const url = new URL(this.urlFor(safeKey));
+    const now = new Date();
+    const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+    const dateStamp = amzDate.slice(0, 8);
+    const scope = `${dateStamp}/${this.config.region}/s3/aws4_request`;
+    // Bounded independently of the caller: a long-lived upload URL is a long-lived
+    // capability, and no product need justifies one that outlives a page session.
+    const expires = Math.max(60, Math.min(input.expiresInSeconds, 900));
+
+    const signedHeaders = "content-type;host";
+    url.searchParams.set("X-Amz-Algorithm", "AWS4-HMAC-SHA256");
+    url.searchParams.set("X-Amz-Credential", `${this.config.accessKeyId}/${scope}`);
+    url.searchParams.set("X-Amz-Date", amzDate);
+    url.searchParams.set("X-Amz-Expires", String(expires));
+    url.searchParams.set("X-Amz-SignedHeaders", signedHeaders);
+
+    // AWS requires the query string sorted by key for the canonical request.
+    const canonicalQuery = [...url.searchParams.entries()]
+      .map(([key, value]) => [encodeRfc3986(key), encodeRfc3986(value)] as const)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([key, value]) => `${key}=${value}`)
+      .join("&");
+
+    const canonicalRequest = [
+      "PUT",
+      url.pathname,
+      canonicalQuery,
+      `content-type:${input.contentType}\nhost:${url.host}\n`,
+      signedHeaders,
+      // A presigned URL cannot commit to a body hash it has not seen.
+      "UNSIGNED-PAYLOAD",
+    ].join("\n");
+
+    const stringToSign = [
+      "AWS4-HMAC-SHA256",
+      amzDate,
+      scope,
+      createHash("sha256").update(canonicalRequest).digest("hex"),
+    ].join("\n");
+
+    const hmac = (key: Buffer | string, data: string) => createHmac("sha256", key).update(data).digest();
+    const signingKey = hmac(hmac(hmac(hmac(`AWS4${this.config.secretAccessKey}`, dateStamp), this.config.region), "s3"), "aws4_request");
+    const signature = createHmac("sha256", signingKey).update(stringToSign).digest("hex");
+
+    url.search = `${canonicalQuery}&X-Amz-Signature=${signature}`;
+    return {
+      url: url.toString(),
+      method: "PUT",
+      headers: { "content-type": input.contentType },
+      expiresAt: new Date(now.getTime() + expires * 1_000).toISOString(),
+    };
   }
 
   async put(input: PutObjectInput): Promise<ObjectMetadata> {
@@ -200,4 +279,12 @@ export class S3ObjectStorage extends ObjectStorage {
       authorization: `AWS4-HMAC-SHA256 Credential=${this.config.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
     };
   }
+}
+
+/** RFC 3986 encoding, which AWS canonical query strings require (Node leaves `!*'()` raw). */
+function encodeRfc3986(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[!*'()]/g,
+    (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
 }

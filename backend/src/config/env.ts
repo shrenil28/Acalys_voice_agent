@@ -111,6 +111,28 @@ const EnvSchema = z.object({
   EMBEDDING_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(30_000),
   EMBEDDING_MAX_BATCH: z.coerce.number().int().min(1).max(512).default(64),
   EMBEDDING_MAX_RESPONSE_BYTES: z.coerce.number().int().min(65_536).max(134_217_728).default(33_554_432),
+  /**
+   * Which vector-search backend to use. "auto" asks the database whether `pgvector` is
+   * available and takes it if so -- the correct default, because the answer is a property
+   * of the deployment rather than a preference. "pgvector" makes it mandatory and fails
+   * boot if absent; "exact" forces the bounded scan.
+   */
+  VECTOR_INDEX: z.enum(["auto", "pgvector", "exact"]).default("auto"),
+  /**
+   * Malware scanning for uploaded content. "disabled" is a deliberate, visible choice --
+   * production refuses to boot with it unless FILE_MALWARE_SCAN_ACKNOWLEDGE_DISABLED is
+   * also set, so an unscanned deployment is never an accident.
+   */
+  FILE_MALWARE_SCAN_PROVIDER: z.enum(["disabled", "clamav"]).default("disabled"),
+  FILE_MALWARE_SCAN_ACKNOWLEDGE_DISABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  FILE_MALWARE_SCAN_HOST: z.string().trim().default("127.0.0.1"),
+  FILE_MALWARE_SCAN_PORT: z.coerce.number().int().min(1).max(65535).default(3310),
+  FILE_MALWARE_SCAN_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(300_000).default(30_000),
+  /** Must not exceed clamd's own StreamMaxLength, or it abandons the stream mid-scan. */
+  FILE_MALWARE_SCAN_MAX_BYTES: z.coerce.number().int().min(1_024).max(104_857_600).default(26_214_400),
+  /** Direct-to-storage uploads, where the backend can express a signed URL. */
+  FILE_PRESIGNED_UPLOAD_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  FILE_PRESIGNED_UPLOAD_TTL_SECONDS: z.coerce.number().int().min(60).max(900).default(300),
   KNOWLEDGE_BASE_MAX_FILES: z.coerce.number().int().min(1).max(1_000).default(200),
   OUTBOX_PUBLISHER_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(8).default(0),
@@ -198,6 +220,16 @@ const EnvSchema = z.object({
     if (!/^https:\/\//.test(value.EMBEDDING_API_BASE_URL)) {
       ctx.addIssue({ code: "custom", path: ["EMBEDDING_API_BASE_URL"], message: "EMBEDDING_API_BASE_URL must be an https URL." });
     }
+  }
+  if (value.FILE_MALWARE_SCAN_PROVIDER === "disabled"
+      && value.NODE_ENV === "production"
+      && !value.FILE_MALWARE_SCAN_ACKNOWLEDGE_DISABLED) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["FILE_MALWARE_SCAN_PROVIDER"],
+      message: "Production refuses to accept uploads without malware scanning. Configure a scanner, "
+        + "or set FILE_MALWARE_SCAN_ACKNOWLEDGE_DISABLED=true to accept the risk explicitly.",
+    });
   }
   if (value.NODE_ENV !== "production") return;
   if (!value.SESSION_COOKIE_NAME.startsWith("__Host-")) {

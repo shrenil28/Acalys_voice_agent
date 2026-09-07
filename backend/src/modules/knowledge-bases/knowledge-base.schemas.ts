@@ -28,6 +28,35 @@ export const QueryKnowledgeBaseSchema = z.object({
   topK: z.coerce.number().int().min(1).max(50).default(8),
   /** Cosine floor. Vectors are unit length, so this is in [-1, 1]. */
   minScore: z.coerce.number().min(-1).max(1).optional(),
-}).strict();
+  /**
+   * Allowlisted narrowing. Every field maps to a parameterized comparison against a
+   * column; there is deliberately no free-form filter expression, which on a path that
+   * runs per Assistant turn would be an injection surface and an unbounded-query surface
+   * at once.
+   */
+  filters: z.object({
+    mimeTypes: z.array(z.enum([
+      "application/pdf", "text/plain", "text/markdown", "text/csv", "application/json",
+    ])).min(1).max(5).optional(),
+    /**
+     * ISO-8601 instants, not `z.coerce.date()`.
+     *
+     * A coerced date has no JSON Schema representation, so the published contract could not
+     * describe it -- and a filter the OpenAPI document cannot express is one no generated
+     * client can send. The string is the wire type; the Date is an implementation detail.
+     */
+    createdAfter: z.iso.datetime({ offset: true }).transform((value) => new Date(value)).optional(),
+    createdBefore: z.iso.datetime({ offset: true }).transform((value) => new Date(value)).optional(),
+    /**
+     * Stops one long document crowding out every other source. Eight chunks from one page
+     * answer worse than eight chunks from eight places.
+     */
+    maxChunksPerFile: z.coerce.number().int().min(1).max(50).optional(),
+  }).strict().optional(),
+}).strict().refine(
+  (input) => !input.filters?.createdAfter || !input.filters?.createdBefore
+    || input.filters.createdAfter <= input.filters.createdBefore,
+  { message: "createdAfter must not be later than createdBefore.", path: ["filters"] },
+);
 
 export type QueryKnowledgeBase = z.infer<typeof QueryKnowledgeBaseSchema>;

@@ -151,6 +151,44 @@ export class FileController {
   }
 
   /**
+   * Completes a direct-to-storage upload. Only meaningful when the initiation returned a
+   * `direct` target; the proxied path finalizes as part of the PUT itself.
+   */
+  @Post(":id/content/finalize")
+  @HttpCode(200)
+  @RequirePermissions("file:write")
+  @Header("Cache-Control", "private, no-store")
+  async finalize(
+    @Param("id") id: string,
+    @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    const result = await this.filesService.finalizeUpload(principal.orgId, id, { principal, requestId });
+    reply.header("etag", revisionEtag(result.revision));
+    return result;
+  }
+
+  /**
+   * Rebuilds a ready file's chunks and vectors. The file keeps serving its current version
+   * throughout, so this is safe to call on a document Assistants are actively using.
+   */
+  @Post(":id/reindex")
+  @HttpCode(200)
+  @RequirePermissions("file:write")
+  @Header("Cache-Control", "private, no-store")
+  async reindex(
+    @Param("id") id: string,
+    @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    const result = await this.filesService.reindex(principal.orgId, id, { principal, requestId });
+    reply.header("etag", revisionEtag(result.revision));
+    return result;
+  }
+
+  /**
    * 204 with no If-Match. Deletion is not an edit racing other edits -- it is the end of
    * the resource, and requiring a revision would make a client that lost a harmless race
    * (a rename, an ingestion status change) re-read the file just to delete it.

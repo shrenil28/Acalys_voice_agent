@@ -3,6 +3,7 @@ import { DatabaseModule } from "./common/db/database.module.js";
 import { DurableJobModule } from "./modules/durable-jobs/durable-job.module.js";
 import { FileIngestionConsumer } from "./modules/files/ingestion/file-ingestion.consumer.js";
 import { FileIngestionService } from "./modules/files/ingestion/file-ingestion.service.js";
+import { MalwareScannerModule } from "./modules/files/scanning/malware-scanner.module.js";
 import { ObjectStorageModule } from "./modules/files/storage/object-storage.module.js";
 import { KnowledgeBaseCoreModule } from "./modules/knowledge-bases/knowledge-base-core.module.js";
 
@@ -21,7 +22,7 @@ import { KnowledgeBaseCoreModule } from "./modules/knowledge-bases/knowledge-bas
  * refusing exactly the coupling this process is supposed to avoid.
  */
 @Module({
-  imports: [DatabaseModule, DurableJobModule, ObjectStorageModule, KnowledgeBaseCoreModule],
+  imports: [DatabaseModule, DurableJobModule, ObjectStorageModule, MalwareScannerModule, KnowledgeBaseCoreModule],
   providers: [FileIngestionService, FileIngestionConsumer],
 })
 export class FilesWorkerModule {}

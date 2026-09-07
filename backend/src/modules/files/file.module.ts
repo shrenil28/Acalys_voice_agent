@@ -6,10 +6,11 @@ import { FileService } from "./file.service.js";
 import { FileIngestionConsumer } from "./ingestion/file-ingestion.consumer.js";
 import { FileIngestionService } from "./ingestion/file-ingestion.service.js";
 import { KnowledgeBaseCoreModule } from "../knowledge-bases/knowledge-base-core.module.js";
+import { MalwareScannerModule } from "./scanning/malware-scanner.module.js";
 import { ObjectStorageModule } from "./storage/object-storage.module.js";
 
 @Module({
-  imports: [AuthModule, DurableJobModule, ObjectStorageModule, KnowledgeBaseCoreModule],
+  imports: [AuthModule, DurableJobModule, ObjectStorageModule, MalwareScannerModule, KnowledgeBaseCoreModule],
   controllers: [FileController],
   providers: [FileService, FileIngestionService, FileIngestionConsumer],
   exports: [FileService, FileIngestionService, FileIngestionConsumer],

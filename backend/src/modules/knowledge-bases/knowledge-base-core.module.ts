@@ -3,6 +3,8 @@ import { env } from "../../config/env.js";
 import { DeterministicEmbeddingProvider } from "./embeddings/deterministic-embedding-provider.js";
 import { EmbeddingProvider } from "./embeddings/embedding-provider.js";
 import { OpenAiEmbeddingProvider } from "./embeddings/openai-embedding-provider.js";
+import { ResolvedVectorIndex } from "./index/resolved-vector-index.js";
+import { VectorIndex } from "./index/vector-index.js";
 import { KnowledgeBaseRetrievalService } from "./knowledge-base-retrieval.service.js";
 
 /**
@@ -45,7 +47,8 @@ import { KnowledgeBaseRetrievalService } from "./knowledge-base-retrieval.servic
       },
     },
     KnowledgeBaseRetrievalService,
+    { provide: VectorIndex, useClass: ResolvedVectorIndex },
   ],
-  exports: [EmbeddingProvider, KnowledgeBaseRetrievalService],
+  exports: [EmbeddingProvider, KnowledgeBaseRetrievalService, VectorIndex],
 })
 export class KnowledgeBaseCoreModule {}

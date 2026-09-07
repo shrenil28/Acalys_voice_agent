@@ -8,6 +8,7 @@ import { env } from "../../../config/env.js";
 import { detectFormat, unsupportedFormatMessage } from "../file-content.js";
 import { ObjectNotFoundError, ObjectStorage, sha256Buffer } from "../storage/object-storage.js";
 import { EmbeddingError, EmbeddingProvider, encodeEmbedding } from "../../knowledge-bases/embeddings/embedding-provider.js";
+import { VectorIndex } from "../../knowledge-bases/index/vector-index.js";
 import { chunkDocument, normalizeChunkConfig, type ChunkConfig } from "./chunker.js";
 import { DocumentParseError, type ParsedDocument } from "./parsers/document-parser.js";
 import { parserForFormat } from "./parsers/parser-registry.js";
@@ -47,6 +48,7 @@ export class FileIngestionService {
     private readonly database: Database,
     private readonly storage: ObjectStorage,
     private readonly embeddings: EmbeddingProvider,
+    private readonly index: VectorIndex,
   ) {}
 
   async ingest(orgId: string, fileId: string): Promise<IngestionOutcome> {
@@ -174,7 +176,24 @@ export class FileIngestionService {
       if (row.status === "deleting" || row.status === "deleted") {
         return { kind: "obsolete" as const, reason: "file_deleted" };
       }
-      if (row.status === "ready") return { kind: "obsolete" as const, reason: "already_ready" };
+      /**
+       * A `ready` file with a rebuild target is a re-index, not a finished job.
+       *
+       * It keeps serving `processing_version` and stays `ready` throughout; this attempt
+       * builds the target version alongside. Moving it to `processing` instead would take
+       * the document out of retrieval for the whole rebuild -- minutes, during live calls.
+       */
+      if (row.status === "ready") {
+        if (row.targetProcessingVersion === null) return { kind: "obsolete" as const, reason: "already_ready" };
+        await tx.update(files).set({
+          ingestionAttempts: row.ingestionAttempts + 1, updatedAt: sql`clock_timestamp()`,
+        }).where(and(eq(files.orgId, orgId), eq(files.id, fileId)));
+        return {
+          kind: "claimed" as const,
+          row: { ...row, processingVersion: row.targetProcessingVersion },
+          processingVersion: row.targetProcessingVersion,
+        };
+      }
       if (row.status === "awaiting_upload") return { kind: "obsolete" as const, reason: "awaiting_upload" };
       if (row.status === "failed") return { kind: "obsolete" as const, reason: "failed" };
 
@@ -218,7 +237,12 @@ export class FileIngestionService {
       // Deletion or a competing retry may have moved the File while this attempt parsed.
       // Committing chunks for a version that is no longer current would resurrect content
       // the customer deleted, so the whole transaction is abandoned instead.
-      if (!row || row.status !== "processing" || row.processingVersion !== processingVersion) return;
+      const rebuilding = row?.status === "ready" && row.targetProcessingVersion === processingVersion;
+      const firstIngestion = row?.status === "processing" && row.processingVersion === processingVersion;
+      // Deletion or a competing attempt may have moved the File while this one parsed.
+      // Committing chunks for a version nobody is waiting for would resurrect content the
+      // customer deleted, so the whole transaction is abandoned instead.
+      if (!row || (!rebuilding && !firstIngestion)) return;
 
       // Batched: one statement per 500 chunks keeps a large document off a single enormous
       // parameter list without giving up the single-transaction guarantee.
@@ -269,11 +293,25 @@ export class FileIngestionService {
         ? [...document.notices, "Chunk budget reached; the document was only partly chunked."]
         : document.notices;
 
+      /**
+       * The switch, and it is a single statement on purpose.
+       *
+       * On a rebuild this advances `processing_version` to the version just written and
+       * clears the target in the same update that the chunk writes committed with. There is
+       * no instant at which retrieval can see the new chunks without the new version, or
+       * the new version without its chunks.
+       */
       await tx.update(files).set({
         status: "ready",
+        processingVersion,
+        targetProcessingVersion: null,
         parserId: document.parserId,
         chunkCount: chunks.length,
         textCharCount: document.text.length,
+        embeddingModelKey: this.embeddings.modelKey,
+        // `ready` means searchable, and the database constraint requires this to equal
+        // `chunk_count` -- so a half-embedded file cannot reach `ready` at all.
+        embeddedChunkCount: chunks.length,
         chunkConfig: { ...chunkConfig, notices: notices.slice(0, 10) },
         readyAt: sql`clock_timestamp()`,
         errorCode: null,
@@ -287,6 +325,17 @@ export class FileIngestionService {
         payload: { id: fileId, chunkCount: chunks.length, processingVersion },
       });
     });
+
+    /**
+     * Bring a self-maintaining index into step, AFTER the transaction commits.
+     *
+     * Inside it, the index would be updated for chunks a rollback could still discard. This
+     * ordering can instead leave the index briefly behind on a crash, which is the right way
+     * round: the exact backend has nothing to do, and the pgvector backend re-syncs the same
+     * rows idempotently on the next attempt. A stale-behind index under-returns; a
+     * stale-ahead one would return chunks that no longer exist.
+     */
+    await this.index.synchronize(orgId, fileId, processingVersion, this.embeddings.modelKey);
   }
 
   private async fail(
@@ -360,6 +409,9 @@ export class FileIngestionService {
     // its object survived, and nothing would ever look for it again -- a permanent orphan.
     // This way a crash between the two leaves the File in `deleting`, which the purge job
     // retries and `files_pending_purge_idx` surfaces to operators.
+    // The index first: a vector pointing at content that is about to disappear would keep
+    // returning a chunk whose file no longer exists.
+    await this.index.forget(orgId, fileId);
     await this.storage.delete(row.storageKey);
 
     await this.database.db.transaction(async (tx) => {

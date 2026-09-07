@@ -1800,6 +1800,15 @@ export const files = pgTable(
     chunkConfig: jsonb("chunk_config").$type<Record<string, unknown>>().notNull().default({}),
     chunkCount: integer("chunk_count"),
     textCharCount: integer("text_char_count"),
+    /** Which embedding identity the stored vectors belong to. NULL until first indexed. */
+    embeddingModelKey: text("embedding_model_key"),
+    /** Equal to `chunkCount` whenever status is `ready`; a database CHECK enforces it. */
+    embeddedChunkCount: integer("embedded_chunk_count"),
+    /**
+     * The version a background re-index is building. The file stays `ready` and keeps
+     * serving `processingVersion` until the rebuild commits and advances it.
+     */
+    targetProcessingVersion: integer("target_processing_version"),
     ingestionJobId: text("ingestion_job_id"),
     ingestionAttempts: integer("ingestion_attempts").notNull().default(0),
     errorCode: text("error_code"),

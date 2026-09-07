@@ -139,6 +139,37 @@ export const FILES_KB_PATHS: Record<string, any> = {
       },
     },
   },
+  "/dashboard/v1/files/{id}/content/finalize": {
+    post: {
+      ...fileTags,
+      summary: "Finalize a direct-to-storage upload",
+      description:
+        "Completes an upload sent straight to object storage via a presigned URL. The client's claim that it uploaded is not evidence: the server reads the stored object back and applies the same gate the proxied path uses -- declared length, declared checksum, sniffed media type, malware scan -- before the File leaves awaiting_upload. Only meaningful when the initiation returned an upload of mode `direct`.",
+      parameters: [id],
+      responses: {
+        ...errors,
+        "200": fileResponse("Content verified and ingestion queued"),
+        "409": error("No uploaded content was found, or the file already has content"),
+        "415": error("Unsupported file format"),
+        "422": error("Content contradicts the reservation, or matched a malware signature"),
+        "503": error("Content could not be scanned for malware; retry"),
+      },
+    },
+  },
+  "/dashboard/v1/files/{id}/reindex": {
+    post: {
+      ...fileTags,
+      summary: "Rebuild a ready file's chunks and vectors",
+      description:
+        "Re-parses, re-chunks and re-embeds a file that is already ready -- after a parser improvement, a chunk configuration change, or an embedding model change. The file stays ready and keeps answering from its current processing version while the new one is built; the switch is a single atomic update. Safe to call on a document Assistants are actively using. Idempotent while a rebuild is already in flight. Use ingestion/retry instead for a failed file.",
+      parameters: [id],
+      responses: {
+        ...errors,
+        "200": fileResponse("Rebuild queued; the file keeps serving its current version"),
+        "409": error("The file is not ready, so there is nothing to rebuild"),
+      },
+    },
+  },
   "/dashboard/v1/files/{id}/ingestion/retry": {
     post: {
       ...fileTags,
@@ -194,6 +225,14 @@ const fileProperties = {
   textCharCount: { type: ["integer", "null"] },
   processingVersion: { type: ["integer", "null"] },
   parserId: { type: ["string", "null"] },
+  embeddingModel: {
+    type: ["string", "null"],
+    description: "provider:model:dimensions behind this file's vectors. Null until first indexed.",
+  },
+  reindexing: {
+    type: "boolean",
+    description: "True while a rebuild is in flight. The file keeps serving its current version throughout.",
+  },
   errorCode: { type: ["string", "null"], description: "Stable machine-readable ingestion failure classification." },
   errorMessage: { type: ["string", "null"], description: "Sanitized and length-bounded. Never contains document content." },
   uploadedAt: { type: ["string", "null"], format: "date-time" },
@@ -204,7 +243,8 @@ const fileProperties = {
 
 const fileRequired = [
   "id", "name", "originalFilename", "mimeType", "sizeBytes", "checksumSha256", "status", "revision",
-  "chunkCount", "textCharCount", "processingVersion", "parserId", "errorCode", "errorMessage",
+  "chunkCount", "textCharCount", "processingVersion", "parserId", "embeddingModel", "reindexing",
+  "errorCode", "errorMessage",
   "uploadedAt", "readyAt", "createdAt", "updatedAt",
 ];
 
@@ -256,13 +296,16 @@ export const FILES_KB_SCHEMAS: Record<string, any> = {
       ...fileProperties,
       upload: {
         type: "object", additionalProperties: false,
-        required: ["method", "url", "expiresAt"],
+        required: ["mode", "method", "url", "headers", "expiresAt", "finalizeUrl"],
         description:
-          "Where to send the content. A relative Acalys path, not a presigned object URL: proxying keeps storage credentials server-side and makes the filesystem and S3 backends behave identically.",
+          "Where to send the content. `proxied` is a relative Acalys path and is always available: it keeps storage credentials server-side and makes every backend behave identically, at the cost of the bytes transiting the API. `direct` is a short-lived presigned URL addressed at the object store, offered only where the backend supports one and the deployment enables it; the client MUST then call finalizeUrl, and the server verifies the stored object before the File leaves awaiting_upload. Neither mode lets the client decide the upload succeeded.",
         properties: {
+          mode: { type: "string", enum: ["proxied", "direct"] },
           method: { type: "string", enum: ["PUT"] },
           url: { type: "string" },
+          headers: { type: "object", additionalProperties: { type: "string" } },
           expiresAt: { type: ["string", "null"], format: "date-time" },
+          finalizeUrl: { type: ["string", "null"] },
         },
       },
     },
@@ -270,13 +313,17 @@ export const FILES_KB_SCHEMAS: Record<string, any> = {
   KnowledgeBaseQuery: z.toJSONSchema(QueryKnowledgeBaseSchema, { io: "input" }),
   KnowledgeBaseQueryResult: {
     type: "object", additionalProperties: false,
-    required: ["results", "scannedChunks", "truncated", "unavailableFiles"],
+    required: ["results", "scannedChunks", "truncated", "index", "unavailableFiles"],
     properties: {
       results: { type: "array", items: { $ref: "#/components/schemas/KnowledgeBaseQueryHit" } },
       scannedChunks: { type: "integer", minimum: 0 },
       truncated: {
         type: "boolean",
-        description: "True when the candidate ceiling stopped the scan before the whole set was compared.",
+        description: "True when a bound stopped the search before the whole set was compared.",
+      },
+      index: {
+        type: "string", enum: ["exact", "pgvector"],
+        description: "Which backend answered. pgvector is approximate; exact compares every candidate.",
       },
       unavailableFiles: {
         type: "array",

@@ -18,6 +18,7 @@ import { DurableJobService } from "../durable-jobs/durable-job.service.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
 import { detectFormat, unsupportedFormatMessage } from "./file-content.js";
 import type { FileListQuery, InitiateFileUpload, RenameFile } from "./file.schemas.js";
+import { MalwareScanUnavailableError, MalwareScanner } from "./scanning/malware-scanner.js";
 import { ObjectStorage, buildStorageKey, sha256Buffer } from "./storage/object-storage.js";
 
 export const FILE_INGESTION_JOB_KIND = "file.ingestion";
@@ -49,6 +50,10 @@ export function presentFile(row: FileRow) {
     textCharCount: row.textCharCount,
     processingVersion: row.processingVersion,
     parserId: row.parserId,
+    /** The embedding identity behind this file's vectors; null until first indexed. */
+    embeddingModel: row.embeddingModelKey,
+    /** True while a rebuild is in flight. The file keeps serving its current version. */
+    reindexing: row.targetProcessingVersion !== null,
     errorCode: row.errorCode,
     errorMessage: row.errorMessage,
     uploadedAt: row.uploadedAt?.toISOString() ?? null,
@@ -64,6 +69,7 @@ export class FileService {
     private readonly database: Database,
     private readonly storage: ObjectStorage,
     private readonly jobs: DurableJobService,
+    private readonly scanner: MalwareScanner,
   ) {}
 
   async list(orgId: string, query: FileListQuery) {
@@ -146,7 +152,7 @@ export class FileService {
         createdByUserId: context.principal.authType === "session" ? context.principal.actorId : null,
       }).returning();
 
-      const result = this.uploadTarget(row!);
+      const result = await this.uploadTarget(row!);
       await this.audit(tx, context, orgId, id, "file.created", { originalFilename: row!.originalFilename });
       await emitPlatformEvent(tx, { orgId, type: "file.created", aggregateId: id, payload: { id } });
       await tx.insert(idempotencyKeys).values({
@@ -158,25 +164,81 @@ export class FileService {
     });
   }
 
-  private uploadTarget(row: FileRow) {
+  /**
+   * Where to send the content: either straight to storage, or through this API.
+   *
+   * Proxying is the default and the only universally available path. It keeps storage
+   * credentials server-side and makes the filesystem and S3 backends behave identically,
+   * at the cost of every uploaded byte transiting the API.
+   *
+   * Presigning removes that cost for large files, and is offered only when the backend can
+   * express a signed URL AND the deployment has enabled it. What it does NOT change is who
+   * decides the upload succeeded: the client never tells us it worked. `finalize` reads the
+   * stored object back and verifies its length, checksum, media type and malware verdict
+   * before the File leaves `awaiting_upload`, exactly as the proxied path does.
+   */
+  private async uploadTarget(row: FileRow) {
+    const config = env();
+    const presigned = config.FILE_PRESIGNED_UPLOAD_ENABLED
+      ? await this.storage.presignUpload({
+          key: row.storageKey,
+          contentType: row.declaredMimeType,
+          maxBytes: config.FILE_MAX_UPLOAD_BYTES,
+          expiresInSeconds: config.FILE_PRESIGNED_UPLOAD_TTL_SECONDS,
+        })
+      : null;
+
+    if (presigned) {
+      return {
+        ...presentFile(row),
+        upload: {
+          mode: "direct" as const,
+          method: presigned.method,
+          url: presigned.url,
+          headers: presigned.headers,
+          expiresAt: presigned.expiresAt,
+          /** The client MUST call this once the PUT succeeds; nothing happens until it does. */
+          finalizeUrl: `/dashboard/v1/files/${row.id}/content/finalize`,
+        },
+      };
+    }
+
     return {
       ...presentFile(row),
       upload: {
+        mode: "proxied" as const,
         method: "PUT" as const,
-        /**
-         * A relative path on this API, not a presigned object URL.
-         *
-         * Presigning would hand a browser a credential-bearing URL addressed directly at
-         * the bucket, which only one of the two supported backends can even produce, and
-         * would move size/type verification to a place we do not control. Proxying keeps
-         * storage credentials server-side, keeps the filesystem and S3 backends behaving
-         * identically, and means the bytes are verified by the same process that records
-         * that they were.
-         */
         url: `/dashboard/v1/files/${row.id}/content`,
+        headers: { "content-type": "application/octet-stream" },
         expiresAt: row.uploadExpiresAt?.toISOString() ?? null,
+        finalizeUrl: null,
       },
     };
+  }
+
+  /**
+   * Completes a direct-to-storage upload.
+   *
+   * The client's claim that it uploaded is not evidence, so this reads the object back and
+   * puts it through exactly the same gate the proxied path uses: declared length, declared
+   * checksum, sniffed media type, malware scan. A file that fails any of them is deleted
+   * from storage rather than left as an orphan somebody later has to explain.
+   */
+  async finalizeUpload(orgId: string, id: string, context: Context) {
+    const reservation = await this.requireLive(orgId, id);
+    if (reservation.status !== "awaiting_upload") {
+      if (reservation.checksumSha256) return presentFile(reservation);
+      throw Errors.conflict("FILE_ALREADY_UPLOADED", "This file already has stored content.");
+    }
+
+    let body: Buffer;
+    try {
+      body = await this.storage.get(reservation.storageKey);
+    } catch {
+      throw new ApiError(409, "FILE_CONTENT_MISSING",
+        "No uploaded content was found for this file. Complete the upload before finalizing.");
+    }
+    return this.acceptContent(orgId, id, body, context, reservation);
   }
 
   /**
@@ -205,6 +267,17 @@ export class FileService {
       }
       throw Errors.conflict("FILE_ALREADY_UPLOADED", "This file already has stored content.");
     }
+    return this.acceptContent(orgId, id, body, context, reservation);
+  }
+
+  /**
+   * The single acceptance gate both upload paths pass through.
+   *
+   * Shared rather than duplicated so the two paths cannot drift: a presigned upload that
+   * skipped one of these checks would be a hole reachable only in the configuration that
+   * enables it, which is the hardest kind to notice.
+   */
+  private async acceptContent(orgId: string, id: string, body: Buffer, context: Context, reservation: FileRow) {
 
     if (reservation.declaredSizeBytes !== null && reservation.declaredSizeBytes !== body.byteLength) {
       throw Errors.validation({
@@ -231,6 +304,8 @@ export class FileService {
       await this.discardReservation(orgId, id, format.code, context);
       throw new ApiError(415, "UNSUPPORTED_FILE_FORMAT", unsupportedFormatMessage(format.code), { reason: format.code });
     }
+
+    await this.scanOrReject(orgId, id, body, context);
 
     await this.storage.put({ key: reservation.storageKey, body, contentType: format.mimeType });
 
@@ -360,6 +435,47 @@ export class FileService {
   }
 
   /**
+   * Rebuilds a ready File's chunks and vectors without taking it out of service.
+   *
+   * Distinct from `retryIngestion`, which recovers a FAILED file. This one applies to a file
+   * that is working: the parser improved, the chunk configuration changed, the embedding
+   * model moved. The file stays `ready` and keeps answering from its current version while
+   * the new one is built alongside; `processing_version` advances in the single transaction
+   * that commits the new chunks.
+   *
+   * Idempotent: asking again while a rebuild is already targeted returns the same state
+   * rather than queueing a second one, because two concurrent rebuilds of one file would
+   * race to claim the same target version.
+   */
+  async reindex(orgId: string, id: string, context: Context) {
+    return this.database.db.transaction(async (tx) => {
+      const row = await this.lockLive(tx, orgId, id);
+      if (row.status !== "ready") {
+        throw Errors.conflict("FILE_NOT_REINDEXABLE",
+          `Only a ready file can be re-indexed; this file is ${row.status}.`
+          + (row.status === "failed" ? " Use the ingestion retry instead." : ""),
+          { status: row.status });
+      }
+      if (row.targetProcessingVersion !== null) return presentFile(row);
+
+      const [updated] = await tx.update(files).set({
+        targetProcessingVersion: (row.processingVersion ?? 1) + 1,
+        revision: row.revision + 1,
+        updatedAt: sql`clock_timestamp()`,
+      }).where(and(eq(files.orgId, orgId), eq(files.id, id))).returning();
+
+      await this.enqueueIngestion(tx, orgId, id);
+      await this.audit(tx, context, orgId, id, "file.reindex.requested",
+        { targetProcessingVersion: updated!.targetProcessingVersion });
+      await emitPlatformEvent(tx, {
+        orgId, type: "file.processing.started", aggregateId: id,
+        payload: { id, processingVersion: updated!.targetProcessingVersion, reindex: true },
+      });
+      return presentFile(updated!);
+    });
+  }
+
+  /**
    * Soft-deletes the File, drops it from every Knowledge Base, discards its chunks, and
    * queues the storage purge.
    *
@@ -404,6 +520,40 @@ export class FileService {
         VALUES (${jobId}, ${orgId}, ${FILE_PURGE_JOB_KIND}, ${JSON.stringify({ fileId: id })}::jsonb, 10)
       `);
     });
+  }
+
+  /**
+   * Scans the content, and refuses the upload unless the verdict is clean.
+   *
+   * Runs BEFORE `storage.put`, so an infected object never exists to be served, indexed or
+   * downloaded. The two failure modes are kept apart deliberately:
+   *
+   *  - **Infected** is a permanent property of these bytes. The reservation is discarded and
+   *    the upload is rejected for good.
+   *  - **Scanner unavailable** says nothing about the file, so it must NOT be recorded as a
+   *    verdict. It fails as retryable and the reservation survives, because accepting
+   *    unscanned content during a scanner outage is precisely the failure a scanner exists
+   *    to prevent -- an outage is exactly when an attacker would retry.
+   */
+  private async scanOrReject(orgId: string, id: string, body: Buffer, context: Context): Promise<void> {
+    let verdict: Awaited<ReturnType<MalwareScanner["scan"]>>;
+    try {
+      verdict = await this.scanner.scan(body);
+    } catch (error) {
+      if (error instanceof MalwareScanUnavailableError) {
+        throw new ApiError(503, "FILE_SCAN_UNAVAILABLE",
+          "Uploaded content could not be scanned for malware. Try again shortly.", {}, true);
+      }
+      throw error;
+    }
+    if (verdict.clean) return;
+
+    await this.discardReservation(orgId, id, `malware_detected:${verdict.signature}`, context);
+    // The signature is scanner vocabulary, never file content, so it is safe to return and
+    // genuinely useful to whoever has to explain the rejection.
+    throw new ApiError(422, "FILE_MALWARE_DETECTED",
+      "This file was rejected because it matched a malware signature.",
+      { signature: verdict.signature });
   }
 
   /** Removes an `awaiting_upload` row whose content was refused before anything was stored. */
