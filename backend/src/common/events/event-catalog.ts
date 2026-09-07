@@ -32,8 +32,7 @@ export type EventDomain =
   | "calls"
   | "squads"
   | "phone_numbers"
-  | "files"
-  | "knowledge_bases";
+  | "files";
 
 export type EventVisibility = "customer" | "internal";
 
@@ -502,66 +501,14 @@ export const PLATFORM_EVENTS = [
     webhookDeliverable: true,
   },
 
-  // --- Knowledge Bases -----------------------------------------------------------------
-  {
-    type: "knowledge_base.created",
-    domain: "knowledge_bases",
-    aggregateType: "knowledge_base",
-    label: "Knowledge Base created",
-    description: "A Knowledge Base was created.",
-    routingScope: "organization",
-    visibility: "customer",
-    webhookDeliverable: true,
-  },
-  {
-    type: "knowledge_base.updated",
-    domain: "knowledge_bases",
-    aggregateType: "knowledge_base",
-    label: "Knowledge Base updated",
-    description: "A Knowledge Base's name or description changed.",
-    routingScope: "organization",
-    visibility: "customer",
-    webhookDeliverable: true,
-  },
-  {
-    type: "knowledge_base.deleted",
-    domain: "knowledge_bases",
-    aggregateType: "knowledge_base",
-    label: "Knowledge Base deleted",
-    description: "A Knowledge Base was deleted. Its member Files survive; only the membership is removed.",
-    routingScope: "organization",
-    visibility: "customer",
-    webhookDeliverable: true,
-  },
-  {
-    type: "knowledge_base.files_replaced",
-    domain: "knowledge_bases",
-    aggregateType: "knowledge_base",
-    label: "Knowledge Base files replaced",
-    description: "A Knowledge Base's complete File membership set was replaced.",
-    routingScope: "organization",
-    visibility: "customer",
-    webhookDeliverable: true,
-  },
-  {
-    type: "knowledge_base.index.updated",
-    domain: "knowledge_bases",
-    aggregateType: "knowledge_base",
-    label: "Knowledge Base index updated",
-    description: "A Knowledge Base's index state changed. This is the signal that it is queryable.",
-    routingScope: "organization",
-    visibility: "customer",
-    webhookDeliverable: true,
-  },
   /**
-   * There is deliberately no `assistant.knowledge_bases.updated`.
+   * There are deliberately no `knowledge_base.*` events.
    *
-   * An Assistant does not reference a Knowledge Base; it references a Query Tool that does.
-   * Changing which Knowledge Bases an Assistant can reach is therefore either a Query Tool
-   * change (`tool.updated`) or an Assistant tool-binding change
-   * (`assistant.tool_bindings.updated`), both of which are already registered. Adding a
-   * third event for the same state change would mean subscribers either double-counting it
-   * or having to know which of the three is authoritative.
+   * A Knowledge Base is a named set of file ids inside a Query Tool's configuration, not a
+   * resource with its own lifecycle. Changing one IS a Tool change, which `tool.updated`
+   * already reports; adding a parallel event for the same state change would leave
+   * subscribers double-counting it or guessing which of the two is authoritative. The
+   * durable things -- the Files themselves -- have their own events above.
    */
 
   // --- Calls: public lifecycle -------------------------------------------------------

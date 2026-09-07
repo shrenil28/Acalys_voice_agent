@@ -4,12 +4,7 @@ import {
   InitiateFileUploadSchema,
   RenameFileSchema,
 } from "../modules/files/file.schemas.js";
-import {
-  CreateKnowledgeBaseSchema,
-  QueryKnowledgeBaseSchema,
-  ReplaceKnowledgeBaseFilesSchema,
-  UpdateKnowledgeBaseSchema,
-} from "../modules/knowledge-bases/knowledge-base.schemas.js";
+import { QueryKnowledgeBaseSchema } from "../modules/knowledge-bases/knowledge-base.schemas.js";
 import { FILE_STATUSES } from "../common/db/schema.js";
 
 const error = (description: string) => ({
@@ -29,7 +24,6 @@ const match = {
   name: "If-Match", in: "header", required: true,
   schema: { type: "string", pattern: '^"[1-9][0-9]*"$' },
 };
-const toolId = { name: "toolId", in: "path", required: true, schema: { type: "string" } };
 const idempotency = {
   name: "Idempotency-Key", in: "header", required: true,
   schema: { type: "string", minLength: 1, maxLength: 255 },
@@ -38,11 +32,6 @@ const fileResponse = (description: string) => ({
   description,
   headers: { ETag: { schema: { type: "string" } } },
   content: { "application/json": { schema: { $ref: "#/components/schemas/AcalysFile" } } },
-});
-const kbResponse = (description: string) => ({
-  description,
-  headers: { ETag: { schema: { type: "string" } } },
-  content: { "application/json": { schema: { $ref: "#/components/schemas/KnowledgeBase" } } },
 });
 
 export const FILES_KB_PATHS: Record<string, any> = {
@@ -164,159 +153,21 @@ export const FILES_KB_PATHS: Record<string, any> = {
       },
     },
   },
-  "/dashboard/v1/knowledge-bases": {
-    get: {
-      ...kbTags, summary: "List Knowledge Bases",
-      parameters: [
-        { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100, default: 50 } },
-        { name: "after", in: "query", schema: { type: "string", maxLength: 100 } },
-        { name: "search", in: "query", schema: { type: "string", maxLength: 120 } },
-      ],
-      responses: {
-        ...errors,
-        "200": {
-          description: "Page of Knowledge Bases",
-          content: { "application/json": { schema: {
-            type: "object", required: ["items", "nextCursor"], additionalProperties: false,
-            properties: {
-              items: { type: "array", items: { $ref: "#/components/schemas/KnowledgeBase" } },
-              nextCursor: { type: ["string", "null"] },
-            },
-          } } },
-        },
-      },
-    },
-    post: {
-      ...kbTags,
-      summary: "Create a Knowledge Base",
-      description:
-        "The embedding provider, model and dimensionality are deployment configuration and are frozen onto the Knowledge Base at creation; they cannot be supplied or changed. Every member File must already be ready. Requires knowledge_base:write.",
-      parameters: [idempotency],
-      requestBody: { required: true, content: { "application/json": {
-        schema: { $ref: "#/components/schemas/KnowledgeBaseInput" } } } },
-      responses: {
-        ...errors,
-        "201": kbResponse("Created"),
-        "400": error("Missing Idempotency-Key"),
-        "409": error("Name already taken, a member file is not ready, or idempotency conflict"),
-      },
-    },
-  },
-  "/dashboard/v1/knowledge-bases/{id}": {
-    get: {
-      ...kbTags, summary: "Get a Knowledge Base with its membership", parameters: [id],
-      responses: { ...errors, "200": {
-        description: "Knowledge Base",
-        headers: { ETag: { schema: { type: "string" } } },
-        content: { "application/json": { schema: { $ref: "#/components/schemas/KnowledgeBaseWithFiles" } } },
-      } },
-    },
-    patch: {
-      ...kbTags, summary: "Update a Knowledge Base", parameters: [id, match],
-      requestBody: { required: true, content: { "application/json": {
-        schema: { $ref: "#/components/schemas/KnowledgeBaseUpdate" } } } },
-      responses: {
-        ...errors, "200": kbResponse("Updated"), "400": error("Invalid If-Match"),
-        "409": error("Name already taken"), "412": error("Stale revision"), "428": error("If-Match required"),
-      },
-    },
-    delete: {
-      ...kbTags,
-      summary: "Delete a Knowledge Base",
-      description:
-        "Member Files survive; only the membership is removed. Refused while a Query Tool still references this Knowledge Base, because an Assistant would otherwise silently lose the ability to answer with no signal that anything changed.",
-      parameters: [id],
-      responses: {
-        ...errors,
-        "204": { description: "Knowledge Base deleted; member files retained" },
-        "409": error("A Query Tool still references this Knowledge Base"),
-      },
-    },
-  },
-  "/dashboard/v1/knowledge-bases/{id}/files": {
-    put: {
-      ...kbTags,
-      summary: "Replace the complete file membership",
-      description:
-        "Exact-set replacement in one transaction: the body is the full list the Knowledge Base will contain afterwards. Every file must belong to the caller's organization and be ready; a request naming one unusable file applies none of it. Replacing membership marks the index stale and queues a re-index.",
-      parameters: [id, match],
-      requestBody: { required: true, content: { "application/json": {
-        schema: { $ref: "#/components/schemas/KnowledgeBaseFileSet" } } } },
-      responses: {
-        ...errors,
-        "200": {
-          description: "Membership replaced",
-          headers: { ETag: { schema: { type: "string" } } },
-          content: { "application/json": { schema: { $ref: "#/components/schemas/KnowledgeBaseWithFiles" } } },
-        },
-        "400": error("Invalid If-Match"),
-        "409": error("A named file has not finished processing"),
-        "412": error("Stale revision"),
-        "428": error("If-Match required"),
-      },
-    },
-  },
-  "/dashboard/v1/knowledge-bases/{id}/index": {
-    post: {
-      ...kbTags,
-      summary: "Queue a re-index",
-      description:
-        "Embeds any member chunks that have no vector for this Knowledge Base's model. Safe to call repeatedly: indexing is incremental and converges on current membership.",
-      parameters: [id],
-      responses: {
-        ...errors,
-        "200": kbResponse("Index queued"),
-        "409": error("The Knowledge Base has no files to index"),
-      },
-    },
-  },
-  "/dashboard/v1/tools/{toolId}/knowledge-bases": {
-    get: {
-      ...kbTags,
-      summary: "List the Knowledge Bases a Query Tool consumes",
-      description:
-        "The Query Tool is how a Knowledge Base reaches an Assistant: File -> Knowledge Base -> Query Tool -> Assistant. Assistants bind to Tools, never to Knowledge Bases directly.",
-      parameters: [toolId],
-      responses: {
-        ...errors,
-        "200": {
-          description: "Referenced Knowledge Bases, in order",
-          content: { "application/json": { schema: {
-            type: "object", required: ["items"], additionalProperties: false,
-            properties: { items: { type: "array", items: { $ref: "#/components/schemas/QueryToolKnowledgeBase" } } },
-          } } },
-        },
-        "409": error("The tool is not a Query Tool"),
-      },
-    },
-    put: {
-      ...kbTags,
-      summary: "Replace the Knowledge Bases a Query Tool consumes",
-      description:
-        "Exact-set replacement in one transaction. Every Knowledge Base must belong to the caller's organization, enforced by a composite foreign key rather than only by this check. While a Query Tool references a Knowledge Base, that Knowledge Base cannot be deleted.",
-      parameters: [toolId],
-      requestBody: { required: true, content: { "application/json": {
-        schema: { $ref: "#/components/schemas/QueryToolKnowledgeBaseSet" } } } },
-      responses: {
-        ...errors,
-        "200": {
-          description: "References replaced",
-          content: { "application/json": { schema: {
-            type: "object", required: ["items"], additionalProperties: false,
-            properties: { items: { type: "array", items: { $ref: "#/components/schemas/QueryToolKnowledgeBase" } } },
-          } } },
-        },
-        "409": error("The tool is not a Query Tool"),
-      },
-    },
-  },
-  "/dashboard/v1/knowledge-bases/{id}/query": {
+  /**
+   * There are deliberately no `/knowledge-bases` CRUD routes.
+   *
+   * A Knowledge Base is a named set of file ids inside a Query Tool's configuration -- the
+   * shape the Tools editor already presents and the one Vapi's Knowledge Base V2 uses. It
+   * is not a resource with an id, so there is nothing to create, list, patch or delete
+   * here; creating one means adding a Knowledge Base card to a Query Tool, and the files it
+   * contains are the durable resources documented above.
+   */
+  "/dashboard/v1/knowledge-base/query": {
     post: {
       ...kbTags,
       summary: "Query a Knowledge Base",
       description:
-        "Retrieval preview over the indexed chunks, returning scored chunks with their source file and page provenance. POST rather than GET because the query is customer content that must not appear in a URL, an access log or browser history. Embedding vectors are never returned. An un-indexed Knowledge Base returns an empty result rather than an error.",
-      parameters: [id],
+        "Retrieval over a set of files -- the same fileIds a Query Tool's Knowledge Base holds -- returning scored chunks with their source file and page provenance. POST rather than GET because the query is customer content that must not appear in a URL, an access log or browser history. Embedding vectors are never returned. Files that are not searchable are reported in unavailableFiles rather than failing the request, and a file belonging to another organization is reported identically to one that does not exist.",
       requestBody: { required: true, content: { "application/json": {
         schema: { $ref: "#/components/schemas/KnowledgeBaseQuery" } } } },
       responses: {
@@ -325,7 +176,6 @@ export const FILES_KB_PATHS: Record<string, any> = {
           description: "Scored chunks",
           content: { "application/json": { schema: { $ref: "#/components/schemas/KnowledgeBaseQueryResult" } } },
         },
-        "409": error("The Knowledge Base was indexed with a different embedding model than this deployment provides"),
       },
     },
   },
@@ -417,48 +267,24 @@ export const FILES_KB_SCHEMAS: Record<string, any> = {
       },
     },
   },
-  KnowledgeBaseInput: z.toJSONSchema(CreateKnowledgeBaseSchema, { io: "input" }),
-  KnowledgeBaseUpdate: { ...z.toJSONSchema(UpdateKnowledgeBaseSchema, { io: "input" }), minProperties: 1 },
-  KnowledgeBaseFileSet: z.toJSONSchema(ReplaceKnowledgeBaseFilesSchema, { io: "input" }),
   KnowledgeBaseQuery: z.toJSONSchema(QueryKnowledgeBaseSchema, { io: "input" }),
-  KnowledgeBase: {
-    type: "object", additionalProperties: false,
-    required: knowledgeBaseRequired,
-    properties: { ...knowledgeBaseProperties },
-  },
-  KnowledgeBaseWithFiles: {
-    type: "object", additionalProperties: false,
-    required: [...knowledgeBaseRequired, "files"],
-    properties: {
-      ...knowledgeBaseProperties,
-      files: { type: "array", items: { $ref: "#/components/schemas/KnowledgeBaseMember" } },
-    },
-  },
-  KnowledgeBaseMember: {
-    type: "object", additionalProperties: false,
-    required: ["id", "name", "status", "sizeBytes", "mimeType", "chunkCount", "indexStale"],
-    properties: {
-      id: { type: "string" },
-      name: { type: "string" },
-      status: { type: "string", enum: [...FILE_STATUSES] },
-      sizeBytes: { type: ["integer", "null"] },
-      mimeType: { type: "string" },
-      chunkCount: { type: ["integer", "null"] },
-      indexStale: {
-        type: "boolean",
-        description: "True when the file has been re-ingested since this Knowledge Base last indexed it.",
-      },
-    },
-  },
   KnowledgeBaseQueryResult: {
     type: "object", additionalProperties: false,
-    required: ["results", "scannedChunks", "truncated"],
+    required: ["results", "scannedChunks", "truncated", "unavailableFiles"],
     properties: {
       results: { type: "array", items: { $ref: "#/components/schemas/KnowledgeBaseQueryHit" } },
       scannedChunks: { type: "integer", minimum: 0 },
       truncated: {
         type: "boolean",
-        description: "True when the candidate ceiling stopped the scan before the whole corpus was compared.",
+        description: "True when the candidate ceiling stopped the scan before the whole set was compared.",
+      },
+      unavailableFiles: {
+        type: "array",
+        description: "Requested files that could not be searched. A foreign file and a nonexistent one both report not_found.",
+        items: {
+          type: "object", additionalProperties: false, required: ["id", "reason"],
+          properties: { id: { type: "string" }, reason: { type: "string" } },
+        },
       },
     },
   },

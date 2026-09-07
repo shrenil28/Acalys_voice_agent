@@ -4,7 +4,7 @@ import postgres from "postgres";
 import { createIntegrationApp, recreateTestDatabase } from "../helpers/integration-app.js";
 import { FileIngestionConsumer } from "../../src/modules/files/ingestion/file-ingestion.consumer.js";
 import { FileIngestionService } from "../../src/modules/files/ingestion/file-ingestion.service.js";
-import { createKnowledgeBase, initiateUpload, json, putContent, signup, uploadFile } from "../helpers/files-kb-fixtures.js";
+import { initiateUpload, json, putContent, signup, uploadFile } from "../helpers/files-kb-fixtures.js";
 
 /**
  * Real races, issued concurrently against real PostgreSQL.
@@ -147,53 +147,7 @@ describe.sequential("files + knowledge base concurrency", () => {
     }
   });
 
-  it("serializes concurrent membership replacements behind the revision", async () => {
-    const [a, b] = await Promise.all([
-      uploadFile(app, cookie, "member-a.md", "First candidate member document."),
-      uploadFile(app, cookie, "member-b.md", "Second candidate member document."),
-    ]);
-    await drain();
-    const kb = json<any>(await createKnowledgeBase(app, cookie, { name: "Contested Membership" }));
 
-    const replace = (fileIds: string[]) => inject({
-      method: "PUT", url: `/dashboard/v1/knowledge-bases/${kb.id}/files`,
-      headers: { cookie, "if-match": `"${kb.revision}"` }, payload: { fileIds },
-    });
-    const [first, second] = await Promise.all([replace([a.id]), replace([b.id])]);
-
-    // One writer wins on the revision; the other is told it was stale rather than
-    // overwriting a set it never saw.
-    const statuses = [first.statusCode, second.statusCode].sort();
-    expect(statuses).toEqual([200, 412]);
-
-    const rows = await sql`SELECT file_id FROM knowledge_base_files WHERE knowledge_base_id = ${kb.id}`;
-    // Exactly one membership, never a blend of both requests.
-    expect(rows).toHaveLength(1);
-    expect([a.id, b.id]).toContain(rows[0]!.file_id);
-  });
-
-  it("keeps a knowledge base delete and a query tool reference from crossing", async () => {
-    const file = await uploadFile(app, cookie, "tool-backed.md", "Content behind a query tool.");
-    await drain();
-    const kb = json<any>(await createKnowledgeBase(app, cookie, { name: "Tool Race", fileIds: [file.id] }));
-    const [tool] = await sql`
-      INSERT INTO tools (id, org_id, name, api_type, configuration)
-      VALUES (${`tool_race${Date.now()}`}, ${orgId}, 'Race Query', 'query', '{}'::jsonb) RETURNING id`;
-
-    const [deletion, reference] = await Promise.allSettled([
-      inject({ method: "DELETE", url: `/dashboard/v1/knowledge-bases/${kb.id}`, headers: { cookie } }),
-      sql`INSERT INTO query_tool_knowledge_bases (org_id, tool_id, knowledge_base_id)
-          VALUES (${orgId}, ${tool!.id}, ${kb.id})`,
-    ]);
-
-    const references = await sql`SELECT 1 FROM query_tool_knowledge_bases WHERE knowledge_base_id = ${kb.id}`;
-    const [row] = await sql`SELECT status FROM knowledge_bases WHERE id = ${kb.id}`;
-    // A deleted Knowledge Base with a live Tool reference is the one outcome that must be
-    // unreachable: ON DELETE RESTRICT and the service-level check together forbid it.
-    expect(row!.status === "deleted" && references.length > 0).toBe(false);
-    expect(deletion.status).toBe("fulfilled");
-    expect(["fulfilled", "rejected"]).toContain(reference.status);
-  });
 
   it("does not let a retry and an in-flight ingestion both own the same file", async () => {
     const scan = Buffer.from("%PDF-1.4\nnot a parseable document body", "latin1");
@@ -216,18 +170,4 @@ describe.sequential("files + knowledge base concurrency", () => {
     expect(row!.processing_version).toBe(failed!.processing_version + 1);
   });
 
-  it("creates only one knowledge base when the same name is requested twice at once", async () => {
-    const [first, second] = await Promise.all([
-      createKnowledgeBase(app, cookie, { name: "Simultaneous" }),
-      createKnowledgeBase(app, cookie, { name: "Simultaneous" }),
-    ]);
-    const statuses = [first.statusCode, second.statusCode].sort();
-    expect(statuses[0]).toBe(201);
-    // The unique index turns the loser into a clean 409, not an internal error.
-    expect(statuses[1]).toBe(409);
-
-    const rows = await sql`
-      SELECT 1 FROM knowledge_bases WHERE org_id = ${orgId} AND lower(name) = 'simultaneous' AND deleted_at IS NULL`;
-    expect(rows).toHaveLength(1);
-  });
 });

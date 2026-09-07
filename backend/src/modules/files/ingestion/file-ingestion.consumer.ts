@@ -4,8 +4,6 @@ import { env } from "../../../config/env.js";
 import { DurableJobService, type DurableJobClaim } from "../../durable-jobs/durable-job.service.js";
 import { FILE_INGESTION_JOB_KIND, FILE_PURGE_JOB_KIND } from "../file.service.js";
 import { FileIngestionService } from "./file-ingestion.service.js";
-import { KNOWLEDGE_BASE_INDEX_JOB_KIND } from "../../knowledge-bases/knowledge-base.service.js";
-import { KnowledgeBaseIndexService } from "../../knowledge-bases/knowledge-base-index.service.js";
 
 /**
  * The durable-job consumer for File ingestion and purge.
@@ -21,9 +19,6 @@ import { KnowledgeBaseIndexService } from "../../knowledge-bases/knowledge-base-
  * must be able to take down a worker whose lease simply expires and returns the job to the
  * queue, never the control plane.
  */
-/** Mirrors the `max_attempts` the Knowledge Base index job is enqueued with. */
-const INDEX_MAX_ATTEMPTS = 5;
-
 @Injectable()
 export class FileIngestionConsumer implements OnModuleDestroy {
   private readonly logger = new Logger(FileIngestionConsumer.name);
@@ -33,7 +28,6 @@ export class FileIngestionConsumer implements OnModuleDestroy {
   constructor(
     private readonly jobs: DurableJobService,
     private readonly ingestion: FileIngestionService,
-    private readonly knowledgeBaseIndex: KnowledgeBaseIndexService,
   ) {}
 
   onModuleDestroy(): void {
@@ -92,7 +86,6 @@ export class FileIngestionConsumer implements OnModuleDestroy {
     await this.jobs.recoverExpired({ limit: 50 });
     await this.consumeOne(workerId, FILE_INGESTION_JOB_KIND, (claim) => this.runIngestion(claim));
     await this.consumeOne(workerId, FILE_PURGE_JOB_KIND, (claim) => this.runPurge(claim));
-    await this.consumeOne(workerId, KNOWLEDGE_BASE_INDEX_JOB_KIND, (claim) => this.runIndex(claim));
   }
 
   private async consumeOne(
@@ -165,33 +158,6 @@ export class FileIngestionConsumer implements OnModuleDestroy {
     // `deleting`: the purge stays retryable so the object is eventually removed.
     await this.ingestion.purge(claim.orgId, fileId);
     await this.jobs.reportSuccess(claim.orgId, claim.jobId, claim.leaseToken, { purged: true });
-  }
-
-  private async runIndex(claim: DurableJobClaim): Promise<void> {
-    const knowledgeBaseId = typeof claim.payload.knowledgeBaseId === "string" ? claim.payload.knowledgeBaseId : null;
-    if (!knowledgeBaseId) {
-      await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
-        code: "invalid_payload", message: "Index job payload has no knowledgeBaseId.", retryable: false,
-      });
-      return;
-    }
-
-    const outcome = await this.knowledgeBaseIndex.index(claim.orgId, knowledgeBaseId);
-    if (outcome.kind === "indexed" || outcome.kind === "obsolete") {
-      await this.jobs.reportSuccess(claim.orgId, claim.jobId, claim.leaseToken,
-        outcome.kind === "indexed"
-          ? { embeddedChunks: outcome.embeddedChunks, indexedChunkCount: outcome.totalChunks }
-          : { skipped: outcome.reason });
-      return;
-    }
-
-    // Same close-out obligation as ingestion: a Knowledge Base left in `indexing` after the
-    // queue gave up would claim to be working with nothing left to work on it.
-    const exhausted = outcome.retryable && claim.attempt >= INDEX_MAX_ATTEMPTS;
-    if (exhausted) await this.knowledgeBaseIndex.markExhausted(claim.orgId, knowledgeBaseId, outcome.code);
-    await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
-      code: outcome.code, message: outcome.code, retryable: outcome.retryable && !exhausted,
-    });
   }
 
   private maxAttempts(): number {

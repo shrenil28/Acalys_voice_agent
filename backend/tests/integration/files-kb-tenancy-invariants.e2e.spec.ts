@@ -3,7 +3,7 @@ import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import postgres from "postgres";
 import { createIntegrationApp, recreateTestDatabase } from "../helpers/integration-app.js";
 import { FileIngestionConsumer } from "../../src/modules/files/ingestion/file-ingestion.consumer.js";
-import { createKnowledgeBase, initiateUpload, json, signup, uploadFile } from "../helpers/files-kb-fixtures.js";
+import { initiateUpload, json, signup, uploadFile } from "../helpers/files-kb-fixtures.js";
 
 /**
  * Tenant isolation and database invariants, attacked directly.
@@ -21,7 +21,6 @@ describe.sequential("files + knowledge base tenancy and invariants", () => {
   let alice: { cookie: string; orgId: string };
   let mallory: { cookie: string; orgId: string };
   let aliceFile: any;
-  let aliceKb: any;
 
   const inject = (options: any) => app.getHttpAdapter().getInstance().inject(options);
   const drain = async (rounds = 5) => {
@@ -51,8 +50,6 @@ describe.sequential("files + knowledge base tenancy and invariants", () => {
 
     aliceFile = await uploadFile(app, alice.cookie, "alice-private.md", "Alice's confidential pricing policy.");
     await drain();
-    aliceKb = json<any>(await createKnowledgeBase(app, alice.cookie,
-      { name: "Alice KB", fileIds: [aliceFile.id] }));
   });
 
   afterAll(async () => {
@@ -63,17 +60,12 @@ describe.sequential("files + knowledge base tenancy and invariants", () => {
   it("gives a foreign resource and a nonexistent one the same answer", async () => {
     const foreignFile = await inject({ method: "GET", url: `/dashboard/v1/files/${aliceFile.id}`, headers: { cookie: mallory.cookie } });
     const missingFile = await inject({ method: "GET", url: "/dashboard/v1/files/file_01hzzzzzzzzzzzzzzzzzzzzzzz", headers: { cookie: mallory.cookie } });
-    const foreignKb = await inject({ method: "GET", url: `/dashboard/v1/knowledge-bases/${aliceKb.id}`, headers: { cookie: mallory.cookie } });
-    const missingKb = await inject({ method: "GET", url: "/dashboard/v1/knowledge-bases/kb_01hzzzzzzzzzzzzzzzzzzzzzzz", headers: { cookie: mallory.cookie } });
 
     // Identical status AND identical body. A different error code, message or shape would
     // let an attacker distinguish "exists but is not yours" from "does not exist".
     expect(foreignFile.statusCode).toBe(404);
     expect(missingFile.statusCode).toBe(404);
     expect(json<any>(foreignFile).error.code).toBe(json<any>(missingFile).error.code);
-    expect(foreignKb.statusCode).toBe(404);
-    expect(missingKb.statusCode).toBe(404);
-    expect(json<any>(foreignKb).error.code).toBe(json<any>(missingKb).error.code);
   });
 
   it("refuses every cross-organization mutation of a file", async () => {
@@ -90,37 +82,65 @@ describe.sequential("files + knowledge base tenancy and invariants", () => {
     expect(still.status).toBe("ready");
   });
 
-  it("will not admit another organization's file into a knowledge base", async () => {
-    const created = await createKnowledgeBase(app, mallory.cookie,
-      { name: "Mallory KB", fileIds: [aliceFile.id] });
-    expect(created.statusCode).toBe(422);
-    // The message must not confirm the id exists somewhere else.
-    expect(JSON.stringify(json<any>(created))).toContain("Unknown file");
+  /**
+   * Tenancy for a Knowledge Base is RETRIEVAL-side, not referential.
+   *
+   * A Knowledge Base is a list of file ids inside a Query Tool's JSON configuration, and no
+   * foreign key can constrain JSON. So the guarantee is not "a foreign id cannot be stored"
+   * -- it can be, by anyone who can edit that Tool -- it is "a foreign id retrieves
+   * nothing", because every retrieval query joins `files` on `org_id`. That is the property
+   * worth testing, and it holds without any validation step at all.
+   */
+  it("retrieves nothing for a foreign file id named in a knowledge base", async () => {
+    const query = await inject({
+      method: "POST", url: "/dashboard/v1/knowledge-base/query",
+      headers: { cookie: mallory.cookie },
+      payload: { fileIds: [aliceFile.id], query: "confidential pricing policy" },
+    });
+
+    expect(query.statusCode).toBe(200);
+    const body = json<any>(query);
+    // Alice's document is indexed and would match this query in her own organization.
+    expect(body.results).toEqual([]);
+    expect(body.scannedChunks).toBe(0);
+    // Reported as not_found -- the same reason a genuinely nonexistent id gets, so the
+    // response cannot be used to prove Alice's file is real.
+    expect(body.unavailableFiles).toEqual([{ id: aliceFile.id, reason: "not_found" }]);
+
+    const missing = json<any>(await inject({
+      method: "POST", url: "/dashboard/v1/knowledge-base/query",
+      headers: { cookie: mallory.cookie },
+      payload: { fileIds: ["file_01hzzzzzzzzzzzzzzzzzzzzzzz"], query: "confidential pricing policy" },
+    }));
+    expect(missing.unavailableFiles[0].reason).toBe(body.unavailableFiles[0].reason);
   });
 
-  it("rejects a cross-organization knowledge base membership at the database level", async () => {
-    const mallorysKb = json<any>(await createKnowledgeBase(app, mallory.cookie, { name: "Mallory Own KB" }));
-    const result = await rejection(() => sql`
-      INSERT INTO knowledge_base_files (org_id, knowledge_base_id, file_id)
-      VALUES (${mallory.orgId}, ${mallorysKb.id}, ${aliceFile.id})`);
-
-    // 23503: foreign key violation. The composite (org_id, file_id) reference makes the row
-    // impossible, so this holds even for a caller that never touches the service layer.
-    expect(result?.code).toBe("23503");
-    expect(result?.constraint).toBe("knowledge_base_files_org_file_fkey");
+  it("retrieves the same file for the organization that owns it", async () => {
+    // The control for the test above: without this, an empty result would prove nothing,
+    // because it could just mean retrieval is broken for everyone.
+    const query = json<any>(await inject({
+      method: "POST", url: "/dashboard/v1/knowledge-base/query",
+      headers: { cookie: alice.cookie },
+      payload: { fileIds: [aliceFile.id], query: "confidential pricing policy" },
+    }));
+    expect(query.results.length).toBeGreaterThan(0);
+    expect(query.results[0].fileId).toBe(aliceFile.id);
+    expect(query.unavailableFiles).toEqual([]);
   });
 
-  it("rejects a cross-organization query tool reference at the database level", async () => {
-    const [tool] = await sql`
-      INSERT INTO tools (id, org_id, name, api_type, configuration)
-      VALUES (${`tool_mal${Date.now()}`}, ${mallory.orgId}, 'Mallory Query', 'query', '{}'::jsonb)
-      RETURNING id`;
-    const result = await rejection(() => sql`
-      INSERT INTO query_tool_knowledge_bases (org_id, tool_id, knowledge_base_id)
-      VALUES (${mallory.orgId}, ${tool!.id}, ${aliceKb.id})`);
-
-    expect(result?.code).toBe("23503");
-    expect(result?.constraint).toBe("query_tool_knowledge_bases_org_kb_fkey");
+  it("never returns an embedding vector, only the chunk a human can read", async () => {
+    const query = json<any>(await inject({
+      method: "POST", url: "/dashboard/v1/knowledge-base/query",
+      headers: { cookie: alice.cookie },
+      payload: { fileIds: [aliceFile.id], query: "pricing" },
+    }));
+    const serialized = JSON.stringify(query);
+    expect(serialized).not.toContain("embedding");
+    expect(serialized).not.toContain("modelKey");
+    for (const hit of query.results) {
+      expect(Object.keys(hit).sort()).toEqual(
+        ["chunkIndex", "content", "fileId", "fileName", "pageEnd", "pageStart", "score"]);
+    }
   });
 
   it("refuses to mark a file ready without the evidence that ingestion produced it", async () => {
@@ -189,11 +209,13 @@ describe.sequential("files + knowledge base tenancy and invariants", () => {
     const { permissionsForRole } = await import("../../src/common/security/permissions.js");
     expect(permissionsForRole("viewer")).toContain("file:read");
     expect(permissionsForRole("viewer")).not.toContain("file:write");
-    expect(permissionsForRole("viewer")).toContain("knowledge_base:read");
-    expect(permissionsForRole("viewer")).not.toContain("knowledge_base:write");
+    // There is no knowledge_base scope: a Knowledge Base is a set of Files inside a Query
+    // Tool, so reading one is file:read and editing one is tool:write.
+    expect(permissionsForRole("viewer")).not.toContain("knowledge_base:read");
+    expect(permissionsForRole("viewer")).toContain("tool:read");
+    expect(permissionsForRole("viewer")).not.toContain("tool:write");
     // The billing role has no business touching documents at all.
     expect(permissionsForRole("billing")).not.toContain("file:read");
-    expect(permissionsForRole("billing")).not.toContain("knowledge_base:read");
   });
 
   it("allowlists the list filters instead of interpolating them", async () => {

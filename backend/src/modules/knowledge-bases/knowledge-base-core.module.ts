@@ -3,13 +3,15 @@ import { env } from "../../config/env.js";
 import { DeterministicEmbeddingProvider } from "./embeddings/deterministic-embedding-provider.js";
 import { EmbeddingProvider } from "./embeddings/embedding-provider.js";
 import { OpenAiEmbeddingProvider } from "./embeddings/openai-embedding-provider.js";
-import { KnowledgeBaseIndexService } from "./knowledge-base-index.service.js";
 import { KnowledgeBaseRetrievalService } from "./knowledge-base-retrieval.service.js";
-import { KnowledgeBaseService } from "./knowledge-base.service.js";
-import { QueryToolKnowledgeBaseService } from "./query-tool-knowledge-base.service.js";
 
 /**
  * Knowledge Base domain services, with no HTTP surface.
+ *
+ * There is no Knowledge Base *resource* service here, because there is no Knowledge Base
+ * resource: a Knowledge Base is a named set of file ids inside a Query Tool's
+ * configuration, matching the Tools editor and Vapi's Knowledge Base V2 shape. What this
+ * module owns is the embedding provider binding and retrieval over a file set.
  *
  * Split from the controller module deliberately. The ingestion worker needs the indexing
  * service and therefore this module, but it serves no requests -- and importing the
@@ -42,17 +44,8 @@ import { QueryToolKnowledgeBaseService } from "./query-tool-knowledge-base.servi
         return new DeterministicEmbeddingProvider(config.EMBEDDING_MODEL, config.EMBEDDING_DIMENSIONS);
       },
     },
-    KnowledgeBaseService,
-    KnowledgeBaseIndexService,
     KnowledgeBaseRetrievalService,
-    QueryToolKnowledgeBaseService,
   ],
-  exports: [
-    EmbeddingProvider,
-    KnowledgeBaseService,
-    KnowledgeBaseIndexService,
-    KnowledgeBaseRetrievalService,
-    QueryToolKnowledgeBaseService,
-  ],
+  exports: [EmbeddingProvider, KnowledgeBaseRetrievalService],
 })
 export class KnowledgeBaseCoreModule {}

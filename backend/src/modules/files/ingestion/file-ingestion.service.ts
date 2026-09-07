@@ -1,12 +1,13 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { and, eq, gte, sql } from "drizzle-orm";
 import { Database } from "../../../common/db/database.js";
-import { fileChunks, files, knowledgeBaseFiles, knowledgeBases } from "../../../common/db/schema.js";
+import { fileChunkEmbeddings, fileChunks, files } from "../../../common/db/schema.js";
 import { emitPlatformEvent } from "../../../common/events/outbox-emitter.js";
 import { sanitizeDiagnosticMessage } from "../../../common/security/diagnostics.js";
 import { env } from "../../../config/env.js";
 import { detectFormat, unsupportedFormatMessage } from "../file-content.js";
 import { ObjectNotFoundError, ObjectStorage, sha256Buffer } from "../storage/object-storage.js";
+import { EmbeddingError, EmbeddingProvider, encodeEmbedding } from "../../knowledge-bases/embeddings/embedding-provider.js";
 import { chunkDocument, normalizeChunkConfig, type ChunkConfig } from "./chunker.js";
 import { DocumentParseError, type ParsedDocument } from "./parsers/document-parser.js";
 import { parserForFormat } from "./parsers/parser-registry.js";
@@ -42,7 +43,11 @@ export type IngestionOutcome =
 export class FileIngestionService {
   private readonly logger = new Logger(FileIngestionService.name);
 
-  constructor(private readonly database: Database, private readonly storage: ObjectStorage) {}
+  constructor(
+    private readonly database: Database,
+    private readonly storage: ObjectStorage,
+    private readonly embeddings: EmbeddingProvider,
+  ) {}
 
   async ingest(orgId: string, fileId: string): Promise<IngestionOutcome> {
     const claimed = await this.claim(orgId, fileId);
@@ -109,7 +114,30 @@ export class FileIngestionService {
       return this.fail(orgId, fileId, "no_extractable_text", "No text could be extracted from this file.", false);
     }
 
-    await this.persist(orgId, fileId, processingVersion, document, chunked.chunks, chunkConfig, chunked.truncated);
+    /**
+     * Embedding is part of ingestion, not a separate index step.
+     *
+     * A Knowledge Base is a set of Files declared inside a Query Tool -- there is no
+     * Knowledge Base row to carry an index status, so "is this searchable?" has to be
+     * answerable from the File alone. Folding embedding in makes `ready` mean parsed,
+     * chunked AND embedded, and the whole pipeline stays one job with one attempt budget
+     * and one retry story.
+     *
+     * The cost is honest: a provider outage fails a file whose text extracted perfectly.
+     * The attempt budget absorbs a transient one, and an exhausted file lands in `failed`
+     * with the provider's classified code, which the dashboard offers to retry.
+     */
+    let vectors: readonly Float32Array[];
+    try {
+      vectors = await this.embedChunks(chunked.chunks.map((chunk) => chunk.content));
+    } catch (error) {
+      if (error instanceof EmbeddingError) {
+        return this.fail(orgId, fileId, error.code, error.message, error.retryable);
+      }
+      return this.fail(orgId, fileId, "embedding_failed", "Chunks could not be embedded.", true);
+    }
+
+    await this.persist(orgId, fileId, processingVersion, document, chunked.chunks, vectors, chunkConfig, chunked.truncated);
 
     this.logger.log({
       event: "file_ingested",
@@ -122,6 +150,7 @@ export class FileIngestionService {
       chunkCount: chunked.chunks.length,
       textCharCount: document.text.length,
       bytesProcessed: body.byteLength,
+      embeddingModel: this.embeddings.modelKey,
       durationMs: Date.now() - startedAt,
     });
 
@@ -179,6 +208,7 @@ export class FileIngestionService {
     processingVersion: number,
     document: ParsedDocument,
     chunks: ReturnType<typeof chunkDocument>["chunks"],
+    vectors: readonly Float32Array[],
     chunkConfig: ChunkConfig,
     truncated: boolean,
   ): Promise<void> {
@@ -204,6 +234,21 @@ export class FileIngestionService {
           endOffset: chunk.endOffset,
           pageStart: chunk.pageStart,
           pageEnd: chunk.pageEnd,
+        }))).onConflictDoNothing();
+      }
+
+      // Embeddings, in the same transaction as the chunks they belong to. Keyed by
+      // (file, version, ordinal, model), so a second file set over the same document and
+      // model reuses them and a re-run writes the same rows rather than duplicates.
+      for (let start = 0; start < chunks.length; start += 500) {
+        await tx.insert(fileChunkEmbeddings).values(chunks.slice(start, start + 500).map((chunk, offset) => ({
+          orgId, fileId, processingVersion,
+          chunkIndex: chunk.index,
+          modelKey: this.embeddings.modelKey,
+          provider: this.embeddings.provider,
+          model: this.embeddings.model,
+          dimensions: this.embeddings.dimensions,
+          embedding: encodeEmbedding(vectors[start + offset]!),
         }))).onConflictDoNothing();
       }
 
@@ -237,31 +282,11 @@ export class FileIngestionService {
         updatedAt: sql`clock_timestamp()`,
       }).where(and(eq(files.orgId, orgId), eq(files.id, fileId)));
 
-      await this.markContainingKnowledgeBasesStale(tx, orgId, fileId);
-
       await emitPlatformEvent(tx, {
         orgId, type: "file.ready", aggregateId: fileId,
         payload: { id: fileId, chunkCount: chunks.length, processingVersion },
       });
     });
-  }
-
-  /**
-   * A Knowledge Base holding this File no longer reflects its content once the File has
-   * been re-chunked, so its index is stale until re-indexed. Reported, never silently
-   * ignored: querying a Knowledge Base that thinks it is `ready` against chunks that no
-   * longer exist would return nothing and look like a retrieval bug.
-   */
-  private async markContainingKnowledgeBasesStale(tx: Transaction, orgId: string, fileId: string): Promise<void> {
-    await tx.execute(sql`
-      UPDATE knowledge_bases kb
-         SET index_status = CASE WHEN kb.index_status = 'indexing' THEN 'indexing' ELSE 'stale' END,
-             updated_at = clock_timestamp()
-       WHERE kb.org_id = ${orgId}
-         AND kb.deleted_at IS NULL
-         AND EXISTS (SELECT 1 FROM knowledge_base_files kbf
-                      WHERE kbf.org_id = ${orgId} AND kbf.knowledge_base_id = kb.id AND kbf.file_id = ${fileId})
-    `);
   }
 
   private async fail(
@@ -292,6 +317,23 @@ export class FileIngestionService {
       orgId, fileId, errorCode: code, retryable,
     });
     return { kind: "failed", code, retryable };
+  }
+
+  /**
+   * Embeds every chunk, in provider-sized batches.
+   *
+   * Batched because a provider rejects an oversized request outright. A failure discards
+   * this attempt's vectors but nothing already committed: the chunks and embeddings are
+   * written together at the end, so a retry recomputes rather than half-writing.
+   */
+  private async embedChunks(contents: readonly string[]): Promise<readonly Float32Array[]> {
+    const batchSize = Math.max(1, Math.min(this.embeddings.maxBatch, env().EMBEDDING_MAX_BATCH));
+    const vectors: Float32Array[] = [];
+    for (let start = 0; start < contents.length; start += batchSize) {
+      const result = await this.embeddings.embed(contents.slice(start, start + batchSize));
+      vectors.push(...result.vectors);
+    }
+    return vectors;
   }
 
   /**

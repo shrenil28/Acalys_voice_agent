@@ -9,6 +9,10 @@ import { sessionCookie } from "./integration-app.js";
 /**
  * Shared fixtures for the Files + Knowledge Base suites.
  *
+ * There is no `createKnowledgeBase` helper because there is no Knowledge Base resource: a
+ * Knowledge Base is a set of file ids a Query Tool holds, so a test builds one by uploading
+ * files and passing their ids.
+ *
  * The upload helper deliberately drives the REAL two-step flow -- initiate, then PUT the
  * bytes -- rather than inserting rows. A helper that wrote `status = 'ready'` directly would
  * make every test that depends on a ready File prove nothing about the lifecycle that
@@ -88,20 +92,6 @@ export async function uploadFile(
   const uploaded = await putContent(app, cookie, reserved.id, body);
   expect(uploaded.statusCode).toBe(200);
   return json<any>(uploaded);
-}
-
-export async function createKnowledgeBase(
-  app: NestFastifyApplication,
-  cookie: string,
-  payload: Record<string, unknown>,
-  idempotencyKey = `kb_${Math.random().toString(36).slice(2)}`,
-) {
-  return app.getHttpAdapter().getInstance().inject({
-    method: "POST",
-    url: "/dashboard/v1/knowledge-bases",
-    headers: { cookie, "idempotency-key": idempotencyKey },
-    payload,
-  });
 }
 
 /**

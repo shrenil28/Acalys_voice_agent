@@ -6,8 +6,6 @@ import {
   fileChunks,
   files,
   idempotencyKeys,
-  knowledgeBaseFiles,
-  knowledgeBases,
 } from "../../common/db/schema.js";
 import { isPostgresConstraint } from "../../common/db/postgres-error.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
@@ -376,18 +374,17 @@ export class FileService {
     await this.database.db.transaction(async (tx) => {
       const row = await this.lockLive(tx, orgId, id);
 
-      const memberships = await tx.select({ knowledgeBaseId: knowledgeBaseFiles.knowledgeBaseId })
-        .from(knowledgeBaseFiles)
-        .where(and(eq(knowledgeBaseFiles.orgId, orgId), eq(knowledgeBaseFiles.fileId, id)));
-
-      await tx.delete(knowledgeBaseFiles)
-        .where(and(eq(knowledgeBaseFiles.orgId, orgId), eq(knowledgeBaseFiles.fileId, id)));
+      /**
+       * Nothing needs to be detached from a Knowledge Base.
+       *
+       * A Knowledge Base is a set of file ids inside a Query Tool's configuration, not a
+       * row that can hold a dangling reference. Deleting the chunks is what makes this file
+       * stop being retrievable: every retrieval joins `files` on the current processing
+       * version and `status = 'ready'`, so a Query Tool still naming this id simply
+       * contributes nothing rather than surfacing deleted content.
+       */
       // Embeddings cascade from the chunks they belong to.
       await tx.delete(fileChunks).where(and(eq(fileChunks.orgId, orgId), eq(fileChunks.fileId, id)));
-
-      for (const membership of memberships) {
-        await this.markKnowledgeBaseStale(tx, orgId, membership.knowledgeBaseId);
-      }
 
       await tx.update(files).set({
         status: "deleting",
@@ -398,7 +395,7 @@ export class FileService {
         updatedAt: sql`clock_timestamp()`,
       }).where(and(eq(files.orgId, orgId), eq(files.id, id)));
 
-      await this.audit(tx, context, orgId, id, "file.deleted", { knowledgeBases: memberships.length });
+      await this.audit(tx, context, orgId, id, "file.deleted", {});
       await emitPlatformEvent(tx, { orgId, type: "file.deleted", aggregateId: id, payload: { id } });
 
       const jobId = newId("durableJob");
@@ -407,21 +404,6 @@ export class FileService {
         VALUES (${jobId}, ${orgId}, ${FILE_PURGE_JOB_KIND}, ${JSON.stringify({ fileId: id })}::jsonb, 10)
       `);
     });
-  }
-
-  /**
-   * A Knowledge Base whose membership or member content changed is no longer fully
-   * indexed. Saying so is a fact about the index, so it does not advance `revision`, which
-   * is the concurrency token for customer-initiated edits: bumping it here would make an
-   * unrelated background change invalidate a client's in-flight update.
-   */
-  private async markKnowledgeBaseStale(tx: Transaction, orgId: string, knowledgeBaseId: string): Promise<void> {
-    await tx.update(knowledgeBases).set({
-      indexStatus: sql`CASE WHEN ${knowledgeBases.indexStatus} = 'indexing' THEN 'indexing' ELSE 'stale' END`,
-      fileCount: sql`(SELECT count(*)::int FROM knowledge_base_files
-                      WHERE org_id = ${orgId} AND knowledge_base_id = ${knowledgeBaseId})`,
-      updatedAt: sql`clock_timestamp()`,
-    }).where(and(eq(knowledgeBases.orgId, orgId), eq(knowledgeBases.id, knowledgeBaseId)));
   }
 
   /** Removes an `awaiting_upload` row whose content was refused before anything was stored. */

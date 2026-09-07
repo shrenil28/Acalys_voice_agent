@@ -58,6 +58,25 @@ const CMAP_URL = `${join(PDFJS_ROOT, "cmaps")}/`;
  */
 const PARSE_DEADLINE_MS = 120_000;
 
+/**
+ * PDF.js operator codes, looked up by name from its own `OPS` table rather than hard-coded.
+ * The numbers are an internal detail that can be renumbered between releases; the names are
+ * the stable contract.
+ */
+let operatorCodes: { image: ReadonlySet<number>; text: ReadonlySet<number> } | null = null;
+function resolveOperatorCodes(pdfjs: PdfJsModule): void {
+  const ops = (pdfjs as unknown as { OPS: Record<string, number> }).OPS ?? {};
+  const pick = (names: readonly string[]) =>
+    new Set(names.map((name) => ops[name]).filter((code): code is number => typeof code === "number"));
+  operatorCodes = {
+    image: pick(["paintImageXObject", "paintInlineImageXObject", "paintImageMaskXObject",
+      "paintImageXObjectRepeat", "paintJpegXObject"]),
+    text: pick(["showText", "showSpacedText", "nextLineShowText", "nextLineSetSpacingShowText"]),
+  };
+}
+const IMAGE_PAINT_OPERATORS = { has: (code: number) => operatorCodes?.image.has(code) ?? false };
+const TEXT_SHOWING_OPERATORS = { has: (code: number) => operatorCodes?.text.has(code) ?? false };
+
 type PdfJsModule = typeof import("pdfjs-dist/legacy/build/pdf.mjs");
 
 /**
@@ -76,6 +95,7 @@ export class PdfDocumentParser implements DocumentParser {
 
   async parse(body: Buffer, limits: ParserLimits): Promise<ParsedDocument> {
     const pdfjs = await loadPdfjs();
+    if (!operatorCodes) resolveOperatorCodes(pdfjs);
     const task = pdfjs.getDocument({
       // A copy, because PDF.js transfers ownership of the buffer it is given and would
       // otherwise detach the caller's Buffer mid-pipeline.
@@ -152,10 +172,16 @@ export class PdfDocumentParser implements DocumentParser {
 
       const text = segments.join("");
       if (text.length === 0) {
-        throw new DocumentParseError(
-          "pdf_no_extractable_text",
-          "This PDF has no extractable text layer. It is most likely a scan; OCR is not supported.",
-        );
+        /**
+         * Say WHICH kind of unreadable this is, rather than guessing.
+         *
+         * "Most likely a scan" was a hedge, and a customer who uploaded a real document
+         * deserves better than a maybe. A scanned PDF is definitively identifiable -- its
+         * pages draw an image and the file declares no fonts -- so the diagnostic below
+         * determines it and says so, and only falls back to the vaguer message when the
+         * page genuinely is neither.
+         */
+        throw await this.classifyEmptyExtraction(document, readablePages);
       }
 
       return { parserId: this.id, text, pages: boundaries, notices };
@@ -164,6 +190,50 @@ export class PdfDocumentParser implements DocumentParser {
       // document stays resident for the life of the worker process.
       await task.destroy().catch(() => {});
     }
+  }
+
+  /**
+   * Works out why a PDF produced no text, by looking at what its pages actually draw.
+   *
+   * Only runs when extraction already came back empty, and only over the first few pages,
+   * so the operator lists it builds are bounded work on a file that has otherwise failed.
+   */
+  private async classifyEmptyExtraction(
+    document: PdfDocumentProxyLike,
+    readablePages: number,
+  ): Promise<DocumentParseError> {
+    let imageOnlyPages = 0;
+    let inspected = 0;
+    const sampleSize = Math.min(readablePages, 3);
+
+    for (let pageNumber = 1; pageNumber <= sampleSize; pageNumber += 1) {
+      try {
+        const page = await document.getPage(pageNumber);
+        const operators = await page.getOperatorList?.();
+        if (!operators) break;
+        inspected += 1;
+        // A page whose entire operator list paints images and nothing else has no text to
+        // find -- there is no text-showing operator for an extractor to read.
+        const paintsImage = operators.fnArray.some((op) => IMAGE_PAINT_OPERATORS.has(op));
+        const showsText = operators.fnArray.some((op) => TEXT_SHOWING_OPERATORS.has(op));
+        if (paintsImage && !showsText) imageOnlyPages += 1;
+        page.cleanup?.();
+      } catch {
+        break;
+      }
+    }
+
+    if (inspected > 0 && imageOnlyPages === inspected) {
+      return new DocumentParseError(
+        "pdf_scanned_no_text_layer",
+        `This PDF is a scanned document: its ${readablePages} page(s) contain images rather than text. `
+        + "Acalys does not run OCR, so there is nothing to index. Upload a text-based PDF, or run OCR on this one first.",
+      );
+    }
+    return new DocumentParseError(
+      "pdf_no_extractable_text",
+      "This PDF has no extractable text layer, so there is nothing to index.",
+    );
   }
 
   /**
@@ -209,6 +279,8 @@ export class PdfDocumentParser implements DocumentParser {
 type PdfTextItemLike = { readonly str: string; readonly hasEOL: boolean };
 type PdfPageProxyLike = {
   getTextContent(): Promise<{ readonly items: ReadonlyArray<PdfTextItemLike | object> }>;
+  /** Present on a real page proxy; optional here so the empty-extraction probe can skip it. */
+  getOperatorList?: () => Promise<{ readonly fnArray: ReadonlyArray<number> }>;
   cleanup?: () => void;
 };
 type PdfDocumentProxyLike = { readonly numPages: number; getPage(n: number): Promise<PdfPageProxyLike> };
