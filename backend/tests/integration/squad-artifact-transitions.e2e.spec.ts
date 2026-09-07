@@ -19,6 +19,7 @@ import type { RuntimeExecutionAuthority } from "../../src/modules/runtime/runtim
 import { ContextSnapshotService } from "../../src/modules/runtime/context-history/context-snapshot.service.js";
 import { RecordingRestatementService } from "../../src/modules/runtime/recording/recording-restatement.service.js";
 import { CanonicalActiveMemberService } from "../../src/modules/runtime/effective-member/canonical-active-member.service.js";
+import { DynamicUniverseFreezeService } from "../../src/modules/runtime/arrivals/dynamic-universe-freeze.service.js";
 import { ArrivalFreezeService } from "../../src/modules/runtime/arrivals/arrival-freeze.service.js";
 import { LogCaptureService } from "../../src/modules/runtime/logging/log-capture.service.js";
 import { deriveEffectiveLoggingPlan } from "../../src/modules/runtime/logging/log-plan.js";
@@ -267,6 +268,20 @@ describe.sequential("Squad artifact-plan transitions", () => {
       // Arrival truth, frozen before each transfer. Wired here so the structural boundary can
       // reference the EXACT arrival that authorized it.
       {
+        findFrozen: (lookup) => arrivals.findFrozen(lookup).then((arrival) => {
+          if (!arrival) return null;
+          const inputs = arrival.frozenInputs as {
+            resolvedMemberName?: string; resolvedSquadNodeKey?: string | null;
+            squadOverrides?: Record<string, unknown>; assistantOverrides?: Record<string, unknown>;
+          };
+          return {
+            id: arrival.id,
+            resolvedMemberName: inputs.resolvedMemberName ?? null,
+            resolvedSquadNodeKey: inputs.resolvedSquadNodeKey ?? null,
+            squadOverrides: inputs.squadOverrides ?? {},
+            assistantOverrides: inputs.assistantOverrides ?? {},
+          };
+        }),
         freeze: (input) => arrivals.freeze(input.authority, {
           orgId: input.orgId, callId: input.callId,
           sourceHandoffGeneration: input.sourceHandoffGeneration,
@@ -362,7 +377,7 @@ describe.sequential("Squad artifact-plan transitions", () => {
    */
   async function runTwoMember(squadId: string, label: string, options: {
     replies?: Array<() => { text: string; toolCalls: Array<{ callId: string; name: string; arguments: string }> }>;
-    beforeTransfer?: () => Promise<void>;
+    beforeTransfer?: (ctx: { orgId: string; callId: string; authority: RuntimeExecutionAuthority }) => Promise<void>;
     /**
      * Runs inside the structural-prepare window, i.e. AFTER the boundary is written and BEFORE
      * applyTransfer. The existing context-history seam already sits exactly there, so a race
@@ -378,6 +393,8 @@ describe.sequential("Squad artifact-plan transitions", () => {
       sessionId: string; callId: string;
       authority: RuntimeExecutionAuthority; recording: RecordingCoordinatorService;
     }) => Promise<void>;
+    /** A routing server, so a dynamic destination can be observed rather than only refused. */
+    routingServer?: { resolve: (input: unknown) => Promise<unknown> };
     /** Makes the arrival freeze fail, to prove a transfer cannot proceed without one. */
     failArrivalFreeze?: boolean;
     /** A tiny lease, so an expired-lease recovery becomes reachable without waiting. */
@@ -419,7 +436,7 @@ describe.sequential("Squad artifact-plan transitions", () => {
     const graph = await squadResolver.resolveAdmittedSquad(orgId, claim.admission.squad!);
     // Anything the test wants to change AFTER admission happens here: the frozen snapshot is
     // already captured, so a later edit must not reach this Call.
-    if (options.beforeTransfer) await options.beforeTransfer();
+    if (options.beforeTransfer) await options.beforeTransfer({ orgId, callId: call.id, authority });
     const harness = sessionHarness({
       replies: options.replies ?? [
         () => ({ text: "Transferring.", toolCalls: [{ callId: "p1", name: "to_two", arguments: "{}" }] }),
@@ -439,7 +456,16 @@ describe.sequential("Squad artifact-plan transitions", () => {
     );
     const session = new RuntimeSession(
       claim.admission, harness.adapters, undefined,
-      new RuntimeGraphDirectory(graph, orgId, squadResolver), undefined,
+      new RuntimeGraphDirectory(
+        graph, orgId, squadResolver,
+        options.routingServer as never,
+        { callId: call.id, messages: () => [] },
+        // Task 4's seam: a routed Squad joins the Call's universe once, under live authority,
+        // before it can be entered. Without it a dynamic destination resolves to nothing.
+        (routedSquadId) => app.get(DynamicUniverseFreezeService).admitRoutedSquad(authority, {
+          orgId, callId: call.id, squadId: routedSquadId, source: "web",
+        }).then(() => undefined),
+      ), undefined,
       sink, artifactLogger2, claim.attempt,
       options.duringPrepare
         ? {
@@ -474,6 +500,20 @@ describe.sequential("Squad artifact-plan transitions", () => {
       // Arrival truth, frozen before each transfer. Wired here so the structural boundary can
       // reference the EXACT arrival that authorized it.
       {
+        findFrozen: (lookup) => arrivals.findFrozen(lookup).then((arrival) => {
+          if (!arrival) return null;
+          const inputs = arrival.frozenInputs as {
+            resolvedMemberName?: string; resolvedSquadNodeKey?: string | null;
+            squadOverrides?: Record<string, unknown>; assistantOverrides?: Record<string, unknown>;
+          };
+          return {
+            id: arrival.id,
+            resolvedMemberName: inputs.resolvedMemberName ?? null,
+            resolvedSquadNodeKey: inputs.resolvedSquadNodeKey ?? null,
+            squadOverrides: inputs.squadOverrides ?? {},
+            assistantOverrides: inputs.assistantOverrides ?? {},
+          };
+        }),
         freeze: (input) => {
           if (options.failArrivalFreeze) throw new Error("arrival storage unavailable");
           return arrivals.freeze(input.authority, {
@@ -905,5 +945,75 @@ describe.sequential("Squad artifact-plan transitions", () => {
       .where(eq(callRuntimeArrivals.callId, callId));
     expect(arrivals).toHaveLength(1);
     expect(boundaries[0]!.arrivalId).toBe(arrivals[0]!.id);
+  });
+
+  it("replays a frozen dynamic arrival instead of asking the routing server again", async () => {
+    /**
+     * The property: an external routing server is consulted at most once per logical handoff.
+     *
+     * A frozen arrival is the Call's committed answer. Asking again -- even though the freeze
+     * would refuse to overwrite -- lets a different answer exist at all, gives an external system
+     * a second chance to influence a transfer already decided, and is a real side effect on
+     * someone else's infrastructure.
+     *
+     * The arrival is frozen BEFORE the session runs, because that is the only shape that
+     * discriminates. An ordinary Call asks the server exactly once whether or not replay works,
+     * so a test that merely counts one call passes either way -- the first version of this test
+     * did, and a mutation disabling replay left it green.
+     */
+    const { squadId, twoId } = await twoMemberSquad("replay-dynamic", { first: true, second: true });
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/squads", headers: { cookie },
+      payload: {
+        name: `Replay Dyn ${Math.random().toString(36).slice(2, 7)}`,
+        entryMemberName: "one",
+        members: [
+          {
+            assistantId: twoId, memberName: "one",
+            handoffTools: [{
+              name: "to_dynamic",
+              destinations: [{ kind: "dynamic", server: { url: "https://routing.test.invalid/decide" } }],
+            }],
+          },
+        ],
+      },
+    });
+    expect(created.statusCode).toBe(201);
+
+    let asked = 0;
+    const routingServer = {
+      resolve: async () => { asked += 1; return { outcome: "squad" as const, squadId, entryMemberName: "two" }; },
+    };
+
+    const { callId } = await runTwoMember(json<any>(created).id, "replay-dyn", {
+      routingServer,
+      replies: [
+        () => ({ text: "Routing.", toolCalls: [{ callId: "dyn-1", name: "to_dynamic", arguments: "{}" }] }),
+        () => ({ text: "Done.", toolCalls: [] }),
+      ],
+      // The Call already owns an answer for this exact invocation, as it would after a retry.
+      beforeTransfer: async (ctx) => {
+        await app.get(DynamicUniverseFreezeService).admitRoutedSquad(ctx.authority, {
+          orgId: ctx.orgId, callId: ctx.callId, squadId, source: "web",
+        });
+        await arrivals.freeze(ctx.authority, {
+          orgId: ctx.orgId, callId: ctx.callId,
+          sourceHandoffGeneration: 0, toolCallId: "dyn-1",
+          origin: "dynamic", destinationKind: "squad", sourceMemberName: "one",
+          frozenInputs: {
+            resolvedMemberName: "two", resolvedSquadNodeKey: squadId,
+            squadOverrides: {}, assistantOverrides: {},
+          },
+        });
+      },
+    });
+
+    // Never consulted: the Call replayed what it had already committed to.
+    expect(asked, "the routing server was asked about a transfer the Call had already decided").toBe(0);
+    // And the transfer still happened, to the member the frozen arrival names.
+    const boundaries = await boundariesOf(callId);
+    expect(boundaries).toHaveLength(1);
+    expect(boundaries[0]!.state).toBe("completed");
+    expect(boundaries[0]!.toMemberName).toBe("two");
   });
 });

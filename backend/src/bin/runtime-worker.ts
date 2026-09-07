@@ -283,6 +283,20 @@ async function execute(ctx: JobContext): Promise<void> {
      * worker that has lost the Call cannot append to its configuration history.
      */
     {
+        findFrozen: (lookup) => application.get(ArrivalFreezeService).findFrozen(lookup).then((arrival) => {
+          if (!arrival) return null;
+          const inputs = arrival.frozenInputs as {
+            resolvedMemberName?: string; resolvedSquadNodeKey?: string | null;
+            squadOverrides?: Record<string, unknown>; assistantOverrides?: Record<string, unknown>;
+          };
+          return {
+            id: arrival.id,
+            resolvedMemberName: inputs.resolvedMemberName ?? null,
+            resolvedSquadNodeKey: inputs.resolvedSquadNodeKey ?? null,
+            squadOverrides: inputs.squadOverrides ?? {},
+            assistantOverrides: inputs.assistantOverrides ?? {},
+          };
+        }),
       freeze: (input) => application.get(ArrivalFreezeService).freeze(input.authority, {
         orgId: input.orgId,
         callId: input.callId,

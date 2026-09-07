@@ -985,7 +985,40 @@ export class RuntimeSession {
     }
     if (controller.signal.aborted || this.state !== "running") return "aborted";
 
-    const resolved = await this.squad.resolveTarget(outcome.target);
+    /**
+     * A handoff the Call has already frozen an arrival for is REPLAYED, not re-resolved.
+     *
+     * Only dynamic destinations need this. Everything else resolves from frozen state anyway, so
+     * re-resolving costs nothing and returns the same answer. A routing server is different: it
+     * is external, it may answer differently the second time, and asking it again about a
+     * transfer the Call has already committed to lets that new answer matter. It must not.
+     *
+     * Replay rewrites the target into the frozen node it resolved to, so the transfer takes the
+     * ordinary Squad path -- same nesting accounting, same override layering -- with the routing
+     * server never contacted.
+     */
+    let target = outcome.target;
+    let replayedArrivalId: string | null = null;
+    if (target.kind === "dynamic" && this.arrivals && this.executionAuthority) {
+      const frozen = await this.arrivals.findFrozen({
+        orgId: this.admission.orgId,
+        callId: this.admission.callId,
+        sourceHandoffGeneration: this.handoffState.handoffsSoFar,
+        toolCallId: invocation.toolCallId,
+      }).catch(() => null);
+      if (frozen?.resolvedSquadNodeKey && frozen.resolvedMemberName) {
+        replayedArrivalId = frozen.id;
+        target = {
+          kind: "squad",
+          squadId: frozen.resolvedSquadNodeKey,
+          entryMemberName: frozen.resolvedMemberName,
+          squadOverrides: frozen.squadOverrides,
+          assistantOverrides: frozen.assistantOverrides,
+        };
+      }
+    }
+
+    const resolved = await this.squad.resolveTarget(target);
     if (!resolved) {
       await this.logEvent("handoff.failed", `${handoffKey}:failed`, {
         outcome: "failed",
@@ -1009,8 +1042,15 @@ export class RuntimeSession {
      * truth. So a freeze that cannot commit CANCELS the transfer; it does not proceed without
      * it. Ownership failure is fatal and rethrown, exactly as it is for structural persistence.
      */
-    let arrivalId: string | null = null;
-    if (this.arrivals && this.executionAuthority) {
+    /**
+     * A replayed arrival is used WHOLESALE -- its id included -- rather than frozen again.
+     *
+     * Re-deriving the inputs would recompute a fingerprint from today's code, and any difference
+     * from what was frozen earlier reads as a conflicting claim on the same operation. The Call
+     * already owns this fact; the correct action is to adopt it, not to restate it.
+     */
+    let arrivalId: string | null = replayedArrivalId;
+    if (!arrivalId && this.arrivals && this.executionAuthority) {
       try {
         const arrival = await this.arrivals.freeze({
           authority: this.executionAuthority,

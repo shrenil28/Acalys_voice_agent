@@ -61,6 +61,37 @@ export type FreezeArrivalInput = {
 export class ArrivalFreezeService {
   constructor(private readonly database: Database) {}
 
+  /**
+   * Read an arrival back by its logical identity, without authority and without writing.
+   *
+   * Deliberately unfenced: this only reads a fact the Call already owns, and refusing it for a
+   * stale execution would push the caller toward re-asking a routing server -- the exact outcome
+   * the frozen arrival exists to prevent. Nothing it returns can mutate anything.
+   */
+  async findFrozen(input: {
+    orgId: string;
+    callId: string;
+    sourceHandoffGeneration: number;
+    toolCallId: string;
+  }): Promise<FrozenRuntimeArrival | null> {
+    const operationId = deriveArrivalOperationId(input);
+    const [existing] = await this.database.db.select().from(callRuntimeArrivals).where(and(
+      eq(callRuntimeArrivals.orgId, input.orgId),
+      eq(callRuntimeArrivals.callId, input.callId),
+      eq(callRuntimeArrivals.operationId, operationId),
+    )).limit(1);
+    if (!existing) return null;
+    return {
+      id: existing.id,
+      operationId: existing.operationId,
+      origin: existing.origin,
+      destinationKind: existing.destinationKind,
+      sourceMemberName: existing.sourceMemberName,
+      frozenInputs: existing.frozenInputs,
+      payloadFingerprint: existing.payloadFingerprint,
+    };
+  }
+
   async freeze(
     authority: RuntimeExecutionAuthority,
     input: FreezeArrivalInput,

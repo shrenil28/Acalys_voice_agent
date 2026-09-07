@@ -330,6 +330,20 @@ describe.sequential("Call artifact history resolution", () => {
       // correctly reads as a gap in the record rather than as history to interpret.
       undefined,
       {
+        findFrozen: (lookup) => arrivals.findFrozen(lookup).then((arrival) => {
+          if (!arrival) return null;
+          const inputs = arrival.frozenInputs as {
+            resolvedMemberName?: string; resolvedSquadNodeKey?: string | null;
+            squadOverrides?: Record<string, unknown>; assistantOverrides?: Record<string, unknown>;
+          };
+          return {
+            id: arrival.id,
+            resolvedMemberName: inputs.resolvedMemberName ?? null,
+            resolvedSquadNodeKey: inputs.resolvedSquadNodeKey ?? null,
+            squadOverrides: inputs.squadOverrides ?? {},
+            assistantOverrides: inputs.assistantOverrides ?? {},
+          };
+        }),
         freeze: (freezeInput) => arrivals.freeze(freezeInput.authority, {
           orgId: freezeInput.orgId, callId: freezeInput.callId,
           sourceHandoffGeneration: freezeInput.sourceHandoffGeneration,
