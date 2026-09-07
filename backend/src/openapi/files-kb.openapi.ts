@@ -29,6 +29,7 @@ const match = {
   name: "If-Match", in: "header", required: true,
   schema: { type: "string", pattern: '^"[1-9][0-9]*"$' },
 };
+const toolId = { name: "toolId", in: "path", required: true, schema: { type: "string" } };
 const idempotency = {
   name: "Idempotency-Key", in: "header", required: true,
   schema: { type: "string", minLength: 1, maxLength: 255 },
@@ -269,6 +270,46 @@ export const FILES_KB_PATHS: Record<string, any> = {
       },
     },
   },
+  "/dashboard/v1/tools/{toolId}/knowledge-bases": {
+    get: {
+      ...kbTags,
+      summary: "List the Knowledge Bases a Query Tool consumes",
+      description:
+        "The Query Tool is how a Knowledge Base reaches an Assistant: File -> Knowledge Base -> Query Tool -> Assistant. Assistants bind to Tools, never to Knowledge Bases directly.",
+      parameters: [toolId],
+      responses: {
+        ...errors,
+        "200": {
+          description: "Referenced Knowledge Bases, in order",
+          content: { "application/json": { schema: {
+            type: "object", required: ["items"], additionalProperties: false,
+            properties: { items: { type: "array", items: { $ref: "#/components/schemas/QueryToolKnowledgeBase" } } },
+          } } },
+        },
+        "409": error("The tool is not a Query Tool"),
+      },
+    },
+    put: {
+      ...kbTags,
+      summary: "Replace the Knowledge Bases a Query Tool consumes",
+      description:
+        "Exact-set replacement in one transaction. Every Knowledge Base must belong to the caller's organization, enforced by a composite foreign key rather than only by this check. While a Query Tool references a Knowledge Base, that Knowledge Base cannot be deleted.",
+      parameters: [toolId],
+      requestBody: { required: true, content: { "application/json": {
+        schema: { $ref: "#/components/schemas/QueryToolKnowledgeBaseSet" } } } },
+      responses: {
+        ...errors,
+        "200": {
+          description: "References replaced",
+          content: { "application/json": { schema: {
+            type: "object", required: ["items"], additionalProperties: false,
+            properties: { items: { type: "array", items: { $ref: "#/components/schemas/QueryToolKnowledgeBase" } } },
+          } } },
+        },
+        "409": error("The tool is not a Query Tool"),
+      },
+    },
+  },
   "/dashboard/v1/knowledge-bases/{id}/query": {
     post: {
       ...kbTags,
@@ -419,6 +460,29 @@ export const FILES_KB_SCHEMAS: Record<string, any> = {
         type: "boolean",
         description: "True when the candidate ceiling stopped the scan before the whole corpus was compared.",
       },
+    },
+  },
+  QueryToolKnowledgeBaseSet: {
+    type: "object", additionalProperties: false, required: ["knowledgeBaseIds"],
+    properties: {
+      knowledgeBaseIds: {
+        type: "array", maxItems: 50,
+        items: { type: "string", maxLength: 100, pattern: "^[A-Za-z0-9_-]+$" },
+        description: "The complete set the Query Tool will reference afterwards, in order.",
+      },
+    },
+  },
+  QueryToolKnowledgeBase: {
+    type: "object", additionalProperties: false,
+    required: ["id", "name", "description", "indexStatus", "fileCount", "indexedChunkCount", "position"],
+    properties: {
+      id: { type: "string" },
+      name: { type: "string" },
+      description: { type: "string" },
+      indexStatus: { type: "string", enum: ["empty", "stale", "indexing", "ready", "failed"] },
+      fileCount: { type: "integer", minimum: 0 },
+      indexedChunkCount: { type: "integer", minimum: 0 },
+      position: { type: "integer", minimum: 0 },
     },
   },
   KnowledgeBaseQueryHit: {

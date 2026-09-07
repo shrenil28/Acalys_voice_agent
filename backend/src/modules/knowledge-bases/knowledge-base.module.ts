@@ -8,6 +8,8 @@ import { KnowledgeBaseIndexService } from "./knowledge-base-index.service.js";
 import { KnowledgeBaseRetrievalService } from "./knowledge-base-retrieval.service.js";
 import { KnowledgeBaseController } from "./knowledge-base.controller.js";
 import { KnowledgeBaseService } from "./knowledge-base.service.js";
+import { QueryToolKnowledgeBaseController } from "./query-tool-knowledge-base.controller.js";
+import { QueryToolKnowledgeBaseService } from "./query-tool-knowledge-base.service.js";
 
 /**
  * Binds the one {@link EmbeddingProvider} this deployment uses.
@@ -20,7 +22,7 @@ import { KnowledgeBaseService } from "./knowledge-base.service.js";
 @Global()
 @Module({
   imports: [AuthModule],
-  controllers: [KnowledgeBaseController],
+  controllers: [KnowledgeBaseController, QueryToolKnowledgeBaseController],
   providers: [
     {
       provide: EmbeddingProvider,
@@ -43,7 +45,9 @@ import { KnowledgeBaseService } from "./knowledge-base.service.js";
     KnowledgeBaseService,
     KnowledgeBaseIndexService,
     KnowledgeBaseRetrievalService,
+    QueryToolKnowledgeBaseService,
   ],
-  exports: [EmbeddingProvider, KnowledgeBaseService, KnowledgeBaseIndexService, KnowledgeBaseRetrievalService],
+  exports: [EmbeddingProvider, KnowledgeBaseService, KnowledgeBaseIndexService,
+    KnowledgeBaseRetrievalService, QueryToolKnowledgeBaseService],
 })
 export class KnowledgeBaseModule {}
