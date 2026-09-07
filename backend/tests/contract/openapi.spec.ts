@@ -184,7 +184,7 @@ describe("phase-one OpenAPI contract", () => {
     }
   });
 
-  it("documents the three credential kinds the API actually accepts, discriminated on kind", () => {
+  it("documents the four credential kinds the API actually accepts, discriminated on kind", () => {
     const create = PHASE1_OPENAPI.components?.schemas?.CreateCredentialRequest as any;
     // A single loose object would document a contract the runtime rejects: the union is
     // what the service validates, so the union is what the contract must say.
@@ -192,6 +192,7 @@ describe("phase-one OpenAPI contract", () => {
       "#/components/schemas/CreateOAuth2CredentialRequest",
       "#/components/schemas/CreateHmacCredentialRequest",
       "#/components/schemas/CreateBearerCredentialRequest",
+      "#/components/schemas/CreateProviderCredentialRequest",
     ]);
     const schemas = PHASE1_OPENAPI.components?.schemas as any;
     // Omitting kind means oauth2, so only the OAuth2 variant may leave it optional.
@@ -199,11 +200,22 @@ describe("phase-one OpenAPI contract", () => {
     expect(schemas?.CreateHmacCredentialRequest?.required).toContain("kind");
     expect(schemas?.CreateBearerCredentialRequest?.required).toContain("kind");
     // The OAuth2-only fields must not be accepted on the other kinds.
-    for (const schemaName of ["CreateHmacCredentialRequest", "CreateBearerCredentialRequest"]) {
+    expect(schemas?.CreateProviderCredentialRequest?.required).toContain("kind");
+    for (const schemaName of ["CreateHmacCredentialRequest", "CreateBearerCredentialRequest", "CreateProviderCredentialRequest"]) {
       expect(schemas?.[schemaName]?.additionalProperties).toBe(false);
       for (const oauthField of ["tokenUrl", "clientId", "clientSecret", "scope"]) {
         expect(schemas?.[schemaName]?.properties?.[oauthField]).toBeUndefined();
       }
+    }
+    // The provider variant must not be able to claim a family, a verification result or a
+    // capability: all three are decided by the server, and a request that could state them
+    // would be stating its own authorization.
+    for (const serverOwned of ["family", "verificationStatus", "verifiedAt", "capabilities", "secretVersion"]) {
+      expect(schemas?.CreateProviderCredentialRequest?.properties?.[serverOwned]).toBeUndefined();
+    }
+    // And the server-auth variants must not be able to name a provider.
+    for (const schemaName of ["CreateOAuth2CredentialRequest", "CreateHmacCredentialRequest", "CreateBearerCredentialRequest"]) {
+      expect(schemas?.[schemaName]?.properties?.providerKey).toBeUndefined();
     }
   });
 
@@ -215,8 +227,34 @@ describe("phase-one OpenAPI contract", () => {
       expect(credential?.properties?.[field]?.type).toEqual(["string", "null"]);
       expect(credential?.required).toContain(field);
     }
-    expect(credential?.properties?.kind?.enum).toEqual(["oauth2", "hmac", "bearer"]);
+    expect(credential?.properties?.kind?.enum).toEqual(["oauth2", "hmac", "bearer", "api_key"]);
     expect(credential?.properties?.family?.enum).toEqual(["server_auth", "provider"]);
+  });
+
+  it("documents provider-only credential fields as nullable, because server-auth has no such concept", () => {
+    const credential = PHASE1_OPENAPI.components?.schemas?.Credential as any;
+    // Reporting a default-shaped value for a server-auth credential -- "unverified", false --
+    // would invite a client to display a verification state that does not exist for it.
+    for (const field of ["providerConfig", "isDefault", "verificationStatus", "verifiedAt", "verificationCheckedAt", "verificationFailureCode"]) {
+      expect(credential?.required, field).toContain(field);
+      expect(credential?.properties?.[field]?.type, field).toContain("null");
+    }
+    expect(credential?.properties?.verificationStatus?.enum)
+      .toEqual(["unverified", "verified", "failed", null]);
+    // secretVersion is the one provider-shaped field that is NOT nullable: every credential
+    // has one, because every credential's secret can be rotated.
+    expect(credential?.properties?.secretVersion?.type).toBe("integer");
+    expect(credential?.required).toContain("secretVersion");
+  });
+
+  it("never documents a provider secret as readable", () => {
+    const schemas = PHASE1_OPENAPI.components?.schemas as any;
+    expect(schemas?.CreateProviderCredentialRequest?.properties?.apiKey?.writeOnly).toBe(true);
+    // Nothing on the response schema may carry the key back out under any name.
+    const credential = schemas?.Credential;
+    for (const secretish of ["apiKey", "clientSecret", "secret", "token", "signingSecret"]) {
+      expect(credential?.properties?.[secretish], secretish).toBeUndefined();
+    }
   });
 
   it("documents credential capabilities as derived read-only output, never as an input", () => {

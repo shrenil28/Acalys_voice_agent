@@ -34,6 +34,10 @@ const credentialFamilySql = await readFile(
   new URL("../../migrations/0031_credential_family_provider_kind.sql", import.meta.url),
   "utf8",
 );
+const providerCredentialsSql = await readFile(
+  new URL("../../migrations/0057_provider_credentials.sql", import.meta.url),
+  "utf8",
+);
 
 describe("foundation migration invariants", () => {
   it.each([
@@ -727,5 +731,92 @@ describe("Phase 3B.1 squad composition migration invariants", () => {
     expect(squadCompositionSql).toContain("squad_handoff_destinations_squad_org_fk");
     // An unlisted kind fails the shape check rather than falling through as satisfied.
     expect(squadCompositionSql).toMatch(/ELSE false/);
+  });
+});
+
+describe("provider credential migration (0057)", () => {
+  it("leaves transaction ownership to the migration runner", () => {
+    expect(providerCredentialsSql).not.toMatch(/^\s*BEGIN\s*;/im);
+    expect(providerCredentialsSql).not.toMatch(/COMMIT\s*;/i);
+  });
+
+  it("admits the two provider categories the catalogue had no room for", () => {
+    // The dashboard already rendered Cloud and Observability sections against a kind CHECK
+    // that admitted neither, so those providers had nowhere to live.
+    expect(providerCredentialsSql).toMatch(/kind IN \('transcriber', 'model', 'voice', 'phone', 'cloud', 'observability'\)/);
+  });
+
+  it("defaults accepts_credential to false so a provider cannot become credential-bearing by omission", () => {
+    expect(providerCredentialsSql).toMatch(/ADD COLUMN accepts_credential boolean NOT NULL DEFAULT false/);
+  });
+
+  it("makes the credential families structurally disjoint in kind as well as provider", () => {
+    // Defence in depth behind 0031's family/provider CHECK: no row can be both a plausible
+    // provider key and a plausible customer-server credential, so one mis-read of `family`
+    // cannot let a provider key authenticate an outbound request to a customer's server.
+    expect(providerCredentialsSql).toContain("organization_credentials_family_kind_chk");
+    expect(providerCredentialsSql).toMatch(/family = 'server_auth' AND kind IN \('oauth2', 'hmac', 'bearer'\)/);
+    expect(providerCredentialsSql).toMatch(/family = 'provider' AND kind = 'api_key'/);
+  });
+
+  it("keeps a provider key free of OAuth2 endpoint configuration", () => {
+    expect(providerCredentialsSql).toMatch(/WHEN 'api_key' THEN token_url IS NULL AND client_id IS NULL AND scope IS NULL/);
+  });
+
+  it("keeps the provider-only columns inert for a server-auth credential", () => {
+    // Otherwise a server-auth row could be marked default for a provider it does not belong
+    // to, or carry verification state that nothing ever set.
+    expect(providerCredentialsSql).toContain("organization_credentials_server_auth_shape_chk");
+  });
+
+  it("allows exactly one default credential per organization per provider", () => {
+    // Enforced by index rather than by service code, so "which key does this Call use?" can
+    // never have two answers.
+    expect(providerCredentialsSql).toMatch(
+      /CREATE UNIQUE INDEX organization_credentials_provider_default_uidx[\s\S]*?WHERE family = 'provider' AND is_default AND deleted_at IS NULL/,
+    );
+  });
+
+  it("requires a provider credential to name a provider that accepts one", () => {
+    // 0031 checked only that the provider EXISTS. Every carrier exists too, so without the
+    // accepts_credential predicate a direct-SQL writer could duplicate carrier secrets that
+    // already live encrypted and number-bound in the Phone Number domain.
+    expect(providerCredentialsSql).toMatch(/FROM provider_catalog_entries p[\s\S]*?AND p\.accepts_credential/);
+  });
+
+  it("makes every verification status internally consistent", () => {
+    expect(providerCredentialsSql).toMatch(/verification_status IN \('unverified', 'verified', 'failed'\)/);
+    expect(providerCredentialsSql).toContain("organization_credentials_verification_shape_chk");
+    // A verified row must record when; a failed row must record why.
+    expect(providerCredentialsSql).toMatch(/WHEN 'verified'\s+THEN verified_at IS NOT NULL AND verification_failure_code IS NULL/);
+    expect(providerCredentialsSql).toMatch(/WHEN 'failed'\s+THEN verified_at IS NULL AND verification_failure_code IS NOT NULL/);
+  });
+
+  it("bounds the failure code so an upstream body cannot be stored in it", () => {
+    expect(providerCredentialsSql).toMatch(/verification_failure_code ~ '\^\[a-z\]\[a-z0-9_\]\{0,62\}\$'/);
+  });
+
+  it("binds secret_version to real secret changes in both directions", () => {
+    // A version that could advance without a new secret would misattribute; a secret replaced
+    // without advancing the version would leave every attribution record pointing at a secret
+    // that no longer exists.
+    expect(providerCredentialsSql).toContain("credential secret_version cannot regress");
+    expect(providerCredentialsSql).toContain("credential secret_version advanced without replacing the secret");
+    expect(providerCredentialsSql).toContain("credential secret replaced without advancing secret_version");
+    // ...with the one exemption that keeps ENCRYPTION KEY rotation working: re-encrypting the
+    // same plaintext under a new key changes the ciphertext while the secret does not.
+    expect(providerCredentialsSql).toMatch(/NEW\.key_version IS DISTINCT FROM OLD\.key_version[\s\S]*?NEW\.secret_rotated_at = OLD\.secret_rotated_at/);
+    expect(providerCredentialsSql).toContain("CREATE TRIGGER organization_credentials_secret_version_trigger");
+  });
+
+  it("adds the managed voice row the catalogue never had, and de-lists the superseded one", () => {
+    // `acalys` was selectable in the Assistant schema and executable by ProviderVoiceAdapter
+    // while absent from the catalogue; `vapi` was catalogued while no adapter drove it.
+    expect(providerCredentialsSql).toContain("'provider_voice_acalys'");
+    expect(providerCredentialsSql).toMatch(/SET enabled = false[\s\S]*?WHERE id = 'provider_voice_vapi'/);
+  });
+
+  it("re-runs safely against a database that already has the new catalogue rows", () => {
+    expect(providerCredentialsSql).toContain("ON CONFLICT (kind, provider_key) DO NOTHING");
   });
 });

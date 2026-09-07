@@ -1,16 +1,22 @@
 import { ApiError } from "../../common/errors/api-error.js";
+import { providerIsExecutable, type ProviderKind } from "../provider-catalog/provider-registry.js";
 import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import { EXECUTABLE_TOOL_TYPES } from "./runtime-tools.js";
 
 /**
  * Providers this deployment's adapters can actually drive.
  *
- * Kept beside the check rather than inline in the service so the supported matrix is one
- * readable list, and so admission can be tested without a database.
+ * Read from `provider-registry.ts` rather than restated here. This file used to hold its own
+ * three private sets, which made the deployment's real capability invisible to the catalogue
+ * API -- a customer could configure any of 27 advertised providers and first discover at
+ * admission that only three could run. Both facts now come from one declaration, so the
+ * catalogue cannot advertise what admission will refuse.
+ *
+ * Still a pure function of the snapshot, so admission remains testable without a database.
  */
-const EXECUTABLE_TRANSCRIBER_PROVIDERS = new Set(["deepgram"]);
-const EXECUTABLE_MODEL_PROVIDERS = new Set(["openai"]);
-const EXECUTABLE_VOICE_PROVIDERS = new Set(["acalys", "deepgram", "openai"]);
+function isExecutable(providerKey: string, kind: ProviderKind): boolean {
+  return providerIsExecutable(providerKey, kind);
+}
 
 /**
  * Refuses, at admission, any published version this runtime cannot execute.
@@ -26,13 +32,13 @@ const EXECUTABLE_VOICE_PROVIDERS = new Set(["acalys", "deepgram", "openai"]);
 export function assertExecutablePipeline(snapshot: AssistantVersionSnapshot): void {
   const unsupported: Record<string, string> = {};
 
-  if (!EXECUTABLE_TRANSCRIBER_PROVIDERS.has(snapshot.transcriber.provider)) {
+  if (!isExecutable(snapshot.transcriber.provider, "transcriber")) {
     unsupported.transcriber = snapshot.transcriber.provider;
   }
-  if (!EXECUTABLE_MODEL_PROVIDERS.has(snapshot.model.provider)) {
+  if (!isExecutable(snapshot.model.provider, "model")) {
     unsupported.model = snapshot.model.provider;
   }
-  if (!EXECUTABLE_VOICE_PROVIDERS.has(snapshot.voice.provider)) {
+  if (!isExecutable(snapshot.voice.provider, "voice")) {
     unsupported.voice = snapshot.voice.provider;
   }
 

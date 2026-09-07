@@ -170,7 +170,7 @@ export const organizationCredentials = pgTable(
     family: text("family").$type<"server_auth" | "provider">().notNull().default("server_auth"),
     /** Reserved synthetic `custom-http` for server_auth; otherwise a provider catalogue key. */
     providerKey: text("provider_key").notNull().default("custom-http"),
-    kind: text("kind").$type<"oauth2" | "hmac" | "bearer">().notNull().default("oauth2"),
+    kind: text("kind").$type<"oauth2" | "hmac" | "bearer" | "api_key">().notNull().default("oauth2"),
     /** The Server Configuration dialog's "Enable Encryption" toggle. Non-secret config. */
     encryptionEnabled: boolean("encryption_enabled").notNull().default(false),
     /** OAuth2-only; null for HMAC and Bearer, which carry no endpoint configuration. */
@@ -181,6 +181,21 @@ export const organizationCredentials = pgTable(
     clientSecretIv: text("client_secret_iv").notNull(),
     clientSecretTag: text("client_secret_tag").notNull(),
     keyVersion: integer("key_version").notNull().default(1),
+    /**
+     * Non-secret provider configuration (a region, an account id). Plain rather than encrypted
+     * because it is not secret, and hiding it would only stop an operator identifying which
+     * provider account a Call used. Always `{}` for the server_auth family.
+     */
+    providerConfig: jsonb("provider_config").$type<Record<string, string>>().notNull().default({}),
+    /** Monotonic, advanced by rotation. Identifies WHICH secret, never retains a superseded one. */
+    secretVersion: integer("secret_version").notNull().default(1),
+    /** At most one per (org, provider) may hold this, enforced by a partial unique index. */
+    isDefault: boolean("is_default").notNull().default(false),
+    verificationStatus: text("verification_status").$type<"unverified" | "verified" | "failed">().notNull().default("unverified"),
+    verifiedAt: timestamp("verified_at", { withTimezone: true, mode: "date" }),
+    verificationCheckedAt: timestamp("verification_checked_at", { withTimezone: true, mode: "date" }),
+    /** A bounded machine-readable code, never an upstream response body. */
+    verificationFailureCode: text("verification_failure_code"),
     secretRotatedAt: timestamp("secret_rotated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
     deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
     ...timestamps,
@@ -201,6 +216,13 @@ export const providerCatalogEntries = pgTable(
     enabled: boolean("enabled").notNull().default(true),
     sortOrder: integer("sort_order").notNull().default(0),
     capabilities: jsonb("capabilities").$type<Record<string, unknown>>().notNull().default({}),
+    /**
+     * Whether an organization credential may name this provider. Projected from
+     * provider-registry.ts, which requires a documented authenticated verification endpoint
+     * before a provider is enabled. Defaults false so a provider added later cannot become
+     * credential-bearing by omission.
+     */
+    acceptsCredential: boolean("accepts_credential").notNull().default(false),
     ...timestamps,
   },
   (table) => [
