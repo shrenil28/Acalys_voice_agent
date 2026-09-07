@@ -83,6 +83,46 @@ Invariants pushed into the database rather than left to Zod:
 
 ---
 
+## P1 checklist
+
+| Item | State | Where |
+|---|---|---|
+| File CRUD | **done** | `file.controller.ts` |
+| Object/blob storage | **done** | `ObjectStorage` port; filesystem + S3 (SigV4, no vendor SDK) |
+| Presigned secure upload/download | **done** | `presignUpload`; key/method/content-type signed, expiry clamped to 15 min, server-verified `finalize` |
+| MIME/type validation | **done** | Sniffed from bytes; declared type recorded, never trusted |
+| Size limits | **done** | Env policy + parser limit + DB CHECK + declared-vs-actual |
+| Antivirus/malware boundary | **done** | `MalwareScanner` port, ClamAV INSTREAM adapter, scan before store |
+| Parsing | **done** | PDF.js + text/md/csv/json, typed failures, bomb bounds |
+| Chunking | **done** | Deterministic, bounded, boundary-preferring |
+| Embeddings | **done** | Folded into ingestion; `ready` means searchable |
+| Embedding provider abstraction | **done** | `EmbeddingProvider`; deterministic + OpenAI |
+| Vector/index storage | **done** | `VectorIndex` port; pgvector HNSW, bounded exact fallback |
+| Ingestion jobs | **done** | `file.ingestion` / `file.purge` on the generic engine |
+| Ingestion retries | **done** | Attempt budget, backoff, dead-letter, lease recovery, user retry |
+| Indexing state | **done** | `embedding_model_key` / `embedded_chunk_count` + `files_ready_index_evidence_chk` |
+| Deletion / reindex | **done** | Soft delete with durable purge; zero-downtime rebuild |
+| Knowledge Base CRUD | **done, by design as Query Tool config** | A KB is a named file set in a Query Tool |
+| Files ↔ KB bindings | **done** | `fileIds` in tool config, wired in the UI |
+| Assistant ↔ KB bindings | **done** | Via the existing Assistant↔Tool binding |
+| Runtime retrieval | **BLOCKED — see below** | `KnowledgeBaseRetrievalService` is the seam |
+| Retrieval filters | **done** | Allowlisted: media types, creation window, per-file cap |
+| Citations / source metadata | **done** | fileId, fileName, chunkIndex, pageStart/End, score |
+| Query limits | **done** | topK ≤50, fileIds ≤200, query ≤4000, candidate cap |
+| Tenant isolation | **done** | Structural in the search scope; mutation-tested at index level |
+| Usage tracking | **out of scope** | Excluded by request |
+| UI persistence | **done** | PostgreSQL authoritative |
+
+### Runtime retrieval is blocked on a boundary decision, not on effort
+
+Injecting retrieval into a live Call means editing `RuntimeSession` and the runtime tool
+path — the files the slice brief named as off-limits and that the parallel Squad/replay
+branch is actively changing. Doing it here would produce the merge conflict the worktree
+exists to avoid. It also needs a decision this slice cannot make alone: **a Query Tool
+version snapshot stores file *ids*, so replaying a Call would retrieve today's content, not
+what was there then.** Freezing `(fileId, processingVersion, modelKey)` into a Call-scoped
+snapshot is the runtime slice's job, and doing it any other way breaks replay.
+
 ## Verification summary
 
 | Suite | Count | Status |
@@ -304,9 +344,9 @@ OCR remains out of scope.
 
 | Suite | Result |
 |---|---|
-| Backend unit + contract | **996 executed-pass** |
-| Backend integration (real PostgreSQL) | **35 executed-pass**, stable over repeated runs |
-| Mutation campaign | **12/12 detected** (one initially survived and exposed a real coverage hole) |
+| Backend unit + contract | **1001 executed-pass** |
+| Backend integration (real PostgreSQL) | **50 executed-pass**, including 7 against a real pgvector 0.8.6 instance |
+| Mutation campaign | **22/22 detected** across two rounds; three initially survived and each exposed a real coverage hole |
 | Frontend behavior | **312 executed-pass** |
 | Frontend lint / typecheck | clean |
 | Live stack | upload -> `ready` (1 chunk, `text-v1:text`) -> retrieval returns the right chunk |
@@ -328,10 +368,11 @@ OCR remains out of scope.
 - **`assistant_file_bindings` is untouched.** It predates this slice, is read by Assistant
   versioning and draft code shared with the active runtime branch, and its `file_id` is
   still unconstrained text.
-- **No ANN index.** `pgvector` is unavailable on the target PostgreSQL, so retrieval is an
-  exact scan bounded at 50,000 candidate chunks, reporting `truncated` when it hits the cap.
-  Stored vectors are Float32 little-endian -- pgvector's wire format -- so the migration
-  path needs no re-embedding.
+- **ANN requires a pgvector image.** The backend exists and is tested against pgvector 0.8.6,
+  but `postgres:18-alpine` does not ship the extension, so `VECTOR_INDEX=auto` currently
+  selects the bounded exact scan. Switching `docker-compose.yml` to `pgvector/pgvector:pg18`
+  -- same PostgreSQL 18, so the data directory is compatible -- turns the index on with no
+  re-embedding, because the stored vectors are already Float32 little-endian.
 - **Browser E2E: not executed.** Playwright is configured in the repo; the acceptance flow
   was verified through the running stack over HTTP instead, which is weaker evidence for the
   UI specifically.
