@@ -92,8 +92,10 @@ CREATE TABLE knowledge_base_files (
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
 
   PRIMARY KEY (knowledge_base_id, file_id),
-  FOREIGN KEY (org_id, knowledge_base_id) REFERENCES knowledge_bases (org_id, id) ON DELETE CASCADE,
-  FOREIGN KEY (org_id, file_id) REFERENCES files (org_id, id) ON DELETE CASCADE,
+  CONSTRAINT knowledge_base_files_org_kb_fkey FOREIGN KEY (org_id, knowledge_base_id)
+    REFERENCES knowledge_bases (org_id, id) ON DELETE CASCADE,
+  CONSTRAINT knowledge_base_files_org_file_fkey FOREIGN KEY (org_id, file_id)
+    REFERENCES files (org_id, id) ON DELETE CASCADE,
 
   CONSTRAINT knowledge_base_files_position_chk CHECK (position >= 0 AND position < 1000),
   CONSTRAINT knowledge_base_files_indexed_version_chk CHECK (

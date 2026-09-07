@@ -1,3 +1,7 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 process.env.NODE_ENV = "test";
 process.env.PORT = process.env.PORT ?? "4100";
 process.env.HOST = process.env.HOST ?? "127.0.0.1";
@@ -41,4 +45,17 @@ process.env.AUTH_LOGIN_FAILURE_WINDOW_SECONDS = "600";
 process.env.AUTH_LOGIN_THROTTLE_KEY_SECRET = "test-login-throttle-secret-at-least-32-bytes";
 process.env.CREDENTIAL_MASTER_KEY_BASE64 = process.env.CREDENTIAL_MASTER_KEY_BASE64 ?? Buffer.alloc(32, 7).toString("base64");
 process.env.TRUST_PROXY_HOPS = "0";
+/**
+ * Object storage for the suite: a filesystem root under the OS temp directory, unique per
+ * run. Uploaded bytes are real files written through the real adapter -- the tests exercise
+ * the same storage path production does -- but they cannot collide between concurrent runs
+ * and nothing is written inside the repository.
+ */
+process.env.FILE_STORAGE_PROVIDER = "filesystem";
+process.env.FILE_STORAGE_FILESYSTEM_ROOT = process.env.FILE_STORAGE_FILESYSTEM_ROOT
+  ?? mkdtempSync(join(tmpdir(), "acalys-object-store-"));
+/** The deterministic embedder: real retrieval, no network, no provider credentials. */
+process.env.EMBEDDING_PROVIDER = "deterministic";
+process.env.EMBEDDING_MODEL = "acalys-hash-v1";
+process.env.EMBEDDING_DIMENSIONS = "256";
 process.env.LOG_LEVEL = process.env.LOG_LEVEL ?? "silent";

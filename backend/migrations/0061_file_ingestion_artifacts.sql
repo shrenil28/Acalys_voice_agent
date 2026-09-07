@@ -6,6 +6,11 @@
 -- instead of a duplicate. The UPDATE guard below is what keeps that true: a chunk row is
 -- write-once, so no retry can leave a half-rewritten chunk behind.
 
+-- Every composite foreign key below is NAMED explicitly. PostgreSQL would otherwise
+-- generate a name from the column list, which is both unstable across column reordering
+-- and different from the name the Drizzle schema declares -- so error handling written as
+-- isPostgresConstraint(error, '23503', ['..._fkey']) would silently never match, and a
+-- constraint violation meant to become a clear 409 would escape as an internal error.
 CREATE TABLE file_chunks (
   org_id text NOT NULL,
   file_id text NOT NULL,
@@ -24,7 +29,8 @@ CREATE TABLE file_chunks (
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
 
   PRIMARY KEY (file_id, processing_version, chunk_index),
-  FOREIGN KEY (org_id, file_id) REFERENCES files (org_id, id) ON DELETE CASCADE,
+  CONSTRAINT file_chunks_org_id_file_id_fkey FOREIGN KEY (org_id, file_id)
+    REFERENCES files (org_id, id) ON DELETE CASCADE,
 
   CONSTRAINT file_chunks_index_chk CHECK (chunk_index >= 0 AND chunk_index < 100000),
   CONSTRAINT file_chunks_processing_version_chk CHECK (processing_version > 0),
@@ -72,9 +78,10 @@ CREATE TABLE file_chunk_embeddings (
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
 
   PRIMARY KEY (file_id, processing_version, chunk_index, model_key),
-  FOREIGN KEY (file_id, processing_version, chunk_index)
+  CONSTRAINT file_chunk_embeddings_chunk_fkey FOREIGN KEY (file_id, processing_version, chunk_index)
     REFERENCES file_chunks (file_id, processing_version, chunk_index) ON DELETE CASCADE,
-  FOREIGN KEY (org_id, file_id) REFERENCES files (org_id, id) ON DELETE CASCADE,
+  CONSTRAINT file_chunk_embeddings_org_id_file_id_fkey FOREIGN KEY (org_id, file_id)
+    REFERENCES files (org_id, id) ON DELETE CASCADE,
 
   CONSTRAINT file_chunk_embeddings_dimensions_chk CHECK (dimensions BETWEEN 8 AND 8192),
   CONSTRAINT file_chunk_embeddings_model_key_chk CHECK (model_key ~ '^[a-z0-9][a-z0-9._-]{0,63}:[A-Za-z0-9][A-Za-z0-9._-]{0,95}:[0-9]{1,5}$'),

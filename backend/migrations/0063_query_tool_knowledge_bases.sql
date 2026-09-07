@@ -32,11 +32,13 @@ CREATE TABLE query_tool_knowledge_bases (
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
 
   PRIMARY KEY (tool_id, knowledge_base_id),
-  FOREIGN KEY (org_id, tool_id) REFERENCES tools (org_id, id) ON DELETE CASCADE,
+  CONSTRAINT query_tool_knowledge_bases_org_tool_fkey FOREIGN KEY (org_id, tool_id)
+    REFERENCES tools (org_id, id) ON DELETE CASCADE,
   -- RESTRICT, not CASCADE. A Knowledge Base silently vanishing from a Query Tool would
   -- leave an Assistant with a tool that answers from nothing and no signal that anything
   -- changed; deletion has to be refused while a Tool still reads it.
-  FOREIGN KEY (org_id, knowledge_base_id) REFERENCES knowledge_bases (org_id, id) ON DELETE RESTRICT,
+  CONSTRAINT query_tool_knowledge_bases_org_kb_fkey FOREIGN KEY (org_id, knowledge_base_id)
+    REFERENCES knowledge_bases (org_id, id) ON DELETE RESTRICT,
 
   CONSTRAINT query_tool_knowledge_bases_position_chk CHECK (position >= 0 AND position < 50)
 );

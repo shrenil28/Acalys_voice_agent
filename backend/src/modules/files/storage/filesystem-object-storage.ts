@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { Injectable } from "@nestjs/common";
@@ -36,7 +36,16 @@ export class FilesystemObjectStorage extends ObjectStorage {
   async put(input: PutObjectInput): Promise<ObjectMetadata> {
     const path = this.pathFor(input.key);
     await mkdir(dirname(path), { recursive: true });
-    const temporary = `${path}.${createHash("sha256").update(input.key).digest("hex").slice(0, 16)}.partial`;
+    /**
+     * A temp name unique to this CALL, not to the key.
+     *
+     * Deriving it from the key made two concurrent writes of the same object share one temp
+     * file: both wrote it, both renamed it, and the second rename hit ENOENT because the
+     * first had already moved it away -- surfacing as a 500 on a client that had merely
+     * retried its own upload. Per-call entropy makes each writer's rename independently
+     * atomic, and identical content means whichever lands last is still correct.
+     */
+    const temporary = `${path}.${randomBytes(12).toString("hex")}.partial`;
     try {
       await writeFile(temporary, input.body, { flag: "w" });
       await rename(temporary, path);
