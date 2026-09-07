@@ -4,6 +4,8 @@ import { useState } from "react";
 import { ChevronDown, Database, PhoneForwarded, Plus, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Dropdown } from "../assistants/panel-primitives";
+import { MultiSelect } from "@/components/dashboard/MultiSelect";
+import { useSelectableFiles } from "@/features/files/use-selectable-files";
 import { INITIAL_ASSISTANTS } from "@/features/assistants/use-assistants";
 import { ToolCard } from "./ToolCard";
 import { ParametersCard } from "./ToolExecutionSections";
@@ -321,17 +323,87 @@ function KnowledgeBaseEditor({
         <p className="mb-2 mt-1 text-xs text-white/40">
           Select one or more files from your uploaded documents
         </p>
-        <Dropdown
-          value={base.fileIds[0] ?? ""}
-          options={[]}
-          onChange={(v) => onChange({ fileIds: [v] })}
-          ariaLabel="Knowledge base files"
-          placeholder="Select files..."
-          emptyText="No uploaded documents yet."
+        <KnowledgeBaseFilesPicker
+          value={base.fileIds}
+          onChange={(fileIds) => onChange({ fileIds })}
         />
         {filesMissing ? <FieldError>At least one file ID is required</FieldError> : null}
       </div>
     </div>
+  );
+}
+
+/**
+ * The files that make up one Knowledge Base.
+ *
+ * This control was previously a single-select `Dropdown` with `options={[]}` hardcoded, so
+ * it read "No uploaded documents yet" no matter how many files existed and could never
+ * actually attach one. It is a multi-select over the organization's real Files now, which
+ * is what the copy above it has always promised.
+ *
+ * Files that are not `ready` are listed but not selectable. Hiding them would be worse: a
+ * document uploaded moments ago is exactly what someone is looking for here, and its
+ * absence reads as a lost upload rather than as "still processing".
+ */
+function KnowledgeBaseFilesPicker({
+  value,
+  onChange,
+}: {
+  value: string[];
+  onChange: (fileIds: string[]) => void;
+}) {
+  const { options, selectableIds, loading, error, reload } = useSelectableFiles();
+
+  /**
+   * Ids already saved on this Knowledge Base that the file list does not contain -- a file
+   * deleted since, or one belonging to a Tool copied between organizations. They are kept
+   * in `value` rather than dropped, because silently rewriting saved configuration on
+   * render would discard it the moment someone opened the editor.
+   */
+  const unknown = value.filter((id) => !options.some((option) => option.id === id));
+
+  const selectionOptions = [
+    ...options,
+    ...unknown.map((id) => ({ id, label: id, description: "Unavailable" })),
+  ];
+
+  if (error) {
+    return (
+      <div className="rounded-md border border-red-500/40 bg-red-500/5 px-3 py-2.5">
+        <p className="text-xs text-red-300">{error}</p>
+        <button
+          type="button"
+          onClick={reload}
+          className="mt-1.5 cursor-pointer text-xs font-medium text-white underline underline-offset-2"
+        >
+          Try again
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <MultiSelect
+        value={value}
+        options={selectionOptions}
+        // A non-ready file stays visible in the list but cannot be added, so a Knowledge
+        // Base can never reference a document that has nothing indexed behind it.
+        onChange={(next) => onChange(next.filter((id) => selectableIds.has(id) || value.includes(id)))}
+        placeholder={loading ? "Loading files..." : "Select files..."}
+        ariaLabel="Knowledge base files"
+      />
+      {!loading && options.length === 0 ? (
+        <p className="mt-1.5 text-xs text-white/40">
+          No uploaded documents yet. Upload one under Resources &rarr; Files.
+        </p>
+      ) : null}
+      {unknown.length > 0 ? (
+        <p className="mt-1.5 text-xs text-amber-300/80">
+          {unknown.length} referenced file(s) are no longer available and will not be searched.
+        </p>
+      ) : null}
+    </>
   );
 }
 

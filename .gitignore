@@ -36,3 +36,7 @@ tmp/
 
 # Files/KB slice scratch runners (worktree-local)
 backend/.fk-*.mts
+
+# Local object storage for uploaded File content. Never belongs in the repository:
+# these are customer documents, not source.
+backend/.acalys-object-store/

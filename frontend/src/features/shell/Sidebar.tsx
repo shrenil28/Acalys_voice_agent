@@ -5,7 +5,7 @@ import Link from "next/link";
 import Image from "next/image";
 import { usePathname } from "next/navigation";
 import { OrgMenu } from "./OrgMenu";
-import { AudioWaveform, Bell, Database, DollarSign, FlaskConical, Folder, Gauge, Play, TriangleAlert } from "lucide-react";
+import { AudioWaveform, Bell, DollarSign, FlaskConical, Folder, Gauge, Play, TriangleAlert } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
   ComposerIcon,
@@ -63,7 +63,6 @@ const NAV_GROUPS: NavGroup[] = [
         children: [
           { label: "Voice Library", href: "/voice-library", icon: AudioWaveform },
           { label: "Files", href: "/files", icon: Folder },
-          { label: "Knowledge Bases", href: "/knowledge-bases", icon: Database },
         ],
       },
     ],

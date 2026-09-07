@@ -2,22 +2,14 @@ import { act, render, renderHook, screen, waitFor } from "@testing-library/react
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { FilesView } from "@/features/files/FilesView";
 import { useFiles } from "@/features/files/use-files";
-import { useKnowledgeBases } from "@/features/files/use-knowledge-bases";
 import { AcalysApiError } from "@/lib/api/client";
 import type { AcalysFile } from "@/types/acalys-file";
-import type { AcalysKnowledgeBase } from "@/types/acalys-knowledge-base";
 
 const filesMock = vi.hoisted(() => ({
   list: vi.fn(), get: vi.fn(), upload: vi.fn(), retry: vi.fn(),
   rename: vi.fn(), remove: vi.fn(), downloadUrl: vi.fn(() => "/api/acalys/files/file_1/content"),
 }));
-const kbMock = vi.hoisted(() => ({
-  list: vi.fn(), get: vi.fn(), create: vi.fn(), update: vi.fn(),
-  replaceFiles: vi.fn(), reindex: vi.fn(), query: vi.fn(), remove: vi.fn(),
-  toolReferences: vi.fn(), replaceToolReferences: vi.fn(),
-}));
 vi.mock("@/lib/api/files", () => ({ filesApi: filesMock }));
-vi.mock("@/lib/api/knowledge-bases", () => ({ knowledgeBasesApi: kbMock }));
 
 function file(overrides: Partial<AcalysFile> = {}): AcalysFile {
   return {
@@ -31,20 +23,9 @@ function file(overrides: Partial<AcalysFile> = {}): AcalysFile {
   };
 }
 
-function knowledgeBase(overrides: Partial<AcalysKnowledgeBase> = {}): AcalysKnowledgeBase {
-  return {
-    id: "kb_1", name: "Support", description: "", status: "active", revision: 1,
-    fileCount: 1, indexStatus: "ready", indexedChunkCount: 7, lastIndexedAt: new Date(0).toISOString(),
-    indexErrorCode: null, indexErrorMessage: null,
-    embedding: { provider: "deterministic", model: "acalys-hash-v1", dimensions: 256 },
-    createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString(),
-    ...overrides,
-  };
-}
 
 beforeEach(() => {
   filesMock.list.mockResolvedValue([]);
-  kbMock.list.mockResolvedValue([]);
 });
 
 describe("Files are server state, not browser state", () => {
@@ -205,56 +186,3 @@ describe("useFiles", () => {
   });
 });
 
-describe("useKnowledgeBases", () => {
-  it("sends the complete membership set, not an incremental change", async () => {
-    kbMock.list.mockResolvedValue([knowledgeBase()]);
-    kbMock.replaceFiles.mockResolvedValue({ ...knowledgeBase({ revision: 2, fileCount: 2 }), files: [] });
-    const { result } = renderHook(() => useKnowledgeBases());
-    await waitFor(() => expect(result.current.hydrated).toBe(true));
-
-    await act(async () => { await result.current.replaceFiles(knowledgeBase(), ["file_a", "file_b"]); });
-
-    expect(kbMock.replaceFiles).toHaveBeenCalledWith(expect.objectContaining({ id: "kb_1" }), ["file_a", "file_b"]);
-    // The list stores the summary; the membership array does not leak into it.
-    expect(result.current.bases[0]).not.toHaveProperty("files");
-    expect(result.current.bases[0]?.revision).toBe(2);
-  });
-
-  it("removes a deleted knowledge base from the list without waiting for a reload", async () => {
-    kbMock.list.mockResolvedValue([knowledgeBase()]);
-    kbMock.remove.mockResolvedValue(undefined);
-    const { result } = renderHook(() => useKnowledgeBases());
-    await waitFor(() => expect(result.current.bases).toHaveLength(1));
-
-    await act(async () => { await result.current.deleteBase(knowledgeBase()); });
-    expect(result.current.bases).toHaveLength(0);
-  });
-
-  it("surfaces the server's refusal to delete a knowledge base a query tool still uses", async () => {
-    kbMock.list.mockResolvedValue([knowledgeBase()]);
-    kbMock.remove.mockRejectedValue(new AcalysApiError(
-      409, "KNOWLEDGE_BASE_IN_USE", "This Knowledge Base is used by a Query Tool. Detach it there first."));
-    const { result } = renderHook(() => useKnowledgeBases());
-    await waitFor(() => expect(result.current.bases).toHaveLength(1));
-
-    await act(async () => { await result.current.deleteBase(knowledgeBase()).catch(() => {}); });
-
-    expect(result.current.error).toContain("Query Tool");
-    // The row stays, because the server did not delete it.
-    expect(result.current.bases).toHaveLength(1);
-  });
-
-  it("stops polling when nothing is indexing", async () => {
-    vi.useFakeTimers();
-    try {
-      kbMock.list.mockResolvedValue([knowledgeBase({ indexStatus: "ready" })]);
-      const { result } = renderHook(() => useKnowledgeBases());
-      await vi.waitFor(() => expect(result.current.hydrated).toBe(true));
-      const before = kbMock.list.mock.calls.length;
-      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-      expect(kbMock.list.mock.calls.length).toBe(before);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-});
