@@ -225,67 +225,113 @@ tree before it was noticed.
 
 ---
 
-## Known gaps and deferrals
+## Architecture correction: there is no Knowledge Base resource
 
-Stated plainly rather than implied.
+The first version of this slice created one -- `knowledge_bases`, `knowledge_base_files`,
+a `/knowledge-bases` page, a nav item, full CRUD -- next to a Query Tool editor that had
+carried a **Knowledge Bases card since before this slice**: Add, Name, Description, Model,
+Files. Two concepts for one idea, and the one the product actually shipped had a Files
+control hardcoded to `options={[]}` that could never list a file.
 
-1. **Runtime / RAG integration: deliberately deferred.** No file under
-   `src/modules/runtime/` is touched. `KnowledgeBaseRetrievalService.query` is the seam the
-   later slice consumes — it takes an organization, a Knowledge Base and a query string and
-   knows nothing about HTTP, Assistants, Calls or the realtime runtime.
+The correction, matching Vapi's Knowledge Base V2 semantics:
 
-2. **API-key principals are not exercised by tests.** The Files and Knowledge Base
-   controllers use `SessionAuthGuard`, so they are dashboard-only surfaces; the scopes
-   (`file:read/write`, `knowledge_base:read/write`) exist and `principalHasPermission`
-   handles API keys, but no public Bearer route was added and no test covers an API-key
-   principal against these endpoints. **Classified: implemented, not verified.**
+```
+File --> Knowledge Base (a named file set in a Query Tool) --> Assistant (via its Tool binding)
+```
 
-3. **`assistant_file_bindings` is not migrated onto the new `files` table.** It predates
-   this slice, its `file_id` is unconstrained text, and it is read by Assistant versioning
-   and draft code shared with the active runtime branch. Adding a composite FK would either
-   reject historical rows or need `NOT VALID`. It belongs to a slice that owns the Assistant
-   snapshot path.
+**Removed:** migrations 0062/0063, the Knowledge Base and query-tool-binding services and
+controllers, five `knowledge_base.*` platform events, the `knowledge_base:*` scopes, the
+separate index job, and the whole `/knowledge-bases` frontend surface.
 
-4. **The Query Tool's inline `configuration.query.knowledgeBases` is not yet derived from
-   `query_tool_knowledge_bases`.** The new table is the referential authority and is what
-   Knowledge Base deletion consults; the legacy inline array remains as the Tools module
-   writes it. Reconciling them means editing the Tool draft/publish machinery, which the
-   runtime branch also touches. **Deliberately deferred to avoid the merge conflict.**
+**Kept:** `files`, `file_chunks`, `file_chunk_embeddings` -- the durable resources. A
+Knowledge Base is a view over them.
 
-5. **Runtime reproducibility freeze is specified, not built.** A Tool version snapshot
-   currently captures `configuration`. For a replayed Call to retrieve what it retrieved
-   originally, the later slice must freeze the resolved retrieval identity —
-   `(knowledge_base_id, revision, model_key, index_version, and each member file's
-   processing_version)` — into its own Call-scoped snapshot, as the frozen Squad universe
-   does. Migration `0063` records this requirement in SQL comments.
+**Consequences, stated rather than hidden:**
 
-6. **Query-plan evidence not captured.** Indexes were designed for the listed access paths
-   (`files_org_live_idx`, `files_org_status_idx`, `knowledge_base_files_org_kb_idx`,
-   `file_chunk_embeddings_org_model_idx`, and the partial reaper indexes), but no `EXPLAIN`
-   output was collected at realistic cardinality. **Classified: implemented, not verified.**
+| Property | Before | Now |
+|---|---|---|
+| Tenancy of a file set | Composite FK, `23503` on a cross-org row | Retrieval joins `files` on `org_id`, so a foreign id **retrieves nothing** |
+| "Is it searchable?" | A KB row's `index_status` | A File's `ready` -- embedding folds into ingestion |
+| Reuse across tools | One KB row, many tools | Each Query Tool restates its file set |
 
-7. **S3 adapter is statically reviewed, not executed.** No S3-compatible endpoint was
-   available. The filesystem adapter is exercised by every test; `S3ObjectStorage`'s SigV4
-   signing has not run against a real gateway. **Classified: environment-blocked.**
+The tenancy row is the important one. A file set lives in a Tool's JSON, and no foreign key
+constrains JSON, so the guarantee could not stay referential. It is now structural in the
+query itself and tested directly, with a same-organization control proving an empty result
+means isolation rather than broken retrieval.
 
-8. **pgvector is unavailable on the target PostgreSQL 18.6**, so retrieval is an exact
-   bounded scan rather than ANN. Vectors are stored in pgvector's wire format so they
-   migrate without re-embedding. **Classified: deliberate, documented — a stated scale
-   ceiling, not a correctness gap.**
+### Migration numbers, final
 
-9. **URL / remote-source ingestion was not added**, so no SSRF surface was introduced on the
-   ingestion path. The only outbound call is to the operator-configured embedding endpoint,
-   which is held to the standard public-HTTPS egress rules.
+| Migration | Status |
+|---|---|
+| `0060_files_domain.sql` | **applied** |
+| `0061_file_ingestion_artifacts.sql` | **applied** |
+| `0062`, `0063` | created, then **removed before merge** (unshipped; only ever applied to this branch's own test databases) |
+
+`0054`-`0059` remain a deliberate gap for the active runtime branch.
 
 ---
 
-## Confirmation: the runtime spine was not modified
+## Defects found by running the real stack
 
-No file under `src/modules/runtime/`, and no Call, Squad, replay, arrival, handoff, telephony
-or provider-credential file, appears in this branch's diff.
+Three that no test in this repository could have caught, because each needed a real process,
+a real browser, or a real document:
 
-The only shared files touched are additive: `schema.ts` (new tables appended),
-`event-catalog.ts` (new events appended), `permissions.ts` (new scopes appended), `ids.ts`
-(two prefixes), `env.ts` (new configuration block), `app.module.ts` (two module imports),
-`main.ts` and the integration harness (one shared body-parser registration), and
-`run-auth-e2e.sh` (starts the ingestion worker).
+1. **`files:worker` could not start.** The script ran through `tsx`, which does not implement
+   `emitDecoratorMetadata`, so Nest injected `undefined` for every dependency and the worker
+   died on its first tick with `Cannot read properties of undefined (reading 'recoverExpired')`.
+   `scripts/dev.sh` documents this exact trap for the API process; the worker now has its own
+   runner that compiles with `tsc`. **Unit and integration tests construct the services
+   directly, so none of them exercise the binary's own module graph.**
+2. **The Query Tool's Files control was inert.** `options={[]}`, hardcoded. Every test around
+   it asserted validation messages, never that it could list a file.
+3. **Uploaded document bytes were briefly committed.** The filesystem object store defaulted
+   to a path inside the worktree and was not ignored. Untracked and ignored; branch history
+   verified free of customer content.
+
+### A1.pdf, reported as "no text layer"
+
+Not a defect. Evidence: **zero `/Type /Font` objects** in 2.6 MB, ten `DCTDecode` images, and
+a page operator list of `save -> transform -> paintImageXObject -> restore`. It is a ten-page
+scan. A 66-page text PDF through the same parser yields 179,168 characters with no notices.
+
+The message was still a guess ("most likely a scan"), so the parser now **determines** the
+case from the page's operators and reports `pdf_scanned_no_text_layer` naming the page count.
+OCR remains out of scope.
+
+---
+
+## Verification
+
+| Suite | Result |
+|---|---|
+| Backend unit + contract | **996 executed-pass** |
+| Backend integration (real PostgreSQL) | **35 executed-pass**, stable over repeated runs |
+| Mutation campaign | **12/12 detected** (one initially survived and exposed a real coverage hole) |
+| Frontend behavior | **312 executed-pass** |
+| Frontend lint / typecheck | clean |
+| Live stack | upload -> `ready` (1 chunk, `text-v1:text`) -> retrieval returns the right chunk |
+| `frontend/tests/structure` env-file assertion | **environment-blocked** -- asserts no `.env.local` exists in the tree, which fails identically in the main checkout whenever the app is runnable locally |
+
+---
+
+## Known gaps and deferrals
+
+- **Realtime runtime / RAG integration: deliberately deferred.** No file under
+  `src/modules/runtime/` is touched by this branch. `KnowledgeBaseRetrievalService.query`
+  is the seam: it takes an organization, a file set and a query string, and knows nothing
+  about HTTP, Tools, Assistants or Calls.
+- **Freezing retrieval for Call reproducibility is NOT done.** A Query Tool version snapshot
+  currently stores file *ids*. Replaying a Call through it would retrieve whatever those
+  files contain later, not what they contained then. The runtime slice must freeze the
+  resolved `(fileId, processingVersion, modelKey)` triples into its own Call-scoped snapshot,
+  as the frozen Squad universe does.
+- **`assistant_file_bindings` is untouched.** It predates this slice, is read by Assistant
+  versioning and draft code shared with the active runtime branch, and its `file_id` is
+  still unconstrained text.
+- **No ANN index.** `pgvector` is unavailable on the target PostgreSQL, so retrieval is an
+  exact scan bounded at 50,000 candidate chunks, reporting `truncated` when it hits the cap.
+  Stored vectors are Float32 little-endian -- pgvector's wire format -- so the migration
+  path needs no re-embedding.
+- **Browser E2E: not executed.** Playwright is configured in the repo; the acceptance flow
+  was verified through the running stack over HTTP instead, which is weaker evidence for the
+  UI specifically.
