@@ -77,6 +77,43 @@ export class ToolController {
     return result.entity;
   }
 
+  /**
+   * Review the caller's own draft against the current published version before publishing.
+   *
+   * The ETag is the caller's effective revision, which moves on any draft edit AND on any
+   * publication, so sending it back as `If-Match` to Publish is what proves the commit matches
+   * the review the user actually saw.
+   */
+  @Get(":id/draft/diff")
+  @RequirePermissions("tool:read")
+  async draftDiff(
+    @Param("id") id: string,
+    @CurrentPrincipal() principal: Principal,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    const diff = await this.versions.diffCurrentDraft(principal.orgId, id, principal);
+    reply.header("etag", revisionEtag(diff.effectiveRevision));
+    reply.header("cache-control", "private, no-store");
+    return diff;
+  }
+
+  /** Discard only the signed-in user's unpublished draft. Teammate drafts are untouched. */
+  @Delete(":id/draft")
+  @HttpCode(200)
+  @RequirePermissions("tool:write")
+  async discardDraft(
+    @Param("id") id: string,
+    @Headers("if-match") ifMatch: string | undefined,
+    @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    await this.versions.discardDraft(principal.orgId, id, { principal, requestId }, parseIfMatch(ifMatch));
+    const result = await this.tools.get(principal.orgId, id, principal);
+    reply.header("etag", revisionEtag(result.revision));
+    return result.entity;
+  }
+
   @Post(":id/publish")
   @HttpCode(200)
   @RequirePermissions("tool:write")

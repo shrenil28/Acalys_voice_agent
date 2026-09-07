@@ -242,4 +242,253 @@ describe.sequential("tool versioning and secret-preserving restore", () => {
       await sql.end({ timeout: 2 });
     }
   });
+  it("treats an edit reverted before publishing as a no-op instead of a phantom identical version", async () => {
+    const created = await createTool(app, ownerCookie, "revert_round_trip");
+    const tool = json<any>(created);
+    const configured = await patchTool(app, ownerCookie, tool.id, created.headers.etag as string, {
+      fn: { serverUrl: "https://hooks.example.com/revert" },
+    });
+    const first = await publishTool(app, ownerCookie, tool.id, configured.headers.etag as string);
+    expect(first.statusCode).toBe(200);
+    expect(json<any>(first).version).toBe("v1");
+
+    // Editing creates the per-user draft; reverting empties it but leaves the draft row behind.
+    // That surviving row is what used to force a configuration-identical v2.
+    const edited = await patchTool(app, ownerCookie, tool.id, first.headers.etag as string, { description: "temporary" });
+    expect(edited.statusCode).toBe(200);
+    const reverted = await patchTool(app, ownerCookie, tool.id, edited.headers.etag as string, { description: "" });
+    expect(reverted.statusCode).toBe(200);
+
+    const republish = await publishTool(app, ownerCookie, tool.id, reverted.headers.etag as string);
+    expect(republish.statusCode).toBe(200);
+    expect(json<any>(republish).version).toBe("v1");
+
+    const history = json<any[]>(await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: `/dashboard/v1/tools/${tool.id}/versions`, headers: { cookie: ownerCookie },
+    }));
+    expect(history.map((version: any) => version.label)).toEqual(["v1"]);
+
+    // The no-op consumes the draft, so the editor stops reporting unpublished changes against a
+    // version that already matches it, and a retry converges rather than accumulating versions.
+    expect(json<any>(republish).draft).toBe(false);
+    const retry = await publishTool(app, ownerCookie, tool.id, republish.headers.etag as string);
+    expect(retry.statusCode).toBe(200);
+    expect(json<any>(retry).version).toBe("v1");
+  });
+
+  it("still publishes when only an HTTP header VALUE changed, which no snapshot hash can see", async () => {
+    const created = await createTool(app, ownerCookie, "header_rotation");
+    const tool = json<any>(created);
+    const configured = await patchTool(app, ownerCookie, tool.id, created.headers.etag as string, {
+      fn: { serverUrl: "https://hooks.example.com/rotate", headers: [{ name: "X-Api-Key", value: "original-value" }] },
+    });
+    const first = await publishTool(app, ownerCookie, tool.id, configured.headers.etag as string);
+    expect(json<any>(first).version).toBe("v1");
+
+    // Same header NAME, new value. A version snapshot records `encryptedValueHash` over a freshly
+    // sealed envelope, so hash comparison is useless here in both directions; the no-op check has
+    // to compare decrypted plaintext or it would silently discard this rotation.
+    const rotated = await patchTool(app, ownerCookie, tool.id, first.headers.etag as string, {
+      fn: { serverUrl: "https://hooks.example.com/rotate", headers: [{ name: "X-Api-Key", value: "rotated-value" }] },
+    });
+    expect(rotated.statusCode).toBe(200);
+    const republish = await publishTool(app, ownerCookie, tool.id, rotated.headers.etag as string);
+    expect(republish.statusCode).toBe(200);
+    expect(json<any>(republish).version).toBe("v2");
+
+    const history = json<any[]>(await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: `/dashboard/v1/tools/${tool.id}/versions`, headers: { cookie: ownerCookie },
+    }));
+    expect(history.map((version: any) => version.label)).toEqual(["v2", "v1"]);
+  });
+
+  it("republishing identical configuration after a real change still mints a distinct version", async () => {
+    const created = await createTool(app, ownerCookie, "restore_republish");
+    const tool = json<any>(created);
+    const a = await patchTool(app, ownerCookie, tool.id, created.headers.etag as string, {
+      fn: { serverUrl: "https://hooks.example.com/a" },
+    });
+    const v1 = await publishTool(app, ownerCookie, tool.id, a.headers.etag as string);
+    expect(json<any>(v1).version).toBe("v1");
+    const b = await patchTool(app, ownerCookie, tool.id, v1.headers.etag as string, {
+      fn: { serverUrl: "https://hooks.example.com/b" },
+    });
+    const v2 = await publishTool(app, ownerCookie, tool.id, b.headers.etag as string);
+    expect(json<any>(v2).version).toBe("v2");
+
+    const versions = json<any[]>(await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: `/dashboard/v1/tools/${tool.id}/versions`, headers: { cookie: ownerCookie },
+    }));
+    const v1Row = versions.find((version: any) => version.label === "v1");
+
+    // Restoring v1 makes the draft differ from the CURRENT version (v2), so this is a real change
+    // and must publish. History identity and configuration identity are different concepts: v3
+    // carries v1's configuration hash while being its own immutable version.
+    const restored = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: `/dashboard/v1/tools/${tool.id}/versions/${v1Row.id}/restore`,
+      headers: { cookie: ownerCookie, "if-match": v2.headers.etag as string },
+    });
+    expect(restored.statusCode).toBe(200);
+    const v3 = await publishTool(app, ownerCookie, tool.id, restored.headers.etag as string);
+    expect(v3.statusCode).toBe(200);
+    expect(json<any>(v3).version).toBe("v3");
+
+    const after = json<any[]>(await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: `/dashboard/v1/tools/${tool.id}/versions`, headers: { cookie: ownerCookie },
+    }));
+    expect(after.map((version: any) => version.label)).toEqual(["v3", "v2", "v1"]);
+    const v3Row = after.find((version: any) => version.label === "v3");
+    expect(v3Row.snapshotHash).toBe(v1Row.snapshotHash);
+    expect(v3Row.id).not.toBe(v1Row.id);
+  });
+  it("reviews a draft against the current published version without ever disclosing a header value", async () => {
+    const created = await createTool(app, ownerCookie, "draft_review");
+    const tool = json<any>(created);
+    const configured = await patchTool(app, ownerCookie, tool.id, created.headers.etag as string, {
+      description: "original description",
+      fn: { serverUrl: "https://hooks.example.com/review", headers: [{ name: "X-Api-Key", value: "original-secret-value" }] },
+    });
+    const first = await publishTool(app, ownerCookie, tool.id, configured.headers.etag as string);
+    expect(json<any>(first).version).toBe("v1");
+
+    // Nothing edited yet: the review must report a clean draft rather than inventing changes.
+    const clean = await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: `/dashboard/v1/tools/${tool.id}/draft/diff`, headers: { cookie: ownerCookie },
+    });
+    expect(clean.statusCode).toBe(200);
+    expect(json<any>(clean).hasDraft).toBe(false);
+    expect(json<any>(clean).changes).toEqual([]);
+    expect(json<any>(clean).baseVersion.label).toBe("v1");
+    expect(clean.headers["cache-control"]).toBe("private, no-store");
+
+    const edited = await patchTool(app, ownerCookie, tool.id, first.headers.etag as string, {
+      description: "revised description",
+      fn: { serverUrl: "https://hooks.example.com/review", headers: [{ name: "X-Api-Key", value: "rotated-secret-value" }] },
+    });
+    expect(edited.statusCode).toBe(200);
+
+    const review = await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: `/dashboard/v1/tools/${tool.id}/draft/diff`, headers: { cookie: ownerCookie },
+    });
+    expect(review.statusCode).toBe(200);
+    const diff = json<any>(review);
+    expect(diff.hasDraft).toBe(true);
+    expect(diff.baseVersion.label).toBe("v1");
+
+    const byPath = Object.fromEntries(diff.changes.map((change: any) => [change.path, change]));
+    expect(byPath["/description"]).toMatchObject({
+      kind: "changed", before: "original description", after: "revised description",
+    });
+    // The rotation is visible as an event, with markers standing in for both values. A name-only
+    // comparison would have reported no change at all here.
+    expect(byPath["/headers/0/value"]).toMatchObject({
+      kind: "changed", before: "[redacted]", after: "[replacement secret]",
+    });
+
+    const serialized = review.body;
+    expect(serialized).not.toContain("original-secret-value");
+    expect(serialized).not.toContain("rotated-secret-value");
+
+    // The review ETag is the effective revision, so publishing it commits exactly what was read.
+    const published = await publishTool(app, ownerCookie, tool.id, review.headers.etag as string);
+    expect(published.statusCode).toBe(200);
+    expect(json<any>(published).version).toBe("v2");
+  });
+
+  it("compares a version against its predecessor and exports the selected immutable version", async () => {
+    const created = await createTool(app, ownerCookie, "compare_export");
+    const tool = json<any>(created);
+    const a = await patchTool(app, ownerCookie, tool.id, created.headers.etag as string, {
+      description: "first", fn: { serverUrl: "https://hooks.example.com/one", headers: [{ name: "X-Secret", value: "export-secret-value" }] },
+    });
+    const v1 = await publishTool(app, ownerCookie, tool.id, a.headers.etag as string);
+    const b = await patchTool(app, ownerCookie, tool.id, v1.headers.etag as string, { description: "second" });
+    const v2 = await publishTool(app, ownerCookie, tool.id, b.headers.etag as string);
+    expect(json<any>(v2).version).toBe("v2");
+
+    const versions = json<any[]>(await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: `/dashboard/v1/tools/${tool.id}/versions`, headers: { cookie: ownerCookie },
+    }));
+    const v1Row = versions.find((version: any) => version.label === "v1");
+    const v2Row = versions.find((version: any) => version.label === "v2");
+
+    const comparison = await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: `/dashboard/v1/tools/${tool.id}/versions/${v2Row.id}/compare`, headers: { cookie: ownerCookie },
+    });
+    expect(comparison.statusCode).toBe(200);
+    const compared = json<any>(comparison);
+    expect(compared.baseVersion.label).toBe("v1");
+    expect(compared.targetVersion.label).toBe("v2");
+    expect(compared.changes).toContainEqual({
+      path: "/description", kind: "changed", before: "first", after: "second",
+    });
+    expect(comparison.body).not.toContain("export-secret-value");
+
+    // The first version has no predecessor, and saying so beats comparing it against nothing.
+    const noPrevious = await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: `/dashboard/v1/tools/${tool.id}/versions/${v1Row.id}/compare`, headers: { cookie: ownerCookie },
+    });
+    expect(noPrevious.statusCode).toBe(409);
+    expect(json<any>(noPrevious).error.code).toBe("TOOL_VERSION_HAS_NO_PREVIOUS");
+
+    // Export returns the SELECTED version, not Latest, and carries no decrypted secret.
+    const exported = await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: `/dashboard/v1/tools/${tool.id}/versions/${v1Row.id}/export`, headers: { cookie: ownerCookie },
+    });
+    expect(exported.statusCode).toBe(200);
+    expect(exported.headers["cache-control"]).toBe("private, no-store");
+    expect(String(exported.headers["content-disposition"])).toContain("v1.json");
+    const snapshot = json<any>(exported);
+    expect(snapshot.description).toBe("first");
+    expect(snapshot.headers).toEqual([{ name: "X-Secret", encryptedValueHash: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
+    expect(exported.body).not.toContain("export-secret-value");
+
+    const other = await signup(app, "tool-compare-other@example.com", "Other Compare Org");
+    for (const url of [
+      `/dashboard/v1/tools/${tool.id}/versions/${v1Row.id}/export`,
+      `/dashboard/v1/tools/${tool.id}/versions/${v2Row.id}/compare`,
+      `/dashboard/v1/tools/${tool.id}/draft/diff`,
+    ]) {
+      const crossTenant = await app.getHttpAdapter().getInstance().inject({
+        method: "GET", url, headers: { cookie: other.cookie },
+      });
+      expect(crossTenant.statusCode).toBe(404);
+    }
+  });
+
+  it("discards only the caller's draft and leaves the published Tool and teammate drafts alone", async () => {
+    const created = await createTool(app, ownerCookie, "discard_draft");
+    const tool = json<any>(created);
+    const configured = await patchTool(app, ownerCookie, tool.id, created.headers.etag as string, {
+      description: "published state", fn: { serverUrl: "https://hooks.example.com/discard" },
+    });
+    const first = await publishTool(app, ownerCookie, tool.id, configured.headers.etag as string);
+    expect(json<any>(first).version).toBe("v1");
+
+    const edited = await patchTool(app, ownerCookie, tool.id, first.headers.etag as string, { description: "unsaved work" });
+    expect(json<any>(edited).description).toBe("unsaved work");
+
+    const discarded = await app.getHttpAdapter().getInstance().inject({
+      method: "DELETE", url: `/dashboard/v1/tools/${tool.id}/draft`,
+      headers: { cookie: ownerCookie, "if-match": edited.headers.etag as string },
+    });
+    expect(discarded.statusCode).toBe(200);
+    expect(json<any>(discarded).description).toBe("published state");
+    expect(json<any>(discarded).draft).toBe(false);
+    expect(json<any>(discarded).version).toBe("v1");
+
+    // Discarding twice is a retry-safe no-op rather than a 404 on the second click.
+    const again = await app.getHttpAdapter().getInstance().inject({
+      method: "DELETE", url: `/dashboard/v1/tools/${tool.id}/draft`,
+      headers: { cookie: ownerCookie, "if-match": discarded.headers.etag as string },
+    });
+    expect(again.statusCode).toBe(200);
+    expect(json<any>(again).description).toBe("published state");
+
+    const history = json<any[]>(await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: `/dashboard/v1/tools/${tool.id}/versions`, headers: { cookie: ownerCookie },
+    }));
+    expect(history.map((version: any) => version.label)).toEqual(["v1"]);
+  });
+
 });

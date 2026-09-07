@@ -86,7 +86,18 @@ export type DispatchClaim = {
   runtime: {
     assistantVersionId: string;
     assistantVersion: string;
-    toolVersions: Array<{ toolId: string; toolVersionId: string; toolVersion: string }>;
+    /**
+     * Mirrors the durable provenance record. The selection fields are optional because rows
+     * written before migration 0054 do not carry them and that history is never rewritten.
+     */
+    toolVersions: Array<{
+      toolId: string;
+      toolVersionId: string;
+      toolVersion: string;
+      selectionMode?: "latest" | "pinned";
+      requestedVersion?: string | null;
+      configHash?: string;
+    }>;
   };
 };
 

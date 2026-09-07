@@ -1076,7 +1076,24 @@ export const callRuntimeResolutions = pgTable(
      * a gap in the record for one admitted under C.4D.
      */
     arrivalTruthVersion: integer("arrival_truth_version"),
-    toolVersions: jsonb("tool_versions").$type<Array<{ toolId: string; toolVersionId: string; toolVersion: string }>>().notNull().default([]),
+    /**
+     * Which immutable Tool version executed for this Call, and how it was chosen.
+     *
+     * `selectionMode`/`requestedVersion`/`configHash` are optional because rows written before
+     * migration 0054 do not carry them and this history is never rewritten. A `latest` entry has
+     * no `requestedVersion`: the Assistant asked for no particular label, and recording one would
+     * make a floating reference look retrospectively pinned. The key set is a closed allowlist
+     * enforced by `validate_call_runtime_resolution`, so executable configuration and secrets
+     * cannot be stored here even by a caller that tries.
+     */
+    toolVersions: jsonb("tool_versions").$type<Array<{
+      toolId: string;
+      toolVersionId: string;
+      toolVersion: string;
+      selectionMode?: "latest" | "pinned";
+      requestedVersion?: string | null;
+      configHash?: string;
+    }>>().notNull().default([]),
     /** Set for a Squad Call: the Squad, the member that answered, and every admitted member. */
     squadId: text("squad_id"),
     squadEntryMemberName: text("squad_entry_member_name"),

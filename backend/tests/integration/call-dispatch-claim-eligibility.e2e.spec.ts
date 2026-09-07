@@ -314,6 +314,18 @@ describe.sequential("Phase 1B.2.1 dispatcher claim eligibility", () => {
     expect(byTool.get(latest.tool.id)?.toolVersion).toBe("v2");
     expect(byTool.get(pinned.tool.id)?.toolVersion).toBe("v1");
     expect(byTool.get(pinned.tool.id)?.toolVersionId).toBe(pinnedV1Id);
+
+    // How each version was CHOSEN, not just which one won. Latest resolved to v2 at admission and
+    // must not read as though v2 had been pinned; the pinned binding records the label it asked
+    // for. Without this an investigator cannot tell a floating reference from a frozen one after
+    // the Tool has moved on.
+    expect(byTool.get(latest.tool.id)?.selectionMode).toBe("latest");
+    expect(byTool.get(latest.tool.id)?.requestedVersion).toBeUndefined();
+    expect(byTool.get(pinned.tool.id)?.selectionMode).toBe("pinned");
+    expect(byTool.get(pinned.tool.id)?.requestedVersion).toBe("v1");
+    expect(byTool.get(latest.tool.id)?.configHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(byTool.get(pinned.tool.id)?.configHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(byTool.get(latest.tool.id)?.configHash).not.toBe(byTool.get(pinned.tool.id)?.configHash);
   });
 
   it("preserves saved Squad identity through dispatcher admission and historical Squad soft deletion", async () => {

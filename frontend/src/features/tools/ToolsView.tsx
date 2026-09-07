@@ -10,7 +10,10 @@ import type { AcalysTool } from "@/types/acalys-tool";
 
 export function ToolsView({ selectedId }: { selectedId?: string }) {
   const router = useRouter();
-  const { tools, hydrated, error, createTool, updateTool, deleteTool, publishTool } = useTools();
+  const {
+    tools, hydrated, error, createTool, updateTool, deleteTool, publishTool,
+    listVersions, loadDraftDiff, loadVersionChanges, restoreVersion, discardDraft, exportVersion,
+  } = useTools();
   const [query, setQuery] = useState("");
   const [listCollapsed, setListCollapsed] = useState(false);
 
@@ -40,6 +43,18 @@ export function ToolsView({ selectedId }: { selectedId?: string }) {
           onToggleList={() => setListCollapsed((v) => !v)}
           onChange={(updates: Partial<AcalysTool>) => updateTool(selected.id, updates)}
           onPublish={() => { void publishTool(selected.id); }}
+          onPublishWithNotes={(metadata) => publishTool(selected.id, metadata)}
+          onLoadVersions={() => listVersions(selected.id)}
+          onLoadDraftDiff={() => loadDraftDiff(selected.id)}
+          onLoadVersionChanges={async (versionId) => {
+            const comparison = await loadVersionChanges(selected.id, versionId);
+            // The menu shows what a version changed and against which predecessor. Flattening
+            // here keeps the presentation component unaware of the comparison envelope.
+            return comparison ? { changes: comparison.changes, baseLabel: comparison.baseVersion.label } : null;
+          }}
+          onRestoreVersion={(versionId) => restoreVersion(selected.id, versionId)}
+          onExportVersion={(versionId, label) => exportVersion(selected.id, versionId, label)}
+          onDiscardDraft={() => discardDraft(selected.id)}
           onDelete={() => {
             void deleteTool(selected.id).then((deleted) => {
               if (deleted) router.push("/tools");

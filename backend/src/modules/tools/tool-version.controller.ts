@@ -36,6 +36,39 @@ export class ToolVersionController {
     return this.versions.get(principal.orgId, toolId, versionId);
   }
 
+  @Get(":versionId/compare")
+  @RequirePermissions("tool:read")
+  compare(
+    @Param("toolId") toolId: string,
+    @Param("versionId") versionId: string,
+    @CurrentPrincipal() principal: Principal,
+  ) {
+    return this.versions.compare(principal.orgId, toolId, versionId);
+  }
+
+  /**
+   * Canonical JSON of one immutable version, as a download.
+   *
+   * `no-store` because a version export is tenant configuration that must not sit in a shared
+   * cache, and the filename is built from a sanitized label so a version name can never steer
+   * the Content-Disposition header.
+   */
+  @Get(":versionId/export")
+  @RequirePermissions("tool:read")
+  async exportVersion(
+    @Param("toolId") toolId: string,
+    @Param("versionId") versionId: string,
+    @CurrentPrincipal() principal: Principal,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    const exported = await this.versions.exportSnapshot(principal.orgId, toolId, versionId);
+    const safeLabel = exported.label.replace(/[^A-Za-z0-9._-]/g, "_");
+    const safeTool = toolId.replace(/[^A-Za-z0-9._-]/g, "_");
+    reply.header("content-disposition", `attachment; filename="tool-${safeTool}-${safeLabel}.json"`);
+    reply.header("cache-control", "private, no-store");
+    return exported.snapshot;
+  }
+
   @Patch(":versionId")
   @RequirePermissions("tool:write")
   patchMetadata(

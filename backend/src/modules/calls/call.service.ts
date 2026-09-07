@@ -571,10 +571,18 @@ export class CallService {
       assistantVersionLabel: runtime.assistantVersion,
       arrivalTruthVersion: ARRIVAL_TRUTH_VERSION,
       selectedBy: runtime.selectedBy,
+      // Provenance, not configuration: enough to answer "which Tool version executed for this
+      // Call, and was it pinned or whatever Latest was at admission" long after the Tool has been
+      // republished, restored or deleted. A `latest` selection deliberately records no requested
+      // label -- it asked for none -- so a floating reference never reads as retrospectively
+      // pinned. The database enforces both that rule and the closed key allowlist.
       toolVersions: runtime.reusableTools.map((tool) => ({
         toolId: tool.toolId,
         toolVersionId: tool.versionId,
         toolVersion: tool.versionLabel,
+        selectionMode: tool.versionMode,
+        ...(tool.versionMode === "pinned" ? { requestedVersion: tool.versionLabel } : {}),
+        configHash: tool.snapshotHash,
       })),
       warnings: runtime.warnings.map((warning) => ({ code: warning.code, message: warning.message })),
       ...(squadGraph && squadGraph.members.length > 0

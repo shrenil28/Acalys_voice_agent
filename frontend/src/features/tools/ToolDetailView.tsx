@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { ArrowUpRight, Check, ChevronDown, Code2, Copy, MoreVertical } from "lucide-react";
+import { ArrowUpRight, Check, ChevronDown, Code2, Copy, MoreVertical, RotateCcw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { ComposerIcon, SidebarCollapseIcon } from "@/components/dashboard/icons";
 import { useDismiss } from "../assistants/panel-primitives";
@@ -10,6 +10,9 @@ import { toolTypeDef } from "./tool-types";
 import { ToolTypeSections } from "./ToolTypeSections";
 import { OptionsFields, hasExecutionOptions, hasOwnSettingsCard } from "./ToolExecutionSections";
 import { MessagesCard } from "./MessagesCard";
+import { ToolVersionMenu } from "./ToolVersionMenu";
+import { ToolPublishDialog } from "./ToolPublishDialog";
+import type { ToolConfigurationChange, ToolDraftDiff, ToolVersion } from "@/lib/api/tools";
 import type { AcalysTool } from "@/types/acalys-tool";
 import { acalysDocsUrl } from "@/lib/product-links";
 
@@ -20,7 +23,16 @@ type ToolDetailViewProps = {
   listCollapsed: boolean;
   onToggleList: () => void;
   onChange: (updates: Partial<AcalysTool>) => void;
+  /** Quick Publish: no version annotations, no review step. */
   onPublish: () => void;
+  /** Publish with a name/description, after reviewing the diff. */
+  onPublishWithNotes: (metadata: { name?: string; description?: string }) => Promise<boolean>;
+  onLoadVersions: () => Promise<ToolVersion[]>;
+  onLoadDraftDiff: () => Promise<ToolDraftDiff | null>;
+  onLoadVersionChanges: (versionId: string) => Promise<{ changes: ToolConfigurationChange[]; baseLabel: string } | null>;
+  onRestoreVersion: (versionId: string) => Promise<boolean>;
+  onExportVersion: (versionId: string, label: string) => Promise<boolean>;
+  onDiscardDraft: () => Promise<boolean>;
   onDelete: () => void;
 };
 
@@ -30,11 +42,24 @@ export function ToolDetailView({
   onToggleList,
   onChange,
   onPublish,
+  onPublishWithNotes,
+  onLoadVersions,
+  onLoadDraftDiff,
+  onLoadVersionChanges,
+  onRestoreVersion,
+  onExportVersion,
+  onDiscardDraft,
   onDelete,
 }: ToolDetailViewProps) {
   const [copied, setCopied] = useState(false);
   const [showMore, setShowMore] = useState(false);
+  const [showPublishMenu, setShowPublishMenu] = useState(false);
+  const [showPublishDialog, setShowPublishDialog] = useState(false);
+  const [publishDiff, setPublishDiff] = useState<ToolDraftDiff | null>(null);
+  const [loadingDiff, setLoadingDiff] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
   const moreRef = useDismiss(showMore, () => setShowMore(false));
+  const publishMenuRef = useDismiss(showPublishMenu, () => setShowPublishMenu(false));
 
   const type = toolTypeDef(tool.apiType);
   const TypeIcon = type.icon;
@@ -73,19 +98,14 @@ export function ToolDetailView({
               <span className="shrink-0 rounded-md bg-white/10 px-1.5 py-0.5 text-[11px] text-white/60">
                 {tool.apiType}
               </span>
-              <button
-                type="button"
-                aria-label={`Tool versions: ${tool.version} is current`}
-                className={cn(
-                  "flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md border px-1 py-0.5 font-mono text-[10px] font-medium leading-[10px] transition-colors",
-                  tool.draft
-                    ? "border-amber-500/40 text-amber-400 hover:bg-amber-500/10"
-                    : "border-teal-500/40 text-teal-500 hover:bg-teal-500/10",
-                )}
-              >
-                {tool.draft ? "Draft" : tool.version}
-                <ChevronDown className="h-2.5 w-2.5" />
-              </button>
+              <ToolVersionMenu
+                label={tool.version}
+                hasDraft={Boolean(tool.draft)}
+                onLoadVersions={onLoadVersions}
+                onLoadChanges={onLoadVersionChanges}
+                onRestore={onRestoreVersion}
+                onExport={onExportVersion}
+              />
             </div>
             <div className="mt-0.5 flex items-center gap-2">
               <button
@@ -148,18 +168,62 @@ export function ToolDetailView({
               <Check className="h-4 w-4" />
               {tool.draft ? "Publish" : "Published"}
             </button>
-            <button
-              type="button"
-              aria-label="Publish options"
-              className={cn(
-                "flex cursor-pointer items-center rounded-r-md border-l px-1.5 text-white transition-colors",
-                tool.draft
-                  ? "border-amber-600/60 bg-amber-500 hover:bg-amber-400"
-                  : "border-teal-700/60 bg-teal-600 hover:bg-teal-500",
-              )}
-            >
-              <ChevronDown className="h-4 w-4" />
-            </button>
+            <div ref={publishMenuRef} className="relative flex items-stretch">
+              <button
+                type="button"
+                aria-label="Publish options"
+                aria-expanded={showPublishMenu}
+                onClick={() => setShowPublishMenu((value) => !value)}
+                className={cn(
+                  "flex cursor-pointer items-center rounded-r-md border-l px-1.5 text-white transition-colors",
+                  tool.draft
+                    ? "border-amber-600/60 bg-amber-500 hover:bg-amber-400"
+                    : "border-teal-700/60 bg-teal-600 hover:bg-teal-500",
+                )}
+              >
+                <ChevronDown className="h-4 w-4" />
+              </button>
+              {showPublishMenu ? (
+                <div className="absolute right-0 top-9 z-[80] w-56 rounded-md border border-zinc-700 bg-neutral-900 py-1 shadow-2xl">
+                  <button
+                    type="button"
+                    disabled={!tool.draft}
+                    onClick={() => {
+                      // Opened and loaded together, so the dialog never offers Publish before the
+                      // changes it is asking the user to approve are on screen.
+                      setShowPublishMenu(false);
+                      setPublishDiff(null);
+                      setShowPublishDialog(true);
+                      setLoadingDiff(true);
+                      void onLoadDraftDiff()
+                        .then((loaded) => setPublishDiff(loaded))
+                        .finally(() => setLoadingDiff(false));
+                    }}
+                    className="w-full cursor-pointer px-3 py-2 text-left text-sm text-white transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Publish with notes…
+                    <span className="mt-0.5 block text-[11px] text-white/40">Review changes and name the version</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!tool.draft || discarding}
+                    onClick={async () => {
+                      setShowPublishMenu(false);
+                      setDiscarding(true);
+                      await onDiscardDraft();
+                      setDiscarding(false);
+                    }}
+                    className="w-full cursor-pointer px-3 py-2 text-left text-sm text-red-400 transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      Discard Changes
+                    </span>
+                    <span className="mt-0.5 block text-[11px] text-white/40">Return to the published version</span>
+                  </button>
+                </div>
+              ) : null}
+            </div>
           </div>
 
           <div ref={moreRef} className="relative">
@@ -253,6 +317,15 @@ export function ToolDetailView({
           <MessagesCard tool={tool} onChange={onChange} />
         </div>
       </div>
+
+      <ToolPublishDialog
+        open={showPublishDialog}
+        toolName={tool.name}
+        diff={publishDiff}
+        loading={loadingDiff}
+        onClose={() => setShowPublishDialog(false)}
+        onPublish={onPublishWithNotes}
+      />
     </div>
   );
 }

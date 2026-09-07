@@ -306,6 +306,52 @@ describe.sequential("Phase 1B.2.1 direct-SQL dispatcher invariants", () => {
     `).rejects.toMatchObject({ code: "23514" });
   });
 
+  it("rejects forged Tool-version resolution provenance", async () => {
+    harness = await createDispatcherHarness();
+    const owner = await createTenant(harness, "provenance-owner");
+    const call = await createWebCall(harness, owner);
+    const version = await publishedAssistantVersion(harness, owner.assistantId);
+
+    const insertProvenance = (id: string, entry: unknown) => harness!.sql`
+      INSERT INTO call_runtime_resolutions (
+        id, org_id, call_id, assistant_id, assistant_version_id, assistant_version_label,
+        selected_by, tool_versions, warnings, resolved_at, created_at
+      ) VALUES (
+        ${id}, ${owner.orgId}, ${call.id}, ${owner.assistantId}, ${version.id}, ${version.label},
+        'current', ${JSON.stringify([entry])}::jsonb, '[]'::jsonb, now(), now()
+      )
+    `;
+
+    // Only 'latest' and 'pinned' are selection modes. An unrecognized one would make the record
+    // unreadable by anything that later reasons about how a version was chosen.
+    await expect(insertProvenance("callrr_prov_mode", {
+      toolId: "tool_x", toolVersionId: "toolv_x", toolVersion: "v1", selectionMode: "whatever",
+    })).rejects.toMatchObject({ code: "23514" });
+
+    // A Latest selection asked for no particular label. Recording one would make a floating
+    // reference look retrospectively pinned -- the exact confusion this record exists to settle.
+    await expect(insertProvenance("callrr_prov_latest_label", {
+      toolId: "tool_x", toolVersionId: "toolv_x", toolVersion: "v1", selectionMode: "latest", requestedVersion: "v1",
+    })).rejects.toMatchObject({ code: "23514" });
+
+    // A pinned selection must say which label it asked for.
+    await expect(insertProvenance("callrr_prov_pinned_missing", {
+      toolId: "tool_x", toolVersionId: "toolv_x", toolVersion: "v1", selectionMode: "pinned",
+    })).rejects.toMatchObject({ code: "23514" });
+
+    // ...and it must be the label that actually resolved. A record claiming v3 was requested
+    // while v1 executed would send an incident investigation the wrong way.
+    await expect(insertProvenance("callrr_prov_pinned_mismatch", {
+      toolId: "tool_x", toolVersionId: "toolv_x", toolVersion: "v1", selectionMode: "pinned", requestedVersion: "v3",
+    })).rejects.toMatchObject({ code: "23514" });
+
+    // The widened key set is still a closed allowlist, so provenance can never grow into a place
+    // executable configuration or secrets could be stored.
+    await expect(insertProvenance("callrr_prov_extra_key", {
+      toolId: "tool_x", toolVersionId: "toolv_x", toolVersion: "v1", selectionMode: "latest", serverUrl: "https://evil.example.com",
+    })).rejects.toMatchObject({ code: "23514" });
+  });
+
   it("rejects concurrency limit reduction below committed usage and any active counter forgery", async () => {
     harness = await createDispatcherHarness();
     const tenant = await createTenant(harness, "limit-counter");
