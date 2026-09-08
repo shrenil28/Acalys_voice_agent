@@ -123,4 +123,48 @@ describe("assertExecutablePipeline", () => {
     expect(rendered).not.toContain("charge_card");
     expect(rendered).not.toContain("secret-model");
   });
+
+  const rejection_ = rejection;
+
+  it("refuses a fallback voice this deployment has no adapter for", () => {
+    // A fallback is reached exactly when the primary has already failed -- the worst possible
+    // moment to discover there is no adapter for it. Admission turns that into a Call that
+    // never starts, naming the provider.
+    const rejection = rejection_(snapshot({
+      voice: {
+        provider: "acalys", voiceId: "v", name: "V",
+        fallbackPlan: { voices: [{ provider: "elevenlabs", voiceId: "e", name: "E" }] },
+      } as never,
+    }));
+    expect(rejection.details.unsupported).toMatchObject({ voiceFallback: "elevenlabs" });
+    // The primary is fine, so it must not be reported as the problem.
+    expect(rejection.details.unsupported).not.toHaveProperty("voice");
+  });
+
+  it("accepts a fallback plan this deployment can actually drive", () => {
+    expect(() => assertExecutablePipeline(snapshot({
+      voice: {
+        provider: "acalys", voiceId: "v", name: "V",
+        fallbackPlan: { voices: [
+          { provider: "openai", voiceId: "shimmer", name: "Shimmer" },
+          { provider: "deepgram", voiceId: "aura", name: "Aura" },
+        ] },
+      } as never,
+    }))).not.toThrow();
+  });
+
+  it("names every unexecutable fallback once, in a stable order", () => {
+    // This reaches a Call failure reason, so it must read the same way twice.
+    const rejection = rejection_(snapshot({
+      voice: {
+        provider: "acalys", voiceId: "v", name: "V",
+        fallbackPlan: { voices: [
+          { provider: "rime", voiceId: "a", name: "A" },
+          { provider: "elevenlabs", voiceId: "b", name: "B" },
+          { provider: "rime", voiceId: "c", name: "C" },
+        ] },
+      } as never,
+    }));
+    expect(rejection.details.unsupported).toMatchObject({ voiceFallback: "elevenlabs,rime" });
+  });
 });

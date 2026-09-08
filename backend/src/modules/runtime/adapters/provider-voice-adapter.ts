@@ -6,6 +6,25 @@ const MAX_SYNTHESIS_CHARS = 1_800;
 
 export type ExecutableVoiceProvider = "acalys" | "deepgram" | "openai";
 
+const EXECUTABLE_VOICE_PROVIDERS = new Set<string>(["acalys", "deepgram", "openai"]);
+
+/**
+ * Narrows a provider name this adapter can actually drive.
+ *
+ * Needed because a FALLBACK voice comes from customer configuration, and the Assistant schema
+ * accepts ten voice providers while three have adapters. A cast would build an adapter that
+ * silently synthesized through the wrong engine.
+ *
+ * Admission refuses an unexecutable fallback long before this runs; this is the boundary that
+ * makes that refusal load-bearing rather than merely conventional.
+ */
+export function assertExecutableVoiceProvider(providerKey: string): ExecutableVoiceProvider {
+  if (!EXECUTABLE_VOICE_PROVIDERS.has(providerKey)) {
+    throw new Error(`This runtime has no voice adapter for ${providerKey}.`);
+  }
+  return providerKey as ExecutableVoiceProvider;
+}
+
 export class ProviderVoiceAdapter implements VoiceAdapter {
   /**
    * Takes a per-provider secret lookup rather than a bag of keys.

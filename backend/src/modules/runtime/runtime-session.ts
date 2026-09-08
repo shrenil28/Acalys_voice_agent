@@ -1,4 +1,5 @@
 import type { FrozenProviderAccount } from "../credentials/provider-account-resolver.service.js";
+import { decideProviderRecovery } from "./runtime-provider-recovery.js";
 import {
   classifyProviderFailure,
   type ClassifiedProviderFailure,
@@ -320,7 +321,21 @@ export class RuntimeSession {
 
   constructor(
     private readonly admission: AdmittedAssistantRuntime,
-    private readonly adapters: { realtime: RealtimeAdapter; transcriber: TranscriberAdapter; model: ModelAdapter; voice: VoiceAdapter },
+    private readonly adapters: {
+      realtime: RealtimeAdapter;
+      transcriber: TranscriberAdapter;
+      model: ModelAdapter;
+      voice: VoiceAdapter;
+      /**
+       * Builds a voice adapter for another provider, for fallback.
+       *
+       * Optional: a deployment that supplies none simply cannot fall back across providers,
+       * and `speak` refuses rather than pretending. Round 3A resolved the secrets for EVERY
+       * executable provider up front, so this costs no database access mid-utterance -- which
+       * is what makes falling back affordable while a caller waits.
+       */
+      voiceFor?: (provider: string) => VoiceAdapter;
+    },
     /**
      * The executable tool set. Supplied by the worker after admission is rechecked; omitted,
      * the session runs with the inline tools alone.
@@ -1593,12 +1608,36 @@ export class RuntimeSession {
     const voiceKey = `voice:${this.responseOrdinal}`;
     const voiceStartedAt = Date.now();
     let audioFrames = 0;
+
+    /**
+     * The primary voice, then whatever the fallback plan lists, in order.
+     *
+     * Built per utterance rather than held on the session: the ACTIVE member owns the plan, so
+     * a Squad handoff changes it, and a plan captured at session start would keep speaking the
+     * entry member's alternatives after the conversation had moved on.
+     */
+    const plan = [voice, ...(voice.fallbackPlan?.voices ?? [])];
+    let planIndex = 0;
+    let attemptsAgainstProvider = 0;
+
     try {
-      for await (const frame of this.adapters.voice.synthesize({
+      while (true) {
+      const chosen = plan[planIndex]!;
+      const adapter = planIndex === 0
+        ? this.adapters.voice
+        : this.adapters.voiceFor?.(chosen.provider);
+      if (!adapter) {
+        // A deployment with no factory cannot drive an alternative provider. Refusing is the
+        // honest outcome; carrying on with the primary adapter would speak the fallback's
+        // voiceId in the primary's voice, which is not what anybody configured.
+        throw new Error("Voice fallback is configured but this runtime cannot build the alternative adapter.");
+      }
+      try {
+      for await (const frame of adapter.synthesize({
         text: normalized,
-        voiceId: voice.voiceId,
-        ...(voice.model === undefined ? {} : { model: voice.model }),
-        ...(voice.speed === undefined ? {} : { speed: voice.speed }),
+        voiceId: chosen.voiceId,
+        ...(chosen.model === undefined ? {} : { model: chosen.model }),
+        ...(chosen.speed === undefined ? {} : { speed: chosen.speed }),
       }, controller.signal)) {
         if (controller.signal.aborted || this.state !== "running") return;
         if (
@@ -1621,22 +1660,73 @@ export class RuntimeSession {
         outcome: controller.signal.aborted ? "aborted" : "success",
         durationMs: Date.now() - voiceStartedAt,
         // Frame count and text LENGTH. What was spoken belongs to the transcript, under the
-        // transcript's own policy.
-        payload: { frameCount: audioFrames, characterCount: normalized.length },
+        // transcript's own policy. `voiceProvider` is recorded because after a fallback it is
+        // no longer the one the Assistant is configured with.
+        payload: {
+          frameCount: audioFrames,
+          characterCount: normalized.length,
+          voiceProvider: chosen.provider,
+          ...(planIndex > 0 ? { fallbackDepth: planIndex } : {}),
+        },
       });
       if (!controller.signal.aborted && this.state === "running" && record) {
         await this.commitMessage({ role: "assistant", content: normalized });
       }
+      return;
+      } catch (attemptError) {
+        // Local interruption is not a provider failure. The controller, not an SDK error
+        // class, is authoritative for it -- some SDKs reject with provider-specific errors
+        // after cancellation.
+        if (controller.signal.aborted || this.state !== "running") throw attemptError;
+
+        const failure = classifyProviderFailure(attemptError, { role: "voice", providerKey: chosen.provider });
+        const recovery = decideProviderRecovery({
+          failure,
+          attemptsAgainstProvider,
+          elapsedMs: Date.now() - voiceStartedAt,
+          remainingAlternatives: plan.length - planIndex - 1,
+          // The constraint that decides whether recovery is possible at all: once frames are
+          // playing, both a retry and a fallback restart the utterance and the caller hears
+          // the first half twice.
+          hasEmittedAudio: audioFrames > 0,
+        });
+
+        await this.logEvent("voice.synthesis.failed", `${voiceKey}:failed:${planIndex}:${attemptsAgainstProvider}`, {
+          outcome: "failed",
+          errorCode: failure.code,
+          durationMs: Date.now() - voiceStartedAt,
+          payload: {
+            characterCount: normalized.length,
+            voiceProvider: chosen.provider,
+            owner: failure.owner,
+            recovery: recovery.action,
+            ...(recovery.action === "fail" ? { refusal: recovery.reason } : {}),
+          },
+        });
+
+        if (recovery.action === "fail") throw attemptError;
+        if (recovery.action === "retry") {
+          attemptsAgainstProvider += 1;
+          await new Promise<void>((resolve) => { setTimeout(resolve, recovery.afterMs); });
+          continue;
+        }
+        planIndex += 1;
+        attemptsAgainstProvider = 0;
+      }
+      }
     } catch (error) {
-      await this.logEvent("voice.synthesis.failed", `${voiceKey}:failed`, {
-        outcome: controller.signal.aborted ? "aborted" : "failed",
-        errorCode: controller.signal.aborted ? "aborted" : "voice_synthesis_failed",
-        durationMs: Date.now() - voiceStartedAt,
-        payload: { characterCount: normalized.length },
-      });
-      // Some SDKs reject with provider-specific errors instead of AbortError after cancellation.
-      // The controller, not an SDK error class, is authoritative for local interruption intent.
-      if (!controller.signal.aborted) throw error;
+      // Reached only for an abort, or once recovery has refused. The per-attempt log above
+      // already recorded the provider-shaped detail.
+      if (controller.signal.aborted) {
+        await this.logEvent("voice.synthesis.failed", `${voiceKey}:aborted`, {
+          outcome: "aborted",
+          errorCode: "aborted",
+          durationMs: Date.now() - voiceStartedAt,
+          payload: { characterCount: normalized.length },
+        });
+        return;
+      }
+      throw error;
     } finally {
       if (owned && this.response === controller) {
         this.response = null;

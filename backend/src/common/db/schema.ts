@@ -247,7 +247,7 @@ export type ModelConfig = {
   firstMessageMode: "assistant-speaks-first" | "user-speaks-first" | "assistant-speaks-first-with-model-generated-message";
 };
 
-export type VoiceConfig = {
+export type VoiceChoice = {
   provider: "acalys" | "vapi" | "elevenlabs" | "playht" | "azure" | "cartesia" | "deepgram" | "openai" | "rime" | "lmnt";
   voiceId: string;
   name: string;
@@ -255,6 +255,15 @@ export type VoiceConfig = {
   speed?: number;
   stability?: number;
   similarityBoost?: number;
+};
+
+export type VoiceConfig = VoiceChoice & {
+  /**
+   * Voices tried in order when the primary fails. Absent means a voice failure ends the Call,
+   * which stays the default: substituting a voice the customer did not choose would change
+   * what their caller hears without being asked.
+   */
+  fallbackPlan?: { voices: VoiceChoice[] };
 };
 
 export type AnalysisConfig = {

@@ -9,7 +9,7 @@ import { runtimeWorkerEnv } from "../config/env.js";
 import { DeepgramTranscriberAdapter } from "../modules/runtime/adapters/deepgram-transcriber-adapter.js";
 import { LiveKitRealtimeAdapter } from "../modules/runtime/adapters/livekit-realtime-adapter.js";
 import { OpenAIModelAdapter } from "../modules/runtime/adapters/openai-model-adapter.js";
-import { ProviderVoiceAdapter, type ExecutableVoiceProvider } from "../modules/runtime/adapters/provider-voice-adapter.js";
+import { assertExecutableVoiceProvider, ProviderVoiceAdapter, type ExecutableVoiceProvider } from "../modules/runtime/adapters/provider-voice-adapter.js";
 import { RuntimeExecutionService } from "../modules/runtime/runtime-execution.service.js";
 import { RecordingCoordinatorService, type RecordingAuthority } from "../modules/runtime/recording/recording-coordinator.service.js";
 import { RecordingReconciliationService } from "../modules/runtime/recording/recording-reconciliation.service.js";
@@ -265,6 +265,21 @@ async function execute(ctx: JobContext): Promise<void> {
         secretForProvider: (providerKey) => secrets.forProvider(providerKey),
         managedVoiceModel: config.ACALYS_MANAGED_VOICE_MODEL,
       }),
+      /**
+       * Builds the adapter for a fallback voice.
+       *
+       * Cheap by construction: the secrets for every executable provider were resolved before
+       * the session started, so this reaches no database while a caller is waiting. That is
+       * the payoff of Round 2 freezing the organization's whole account selection rather than
+       * only the providers the admitted snapshot named.
+       */
+      voiceFor: (providerKey) => new ProviderVoiceAdapter(
+        assertExecutableVoiceProvider(providerKey),
+        {
+          secretForProvider: (key) => secrets.forProvider(key),
+          managedVoiceModel: config.ACALYS_MANAGED_VOICE_MODEL,
+        },
+      ),
     }, toolSet, directory, undefined, messageSink, artifactLogger,
     // The same attempt the sink above was bound to. Every committed message's logical
     // identity carries it, so a session that disagreed with its own producer would mint

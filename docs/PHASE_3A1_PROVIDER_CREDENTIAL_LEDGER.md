@@ -798,3 +798,92 @@ be attributed to the customer, which is the property actually worth pinning.
   frozen accounts and Round 3B's owner classification.
 - **Round 5** — LiveKit per-organization credentials, and provider breadth beyond the four
   executable pairs.
+
+---
+
+# ROUND 3C — provider retry and voice fallback
+
+Closes the item 3B left open: classification existed, reaction did not.
+
+## 3C.1 The capability floor
+
+Retrieved from `docs.vapi.ai` on 8 September 2026:
+
+| Capability | Reference platform | Acalys |
+|---|---|---|
+| Voice fallback | `voice.fallbackPlan.voices[]`, ordered, tried in order | implemented |
+| Transcriber fallback | `transcriber.fallbackPlan.transcribers[]` + `autoFallback` | NOT implemented — see 3C.5 |
+| Model fallback | not offered | not offered |
+| No plan configured | the Call ends with an error | same, deliberately |
+
+## 3C.2 Two things the reference platform's documentation does not decide
+
+**Retry is decided by OWNERSHIP, not by "a failure happened".** Round 3B classified every
+provider failure by who owns it, and that turns out to be exactly the question retry depends on:
+
+```text
+owner = provider   rate limit, outage, timeout   -> one 150ms retry; a moment later is a
+                                                    different moment
+owner = customer   revoked key, no quota          -> never retried; the same key cannot start
+                                                    working, and the retry costs a caller
+                                                    silence to learn nothing
+owner = acalys     bad request, unrecognized      -> never retried; repeating it changes nothing
+```
+
+A different PROVIDER is still worth trying for a customer-owned failure — a revoked ElevenLabs
+key says nothing about whether the Cartesia account works — so a credential failure falls
+straight through to the next entry in the plan rather than ending the Call.
+
+**The budget is the caller's silence, not an attempt count.** `RECOVERY_BUDGET_MS = 1200` is a
+deadline: past it recovery stops even with untried alternatives left, because the person has
+been listening to nothing for over a second and has probably started talking again. A retry
+pause is not even started if it would overshoot the deadline. A test walks a fifty-entry plan
+and proves the budget terminates it.
+
+## 3C.3 The constraint nobody's documentation mentions
+
+**Recovery is refused once audio has reached the caller.** Both a retry and a fallback restart
+the utterance, and neither can resume mid-word. Half a sentence followed by silence is bad;
+half a sentence followed by the whole sentence again is worse, and unmistakably a bug.
+
+`hasEmittedAudio` is therefore checked FIRST, ahead of both the budget and retryability — a
+restart is audible regardless of how much budget is left or how transient the failure was.
+
+## 3C.4 A real gap found while wiring it
+
+A fallback voice comes from customer configuration, and the Assistant schema accepts ten voice
+providers while three have adapters. `assertExecutablePipeline` judged the PRIMARY voice only,
+so an ElevenLabs fallback would have been discovered at the worst possible moment: exactly when
+the primary had already failed, mid-Call, with a caller waiting.
+
+Admission now refuses an unexecutable fallback plan and names the providers, which is the same
+trade the primary check already made. `assertExecutableVoiceProvider` is the boundary that
+makes that refusal load-bearing rather than conventional — the worker previously cast the
+provider name without checking it.
+
+## 3C.5 Transcriber fallback is NOT implemented, and why
+
+This deployment drives exactly ONE transcriber provider (`deepgram`). A transcriber fallback
+list could therefore only name the provider that just failed, which is a retry wearing a
+fallback's clothes.
+
+Shipping the configuration anyway would be inert surface — a setting a customer could fill in
+that the runtime can never honour, which is the defect class this repository keeps finding in
+the cloned dashboard. The registry already tracks when this unblocks: the moment a second
+`transcriber` entry gains an `executableKinds` value, the plan becomes implementable and the
+policy in `runtime-provider-recovery.ts` applies unchanged.
+
+The retry half of the policy DOES apply to the transcriber today, because retrying a transient
+Deepgram failure against Deepgram is meaningful.
+
+## 3C.6 Result
+
+```text
+backend lint / typecheck / build   clean
+unit + contract                    1115/1115  (100 files)
+integration                         855/855   (69 files)
+```
+
+No migration: `fallbackPlan` is optional configuration inside the existing Assistant
+`configuration` and version-snapshot JSON, so published versions that predate it parse
+unchanged and no snapshot hash moves.

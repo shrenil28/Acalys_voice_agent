@@ -42,6 +42,21 @@ export function assertExecutablePipeline(snapshot: AssistantVersionSnapshot): vo
     unsupported.voice = snapshot.voice.provider;
   }
 
+  /**
+   * Fallback voices are judged here too, not only the primary.
+   *
+   * A fallback is reached exactly when the primary has already failed -- the worst possible
+   * moment to discover this deployment has no adapter for it. Refusing at admission turns that
+   * into a Call that never starts, with a reason naming the provider, which is the same trade
+   * the primary check makes.
+   */
+  const unsupportedFallbacks = (snapshot.voice.fallbackPlan?.voices ?? [])
+    .map((fallback) => fallback.provider)
+    .filter((provider) => !isExecutable(provider, "voice"));
+  if (unsupportedFallbacks.length > 0) {
+    unsupported.voiceFallback = [...new Set(unsupportedFallbacks)].sort().join(",");
+  }
+
   // A DISABLED tool is never advertised to the model, so it cannot be called and cannot fail
   // a call. Blocking admission for one would refuse work the runtime can genuinely do.
   const inlineUnsupported = snapshot.tools.filter(
