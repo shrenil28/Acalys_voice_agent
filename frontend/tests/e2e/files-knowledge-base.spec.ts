@@ -89,7 +89,7 @@ async function openKnowledgeBases(page: Page): Promise<void> {
  * options panel is portalled into `document.body` and re-measured against the trigger, so a
  * save landing while it is open re-renders the row out from under the click.
  */
-async function attachFile(page: Page, fileName: string, baseName: string): Promise<void> {
+async function attachFile(page: Page, toolId: string, fileName: string, baseName: string): Promise<void> {
   await page.getByRole("button", { name: "Add Knowledge Base" }).click();
 
   const picker = page.getByRole("button", { name: "Knowledge base files" });
@@ -108,7 +108,22 @@ async function attachFile(page: Page, fileName: string, baseName: string): Promi
 
   await page.getByLabel("Knowledge base name").fill(baseName);
   await page.getByLabel("Knowledge base description").fill("Customer-facing refund and shipping rules.");
-  await page.waitForLoadState("networkidle");
+
+  // Wait for the SERVER to hold it, not for the network to fall quiet.
+  //
+  // The editor saves on a debounce, so "no requests in flight" is true both after the write
+  // has landed and before it has been sent -- reloading on that reads back the defaults and
+  // reports a persistence bug that is really a race in the test. Asking the API what it
+  // actually stores is the only signal that means the write happened.
+  await expect.poll(
+    () => page.evaluate(async (id) => {
+      const response = await fetch(`/api/acalys/tools/${id}`, { credentials: "include", cache: "no-store" });
+      if (!response.ok) return null;
+      const base = (await response.json())?.query?.knowledgeBases?.[0];
+      return base ? { name: base.name, files: base.fileIds?.length ?? 0 } : null;
+    }, toolId),
+    { timeout: 30_000 },
+  ).toEqual({ name: baseName, files: 1 });
 }
 
 test.describe.configure({ mode: "serial" });
@@ -143,7 +158,7 @@ test.describe("Files and Knowledge Bases against the real stack", () => {
     await openKnowledgeBases(page);
     await expect(page.getByText("No knowledge bases configured")).toBeVisible({ timeout: 20_000 });
 
-    await attachFile(page, "refund-policy.md", "support_policies");
+    await attachFile(page, toolId, "refund-policy.md", "support_policies");
 
     // The control lists the organization's real Files. If it were still the hardcoded empty
     // dropdown it once was, the option above would not exist and this would never pass.
@@ -171,7 +186,7 @@ test.describe("Files and Knowledge Bases against the real stack", () => {
     const toolId = await createQueryTool(page, "shipping_lookup");
     await page.goto(`/tools/${toolId}`);
     await openKnowledgeBases(page);
-    await attachFile(page, "shipping.md", "shipping");
+    await attachFile(page, toolId, "shipping.md", "shipping");
 
     /* ---- Delete the File from the Files page ---- */
     await page.goto("/files");
