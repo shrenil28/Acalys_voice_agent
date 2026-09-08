@@ -1,4 +1,9 @@
 import type { FrozenProviderAccount } from "../credentials/provider-account-resolver.service.js";
+import {
+  classifyProviderFailure,
+  type ClassifiedProviderFailure,
+  type ProviderFailureRole,
+} from "./runtime-provider-failures.js";
 import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import type {
   ModelAdapter, RealtimeAdapter, RealtimeSession, RuntimeContextMessage, RuntimeConversationMessage,
@@ -85,6 +90,14 @@ export type AdmittedAssistantRuntime = {
 export type RuntimeSessionEnd = {
   reason: "participant_left" | "stopped" | "failed" | "max_duration" | "silence_timeout" | "assistant_ended";
   error?: Error;
+  /**
+   * What actually refused, when a provider did.
+   *
+   * Carried alongside the error rather than derived from it later: only the adapter boundary
+   * knows WHICH provider and WHICH role was talking, and re-deriving that downstream would mean
+   * guessing from an error message.
+   */
+  failure?: ClassifiedProviderFailure;
   variableValues?: Record<string, unknown>;
   variableProvenance?: Record<string, unknown>;
 };
@@ -481,10 +494,12 @@ export class RuntimeSession {
     this.realtime!.onParticipantAudio((frame) => this.forwardAudio(frame));
     this.realtime!.onParticipantSpeechStart(() => this.handleSpeechStart());
     this.realtime!.onParticipantLeft(() => this.finish("participant_left"));
-    this.realtime!.onError((error) => this.handleAdapterFailure(error));
+    // The role is bound at REGISTRATION, because that is the only place it is known without
+    // inference. A single shared handler would have to guess which adapter threw.
+    this.realtime!.onError((error) => this.handleAdapterFailure(error, "realtime"));
     this.transcriber!.onTranscript((transcript) => this.acceptTranscript(transcript));
     this.transcriber!.onSpeechStart(() => this.handleSpeechStart());
-    this.transcriber!.onError((error) => this.handleAdapterFailure(error));
+    this.transcriber!.onError((error) => this.handleAdapterFailure(error, "transcriber"));
     this.armMaxDuration();
     this.armSilenceTimeout();
     // The Call's one authoritative timeline starts here, before the first word can be spoken,
@@ -516,7 +531,22 @@ export class RuntimeSession {
 
   async stop(): Promise<void> { await this.finish("stopped"); }
 
-  private async handleAdapterFailure(error: Error): Promise<void> {
+  /**
+   * The provider a role is currently driven by, read from the ACTIVE member.
+   *
+   * `this.active` follows Squad handoffs, so a failure names the provider that was actually in
+   * use at the moment it happened rather than whichever one the Call was admitted with.
+   */
+  private providerForRole(role: ProviderFailureRole): string | undefined {
+    if (role === "transcriber") return this.active.transcriber.provider;
+    if (role === "model") return this.active.model.provider;
+    if (role === "voice") return this.active.voice.provider;
+    // The realtime transport is LiveKit, which is Acalys' own infrastructure and not a provider
+    // the customer holds an account with. Naming one here would be inventing a party.
+    return undefined;
+  }
+
+  private async handleAdapterFailure(error: Error, role: ProviderFailureRole): Promise<void> {
     /**
      * Recorded in the CUSTOMER artifact as a normalized code with no provider text.
      *
@@ -525,13 +555,24 @@ export class RuntimeSession {
      * diagnostic to `runtime_sessions.failure_code`/`failure_message` regardless of what this
      * Assistant's logging policy says.
      */
+    const failure = classifyProviderFailure(error, {
+      role,
+      ...(this.providerForRole(role) ? { providerKey: this.providerForRole(role)! } : {}),
+    });
     await this.logEvent("runtime.adapter.failed", `adapter.failed:${this.elapsedMs()}`, {
       outcome: "failed",
-      errorCode: "runtime_adapter_failed",
-      payload: { adapter: "runtime" },
+      errorCode: failure.code,
+      // Role, provider and owner only -- all non-secret, and all things an operator needs to
+      // know who to route the incident to. Never the provider's own text: it is third-party,
+      // only best-effort redacted, and this reaches a customer artifact.
+      payload: {
+        adapter: failure.role,
+        owner: failure.owner,
+        ...(failure.providerKey ? { provider: failure.providerKey } : {}),
+      },
     });
     if (this.state !== "running") return;
-    await this.finish("failed", error);
+    await this.finish("failed", error, failure);
   }
 
   private async handleSpeechStart(): Promise<void> {
@@ -1534,7 +1575,7 @@ export class RuntimeSession {
     this.transcriber = replacement;
     replacement.onTranscript((transcript) => this.acceptTranscript(transcript));
     replacement.onSpeechStart(() => this.handleSpeechStart());
-    replacement.onError((error) => this.handleAdapterFailure(error));
+    replacement.onError((error) => this.handleAdapterFailure(error, "transcriber"));
     await retired.close().catch(() => undefined);
   }
 
@@ -1641,7 +1682,11 @@ export class RuntimeSession {
     this.silenceTimer = null;
   }
 
-  private async finish(reason: RuntimeSessionEnd["reason"], error?: Error): Promise<void> {
+  private async finish(
+    reason: RuntimeSessionEnd["reason"],
+    error?: Error,
+    failure?: ClassifiedProviderFailure,
+  ): Promise<void> {
     // AFTER the idempotency guards. A second `finish` must not emit a second terminal event:
     // the logical key would dedupe the row, but it would still consume an append position.
     if (this.ending) return this.ending;
@@ -1673,7 +1718,7 @@ export class RuntimeSession {
       await this.opening;
       await Promise.allSettled([this.transcriber?.close(), this.realtime?.close()]);
       this.state = "stopped";
-      const result: RuntimeSessionEnd = { reason, ...(error ? { error } : {}) };
+      const result: RuntimeSessionEnd = { reason, ...(error ? { error } : {}), ...(failure ? { failure } : {}) };
       // Kept non-enumerable for backward-compatible event/result serialization. The execution
       // fence can read them, while adapters that historically serialized `{reason,error}` do
       // not suddenly publish variable data on an unrelated channel.

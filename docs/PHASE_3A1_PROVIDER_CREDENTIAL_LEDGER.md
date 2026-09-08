@@ -62,8 +62,8 @@ checked is a Call that fails in front of a customer.
 |---|---|---|
 | **1** | Provider registry, provider-family credentials, capability derivation, verification on save | **ACCEPTED** — canonical CI green |
 | 2 | Selection policy + resolution frozen at Call admission | **ACCEPTED** — canonical CI green |
-| 3A | Worker-side decryption boundary | **IN PROGRESS** |
-| 3B | Provider error normalization | not started |
+| 3A | Worker-side decryption boundary | **COMPLETE (local); canonical CI running on PR #23** |
+| 3B | Provider error normalization | **COMPLETE (local); canonical CI pending** |
 | 4 | Per-organization quotas, usage and cost attribution | not started |
 | 5 | LiveKit and remaining provider breadth | not started |
 
@@ -686,17 +686,75 @@ them, and that is a Round 5 question, not one to answer by relaxing a fail-close
 
 ---
 
-# ROUND 3B — provider error normalization (not started)
+# ROUND 3B — provider error normalization
 
-The remaining half of the original Round 3, stated so its absence is not read as oversight.
+## 3B.1 What it replaced
 
-When a provider refuses or fails mid-Call — a revoked key, a rate limit, a regional block, an
-outage — the runtime currently surfaces whatever the provider SDK threw. That is wrong in two
-directions: it can carry provider text (and, for an authentication failure, the key that was
-sent) into a Call failure reason, and it gives an operator no stable taxonomy to alert on.
+Every adapter failure became one flat `runtime_execution_failed`, and the only distinguishing
+detail was sanitized provider text. `sanitizeDiagnosticMessage` makes the case against that
+itself, in its own docstring: *"security-sensitive failure paths should prefer a stable code
+over raw third-party text whenever possible."*
 
-3B owes a normalized failure taxonomy, a mapping from each executable adapter, and a decision
-about which classes are retryable mid-Call versus terminal. It is deliberately not started here.
+Two things were wrong with it:
+
+- the text is third-party and only best-effort redacted, and it reaches a **customer-visible**
+  `endedReason` through `runtime_failed:<failureCode>`;
+- an operator had nothing stable to alert on. "A Call failed" could not be told apart from
+  "this organization's OpenAI key was revoked" — different incidents, different owners,
+  different fixes.
+
+## 3B.2 The taxonomy is organized by WHO HAS THE PROBLEM
+
+That is the question both an operator and a customer are actually asking:
+
+| owner | codes |
+|---|---|
+| `customer` | `provider_credential_rejected`, `provider_permission_denied`, `provider_quota_exhausted` |
+| `provider` | `provider_rate_limited`, `provider_unavailable`, `provider_timed_out` |
+| `acalys` | `provider_rejected_request`, `provider_failed` |
+
+**An unrecognized failure is owned by Acalys, never by the customer.** Getting that default
+backwards is the most damaging possible error here: it would tell a customer their provider
+account is broken every time this build met something it had not seen, and they would re-issue
+a working key to fix a problem that was ours.
+
+**A 429 is not a quota failure.** They read alike and have opposite owners — one is the provider
+throttling us, the other is the customer's credit running out. Only 402, which is unambiguous,
+claims the latter.
+
+## 3B.3 Classification reads structure, never prose
+
+Status is read from `status`, `statusCode` or `httpStatus` (SDKs disagree about the spelling),
+and connection failures from Node's string `code`. Anything else is unclassified.
+
+Deliberately **no message scanning**. Matching "unauthorized" in free text would classify a
+provider that merely mentioned the word in an unrelated sentence, and a wrong owner sends the
+wrong person to fix it. A test pins this: `new Error("401 Unauthorized: invalid api key")`
+classifies as unclassified, not as a rejected credential.
+
+## 3B.4 What the failure now records
+
+The role is bound at handler REGISTRATION rather than inferred, because that is the only place
+it is known without guessing which adapter threw. The provider is read from the ACTIVE member,
+so a Squad handoff means the failure names the provider actually in use rather than the one the
+Call was admitted with. The realtime transport names no provider at all — LiveKit is Acalys'
+own infrastructure, not an account the customer holds, and naming one would invent a party.
+
+The durable code is minted inside the bounds `runtime_sessions.failure_code` and the
+provisioning path already enforce (`[A-Za-z0-9._:-]`, 128 characters), so it can never be
+mangled on its way to a customer-visible `endedReason`.
+
+## 3B.5 Deliberately not changed: mid-Call retry policy
+
+The original Round 3 scope named "which classes are retryable mid-Call versus terminal". This
+round classifies and records; it does not change what the runtime DOES about a failure. Every
+provider failure still terminalizes the session exactly as before.
+
+That is a behavioural change with real risk — retrying a TTS request inside a live turn changes
+timing a caller hears — and it needs its own evidence about which failures are actually
+transient in production. Classification is the prerequisite: there was previously no way even to
+express "retry a rate limit but not a revoked key". Making the change without observed data
+would be guessing with a caller on the line.
 
 ---
 
@@ -713,3 +771,30 @@ what closes it. Nothing needed fixing after the merge.
 
 The two jobs that cannot be run locally — `production-boot-gateway-smoke` and the container
 builds — passed here for the first time on this code.
+
+## Round 3B result
+
+```text
+backend lint / typecheck / build   clean
+unit + contract                    1098/1098  (99 files)
+integration                         855/855   (69 files)
+```
+
+No migration: the taxonomy is a code-level closed set written into an existing free-text
+column, minted inside the bounds that column's consumers already enforce.
+
+### One defect, in the test rather than the code
+
+A 418 was listed among the "unrecognized" cases expecting `provider_failed`. It correctly
+classifies as `provider_rejected_request` — a 4xx nobody enumerated still means the provider
+refused ACALYS' request. The code was right and the assertion was wrong. Replaced with a sweep
+over every status from 400 to 599 asserting that **no** status outside 401, 402 and 403 can ever
+be attributed to the customer, which is the property actually worth pinning.
+
+### What remains open in this phase
+
+- **Mid-Call retry policy** (3B.5): classification exists, reaction does not.
+- **Round 4** — per-organization quotas, usage and cost attribution, which consumes Round 2's
+  frozen accounts and Round 3B's owner classification.
+- **Round 5** — LiveKit per-organization credentials, and provider breadth beyond the four
+  executable pairs.
