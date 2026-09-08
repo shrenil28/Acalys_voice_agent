@@ -966,11 +966,38 @@ records seconds and requests), and a key without it would keep only the first.
 | uniqueness and conflict guard removed entirely | 1 failure, the double-count test |
 | dedupe key drops `unit` in the index only | 7 failures -- detected, but a loud break rather than a precise one |
 
+## The dedupe key was wrong, and building Calls found it
+
+The key shipped first as `(org_id, resource_kind, resource_id, unit)`, which permits exactly one
+`seconds` row per Call. A Call runs a model, a voice and a transcriber concurrently and each
+charges for the same wall clock, so that key would have kept whichever provider reported first
+and silently discarded the rest -- an under-billing with no symptom, surfacing only as Call
+recording quietly losing rows.
+
+It is now `(org_id, provider_key, resource_kind, resource_id, unit)`. All three of provider,
+resource and unit are load-bearing: one unit of work may be measured two ways AND billed by
+several providers.
+
+## Calls
+
+Recorded in the terminal transaction, so a usage row commits with the state change or not at
+all. Outside it, a row could survive a rolled-back end and bill for a Call that never finished;
+after it, a row would be lost whenever the worker died between the two.
+
+Attribution reads the FROZEN resolution -- what the Call was admitted against and what the
+worker authenticated with -- never current configuration. A Call that never became active bills
+nothing, because before `activeAt` no provider was engaged.
+
+`UsageModule` exists because three processes record usage (API, ingestion worker, media worker)
+and no existing module sits in all three trees. Hanging it off the Knowledge Base module would
+have made the media worker import embeddings and a vector index to write one accounting row.
+
 ## Not in 4A
 
 - **Quota enforcement** -- 4B. This round records; nothing yet refuses.
-- **Call-side recording.** The two Knowledge Base paths record; a Call's seconds do not yet.
-  Calls are the larger cost and belong with the runtime worker rather than bolted on here.
+- **A price.** Rows carry quantities, not currency. What a provider charges per unit is
+  operator configuration that changes independently of the work, and freezing a rate into an
+  accounting row would make a later correction unrepresentable.
 
 ---
 
