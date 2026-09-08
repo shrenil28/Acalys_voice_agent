@@ -51,8 +51,10 @@ describe("assertExecutablePipeline", () => {
       model: { provider: "anthropic", model: "m", temperature: 0, systemPrompt: "p", firstMessage: "", firstMessageMode: "user-speaks-first" },
     })).details).toMatchObject({ unsupported: { model: "anthropic" } });
 
-    expect(rejection(snapshot({ voice: { provider: "elevenlabs", voiceId: "v", name: "V" } })).details)
-      .toMatchObject({ unsupported: { voice: "elevenlabs" } });
+    // Cartesia is catalogued and selectable but has no adapter, which is where ElevenLabs
+    // stood before Round 5 gave it one.
+    expect(rejection(snapshot({ voice: { provider: "cartesia", voiceId: "v", name: "V" } })).details)
+      .toMatchObject({ unsupported: { voice: "cartesia" } });
   });
 
   it("accepts a version whose tools this runtime can execute", () => {
@@ -133,10 +135,10 @@ describe("assertExecutablePipeline", () => {
     const rejection = rejection_(snapshot({
       voice: {
         provider: "acalys", voiceId: "v", name: "V",
-        fallbackPlan: { voices: [{ provider: "elevenlabs", voiceId: "e", name: "E" }] },
+        fallbackPlan: { voices: [{ provider: "cartesia", voiceId: "e", name: "E" }] },
       } as never,
     }));
-    expect(rejection.details.unsupported).toMatchObject({ voiceFallback: "elevenlabs" });
+    expect(rejection.details.unsupported).toMatchObject({ voiceFallback: "cartesia" });
     // The primary is fine, so it must not be reported as the problem.
     expect(rejection.details.unsupported).not.toHaveProperty("voice");
   });
@@ -160,11 +162,11 @@ describe("assertExecutablePipeline", () => {
         provider: "acalys", voiceId: "v", name: "V",
         fallbackPlan: { voices: [
           { provider: "rime", voiceId: "a", name: "A" },
-          { provider: "elevenlabs", voiceId: "b", name: "B" },
+          { provider: "cartesia", voiceId: "b", name: "B" },
           { provider: "rime", voiceId: "c", name: "C" },
         ] },
       } as never,
     }));
-    expect(rejection.details.unsupported).toMatchObject({ voiceFallback: "elevenlabs,rime" });
+    expect(rejection.details.unsupported).toMatchObject({ voiceFallback: "cartesia,rime" });
   });
 });

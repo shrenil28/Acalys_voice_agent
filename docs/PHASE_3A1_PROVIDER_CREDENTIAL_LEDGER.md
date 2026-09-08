@@ -68,7 +68,8 @@ checked is a Call that fails in front of a customer.
 | 3D | Tool-header / key-rotation incompatibility | **ACCEPTED** — merged in PR #23 |
 | 4A | Usage recording and cost attribution | **COMPLETE (local); canonical CI pending** |
 | 4B | Per-organization quotas and their enforcement | **COMPLETE (local); canonical CI pending** |
-| 5 | LiveKit and remaining provider breadth | not started |
+| 5 | Provider breadth: ElevenLabs voice | **COMPLETE (local); canonical CI pending** |
+| 5b | LiveKit per-organization credentials | deferred — see the correction under "Why LiveKit is Round 5" |
 | 6 | Per-organization Knowledge Base embedding credentials | **ACCEPTED** — merged in PR #25 |
 
 Rounds 3A-3D merged in [PR #23](https://github.com/shrenil28/Acalys_voice_agent/pull/23), and
@@ -82,9 +83,17 @@ no way to create; Round 4 cannot attribute cost to an account Round 2 has not ye
 
 LiveKit is infrastructure Acalys operates, not a provider the customer chooses per Assistant. Its
 credential is a `(url, key, secret)` triple that provisions rooms, and a per-organization
-LiveKit project changes where the media plane lives — which is the reserved customer-hosted
-runtime differentiator the constitution says must not be built early. Round 1 models the shape so
-Round 5 needs no second credential redesign, and creates none.
+LiveKit project changes where the media plane lives. Round 1 models the shape so a later round
+needs no second credential redesign, and creates none.
+
+**Correction, 9 September 2026.** This paragraph previously said per-organization LiveKit was
+"the reserved customer-hosted runtime differentiator the constitution says must not be built
+early". `ENGINEERING_CONSTITUTION.md` was searched for that reservation and it is not there:
+§10 selects LiveKit as the media layer and holds that PostgreSQL, not LiveKit, is authoritative
+for Calls, but reserves nothing about per-organization projects. The deferral is a PROJECT
+decision -- moving the media plane per organization is a large architectural commitment that
+should be taken deliberately -- and is recorded as one here rather than attributed to a
+document that does not say it.
 
 ---
 
@@ -998,6 +1007,80 @@ have made the media worker import embeddings and a vector index to write one acc
 - **A price.** Rows carry quantities, not currency. What a provider charges per unit is
   operator configuration that changes independently of the work, and freezing a rate into an
   accounting row would make a later correction unrepresentable.
+
+---
+
+# ROUND 5 — a fifth provider this deployment can actually drive
+
+Round 5 was specified as "LiveKit per-organization credentials, and provider breadth beyond the
+four executable pairs". Those are independent, and only the second was built. The first is
+deferred deliberately (see the correction above).
+
+## The gap breadth actually closes
+
+The registry catalogues 57 providers. Before this round exactly three had any executable kind:
+
+```text
+openai      model, voice
+deepgram    transcriber, voice
+acalys      voice  (managed, billed to Acalys' own Deepgram account)
+```
+
+ElevenLabs was already catalogued, credential-bearing with a verification probe, and
+SELECTABLE by customers -- so an organization could store an ElevenLabs key, configure an
+ElevenLabs voice, and have the Call refused at admission. That refusal was correct: there was
+no adapter. Round 5 supplies one.
+
+Voice ONLY. ElevenLabs is catalogued as a transcriber too, and claiming that kind without an
+STT adapter would admit Calls this deployment could not finish. A mutation adding
+`transcriber` fails the registry test.
+
+## Why this provider, and not Anthropic
+
+`@livekit/agents-plugin-elevenlabs` publishes `1.5.0`, matching the pinned `@livekit/agents`
+core. `@livekit/agents-plugin-anthropic` does not publish `1.5.0` at all, so adding a model
+provider would have forced a core upgrade -- a change with its own risk that should not ride
+along inside a provider round.
+
+## The invariant this round broke, on purpose
+
+A unit test asserted that EVERY selectable provider account has a platform account to fall back
+to. That held only while the executable set was OpenAI and Deepgram, both of which Acalys has
+its own account for. Acalys has no ElevenLabs account, and inventing one would be a lie in the
+registry.
+
+The invariant is restated rather than relaxed:
+
+| | |
+| --- | --- |
+| with a platform account | a Call proceeds even if the organization brought no key |
+| without a platform account | the organization MUST bring one, or admission refuses |
+
+**The second case needed no new code.** `assertProviderAccounts` already refuses at admission
+with a 422 naming the provider, because Round 1 designed for a provider whose credential is
+mandatory even though none existed yet. The alternative would have been a 500 from the media
+worker part-way through a Call, when synthesis first reached for a key that was never there.
+
+## An adapter difference worth knowing
+
+This plugin's `synthesize` takes no abort signal, unlike the OpenAI and Deepgram ones. An abort
+therefore stops CONSUMPTION at the next frame boundary rather than cancelling the request in
+flight. Audibly identical -- nothing further is emitted -- but a barge-in still costs the
+characters already sent. Recorded because it is a real difference in what an interruption costs.
+
+## Mutation results
+
+| Mutation | Result |
+| --- | --- |
+| adapter reads the `deepgram` key for an ElevenLabs voice | 1 failure, the attribution test |
+| registry claims `transcriber` with no STT adapter | 1 failure, the adapter-truth test |
+
+## Not in Round 5
+
+- **LiveKit per-organization credentials** -- deferred as a project decision, above.
+- **ElevenLabs as a transcriber** -- no STT adapter, so the kind is not claimed.
+- **Anthropic and the other 50 catalogued providers** -- each is an adapter, not a registry
+  edit, and each should carry its own version-compatibility check.
 
 ---
 

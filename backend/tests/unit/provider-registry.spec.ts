@@ -165,12 +165,17 @@ describe("the three sources of provider truth agree", () => {
     const executable = PROVIDER_REGISTRY
       .flatMap((entry) => entry.executableKinds.map((kind) => `${entry.providerKey}:${kind}`))
       .sort();
-    // Pinned deliberately. This deployment drives four provider/kind pairs, and a fifth
-    // appearing here without an adapter would let admission accept a Call that cannot run.
+    // Pinned deliberately. A pair appearing here without an adapter behind it would let
+    // admission accept a Call that cannot run, which is the failure this list exists to catch.
+    //
+    // `elevenlabs:voice` was added in Round 5 with a real adapter. Note it is voice ONLY: the
+    // provider is catalogued as a transcriber too, and claiming that kind without an STT
+    // adapter would admit Calls this deployment cannot finish.
     expect(executable).toEqual([
       "acalys:voice",
       "deepgram:transcriber",
       "deepgram:voice",
+      "elevenlabs:voice",
       "openai:model",
       "openai:voice",
     ]);

@@ -267,7 +267,13 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
         documentedAt: "https://elevenlabs.io/docs/api-reference/authentication",
       },
     },
-    executableKinds: [],
+    /**
+     * Executable as a voice since Round 5.
+     *
+     * Deliberately NOT executable as a transcriber: this deployment has a TTS adapter and no
+     * STT one, and claiming both would let admission accept a Call it could not finish.
+     */
+    executableKinds: ["voice"],
     assistantSelectableKinds: ["voice"],
     catalogCapabilities: { supportsOwnedVoices: true },
   },

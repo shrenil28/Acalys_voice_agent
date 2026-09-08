@@ -1,12 +1,13 @@
 import { TTS as DeepgramTTS } from "@livekit/agents-plugin-deepgram";
+import { TTS as ElevenLabsTTS } from "@livekit/agents-plugin-elevenlabs";
 import { TTS as OpenAITTS, type TTSVoices } from "@livekit/agents-plugin-openai";
 import type { RuntimeAudioFrame, RuntimeVoiceRequest, VoiceAdapter } from "../runtime-adapters.js";
 
 const MAX_SYNTHESIS_CHARS = 1_800;
 
-export type ExecutableVoiceProvider = "acalys" | "deepgram" | "openai";
+export type ExecutableVoiceProvider = "acalys" | "deepgram" | "elevenlabs" | "openai";
 
-const EXECUTABLE_VOICE_PROVIDERS = new Set<string>(["acalys", "deepgram", "openai"]);
+const EXECUTABLE_VOICE_PROVIDERS = new Set<string>(["acalys", "deepgram", "elevenlabs", "openai"]);
 
 /**
  * Narrows a provider name this adapter can actually drive.
@@ -57,6 +58,33 @@ export class ProviderVoiceAdapter implements VoiceAdapter {
         });
         try {
           yield* frames(engine.synthesize(text, undefined, signal), signal);
+        } finally {
+          await engine.close().catch(() => undefined);
+        }
+      } else if (this.provider === "elevenlabs") {
+        const engine = new ElevenLabsTTS({
+          // Always the ORGANIZATION's key. ElevenLabs declares no platform account, so unlike
+          // `acalys` there is no Acalys-owned fallback -- a Call reaching here without a
+          // customer credential is a Call admission should already have refused.
+          apiKey: this.credentials.secretForProvider("elevenlabs"),
+          voiceId: input.voiceId,
+          ...(input.model === undefined ? {} : { model: input.model }),
+          // ElevenLabs offers no 24 kHz PCM. The frames carry their own sample rate, so the
+          // runtime resamples rather than this having to match the other engines.
+          encoding: "pcm_44100",
+          ...(input.speed === undefined
+            ? {}
+            // ElevenLabs carries speed inside voice settings rather than as a top-level
+            // option, and the two similarity/stability values are required alongside it.
+            : { voiceSettings: { stability: 0.5, similarity_boost: 0.75, speed: input.speed } }),
+        });
+        try {
+          // This plugin's `synthesize` takes no signal, unlike the other two. An abort
+          // therefore stops CONSUMPTION at the first frame boundary rather than cancelling
+          // the request in flight; `close()` below tears the connection down. The audible
+          // behaviour is the same -- nothing further is emitted -- but the request is not
+          // recalled, so a barge-in still costs the characters already sent.
+          yield* frames(engine.synthesize(text), signal);
         } finally {
           await engine.close().catch(() => undefined);
         }
