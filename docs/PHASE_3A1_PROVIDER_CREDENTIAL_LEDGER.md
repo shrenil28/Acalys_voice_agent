@@ -64,7 +64,9 @@ checked is a Call that fails in front of a customer.
 | 2 | Selection policy + resolution frozen at Call admission | **ACCEPTED** — canonical CI green |
 | 3A | Worker-side decryption boundary | **COMPLETE (local); canonical CI running on PR #23** |
 | 3B | Provider error normalization | **COMPLETE (local); canonical CI pending** |
+| 3D | Tool-header / key-rotation incompatibility | **COMPLETE (local); canonical CI pending** |
 | 4 | Per-organization quotas, usage and cost attribution | not started |
+| 6 | Per-organization Knowledge Base embedding credentials | not started — blocked on Files/KB landing |
 | 5 | LiveKit and remaining provider breadth | not started |
 
 The ordering is forced, not preferential. Round 2 cannot resolve a credential that Round 1 has
@@ -887,3 +889,153 @@ integration                         855/855   (69 files)
 No migration: `fallbackPlan` is optional configuration inside the existing Assistant
 `configuration` and version-snapshot JSON, so published versions that predate it parse
 unchanged and no snapshot hash moves.
+
+---
+
+# ROUND 6 — per-organization Knowledge Base embedding credentials (not started)
+
+Found on 8 September 2026 while checking whether the Files/KB work in the
+`slice/files-kb-production` worktree should be folded into this phase. It should not be merged
+here — it is an independent slice, and both branches merge clean against `main` and each other
+— but it contains the same defect this phase exists to close, in a new domain.
+
+## The defect
+
+`backend/src/modules/knowledge-bases/knowledge-base-core.module.ts`:
+
+```ts
+return new OpenAiEmbeddingProvider(..., { apiKey: config.OPENAI_API_KEY, ... });
+```
+
+**Every organization's Knowledge Base embeddings bill Acalys' own OpenAI account.** Both the
+ingestion path (`FileIngestionService.embedChunks`) and the query path
+(`KnowledgeBaseRetrievalService.query`) run through it.
+
+This is not an oversight by whoever wrote it: when that code was written there was no
+per-organization provider credential to use. Round 1 created one, Round 2 decided which account
+a unit of work bills, and Round 3A built the decryption boundary — so the fix is now possible
+and was not before.
+
+## Why it is structurally harder than the runtime case was
+
+The provider is a `@Global` singleton constructed once at boot from environment configuration.
+It cannot take a per-organization credential while it holds a baked key, which is exactly the
+shape `ProviderVoiceAdapter` had before Round 3A changed it from a key bag to a per-provider
+lookup. The same transformation applies here: deployment configuration (model, dimensions,
+batch size) stays on the singleton; the KEY becomes per call.
+
+## What makes it tractable
+
+- `KnowledgeBaseRetrievalService.query(orgId, input)` already receives `orgId`.
+- `FileIngestionService` carries `orgId` throughout; only the private `embedChunks` helper
+  drops it, so threading it through is local.
+- `ProviderAccountResolverService` (Round 2) already answers "which account does this
+  organization use for `openai`", including the platform fallback and the refusal rules.
+- `RuntimeProviderSecretsService` (Round 3A) already decrypts a frozen account reference.
+- A customer key lacking embeddings entitlement produces a 403, which Round 3B classifies as
+  `provider_permission_denied` owned by the customer — the correct answer, already built.
+
+## One property that must be preserved
+
+Embeddings are stored with a `modelKey` and a query must use the same model as ingestion. The
+MODEL is deployment configuration and does not change with the account, so switching an
+organization from the platform account to its own does NOT invalidate its existing index — only
+who pays changes. Any design that made the model per-organization would silently orphan every
+vector already stored, and must not be adopted without an index migration.
+
+## Sequencing
+
+Blocked on Files/KB landing, and on PR #23, because the fix needs
+`RuntimeProviderSecretsService` from Round 3A. Order: merge PR #23, merge Files/KB, then this
+round on a branch off the merged `main`. Writing it before either would mean writing against
+modules that are not on `main`.
+
+---
+
+# ROUND 3D — key rotation and published Tool headers stop being mutually exclusive
+
+Closes the pre-existing defect Round 1 found and recorded rather than fixed.
+
+## 3D.1 It was worse than recorded
+
+Round 1 described this as a RUNTIME problem: the frozen version snapshot records an
+`encryptedValueHash` per header, computed over the ciphertext, IV, tag and key version, and
+`runtime-tool-resolution.service.ts` compared it against the live envelope. Re-encryption
+changes all four, so a published Tool version would reject its own headers.
+
+Fixing that alone did nothing, because a real rotation never got that far:
+
+```text
+Caused by: PostgresError: tool version header rows are immutable
+```
+
+Migration `0005` made `tool_version_http_headers` refuse EVERY update. `ENCRYPTED_DOMAINS` has
+listed the table as a rotation domain since the rotation tooling was written, so the preflight
+counted rows needing the old key and the worker failed on the first one. **Key rotation against
+a deployment holding published Tool headers never completed at all.**
+
+That only surfaced because the fix was tested by running an actual rotation against a real
+database rather than by reasoning about the hash. The Round 1 write-up, which was reasoned from
+reading the code, described the shallower half.
+
+## 3D.2 Removing a security check required proving nothing was lost
+
+The envelope comparison was removed, so the burden was to show it defended nothing that
+`toolVersionHeaderAad` does not. The AAD names the organization, the Tool, the VERSION and the
+header row, and AES-GCM authenticates it. Every tamper the comparison claimed to catch is
+attempted in `tests/unit/tool-version-header-binding.spec.ts`:
+
+```text
+moved to another organization        -> authentication fails
+moved to another Tool                -> authentication fails
+moved to another VERSION             -> authentication fails
+moved to another header row          -> authentication fails
+ciphertext altered in place          -> authentication fails
+tag or IV lifted from another seal   -> authentication fails
+```
+
+What the comparison DID stop was someone holding the encryption key re-sealing a different
+value under the same AAD. It stopped them badly: the hash lived in a snapshot protected by an
+unkeyed SHA-256 the same actor could recompute, and anyone holding the key can read every
+secret here directly. It bought nothing and cost rotation entirely.
+
+The row-against-snapshot comparison is KEPT. Neither side of it moves during re-encryption, so
+it still detects a row disagreeing with the version that published it.
+
+## 3D.3 The immutability rule is narrowed, not lifted
+
+Migration `0059` permits exactly one update shape, identified structurally:
+
+```text
+may move together:  value_ciphertext, value_iv, value_tag, key_version
+must change:        key_version
+must not change:    id, org_id, tool_id, version_id, name, position, created_at,
+                    encrypted_value_hash
+```
+
+The must-change condition on `key_version` is load-bearing: without it, someone holding the key
+could re-seal their own value under the SAME version and leave the frozen version none the
+wiser, which is precisely the in-place secret swap the original rule existed to prevent.
+`encrypted_value_hash` stays immutable because it is the one remaining thing binding a row to
+the snapshot that published it.
+
+## 3D.4 The four remaining key-version guards are gone
+
+`ToolService`, `ToolVersionService` (x2) and `RuntimeToolResolutionService` each rejected
+`keyVersion !== 1`. They were the third mechanism keeping rotation broken, and the keyring
+already raises for a version the deployment does not hold. Removing the other two mechanisms
+while leaving these would have left rotation broken for a different reason -- which is exactly
+why Round 1 declined to remove them in isolation.
+
+## 3D.5 Result
+
+```text
+backend lint / typecheck / build   clean
+unit + contract                    1129/1129  (101 files)
+integration                         857/857   (69 files)
+migration 0059 forward              applied onto a 0058 database, 144 ms
+```
+
+Rotation is now proven end to end: a published Tool version header is re-encrypted onto a new
+key, still decrypts to the same plaintext under the same AAD, and still agrees with its
+snapshot -- and every non-rotation rewrite of that row is still refused.

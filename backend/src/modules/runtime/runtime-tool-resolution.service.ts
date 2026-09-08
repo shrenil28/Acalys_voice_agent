@@ -198,14 +198,17 @@ export class RuntimeToolResolutionService {
           || header.toolId !== entry.toolId
           || header.position !== position
           || header.name !== expected.name
+          // Row against snapshot: both written at publication, neither touched by
+          // re-encryption, so this still catches a row disagreeing with its frozen version.
+          //
+          // The snapshot is deliberately NOT compared against the live ciphertext any more.
+          // That check made key rotation and published Tool versions mutually exclusive, and
+          // defended nothing the AAD does not: `toolVersionHeaderAad` binds each ciphertext to
+          // this exact organization, Tool, version and header row, so anything moved from
+          // elsewhere fails authentication when decrypted a few lines below.
           || header.encryptedValueHash !== expected.encryptedValueHash
-          || expected.encryptedValueHash !== toolVersionEnvelopeHash(envelope)
         ) {
           headerFailure = "header_envelope_mismatch";
-          break;
-        }
-        if (header.keyVersion !== 1) {
-          headerFailure = "header_key_version_unsupported";
           break;
         }
         const value = this.encryption.decrypt({ ...envelope }, toolVersionHeaderAad(orgId, row.toolId, row.id, header.id));
@@ -415,7 +418,8 @@ export class RuntimeToolResolutionService {
       providerKey: credential.providerKey,
       kind: credential.kind,
     }, "tool_auth")) return "credential_lacks_tool_auth_capability";
-    if (credential.keyVersion !== 1) return "credential_key_version_unsupported";
+    // No key-version guard: the keyring raises for a version this deployment does not hold, and
+    // rejecting a rotated credential it CAN decrypt was the defect, not the protection.
     // Two sources of authentication is ambiguous configuration, and guessing which one the
     // customer meant is how a request goes out with the wrong identity.
     if (
