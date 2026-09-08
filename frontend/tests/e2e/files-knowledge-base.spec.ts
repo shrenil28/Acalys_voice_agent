@@ -34,6 +34,12 @@ async function signup(page: Page, prefix: string): Promise<void> {
 
 /** Uploads through the real file input, so the browser sends the bytes the server verifies. */
 async function uploadDocument(page: Page, name: string, body: string): Promise<void> {
+  // Wait for the list to have rendered before attaching bytes. `setInputFiles` waits for the
+  // input to EXIST, which it does in the server-rendered markup well before React has wired
+  // its change handler -- attaching too early drops the upload silently, and the failure then
+  // surfaces somewhere else entirely as a file that never appears in a picker.
+  await expect(page.getByText(/No files uploaded yet|Ready|Processing/).first())
+    .toBeVisible({ timeout: 20_000 });
   await page.setInputFiles('input[type="file"]', {
     name,
     mimeType: name.endsWith(".md") ? "text/markdown" : "text/plain",
@@ -63,16 +69,46 @@ async function createQueryTool(page: Page, name: string): Promise<string> {
   return id;
 }
 
-/** Adds a Knowledge Base to an open Query Tool and attaches one file to it, through the UI. */
+/**
+ * Expands the Knowledge Bases card on an open Query Tool.
+ *
+ * Tool detail cards start COLLAPSED, and a collapsed card renders none of its children -- so
+ * every control below is absent from the DOM until this runs, including after a reload.
+ */
+async function openKnowledgeBases(page: Page): Promise<void> {
+  const header = page.getByRole("button", { name: /Knowledge Bases/ }).first();
+  await expect(header).toBeVisible({ timeout: 20_000 });
+  if ((await header.getAttribute("aria-expanded")) !== "true") await header.click();
+  await expect(header).toHaveAttribute("aria-expanded", "true");
+}
+
+/**
+ * Adds a Knowledge Base to an open Query Tool and attaches one file to it, through the UI.
+ *
+ * The file is picked BEFORE the text fields are typed. The editor saves as you type, and the
+ * options panel is portalled into `document.body` and re-measured against the trigger, so a
+ * save landing while it is open re-renders the row out from under the click.
+ */
 async function attachFile(page: Page, fileName: string, baseName: string): Promise<void> {
   await page.getByRole("button", { name: "Add Knowledge Base" }).click();
-  await page.getByLabel("Knowledge base name").fill(baseName);
-  await page.getByLabel("Knowledge base description").fill("Customer-facing refund and shipping rules.");
 
-  await page.getByRole("button", { name: "Knowledge base files" }).click();
-  await page.getByRole("option", { name: new RegExp(fileName.replace(".", "\\.")) }).click();
+  const picker = page.getByRole("button", { name: "Knowledge base files" });
+  await expect(picker).toBeVisible({ timeout: 20_000 });
+  // Let the write for the newly added Knowledge Base land before opening the panel.
+  await page.waitForLoadState("networkidle");
+
+  await picker.click();
+  // Filter first, the way anyone with more than a handful of documents would.
+  await page.getByLabel("Search Knowledge base files").fill(fileName);
+  const option = page.getByRole("option", { name: new RegExp(fileName.replace(".", "\\.")) });
+  await expect(option).toBeVisible({ timeout: 20_000 });
+  await option.click();
   // Close the listbox so the selection is committed the way a user commits it.
   await page.keyboard.press("Escape");
+
+  await page.getByLabel("Knowledge base name").fill(baseName);
+  await page.getByLabel("Knowledge base description").fill("Customer-facing refund and shipping rules.");
+  await page.waitForLoadState("networkidle");
 }
 
 test.describe.configure({ mode: "serial" });
@@ -104,6 +140,7 @@ test.describe("Files and Knowledge Bases against the real stack", () => {
     /* ---- Name it inside a Query Tool, which is the only edge to an Assistant ---- */
     const toolId = await createQueryTool(page, "support_lookup");
     await page.goto(`/tools/${toolId}`);
+    await openKnowledgeBases(page);
     await expect(page.getByText("No knowledge bases configured")).toBeVisible({ timeout: 20_000 });
 
     await attachFile(page, "refund-policy.md", "support_policies");
@@ -117,6 +154,7 @@ test.describe("Files and Knowledge Bases against the real stack", () => {
 
     /* ---- The Tool is server state: the attachment survives a reload ---- */
     await page.reload();
+    await openKnowledgeBases(page);
     await expect(page.getByLabel("Knowledge base name")).toHaveValue("support_policies", { timeout: 20_000 });
     await expect(page.getByRole("button", { name: "Knowledge base files" }))
       .toContainText("refund-policy.md");
@@ -132,6 +170,7 @@ test.describe("Files and Knowledge Bases against the real stack", () => {
 
     const toolId = await createQueryTool(page, "shipping_lookup");
     await page.goto(`/tools/${toolId}`);
+    await openKnowledgeBases(page);
     await attachFile(page, "shipping.md", "shipping");
 
     /* ---- Delete the File from the Files page ---- */
@@ -145,6 +184,7 @@ test.describe("Files and Knowledge Bases against the real stack", () => {
 
     /* ---- The Tool says so, rather than quietly rewriting its own saved configuration ---- */
     await page.goto(`/tools/${toolId}`);
+    await openKnowledgeBases(page);
     // Dropping the id on render would discard saved configuration the moment someone opened
     // the editor. Saying the file is gone is the honest behaviour, and it is what a customer
     // needs in order to fix it.
