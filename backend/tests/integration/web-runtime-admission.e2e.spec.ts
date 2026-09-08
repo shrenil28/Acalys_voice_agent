@@ -1,12 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
 import { auditEvents, runtimeSessions } from "../../src/common/db/schema.js";
 import type { Principal } from "../../src/common/http/request-context.js";
 import type { TransportDispatchInput } from "../../src/modules/calls/call-transport-provider.js";
 import { CallService } from "../../src/modules/calls/call.service.js";
 import { RuntimeExecutionService } from "../../src/modules/runtime/runtime-execution.service.js";
+import { ProviderUsageService } from "../../src/modules/usage/provider-usage.service.js";
 import { RuntimeToolResolutionService } from "../../src/modules/runtime/runtime-tool-resolution.service.js";
 import { RuntimeProvisioningService } from "../../src/modules/runtime/runtime-provisioning.service.js";
 import type {
@@ -177,7 +178,7 @@ describe.sequential("durable web runtime authority", () => {
     const call = await webCall(app, cookie, assistantId);
     const rooms = new FakeRoomAdapter();
     const session = await new RuntimeProvisioningService(db, rooms, toolResolution).provision(dispatchInput(call, orgId));
-    const executions = new RuntimeExecutionService(db);
+    const executions = new RuntimeExecutionService(db, new ProviderUsageService(db));
     const claim = await executions.claim(session.id, "runtime-worker-1", "livekit-job-1");
     expect(claim.admission).toMatchObject({ callId: call.id, sessionId: session.id, assistantVersionId: call.resolvedAssistantVersionId });
     expect(JSON.stringify(await db.db.select().from(runtimeSessions).where(eq(runtimeSessions.id, session.id)))).not.toContain(claim.leaseToken);
@@ -206,7 +207,7 @@ describe.sequential("durable web runtime authority", () => {
     const call = await webCall(app, cookie, assistantId);
     const rooms = new FakeRoomAdapter();
     const session = await new RuntimeProvisioningService(db, rooms, toolResolution).provision(dispatchInput(call, orgId));
-    const executions = new RuntimeExecutionService(db);
+    const executions = new RuntimeExecutionService(db, new ProviderUsageService(db));
     const first = await executions.claim(session.id, "runtime-worker-expired-1", "livekit-job-expired-1", { leaseMs: 10 });
     await new Promise((resolve) => { setTimeout(resolve, 25); });
     const recovered = await executions.claim(session.id, "runtime-worker-expired-2", "livekit-job-expired-2");
@@ -230,7 +231,7 @@ describe.sequential("durable web runtime authority", () => {
     });
     const [failed] = await db.db.select().from(runtimeSessions).where(eq(runtimeSessions.id, session.id));
     expect(failed).toMatchObject({ state: "failed", failureCode: "runtime_worker_start_timeout", executionAttempt: 0 });
-    await expect(new RuntimeExecutionService(db).claim(session.id, "runtime-worker-too-late", "livekit-job-too-late"))
+    await expect(new RuntimeExecutionService(db, new ProviderUsageService(db)).claim(session.id, "runtime-worker-too-late", "livekit-job-too-late"))
       .rejects.toMatchObject({ code: "RUNTIME_EXECUTION_NOT_CLAIMABLE" });
     await expect(runtime.cleanup(`acalys-call-${call.id}`, session.id)).resolves.toBe("already_terminal");
     expect(rooms.deletedDispatches).toEqual([{ id: "AD_runtime_1", roomName: session.providerRoomName }]);
@@ -241,7 +242,7 @@ describe.sequential("durable web runtime authority", () => {
     const call = await webCall(app, cookie, assistantId);
     const rooms = new FakeRoomAdapter();
     const session = await new RuntimeProvisioningService(db, rooms, toolResolution).provision(dispatchInput(call, orgId));
-    const executions = new RuntimeExecutionService(db);
+    const executions = new RuntimeExecutionService(db, new ProviderUsageService(db));
     const claim = await executions.claim(session.id, "runtime-worker-terminal", "livekit-job-terminal");
     await app.get(CallService).transition(orgId, call.id, "ended", { actorType: "worker", actorId: "runtime-test", endedReason: "participant_left" });
     expect(await executions.heartbeat({
@@ -259,6 +260,49 @@ describe.sequential("durable web runtime authority", () => {
     await expect(db.db.update(runtimeSessions).set({ state: "active" }).where(eq(runtimeSessions.id, session.id))).rejects.toThrow();
     await expect(db.db.update(runtimeSessions).set({ executionAttempt: 2 }).where(eq(runtimeSessions.id, session.id))).rejects.toThrow();
     await expect(db.db.delete(runtimeSessions).where(eq(runtimeSessions.id, session.id))).rejects.toThrow();
+  });
+
+  it("bills the Call's duration to every account it was admitted against, once", async () => {
+    // The real terminal path, not a hand-written row. `finish` must record inside the same
+    // transaction that ends the session: a usage row written outside it could survive a
+    // rolled-back end and bill for a Call that never finished.
+    const call = await webCall(app, cookie, assistantId);
+    const rooms = new FakeRoomAdapter();
+    const session = await new RuntimeProvisioningService(db, rooms, toolResolution).provision(dispatchInput(call, orgId));
+    const executions = new RuntimeExecutionService(db, new ProviderUsageService(db));
+    // Claiming is what sets `activeAt` -- media has begun, so providers are engaged.
+    const claim = await executions.claim(session.id, "runtime-worker-usage", "livekit-job-usage");
+    await executions.finish(
+      { sessionId: session.id, attempt: claim.attempt, workerId: "runtime-worker-usage", jobId: "livekit-job-usage", leaseToken: claim.leaseToken },
+      { reason: "participant_left" },
+    );
+
+    const billed = await db.db.execute<{ provider_key: string; quantity: string; account_kind: string }>(
+      sql`
+        SELECT provider_key, quantity, account_kind FROM provider_usage_events
+         WHERE org_id = ${orgId} AND resource_id = ${call.id} AND unit = 'seconds'
+         ORDER BY provider_key
+      `,
+    );
+    const rows = billed as unknown as Array<{ provider_key: string; quantity: string; account_kind: string }>;
+    // One row per admitted account: a Call runs several providers concurrently and each
+    // charges for the same wall clock.
+    expect(rows.length).toBeGreaterThan(0);
+    expect(new Set(rows.map((r) => r.provider_key)).size).toBe(rows.length);
+    for (const row of rows) expect(Number(row.quantity)).toBeGreaterThanOrEqual(0);
+
+    // Finishing again is the worker retrying a terminal report. It must not bill twice.
+    await executions.finish(
+      { sessionId: session.id, attempt: claim.attempt, workerId: "runtime-worker-usage", jobId: "livekit-job-usage", leaseToken: claim.leaseToken },
+      { reason: "participant_left" },
+    );
+    const after = await db.db.execute(
+      sql`
+        SELECT count(*)::text AS n FROM provider_usage_events
+         WHERE org_id = ${orgId} AND resource_id = ${call.id} AND unit = 'seconds'
+      `,
+    );
+    expect(Number((after as unknown as Array<{ n: string }>)[0]!.n)).toBe(rows.length);
   });
 
   it("derives tenant authority from the principal and leaves disabled HTTP admission fail-closed", async () => {

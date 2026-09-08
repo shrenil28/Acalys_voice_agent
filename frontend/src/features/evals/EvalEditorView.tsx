@@ -21,6 +21,7 @@ import {
   Plus,
   Terminal,
   Trash2,
+  TriangleAlert,
   User,
   Users,
   X,
@@ -32,17 +33,21 @@ import { useEvals } from "@/features/evals/use-evals";
 import { assistantTargets, squadTargets, type EvalTargetOption } from "./eval-targets";
 import {
   APPROACH_HINT,
+  customPromptStatesVerdict,
   EVAL_APPROACHES,
   EVAL_MODELS,
   EVAL_PROVIDERS,
   TURN_ROLE_LABEL,
   createTurn,
   emptyEvalDraft,
+  judgeSystemPrompt,
   type EvalApproach,
   type EvalDraft,
+  type EvalJudge,
   type EvalToolCall,
   type EvalTurn,
   referencedVariables,
+  templatedTextOf,
   type EvalTurnRole,
   type EvalVariable,
   type Evaluation,
@@ -341,6 +346,156 @@ function ToolCallForm({ onCancel, onSave }: { onCancel: () => void; onSave: (cal
   );
 }
 
+/**
+ * The rubric an LLM-as-a-judge turn is graded against.
+ *
+ * Structured fields are the authored form, and the preview shows the exact
+ * prompt they compile to — a rubric you cannot read is one you cannot argue
+ * with when a run disagrees with you. A hand-written prompt replaces that text
+ * wholesale; both are kept, so moving between the two discards neither.
+ */
+function JudgeFields({
+  index,
+  judge,
+  onChange,
+}: {
+  index: number;
+  judge: EvalJudge;
+  onChange: (change: Partial<EvalJudge>) => void;
+}) {
+  const [previewOpen, setPreviewOpen] = useState(false);
+
+  if (judge.mode === "custom") {
+    // A prompt that never says how to answer returns a verdict nothing can
+    // read, which then looks like a failing agent rather than a broken rubric.
+    const verdictMissing = judge.customPrompt.trim() !== "" && !customPromptStatesVerdict(judge.customPrompt);
+
+    return (
+      <div>
+        {verdictMissing ? (
+          <div className="mb-3 flex gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2">
+            <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+            <div className="min-w-0 text-xs leading-5">
+              <p className="font-medium text-amber-300">Prompt does not state a verdict</p>
+              <p className="text-amber-200/70">
+                Tell the judge to answer with one word — pass or fail — or the run cannot read its answer.
+              </p>
+            </div>
+          </div>
+        ) : null}
+
+        <label
+          htmlFor={`turn-${index}-custom-judge`}
+          className="mb-2 block text-xs font-medium leading-4 text-white/60"
+        >
+          Custom AI Judge Prompt
+        </label>
+        <textarea
+          id={`turn-${index}-custom-judge`}
+          value={judge.customPrompt}
+          onChange={(e) => onChange({ customPrompt: e.target.value })}
+          rows={10}
+          placeholder="Enter your custom AI judge prompt..."
+          aria-label={`Turn ${index} custom judge prompt`}
+          className={cn(TEXTAREA_CLASS, "resize-y")}
+        />
+        <p className="mt-1.5 text-xs text-white/45">
+          Sent to the judge exactly as written. Include the pass and fail instructions yourself — the structured
+          criteria are not used while this prompt is in force.
+        </p>
+
+        <div className="mt-3 flex justify-end">
+          <button
+            type="button"
+            onClick={() => onChange({ mode: "structured" })}
+            className="flex h-8 cursor-pointer items-center rounded-md border border-zinc-800 px-3 text-xs text-white/80 transition-colors hover:bg-zinc-800 hover:text-white"
+          >
+            Use Structured Fields
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <label htmlFor={`turn-${index}-pass`} className="mb-2 block text-xs font-medium leading-4 text-white/60">
+        Pass Criteria
+      </label>
+      <textarea
+        id={`turn-${index}-pass`}
+        value={judge.passCriteria}
+        onChange={(e) => onChange({ passCriteria: e.target.value })}
+        rows={2}
+        placeholder="e.g., Response is helpful and answers the question accurately"
+        aria-label={`Turn ${index} pass criteria`}
+        className={cn(TEXTAREA_CLASS, "resize-y")}
+      />
+      <p className="mt-1.5 text-xs text-white/45">The assistant message must meet ALL pass criteria</p>
+
+      <label htmlFor={`turn-${index}-fail`} className="mb-2 mt-4 block text-xs font-medium leading-4 text-white/60">
+        Fail Criteria
+      </label>
+      <textarea
+        id={`turn-${index}-fail`}
+        value={judge.failCriteria}
+        onChange={(e) => onChange({ failCriteria: e.target.value })}
+        rows={2}
+        placeholder="e.g., Response is rude, inappropriate, or off-topic"
+        aria-label={`Turn ${index} fail criteria`}
+        className={cn(TEXTAREA_CLASS, "resize-y")}
+      />
+      <p className="mt-1.5 text-xs text-white/45">ANY fail criterion fails the evaluation</p>
+
+      <div className="mt-4 flex items-start justify-between gap-4">
+        <div className="min-w-0">
+          <p className="text-xs font-medium leading-4 text-white/60">Include Conversation Context</p>
+          <p className="mt-1 text-xs text-white/45">
+            Give the judge the turns before this one. Without them it grades the reply on its own.
+          </p>
+        </div>
+        <Switch
+          ariaLabel={`Turn ${index} include conversation context`}
+          on={judge.includeContext}
+          onChange={(on) => onChange({ includeContext: on })}
+        />
+      </div>
+
+      <div className="mt-4 flex items-center justify-between gap-4">
+        <button
+          type="button"
+          aria-expanded={previewOpen}
+          onClick={() => setPreviewOpen((v) => !v)}
+          className="flex cursor-pointer items-center gap-1.5 text-xs text-white/70 transition-colors hover:text-white"
+        >
+          <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", previewOpen && "rotate-180")} />
+          Preview System Prompt
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            onChange({
+              mode: "custom",
+              // Starting from the compiled rubric beats starting from a blank
+              // box: the criteria already written are carried into the prompt.
+              customPrompt: judge.customPrompt.trim() === "" ? judgeSystemPrompt(judge) : judge.customPrompt,
+            })
+          }
+          className="cursor-pointer text-xs text-teal-400 transition-colors hover:text-teal-300"
+        >
+          Switch to custom prompt
+        </button>
+      </div>
+
+      {previewOpen ? (
+        <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap rounded-md border border-zinc-800 bg-black px-3 py-2 font-mono text-xs leading-5 text-white/80">
+          {judgeSystemPrompt(judge)}
+        </pre>
+      ) : null}
+    </div>
+  );
+}
+
 function TurnCard({
   turn,
   index,
@@ -364,6 +519,9 @@ function TurnCard({
   const approachRef = useDismiss(approachOpen, () => setApproachOpen(false));
 
   const graded = turn.role === "assistant" && turn.mode === "evaluation";
+  // A judged turn states a rubric instead of the reply itself, so it replaces
+  // the Expected Content box rather than sitting beside it.
+  const judging = graded && turn.approach === "LLM-as-a-judge";
 
   return (
     <div className="rounded-lg border border-zinc-800 bg-neutral-900">
@@ -477,27 +635,37 @@ function TurnCard({
       <div className="p-4">
         {turn.role === "assistant" ? (
           <>
-            <div className="mb-2 flex items-center gap-1">
-              <label className="block text-xs font-medium leading-4 text-white/60">
-                {graded ? "Expected Content" : "Mock Content"}
-              </label>
-              {graded ? <Info className="h-3 w-3 text-white/35" /> : null}
-            </div>
-            <textarea
-              value={turn.content}
-              onChange={(e) => onChange({ content: e.target.value })}
-              rows={3}
-              placeholder={
-                graded
-                  ? turn.approach === "Regex"
-                    ? "^(yes|confirmed)"
-                    : "What a correct reply must say"
-                  : TURN_PLACEHOLDER.assistant
-              }
-              aria-label={`Turn ${index} content`}
-              className={cn(TEXTAREA_CLASS, "resize-y")}
-            />
-            {graded ? <p className="mt-1.5 text-xs text-white/45">{APPROACH_HINT[turn.approach]}</p> : null}
+            {judging ? (
+              <JudgeFields
+                index={index}
+                judge={turn.judge}
+                onChange={(change) => onChange({ judge: { ...turn.judge, ...change } })}
+              />
+            ) : (
+              <>
+                <div className="mb-2 flex items-center gap-1">
+                  <label className="block text-xs font-medium leading-4 text-white/60">
+                    {graded ? "Expected Content" : "Mock Content"}
+                  </label>
+                  {graded ? <Info className="h-3 w-3 text-white/35" /> : null}
+                </div>
+                <textarea
+                  value={turn.content}
+                  onChange={(e) => onChange({ content: e.target.value })}
+                  rows={3}
+                  placeholder={
+                    graded
+                      ? turn.approach === "Regex"
+                        ? "^(yes|confirmed)"
+                        : "What a correct reply must say"
+                      : TURN_PLACEHOLDER.assistant
+                  }
+                  aria-label={`Turn ${index} content`}
+                  className={cn(TEXTAREA_CLASS, "resize-y")}
+                />
+                {graded ? <p className="mt-1.5 text-xs text-white/45">{APPROACH_HINT[turn.approach]}</p> : null}
+              </>
+            )}
 
             <div className="mt-4 flex items-center justify-between">
               <label className="text-xs font-medium leading-4 text-white/60">
@@ -848,7 +1016,7 @@ function EvalEditorForm({ evaluationId, initial }: { evaluationId?: string; init
   const [variables, setVariables] = useState<EvalVariable[]>([]);
 
   const detected = useMemo(() => {
-    const text = [selectedTarget?.systemPrompt ?? "", ...draft.turns.map((turn) => turn.content)].join("\n");
+    const text = [selectedTarget?.systemPrompt ?? "", ...draft.turns.flatMap(templatedTextOf)].join("\n");
     return [...new Set(referencedVariables(text))];
   }, [selectedTarget, draft.turns]);
 

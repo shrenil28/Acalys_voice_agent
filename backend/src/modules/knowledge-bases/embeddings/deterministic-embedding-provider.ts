@@ -34,7 +34,9 @@ export class DeterministicEmbeddingProvider extends EmbeddingProvider {
   async embed(inputs: readonly string[]): Promise<EmbeddingBatchResult> {
     const vectors = inputs.map((input) => this.embedOne(input));
     this.verify(inputs, vectors);
-    return { vectors, modelKey: this.modelKey };
+    // Reports no tokens: it charges nothing and inventing a count would put a
+    // fabricated quantity on a usage record.
+    return { vectors, modelKey: this.modelKey, billedTokens: null };
   }
 
   private embedOne(input: string): EmbeddingVector {

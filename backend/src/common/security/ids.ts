@@ -39,6 +39,7 @@ const PREFIX = {
   webhookReplay: "whr",
   file: "file",
   knowledgeBase: "kb",
+  providerUsageEvent: "usage",
 } as const;
 
 export type IdKind = keyof typeof PREFIX;

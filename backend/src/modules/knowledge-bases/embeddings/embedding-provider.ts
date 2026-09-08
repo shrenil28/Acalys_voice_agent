@@ -15,6 +15,16 @@ export type EmbeddingVector = Float32Array;
 export type EmbeddingBatchResult = {
   readonly vectors: readonly EmbeddingVector[];
   readonly modelKey: string;
+  /**
+   * Tokens the provider says this batch consumed, or `null` when it does not report any.
+   *
+   * Null is not zero. Zero would enter a usage total as a truthful "this cost nothing", and a
+   * provider that simply does not report would then look free -- quietly deflating every
+   * quota and every reconciliation against an invoice. The distinction is preserved all the
+   * way to the stored row, where a provider that reports nothing records a request count
+   * instead of a fabricated token count.
+   */
+  readonly billedTokens: number | null;
 };
 
 /**
@@ -32,11 +42,23 @@ export type EmbeddingBatchResult = {
 export type EmbeddingCredential = {
   /** The secret to authenticate this request with. Never stored, never logged. */
   secret(): string;
+  /**
+   * Whose account this bills, carried alongside the secret rather than resolved a second time.
+   *
+   * Usage attribution must name the account the request ACTUALLY used. Asking the resolver
+   * again afterwards would re-read configuration that may have changed in between -- a
+   * rotation landing mid-file would then attribute work to a credential that did not pay for
+   * it, which is precisely the error accounting exists to prevent.
+   *
+   * Not secret: an account identifier is safe to log, and only `secret()` is not.
+   */
+  readonly accountKind: "organization" | "platform" | "none";
+  readonly credentialId: string | null;
 };
 
 /** The deployment's own account, for organizations that have not brought one. */
 export function platformEmbeddingCredential(apiKey: string): EmbeddingCredential {
-  return { secret: () => apiKey };
+  return { secret: () => apiKey, accountKind: "platform", credentialId: null };
 }
 
 /**
@@ -52,6 +74,8 @@ export function unbilledEmbeddingCredential(): EmbeddingCredential {
       throw new EmbeddingError("embedding_credential_not_required",
         "This embedding provider authenticates against nothing and has no account to read.", false);
     },
+    accountKind: "none",
+    credentialId: null,
   };
 }
 

@@ -8,6 +8,7 @@ import { WebsiteFetcher } from "./modules/files/ingestion/website/website-fetche
 import { MalwareScannerModule } from "./modules/files/scanning/malware-scanner.module.js";
 import { ObjectStorageModule } from "./modules/files/storage/object-storage.module.js";
 import { KnowledgeBaseCoreModule } from "./modules/knowledge-bases/knowledge-base-core.module.js";
+import { UsageModule } from "./modules/usage/usage.module.js";
 
 /**
  * The ingestion worker's container.
@@ -24,7 +25,7 @@ import { KnowledgeBaseCoreModule } from "./modules/knowledge-bases/knowledge-bas
  * refusing exactly the coupling this process is supposed to avoid.
  */
 @Module({
-  imports: [DatabaseModule, DurableJobModule, ObjectStorageModule, MalwareScannerModule, KnowledgeBaseCoreModule],
+  imports: [DatabaseModule, DurableJobModule, ObjectStorageModule, MalwareScannerModule, KnowledgeBaseCoreModule, UsageModule],
   providers: [
     FileIngestionService, FileIngestionConsumer,
     {

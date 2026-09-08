@@ -66,9 +66,10 @@ checked is a Call that fails in front of a customer.
 | 3B | Provider error normalization | **ACCEPTED** — merged in PR #23 |
 | 3C | Voice failure falls back instead of ending the Call | **ACCEPTED** — merged in PR #23 |
 | 3D | Tool-header / key-rotation incompatibility | **ACCEPTED** — merged in PR #23 |
-| 4 | Per-organization quotas, usage and cost attribution | not started |
+| 4A | Usage recording and cost attribution | **COMPLETE (local); canonical CI pending** |
+| 4B | Per-organization quotas and their enforcement | **COMPLETE (local); canonical CI pending** |
 | 5 | LiveKit and remaining provider breadth | not started |
-| 6 | Per-organization Knowledge Base embedding credentials | **COMPLETE (local); canonical CI pending** |
+| 6 | Per-organization Knowledge Base embedding credentials | **ACCEPTED** — merged in PR #25 |
 
 Rounds 3A-3D merged in [PR #23](https://github.com/shrenil28/Acalys_voice_agent/pull/23), and
 Files/KB in [PR #24](https://github.com/shrenil28/Acalys_voice_agent/pull/24), which together
@@ -894,6 +895,178 @@ integration                         855/855   (69 files)
 No migration: `fallbackPlan` is optional configuration inside the existing Assistant
 `configuration` and version-snapshot JSON, so published versions that predate it parse
 unchanged and no snapshot hash moves.
+
+---
+
+# ROUND 4A — what an organization used, and whose account paid for it
+
+## A standing instruction was overridden, deliberately
+
+`KNOWLEDGE_BASE_SOURCES_PLAN.md` §12 records "Usage metering -- excluded by standing
+instruction". That exclusion was raised before this round started and the decision was to build
+**full Round 4 including metering**. Recorded here so a later reader finds a decision rather
+than what looks like drift, and so the plan document's exclusion is known to be superseded
+rather than forgotten.
+
+Round 4 is taken in slices, as Rounds 3A-3D were, because it bundles three separable things.
+4A is the recording primitive the rest consumes.
+
+## The gap
+
+Rounds 1, 2, 3A and 6 decided WHICH account a unit of work authenticates against. Nothing
+recorded the consequence, so a deployment could answer "whose key ran this" but neither "how
+much has this organization used" nor "what is Acalys paying for on behalf of customers who
+brought no key". Migration `0065` adds `provider_usage_events`.
+
+## Two questions, one row
+
+```text
+usage  -- how much did this organization consume   (always recorded)
+cost   -- whose provider account bore it           (recorded when there IS an account)
+```
+
+They diverge, which is why `account_kind` has three values rather than two. A deployment whose
+embedding provider runs locally bills nobody, but the organization still consumed work a quota
+must be able to stop. Recording usage only where money changed hands would make such a
+deployment **unlimited** -- the opposite of what a quota is for -- so `none` records the
+consumption and positively states that no account bore it.
+
+## Decisions that are easy to get wrong
+
+- **`credential_id` is not a foreign key.** A credential is deleted when a customer revokes it,
+  and an accounting row that vanishes with it cannot be reconciled against a provider invoice.
+- **`null` tokens is not zero.** The OpenAI response carries `usage.total_tokens`, which was
+  being discarded; it is now parsed defensively. A provider that reports nothing records
+  `requests` instead, because a fabricated zero would make real work look free to every quota
+  and every reconciliation reading that total.
+- **`numeric`, not floating point.** A month's sum must not depend on the order rows were added.
+- **Immutable by trigger.** A correction is a new row. A record that can be rewritten is not
+  evidence.
+- **The account travels with the credential.** Attribution reads what the request actually
+  used rather than resolving again; a rotation landing in between would otherwise attribute
+  work to a credential that did not pay for it.
+
+## Counting once
+
+Every producer retries. An ingestion job that embedded successfully and then failed before
+committing runs again and re-reports. Uniqueness is `(org_id, resource_kind, resource_id, unit)`
+and is enforced by the DATABASE, not by a check-then-insert -- two workers racing the same job
+would both pass a check. The duplicate is swallowed rather than raised, because the second
+report is not an error; raising would fail a job that had genuinely succeeded, which would then
+retry and fail again.
+
+The `unit` in that key is load-bearing: one unit of work may be measured two ways (a Call
+records seconds and requests), and a key without it would keep only the first.
+
+## Mutation results
+
+| Mutation | Result |
+| --- | --- |
+| dedupe key drops `unit` (index and service aligned) | 1 failure, the units test |
+| uniqueness and conflict guard removed entirely | 1 failure, the double-count test |
+| dedupe key drops `unit` in the index only | 7 failures -- detected, but a loud break rather than a precise one |
+
+## The dedupe key was wrong, and building Calls found it
+
+The key shipped first as `(org_id, resource_kind, resource_id, unit)`, which permits exactly one
+`seconds` row per Call. A Call runs a model, a voice and a transcriber concurrently and each
+charges for the same wall clock, so that key would have kept whichever provider reported first
+and silently discarded the rest -- an under-billing with no symptom, surfacing only as Call
+recording quietly losing rows.
+
+It is now `(org_id, provider_key, resource_kind, resource_id, unit)`. All three of provider,
+resource and unit are load-bearing: one unit of work may be measured two ways AND billed by
+several providers.
+
+## Calls
+
+Recorded in the terminal transaction, so a usage row commits with the state change or not at
+all. Outside it, a row could survive a rolled-back end and bill for a Call that never finished;
+after it, a row would be lost whenever the worker died between the two.
+
+Attribution reads the FROZEN resolution -- what the Call was admitted against and what the
+worker authenticated with -- never current configuration. A Call that never became active bills
+nothing, because before `activeAt` no provider was engaged.
+
+`UsageModule` exists because three processes record usage (API, ingestion worker, media worker)
+and no existing module sits in all three trees. Hanging it off the Knowledge Base module would
+have made the media worker import embeddings and a vector index to write one accounting row.
+
+## Not in 4A
+
+- **Quota enforcement** -- 4B, now built.
+- **A price.** Rows carry quantities, not currency. What a provider charges per unit is
+  operator configuration that changes independently of the work, and freezing a rate into an
+  accounting row would make a later correction unrepresentable.
+
+---
+
+# ROUND 4B — a limit an organization cannot exceed
+
+4A recorded what was used; nothing stopped it. Where the account bearing the cost is the
+deployment's own -- every organization that has brought no key -- unbounded use lands on Acalys
+with no ceiling and no signal until an invoice arrives. Migration `0066` adds
+`organization_provider_quotas`.
+
+## Two states that must not collapse into one
+
+| | Meaning |
+| --- | --- |
+| no row | no limit |
+| a row saying `0` | stopped entirely |
+
+No row means no limit for the same reason the platform credential fallback exists: every
+organization predating the table has none, and a default applied to all of them would be an
+outage dressed as a feature. Zero is a real limit -- it is what suspending an organization
+looks like -- which is why the two cannot be the same state. A mutation treating zero as
+unlimited fails two tests.
+
+## A different exhaustion from the provider's
+
+`provider_quota_exhausted` in the runtime taxonomy means the customer's account with the
+PROVIDER ran out, and the remedy is to top that account up. `ORGANIZATION_QUOTA_EXHAUSTED` is a
+limit Acalys imposes, and the remedy is a different conversation. Reporting one as the other
+sends a customer to fix something that is not broken.
+
+The refusal carries `limit` and `consumed`. Withholding them would make the limit impossible to
+plan against, and neither is secret: both are the organization's own numbers.
+
+## Calendar windows, not rolling
+
+A rolling window resists bursts better but cannot be explained without describing an algorithm,
+and never resets at a moment anyone can point to. A calendar month is what an invoice uses and
+what "your limit resets on the 1st" means. `windowStart` is exported and asserted directly,
+because an off-by-one there silently widens or narrows every limit on the deployment.
+
+## An ordering bug the tests found
+
+The check was first placed after `query()`'s empty-file-set early return. An organization over
+its limit would have received an empty result rather than a refusal -- indistinguishable from
+"your documents are still processing", which sends someone to investigate ingestion for a
+billing problem. It now runs before the file set is resolved, which is both honest and cheaper.
+
+## What this deliberately does NOT promise
+
+Exactness under concurrency. Two requests that both check while under the limit both proceed,
+so a limit can be exceeded by the work already in flight. Closing that would mean holding a
+lock across the work itself -- seconds for an embedding batch, minutes for a Call -- which
+would serialise an organization's traffic to make an accounting total exact. The overshoot is
+bounded by concurrency, and is stated in the service rather than left to be discovered in a
+reconciliation.
+
+## Mutation results
+
+| Mutation | Result |
+| --- | --- |
+| zero limit treated as unlimited | 2 failures |
+| only the first configured unit checked | 1 failure, the multi-unit test |
+| window ignored, all time counted | 1 failure, the window test |
+
+## Not in 4B
+
+- **Call admission.** Ingestion and retrieval refuse; a Call is not yet stopped at admission.
+  Admission has its own frozen-resolution transaction and belongs in its own slice.
+- **An operator surface.** Quotas are set in the database; there is no endpoint to manage them.
 
 ---
 

@@ -10,6 +10,7 @@ import {
   index,
   integer,
   jsonb,
+  numeric,
   pgEnum,
   pgTable,
   primaryKey,
@@ -1982,5 +1983,35 @@ export const fileChunkEmbeddings = pgTable(
     foreignKey({ columns: [table.fileId, table.processingVersion, table.chunkIndex], foreignColumns: [fileChunks.fileId, fileChunks.processingVersion, fileChunks.chunkIndex], name: "file_chunk_embeddings_chunk_fkey" }).onDelete("cascade"),
     foreignKey({ columns: [table.orgId, table.fileId], foreignColumns: [files.orgId, files.id], name: "file_chunk_embeddings_org_id_file_id_fkey" }).onDelete("cascade"),
     index("file_chunk_embeddings_org_model_idx").on(table.orgId, table.modelKey, table.fileId, table.processingVersion, table.chunkIndex),
+  ],
+);
+
+/**
+ * What an organization consumed, and whose provider account bore it.
+ *
+ * Immutable by trigger and unique per (unit of work, unit measured), so a retried job cannot
+ * bill the same work twice. See migration 0065.
+ */
+export const providerUsageEvents = pgTable(
+  "provider_usage_events",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    providerKey: text("provider_key").notNull(),
+    unit: text("unit").$type<"tokens" | "requests" | "seconds">().notNull(),
+    quantity: numeric("quantity", { precision: 20, scale: 6 }).notNull(),
+    accountKind: text("account_kind").$type<"organization" | "platform" | "none">().notNull(),
+    /** Not a foreign key on purpose: the record outlives a revoked credential. */
+    credentialId: text("credential_id"),
+    resourceKind: text("resource_kind").$type<"call" | "file_ingestion" | "kb_query">().notNull(),
+    resourceId: text("resource_id").notNull(),
+    occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("provider_usage_events_once_idx")
+      .on(table.orgId, table.providerKey, table.resourceKind, table.resourceId, table.unit),
+    index("provider_usage_events_org_window_idx")
+      .on(table.orgId, table.providerKey, table.occurredAt),
   ],
 );
