@@ -1,5 +1,5 @@
-import { Injectable } from "@nestjs/common";
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { Injectable, Logger } from "@nestjs/common";
+import { and, asc, desc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { Database } from "../../common/db/database.js";
 import { lockTextKeys, toolVersionOrderKey } from "../../common/db/advisory-lock.js";
@@ -36,7 +36,19 @@ import {
   type PublishToolVersionInput,
   type ToolVersionSnapshot,
 } from "./tool-version.schemas.js";
-import type { ToolRuntimeVersion, ToolVersionDetail, ToolVersionSummary } from "./tool-version.types.js";
+import type {
+  ToolDraftDiff,
+  ToolRuntimeVersion,
+  ToolVersionComparison,
+  ToolVersionDetail,
+  ToolVersionSummary,
+} from "./tool-version.types.js";
+import {
+  comparableToolConfiguration,
+  diffToolConfigurations,
+  type ToolComparableInput,
+} from "./tool-version-diff.js";
+import { diffJson } from "../../common/versioning/structural-diff.js";
 import {
   toolVersionHeaderAad,
   toolVersionEnvelopeHash,
@@ -137,10 +149,28 @@ function semanticComparable(input: {
 
 @Injectable()
 export class ToolVersionService {
+  private readonly logger = new Logger(ToolVersionService.name);
+
   constructor(
     private readonly database: Database,
     private readonly encryption: EncryptionService,
   ) {}
+
+  /**
+   * Operational telemetry for Tool version publication and resolution.
+   *
+   * Every field is a bounded, low-cardinality label, count or duration. Deliberately NO tool id,
+   * version id, organization id, actor id, header name or configuration value: these lines exist
+   * to show publication and resolution behaviour in aggregate, and the per-Call question "which
+   * exact version executed" is answered by durable provenance in `call_runtime_resolutions`,
+   * which is access-controlled, rather than by anything a log aggregator ends up holding.
+   *
+   * The version LABEL is included where it helps -- `v3` is low-cardinality and meaningless
+   * without the tenant-scoped tool it belongs to.
+   */
+  private logVersionEvent(event: string, fields: Record<string, number | string | boolean> = {}): void {
+    this.logger.log({ event, component: "tool_versioning", ...fields });
+  }
 
   async list(orgId: string, toolId: string): Promise<ToolVersionSummary[]> {
     const parent = await this.getToolPointer(orgId, toolId);
@@ -161,6 +191,181 @@ export class ToolVersionService {
       ...toSummary(row, parent.publishedVersionId),
       snapshotSchemaVersion: row.snapshotSchemaVersion,
       snapshot,
+    };
+  }
+
+  /**
+   * Compare one published version against the version immediately preceding it.
+   *
+   * "Preceding" is the next-lower version NUMBER, not the next-older timestamp. Numbers are the
+   * monotonic identity of history; two versions published in the same clock tick would otherwise
+   * order arbitrarily.
+   */
+  async compare(orgId: string, toolId: string, versionId: string): Promise<ToolVersionComparison> {
+    const parent = await this.getToolPointer(orgId, toolId);
+    const target = await this.getVersionRow(this.database.db, orgId, toolId, versionId);
+    const [base] = await this.database.db.select().from(toolVersions).where(and(
+      eq(toolVersions.orgId, orgId),
+      eq(toolVersions.toolId, toolId),
+      lt(toolVersions.versionNumber, target.versionNumber),
+    )).orderBy(desc(toolVersions.versionNumber)).limit(1);
+
+    if (!base) {
+      throw new ApiError(409, "TOOL_VERSION_HAS_NO_PREVIOUS", "The first Tool version has no previous version to compare against.", {
+        toolId,
+        versionId,
+        version: target.label,
+      });
+    }
+
+    const baseSnapshot = verifySnapshot(base);
+    const targetSnapshot = verifySnapshot(target);
+    return {
+      baseVersion: toSummary(base, parent.publishedVersionId),
+      targetVersion: toSummary(target, parent.publishedVersionId),
+      changes: diffToolConfigurations(
+        await this.comparableFromVersionTx(this.database.db, orgId, toolId, base, baseSnapshot),
+        await this.comparableFromVersionTx(this.database.db, orgId, toolId, target, targetSnapshot),
+      ),
+    };
+  }
+
+  /**
+   * The integrity-checked immutable snapshot, for Dashboard JSON export.
+   *
+   * Exports the SELECTED immutable version, never the caller's draft and never whatever is
+   * current today. The snapshot is already secret-free by construction: header values live in
+   * encrypted child rows outside this JSON, and the credential appears as its organization-owned
+   * reference id, so an export can be handed around without carrying decrypted secret material.
+   */
+  async exportSnapshot(orgId: string, toolId: string, versionId: string): Promise<{ label: string; snapshot: ToolVersionSnapshot }> {
+    await this.getToolPointer(orgId, toolId);
+    const row = await this.getVersionRow(this.database.db, orgId, toolId, versionId);
+    const snapshot = verifySnapshot(row);
+    const headers = await this.getVersionHeaderRows(this.database.db, orgId, toolId, versionId);
+    // Authenticate the envelopes too, so an export cannot silently describe headers that no
+    // longer verify against the version claiming to have published them.
+    this.verifyAndDecryptVersionHeaders(row, snapshot, headers);
+    return { label: row.label, snapshot };
+  }
+
+  /**
+   * Review the caller's effective draft against the currently published version before Publish.
+   *
+   * Unlike the Assistant review this returns no opaque review token. It does not need one: any
+   * draft edit bumps the caller's effective revision and any publication bumps the Tool's, so
+   * the ETag returned here already binds BOTH halves of the reviewed baseline, and `If-Match` on
+   * Publish rejects a review that went stale. A second token would restate that guarantee.
+   */
+  async diffCurrentDraft(orgId: string, toolId: string, principal: Principal): Promise<ToolDraftDiff> {
+    const userId = principal.userId;
+    if (!userId) throw Errors.forbidden("Tool draft review requires a dashboard user identity.");
+
+    // A publish review is a consistency boundary, not an eventually-consistent preview: the
+    // parent pointer, this user's draft, its child header rows and the immutable baseline are
+    // read in one transaction. The parent SHARE lock excludes publication while allowing other
+    // readers; the draft is locked so an autosave cannot land mid-assembly.
+    return this.database.db.transaction(async (tx: any) => {
+      const tool = await this.getToolRow(tx, orgId, toolId, false, true);
+      const state = await this.buildEffectiveState(tx, orgId, tool, userId, true);
+      const effective: ToolComparableInput = {
+        name: state.name,
+        apiType: tool.apiType,
+        description: state.description,
+        async: state.async,
+        strict: state.strict,
+        credentialId: state.credentialId,
+        document: state.document,
+      };
+
+      let baseVersion: ToolVersionSummary | null = null;
+      let changes;
+      if (tool.publishedVersionId) {
+        const row = await this.getVersionRow(tx, orgId, toolId, tool.publishedVersionId);
+        const snapshot = verifySnapshot(row);
+        baseVersion = toSummary(row, tool.publishedVersionId);
+        changes = diffToolConfigurations(
+          await this.comparableFromVersionTx(tx, orgId, toolId, row, snapshot),
+          effective,
+        );
+      } else {
+        // Nothing published yet, so every field of the first version is an addition. Compared
+        // against an empty object rather than reported as "no changes", which would tell a user
+        // reviewing their first Publish that it would do nothing.
+        changes = diffJson({}, comparableToolConfiguration(effective));
+      }
+
+      return {
+        baseVersion,
+        effectiveRevision: state.revision,
+        hasDraft: Boolean(state.draft),
+        changes,
+      };
+    });
+  }
+
+  /**
+   * Discard only the signed-in user's unpublished draft.
+   *
+   * The published Tool and every teammate's draft are untouched. With no caller draft this is a
+   * retry-safe no-op rather than an error, so a double-click on Discard Changes converges.
+   */
+  async discardDraft(
+    orgId: string,
+    toolId: string,
+    context: WriteContext,
+    expectedRevision?: number,
+  ): Promise<{ revision: number; discarded: boolean }> {
+    const userId = context.principal.userId;
+    if (!userId) throw Errors.forbidden("Discarding a Tool draft requires a dashboard user identity.");
+
+    let resultRevision = 0;
+    let discarded = false;
+    await this.database.db.transaction(async (tx: any) => {
+      const tool = await this.getToolRow(tx, orgId, toolId, true);
+      const state = await this.buildEffectiveState(tx, orgId, tool, userId, true);
+      if (expectedRevision !== undefined && state.revision !== expectedRevision) {
+        throw Errors.preconditionFailed({ expectedRevision, currentRevision: state.revision });
+      }
+      if (!state.draft) {
+        resultRevision = tool.revision;
+        return;
+      }
+
+      // Draft HTTP header rows cascade with the draft, so the encrypted values go with it.
+      await tx.delete(toolDrafts).where(and(
+        eq(toolDrafts.id, state.draft.id),
+        eq(toolDrafts.orgId, orgId),
+        eq(toolDrafts.toolId, toolId),
+        eq(toolDrafts.userId, userId),
+      ));
+      await this.appendEvents(tx, context, orgId, "tool.draft.discarded", toolId, {
+        draftId: state.draft.id,
+        discardedRevision: state.revision,
+        revision: tool.revision,
+      });
+      resultRevision = tool.revision;
+      discarded = true;
+    });
+    return { revision: resultRevision, discarded };
+  }
+
+  /** The redacted comparable form of one immutable published version. */
+  private async comparableFromVersionTx(
+    tx: any,
+    orgId: string,
+    toolId: string,
+    version: VersionRow,
+    snapshot: ToolVersionSnapshot,
+  ): Promise<ToolComparableInput> {
+    return {
+      name: snapshot.name,
+      apiType: snapshot.apiType,
+      description: snapshot.description,
+      async: snapshot.async,
+      strict: snapshot.strict,
+      credentialId: snapshot.credentialId,
+      document: await this.publishedDocumentTx(tx, orgId, toolId, version, snapshot),
     };
   }
 
@@ -196,7 +401,12 @@ export class ToolVersionService {
 
     const byToolId = new Map<string, any>(toolRows.map((tool: any) => [tool.id, tool]));
     for (const toolId of uniqueToolIds) {
-      if (!byToolId.has(toolId)) throw Errors.notFound("tool");
+      if (!byToolId.has(toolId)) {
+        // Deleted, or never in this organization. Either way the Call is refused rather than
+        // started without a Tool the Assistant says it has.
+        this.logVersionEvent("tool_version_resolution_failure_total", { mode: "unknown", reason: "TOOL_NOT_FOUND" });
+        throw Errors.notFound("tool");
+      }
     }
 
     const results: ToolRuntimeVersion[] = [];
@@ -211,6 +421,7 @@ export class ToolVersionService {
           });
         }
         if (!tool.publishedVersionId) {
+          this.logVersionEvent("tool_version_resolution_failure_total", { mode: "latest", reason: "TOOL_NOT_PUBLISHED" });
           throw Errors.conflict("TOOL_NOT_PUBLISHED", "The Assistant references a Tool with no published version.", { toolId: selection.toolId });
         }
         versionId = tool.publishedVersionId;
@@ -244,11 +455,17 @@ export class ToolVersionService {
       });
       await this.assertAssistantReferences(tx, orgId, document, true);
 
+      this.logVersionEvent("tool_version_resolution_total", {
+        mode: selection.versionMode,
+        apiType: snapshot.apiType,
+        version: version.label,
+      });
       results.push({
         toolId: selection.toolId,
         versionId: version.id,
         versionNumber: version.versionNumber,
         versionLabel: version.label,
+        snapshotHash: version.snapshotHash,
         name: snapshot.name,
         description: snapshot.description,
         apiType: snapshot.apiType,
@@ -309,8 +526,11 @@ export class ToolVersionService {
     let selectedVersionId = "";
     let resultRevision = 0;
     let createdVersion = false;
+    let publishedLabel = "";
+    const startedAt = Date.now();
 
-    await this.database.db.transaction(async (tx) => {
+    try {
+      await this.database.db.transaction(async (tx) => {
       await lockTextKeys(tx, [toolVersionOrderKey(orgId, toolId)]);
       const tool = await this.getToolRow(tx, orgId, toolId, true);
       const state = await this.buildEffectiveState(tx, orgId, tool, context.principal.userId, true);
@@ -318,18 +538,69 @@ export class ToolVersionService {
         throw Errors.preconditionFailed({ expectedRevision, currentRevision: state.revision });
       }
 
-      // Once a Tool has a published version, no caller draft means there is nothing to publish.
-      if (!state.draft && !tool.draft && tool.publishedVersionId) {
+      // A Publish that would change nothing must not mint a version. Gating this on "no caller
+      // draft" alone published an empty round trip -- adding a header and removing it again
+      // before publishing leaves a draft row behind -- as a phantom version whose configuration
+      // was identical to the one already current.
+      //
+      // Compared ONLY against the currently published version, never an arbitrary historical
+      // one. Suppressing here leaves `publishedVersionId` exactly where it is; matching some
+      // older version would drag the pointer backwards underneath every Assistant binding and
+      // running Call that resolves through it.
+      //
+      // Compared SEMANTICALLY rather than by snapshot hash. A version snapshot records each
+      // header as `encryptedValueHash` over a freshly sealed envelope, so republishing the same
+      // plaintext produces a different hash every time and hash equality would never hold for a
+      // Tool with headers. `semanticComparable` covers exactly what a caller can change --
+      // including decrypted header values, which is what makes a value-only rotation a real
+      // change here rather than an invisible one.
+      //
+      // The legacy shared-row draft flag stays excluded: those writes mutate the published row
+      // itself, so publishing is what clears the flag, and suppressing it would leave the Tool
+      // permanently reporting unpublished changes.
+      if (!tool.draft && tool.publishedVersionId) {
         const current = await this.getVersionRow(tx, orgId, toolId, tool.publishedVersionId);
-        verifySnapshot(current);
-        selectedVersionId = current.id;
-        resultRevision = tool.revision;
-        return;
+        const currentSnapshot = verifySnapshot(current);
+        const publishedComparable = await this.publishedComparableTx(tx, orgId, toolId, current, currentSnapshot);
+        const effectiveComparable = semanticComparable({
+          name: state.name,
+          apiType: tool.apiType,
+          description: state.description,
+          async: state.async,
+          strict: state.strict,
+          credentialId: state.credentialId,
+          document: state.document,
+        });
+        if (canonicalJson(publishedComparable) === canonicalJson(effectiveComparable)) {
+          // The draft is provably indistinguishable from what is already published, so it is
+          // consumed rather than left behind -- otherwise the editor would keep reporting
+          // unpublished changes against a version that already matches it, and every retry
+          // would land back here. Draft HTTP headers cascade with the row.
+          if (state.draft) {
+            await tx.delete(toolDrafts).where(and(
+              eq(toolDrafts.id, state.draft.id),
+              eq(toolDrafts.orgId, orgId),
+              eq(toolDrafts.toolId, toolId),
+              eq(toolDrafts.userId, state.draft.userId),
+            ));
+          }
+          selectedVersionId = current.id;
+          resultRevision = tool.revision;
+          return;
+        }
       }
 
       const entityForValidation = this.entityForValidation(tool, state);
       const issues = publishValidation(entityForValidation);
-      if (Object.keys(issues).length > 0) throw Errors.validation(issues);
+      if (Object.keys(issues).length > 0) {
+        // The failing FIELD NAMES only. Their values are the caller's configuration.
+        this.logVersionEvent("tool_publish_validation_failed", {
+          apiType: tool.apiType,
+          issueCount: Object.keys(issues).length,
+          fields: Object.keys(issues).sort().join(","),
+        });
+        throw Errors.validation(issues);
+      }
       await this.assertCredentialActive(tx, orgId, state.credentialId);
       await this.assertAssistantReferences(tx, orgId, state.document);
 
@@ -416,8 +687,25 @@ export class ToolVersionService {
       selectedVersionId = versionId;
       resultRevision = nextRevision;
       createdVersion = true;
+      publishedLabel = label;
     });
+    } catch (cause) {
+      // A lost optimistic-concurrency race is a normal, retryable outcome under concurrent
+      // publishers and is counted separately from an unexpected failure, so an operator can see
+      // contention without it looking like an error rate.
+      const code = cause instanceof ApiError ? cause.code : "UNEXPECTED";
+      this.logVersionEvent(
+        code === "PRECONDITION_FAILED" ? "tool_publish_conflict_total" : "tool_publish_failed_total",
+        { apiType: "unknown", reason: code, durationMs: Date.now() - startedAt },
+      );
+      throw cause;
+    }
 
+    this.logVersionEvent("tool_publish_total", {
+      outcome: createdVersion ? "created" : "noop",
+      ...(createdVersion ? { version: publishedLabel } : {}),
+      durationMs: Date.now() - startedAt,
+    });
     return { versionId: selectedVersionId, revision: resultRevision, createdVersion };
   }
 
@@ -435,6 +723,7 @@ export class ToolVersionService {
   ): Promise<{ revision: number; changed: boolean }> {
     let resultRevision = 0;
     let changed = false;
+    let restoredLabel = "";
     await this.database.db.transaction(async (tx) => {
       const tool = await this.getToolRow(tx, orgId, toolId, true);
       const current = await this.buildEffectiveState(tx, orgId, tool, context.principal.userId, true);
@@ -443,22 +732,13 @@ export class ToolVersionService {
       }
 
       const version = await this.getVersionRow(tx, orgId, toolId, versionId);
+      restoredLabel = version.label;
       const snapshot = verifySnapshot(version);
       if (snapshot.apiType !== tool.apiType) {
         throw new ApiError(500, "TOOL_VERSION_TYPE_MISMATCH", "Stored tool version type does not match its parent tool.", { versionId });
       }
-      const versionHeaders = await this.getVersionHeaderRows(tx, orgId, toolId, versionId);
-      const restoredHeaders = this.verifyAndDecryptVersionHeaders(version, snapshot, versionHeaders);
+      const restoredWithoutIds = await this.publishedDocumentTx(tx, orgId, toolId, version, snapshot);
       await this.assertCredentialActive(tx, orgId, snapshot.credentialId, true);
-
-      const restoredWithoutIds = ToolDocumentSchema.parse({
-        ...snapshot.document,
-        fn: {
-          ...snapshot.document.fn,
-          credential: snapshot.credentialId ?? "none",
-          headers: restoredHeaders.map((header) => ({ name: header.name, value: header.value })),
-        },
-      });
       await this.assertAssistantReferences(tx, orgId, restoredWithoutIds, true);
 
       const currentComparable = semanticComparable({
@@ -481,6 +761,7 @@ export class ToolVersionService {
       });
       if (canonicalJson(currentComparable) === canonicalJson(targetComparable)) {
         resultRevision = current.revision;
+        restoredLabel = version.label;
         return;
       }
 
@@ -559,7 +840,63 @@ export class ToolVersionService {
       resultRevision = nextRevision;
       changed = true;
     });
+    this.logVersionEvent("tool_restore_total", {
+      // "applied" means the historical configuration became the caller's draft; "noop" means the
+      // draft already matched it, so there was nothing to replace.
+      outcome: changed ? "applied" : "noop",
+      version: restoredLabel,
+    });
     return { revision: resultRevision, changed };
+  }
+
+  /**
+   * Reconstitutes the executable document an immutable version published: its secret-free
+   * snapshot document, plus the credential reference and decrypted header values that are
+   * deliberately stored outside that JSON.
+   *
+   * Shared by Publish's no-op check and Restore because both have to answer the same question
+   * -- "what configuration does this version actually represent?" -- and two implementations of
+   * that is how one path starts treating a header rotation as a no-op while the other does not.
+   *
+   * Header decryption is authenticated and envelope-bound, so a header swapped underneath a
+   * frozen version fails here rather than being silently compared as if it were published.
+   */
+  private async publishedDocumentTx(
+    tx: any,
+    orgId: string,
+    toolId: string,
+    version: VersionRow,
+    snapshot: ToolVersionSnapshot,
+  ): Promise<ToolDocument> {
+    const headerRows = await this.getVersionHeaderRows(tx, orgId, toolId, version.id);
+    const headers = this.verifyAndDecryptVersionHeaders(version, snapshot, headerRows);
+    return ToolDocumentSchema.parse({
+      ...snapshot.document,
+      fn: {
+        ...snapshot.document.fn,
+        credential: snapshot.credentialId ?? "none",
+        headers: headers.map((header) => ({ name: header.name, value: header.value })),
+      },
+    });
+  }
+
+  /** The comparable form of a published version, for equality against effective editor state. */
+  private async publishedComparableTx(
+    tx: any,
+    orgId: string,
+    toolId: string,
+    version: VersionRow,
+    snapshot: ToolVersionSnapshot,
+  ) {
+    return semanticComparable({
+      name: snapshot.name,
+      apiType: snapshot.apiType,
+      description: snapshot.description,
+      async: snapshot.async,
+      strict: snapshot.strict,
+      credentialId: snapshot.credentialId,
+      document: await this.publishedDocumentTx(tx, orgId, toolId, version, snapshot),
+    });
   }
 
   private buildSnapshot(
@@ -883,13 +1220,14 @@ export class ToolVersionService {
     if (!row) throw Errors.notFound("tool");
   }
 
-  private async getToolRow(db: any, orgId: string, toolId: string, lock = false): Promise<ToolRow> {
+  private async getToolRow(db: any, orgId: string, toolId: string, lock = false, share = false): Promise<ToolRow> {
     let query = db.select().from(tools).where(and(
       eq(tools.id, toolId),
       eq(tools.orgId, orgId),
       isNull(tools.deletedAt),
     )).limit(1);
     if (lock) query = query.for("update");
+    else if (share) query = query.for("share");
     const [row] = await query;
     if (!row) throw Errors.notFound("tool");
     return row as ToolRow;

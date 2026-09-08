@@ -409,6 +409,16 @@ export const PLATFORM_EVENTS = [
     visibility: "internal",
     webhookDeliverable: false,
   },
+  {
+    type: "tool.draft.discarded",
+    domain: "tools",
+    aggregateType: "tool",
+    label: "Tool draft discarded",
+    description: "A member discarded their own unpublished Tool draft. Per-user private draft state, so it is not delivered externally.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
 
   // --- Credentials -------------------------------------------------------------------
   {

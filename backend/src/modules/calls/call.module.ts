@@ -1,6 +1,7 @@
 import { Module } from "@nestjs/common";
 import { AssistantModule } from "../assistants/assistant.module.js";
 import { AuthModule } from "../auth/auth.module.js";
+import { CredentialModule } from "../credentials/credential.module.js";
 import { ApiKeyModule } from "../api-keys/api-key.module.js";
 import { StubCallTransportProvider } from "./adapters/stub-call-transport-provider.js";
 import { DashboardCallFilterOptionHydrationController } from "./call-filter-option-hydration.controller.js";
@@ -18,7 +19,7 @@ import { RuntimeProvisioningService } from "../runtime/runtime-provisioning.serv
 import { LiveKitWebCallTransportProvider } from "../runtime/livekit-web-call-transport.provider.js";
 
 @Module({
-  imports: [AssistantModule, AuthModule, ApiKeyModule, RuntimeModule],
+  imports: [AssistantModule, AuthModule, ApiKeyModule, RuntimeModule, CredentialModule],
   controllers: [
     PublicCallController,
     DashboardCallController,

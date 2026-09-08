@@ -23,6 +23,7 @@ import { ApiError, Errors } from "../../common/errors/api-error.js";
 import type { Principal } from "../../common/http/request-context.js";
 import { newId } from "../../common/security/ids.js";
 import { canonicalJson } from "../../common/security/canonical-json.js";
+import { constantTimeEqual } from "../../common/security/hashing.js";
 import { AssistantService } from "./assistant.service.js";
 import {
   AssistantVersionSnapshotSchema,
@@ -595,10 +596,24 @@ export class AssistantVersionService {
         }
       }
 
-      // No per-user draft + current published bytes == retry/no-op. A draft, however, is an
-      // explicit user publication action and receives a new version even if another editor has
-      // independently published identical bytes in the meantime.
-      if (!state.draft && assistant.publishedVersionId) {
+      // A Publish that would change nothing must not mint a version. Selecting a knowledge-base
+      // file and unselecting it before publishing leaves an empty draft row behind, and gating
+      // this on `!state.draft` published that round trip as a phantom v2 whose snapshot was
+      // byte-identical to v1.
+      //
+      // Compared ONLY against the currently published version, never an arbitrary historical
+      // one. Suppressing here leaves `publishedVersionId` exactly where it is; matching some
+      // older version would drag the pointer backwards underneath everything that resolves
+      // through it.
+      //
+      // Byte equality alone is not sufficient, because two dimensions of a draft never reach
+      // the snapshot and are applied only by publishing:
+      //   - pending signing-secret intent (`secretMode`), since the snapshot carries a
+      //     credential reference rather than any secret value; and
+      //   - Runtime Server header VALUES, since the snapshot carries `headerNames` only.
+      // A no-op decided on bytes alone would consume the draft holding them and silently
+      // discard a secret rotation.
+      if (assistant.publishedVersionId && state.secretMode === "inherit") {
         const [published] = await tx.select().from(assistantVersions).where(and(
           eq(assistantVersions.id, assistant.publishedVersionId),
           eq(assistantVersions.orgId, orgId),
@@ -608,7 +623,21 @@ export class AssistantVersionService {
           throw new ApiError(500, "ASSISTANT_PUBLISHED_VERSION_MISSING", "Assistant published-version pointer is invalid.");
         }
         const publishedSnapshot = verifyAssistantVersionSnapshot(published);
-        if (published.snapshotHash === hash && canonicalJson(publishedSnapshot) === canonicalJson(snapshot)) {
+        if (published.snapshotHash === hash
+          && canonicalJson(publishedSnapshot) === canonicalJson(snapshot)
+          && await this.draftHeaderValuesMatchLive(tx, orgId, assistantId, state.draft)) {
+          // The draft is provably indistinguishable from what is already published, so it is
+          // consumed rather than left behind -- otherwise the editor would keep reporting
+          // unpublished changes against a version that already matches it, and every retry
+          // would land back here.
+          if (state.draft) {
+            await tx.delete(assistantDrafts).where(and(
+              eq(assistantDrafts.id, state.draft.id),
+              eq(assistantDrafts.orgId, orgId),
+              eq(assistantDrafts.assistantId, assistantId),
+              eq(assistantDrafts.userId, userId),
+            ));
+          }
           selectedVersionId = published.id;
           return;
         }
@@ -1288,6 +1317,57 @@ export class AssistantVersionService {
         updatedAt: now,
       };
     }));
+  }
+
+  /**
+   * True when publishing this draft would leave the live Runtime Server header values exactly
+   * as they already are.
+   *
+   * Version snapshots record `headerNames` only, so header VALUES are invisible to snapshot
+   * byte equality. Publishing is what applies them -- `materializeDraftHeaderValues` replaces
+   * the live rows wholesale with the draft's -- so a no-op decided on bytes alone would consume
+   * the draft that carried a value-only rotation and drop it. A draft holding NO header rows
+   * against a live Assistant that has some is therefore a change too: materializing it would
+   * delete them.
+   *
+   * Compared as decrypted plaintext because the two sides are sealed under different AADs with
+   * fresh IVs, so equal values never produce equal ciphertext. Residual exposure is the boolean
+   * itself: a member who can write a draft but not read header values learns whether a guessed
+   * value matches the stored one. Closing that would take draft-side provenance (recording that
+   * the caller submitted a new value) rather than comparing secrets, and exact-guessing a header
+   * value is a far weaker primitive than the write access such a member already holds.
+   */
+  private async draftHeaderValuesMatchLive(
+    tx: any,
+    orgId: string,
+    assistantId: string,
+    draft: AssistantDraftRow | null,
+  ): Promise<boolean> {
+    if (!draft) return true;
+
+    const [draftRows, liveRows] = await Promise.all([
+      tx.select().from(assistantDraftRuntimeServerHeaders).where(and(
+        eq(assistantDraftRuntimeServerHeaders.orgId, orgId),
+        eq(assistantDraftRuntimeServerHeaders.draftId, draft.id),
+      )).orderBy(asc(assistantDraftRuntimeServerHeaders.position)),
+      tx.select().from(assistantRuntimeServerHeaders).where(and(
+        eq(assistantRuntimeServerHeaders.orgId, orgId),
+        eq(assistantRuntimeServerHeaders.assistantId, assistantId),
+      )).orderBy(asc(assistantRuntimeServerHeaders.position)),
+    ]);
+    if (draftRows.length !== liveRows.length) return false;
+
+    return draftRows.every((draftRow: any, index: number) => {
+      const liveRow: any = liveRows[index];
+      if (draftRow.name !== liveRow.name) return false;
+      const draftValue = this.encryption.decrypt({
+        ciphertext: draftRow.valueCiphertext, iv: draftRow.valueIv, tag: draftRow.valueTag, keyVersion: draftRow.keyVersion,
+      }, assistantDraftSecretAad(orgId, assistantId, draft.id));
+      const liveValue = this.encryption.decrypt({
+        ciphertext: liveRow.valueCiphertext, iv: liveRow.valueIv, tag: liveRow.valueTag, keyVersion: liveRow.keyVersion,
+      }, assistantSecretAad(orgId, assistantId));
+      return constantTimeEqual(draftValue, liveValue);
+    });
   }
 
   private async materializeDraftSecret(

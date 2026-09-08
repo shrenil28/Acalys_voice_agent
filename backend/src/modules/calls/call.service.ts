@@ -21,6 +21,10 @@ import { ApiError, Errors } from "../../common/errors/api-error.js";
 import type { Principal } from "../../common/http/request-context.js";
 import { CallSquadUniverseService } from "./call-squad-universe.service.js";
 import { newId } from "../../common/security/ids.js";
+import {
+  ProviderAccountResolverService,
+  type ProviderAccountResolution,
+} from "../credentials/provider-account-resolver.service.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
 import { normalizeTransientSquadForAdmission } from "../runtime/runtime-squad-resolution.service.js";
 import type { AssistantRuntimeConfiguration } from "../assistants/assistant-runtime.types.js";
@@ -58,7 +62,34 @@ export class CallService {
     private readonly database: Database,
     private readonly assistantRuntime: AssistantRuntimeResolver,
     private readonly squadUniverse: CallSquadUniverseService,
+    private readonly providerAccounts: ProviderAccountResolverService,
   ) {}
+
+  /**
+   * The providers an admitted Assistant version actually drives.
+   *
+   * Used only to decide REFUSAL. The freeze itself deliberately covers more than this, so a
+   * Squad handoff to a member with a different provider still finds a frozen account.
+   */
+  providersUsedBy(runtime: AssistantRuntimeConfiguration) {
+    return [
+      { kind: "transcriber" as const, providerKey: runtime.snapshot.transcriber.provider },
+      { kind: "model" as const, providerKey: runtime.snapshot.model.provider },
+      { kind: "voice" as const, providerKey: runtime.snapshot.voice.provider },
+    ];
+  }
+
+  /**
+   * Decide the provider accounts for an admission, and refuse if one the Call needs is missing.
+   *
+   * Kept here rather than inlined at each admission site so the create path and the dispatcher
+   * path cannot drift into two different selection policies.
+   */
+  async resolveProviderAccountsTx(tx: any, orgId: string, runtime: AssistantRuntimeConfiguration) {
+    const resolution = await this.providerAccounts.resolveTx(tx, orgId);
+    this.providerAccounts.assertProviderAccounts(this.providersUsedBy(runtime), resolution.accounts);
+    return resolution;
+  }
 
   async create(
     orgId: string,
@@ -154,8 +185,13 @@ export class CallService {
         }
 
         if (runtime) {
+          // Resolved once for the batch: every Call in it shares one organization and one
+          // admitted Assistant version, so they share one account selection. Resolving per Call
+          // would open a window in which two Calls created by the same request froze different
+          // accounts because a default changed between them.
+          const providerAccounts = await this.resolveProviderAccountsTx(tx, orgId, runtime);
           await tx.insert(callRuntimeResolutions).values(
-            plans.map(({ callId }) => this.runtimeResolutionValues(callId, runtime!, now, squadGraph)),
+            plans.map(({ callId }) => this.runtimeResolutionValues(callId, runtime!, now, squadGraph, providerAccounts)),
           );
           /**
            * Round C.4: freeze the whole reachable Squad universe, not only the admitted Squad.
@@ -561,6 +597,11 @@ export class CallService {
         transientAssistant: Record<string, unknown> | null;
       }>;
     } | null = null,
+    /**
+     * Which provider account this Call is admitted against. Resolved by the caller inside the
+     * admission transaction, because it is a database read and this builder is pure.
+     */
+    providerAccounts: ProviderAccountResolution = { accounts: [], unverifiedProviders: [] },
   ) {
     return {
       id: newId("callRuntimeResolution"),
@@ -571,12 +612,35 @@ export class CallService {
       assistantVersionLabel: runtime.assistantVersion,
       arrivalTruthVersion: ARRIVAL_TRUTH_VERSION,
       selectedBy: runtime.selectedBy,
+      // Provenance, not configuration: enough to answer "which Tool version executed for this
+      // Call, and was it pinned or whatever Latest was at admission" long after the Tool has been
+      // republished, restored or deleted. A `latest` selection deliberately records no requested
+      // label -- it asked for none -- so a floating reference never reads as retrospectively
+      // pinned. The database enforces both that rule and the closed key allowlist.
       toolVersions: runtime.reusableTools.map((tool) => ({
         toolId: tool.toolId,
         toolVersionId: tool.versionId,
         toolVersion: tool.versionLabel,
+        selectionMode: tool.versionMode,
+        ...(tool.versionMode === "pinned" ? { requestedVersion: tool.versionLabel } : {}),
+        configHash: tool.snapshotHash,
       })),
-      warnings: runtime.warnings.map((warning) => ({ code: warning.code, message: warning.message })),
+      // References only -- credential id and the secret version current at admission. Never
+      // material: a key frozen here would outlive the customer's own rotation and revocation.
+      providerCredentials: [...providerAccounts.accounts],
+      warnings: [
+        ...runtime.warnings.map((warning) => ({ code: warning.code, message: warning.message })),
+        // Durable, not a log line: an operator asking months later why a Call failed at its
+        // first synthesis needs to see that it ran on a credential nobody had confirmed. One
+        // warning however many providers are unverified, because the message is pinned exactly
+        // by the database allowlist and cannot carry a provider list.
+        ...(providerAccounts.unverifiedProviders.length > 0
+          ? [{
+              code: "PROVIDER_CREDENTIAL_UNVERIFIED" as const,
+              message: "This Call was admitted against a provider credential that has not been verified against its provider.",
+            }]
+          : []),
+      ],
       ...(squadGraph && squadGraph.members.length > 0
         ? {
             squadId: squadGraph.squadId,

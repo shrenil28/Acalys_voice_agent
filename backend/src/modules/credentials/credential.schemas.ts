@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { isPublicHttpsUrl } from "../../common/security/outbound-http.js";
+import { providerEntry } from "../provider-catalog/provider-registry.js";
 import { CREDENTIAL_KINDS } from "./credential-policy.js";
 
 export const isSafeOAuthTokenUrl = isPublicHttpsUrl;
@@ -54,6 +55,68 @@ const BearerCredentialSchema = z.object({
 }).strict();
 
 /**
+ * Creating a provider credential.
+ *
+ * `kind: "api_key"` is the discriminator AND the family decision: no server-auth credential may
+ * be an api_key and no provider credential may be anything else, so the request shape cannot
+ * express a credential whose family is ambiguous. The database enforces the same disjointness
+ * in `organization_credentials_family_kind_chk`, which is what makes it a guarantee rather than
+ * a convention.
+ *
+ * `providerKey` is checked against the registry here so an unsupported provider is a 422 naming
+ * the field, rather than a database trigger surfacing as a generic constraint violation. The
+ * trigger still exists and still fires -- this is the readable half of a rule enforced twice.
+ */
+const ProviderApiKeyCredentialSchema = z.object({
+  kind: z.literal("api_key"),
+  name: CredentialNameSchema,
+  providerKey: z.string().trim().min(1).max(80).refine(
+    (value) => providerEntry(value)?.credential.supported === true,
+    { message: "providerKey must name a provider that accepts organization credentials." },
+  ),
+  apiKey: SecretSchema,
+  /**
+   * Non-secret provider configuration (a region, an account id).
+   *
+   * Validated against the registry's declared non-secret fields for the named provider, so it
+   * cannot become an unbounded key/value store attached to every credential. Every provider
+   * enabled today declares none, which means the only currently valid value is an empty object
+   * -- and an attempt to smuggle a field in is rejected rather than stored and ignored.
+   */
+  providerConfig: z.record(z.string(), z.string().max(512)).default({}),
+  /**
+   * Whether this becomes the credential used when nothing names one explicitly.
+   *
+   * Requested rather than assumed. Silently making the first credential for a provider the
+   * default would mean the account a Call bills depends on creation order.
+   */
+  isDefault: z.boolean().default(false),
+}).strict().superRefine((value, ctx) => {
+  const entry = providerEntry(value.providerKey);
+  if (!entry || !entry.credential.supported) return;
+  const allowed = new Set(entry.credential.fields.filter((field) => !field.secret).map((field) => field.name));
+  for (const key of Object.keys(value.providerConfig)) {
+    if (!allowed.has(key)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["providerConfig", key],
+        message: `${entry.displayName} declares no configuration field named "${key}".`,
+      });
+    }
+  }
+  const missing = entry.credential.fields
+    .filter((field) => !field.secret && field.required && !(field.name in value.providerConfig))
+    .map((field) => field.name);
+  for (const name of missing) {
+    ctx.addIssue({ code: "custom", path: ["providerConfig", name], message: `${entry.displayName} requires ${name}.` });
+  }
+  const secretField = entry.credential.fields.find((field) => field.secret);
+  if (secretField && value.apiKey.length > secretField.maxLength) {
+    ctx.addIssue({ code: "custom", path: ["apiKey"], message: `apiKey must be at most ${secretField.maxLength} characters.` });
+  }
+});
+
+/**
  * A request without `kind` is treated as OAuth2.
  *
  * That was the only shape this endpoint ever accepted, so absence unambiguously means
@@ -71,6 +134,7 @@ export const CreateCredentialSchema = z.preprocess(
     OAuth2CredentialSchema,
     HmacCredentialSchema,
     BearerCredentialSchema,
+    ProviderApiKeyCredentialSchema,
   ]),
 );
 

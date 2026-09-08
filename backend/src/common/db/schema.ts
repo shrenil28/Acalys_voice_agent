@@ -170,7 +170,7 @@ export const organizationCredentials = pgTable(
     family: text("family").$type<"server_auth" | "provider">().notNull().default("server_auth"),
     /** Reserved synthetic `custom-http` for server_auth; otherwise a provider catalogue key. */
     providerKey: text("provider_key").notNull().default("custom-http"),
-    kind: text("kind").$type<"oauth2" | "hmac" | "bearer">().notNull().default("oauth2"),
+    kind: text("kind").$type<"oauth2" | "hmac" | "bearer" | "api_key">().notNull().default("oauth2"),
     /** The Server Configuration dialog's "Enable Encryption" toggle. Non-secret config. */
     encryptionEnabled: boolean("encryption_enabled").notNull().default(false),
     /** OAuth2-only; null for HMAC and Bearer, which carry no endpoint configuration. */
@@ -181,6 +181,21 @@ export const organizationCredentials = pgTable(
     clientSecretIv: text("client_secret_iv").notNull(),
     clientSecretTag: text("client_secret_tag").notNull(),
     keyVersion: integer("key_version").notNull().default(1),
+    /**
+     * Non-secret provider configuration (a region, an account id). Plain rather than encrypted
+     * because it is not secret, and hiding it would only stop an operator identifying which
+     * provider account a Call used. Always `{}` for the server_auth family.
+     */
+    providerConfig: jsonb("provider_config").$type<Record<string, string>>().notNull().default({}),
+    /** Monotonic, advanced by rotation. Identifies WHICH secret, never retains a superseded one. */
+    secretVersion: integer("secret_version").notNull().default(1),
+    /** At most one per (org, provider) may hold this, enforced by a partial unique index. */
+    isDefault: boolean("is_default").notNull().default(false),
+    verificationStatus: text("verification_status").$type<"unverified" | "verified" | "failed">().notNull().default("unverified"),
+    verifiedAt: timestamp("verified_at", { withTimezone: true, mode: "date" }),
+    verificationCheckedAt: timestamp("verification_checked_at", { withTimezone: true, mode: "date" }),
+    /** A bounded machine-readable code, never an upstream response body. */
+    verificationFailureCode: text("verification_failure_code"),
     secretRotatedAt: timestamp("secret_rotated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
     deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
     ...timestamps,
@@ -201,6 +216,13 @@ export const providerCatalogEntries = pgTable(
     enabled: boolean("enabled").notNull().default(true),
     sortOrder: integer("sort_order").notNull().default(0),
     capabilities: jsonb("capabilities").$type<Record<string, unknown>>().notNull().default({}),
+    /**
+     * Whether an organization credential may name this provider. Projected from
+     * provider-registry.ts, which requires a documented authenticated verification endpoint
+     * before a provider is enabled. Defaults false so a provider added later cannot become
+     * credential-bearing by omission.
+     */
+    acceptsCredential: boolean("accepts_credential").notNull().default(false),
     ...timestamps,
   },
   (table) => [
@@ -948,6 +970,28 @@ export const calls = pgTable(
     assistantVersionRequested: text("assistant_version_requested"),
     resolvedAssistantVersionId: text("resolved_assistant_version_id").references(() => assistantVersions.id, { onDelete: "restrict" }),
     resolvedAssistantVersionLabel: text("resolved_assistant_version_label"),
+    /**
+     * Whether this Call is still eligible for the one-time legacy Tool re-resolution.
+     *
+     * `false` means it is governed by the durable runtime-resolution contract and may NEVER enter
+     * that path -- either because it was created under the contract, or because its one allowed
+     * compatibility transition already happened. `true` is the closed pre-0056 population.
+     *
+     * Recorded rather than inferred from "does a resolution row exist", because absence is also
+     * what a bug looks like, and a compatibility path keyed on absence would silently re-resolve
+     * a modern Call that had already been admitted against something else.
+     *
+     * Defaulted `false` in the database, so a writer that omits it -- including an older binary
+     * -- can never mint a new eligible Call.
+     */
+    legacyRehydrationEligible: boolean("legacy_rehydration_eligible").notNull().default(false),
+    /**
+     * When the one-time legacy rehydration ran, under 0056+. Write-once, eligible Calls only.
+     *
+     * NULL does NOT prove a Call was never rehydrated: recoveries performed before this column
+     * existed are evidenced by the resolution's LEGACY_CALL_RUNTIME_REHYDRATED warning instead.
+     */
+    runtimeRehydratedAt: timestamp("runtime_rehydrated_at", { withTimezone: true, mode: "date" }),
     phoneNumberId: text("phone_number_id").references(() => phoneNumbers.id, { onDelete: "restrict" }),
     customer: jsonb("customer").$type<Record<string, unknown> | null>(),
     assistantOverrides: jsonb("assistant_overrides").$type<Record<string, unknown>>().notNull().default({}),
@@ -1076,7 +1120,40 @@ export const callRuntimeResolutions = pgTable(
      * a gap in the record for one admitted under C.4D.
      */
     arrivalTruthVersion: integer("arrival_truth_version"),
-    toolVersions: jsonb("tool_versions").$type<Array<{ toolId: string; toolVersionId: string; toolVersion: string }>>().notNull().default([]),
+    /**
+     * Which immutable Tool version executed for this Call, and how it was chosen.
+     *
+     * `selectionMode`/`requestedVersion`/`configHash` are optional because rows written before
+     * migration 0054 do not carry them and this history is never rewritten. A `latest` entry has
+     * no `requestedVersion`: the Assistant asked for no particular label, and recording one would
+     * make a floating reference look retrospectively pinned. The key set is a closed allowlist
+     * enforced by `validate_call_runtime_resolution`, so executable configuration and secrets
+     * cannot be stored here even by a caller that tries.
+     */
+    toolVersions: jsonb("tool_versions").$type<Array<{
+      toolId: string;
+      toolVersionId: string;
+      toolVersion: string;
+      selectionMode?: "latest" | "pinned";
+      requestedVersion?: string | null;
+      configHash?: string;
+    }>>().notNull().default([]),
+    /**
+     * Which provider account this Call was admitted against, per provider.
+     *
+     * REFERENCES ONLY -- a credential id and the secret version current at admission. Never
+     * ciphertext, IV, tag, key version or plaintext: material frozen here would outlive the
+     * customer's own rotation, deletion and revocation. The worker resolves the secret at
+     * execution time, so a rotation during a Call takes effect on the next provider connection.
+     *
+     * Empty for Calls admitted before migration 0058, and on a deployment where every provider
+     * falls back to the platform account. The closed key allowlist is enforced by
+     * `validate_call_runtime_resolution`.
+     */
+    providerCredentials: jsonb("provider_credentials").$type<Array<
+      | { providerKey: string; source: "organization"; credentialId: string; secretVersion: number }
+      | { providerKey: string; source: "platform"; platformAccount: "openai" | "deepgram" }
+    >>().notNull().default([]),
     /** Set for a Squad Call: the Squad, the member that answered, and every admitted member. */
     squadId: text("squad_id"),
     squadEntryMemberName: text("squad_entry_member_name"),

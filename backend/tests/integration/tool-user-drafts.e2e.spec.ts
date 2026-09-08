@@ -306,4 +306,73 @@ describe.sequential("per-user Tool drafts", () => {
     });
     expect(deleted.statusCode).toBe(204);
   });
+  it("serializes concurrent publishers into distinct consecutive versions, never a duplicate number", async () => {
+    const created = await createTool(app, ownerCookie, "concurrent_publish");
+    expect(created.statusCode).toBe(201);
+    const tool = json<any>(created);
+
+    const configured = await app.getHttpAdapter().getInstance().inject({
+      method: "PATCH", url: `/dashboard/v1/tools/${tool.id}`,
+      headers: { cookie: ownerCookie, "if-match": created.headers.etag as string },
+      payload: { fn: { serverUrl: "https://hooks.example.com/race" } },
+    });
+    const base = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: `/dashboard/v1/tools/${tool.id}/publish`,
+      headers: { cookie: ownerCookie, "if-match": configured.headers.etag as string }, payload: {},
+    });
+    expect(json<any>(base).version).toBe("v1");
+
+    // Two members of the same organization, each holding their own private draft of one Tool.
+    const ownerEdit = await app.getHttpAdapter().getInstance().inject({
+      method: "PATCH", url: `/dashboard/v1/tools/${tool.id}`,
+      headers: { cookie: ownerCookie, "if-match": base.headers.etag as string },
+      payload: { description: "owner change" },
+    });
+    const editorTool = await getTool(app, editorCookie, tool.id);
+    const editorEdit = await app.getHttpAdapter().getInstance().inject({
+      method: "PATCH", url: `/dashboard/v1/tools/${tool.id}`,
+      headers: { cookie: editorCookie, "if-match": editorTool.headers.etag as string },
+      payload: { description: "teammate change" },
+    });
+    expect(ownerEdit.statusCode).toBe(200);
+    expect(editorEdit.statusCode).toBe(200);
+
+    // Published simultaneously. Publication takes an advisory lock keyed on the Tool before it
+    // reads the highest version number, so the two are serialized rather than both reading the
+    // same maximum and minting the same one.
+    const outcomes = await Promise.all([
+      app.getHttpAdapter().getInstance().inject({
+        method: "POST", url: `/dashboard/v1/tools/${tool.id}/publish`,
+        headers: { cookie: ownerCookie, "if-match": ownerEdit.headers.etag as string }, payload: {},
+      }),
+      app.getHttpAdapter().getInstance().inject({
+        method: "POST", url: `/dashboard/v1/tools/${tool.id}/publish`,
+        headers: { cookie: editorCookie, "if-match": editorEdit.headers.etag as string }, payload: {},
+      }),
+    ]);
+
+    for (const outcome of outcomes) {
+      // Either it published, or it lost the race deterministically. A 5xx, or a success that
+      // silently reused a number, would both be failures here.
+      expect([200, 412]).toContain(outcome.statusCode);
+    }
+
+    const history = json<any[]>(await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: `/dashboard/v1/tools/${tool.id}/versions`, headers: { cookie: ownerCookie },
+    }));
+    const labels = history.map((version: any) => version.label);
+    expect(new Set(labels).size).toBe(labels.length);
+
+    // Numbering stays gapless and consecutive: no lost publication, no duplicate number.
+    const numbers = history.map((version: any) => version.versionNumber).sort((a: number, b: number) => a - b);
+    expect(numbers).toEqual(Array.from({ length: numbers.length }, (_, index) => index + 1));
+
+    // Exactly one version is current, and it is the highest number.
+    const current = history.filter((version: any) => version.current);
+    expect(current).toHaveLength(1);
+    expect(current[0].versionNumber).toBe(Math.max(...numbers));
+
+    const successes = outcomes.filter((outcome) => outcome.statusCode === 200).length;
+    expect(labels.length).toBe(1 + successes);
+  });
 });

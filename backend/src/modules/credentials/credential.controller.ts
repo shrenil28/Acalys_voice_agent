@@ -75,6 +75,36 @@ export class CredentialController {
     );
   }
 
+  /**
+   * Re-check a provider credential against its provider.
+   *
+   * `credential:write` rather than `:read`: this makes an outbound authenticated request with
+   * the customer's key and mutates stored verification state. It reads like a read and is not
+   * one.
+   */
+  @Post(":id/verify")
+  // 200 for the same reason rotation is: nothing is created, and the credential id is
+  // unchanged, so there is no Location to offer.
+  @HttpCode(200)
+  @Header("Cache-Control", "no-store")
+  @RequirePermissions("credential:write")
+  verify(@Param("id") id: string, @CurrentPrincipal() principal: Principal, @CurrentRequestId() requestId: string) {
+    return this.credentials.verify(principal.orgId, id, principal.userId, requestId);
+  }
+
+  /**
+   * Make this the credential used when nothing names one explicitly.
+   *
+   * A dedicated action rather than a general PATCH: promoting a default demotes a sibling, so
+   * it is one atomic operation on two rows, not a field assignment on one.
+   */
+  @Post(":id/default")
+  @HttpCode(200)
+  @RequirePermissions("credential:write")
+  setDefault(@Param("id") id: string, @CurrentPrincipal() principal: Principal, @CurrentRequestId() requestId: string) {
+    return this.credentials.setDefault(principal.orgId, id, principal.userId, requestId);
+  }
+
   @Delete(":id")
   @HttpCode(204)
   @RequirePermissions("credential:write")

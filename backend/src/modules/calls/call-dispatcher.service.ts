@@ -86,7 +86,18 @@ export type DispatchClaim = {
   runtime: {
     assistantVersionId: string;
     assistantVersion: string;
-    toolVersions: Array<{ toolId: string; toolVersionId: string; toolVersion: string }>;
+    /**
+     * Mirrors the durable provenance record. The selection fields are optional because rows
+     * written before migration 0054 do not carry them and that history is never rewritten.
+     */
+    toolVersions: Array<{
+      toolId: string;
+      toolVersionId: string;
+      toolVersion: string;
+      selectionMode?: "latest" | "pinned";
+      requestedVersion?: string | null;
+      configHash?: string;
+    }>;
   };
 };
 
@@ -835,8 +846,15 @@ export class CallDispatcherService {
           const squadGraph = call.squadId
             ? await this.callService.resolveSquadGraphTx(tx, orgId, call.squadId, "outbound", call.assistantId)
             : null;
+          // Decided here, inside the admission transaction, so the account a Call bills is
+          // fixed at the same instant as the Assistant version and the Squad topology. A
+          // failure to resolve one throws into the existing catch below and dead-letters
+          // before the lease -- a Call is never admitted with an account it cannot use.
+          const providerAccounts = await this.callService.resolveProviderAccountsTx(tx, orgId, runtime);
           [resolution] = await tx.insert(callRuntimeResolutions)
-            .values(this.callService.runtimeResolutionValues(call.id, runtime, admissionAuthorityNow, squadGraph))
+            .values(this.callService.runtimeResolutionValues(
+              call.id, runtime, admissionAuthorityNow, squadGraph, providerAccounts,
+            ))
             .returning();
           // Round C.4: the whole reachable Squad universe, frozen atomically with the resolution.
           if (squadGraph) {
@@ -867,9 +885,22 @@ export class CallDispatcherService {
           return { kind: "runtime_resolution_failure_before_admission" };
         }
       } else if (!resolution) {
-        // Upgrade recovery for Calls created before durable runtime snapshots. Preserve the frozen
-        // Assistant version and make the one-time Tool re-resolution explicit in the snapshot.
-        if (!call.resolvedAssistantVersionLabel || !call.resolvedAssistantVersionId) {
+        // One-time upgrade recovery for Calls created before durable runtime snapshots.
+        //
+        // Gated on the Call's own DURABLE PROVENANCE, never on the absence of a resolution row.
+        // Absence is also what a bug looks like: keying the compatibility path on it would let a
+        // modern Call whose resolution went missing be silently re-resolved against today's
+        // Latest, after it had already been admitted against something else. A Call stamped with
+        // the snapshot contract is structurally excluded here and is refused instead.
+        //
+        // `runtimeRehydratedAt` is the one-way latch. If recovery already ran for this Call, it
+        // does not run again -- a second pass would be a second re-resolution, not a recovery.
+        if (
+          !call.legacyRehydrationEligible
+          || call.runtimeRehydratedAt !== null
+          || !call.resolvedAssistantVersionLabel
+          || !call.resolvedAssistantVersionId
+        ) {
           await this.deadLetterBeforeLeaseTx(
             tx, call, job, workerId, "runtime_resolution_missing",
             "Queued Call has no durable exact runtime resolution.", admissionAuthorityNow,
@@ -884,7 +915,10 @@ export class CallDispatcherService {
           const squadGraph = call.squadId
             ? await this.callService.resolveSquadGraphTx(tx, orgId, call.squadId, "outbound", call.assistantId)
             : null;
-          const values = this.callService.runtimeResolutionValues(call.id, runtime, admissionAuthorityNow, squadGraph);
+          const providerAccounts = await this.callService.resolveProviderAccountsTx(tx, orgId, runtime);
+          const values = this.callService.runtimeResolutionValues(
+            call.id, runtime, admissionAuthorityNow, squadGraph, providerAccounts,
+          );
           values.warnings = [
             ...values.warnings,
             {
@@ -892,6 +926,26 @@ export class CallDispatcherService {
               message: "This queued Call predates durable Call runtime snapshots; its exact Assistant version was preserved and Tool versions were re-resolved during dispatcher migration recovery.",
             },
           ];
+          // Recorded on the Call BEFORE the resolution that claims it: the database refuses a
+          // resolution carrying the rehydration warning unless the Call already shows the
+          // provenance, so the warning cannot be forged onto a modern Call. Committing in the
+          // same transaction makes the latch and the recovery atomic -- there is no state where
+          // one exists without the other.
+          const latched = await tx.update(calls).set({
+            runtimeRehydratedAt: admissionAuthorityNow,
+            updatedAt: admissionAuthorityNow,
+          }).where(and(
+            eq(calls.id, call.id),
+            eq(calls.orgId, orgId),
+            eq(calls.legacyRehydrationEligible, true),
+            isNull(calls.runtimeRehydratedAt),
+          )).returning({ id: calls.id });
+          if (latched.length !== 1) {
+            // Another admission attempt latched it first. Refuse rather than race into a second
+            // re-resolution.
+            throw new ApiError(409, "runtime_resolution_rehydration_conflict", "Legacy runtime rehydration already ran for this Call.");
+          }
+
           [resolution] = await tx.insert(callRuntimeResolutions).values(values).returning();
           if (squadGraph) {
             await this.squadUniverse.freezeTx(tx, {

@@ -631,4 +631,151 @@ describe.sequential("assistant immutable versions", () => {
       await sql.end({ timeout: 2 });
     }
   });
+
+  it("treats a knowledge-base file selected and unselected before publishing as a no-op instead of a phantom version", async () => {
+    const created = await createAssistant(app, ownerCookie, { name: "KB round trip" });
+    const assistant = json<any>(created);
+
+    const firstPublish = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+      headers: { cookie: ownerCookie, "if-match": created.headers.etag as string },
+    });
+    expect(firstPublish.statusCode).toBe(200);
+    const first = json<any>(firstPublish);
+    expect(first.createdVersion).toBe(true);
+    expect(first.version.label).toBe("v1");
+
+    // Selecting a file creates the per-user draft; unselecting empties it but leaves the draft
+    // row behind. That surviving row is what used to force a byte-identical v2.
+    const selected = await app.getHttpAdapter().getInstance().inject({
+      method: "PATCH", url: `/dashboard/v1/assistants/${assistant.id}`,
+      headers: { cookie: ownerCookie, "if-match": firstPublish.headers.etag as string },
+      payload: { files: [{ id: "file_kb_1", name: "handbook.pdf", size: "12 KB" }] },
+    });
+    expect(selected.statusCode).toBe(200);
+
+    const unselected = await app.getHttpAdapter().getInstance().inject({
+      method: "PATCH", url: `/dashboard/v1/assistants/${assistant.id}`,
+      headers: { cookie: ownerCookie, "if-match": selected.headers.etag as string },
+      payload: { files: [] },
+    });
+    expect(unselected.statusCode).toBe(200);
+
+    const republish = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+      headers: { cookie: ownerCookie, "if-match": unselected.headers.etag as string },
+    });
+    expect(republish.statusCode).toBe(200);
+    const republished = json<any>(republish);
+    expect(republished.createdVersion).toBe(false);
+    expect(republished.version.id).toBe(first.version.id);
+    expect(republished.version.label).toBe("v1");
+
+    const history = await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: `/dashboard/v1/assistants/${assistant.id}/versions`, headers: { cookie: ownerCookie },
+    });
+    expect(json<any[]>(history).map((version: any) => version.label)).toEqual(["v1"]);
+
+    // The no-op consumes the draft, so the editor stops reporting unpublished changes against a
+    // version that already matches it.
+    const diff = await app.getHttpAdapter().getInstance().inject({
+      method: "GET", url: `/dashboard/v1/assistants/${assistant.id}/draft/diff`, headers: { cookie: ownerCookie },
+    });
+    expect(diff.statusCode).toBe(200);
+    expect(json<any>(diff).hasDraft).toBe(false);
+
+    // Consuming the draft drops the effective revision back to the Assistant's own, so the
+    // caller publishes again against the ETag this response returned and converges on the same
+    // no-op rather than accumulating versions.
+    const retry = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+      headers: { cookie: ownerCookie, "if-match": republish.headers.etag as string },
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(json<any>(retry).createdVersion).toBe(false);
+    expect(json<any>(retry).version.id).toBe(first.version.id);
+  });
+
+  it("still publishes a version when only the pending server secret changed, since the snapshot never carries it", async () => {
+    const created = await createAssistant(app, ownerCookie, { name: "Secret rotation" });
+    const assistant = json<any>(created);
+
+    const firstPublish = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+      headers: { cookie: ownerCookie, "if-match": created.headers.etag as string },
+    });
+    expect(firstPublish.statusCode).toBe(200);
+    expect(json<any>(firstPublish).createdVersion).toBe(true);
+
+    // `serverUrlSecret` is stripped out of stored `advanced`, so these bytes are identical to v1.
+    const rotated = await app.getHttpAdapter().getInstance().inject({
+      method: "PATCH", url: `/dashboard/v1/assistants/${assistant.id}`,
+      headers: { cookie: ownerCookie, "if-match": firstPublish.headers.etag as string },
+      payload: { advanced: { serverUrlSecret: "rotated-signing-secret" } },
+    });
+    expect(rotated.statusCode).toBe(200);
+
+    const republish = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+      headers: { cookie: ownerCookie, "if-match": rotated.headers.etag as string },
+    });
+    expect(republish.statusCode).toBe(200);
+    expect(json<any>(republish).createdVersion).toBe(true);
+
+    const dbUrl = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
+    if (!dbUrl) throw new Error("TEST_DATABASE_URL or DATABASE_URL is required");
+    const sql = postgres(dbUrl, { max: 1, prepare: false });
+    try {
+      const rows = await sql`SELECT assistant_id FROM assistant_secrets WHERE assistant_id = ${assistant.id}`;
+      expect(rows).toHaveLength(1);
+    } finally {
+      await sql.end({ timeout: 2 });
+    }
+  });
+
+  it("still publishes a version when only a Runtime Server header value changed, since the snapshot carries names only", async () => {
+    const created = await createAssistant(app, ownerCookie, { name: "Header rotation" });
+    const assistant = json<any>(created);
+
+    const configured = await app.getHttpAdapter().getInstance().inject({
+      method: "PATCH", url: `/dashboard/v1/assistants/${assistant.id}`,
+      headers: { cookie: ownerCookie, "if-match": created.headers.etag as string },
+      payload: { runtimeServer: { url: "https://example.com/hook", headers: [{ name: "X-Api-Key", value: "original-value" }] } },
+    });
+    expect(configured.statusCode).toBe(200);
+
+    const firstPublish = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+      headers: { cookie: ownerCookie, "if-match": configured.headers.etag as string },
+    });
+    expect(firstPublish.statusCode).toBe(200);
+    expect(json<any>(firstPublish).createdVersion).toBe(true);
+
+    // Same header NAME, new value: `headerNames` is all the snapshot records, so the bytes match.
+    const rotated = await app.getHttpAdapter().getInstance().inject({
+      method: "PATCH", url: `/dashboard/v1/assistants/${assistant.id}`,
+      headers: { cookie: ownerCookie, "if-match": firstPublish.headers.etag as string },
+      payload: { runtimeServer: { headers: [{ name: "X-Api-Key", value: "rotated-value" }] } },
+    });
+    expect(rotated.statusCode).toBe(200);
+
+    const republish = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+      headers: { cookie: ownerCookie, "if-match": rotated.headers.etag as string },
+    });
+    expect(republish.statusCode).toBe(200);
+    expect(json<any>(republish).createdVersion).toBe(true);
+
+    const dbUrl = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
+    if (!dbUrl) throw new Error("TEST_DATABASE_URL or DATABASE_URL is required");
+    const sql = postgres(dbUrl, { max: 1, prepare: false });
+    try {
+      const rows = await sql`
+        SELECT value_ciphertext AS c FROM assistant_runtime_server_headers WHERE assistant_id = ${assistant.id}`;
+      expect(rows).toHaveLength(1);
+      expect(String(rows[0]?.c)).not.toContain("rotated-value");
+    } finally {
+      await sql.end({ timeout: 2 });
+    }
+  });
 });

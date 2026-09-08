@@ -111,6 +111,42 @@ export const TOOL_PATHS: Record<string, any> = {
       },
     },
   },
+  "/dashboard/v1/tools/{id}/draft/diff": {
+    get: {
+      tags: ["Tools", "Tool Versions"],
+      summary: "Review the caller's own tool draft against the current published version",
+      description: "Returns a deterministic structural diff of the canonical logical Tool configuration. Storage metadata and editor-owned nested ids are excluded, so a save that changed nothing produces no changes. HTTP header VALUES are never returned in any form: a value-only rotation appears as a `/headers/{index}/value` change carrying redacted markers, so the rotation stays visible without the diff disclosing either value. Before the first publication `baseVersion` is null and every field is reported as an addition. Unlike the Assistant review this returns no reviewToken: the ETag is the caller's effective revision, which moves on any draft edit AND on any publication, so replaying it as If-Match to Publish already enforces the reviewed baseline.",
+      security: dashboardSecurity,
+      parameters: [{ $ref: "#/components/parameters/ResourceId" }],
+      responses: {
+        "200": {
+          description: "Current publish review",
+          headers: {
+            ETag: { description: "The caller's effective Tool revision. Reuse as If-Match when publishing.", schema: { type: "string", example: "\"7\"" } },
+            "Cache-Control": { schema: { type: "string", example: "private, no-store" } },
+          },
+          content: { "application/json": { schema: { $ref: "#/components/schemas/ToolDraftDiff" } } },
+        },
+        "403": errorResponse("Draft review requires a dashboard user identity"),
+        "404": errorResponse("Tool not found in caller organization"),
+      },
+    },
+  },
+  "/dashboard/v1/tools/{id}/draft": {
+    delete: {
+      tags: ["Tools", "Tool Versions"],
+      summary: "Discard only the caller's unpublished tool draft",
+      description: "Deletes only the signed-in user's draft and its encrypted draft-only header rows. The live published Tool and every teammate draft remain untouched. If the caller has no draft this is a retry-safe no-op rather than a 404, so a double-click converges.",
+      security: dashboardSecurity,
+      parameters: [{ $ref: "#/components/parameters/ResourceId" }, { $ref: "#/components/parameters/IfMatch" }],
+      responses: {
+        "200": toolResponse("Caller draft discarded; shared current Tool returned"),
+        "403": errorResponse("Discarding a draft requires a dashboard user identity"),
+        "404": errorResponse("Tool not found in caller organization"),
+        "412": errorResponse("Caller Tool draft/materialized revision mismatch"),
+      },
+    },
+  },
   "/dashboard/v1/tools/{toolId}/versions": {
     get: {
       tags: ["Tool Versions"],
@@ -147,6 +183,46 @@ export const TOOL_PATHS: Record<string, any> = {
       ],
       requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/PatchToolVersionRequest" } } } },
       responses: { "200": { description: "Updated metadata", content: { "application/json": { schema: { $ref: "#/components/schemas/ToolVersionDetail" } } } }, "404": errorResponse("Tool version not found"), "422": errorResponse("Validation failed") },
+    },
+  },
+  "/dashboard/v1/tools/{toolId}/versions/{versionId}/compare": {
+    get: {
+      tags: ["Tool Versions"],
+      summary: "Compare a published tool version with the version preceding it",
+      description: "The predecessor is the next-lower version NUMBER, not the next-older timestamp, so two versions published in the same clock tick still order deterministically. The diff covers the canonical logical configuration only; HTTP header values are reported as redacted markers and never disclosed. The first version has no predecessor and returns 409 rather than comparing against nothing.",
+      security: dashboardSecurity,
+      parameters: [
+        { in: "path", name: "toolId", required: true, schema: { type: "string" } },
+        { in: "path", name: "versionId", required: true, schema: { type: "string" } },
+      ],
+      responses: {
+        "200": { description: "Version comparison", content: { "application/json": { schema: { $ref: "#/components/schemas/ToolVersionComparison" } } } },
+        "404": errorResponse("Tool version not found in caller organization"),
+        "409": errorResponse("The first version has no previous version to compare against"),
+      },
+    },
+  },
+  "/dashboard/v1/tools/{toolId}/versions/{versionId}/export": {
+    get: {
+      tags: ["Tool Versions"],
+      summary: "Export one immutable tool version as canonical JSON",
+      description: "Exports the SELECTED immutable version, never the caller's draft and never whatever is current today. The snapshot is secret-free by construction: header values live in encrypted child rows outside this JSON and appear only as integrity hashes, and an attached credential appears as its organization-owned reference id rather than its contents. Snapshot hash and header envelopes are verified before the export is returned.",
+      security: dashboardSecurity,
+      parameters: [
+        { in: "path", name: "toolId", required: true, schema: { type: "string" } },
+        { in: "path", name: "versionId", required: true, schema: { type: "string" } },
+      ],
+      responses: {
+        "200": {
+          description: "Immutable version snapshot",
+          headers: {
+            "Content-Disposition": { description: "Attachment filename built from a sanitized tool id and version label.", schema: { type: "string" } },
+            "Cache-Control": { schema: { type: "string", example: "private, no-store" } },
+          },
+          content: { "application/json": { schema: { $ref: "#/components/schemas/ToolVersionSnapshot" } } },
+        },
+        "404": errorResponse("Tool version not found in caller organization"),
+      },
     },
   },
   "/dashboard/v1/tools/{toolId}/versions/{versionId}/restore": {
@@ -425,6 +501,36 @@ export const TOOL_SCHEMAS: Record<string, any> = {
       name: { type: "string" }, description: { type: "string" }, sourceRevision: { type: "integer", minimum: 1 },
       snapshotHash: { type: "string", pattern: "^[0-9a-f]{64}$" }, publishedAt: { type: "string", format: "date-time" },
       current: { type: "boolean" }, createdAt: { type: "string", format: "date-time" }, updatedAt: { type: "string", format: "date-time" },
+    },
+  },
+  ToolConfigurationChange: {
+    type: "object",
+    required: ["path", "kind"],
+    description: "One structural change to the canonical logical Tool configuration. `path` is an RFC 6901 JSON Pointer. A `/headers/{index}/value` change carries only redacted markers -- header values are never disclosed here in plaintext or as any derived value.",
+    properties: {
+      path: { type: "string" },
+      kind: { type: "string", enum: ["added", "removed", "changed"] },
+      before: { description: "Absent for an addition." },
+      after: { description: "Absent for a removal." },
+    },
+  },
+  ToolVersionComparison: {
+    type: "object",
+    required: ["baseVersion", "targetVersion", "changes"],
+    properties: {
+      baseVersion: { $ref: "#/components/schemas/ToolVersionSummary" },
+      targetVersion: { $ref: "#/components/schemas/ToolVersionSummary" },
+      changes: { type: "array", items: { $ref: "#/components/schemas/ToolConfigurationChange" } },
+    },
+  },
+  ToolDraftDiff: {
+    type: "object",
+    required: ["baseVersion", "effectiveRevision", "hasDraft", "changes"],
+    properties: {
+      baseVersion: { oneOf: [{ $ref: "#/components/schemas/ToolVersionSummary" }, { type: "null" }], description: "Null before the first publication." },
+      effectiveRevision: { type: "integer", minimum: 1, description: "The caller's effective revision. Reuse as If-Match when publishing what was reviewed." },
+      hasDraft: { type: "boolean" },
+      changes: { type: "array", items: { $ref: "#/components/schemas/ToolConfigurationChange" } },
     },
   },
 };

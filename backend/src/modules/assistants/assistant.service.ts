@@ -825,7 +825,19 @@ export class AssistantService {
         runtimeServer: nextRuntimeServer, runtimeServerCredentialId: nextRuntimeServerCredentialId,
         tools: nextTools, files: nextFiles,
       };
-      const configurationChanged = incomingSecret !== undefined || canonicalJson(currentComparable) !== canonicalJson(nextComparable);
+      // Header VALUES are deliberately absent from `runtimeServer` -- it stores `headerNames`
+      // only -- so they are invisible to the comparable bytes below. Without this term, rotating
+      // a header value while keeping its name took the unchanged early return and was silently
+      // discarded: HTTP 200, no draft, the new value never written. Treated exactly like
+      // `incomingSecret`: an explicitly submitted value is a change even when it happens to
+      // equal the stored one, which also keeps this from becoming an equality oracle over
+      // write-only secret material. A submitted empty value means "keep the stored value"
+      // (see resolveRuntimeServerHeaderValues), so an unrelated save still round-trips as
+      // unchanged rather than burning a revision.
+      const incomingHeaderValueWrite = incomingHeaderValues?.some((header) => header.value !== "") ?? false;
+      const configurationChanged = incomingSecret !== undefined
+        || incomingHeaderValueWrite
+        || canonicalJson(currentComparable) !== canonicalJson(nextComparable);
       const folderChanged = input.folderId !== undefined && (input.folderId ?? null) !== parent.folderId;
       if (!configurationChanged && !folderChanged) return;
 

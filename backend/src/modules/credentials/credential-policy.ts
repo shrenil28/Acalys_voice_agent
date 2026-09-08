@@ -21,6 +21,8 @@
  * Tool request; a provider key cannot, and must never be offered for one.
  */
 
+import { credentialBearingProviders, providerEntry, type ProviderKind } from "../provider-catalog/provider-registry.js";
+
 /** The reserved provider identity for generic customer-server authentication. */
 export const CUSTOM_HTTP_PROVIDER = "custom-http";
 
@@ -30,11 +32,20 @@ export type CredentialFamily = (typeof CREDENTIAL_FAMILIES)[number];
 /**
  * Authentication kinds.
  *
- * These are exactly the three the Server Configuration dialog exposes -- OAuth 2.0, HMAC and
- * Bearer Token. Nothing speculative is listed: a kind that no product surface can create is
- * a validation branch that can never be exercised.
+ * The first three are exactly what the Server Configuration dialog exposes -- OAuth 2.0, HMAC
+ * and Bearer Token. `api_key` is the shape every credential-bearing provider in the registry
+ * uses: one opaque key, no token endpoint, no client id, no scope.
+ *
+ * `api_key` is a distinct kind rather than `bearer` reused, even though several providers do
+ * send it as `Authorization: Bearer`. Collapsing them would make "is this a provider key or a
+ * customer-server credential?" answerable only by reading `family`, and one mistaken read
+ * would let a provider key authenticate an outbound request to a customer's server. The
+ * database enforces the same disjointness in `organization_credentials_family_kind_chk`.
+ *
+ * Nothing speculative is listed: a kind that no product surface can create is a validation
+ * branch that can never be exercised.
  */
-export const CREDENTIAL_KINDS = ["oauth2", "hmac", "bearer"] as const;
+export const CREDENTIAL_KINDS = ["oauth2", "hmac", "bearer", "api_key"] as const;
 export type CredentialKind = (typeof CREDENTIAL_KINDS)[number];
 
 /**
@@ -64,17 +75,15 @@ export function isCredentialKind(value: string): value is CredentialKind {
 /**
  * Which kinds each family may use.
  *
- * The provider family is intentionally empty: Acalys has not yet designed the provider
- * credential surface, so there is no product decision about which authentication schemes each
- * provider requires or what configuration accompanies them. Declaring kinds now would commit
- * the domain to guesses that the provider adapters have not yet had to satisfy.
- *
- * The database can already store the family, so the model is ready. Returning an empty list
- * is what actually prevents one being created, rather than a comment asking people not to.
+ * `server_auth` collects what the Server Configuration dialog collects. `provider` is exactly
+ * one kind, because every provider the registry enables authenticates with a single opaque
+ * key; a provider needing a key pair, a region or a signed request (Bedrock, S3, Azure OpenAI)
+ * is recorded in the registry as unsupported with that reason, rather than being forced into
+ * a shape that does not fit it.
  */
 const KINDS_BY_FAMILY: Record<CredentialFamily, readonly CredentialKind[]> = {
   server_auth: ["oauth2", "hmac", "bearer"],
-  provider: [],
+  provider: ["api_key"],
 };
 
 export function kindsForFamily(family: CredentialFamily): readonly CredentialKind[] {
@@ -92,21 +101,48 @@ export type CredentialIdentity = {
 };
 
 /**
+ * The provider categories that map onto a credential capability.
+ *
+ * `phone` is deliberately absent: carrier credentials live in the Phone Number registration
+ * domain, and giving them a capability here would advertise a second home for the same secret.
+ * `cloud` and `observability` are absent because no domain consumes them yet -- a capability
+ * nothing can use is an authorization nobody audits.
+ */
+const CAPABILITY_BY_PROVIDER_KIND: Partial<Record<ProviderKind, CredentialCapability>> = {
+  model: "provider_model",
+  voice: "provider_voice",
+  transcriber: "provider_transcriber",
+};
+
+/**
  * The capabilities a credential actually has.
  *
  * A server_auth credential can authenticate any outbound HTTP request Acalys makes on the
  * organization's behalf, which is what the Runtime Server and Tool surfaces need, and that
  * holds for all three kinds -- the scheme differs, the reach does not.
  *
- * Provider capabilities return empty for the same reason `KINDS_BY_FAMILY.provider` is empty:
- * the provider credential surface is not designed yet, and granting a capability now would
- * let a credential nothing can create authorize something nothing can use. The entries exist
- * in `CREDENTIAL_CAPABILITIES` so the model/voice/transcriber slices extend this derivation
- * rather than reshaping every caller.
+ * A provider credential's capabilities come from the REGISTRY, not from a second list here:
+ * one Deepgram key serves both transcription and speech, so it carries `provider_transcriber`
+ * and `provider_voice` together, and one OpenAI key carries `provider_model` and
+ * `provider_voice`. Deriving that from the same declaration the catalogue projects is what
+ * stops the credential policy and the provider catalogue disagreeing about what a provider is.
+ *
+ * A provider that does not accept a credential yields none. That matters: a row inserted by
+ * direct SQL naming a catalogued-but-unsupported provider is listed, and grants nothing.
  */
 export function capabilitiesFor(identity: CredentialIdentity): readonly CredentialCapability[] {
   if (identity.family === "server_auth") return ["runtime_server_auth", "tool_auth"];
-  return [];
+
+  const entry = providerEntry(identity.providerKey);
+  if (!entry || !entry.credential.supported) return [];
+  const capabilities = new Set<CredentialCapability>();
+  for (const { kind } of entry.kinds) {
+    const capability = CAPABILITY_BY_PROVIDER_KIND[kind];
+    if (capability) capabilities.add(capability);
+  }
+  // Ordered by the canonical capability list rather than by provider-kind declaration order,
+  // so two providers serving the same categories always serialize identically.
+  return CREDENTIAL_CAPABILITIES.filter((capability) => capabilities.has(capability));
 }
 
 export function hasCapability(
@@ -119,15 +155,38 @@ export function hasCapability(
 /**
  * The families that can satisfy a capability.
  *
- * This is the query side of `capabilitiesFor`, used to filter a picker without decrypting
- * anything: family and kind are plain indexed columns, so eligibility is answerable in SQL.
- * Deriving both directions from one policy is what stops the filter and the check disagreeing.
+ * The first half of the query side of `capabilitiesFor`, used to filter a picker without
+ * decrypting anything: family is a plain indexed column. Deriving both directions from one
+ * policy is what stops the filter and the check disagreeing.
+ *
+ * For a provider capability this is necessary but NOT sufficient -- every provider credential
+ * is in the `provider` family, including ones that grant a different capability entirely. Pair
+ * it with `providersWithCapability` to narrow to the right providers.
  */
 export function familiesWithCapability(capability: CredentialCapability): readonly CredentialFamily[] {
   return CREDENTIAL_FAMILIES.filter((family) =>
-    capabilitiesFor({ family, providerKey: CUSTOM_HTTP_PROVIDER, kind: "bearer" }).includes(capability)
-    // `providerKey`/`kind` are irrelevant to today's derivation, but passing a concrete
-    // identity keeps this honest if the derivation ever starts depending on them.
-    || capabilitiesFor({ family, providerKey: CUSTOM_HTTP_PROVIDER, kind: "oauth2" }).includes(capability),
+    // A representative identity per family. `server_auth` ignores the provider; `provider`
+    // ignores the kind, but a real provider key is passed so this stays honest if that
+    // changes.
+    family === "server_auth"
+      ? capabilitiesFor({ family, providerKey: CUSTOM_HTTP_PROVIDER, kind: "oauth2" }).includes(capability)
+      : providersWithCapability(capability).length > 0,
   );
+}
+
+/**
+ * The provider keys whose credentials carry a capability.
+ *
+ * Empty for `runtime_server_auth` and `tool_auth`, which no provider credential may ever
+ * satisfy -- that is the whole point of the family split. A caller filtering on those must use
+ * the family alone.
+ */
+export function providersWithCapability(capability: CredentialCapability): readonly string[] {
+  return credentialBearingProviders()
+    .filter((entry) => capabilitiesFor({
+      family: "provider",
+      providerKey: entry.providerKey,
+      kind: "api_key",
+    }).includes(capability))
+    .map((entry) => entry.providerKey);
 }

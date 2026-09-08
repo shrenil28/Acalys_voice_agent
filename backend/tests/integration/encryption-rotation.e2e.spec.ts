@@ -150,12 +150,18 @@ describe.sequential("encryption key rotation", () => {
       if (row.id !== "cred_window") return;
       const interloper = EncryptionService.withKeyring(ringV1)
         .encrypt("written-during-the-window", credentialAad("org_rot_4", "cred_window"));
+      // Written the way a real secret rotation writes: ciphertext replaced AND secret_version
+      // advanced. Migration 0057 makes the pair inseparable in the database, so a fixture that
+      // swapped the ciphertext in place would now be modelling a write the system cannot
+      // perform -- and would prove nothing about the window this test exists for.
       await db.db.execute(sql`
         UPDATE organization_credentials
         SET client_secret_ciphertext = ${interloper.ciphertext},
             client_secret_iv = ${interloper.iv},
             client_secret_tag = ${interloper.tag},
-            key_version = ${1}
+            key_version = ${1},
+            secret_version = secret_version + 1,
+            secret_rotated_at = now()
         WHERE id = ${"cred_window"}
       `);
     });

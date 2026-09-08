@@ -50,9 +50,98 @@ export async function patchTool(
   return { tool: response.data, ...(response.etag ? { revision: response.etag } : {}) };
 }
 
-export async function publishTool(id: string, revision?: string): Promise<ToolWithRevision> {
-  const response = await api.postMeta<AcalysTool>(`/tools/${encodeURIComponent(id)}/publish`, {}, revision);
+/**
+ * Publish the caller's own draft as the next immutable version.
+ *
+ * Optional name/description are the "Publish with notes" path; omitting both is Quick Publish.
+ * A publish that would change nothing is a server-side no-op, so the returned Tool may report
+ * the version that was already current.
+ */
+export async function publishTool(
+  id: string,
+  revision?: string,
+  metadata?: { name?: string; description?: string },
+): Promise<ToolWithRevision> {
+  const body: Record<string, string> = {};
+  if (metadata?.name?.trim()) body.name = metadata.name.trim();
+  if (metadata?.description?.trim()) body.description = metadata.description.trim();
+  const response = await api.postMeta<AcalysTool>(`/tools/${encodeURIComponent(id)}/publish`, body, revision);
   return { tool: response.data, ...(response.etag ? { revision: response.etag } : {}) };
+}
+
+/**
+ * One structural change to a Tool's canonical configuration.
+ *
+ * `path` is an RFC 6901 JSON Pointer. A header value change carries redacted markers only --
+ * the server never returns header values in any form, so the UI must render what it is given
+ * rather than trying to show a real before/after.
+ */
+export type ToolConfigurationChange = {
+  path: string;
+  kind: "added" | "removed" | "changed";
+  before?: unknown;
+  after?: unknown;
+};
+
+export type ToolDraftDiff = {
+  /** Null before the first publication, when every field is an addition. */
+  baseVersion: ToolVersion | null;
+  effectiveRevision: number;
+  hasDraft: boolean;
+  changes: ToolConfigurationChange[];
+};
+
+export type ToolVersionComparison = {
+  baseVersion: ToolVersion;
+  targetVersion: ToolVersion;
+  changes: ToolConfigurationChange[];
+};
+
+/** Review the caller's own unpublished draft against the version that is current now. */
+export async function getToolDraftDiff(id: string, signal?: AbortSignal): Promise<ToolDraftDiff> {
+  return api.get<ToolDraftDiff>(`/tools/${encodeURIComponent(id)}/draft/diff`, signal ? { signal } : {});
+}
+
+/** What one published version changed, relative to the version before it. */
+export async function compareToolVersion(
+  id: string,
+  versionId: string,
+  signal?: AbortSignal,
+): Promise<ToolVersionComparison> {
+  return api.get<ToolVersionComparison>(
+    `/tools/${encodeURIComponent(id)}/versions/${encodeURIComponent(versionId)}/compare`,
+    signal ? { signal } : {},
+  );
+}
+
+/**
+ * Load a historical version into the caller's draft.
+ *
+ * This never moves the current pointer and never touches a teammate's draft. The restored
+ * configuration becomes a new version only when the user then publishes.
+ */
+export async function restoreToolVersion(
+  id: string,
+  versionId: string,
+  revision?: string,
+): Promise<ToolWithRevision> {
+  const response = await api.postMeta<AcalysTool>(
+    `/tools/${encodeURIComponent(id)}/versions/${encodeURIComponent(versionId)}/restore`,
+    {},
+    revision,
+  );
+  return { tool: response.data, ...(response.etag ? { revision: response.etag } : {}) };
+}
+
+/** Discard only the signed-in user's draft. Retry-safe: discarding twice is not an error. */
+export async function discardToolDraft(id: string, revision?: string): Promise<ToolWithRevision> {
+  const response = await api.deleteMeta<AcalysTool>(`/tools/${encodeURIComponent(id)}/draft`, revision);
+  return { tool: response.data, ...(response.etag ? { revision: response.etag } : {}) };
+}
+
+/** The canonical JSON of one immutable version, for download. Secret-free by construction. */
+export async function exportToolVersion(id: string, versionId: string): Promise<unknown> {
+  return api.get<unknown>(`/tools/${encodeURIComponent(id)}/versions/${encodeURIComponent(versionId)}/export`);
 }
 
 export async function deleteTool(id: string, revision?: string): Promise<void> {
@@ -122,16 +211,28 @@ export async function replaceAssistantToolBindings(
   return { bindings: response.data, ...(response.etag ? { revision: response.etag } : {}) };
 }
 
-/** One published version of a Tool, for the version picker. */
+/**
+ * One published version of a Tool.
+ *
+ * Shared by the Assistant version picker and the Tool editor's history, so the two can never
+ * disagree about what a version is. The picker uses the identity fields; history additionally
+ * renders the publication annotations.
+ */
 export type ToolVersionSummary = {
   id: string;
   toolId: string;
   versionNumber: number;
   label: string;
+  name: string;
+  description: string;
+  snapshotHash: string;
   publishedAt: string;
-  /** True for the version a `latest` binding currently resolves to. */
+  /** True for the version a `latest` binding currently resolves to. Exactly one per Tool. */
   current: boolean;
 };
+
+/** History and the picker are the same list; this alias keeps call sites readable. */
+export type ToolVersion = ToolVersionSummary;
 
 /**
  * The versions a Tool can be pinned to.

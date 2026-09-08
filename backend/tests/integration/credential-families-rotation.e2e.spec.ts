@@ -341,9 +341,9 @@ describe.sequential("credential families, kinds and rotation", () => {
     expect(rows.every((row) => row.family === "server_auth")).toBe(true);
     expect(rows.every((row) => row.capabilities.includes("runtime_server_auth"))).toBe(true);
 
-    // No provider credential surface exists yet, so nothing may be offered for one. An empty
-    // list is the honest answer; returning server_auth rows here would offer a customer's
-    // webhook signing secret as a model provider key.
+    // Returning server_auth rows for a provider capability would offer a customer's webhook
+    // signing secret as a model provider key. The organization holds only server-auth
+    // credentials at this point, so the honest answer is an empty list.
     const providerCapability = await inject({
       method: "GET", url: "/dashboard/v1/credentials?capability=provider_model", headers: { cookie },
     });
@@ -359,7 +359,13 @@ describe.sequential("credential families, kinds and rotation", () => {
   });
 
   it("never offers or accepts a provider credential where a customer-server credential is required", async () => {
-    const [provider] = await sql<{ provider_key: string }[]>`SELECT provider_key FROM provider_catalog_entries LIMIT 1`;
+    // A provider that genuinely accepts credentials, so this credential carries REAL provider
+    // capabilities. That is the sharper version of this test: the point is not that a provider
+    // credential is inert, but that a fully capable one still cannot reach a customer-server
+    // surface. Written by direct SQL so no service, schema or guard is between it and the row.
+    const [provider] = await sql<{ provider_key: string }[]>`
+      SELECT provider_key FROM provider_catalog_entries WHERE accepts_credential ORDER BY provider_key LIMIT 1
+    `;
     expect(provider?.provider_key).toBeTruthy();
 
     const providerCredentialId = `cred_prov_${Math.random().toString(36).slice(2, 10)}`;
@@ -369,7 +375,7 @@ describe.sequential("credential families, kinds and rotation", () => {
       normalized_name: "direct sql provider key",
       family: "provider",
       provider_key: provider!.provider_key,
-      kind: "bearer",
+      kind: "api_key",
       token_url: null,
       client_id: null,
       scope: null,
@@ -378,7 +384,12 @@ describe.sequential("credential families, kinds and rotation", () => {
     // It exists and belongs to the organization, so this is eligibility and not ownership.
     const listed = json<any[]>(await inject({ method: "GET", url: "/dashboard/v1/credentials", headers: { cookie } }));
     expect(listed.some((row) => row.id === providerCredentialId)).toBe(true);
-    expect(listed.find((row) => row.id === providerCredentialId)?.capabilities).toEqual([]);
+    const listedProvider = listed.find((row) => row.id === providerCredentialId);
+    // It carries provider capabilities...
+    expect(listedProvider?.capabilities.length).toBeGreaterThan(0);
+    // ...and never a customer-server one, whatever else it can do.
+    expect(listedProvider?.capabilities).not.toContain("runtime_server_auth");
+    expect(listedProvider?.capabilities).not.toContain("tool_auth");
 
     const eligible = json<any[]>(await inject({
       method: "GET", url: "/dashboard/v1/credentials?capability=runtime_server_auth", headers: { cookie },
