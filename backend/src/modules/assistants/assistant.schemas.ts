@@ -23,14 +23,42 @@ export const ModelConfigSchema = z.object({
   ]),
 }).strict();
 
-export const VoiceConfigSchema = z.object({
-  provider: z.enum(["acalys", "vapi", "elevenlabs", "playht", "azure", "cartesia", "deepgram", "openai", "rime", "lmnt"]),
+const VOICE_PROVIDERS = [
+  "acalys", "vapi", "elevenlabs", "playht", "azure", "cartesia", "deepgram", "openai", "rime", "lmnt",
+] as const;
+
+/**
+ * One voice, without a fallback plan of its own.
+ *
+ * A fallback cannot itself carry fallbacks: the plan is a flat ordered list, so nesting would
+ * describe a tree with no defined traversal and no way for a customer to reason about what
+ * speaks next.
+ */
+const VoiceChoiceSchema = z.object({
+  provider: z.enum(VOICE_PROVIDERS),
   voiceId: z.string().trim().min(1).max(240),
   name: z.string().trim().min(1).max(160),
   model: z.string().trim().min(1).max(160).optional(),
   speed: z.number().finite().min(0.25).max(4).optional(),
   stability: z.number().finite().min(0).max(1).optional(),
   similarityBoost: z.number().finite().min(0).max(1).optional(),
+}).strict();
+
+export const VoiceConfigSchema = VoiceChoiceSchema.extend({
+  /**
+   * Voices to try, in order, when the primary one fails.
+   *
+   * Without a plan a voice failure ends the Call, which is the behaviour every Assistant has
+   * today and stays the default -- silently substituting a voice the customer did not choose
+   * would change what their caller hears without being asked.
+   *
+   * Bounded at four. Each entry costs a caller a further gap of silence while it is tried, and
+   * the recovery budget stops the list long before a long one could be exhausted; accepting
+   * fifty would let a customer configure something the runtime can never honour.
+   */
+  fallbackPlan: z.object({
+    voices: z.array(VoiceChoiceSchema).min(1).max(4),
+  }).strict().optional(),
 }).strict();
 
 export const ToolConfigSchema = z.object({

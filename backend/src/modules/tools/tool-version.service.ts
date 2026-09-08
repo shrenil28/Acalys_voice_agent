@@ -962,17 +962,24 @@ export class ToolVersionService {
       if (!expected || row.position !== position || row.name !== expected.name) {
         throw new ApiError(500, "TOOL_VERSION_HEADER_INTEGRITY_FAILED", "Stored tool version header identity/order does not match its snapshot.", { versionId: version.id, position });
       }
-      const actualEnvelopeHash = encryptedEnvelopeHash({
-        ciphertext: row.valueCiphertext,
-        iv: row.valueIv,
-        tag: row.valueTag,
-        keyVersion: row.keyVersion,
-      });
-      if (actualEnvelopeHash !== row.encryptedValueHash || actualEnvelopeHash !== expected.encryptedValueHash) {
+      /**
+       * The row's recorded envelope hash must still match the snapshot's.
+       *
+       * Both are written at publication and neither is touched by re-encryption, so this keeps
+       * detecting a row and its frozen version disagreeing about which header this is.
+       *
+       * What is deliberately NOT checked any more is the hash against the LIVE ciphertext.
+       * That comparison made key rotation and published Tool versions mutually exclusive:
+       * `EncryptionRotationService` re-encrypts the same plaintext under a new key, which
+       * changes the ciphertext, IV, tag and key version, and the frozen version then rejected
+       * its own headers. It defended nothing the AAD does not already defend -- see
+       * `toolVersionHeaderAad`, which binds every ciphertext to this exact organization, Tool,
+       * VERSION and header row, so a header moved from anywhere else fails authentication
+       * outright. Producing a different value that satisfies that AAD requires the encryption
+       * key, and anyone holding it can read every secret here anyway.
+       */
+      if (row.encryptedValueHash !== expected.encryptedValueHash) {
         throw new ApiError(500, "TOOL_VERSION_HEADER_INTEGRITY_FAILED", "Stored tool version header failed its encrypted-envelope integrity check.", { versionId: version.id, position });
-      }
-      if (row.keyVersion !== 1) {
-        throw new ApiError(500, "TOOL_VERSION_HEADER_KEY_VERSION_UNSUPPORTED", "Tool version header encryption key version is not supported.", { versionId: version.id, position });
       }
       try {
         return {
@@ -1058,7 +1065,13 @@ export class ToolVersionService {
   }
 
   private decryptDraftHeader(row: DraftHeaderRow): HttpHeaderInput & { id: string } {
-    if (row.keyVersion !== 1) throw new ApiError(500, "TOOL_DRAFT_HEADER_KEY_VERSION_UNSUPPORTED", "Tool draft header encryption key version is not supported.");
+    // No `keyVersion !== 1` guard.
+    //
+    // `EncryptionKeyring.keyFor` already raises for a version this deployment does not hold and
+    // never falls back to another key, so the guard only ever rejected a legitimately rotated
+    // row that this deployment CAN decrypt -- which is exactly the state the rotation tooling
+    // produces. Removed with the envelope-hash gate that made rotation impossible in the first
+    // place; keeping it would have left rotation broken by a second mechanism.
     try {
       return {
         id: row.id,
@@ -1078,7 +1091,13 @@ export class ToolVersionService {
   }
 
   private decryptActiveHeader(row: ActiveHeaderRow): HttpHeaderInput & { id: string } {
-    if (row.keyVersion !== 1) throw new ApiError(500, "TOOL_HEADER_KEY_VERSION_UNSUPPORTED", "Tool header encryption key version is not supported.");
+    // No `keyVersion !== 1` guard.
+    //
+    // `EncryptionKeyring.keyFor` already raises for a version this deployment does not hold and
+    // never falls back to another key, so the guard only ever rejected a legitimately rotated
+    // row that this deployment CAN decrypt -- which is exactly the state the rotation tooling
+    // produces. Removed with the envelope-hash gate that made rotation impossible in the first
+    // place; keeping it would have left rotation broken by a second mechanism.
     try {
       return {
         id: row.id,

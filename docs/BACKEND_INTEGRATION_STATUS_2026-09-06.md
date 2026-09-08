@@ -117,6 +117,18 @@ preferences. Each page still needs a control-by-control behavioral acceptance ma
 
 ### Additional confirmed release risk discovered
 
+> **CLOSED on 8 September 2026 by Phase 3A.1 Rounds 1 and 3D.** All four `keyVersion !== 1`
+> guards are removed and key rotation now works against published Tool headers. The
+> "end-to-end integrity review" this entry called for is what found the defect was deeper than
+> described: besides the envelope-hash comparison, migration `0005` made
+> `tool_version_http_headers` refuse EVERY update, so a rotation never completed at all despite
+> the table being enumerated as a rotation domain -- the worker failed on its first row.
+> Migration `0059` narrows that rule to permit exactly a re-encryption (ciphertext, IV, tag and
+> a genuinely CHANGED key version move together; identity, name, position and the published
+> envelope hash stay immutable), and the removed runtime comparison was first shown, scenario by
+> scenario, to defend nothing the AAD does not. See
+> `docs/PHASE_3A1_PROVIDER_CREDENTIAL_LEDGER.md` Round 3D.
+
 Several credential/tool readers still reject every `keyVersion !== 1`, even though the encryption
 service and rotation tooling support additional loaded keys. Locations include CredentialService,
 ToolService, ToolVersionService and RuntimeToolResolutionService. This can reject legitimate

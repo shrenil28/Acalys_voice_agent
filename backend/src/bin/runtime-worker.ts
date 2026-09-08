@@ -1,3 +1,4 @@
+import { RuntimeProviderSecretsService } from "../modules/runtime/runtime-provider-secrets.service.js";
 import "reflect-metadata";
 import { fileURLToPath } from "node:url";
 import { Logger, type INestApplicationContext } from "@nestjs/common";
@@ -8,7 +9,7 @@ import { runtimeWorkerEnv } from "../config/env.js";
 import { DeepgramTranscriberAdapter } from "../modules/runtime/adapters/deepgram-transcriber-adapter.js";
 import { LiveKitRealtimeAdapter } from "../modules/runtime/adapters/livekit-realtime-adapter.js";
 import { OpenAIModelAdapter } from "../modules/runtime/adapters/openai-model-adapter.js";
-import { ProviderVoiceAdapter, type ExecutableVoiceProvider } from "../modules/runtime/adapters/provider-voice-adapter.js";
+import { assertExecutableVoiceProvider, ProviderVoiceAdapter, type ExecutableVoiceProvider } from "../modules/runtime/adapters/provider-voice-adapter.js";
 import { RuntimeExecutionService } from "../modules/runtime/runtime-execution.service.js";
 import { RecordingCoordinatorService, type RecordingAuthority } from "../modules/runtime/recording/recording-coordinator.service.js";
 import { RecordingReconciliationService } from "../modules/runtime/recording/recording-reconciliation.service.js";
@@ -242,15 +243,43 @@ async function execute(ctx: JobContext): Promise<void> {
           }).then(() => undefined),
         )
       : undefined;
+    /**
+     * The account this Call bills becomes a secret HERE, in the worker, and nowhere else.
+     *
+     * Resolved once before the session starts rather than lazily per synthesis: a key that
+     * cannot be resolved must stop the Call before a caller is connected, not part-way through
+     * a sentence. Held only as a lookup function -- `secrets` has no enumerable key material,
+     * so nothing that serializes a session, an admission or an adapter can sweep it up.
+     */
+    const secrets = await application.get(RuntimeProviderSecretsService).resolve(
+      claim.admission.orgId,
+      claim.admission.providerAccounts ?? [],
+      { openai: config.OPENAI_API_KEY, deepgram: config.DEEPGRAM_API_KEY },
+    );
+
     runtime = new RuntimeSession(claim.admission, {
       realtime: new LiveKitRealtimeAdapter(ctx, caller),
-      transcriber: new DeepgramTranscriberAdapter(config.DEEPGRAM_API_KEY),
-      model: new OpenAIModelAdapter(config.OPENAI_API_KEY),
+      transcriber: new DeepgramTranscriberAdapter(secrets.forProvider(claim.admission.snapshot.transcriber.provider)),
+      model: new OpenAIModelAdapter(secrets.forProvider(claim.admission.snapshot.model.provider)),
       voice: new ProviderVoiceAdapter(voiceProvider, {
-        deepgramApiKey: config.DEEPGRAM_API_KEY,
-        openaiApiKey: config.OPENAI_API_KEY,
+        secretForProvider: (providerKey) => secrets.forProvider(providerKey),
         managedVoiceModel: config.ACALYS_MANAGED_VOICE_MODEL,
       }),
+      /**
+       * Builds the adapter for a fallback voice.
+       *
+       * Cheap by construction: the secrets for every executable provider were resolved before
+       * the session started, so this reaches no database while a caller is waiting. That is
+       * the payoff of Round 2 freezing the organization's whole account selection rather than
+       * only the providers the admitted snapshot named.
+       */
+      voiceFor: (providerKey) => new ProviderVoiceAdapter(
+        assertExecutableVoiceProvider(providerKey),
+        {
+          secretForProvider: (key) => secrets.forProvider(key),
+          managedVoiceModel: config.ACALYS_MANAGED_VOICE_MODEL,
+        },
+      ),
     }, toolSet, directory, undefined, messageSink, artifactLogger,
     // The same attempt the sink above was bound to. Every committed message's logical
     // identity carries it, so a session that disagreed with its own producer would mint

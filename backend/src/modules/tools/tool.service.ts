@@ -595,7 +595,13 @@ export class ToolService {
   }
 
   private decryptParentHeader(row: HeaderRow): HttpHeaderInput & { id: string } {
-    if (row.keyVersion !== 1) throw new ApiError(500, "TOOL_HEADER_KEY_VERSION_UNSUPPORTED", "Tool header encryption key version is not supported.");
+    // No `keyVersion !== 1` guard.
+    //
+    // `EncryptionKeyring.keyFor` already raises for a version this deployment does not hold and
+    // never falls back to another key, so the guard only ever rejected a legitimately rotated
+    // row that this deployment CAN decrypt -- which is exactly the state the rotation tooling
+    // produces. Removed with the envelope-hash gate that made rotation impossible in the first
+    // place; keeping it would have left rotation broken by a second mechanism.
     try {
       return {
         id: row.id,
@@ -611,7 +617,13 @@ export class ToolService {
   }
 
   private decryptDraftHeader(row: DraftHeaderRow): HttpHeaderInput & { id: string } {
-    if (row.keyVersion !== 1) throw new ApiError(500, "TOOL_DRAFT_HEADER_KEY_VERSION_UNSUPPORTED", "Tool draft header encryption key version is not supported.");
+    // No `keyVersion !== 1` guard.
+    //
+    // `EncryptionKeyring.keyFor` already raises for a version this deployment does not hold and
+    // never falls back to another key, so the guard only ever rejected a legitimately rotated
+    // row that this deployment CAN decrypt -- which is exactly the state the rotation tooling
+    // produces. Removed with the envelope-hash gate that made rotation impossible in the first
+    // place; keeping it would have left rotation broken by a second mechanism.
     try {
       return {
         id: row.id,

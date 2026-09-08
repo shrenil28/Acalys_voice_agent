@@ -119,20 +119,19 @@ export const ENCRYPTED_DOMAINS: readonly EncryptedDomain[] = [
     keyVersionColumn: "key_version",
     identityColumns: ["id"],
     aadColumns: ["org_id", "tool_id", "version_id"],
-    // WARNING -- re-encrypting these rows currently BREAKS the published version that owns
-    // them, and this comment previously asserted the opposite.
+    // Re-encrypting these rows is safe, and the binding to the published version survives it.
     //
-    // The version snapshot does not merely hash its own JSON: it records an
-    // `encryptedValueHash` per header, computed by `toolVersionEnvelopeHash` over the
-    // CIPHERTEXT, IV, tag and key version (tool-version-integrity.ts). Re-encryption changes
-    // all four, so `runtime-tool-resolution.service.ts` then finds the stored envelope no
-    // longer matching the frozen snapshot and refuses to execute the Tool.
+    // It was NOT safe until Phase 3A.1 Round 3D. The runtime compared the frozen snapshot's
+    // `encryptedValueHash` against a hash of the LIVE ciphertext, and re-encryption changes
+    // the ciphertext, IV, tag and key version -- so a published Tool version rejected its own
+    // headers the moment a rotation touched them, making key rotation and published Tool
+    // headers mutually exclusive.
     //
-    // Key rotation and published Tool headers are therefore incompatible today. The fix is to
-    // bind the snapshot to the PLAINTEXT (a keyed digest that survives re-encryption) rather
-    // than to the envelope, which needs its own slice and a migration for existing snapshots.
-    // Recorded in docs/PHASE_3A1_PROVIDER_CREDENTIAL_LEDGER.md; do not run a key rotation
-    // against a deployment with published Tool headers until it is closed.
+    // That comparison defended nothing this AAD does not. `toolVersionHeaderAad` names the
+    // organization, the Tool, the VERSION and the header row, and AES-GCM authenticates it, so
+    // a header moved from any other place fails outright -- proven scenario by scenario in
+    // tests/unit/tool-version-header-binding.spec.ts. The row-against-snapshot comparison is
+    // kept, because neither side of it moves during re-encryption.
     aad: (row) => toolVersionHeaderAad(
       text(row, "org_id"), text(row, "tool_id"), text(row, "version_id"), text(row, "id"),
     ),

@@ -60,11 +60,18 @@ checked is a Call that fails in front of a customer.
 
 | Round | Boundary | Status |
 |---|---|---|
-| **1** | Provider registry, provider-family credentials, capability derivation, verification on save | **COMPLETE (local); canonical CI pending** |
-| 2 | Selection policy + resolution frozen at Call admission | **COMPLETE (local); canonical CI pending** |
-| 3 | Worker-side decryption boundary and provider error normalization | not started |
+| **1** | Provider registry, provider-family credentials, capability derivation, verification on save | **ACCEPTED** — canonical CI green |
+| 2 | Selection policy + resolution frozen at Call admission | **ACCEPTED** — canonical CI green |
+| 3A | Worker-side decryption boundary | **COMPLETE** — canonical CI green on PR #23, not merged |
+| 3B | Provider error normalization | **COMPLETE** — canonical CI green on PR #23, not merged |
+| 3C | Voice failure falls back instead of ending the Call | **COMPLETE** — canonical CI green on PR #23, not merged |
+| 3D | Tool-header / key-rotation incompatibility | **COMPLETE** — canonical CI green on PR #23, not merged |
 | 4 | Per-organization quotas, usage and cost attribution | not started |
 | 5 | LiveKit and remaining provider breadth | not started |
+| 6 | Per-organization Knowledge Base embedding credentials | not started — blocked on PR #23 and PR #24 both merging |
+
+Rounds 3A-3D are green on [PR #23](https://github.com/shrenil28/Acalys_voice_agent/pull/23) and
+awaiting a merge decision. "Green on a PR" is not "accepted": accepted means merged to `main`.
 
 The ordering is forced, not preferential. Round 2 cannot resolve a credential that Round 1 has
 no way to create; Round 4 cannot attribute cost to an account Round 2 has not yet selected.
@@ -609,3 +616,440 @@ Round 3 makes the worker resolve `credentialId` to a secret inside the runtime p
 it there and nowhere else, and normalize provider errors. **The worker still reads the platform
 key today** — Round 2 decided and recorded the account; it did not change what the worker does
 with it.
+
+---
+
+# ROUND 3A — the worker decrypts, and nothing else does
+
+Round 3 is split. The decryption boundary and provider error normalization share a round in the
+original plan but not a design: one is about where a secret may exist, the other is about what a
+Call reports when a provider refuses it. Taking them together would have meant shipping half of
+each, so 3A closes the boundary and 3B is stated below with its own scope.
+
+## 3A.1 Where a provider secret is allowed to exist
+
+```text
+control plane   decides WHICH account a Call bills          (Round 2)   never sees a key
+worker          turns that reference into a secret          (Round 3A)  the only plaintext
+adapter         is handed the secret and drives a provider              holds it, logs nothing
+```
+
+The control plane never needed the key to choose the account, which is why Round 2's resolver
+was corrected to stop reading `OPENAI_API_KEY` in the API process. `RuntimeProviderSecretsService`
+lives in the runtime module and is invoked from `runtime-worker.ts`, so plaintext exists only in
+the media worker, only between resolution and an adapter constructor.
+
+**Resolved eagerly, before the session starts.** A key that cannot be resolved must stop the
+Call before a caller is connected, not part-way through a sentence when the voice adapter first
+needs one — the same reasoning that puts `assertExecutablePipeline` at admission.
+
+**Held as a lookup function, not a record.** `RuntimeProviderSecrets` exposes `forProvider()`
+and nothing else, so `JSON.stringify` of a session, an admission or an adapter finds no key
+material to sweep up, and there is no object to `console.log` or spread into a diagnostic. A
+contract test asserts the worker never stringifies, spreads or logs it, and that the resolver
+itself contains no logging call at all.
+
+## 3A.2 The case that would have billed the wrong party
+
+`acalys` and `deepgram` voices are both synthesized through Deepgram. An organization that
+brings its own Deepgram key must have it used for a `deepgram` voice and **not** for the managed
+`acalys` voice, which is Acalys' product on Acalys' account.
+
+`ProviderVoiceAdapter` previously took `{ deepgramApiKey, openaiApiKey }`. That shape cannot
+express this: one field would have to serve both providers, and whichever way it was set, one of
+the two would bill the wrong party. It now takes a per-provider lookup and asks for its own
+provider key by name — `acalys` asks for `acalys`, which the resolver routes to the platform
+account because the registry says `acalys` accepts no customer credential.
+
+## 3A.3 What a failure may say
+
+Every refusal names the provider and nothing else. A decrypt failure's own message can quote
+ciphertext, so no branch passes the cause through:
+
+```text
+RUNTIME_PROVIDER_SECRET_UNAVAILABLE          no account of any kind backs this provider
+RUNTIME_PROVIDER_CREDENTIAL_GONE             deleted between admission and execution
+RUNTIME_PROVIDER_CREDENTIAL_KEY_UNAVAILABLE  this worker does not hold the encryption key
+RUNTIME_PROVIDER_CREDENTIAL_UNDECRYPTABLE    the ciphertext failed authentication
+```
+
+A deleted credential is **refused, not fallen back on**. Silently using the platform account
+instead would mean a customer who revoked a key has Acalys quietly pay for the traffic.
+
+## 3A.4 Rotation during a Call
+
+The reference is frozen; the material is not. A Call already running keeps the secret it
+resolved at start, and the next Call — or the next resolution — picks up the rotated one. That
+is the behaviour a compromised key requires, and it is proven both ways in the integration
+suite: a rotation is visible to a new resolution and invisible to an already-resolved bundle.
+
+## 3A.5 Deliberately unchanged
+
+`runtimeWorkerEnv()` still requires `OPENAI_API_KEY` and `DEEPGRAM_API_KEY` before the worker
+accepts a job. That is correct while the platform account is the fallback for every organization
+that brings no credential. A deployment where every tenant brings their own keys could drop
+them, and that is a Round 5 question, not one to answer by relaxing a fail-closed check now.
+
+---
+
+# ROUND 3B — provider error normalization
+
+## 3B.1 What it replaced
+
+Every adapter failure became one flat `runtime_execution_failed`, and the only distinguishing
+detail was sanitized provider text. `sanitizeDiagnosticMessage` makes the case against that
+itself, in its own docstring: *"security-sensitive failure paths should prefer a stable code
+over raw third-party text whenever possible."*
+
+Two things were wrong with it:
+
+- the text is third-party and only best-effort redacted, and it reaches a **customer-visible**
+  `endedReason` through `runtime_failed:<failureCode>`;
+- an operator had nothing stable to alert on. "A Call failed" could not be told apart from
+  "this organization's OpenAI key was revoked" — different incidents, different owners,
+  different fixes.
+
+## 3B.2 The taxonomy is organized by WHO HAS THE PROBLEM
+
+That is the question both an operator and a customer are actually asking:
+
+| owner | codes |
+|---|---|
+| `customer` | `provider_credential_rejected`, `provider_permission_denied`, `provider_quota_exhausted` |
+| `provider` | `provider_rate_limited`, `provider_unavailable`, `provider_timed_out` |
+| `acalys` | `provider_rejected_request`, `provider_failed` |
+
+**An unrecognized failure is owned by Acalys, never by the customer.** Getting that default
+backwards is the most damaging possible error here: it would tell a customer their provider
+account is broken every time this build met something it had not seen, and they would re-issue
+a working key to fix a problem that was ours.
+
+**A 429 is not a quota failure.** They read alike and have opposite owners — one is the provider
+throttling us, the other is the customer's credit running out. Only 402, which is unambiguous,
+claims the latter.
+
+## 3B.3 Classification reads structure, never prose
+
+Status is read from `status`, `statusCode` or `httpStatus` (SDKs disagree about the spelling),
+and connection failures from Node's string `code`. Anything else is unclassified.
+
+Deliberately **no message scanning**. Matching "unauthorized" in free text would classify a
+provider that merely mentioned the word in an unrelated sentence, and a wrong owner sends the
+wrong person to fix it. A test pins this: `new Error("401 Unauthorized: invalid api key")`
+classifies as unclassified, not as a rejected credential.
+
+## 3B.4 What the failure now records
+
+The role is bound at handler REGISTRATION rather than inferred, because that is the only place
+it is known without guessing which adapter threw. The provider is read from the ACTIVE member,
+so a Squad handoff means the failure names the provider actually in use rather than the one the
+Call was admitted with. The realtime transport names no provider at all — LiveKit is Acalys'
+own infrastructure, not an account the customer holds, and naming one would invent a party.
+
+The durable code is minted inside the bounds `runtime_sessions.failure_code` and the
+provisioning path already enforce (`[A-Za-z0-9._:-]`, 128 characters), so it can never be
+mangled on its way to a customer-visible `endedReason`.
+
+## 3B.5 Deliberately not changed: mid-Call retry policy
+
+The original Round 3 scope named "which classes are retryable mid-Call versus terminal". This
+round classifies and records; it does not change what the runtime DOES about a failure. Every
+provider failure still terminalizes the session exactly as before.
+
+That is a behavioural change with real risk — retrying a TTS request inside a live turn changes
+timing a caller hears — and it needs its own evidence about which failures are actually
+transient in production. Classification is the prerequisite: there was previously no way even to
+express "retry a rate limit but not a revoked key". Making the change without observed data
+would be guessing with a caller on the line.
+
+---
+
+## Canonical CI acceptance — Rounds 1 and 2
+
+**GitHub Actions run `34185369638` on `main` at `67b8c8c`: all six jobs green** —
+`repository-hygiene`, `frontend`, `backend`, `playwright-e2e`,
+`production-boot-gateway-smoke`, `containers`.
+
+That run covers both rounds together. PR #22 was merged on the maintainer's explicit
+instruction before Round 2 had ever been through canonical CI, which was flagged at the time as
+the one consequence of pushing Round 2 onto the open PR branch; `backend` passing on `main` is
+what closes it. Nothing needed fixing after the merge.
+
+The two jobs that cannot be run locally — `production-boot-gateway-smoke` and the container
+builds — passed here for the first time on this code.
+
+## Round 3B result
+
+```text
+backend lint / typecheck / build   clean
+unit + contract                    1098/1098  (99 files)
+integration                         855/855   (69 files)
+```
+
+No migration: the taxonomy is a code-level closed set written into an existing free-text
+column, minted inside the bounds that column's consumers already enforce.
+
+### One defect, in the test rather than the code
+
+A 418 was listed among the "unrecognized" cases expecting `provider_failed`. It correctly
+classifies as `provider_rejected_request` — a 4xx nobody enumerated still means the provider
+refused ACALYS' request. The code was right and the assertion was wrong. Replaced with a sweep
+over every status from 400 to 599 asserting that **no** status outside 401, 402 and 403 can ever
+be attributed to the customer, which is the property actually worth pinning.
+
+### What remains open in this phase
+
+- **Mid-Call retry policy** (3B.5): classification exists, reaction does not.
+- **Round 4** — per-organization quotas, usage and cost attribution, which consumes Round 2's
+  frozen accounts and Round 3B's owner classification.
+- **Round 5** — LiveKit per-organization credentials, and provider breadth beyond the four
+  executable pairs.
+
+---
+
+# ROUND 3C — provider retry and voice fallback
+
+Closes the item 3B left open: classification existed, reaction did not.
+
+## 3C.1 The capability floor
+
+Retrieved from `docs.vapi.ai` on 8 September 2026:
+
+| Capability | Reference platform | Acalys |
+|---|---|---|
+| Voice fallback | `voice.fallbackPlan.voices[]`, ordered, tried in order | implemented |
+| Transcriber fallback | `transcriber.fallbackPlan.transcribers[]` + `autoFallback` | NOT implemented — see 3C.5 |
+| Model fallback | not offered | not offered |
+| No plan configured | the Call ends with an error | same, deliberately |
+
+## 3C.2 Two things the reference platform's documentation does not decide
+
+**Retry is decided by OWNERSHIP, not by "a failure happened".** Round 3B classified every
+provider failure by who owns it, and that turns out to be exactly the question retry depends on:
+
+```text
+owner = provider   rate limit, outage, timeout   -> one 150ms retry; a moment later is a
+                                                    different moment
+owner = customer   revoked key, no quota          -> never retried; the same key cannot start
+                                                    working, and the retry costs a caller
+                                                    silence to learn nothing
+owner = acalys     bad request, unrecognized      -> never retried; repeating it changes nothing
+```
+
+A different PROVIDER is still worth trying for a customer-owned failure — a revoked ElevenLabs
+key says nothing about whether the Cartesia account works — so a credential failure falls
+straight through to the next entry in the plan rather than ending the Call.
+
+**The budget is the caller's silence, not an attempt count.** `RECOVERY_BUDGET_MS = 1200` is a
+deadline: past it recovery stops even with untried alternatives left, because the person has
+been listening to nothing for over a second and has probably started talking again. A retry
+pause is not even started if it would overshoot the deadline. A test walks a fifty-entry plan
+and proves the budget terminates it.
+
+## 3C.3 The constraint nobody's documentation mentions
+
+**Recovery is refused once audio has reached the caller.** Both a retry and a fallback restart
+the utterance, and neither can resume mid-word. Half a sentence followed by silence is bad;
+half a sentence followed by the whole sentence again is worse, and unmistakably a bug.
+
+`hasEmittedAudio` is therefore checked FIRST, ahead of both the budget and retryability — a
+restart is audible regardless of how much budget is left or how transient the failure was.
+
+## 3C.4 A real gap found while wiring it
+
+A fallback voice comes from customer configuration, and the Assistant schema accepts ten voice
+providers while three have adapters. `assertExecutablePipeline` judged the PRIMARY voice only,
+so an ElevenLabs fallback would have been discovered at the worst possible moment: exactly when
+the primary had already failed, mid-Call, with a caller waiting.
+
+Admission now refuses an unexecutable fallback plan and names the providers, which is the same
+trade the primary check already made. `assertExecutableVoiceProvider` is the boundary that
+makes that refusal load-bearing rather than conventional — the worker previously cast the
+provider name without checking it.
+
+## 3C.5 Transcriber fallback is NOT implemented, and why
+
+This deployment drives exactly ONE transcriber provider (`deepgram`). A transcriber fallback
+list could therefore only name the provider that just failed, which is a retry wearing a
+fallback's clothes.
+
+Shipping the configuration anyway would be inert surface — a setting a customer could fill in
+that the runtime can never honour, which is the defect class this repository keeps finding in
+the cloned dashboard. The registry already tracks when this unblocks: the moment a second
+`transcriber` entry gains an `executableKinds` value, the plan becomes implementable and the
+policy in `runtime-provider-recovery.ts` applies unchanged.
+
+The retry half of the policy DOES apply to the transcriber today, because retrying a transient
+Deepgram failure against Deepgram is meaningful.
+
+## 3C.6 Result
+
+```text
+backend lint / typecheck / build   clean
+unit + contract                    1115/1115  (100 files)
+integration                         855/855   (69 files)
+```
+
+No migration: `fallbackPlan` is optional configuration inside the existing Assistant
+`configuration` and version-snapshot JSON, so published versions that predate it parse
+unchanged and no snapshot hash moves.
+
+---
+
+# ROUND 6 — per-organization Knowledge Base embedding credentials (not started)
+
+Found on 8 September 2026 while checking whether the Files/KB work in the
+`slice/files-kb-production` worktree should be folded into this phase. It should not be merged
+here — it is an independent slice, and both branches merge clean against `main` and each other
+— but it contains the same defect this phase exists to close, in a new domain.
+
+## The defect
+
+`backend/src/modules/knowledge-bases/knowledge-base-core.module.ts`:
+
+```ts
+return new OpenAiEmbeddingProvider(..., { apiKey: config.OPENAI_API_KEY, ... });
+```
+
+**Every organization's Knowledge Base embeddings bill Acalys' own OpenAI account.** Both the
+ingestion path (`FileIngestionService.embedChunks`) and the query path
+(`KnowledgeBaseRetrievalService.query`) run through it.
+
+This is not an oversight by whoever wrote it: when that code was written there was no
+per-organization provider credential to use. Round 1 created one, Round 2 decided which account
+a unit of work bills, and Round 3A built the decryption boundary — so the fix is now possible
+and was not before.
+
+## Why it is structurally harder than the runtime case was
+
+The provider is a `@Global` singleton constructed once at boot from environment configuration.
+It cannot take a per-organization credential while it holds a baked key, which is exactly the
+shape `ProviderVoiceAdapter` had before Round 3A changed it from a key bag to a per-provider
+lookup. The same transformation applies here: deployment configuration (model, dimensions,
+batch size) stays on the singleton; the KEY becomes per call.
+
+## What makes it tractable
+
+- `KnowledgeBaseRetrievalService.query(orgId, input)` already receives `orgId`.
+- `FileIngestionService` carries `orgId` throughout; only the private `embedChunks` helper
+  drops it, so threading it through is local.
+- `ProviderAccountResolverService` (Round 2) already answers "which account does this
+  organization use for `openai`", including the platform fallback and the refusal rules.
+- `RuntimeProviderSecretsService` (Round 3A) already decrypts a frozen account reference.
+- A customer key lacking embeddings entitlement produces a 403, which Round 3B classifies as
+  `provider_permission_denied` owned by the customer — the correct answer, already built.
+
+## One property that must be preserved
+
+Embeddings are stored with a `modelKey` and a query must use the same model as ingestion. The
+MODEL is deployment configuration and does not change with the account, so switching an
+organization from the platform account to its own does NOT invalidate its existing index — only
+who pays changes. Any design that made the model per-organization would silently orphan every
+vector already stored, and must not be adopted without an index migration.
+
+## Sequencing
+
+Blocked on Files/KB landing, and on PR #23, because the fix needs
+`RuntimeProviderSecretsService` from Round 3A. Order: merge PR #23, merge Files/KB, then this
+round on a branch off the merged `main`. Writing it before either would mean writing against
+modules that are not on `main`.
+
+**Status, 8 September 2026.** Both prerequisites are now open PRs, neither merged:
+
+| | PR | State |
+| --- | --- | --- |
+| Phase 3A.1 Rounds 3A-3D | [#23](https://github.com/shrenil28/Acalys_voice_agent/pull/23) | green, mergeable |
+| Files & Knowledge Base | [#24](https://github.com/shrenil28/Acalys_voice_agent/pull/24) | opened, CI pending |
+
+Migrations were numbered so the two do not collide -- 3A.1 holds `0057`-`0059`, Files/KB holds
+`0060`-`0064` -- so they may merge in either order. This round starts once both are on `main`.
+
+---
+
+# ROUND 3D — key rotation and published Tool headers stop being mutually exclusive
+
+Closes the pre-existing defect Round 1 found and recorded rather than fixed.
+
+## 3D.1 It was worse than recorded
+
+Round 1 described this as a RUNTIME problem: the frozen version snapshot records an
+`encryptedValueHash` per header, computed over the ciphertext, IV, tag and key version, and
+`runtime-tool-resolution.service.ts` compared it against the live envelope. Re-encryption
+changes all four, so a published Tool version would reject its own headers.
+
+Fixing that alone did nothing, because a real rotation never got that far:
+
+```text
+Caused by: PostgresError: tool version header rows are immutable
+```
+
+Migration `0005` made `tool_version_http_headers` refuse EVERY update. `ENCRYPTED_DOMAINS` has
+listed the table as a rotation domain since the rotation tooling was written, so the preflight
+counted rows needing the old key and the worker failed on the first one. **Key rotation against
+a deployment holding published Tool headers never completed at all.**
+
+That only surfaced because the fix was tested by running an actual rotation against a real
+database rather than by reasoning about the hash. The Round 1 write-up, which was reasoned from
+reading the code, described the shallower half.
+
+## 3D.2 Removing a security check required proving nothing was lost
+
+The envelope comparison was removed, so the burden was to show it defended nothing that
+`toolVersionHeaderAad` does not. The AAD names the organization, the Tool, the VERSION and the
+header row, and AES-GCM authenticates it. Every tamper the comparison claimed to catch is
+attempted in `tests/unit/tool-version-header-binding.spec.ts`:
+
+```text
+moved to another organization        -> authentication fails
+moved to another Tool                -> authentication fails
+moved to another VERSION             -> authentication fails
+moved to another header row          -> authentication fails
+ciphertext altered in place          -> authentication fails
+tag or IV lifted from another seal   -> authentication fails
+```
+
+What the comparison DID stop was someone holding the encryption key re-sealing a different
+value under the same AAD. It stopped them badly: the hash lived in a snapshot protected by an
+unkeyed SHA-256 the same actor could recompute, and anyone holding the key can read every
+secret here directly. It bought nothing and cost rotation entirely.
+
+The row-against-snapshot comparison is KEPT. Neither side of it moves during re-encryption, so
+it still detects a row disagreeing with the version that published it.
+
+## 3D.3 The immutability rule is narrowed, not lifted
+
+Migration `0059` permits exactly one update shape, identified structurally:
+
+```text
+may move together:  value_ciphertext, value_iv, value_tag, key_version
+must change:        key_version
+must not change:    id, org_id, tool_id, version_id, name, position, created_at,
+                    encrypted_value_hash
+```
+
+The must-change condition on `key_version` is load-bearing: without it, someone holding the key
+could re-seal their own value under the SAME version and leave the frozen version none the
+wiser, which is precisely the in-place secret swap the original rule existed to prevent.
+`encrypted_value_hash` stays immutable because it is the one remaining thing binding a row to
+the snapshot that published it.
+
+## 3D.4 The four remaining key-version guards are gone
+
+`ToolService`, `ToolVersionService` (x2) and `RuntimeToolResolutionService` each rejected
+`keyVersion !== 1`. They were the third mechanism keeping rotation broken, and the keyring
+already raises for a version the deployment does not hold. Removing the other two mechanisms
+while leaving these would have left rotation broken for a different reason -- which is exactly
+why Round 1 declined to remove them in isolation.
+
+## 3D.5 Result
+
+```text
+backend lint / typecheck / build   clean
+unit + contract                    1129/1129  (101 files)
+integration                         857/857   (69 files)
+migration 0059 forward              applied onto a 0058 database, 144 ms
+```
+
+Rotation is now proven end to end: a published Tool version header is re-encrypted onto a new
+key, still decrypts to the same plaintext under the same AAD, and still agrees with its
+snapshot -- and every non-rotation rewrite of that row is still refused.

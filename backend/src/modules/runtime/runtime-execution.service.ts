@@ -6,6 +6,7 @@ import { Database } from "../../common/db/database.js";
 import { assistantVersions, callRuntimeResolutions, calls, phoneNumbers, runtimeSessions } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js";
+import { durableFailureCode } from "./runtime-provider-failures.js";
 import { randomToken, sha256 } from "../../common/security/hashing.js";
 import { env } from "../../config/env.js";
 import { verifyAssistantVersionSnapshot } from "../assistants/assistant-version-integrity.js";
@@ -135,6 +136,9 @@ export class RuntimeExecutionService {
             conversationType: "voice",
             ...(phoneNumber?.provider ? { provider: phoneNumber.provider } : {}),
           },
+          // The account this Call bills, read from the durable resolution like everything else
+          // here. References only; the worker decrypts.
+          providerAccounts: resolution.providerCredentials,
           // Read from the durable resolution, never from current Squad state.
           ...(resolution.squadId && resolution.squadEntryMemberName
             ? {
@@ -203,7 +207,10 @@ export class RuntimeExecutionService {
         executionLeaseTokenHash: null,
         executionLeaseExpiresAt: null,
         failedAt: now,
-        failureCode: "runtime_execution_failed",
+        // A specific, closed-taxonomy code when a provider refused, and the flat one only when
+        // nothing provider-shaped did. This value reaches the Call's customer-visible
+        // endedReason, so it is minted from the taxonomy rather than from provider text.
+        failureCode: durableFailureCode(outcome.failure),
         failureMessage: sanitizeDiagnosticMessage(outcome.error, { fallback: "Runtime execution failed.", limit: 1000 }),
         updatedAt: now,
       } : {

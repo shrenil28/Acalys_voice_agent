@@ -42,6 +42,10 @@ const callProviderAccountSql = await readFile(
   new URL("../../migrations/0058_call_provider_credential_resolution.sql", import.meta.url),
   "utf8",
 );
+const toolHeaderRotationSql = await readFile(
+  new URL("../../migrations/0059_tool_version_header_reencryption.sql", import.meta.url),
+  "utf8",
+);
 
 describe("foundation migration invariants", () => {
   it.each([
@@ -913,5 +917,40 @@ describe("frozen provider account migration (0058)", () => {
     ]) {
       expect(callProviderAccountSql, preserved).toContain(preserved);
     }
+  });
+});
+
+describe("tool version header re-encryption migration (0059)", () => {
+  it("leaves transaction ownership to the migration runner", () => {
+    expect(toolHeaderRotationSql).not.toMatch(/^\s*BEGIN\s*;/im);
+    expect(toolHeaderRotationSql).not.toMatch(/COMMIT\s*;/i);
+  });
+
+  it("keeps every column that is not part of an envelope immutable", () => {
+    // The rule these rows exist under is unchanged: a published secret may not be rewritten in
+    // place. Only the fields a re-encryption touches are now movable.
+    for (const column of ["id", "org_id", "tool_id", "version_id", "name", "position", "created_at"]) {
+      expect(toolHeaderRotationSql, column).toContain(`NEW.${column} IS DISTINCT FROM OLD.${column}`);
+    }
+  });
+
+  it("keeps the published envelope hash immutable", () => {
+    // It is the one remaining thing binding a row to the version snapshot that published it,
+    // so a rotation moving it would destroy the comparison the runtime still makes.
+    expect(toolHeaderRotationSql).toContain("NEW.encrypted_value_hash IS DISTINCT FROM OLD.encrypted_value_hash");
+  });
+
+  it("permits an envelope rewrite ONLY when the key version actually changes", () => {
+    // Without this, an attacker holding the key could re-seal their own value under the same
+    // key version -- which is exactly the in-place secret swap the original rule prevented.
+    expect(toolHeaderRotationSql).toContain("NEW.key_version IS NOT DISTINCT FROM OLD.key_version");
+    expect(toolHeaderRotationSql).toContain("may only be rewritten by a key rotation");
+  });
+
+  it("replaces the function in place rather than dropping the trigger", () => {
+    // No window in which these rows are writable.
+    expect(toolHeaderRotationSql).toContain("CREATE OR REPLACE FUNCTION enforce_tool_version_header_immutable()");
+    expect(toolHeaderRotationSql).not.toMatch(/DROP TRIGGER/i);
+    expect(toolHeaderRotationSql).not.toMatch(/CREATE TRIGGER/i);
   });
 });

@@ -6,10 +6,43 @@ const MAX_SYNTHESIS_CHARS = 1_800;
 
 export type ExecutableVoiceProvider = "acalys" | "deepgram" | "openai";
 
+const EXECUTABLE_VOICE_PROVIDERS = new Set<string>(["acalys", "deepgram", "openai"]);
+
+/**
+ * Narrows a provider name this adapter can actually drive.
+ *
+ * Needed because a FALLBACK voice comes from customer configuration, and the Assistant schema
+ * accepts ten voice providers while three have adapters. A cast would build an adapter that
+ * silently synthesized through the wrong engine.
+ *
+ * Admission refuses an unexecutable fallback long before this runs; this is the boundary that
+ * makes that refusal load-bearing rather than merely conventional.
+ */
+export function assertExecutableVoiceProvider(providerKey: string): ExecutableVoiceProvider {
+  if (!EXECUTABLE_VOICE_PROVIDERS.has(providerKey)) {
+    throw new Error(`This runtime has no voice adapter for ${providerKey}.`);
+  }
+  return providerKey as ExecutableVoiceProvider;
+}
+
 export class ProviderVoiceAdapter implements VoiceAdapter {
+  /**
+   * Takes a per-provider secret lookup rather than a bag of keys.
+   *
+   * The distinction it has to preserve: the managed `acalys` voice is synthesized through
+   * Deepgram on ACALYS' OWN account, while a `deepgram` voice uses the organization's key when
+   * it brought one. A `{ deepgramApiKey }` field cannot express that -- one value would have to
+   * serve both, and whichever way it was set, one of the two would bill the wrong account.
+   *
+   * It is also the shape that keeps secrets out of anything that serializes this adapter: a
+   * function has nothing for `JSON.stringify` to walk into.
+   */
   constructor(
     private readonly provider: ExecutableVoiceProvider,
-    private readonly credentials: { deepgramApiKey: string; openaiApiKey: string; managedVoiceModel: string },
+    private readonly credentials: {
+      secretForProvider: (providerKey: string) => string;
+      managedVoiceModel: string;
+    },
   ) {}
 
   async *synthesize(input: RuntimeVoiceRequest, signal: AbortSignal): AsyncIterable<RuntimeAudioFrame> {
@@ -17,7 +50,7 @@ export class ProviderVoiceAdapter implements VoiceAdapter {
       if (signal.aborted) return;
       if (this.provider === "openai") {
         const engine = new OpenAITTS({
-          apiKey: this.credentials.openaiApiKey,
+          apiKey: this.credentials.secretForProvider("openai"),
           model: input.model ?? "gpt-4o-mini-tts",
           voice: input.voiceId as TTSVoices,
           speed: input.speed ?? 1,
@@ -30,7 +63,9 @@ export class ProviderVoiceAdapter implements VoiceAdapter {
       } else {
         const model = this.provider === "acalys" ? this.credentials.managedVoiceModel : (input.model ?? input.voiceId);
         const engine = new DeepgramTTS({
-          apiKey: this.credentials.deepgramApiKey,
+          // `acalys` resolves to the platform Deepgram account and `deepgram` to the
+          // organization's, which is the whole reason this is a lookup and not a field.
+          apiKey: this.credentials.secretForProvider(this.provider),
           model,
           encoding: "linear16",
           sampleRate: 24_000,
