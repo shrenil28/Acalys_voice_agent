@@ -17,7 +17,8 @@ import { env } from "../../config/env.js";
 import { DurableJobService } from "../durable-jobs/durable-job.service.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
 import { detectFormat, unsupportedFormatMessage } from "./file-content.js";
-import type { CreateTextSource, FileListQuery, InitiateFileUpload, RenameFile } from "./file.schemas.js";
+import type { CreateTextSource, CreateWebsiteSource, FileListQuery, InitiateFileUpload, RenameFile } from "./file.schemas.js";
+import { isPublicWebUrl, type OutboundSchemePolicy } from "../../common/security/outbound-http.js";
 import { MalwareScanUnavailableError, MalwareScanner } from "./scanning/malware-scanner.js";
 import { ObjectStorage, buildStorageKey, sha256Buffer } from "./storage/object-storage.js";
 
@@ -79,6 +80,12 @@ export function presentFile(row: FileRow) {
      * something to download.
      */
     source: row.source,
+    /** Website provenance. Null for every other source. */
+    sourceUrl: row.sourceUrl,
+    sourceMode: row.sourceMode,
+    sourceResolvedUrl: row.sourceResolvedUrl,
+    sourcePages: row.sourcePages,
+    sourceFetchedAt: row.sourceFetchedAt?.toISOString() ?? null,
     originalFilename: row.originalFilename,
     mimeType: row.mimeType,
     sizeBytes: row.sizeBytes,
@@ -203,6 +210,95 @@ export class FileService {
         // Never the content. A Knowledge Base source's text is customer data, and an outbox
         // row is delivered to a customer-configured URL.
         payload: { id, name: row.name, source: "text" },
+      });
+      await this.enqueueIngestion(tx, orgId, id);
+
+      const [enqueued] = await tx.select().from(files).where(and(eq(files.orgId, orgId), eq(files.id, id)));
+      const response = presentFile(enqueued ?? row);
+      await tx.insert(idempotencyKeys).values({
+        id: newId("idempotency"), orgId, route, key, requestHash: hash,
+        resourceType: "file", resourceId: id, responseStatus: 201, responseBody: response,
+        expiresAt: sql`clock_timestamp() + interval '24 hours'`,
+      });
+      return response;
+    });
+  }
+
+  /**
+   * The schemes a crawl may use on THIS deployment.
+   *
+   * HTTPS-only in production. `http` is permitted elsewhere so the deterministic fixture server
+   * the tests crawl can be plain HTTP without a local certificate authority -- and without
+   * loosening anything a customer's traffic passes through.
+   */
+  private schemePolicy(): OutboundSchemePolicy {
+    return env().NODE_ENV === "production" ? "https-only" : "https-or-http";
+  }
+
+  /**
+   * Create a website knowledge source.
+   *
+   * The URL's SHAPE is checked here; its reachability is not. Fetching during the create
+   * request would put an outbound call to a customer-named host on the API's request path,
+   * which is what the ingestion worker exists to keep out of the API process -- so the row is
+   * created knowing only where to look, and the first sync discovers whether anything is there.
+   */
+  async createWebsiteSource(orgId: string, input: CreateWebsiteSource, context: Context, rawKey: string) {
+    let key: string;
+    try {
+      key = validateIdempotencyKey(rawKey);
+    } catch {
+      throw Errors.validation({ idempotencyKey: "Use 1-255 visible ASCII characters." });
+    }
+
+    const policy = this.schemePolicy();
+    if (!isPublicWebUrl(input.url, policy)) {
+      throw Errors.validation({
+        url: policy === "https-only"
+          ? "Provide a public HTTPS URL without embedded credentials or a fragment."
+          : "Provide a public HTTP or HTTPS URL without embedded credentials or a fragment.",
+      });
+    }
+    const parsed = new URL(input.url);
+
+    const hash = requestHash(input);
+    const route = `POST /dashboard/v1/files/website:${context.principal.actorId}`;
+    return this.database.db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify([orgId, route, key])}, 0))`);
+      await tx.delete(idempotencyKeys).where(and(
+        eq(idempotencyKeys.orgId, orgId), eq(idempotencyKeys.route, route), eq(idempotencyKeys.key, key),
+        sql`${idempotencyKeys.expiresAt} <= clock_timestamp()`));
+      const [prior] = await tx.select().from(idempotencyKeys).where(and(
+        eq(idempotencyKeys.orgId, orgId), eq(idempotencyKeys.route, route), eq(idempotencyKeys.key, key)));
+      if (prior) {
+        if (prior.requestHash !== hash) {
+          throw Errors.conflict("IDEMPOTENCY_KEY_REUSED", "This key was used for a different website source.");
+        }
+        return prior.responseBody as ReturnType<typeof presentFile>;
+      }
+
+      const id = newId("file");
+      const [row] = await tx.insert(files).values({
+        id,
+        orgId,
+        name: input.name ?? `${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname}`.slice(0, 255),
+        source: "website",
+        status: "uploaded",
+        // Stored normalized, so the same page asked for two ways is one URL in the record.
+        sourceUrl: parsed.toString(),
+        sourceMode: input.mode,
+        createdByUserId: context.principal.userId ?? null,
+      }).returning();
+      if (!row) throw new Error("Website source insert returned no row.");
+
+      await this.audit(tx, context, orgId, id, "file.created", { source: "website", mode: input.mode });
+      await emitPlatformEvent(tx, {
+        orgId,
+        type: "file.created",
+        aggregateId: id,
+        // The URL is the customer's own configuration and is not secret, but the fetched
+        // CONTENT never appears here.
+        payload: { id, name: row.name, source: "website", url: row.sourceUrl },
       });
       await this.enqueueIngestion(tx, orgId, id);
 

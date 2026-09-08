@@ -63,6 +63,26 @@ export const CreateTextSourceSchema = z.object({
   content: z.string().min(1).max(1_000_000),
 }).strict();
 
+/**
+ * Creating a website knowledge source.
+ *
+ * The URL is validated for SHAPE here and for REACHABILITY at ingestion. Fetching during the
+ * create request would put an outbound call to a customer-named host on the API's request path,
+ * which is exactly what the ingestion worker exists to keep out of the API process.
+ */
+export const CreateWebsiteSourceSchema = z.object({
+  /** Display name, defaulting to the URL's host and path when omitted. */
+  name: z.string().trim().min(1).max(255).optional(),
+  url: z.string().trim().min(1).max(2048),
+  /**
+   * How much of the site this source covers.
+   *
+   * One value today. Crawl and sitemap modes widen this enum and the database CHECK together;
+   * offering them here before the crawler exists would accept configuration nothing honours.
+   */
+  mode: z.enum(["single_page"]).default("single_page"),
+}).strict();
+
 export const FileListSchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
   after: z.string().min(1).max(100).regex(/^[a-zA-Z0-9_-]+$/).optional(),
@@ -77,5 +97,6 @@ export const RenameFileSchema = z.object({
 
 export type InitiateFileUpload = z.infer<typeof InitiateFileUploadSchema>;
 export type CreateTextSource = z.infer<typeof CreateTextSourceSchema>;
+export type CreateWebsiteSource = z.infer<typeof CreateWebsiteSourceSchema>;
 export type FileListQuery = z.infer<typeof FileListSchema>;
 export type RenameFile = z.infer<typeof RenameFileSchema>;

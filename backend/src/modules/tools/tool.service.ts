@@ -174,7 +174,9 @@ export function publishValidation(entity: any): Record<string, string> {
       if (!base.description.trim()) issues[`query.knowledgeBases.${index}.description`] = "Knowledge base description is required.";
       // A Knowledge Base needs at least one SOURCE, of any kind. Requiring a file specifically
       // would make a Knowledge Base built entirely from pasted text impossible to save.
-      const sourceCount = base.fileIds.length + (base.textIds?.length ?? 0);
+      const sourceCount = base.fileIds.length
+        + (base.textIds?.length ?? 0)
+        + (base.websiteIds?.length ?? 0);
       if (sourceCount === 0) {
         issues[`query.knowledgeBases.${index}.fileIds`] = "At least one file or text source is required.";
       }

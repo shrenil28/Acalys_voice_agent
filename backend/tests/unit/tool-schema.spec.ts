@@ -77,11 +77,20 @@ describe("tool publish invariants", () => {
 
   it("enforces the Query knowledge-base requirements already surfaced by the frontend", () => {
     const query = entity("query");
-    query.query.knowledgeBases = [{ id: "x", name: "1bad-name", description: "", model: "Gemini 2.5 Flash", fileIds: [], textIds: [] }];
+    query.query.knowledgeBases = [{ id: "x", name: "1bad-name", description: "", model: "Gemini 2.5 Flash", fileIds: [], textIds: [], websiteIds: [] }];
     const issues = publishValidation(query);
     expect(issues).toHaveProperty("query.knowledgeBases.0.name");
     expect(issues).toHaveProperty("query.knowledgeBases.0.description");
     expect(issues).toHaveProperty("query.knowledgeBases.0.fileIds");
+  });
+
+  it("accepts a Knowledge Base built entirely from website sources", () => {
+    const query = entity("query");
+    query.query.knowledgeBases = [{
+      id: "x", name: "docs", description: "Product documentation",
+      model: "Gemini 2.5 Flash", fileIds: [], textIds: [], websiteIds: ["file_web_1"],
+    }];
+    expect(publishValidation(query)).not.toHaveProperty("query.knowledgeBases.0.fileIds");
   });
 
   it("accepts a Knowledge Base built entirely from text sources", () => {
@@ -90,7 +99,7 @@ describe("tool publish invariants", () => {
     const query = entity("query");
     query.query.knowledgeBases = [{
       id: "x", name: "policies", description: "Company policies",
-      model: "Gemini 2.5 Flash", fileIds: [], textIds: ["file_text_1"],
+      model: "Gemini 2.5 Flash", fileIds: [], textIds: ["file_text_1"], websiteIds: [],
     }];
     expect(publishValidation(query)).not.toHaveProperty("query.knowledgeBases.0.fileIds");
   });
@@ -99,7 +108,7 @@ describe("tool publish invariants", () => {
     const query = entity("query");
     query.query.knowledgeBases = [{
       id: "x", name: "empty", description: "Nothing here",
-      model: "Gemini 2.5 Flash", fileIds: [], textIds: [],
+      model: "Gemini 2.5 Flash", fileIds: [], textIds: [], websiteIds: [],
     }];
     expect(publishValidation(query)).toHaveProperty("query.knowledgeBases.0.fileIds");
   });

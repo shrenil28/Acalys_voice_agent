@@ -100,6 +100,16 @@ const EnvSchema = z.object({
   FILE_MAX_PDF_PAGES: z.coerce.number().int().min(1).max(10_000).default(2_000),
   FILE_MAX_CHUNKS_PER_FILE: z.coerce.number().int().min(1).max(100_000).default(20_000),
   /**
+   * Website crawling limits.
+   *
+   * Bounded because the destination is chosen by an untrusted party: without a byte ceiling a
+   * single page could exhaust the worker's memory, and without a wall-clock deadline a server
+   * that dribbles bytes could hold an ingestion attempt open indefinitely.
+   */
+  WEBSITE_MAX_PAGE_BYTES: z.coerce.number().int().min(1_024).max(52_428_800).default(5_242_880),
+  WEBSITE_FETCH_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(20_000),
+  WEBSITE_MAX_REDIRECTS: z.coerce.number().int().min(0).max(10).default(5),
+  /**
    * Embedding provider. "deterministic" is a real, self-contained hashing embedder used by
    * development and the test suite; it is NOT a stub -- retrieval genuinely works against
    * it -- but it has no semantic understanding, so production uses a model provider.

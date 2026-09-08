@@ -133,6 +133,13 @@ export const KnowledgeBaseInputSchema = z.object({
    * Tool snapshots.
    */
   textIds: z.array(z.string().trim().min(1).max(100)).max(500).default([]),
+  /**
+   * Website sources in this Knowledge Base.
+   *
+   * Ids only, like the other two. The URL lives on the source row, so a re-sync that follows a
+   * redirect does not leave a stale address embedded in an immutable Tool snapshot.
+   */
+  websiteIds: z.array(z.string().trim().min(1).max(100)).max(500).default([]),
 }).strict();
 
 export const QueryConfigSchema = z.object({

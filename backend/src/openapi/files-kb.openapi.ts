@@ -80,6 +80,25 @@ export const FILES_KB_PATHS: Record<string, any> = {
       },
     },
   },
+  "/dashboard/v1/files/website": {
+    post: {
+      ...fileTags,
+      summary: "Create a website knowledge source",
+      description:
+        "Creates a knowledge source from a web page. The URL's SHAPE is validated here; the page is fetched during ingestion, so an outbound request to a customer-named host never happens on the API's request path. Every destination AND every redirect target is re-checked before connecting -- scheme, literal host, DNS resolution, all resolved addresses public -- and the socket is pinned to the address that was validated, so a hostname that resolves differently a moment later cannot be reached. Redirects are never followed automatically. HTTPS-only in production. The page is fetched with no cookies, authorization or customer-supplied headers, so it can never reach something only Acalys could see. Requires file:write. Replays return the original response for 24 hours.",
+      parameters: [idempotency],
+      requestBody: { required: true, content: { "application/json": {
+        schema: { $ref: "#/components/schemas/WebsiteKnowledgeSourceInput" } } } },
+      responses: {
+        ...errors,
+        "201": {
+          description: "Website source created and queued for its first sync",
+          headers: { ETag: { schema: { type: "string" } }, Location: { schema: { type: "string" } } },
+          content: { "application/json": { schema: { $ref: "#/components/schemas/AcalysFile" } } },
+        },
+      },
+    },
+  },
   "/dashboard/v1/files/text": {
     post: {
       ...fileTags,
@@ -235,10 +254,15 @@ const fileProperties = {
   id: { type: "string", example: "file_01..." },
   name: { type: "string" },
   source: {
-    type: "string", enum: ["upload", "text"],
+    type: "string", enum: ["upload", "text", "website"],
     description: "Where this source's content came from. Only an upload has an original filename, a MIME type or content to download; a text source has none of them and the database refuses to let it claim any.",
   },
-  originalFilename: { type: ["string", "null"], description: "Null for a text source, which was never a file." },
+  originalFilename: { type: ["string", "null"], description: "Null for a text or website source, neither of which was ever a file." },
+  sourceUrl: { type: ["string", "null"], description: "For a website source, the URL the customer asked for. Never rewritten by a redirect." },
+  sourceMode: { type: ["string", "null"], enum: ["single_page", null], description: "For a website source, how much of the site it covers." },
+  sourceResolvedUrl: { type: ["string", "null"], description: "Where the content actually came from after redirects, so a source that quietly redirects elsewhere is visible rather than implied." },
+  sourcePages: { type: ["array", "null"], items: { type: "object", additionalProperties: false, required: ["pageNumber", "url"], properties: { pageNumber: { type: "integer" }, url: { type: "string" } } }, description: "Fetched pages, aligned with the page numbers on retrieval hits so a chunk resolves back to the URL it came from." },
+  sourceFetchedAt: { type: ["string", "null"], format: "date-time" },
   mimeType: { type: ["string", "null"], description: "Sniffed from the stored bytes, never the declared type. Null for a text source." },
   sizeBytes: { type: ["integer", "null"] },
   checksumSha256: { type: ["string", "null"], pattern: "^[0-9a-f]{64}$" },
@@ -265,7 +289,8 @@ const fileProperties = {
 } as const;
 
 const fileRequired = [
-  "id", "name", "source", "originalFilename", "mimeType", "sizeBytes", "checksumSha256", "status", "revision",
+  "id", "name", "source", "sourceUrl", "sourceMode", "sourceResolvedUrl", "sourcePages",
+  "sourceFetchedAt", "originalFilename", "mimeType", "sizeBytes", "checksumSha256", "status", "revision",
   "chunkCount", "textCharCount", "processingVersion", "parserId", "embeddingModel", "reindexing",
   "errorCode", "errorMessage",
   "uploadedAt", "readyAt", "createdAt", "updatedAt",
@@ -302,6 +327,14 @@ const knowledgeBaseRequired = [
 ];
 
 export const FILES_KB_SCHEMAS: Record<string, any> = {
+  WebsiteKnowledgeSourceInput: {
+    type: "object", required: ["url"], additionalProperties: false,
+    properties: {
+      name: { type: "string", minLength: 1, maxLength: 255, description: "Display name. Defaults to the URL's host and path." },
+      url: { type: "string", maxLength: 2048, description: "A public URL with no embedded credentials and no fragment. HTTPS-only in production; plain HTTP is permitted outside production so a local fixture server can be crawled in tests without a certificate authority." },
+      mode: { type: "string", enum: ["single_page"], default: "single_page", description: "How much of the site this source covers. One value today: crawl and sitemap modes widen this enum and the database CHECK together, so a mode is never accepted before a crawler honours it." },
+    },
+  },
   TextKnowledgeSourceInput: {
     type: "object", required: ["name", "content"], additionalProperties: false,
     properties: {

@@ -7,11 +7,61 @@ import { sanitizeDiagnosticMessage } from "../../../common/security/diagnostics.
 import { env } from "../../../config/env.js";
 import { detectFormat, unsupportedFormatMessage } from "../file-content.js";
 import { ObjectNotFoundError, ObjectStorage, sha256Buffer } from "../storage/object-storage.js";
+import { extractHtmlTitle, htmlToText } from "./website/html-text.js";
+import { WebsiteFetcher } from "./website/website-fetcher.js";
 import { EmbeddingError, EmbeddingProvider, encodeEmbedding } from "../../knowledge-bases/embeddings/embedding-provider.js";
 import { VectorIndex } from "../../knowledge-bases/index/vector-index.js";
 import { chunkDocument, normalizeChunkConfig, type ChunkConfig } from "./chunker.js";
 import { DocumentParseError, type ParsedDocument } from "./parsers/document-parser.js";
 import { parserForFormat } from "./parsers/parser-registry.js";
+
+/** A fetched page, as the document the rest of the pipeline already understands. */
+function websiteDocument(text: string): ParsedDocument {
+  return {
+    parserId: "website-source",
+    text,
+    // One page, numbered as a reader would count it, spanning the whole text. `source_pages`
+    // maps that number back to the URL it came from.
+    pages: text.length > 0 ? [{ pageNumber: 1, startOffset: 0, endOffset: text.length }] : [],
+    notices: [],
+  };
+}
+
+/**
+ * A customer-facing reason for a fetch that did not produce a page.
+ *
+ * Written here rather than taken from the response, because an upstream body is third-party
+ * text that reaches a customer through the File's error message.
+ */
+function websiteFailureMessage(code: string): string {
+  switch (code) {
+    case "website_destination_rejected":
+      return "That URL is not a public destination this deployment may fetch.";
+    case "website_forbidden":
+      return "The site refused the request. A page behind a login cannot be indexed.";
+    case "website_not_found":
+      return "The page could not be found.";
+    case "website_rate_limited":
+      return "The site is rate-limiting requests. This will be retried.";
+    case "website_server_error":
+      return "The site returned an error. This will be retried.";
+    case "website_unsupported_content_type":
+      return "That URL returns something other than a web page.";
+    case "website_page_too_large":
+      return "The page is larger than this deployment will fetch.";
+    case "website_too_many_redirects":
+    case "website_redirect_loop":
+      return "The URL redirects in a loop or too many times.";
+    case "website_redirect_without_target":
+    case "website_redirect_unparseable":
+      return "The site sent a redirect this crawler could not follow.";
+    case "website_unreachable":
+    case "website_read_failed":
+      return "The site could not be reached. This will be retried.";
+    default:
+      return "The page could not be fetched.";
+  }
+}
 
 /**
  * A text source, as the document the rest of the pipeline already understands.
@@ -61,6 +111,7 @@ export class FileIngestionService {
     private readonly storage: ObjectStorage,
     private readonly embeddings: EmbeddingProvider,
     private readonly index: VectorIndex,
+    private readonly website: WebsiteFetcher,
   ) {}
 
   async ingest(orgId: string, fileId: string): Promise<IngestionOutcome> {
@@ -81,7 +132,35 @@ export class FileIngestionService {
      */
     let document: ParsedDocument;
     let bytesProcessed: number;
-    if (row.source === "text") {
+    /** Set by the website branch, committed with the row so provenance survives the sync. */
+    let websiteProvenance: { resolvedUrl: string; pages: Array<{ pageNumber: number; url: string }> } | undefined;
+    if (row.source === "website") {
+      if (row.sourceUrl === null) {
+        return this.fail(orgId, fileId, "website_url_missing", "This website source has no URL.", false);
+      }
+      const fetched = await this.website.fetch(row.sourceUrl);
+      if (fetched.kind === "failed") {
+        return this.fail(orgId, fileId, fetched.code, websiteFailureMessage(fetched.code), fetched.retryable);
+      }
+      const isHtml = fetched.contentType === "text/html"
+        || fetched.contentType === "application/xhtml+xml";
+      const extracted = isHtml ? htmlToText(fetched.body) : fetched.body.trim();
+      // Only from HTML. In a text/plain or Markdown body a literal `<title>` is content the
+      // author wrote, not the page's name, and promoting it would put a stray line at the top
+      // of the document and into every chunk that starts there.
+      const title = isHtml ? extractHtmlTitle(fetched.body) : undefined;
+      // The title leads the text so a retrieval hit carries the page's own name, which is
+      // usually the most answer-shaped line on the page.
+      const text = title ? `${title}\n\n${extracted}` : extracted;
+      document = websiteDocument(text);
+      bytesProcessed = Buffer.byteLength(fetched.body, "utf8");
+      websiteProvenance = {
+        resolvedUrl: fetched.finalUrl,
+        // One page today. The manifest is an array because crawl and sitemap modes append to
+        // it, and `ParsedDocument.pages` already carries the offsets that index into it.
+        pages: [{ pageNumber: 1, url: fetched.finalUrl }],
+      };
+    } else if (row.source === "text") {
       if (row.textContent === null) {
         // The database refuses a live text row with no content, so this is a broken row rather
         // than a customer problem. Not retryable: nothing about waiting makes text appear.
@@ -173,7 +252,10 @@ export class FileIngestionService {
       return this.fail(orgId, fileId, "embedding_failed", "Chunks could not be embedded.", true);
     }
 
-    await this.persist(orgId, fileId, processingVersion, document, chunked.chunks, vectors, chunkConfig, chunked.truncated);
+    await this.persist(
+      orgId, fileId, processingVersion, document, chunked.chunks, vectors, chunkConfig,
+      chunked.truncated, websiteProvenance,
+    );
 
     this.logger.log({
       event: "file_ingested",
@@ -264,6 +346,8 @@ export class FileIngestionService {
     vectors: readonly Float32Array[],
     chunkConfig: ChunkConfig,
     truncated: boolean,
+    /** Where a website source's content actually came from. Absent for every other source. */
+    websiteProvenance?: { resolvedUrl: string; pages: Array<{ pageNumber: number; url: string }> },
   ): Promise<void> {
     await this.database.db.transaction(async (tx) => {
       const [row] = await tx.select().from(files)
@@ -347,6 +431,21 @@ export class FileIngestionService {
         // `chunk_count` -- so a half-embedded file cannot reach `ready` at all.
         embeddedChunkCount: chunks.length,
         chunkConfig: { ...chunkConfig, notices: notices.slice(0, 10) },
+        /*
+         * A non-upload source's content evidence is written HERE, with the chunks it produced,
+         * because until the page was fetched there was nothing to measure. The database
+         * requires all three once a row claims `ready`.
+         */
+        ...(row.source === "upload" ? {} : {
+          textContent: document.text,
+          sizeBytes: Buffer.byteLength(document.text, "utf8"),
+          checksumSha256: sha256Buffer(Buffer.from(document.text, "utf8")),
+        }),
+        ...(websiteProvenance ? {
+          sourceResolvedUrl: websiteProvenance.resolvedUrl,
+          sourcePages: websiteProvenance.pages,
+          sourceFetchedAt: sql`clock_timestamp()`,
+        } : {}),
         readyAt: sql`clock_timestamp()`,
         errorCode: null,
         errorMessage: null,

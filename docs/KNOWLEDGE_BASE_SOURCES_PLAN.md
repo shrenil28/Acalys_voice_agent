@@ -398,6 +398,55 @@ Keeps the plan's recommendation.
 
 ---
 
+## 8B. What shipped — text and website sources
+
+Both source kinds land on the widened `files` table (§8A.2). No parallel model, no
+`knowledge_sources` table: `files.source` carries the discriminator and a CHECK constraint per
+kind refuses any row that mixes shapes.
+
+| Migration | What it adds |
+| --- | --- |
+| `0063_text_knowledge_sources.sql` | `source='text'`; `files_source_shape_chk`; retenants `files_storage_key_tenant_chk` |
+| `0064_website_knowledge_sources.sql` | `source='website'`; `source_url`, `source_mode`, `source_pages`, `source_resolved_url`, `source_fetched_at`; `files_source_mode_chk`; splits upload evidence from generated-content evidence |
+
+### 8B.1 The shapes the database refuses
+
+An upload has a `storage_key` and no `source_url`. A text source has `text_content` and neither.
+A website source has `source_url` and `source_mode` and no storage object. None of the three can
+borrow a column from another, so a "file" that is really a URL — the fake-file shape this design
+exists to avoid — cannot be written even by a bug.
+
+### 8B.2 Fetching a customer-named page
+
+`WebsiteFetcher` is the only outbound path whose destination an untrusted party chooses, so the
+URL is never trusted for having passed a check once:
+
+```text
+scheme permitted -> literal host not forbidden -> DNS resolved
+  -> EVERY resolved address public -> socket pinned to those addresses
+  -> redirect? the target re-enters this chain from the top
+```
+
+Redirects are never followed automatically; each `Location` is re-validated as if the customer
+had typed it. The request carries no cookies, no authorization and no customer-supplied headers,
+so a crawled page cannot reach something only Acalys could see. Failures are stored as bounded
+codes (`website_not_found`, `website_page_too_large`, …) and rendered from Acalys' own strings —
+an upstream body is third-party text and never becomes a customer-facing message.
+
+### 8B.3 Provenance
+
+`source_url` is what the customer asked for and is never rewritten. `source_resolved_url` is
+where the bytes actually came from. Keeping them apart is what makes a source that quietly
+redirects elsewhere visible rather than implied.
+
+### 8B.4 Deferred, deliberately
+
+`crawl_path` and `sitemap` modes are **not** accepted — `files_source_mode_chk` permits only
+`single_page`. Storing a mode no crawler honours would be configuration nothing acts on. §5.3
+through §5.5 (crawl semantics, robots.txt, incremental sync) stay as written for that phase.
+
+---
+
 ## 9. Decisions required before implementation starts
 
 > **All answered — see §8A above.** Kept for the reasoning behind each option.

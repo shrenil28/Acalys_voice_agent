@@ -1804,9 +1804,17 @@ export const files = pgTable(
      * Where this row's content came from. `upload` is a transferred object; `text` is content
      * a customer pasted, which lives in `textContent` and has no object at all.
      */
-    source: text("source").$type<"upload" | "text">().notNull().default("upload"),
-    /** The source text for `source = "text"`, and null for every other source. */
+    source: text("source").$type<"upload" | "text" | "website">().notNull().default("upload"),
+    /** Extracted text for `text` and `website` sources; null for an upload. */
     textContent: text("text_content"),
+    /** The URL a customer asked for. Never rewritten by a redirect. */
+    sourceUrl: text("source_url"),
+    sourceMode: text("source_mode").$type<"single_page">(),
+    /** `[{ pageNumber, url }]`, aligned with `ParsedDocument.pages` so chunks resolve to a URL. */
+    sourcePages: jsonb("source_pages").$type<Array<{ pageNumber: number; url: string }>>(),
+    /** Where the content actually came from, after redirects. */
+    sourceResolvedUrl: text("source_resolved_url"),
+    sourceFetchedAt: timestamp("source_fetched_at", { withTimezone: true, mode: "date" }),
     status: text("status").$type<FileStatus>().notNull().default("awaiting_upload"),
     revision: integer("revision").notNull().default(1),
     parserId: text("parser_id"),
