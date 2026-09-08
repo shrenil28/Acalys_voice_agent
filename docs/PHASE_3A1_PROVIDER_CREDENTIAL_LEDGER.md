@@ -62,16 +62,17 @@ checked is a Call that fails in front of a customer.
 |---|---|---|
 | **1** | Provider registry, provider-family credentials, capability derivation, verification on save | **ACCEPTED** — canonical CI green |
 | 2 | Selection policy + resolution frozen at Call admission | **ACCEPTED** — canonical CI green |
-| 3A | Worker-side decryption boundary | **COMPLETE** — canonical CI green on PR #23, not merged |
-| 3B | Provider error normalization | **COMPLETE** — canonical CI green on PR #23, not merged |
-| 3C | Voice failure falls back instead of ending the Call | **COMPLETE** — canonical CI green on PR #23, not merged |
-| 3D | Tool-header / key-rotation incompatibility | **COMPLETE** — canonical CI green on PR #23, not merged |
+| 3A | Worker-side decryption boundary | **ACCEPTED** — merged in PR #23 |
+| 3B | Provider error normalization | **ACCEPTED** — merged in PR #23 |
+| 3C | Voice failure falls back instead of ending the Call | **ACCEPTED** — merged in PR #23 |
+| 3D | Tool-header / key-rotation incompatibility | **ACCEPTED** — merged in PR #23 |
 | 4 | Per-organization quotas, usage and cost attribution | not started |
 | 5 | LiveKit and remaining provider breadth | not started |
-| 6 | Per-organization Knowledge Base embedding credentials | not started — blocked on PR #23 and PR #24 both merging |
+| 6 | Per-organization Knowledge Base embedding credentials | **COMPLETE (local); canonical CI pending** |
 
-Rounds 3A-3D are green on [PR #23](https://github.com/shrenil28/Acalys_voice_agent/pull/23) and
-awaiting a merge decision. "Green on a PR" is not "accepted": accepted means merged to `main`.
+Rounds 3A-3D merged in [PR #23](https://github.com/shrenil28/Acalys_voice_agent/pull/23), and
+Files/KB in [PR #24](https://github.com/shrenil28/Acalys_voice_agent/pull/24), which together
+unblocked Round 6. "Green on a PR" is not "accepted": accepted means merged to `main`.
 
 The ordering is forced, not preferential. Round 2 cannot resolve a credential that Round 1 has
 no way to create; Round 4 cannot attribute cost to an account Round 2 has not yet selected.
@@ -954,15 +955,45 @@ Blocked on Files/KB landing, and on PR #23, because the fix needs
 round on a branch off the merged `main`. Writing it before either would mean writing against
 modules that are not on `main`.
 
-**Status, 8 September 2026.** Both prerequisites are now open PRs, neither merged:
+**Both prerequisites merged on 8 September 2026** (PR #23, then PR #24), and this round was
+built on the merged `main`. It required no migration: the credential it reads is the one Round 1
+already stores.
 
-| | PR | State |
-| --- | --- | --- |
-| Phase 3A.1 Rounds 3A-3D | [#23](https://github.com/shrenil28/Acalys_voice_agent/pull/23) | green, mergeable |
-| Files & Knowledge Base | [#24](https://github.com/shrenil28/Acalys_voice_agent/pull/24) | opened, CI pending |
+## What it changed
 
-Migrations were numbered so the two do not collide -- 3A.1 holds `0057`-`0059`, Files/KB holds
-`0060`-`0064` -- so they may merge in either order. This round starts once both are on `main`.
+The key left the singleton. `EmbeddingProvider.embed` takes an `EmbeddingCredential` per call,
+and the provider is constructed from deployment configuration alone -- model, dimensions, batch
+size, endpoint. `EmbeddingCredentialService` resolves the account per request, following Round
+2's order exactly: organization default, then platform, then refusal, with a provider-rejected
+credential refused rather than quietly paid for.
+
+The credential is a function rather than a record, for the same reason `RuntimeProviderSecrets`
+is: a diagnostic that walks an ingestion job must not be able to sweep a customer's key up with
+it.
+
+## A defect this round introduced, and the test that caught it
+
+The first implementation resolved an OpenAI account unconditionally. A deployment configured
+with the deterministic embedding provider -- which hashes locally, performs no request and
+bills no one -- was then refused ingestion for want of a key it never needed. Nine files sat in
+`processing`, and most of the rest of the suite failed behind them.
+
+Billing now follows the provider actually in use: `billingProviderKey` is `null` for a provider
+that talks to nothing, and its credential's `secret()` THROWS rather than returning `""`. An
+empty string would travel into an Authorization header and surface much later as a provider
+authentication failure with nothing pointing back here.
+
+## Mutation results
+
+| Mutation | Detected by |
+| --- | --- |
+| service always returns the platform account | 2 service tests |
+| ingestion call site bypasses the resolver | the path test |
+| query call site bypasses the resolver | the path test |
+
+The first mutation did NOT fail the path test, because the container's service holds an empty
+platform account under test, which makes that mutation inert for it. That is why the call sites
+were mutated separately rather than the service alone being trusted to stand for them.
 
 ---
 

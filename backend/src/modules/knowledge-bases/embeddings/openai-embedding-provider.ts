@@ -3,6 +3,7 @@ import {
   EmbeddingProvider,
   normalizeVector,
   type EmbeddingBatchResult,
+  type EmbeddingCredential,
   type EmbeddingVector,
 } from "./embedding-provider.js";
 import { isPublicHttpsUrl } from "../../../common/security/outbound-http.js";
@@ -15,9 +16,14 @@ import { isPublicHttpsUrl } from "../../../common/security/outbound-http.js";
  * still held to the same outbound rules as every other Acalys egress: public HTTPS only,
  * bounded timeout, bounded response, no redirects, and the API key confined to the request
  * headers so it cannot reach a log, an error message or a stored diagnostic.
+ *
+ * The key is NOT a constructor option. This object is a singleton shared by every organization
+ * on the deployment, so a key held here would be the deployment's own for all of them -- which
+ * is precisely how every customer's embeddings came to bill Acalys' account.
  */
 export class OpenAiEmbeddingProvider extends EmbeddingProvider {
   readonly provider = "openai";
+  readonly billingProviderKey = "openai";
 
   constructor(
     readonly model: string,
@@ -25,7 +31,6 @@ export class OpenAiEmbeddingProvider extends EmbeddingProvider {
     readonly maxBatch: number,
     private readonly options: {
       readonly baseUrl: string;
-      readonly apiKey: string;
       readonly timeoutMs: number;
       readonly maxResponseBytes: number;
     },
@@ -40,7 +45,10 @@ export class OpenAiEmbeddingProvider extends EmbeddingProvider {
     }
   }
 
-  async embed(inputs: readonly string[]): Promise<EmbeddingBatchResult> {
+  async embed(
+    inputs: readonly string[],
+    credential: EmbeddingCredential,
+  ): Promise<EmbeddingBatchResult> {
     if (inputs.length === 0) return { vectors: [], modelKey: this.modelKey };
     if (inputs.length > this.maxBatch) {
       throw new EmbeddingError("embedding_batch_too_large",
@@ -54,7 +62,9 @@ export class OpenAiEmbeddingProvider extends EmbeddingProvider {
       response = await fetch(`${this.options.baseUrl.replace(/\/$/, "")}/embeddings`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${this.options.apiKey}`,
+          // Read at the moment of the request and never retained on this object, which is
+          // shared across every organization on the deployment.
+          authorization: `Bearer ${credential.secret()}`,
           "content-type": "application/json",
         },
         // A redirect could send the Authorization header to a host that was never

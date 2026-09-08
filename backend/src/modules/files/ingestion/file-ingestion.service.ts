@@ -10,6 +10,7 @@ import { ObjectNotFoundError, ObjectStorage, sha256Buffer } from "../storage/obj
 import { extractHtmlTitle, htmlToText } from "./website/html-text.js";
 import { WebsiteFetcher } from "./website/website-fetcher.js";
 import { EmbeddingError, EmbeddingProvider, encodeEmbedding } from "../../knowledge-bases/embeddings/embedding-provider.js";
+import { EmbeddingCredentialService } from "../../knowledge-bases/embeddings/embedding-credential.service.js";
 import { VectorIndex } from "../../knowledge-bases/index/vector-index.js";
 import { chunkDocument, normalizeChunkConfig, type ChunkConfig } from "./chunker.js";
 import { DocumentParseError, type ParsedDocument } from "./parsers/document-parser.js";
@@ -110,6 +111,7 @@ export class FileIngestionService {
     private readonly database: Database,
     private readonly storage: ObjectStorage,
     private readonly embeddings: EmbeddingProvider,
+    private readonly credentials: EmbeddingCredentialService,
     private readonly index: VectorIndex,
     private readonly website: WebsiteFetcher,
   ) {}
@@ -244,7 +246,7 @@ export class FileIngestionService {
      */
     let vectors: readonly Float32Array[];
     try {
-      vectors = await this.embedChunks(chunked.chunks.map((chunk) => chunk.content));
+      vectors = await this.embedChunks(orgId, chunked.chunks.map((chunk) => chunk.content));
     } catch (error) {
       if (error instanceof EmbeddingError) {
         return this.fail(orgId, fileId, error.code, error.message, error.retryable);
@@ -502,17 +504,21 @@ export class FileIngestionService {
   }
 
   /**
-   * Embeds every chunk, in provider-sized batches.
+   * Embeds every chunk, in provider-sized batches, billing the ORGANIZATION's account.
    *
    * Batched because a provider rejects an oversized request outright. A failure discards
    * this attempt's vectors but nothing already committed: the chunks and embeddings are
    * written together at the end, so a retry recomputes rather than half-writing.
    */
-  private async embedChunks(contents: readonly string[]): Promise<readonly Float32Array[]> {
+  private async embedChunks(orgId: string, contents: readonly string[]): Promise<readonly Float32Array[]> {
     const batchSize = Math.max(1, Math.min(this.embeddings.maxBatch, env().EMBEDDING_MAX_BATCH));
+    // Resolved once for the file, not per batch: every batch of one document bills the same
+    // account, and re-reading the credential between batches would let a rotation land
+    // half-way through a single file's embeddings.
+    const credential = await this.credentials.forProvider(this.embeddings, orgId);
     const vectors: Float32Array[] = [];
     for (let start = 0; start < contents.length; start += batchSize) {
-      const result = await this.embeddings.embed(contents.slice(start, start + batchSize));
+      const result = await this.embeddings.embed(contents.slice(start, start + batchSize), credential);
       vectors.push(...result.vectors);
     }
     return vectors;

@@ -21,12 +21,16 @@ import {
  */
 export class DeterministicEmbeddingProvider extends EmbeddingProvider {
   readonly provider = "deterministic";
+  // Hashes locally. There is no request, so there is no account and nothing to bill.
+  readonly billingProviderKey = null;
   readonly maxBatch = 512;
 
   constructor(readonly model: string, readonly dimensions: number) {
     super();
   }
 
+  // Takes a credential it never reads: it talks to nothing, so there is no account to bill.
+  // Accepting it keeps one embedding contract rather than two shapes callers must branch on.
   async embed(inputs: readonly string[]): Promise<EmbeddingBatchResult> {
     const vectors = inputs.map((input) => this.embedOne(input));
     this.verify(inputs, vectors);
