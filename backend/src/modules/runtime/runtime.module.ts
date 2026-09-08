@@ -10,6 +10,7 @@ import { RuntimeProviderSecretsService } from "./runtime-provider-secrets.servic
 import { WebRuntimeAdmissionService } from "./web-runtime-admission.service.js";
 import { RuntimeProvisioningService } from "./runtime-provisioning.service.js";
 import { RuntimeExecutionService } from "./runtime-execution.service.js";
+import { UsageModule } from "../usage/usage.module.js";
 import { RuntimeToolResolutionService } from "./runtime-tool-resolution.service.js";
 import { RuntimeSquadResolutionService } from "./runtime-squad-resolution.service.js";
 import { RuntimeDynamicDestinationService } from "./runtime-dynamic-destination.service.js";
@@ -30,7 +31,7 @@ import { RecordingRestatementService } from "./recording/recording-restatement.s
 import { CallArtifactHistoryResolutionService } from "./context-history/call-artifact-history-resolution.service.js";
 
 @Module({
-  imports: [SquadModule, AssistantModule, DurableJobModule],
+  imports: [SquadModule, AssistantModule, DurableJobModule, UsageModule],
   providers: [
     {
       provide: RUNTIME_ROOM_ADAPTER,

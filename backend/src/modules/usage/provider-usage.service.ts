@@ -33,16 +33,18 @@ export type ProviderUsageRecord = {
   readonly quantity: number;
   readonly account: ProviderUsageAccount;
   readonly resourceKind: "call" | "file_ingestion" | "kb_query";
-  /** The unit of work. With `unit`, this is what makes a retry idempotent. */
+  /** The unit of work. With `providerKey` and `unit`, this is what makes a retry idempotent. */
   readonly resourceId: string;
 };
+
+type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
 
 @Injectable()
 export class ProviderUsageService {
   constructor(private readonly database: Database) {}
 
   /**
-   * Record one measurement, at most once per (unit of work, unit measured).
+   * Record one measurement, at most once per (unit of work, provider, unit measured).
    *
    * ## Why the duplicate is swallowed rather than raised
    *
@@ -54,14 +56,17 @@ export class ProviderUsageService {
    * The uniqueness is enforced by the DATABASE, not by reading first and then inserting: two
    * workers racing the same job would both pass a check-then-insert and bill twice.
    */
-  async record(usage: ProviderUsageRecord): Promise<void> {
+  async record(usage: ProviderUsageRecord, tx?: Transaction): Promise<void> {
     if (!Number.isFinite(usage.quantity) || usage.quantity < 0) {
       // A non-finite or negative quantity is a bug in the caller, and letting it through would
       // corrupt a total that a quota and an invoice both read.
       throw new Error(`Refusing to record a ${usage.quantity} ${usage.unit} usage quantity.`);
     }
     const credentialId = usage.account.kind === "organization" ? usage.account.credentialId : null;
-    await this.database.db.execute(sql`
+    // Written inside the caller's transaction when one is given, so a usage row commits with
+    // the work it records or not at all -- a row that outlived a rolled-back Call would bill
+    // for something that never happened.
+    await (tx ?? this.database.db).execute(sql`
       INSERT INTO provider_usage_events (
         id, org_id, provider_key, unit, quantity, account_kind, credential_id,
         resource_kind, resource_id
@@ -70,7 +75,7 @@ export class ProviderUsageService {
         ${usage.quantity}, ${usage.account.kind}, ${credentialId},
         ${usage.resourceKind}, ${usage.resourceId}
       )
-      ON CONFLICT (org_id, resource_kind, resource_id, unit) DO NOTHING
+      ON CONFLICT (org_id, provider_key, resource_kind, resource_id, unit) DO NOTHING
     `);
   }
 

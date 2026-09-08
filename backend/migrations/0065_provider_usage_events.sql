@@ -75,12 +75,18 @@ CREATE TABLE provider_usage_events (
 -- before committing runs again; a Call that reconnects reports again. Without a uniqueness
 -- rule the retry adds a second row and the organization is billed twice for work done once.
 --
--- The key is the unit of work plus the unit measured -- one file ingestion may record both
--- tokens and requests, but only ever one of each. Enforced by the DATABASE rather than by a
--- check-then-insert in the service, because two workers racing the same job would both pass
--- the check.
+-- The key is the unit of work, the PROVIDER, and the unit measured.
+--
+-- All three are load-bearing. One file ingestion may record both tokens and requests, but only
+-- ever one of each -- that is the `unit`. And one unit of work bills SEVERAL providers: a Call
+-- runs a model, a voice and a transcriber, and each of them charges for the same duration. A
+-- key without `provider_key` would keep whichever provider reported first and silently discard
+-- the rest, which is the shape of an under-billing nobody would notice.
+--
+-- Enforced by the DATABASE rather than a check-then-insert in the service, because two workers
+-- racing the same job would both pass the check.
 CREATE UNIQUE INDEX provider_usage_events_once_idx
-  ON provider_usage_events(org_id, resource_kind, resource_id, unit);
+  ON provider_usage_events(org_id, provider_key, resource_kind, resource_id, unit);
 
 -- Answering "what did this organization use this month, by provider" -- the query a quota
 -- window and an invoice reconciliation both run.

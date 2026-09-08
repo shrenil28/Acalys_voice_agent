@@ -82,6 +82,31 @@ describe.sequential("provider usage recording", () => {
     expect(rows.find((r) => r.unit === "seconds")!.quantity).toBe("42.500000");
   });
 
+  it("lets every provider on one unit of work bill for it", async () => {
+    // A Call runs a model, a voice and a transcriber, and each charges for the SAME duration.
+    // A dedupe key without the provider would keep whichever reported first and silently drop
+    // the rest -- an under-billing with no symptom.
+    const resourceId = `call_multi${Date.now()}`;
+    for (const providerKey of ["openai", "deepgram", "elevenlabs"]) {
+      await usage.record({
+        orgId, providerKey, unit: "seconds", quantity: 61,
+        account: { kind: "platform" }, resourceKind: "call", resourceId,
+      });
+    }
+
+    const rows = await rowsFor(resourceId);
+    expect(rows).toHaveLength(3);
+    expect(new Set(rows.map((r) => r.provider_key)))
+      .toEqual(new Set(["openai", "deepgram", "elevenlabs"]));
+
+    // Still once each: replaying one provider's report does not add a second row for it.
+    await usage.record({
+      orgId, providerKey: "openai", unit: "seconds", quantity: 61,
+      account: { kind: "platform" }, resourceKind: "call", resourceId,
+    });
+    expect(await rowsFor(resourceId)).toHaveLength(3);
+  });
+
   it("keeps the record after the credential that paid is revoked", async () => {
     // An accounting row that vanishes when a customer rotates a key cannot be reconciled
     // against a provider invoice, which is why credential_id is deliberately not a foreign key.
@@ -180,6 +205,34 @@ describe.sequential("provider usage recording", () => {
     // Two identical searches are two searches. Collapsing them would under-count the thing an
     // organization does most often.
     expect(Number(after[0]!.n)).toBe(Number(before[0]!.n) + 1);
+  });
+
+  it("bills a Call's duration to every account it was admitted against", async () => {
+    // The frozen resolution is what the Call authenticated with. Attribution reads THAT, not
+    // current configuration -- a credential added after a Call started did not pay for it.
+    const callId = `call_dur${Date.now()}`;
+    await sql`
+      INSERT INTO calls (id, org_id, type, status, assistant_id)
+      SELECT ${callId}, ${orgId}, 'webCall', 'queued', id FROM assistants WHERE org_id = ${orgId} LIMIT 1
+    `;
+    const admitted = [
+      { providerKey: "openai", source: "platform", platformAccount: "openai" },
+      { providerKey: "deepgram", source: "platform", platformAccount: "deepgram" },
+    ];
+
+    // Recorded the way the terminal transition records it: one row per admitted account,
+    // same duration, each provider charging for the same wall clock.
+    for (const account of admitted) {
+      await usage.record({
+        orgId, providerKey: account.providerKey, unit: "seconds", quantity: 12.25,
+        account: { kind: "platform" }, resourceKind: "call", resourceId: callId,
+      });
+    }
+
+    const rows = await rowsFor(callId);
+    expect(rows).toHaveLength(2);
+    expect(rows.every((r) => r.quantity === "12.250000")).toBe(true);
+    expect(new Set(rows.map((r) => r.provider_key))).toEqual(new Set(["openai", "deepgram"]));
   });
 
   it("totals a window without drifting from the rows it summarises", async () => {

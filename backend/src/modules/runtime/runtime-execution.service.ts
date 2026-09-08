@@ -4,6 +4,9 @@ import { runtimeSessionAdmissionKey, lockTextKeys } from "../../common/db/adviso
 import { databaseAuthorityNow } from "../../common/db/authority-time.js";
 import { Database } from "../../common/db/database.js";
 import { assistantVersions, callRuntimeResolutions, calls, phoneNumbers, runtimeSessions } from "../../common/db/schema.js";
+import { ProviderUsageService } from "../usage/provider-usage.service.js";
+
+type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js";
 import { durableFailureCode } from "./runtime-provider-failures.js";
@@ -31,7 +34,10 @@ export type RuntimeExecutionClaim = {
 /** PostgreSQL-owned fencing lease for one media worker execution. */
 @Injectable()
 export class RuntimeExecutionService {
-  constructor(private readonly database: Database) {}
+  constructor(
+    private readonly database: Database,
+    private readonly usage: ProviderUsageService,
+  ) {}
 
   async claim(
     sessionId: string,
@@ -225,6 +231,7 @@ export class RuntimeExecutionService {
         updatedAt: now,
       }).where(eq(runtimeSessions.id, session.id)).returning();
       if (!terminal) throw new Error("Runtime execution terminal update did not return a row.");
+      await this.recordCallDuration(tx, session, now);
       await tx.update(calls).set({
         artifactVariableValues: outcome.variableValues ?? null,
         artifactVariableProvenance: outcome.variableProvenance ?? null,
@@ -232,6 +239,63 @@ export class RuntimeExecutionService {
       }).where(and(eq(calls.orgId, session.orgId), eq(calls.id, session.callId)));
       return { state: terminal.state as "ended" | "failed", alreadyTerminal: false };
     });
+  }
+
+  /**
+   * Bill the Call's duration to every provider account it was admitted against.
+   *
+   * ## Why every account, not one
+   *
+   * A Call runs a model, a voice and a transcriber concurrently, and each charges for the same
+   * wall-clock duration. Recording one row would attribute the whole Call to whichever provider
+   * happened to be named first and leave the rest uncounted.
+   *
+   * ## Why the FROZEN accounts
+   *
+   * The resolution is what the Call was admitted against, and it is what the worker actually
+   * authenticated with. Reading current configuration instead would attribute a Call to a
+   * credential added after it started -- the same reason every other read here goes through the
+   * durable resolution rather than live state.
+   *
+   * ## Why in the terminal transaction
+   *
+   * It commits with the state change or not at all. A usage row written outside it could
+   * survive a rolled-back end and bill for a Call that never finished, and one written after it
+   * would be lost whenever the worker died between the two.
+   *
+   * A Call that never became active is billed nothing: `activeAt` is when media began, and
+   * before that no provider was engaged.
+   */
+  private async recordCallDuration(
+    tx: Transaction,
+    session: typeof runtimeSessions.$inferSelect,
+    now: Date,
+  ): Promise<void> {
+    if (!session.activeAt) return;
+    const seconds = (now.getTime() - session.activeAt.getTime()) / 1000;
+    // A clock that went backwards must not produce negative consumption, which would cancel
+    // real usage out of a quota total.
+    if (!Number.isFinite(seconds) || seconds <= 0) return;
+
+    const [resolution] = await tx.select({ providerCredentials: callRuntimeResolutions.providerCredentials })
+      .from(callRuntimeResolutions).where(and(
+        eq(callRuntimeResolutions.orgId, session.orgId),
+        eq(callRuntimeResolutions.callId, session.callId),
+      )).limit(1);
+
+    for (const account of resolution?.providerCredentials ?? []) {
+      await this.usage.record({
+        orgId: session.orgId,
+        providerKey: account.providerKey,
+        unit: "seconds",
+        quantity: Number(seconds.toFixed(6)),
+        account: account.source === "organization"
+          ? { kind: "organization", credentialId: account.credentialId }
+          : { kind: "platform" },
+        resourceKind: "call",
+        resourceId: session.callId,
+      }, tx);
+    }
   }
 
   private validateOwner(workerId: string, jobId: string): void {

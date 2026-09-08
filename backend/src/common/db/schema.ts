@@ -2010,7 +2010,7 @@ export const providerUsageEvents = pgTable(
   },
   (table) => [
     uniqueIndex("provider_usage_events_once_idx")
-      .on(table.orgId, table.resourceKind, table.resourceId, table.unit),
+      .on(table.orgId, table.providerKey, table.resourceKind, table.resourceId, table.unit),
     index("provider_usage_events_org_window_idx")
       .on(table.orgId, table.providerKey, table.occurredAt),
   ],

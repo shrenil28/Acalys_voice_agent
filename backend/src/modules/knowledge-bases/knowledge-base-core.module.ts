@@ -3,7 +3,7 @@ import { env } from "../../config/env.js";
 import { Database } from "../../common/db/database.js";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { SecurityModule } from "../../common/security/security.module.js";
-import { ProviderUsageService } from "../usage/provider-usage.service.js";
+import { UsageModule } from "../usage/usage.module.js";
 import { DeterministicEmbeddingProvider } from "./embeddings/deterministic-embedding-provider.js";
 import { EmbeddingCredentialService } from "./embeddings/embedding-credential.service.js";
 import { EmbeddingProvider } from "./embeddings/embedding-provider.js";
@@ -34,7 +34,7 @@ import { KnowledgeBaseRetrievalService } from "./knowledge-base-retrieval.servic
 @Module({
   // SecurityModule for `EncryptionService`: the ingestion worker decrypts an organization's
   // provider key in its own process, and its container carries no other route to one.
-  imports: [SecurityModule],
+  imports: [SecurityModule, UsageModule],
   providers: [
     {
       provide: EmbeddingProvider,
@@ -62,12 +62,11 @@ import { KnowledgeBaseRetrievalService } from "./knowledge-base-retrieval.servic
       useFactory: (database: Database, encryption: EncryptionService) =>
         new EmbeddingCredentialService(database, encryption, env().OPENAI_API_KEY ?? ""),
     },
-    ProviderUsageService,
     KnowledgeBaseRetrievalService,
     { provide: VectorIndex, useClass: ResolvedVectorIndex },
   ],
   exports: [
-    EmbeddingProvider, EmbeddingCredentialService, ProviderUsageService,
+    EmbeddingProvider, EmbeddingCredentialService,
     KnowledgeBaseRetrievalService, VectorIndex,
   ],
 })
