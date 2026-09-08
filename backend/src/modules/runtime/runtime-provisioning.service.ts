@@ -15,6 +15,7 @@ import type { TransportDispatchInput, TransportStatusResult } from "../calls/cal
 import { assertExecutablePipeline } from "./runtime-pipeline-support.js";
 import { RuntimeToolResolutionService } from "./runtime-tool-resolution.service.js";
 import { LiveKitRoomAdapterFactory } from "./livekit-room-adapter.factory.js";
+import type { FrozenLiveKitProject } from "./livekit-project-resolver.service.js";
 import { runtimeToolSetIssues } from "./runtime-tools.js";
 import { RUNTIME_ROOM_ADAPTER, type RuntimeRoomAdapter } from "./runtime-room-adapter.js";
 
@@ -54,9 +55,37 @@ export class RuntimeProvisioningService {
    * adapter cannot address every room, and reaching for the wrong server finds nothing rather
    * than failing loudly.
    */
-  private async adapterFor(orgId: string, frozenUrl: string | null): Promise<RuntimeRoomAdapter> {
+  /**
+   * The account a NEW session is provisioned against, written with the row.
+   *
+   * All three columns move together: the address, the source, and -- for an organization
+   * project -- the credential. Freezing the address alone was not enough to find the room
+   * again, because two organizations can share a server with different keys.
+   */
+  private async freshProjectColumns(orgId: string): Promise<{
+    providerServerUrl: string;
+    providerProjectSource: "organization" | "platform";
+    providerCredentialId: string | null;
+  }> {
+    if (!this.roomAdapters) {
+      // No factory: one project, the injected adapter, and nothing to identify beyond it.
+      return {
+        providerServerUrl: this.rooms.serverUrl,
+        providerProjectSource: "platform",
+        providerCredentialId: null,
+      };
+    }
+    const project = await this.roomAdapters.projectFor(orgId);
+    return {
+      providerServerUrl: project.url,
+      providerProjectSource: project.source,
+      providerCredentialId: project.credentialId ?? null,
+    };
+  }
+
+  private async adapterFor(orgId: string, frozen: FrozenLiveKitProject): Promise<RuntimeRoomAdapter> {
     if (!this.roomAdapters) return this.rooms;
-    return this.roomAdapters.forFrozenProject(orgId, frozenUrl);
+    return this.roomAdapters.forFrozenProject(orgId, frozen);
   }
 
   async provision(input: TransportDispatchInput): Promise<RuntimeSessionRow> {
@@ -82,7 +111,7 @@ export class RuntimeProvisioningService {
       // The organization's project, and the same adapter for both calls below: the room and
       // the agent dispatch that answers it must exist on ONE server, or the dispatch waits in
       // a project the room is not in.
-      const rooms = await this.adapterFor(input.orgId, plan.row.providerServerUrl);
+      const rooms = await this.adapterFor(input.orgId, frozenProjectOf(plan.row));
       await rooms.ensureRoom({ roomName: plan.row.providerRoomName, metadata });
       const config = env();
       const dispatch = await rooms.ensureAgentDispatch({
@@ -175,7 +204,7 @@ export class RuntimeProvisioningService {
     // Cleanup addresses the project the room was CREATED in. Deleting against the
     // deployment's project would silently leave a customer's room and dispatch behind,
     // holding their LiveKit capacity for a Call that ended.
-    const rooms = await this.adapterFor(row.orgId, row.providerServerUrl);
+    const rooms = await this.adapterFor(row.orgId, frozenProjectOf(row));
     if (row.providerAgentDispatchId) {
       await rooms.deleteAgentDispatch(row.providerAgentDispatchId, row.providerRoomName);
     }
@@ -242,7 +271,7 @@ export class RuntimeProvisioningService {
           // Frozen with the row. A room cannot move between projects, so every later reach for
           // it -- a reconnect, a browser re-fetch, a dispatcher retry -- must address the same
           // server rather than whatever configuration says at that moment.
-          providerServerUrl: (await this.adapterFor(input.orgId, null)).serverUrl,
+          ...(await this.freshProjectColumns(input.orgId)),
           dispatchIdempotencyKey: input.providerIdempotencyKey,
           state: "provisioning",
           provisionAttempt: 1,
@@ -316,4 +345,17 @@ export class RuntimeProvisioningService {
       }).where(eq(runtimeSessions.id, current.id));
     });
   }
+}
+
+/** The account a session froze, read off its row. */
+function frozenProjectOf(row: {
+  providerServerUrl: string | null;
+  providerProjectSource: "organization" | "platform" | null;
+  providerCredentialId: string | null;
+}): FrozenLiveKitProject {
+  return {
+    serverUrl: row.providerServerUrl,
+    source: row.providerProjectSource,
+    credentialId: row.providerCredentialId,
+  };
 }

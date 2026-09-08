@@ -1226,6 +1226,9 @@ export const runtimeSessions = pgTable(
     providerRoomName: text("provider_room_name").notNull(),
     /** The LiveKit project the room was created in. NULL predates per-organization projects. */
     providerServerUrl: text("provider_server_url"),
+    /** Which account backed that project. An identifier only -- never secret material. */
+    providerProjectSource: text("provider_project_source").$type<"organization" | "platform">(),
+    providerCredentialId: text("provider_credential_id"),
     dispatchIdempotencyKey: text("dispatch_idempotency_key").notNull(),
     providerAgentDispatchId: text("provider_agent_dispatch_id"),
     state: runtimeSessionStateEnum("state").notNull(),

@@ -1094,12 +1094,54 @@ and trusting the earlier check would then create rooms nothing answers.
 Both share the round's central shape: nothing throws where the mistake is, and the symptom
 appears somewhere unrelated.
 
-### A cost stated rather than hidden
+### A release-blocking defect found in review, and a wrong justification withdrawn
 
-Adapters are cached per project for the process lifetime, so a rotated LiveKit secret needs a
-worker restart. The alternative is a decrypt and a query on every admission to serve a rotation
-that is rare and already accompanied by a deployment change, since the worker fleet must be
-re-registered too.
+The first version keyed the adapter cache on the project URL alone. That is not an identity:
+two organizations can legitimately hold DIFFERENT LiveKit key/secret pairs for the SAME server
+-- a self-hosted deployment serving several tenants, or two keys issued on one project -- so
+whichever populated the cache first supplied its signing pair, its `RoomServiceClient` and its
+`AgentDispatchClient` to the other. One customer's rooms created and signed with another
+customer's credential. CI could not have caught it: the test deployment served one project, so
+the discriminating case could not be expressed.
+
+The key is now `source · credentialId · secretVersion · url`. No secret material is in it.
+`secretVersion` advances on every rotation and only on a rotation, enforced in both directions
+by 0057's trigger, so a rotated credential yields a new adapter.
+
+**The earlier justification for that cache was false.** It claimed the cache avoided "a decrypt
+and a query per admission". Resolution runs BEFORE the cache lookup and always costs both; the
+cache saves client construction only. The worker restart previously "stated rather than hidden"
+was therefore a cost accepted for a benefit that did not exist. A rotation now takes effect on
+the next admission.
+
+### Freezing an address was not enough either
+
+`forFrozenProject` resolved the organization's CURRENT default and compared its URL to the
+frozen one. A session provisioned under P1 then became unreachable the moment the organization
+changed its default to P2 -- even though its frozen truth was intact and the room was exactly
+where the session said.
+
+Migration `0069` freezes the ACCOUNT as well: the source, and for an organization source the
+credential id. An identifier only; never plaintext, never ciphertext. Resolution now reads that
+exact credential, org-scoped, so naming a foreign id resolves nothing.
+
+Every failure is explicit -- revoked (`LIVEKIT_PROJECT_CREDENTIAL_GONE`), unserved, undecryptable,
+or moved (`LIVEKIT_PROJECT_MOVED`). None falls back to the current default or to the platform
+project, because both would sign with a key holding no authority over the room and the symptom
+would be a participant that never arrives.
+
+**The URL check is kept alongside the identity, not replaced by it.** The platform project's
+address comes from `LIVEKIT_URL` in the environment, so an operator editing it moves that
+project with no credential changing at all. Identity alone would then hand back the new server
+for a session frozen on the old one.
+
+### Mutation results
+
+| Mutation | Result |
+| --- | --- |
+| cache by URL only (the original defect) | 2 failures |
+| resolve the current default instead of the frozen credential | 5 failures |
+| trigger never fires | 1 failure, the freeze test |
 
 ## Not in 5b
 

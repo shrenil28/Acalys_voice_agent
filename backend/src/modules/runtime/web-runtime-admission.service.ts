@@ -10,6 +10,7 @@ import { sha256Hex } from "../../common/security/hashing.js";
 import { newId } from "../../common/security/ids.js";
 import { RUNTIME_ROOM_ADAPTER, type RuntimeRoomAdapter } from "./runtime-room-adapter.js";
 import { LiveKitRoomAdapterFactory } from "./livekit-room-adapter.factory.js";
+import type { FrozenLiveKitProject } from "./livekit-project-resolver.service.js";
 
 export type WebRuntimeAdmission = {
   sessionId: string;
@@ -39,9 +40,9 @@ export class WebRuntimeAdmissionService {
    * deployment's project for a room in the organization's would be rejected at connect, and a
    * URL pointing at the wrong server would send the browser somewhere the room does not exist.
    */
-  private async adapterFor(orgId: string, frozenUrl: string | null): Promise<RuntimeRoomAdapter> {
+  private async adapterFor(orgId: string, frozen: FrozenLiveKitProject): Promise<RuntimeRoomAdapter> {
     if (!this.roomAdapters) return this.rooms;
-    return this.roomAdapters.forFrozenProject(orgId, frozenUrl);
+    return this.roomAdapters.forFrozenProject(orgId, frozen);
   }
 
   async admit(orgId: string, callId: string, principal: Principal, requestId?: string): Promise<WebRuntimeAdmission> {
@@ -86,7 +87,11 @@ export class WebRuntimeAdmissionService {
 
         const actorId = principal.actorId ?? "anonymous";
         const identity = `web_${sha256Hex(`${orgId}\0${callId}\0${principal.authType}\0${actorId}`).slice(0, 40)}`;
-        const rooms = await this.adapterFor(orgId, session.providerServerUrl);
+        const rooms = await this.adapterFor(orgId, {
+          serverUrl: session.providerServerUrl,
+          source: session.providerProjectSource,
+          credentialId: session.providerCredentialId,
+        });
         const minted = await rooms.mintParticipant({
           roomName: session.providerRoomName,
           identity,

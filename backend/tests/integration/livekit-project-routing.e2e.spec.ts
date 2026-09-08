@@ -3,6 +3,7 @@ import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import postgres from "postgres";
 import { createIntegrationApp, recreateTestDatabase } from "../helpers/integration-app.js";
 import { LiveKitProjectResolver } from "../../src/modules/runtime/livekit-project-resolver.service.js";
+import { LiveKitRoomAdapterFactory } from "../../src/modules/runtime/livekit-room-adapter.factory.js";
 import { EncryptionService } from "../../src/common/crypto/encryption.service.js";
 import { credentialAad } from "../../src/modules/credentials/credential.service.js";
 import { json, signup } from "../helpers/files-kb-fixtures.js";
@@ -17,6 +18,7 @@ import { json, signup } from "../helpers/files-kb-fixtures.js";
 describe.sequential("livekit project routing", () => {
   let app: NestFastifyApplication;
   let resolver: LiveKitProjectResolver;
+  let factory: LiveKitRoomAdapterFactory;
   let encryption: EncryptionService;
   let sql: ReturnType<typeof postgres>;
   let orgId: string;
@@ -52,6 +54,7 @@ describe.sequential("livekit project routing", () => {
     await recreateTestDatabase();
     app = await createIntegrationApp();
     resolver = app.get(LiveKitProjectResolver);
+    factory = app.get(LiveKitRoomAdapterFactory);
     encryption = app.get(EncryptionService);
     sql = postgres(process.env.DATABASE_URL!, { max: 2, prepare: false });
 
@@ -131,5 +134,165 @@ describe.sequential("livekit project routing", () => {
     // would leak rather than a value that happens to be blank.
     expect(Object.keys(project)).toContain("apiSecret");
     expect(rendered).not.toContain("s3cret-value");
+  });
+
+  describe("two organizations on one server are two accounts", () => {
+    // The defect this replaces: the adapter cache was keyed on the project URL alone. Two
+    // organizations can legitimately hold different key/secret pairs for the SAME server -- a
+    // self-hosted deployment serving several tenants, or two keys on one project -- and
+    // whichever populated the cache first supplied its signing pair to the other.
+    const SHARED_URL = "wss://shared.livekit.cloud";
+
+    it("never hands one organization's adapter to another", async () => {
+      const [a] = await sql<{ id: string }[]>`
+        INSERT INTO organizations (id, name, slug)
+        VALUES (${`org_a${Date.now()}`}, 'Tenant A', ${`a${Date.now()}`}) RETURNING id
+      `;
+      const [b] = await sql<{ id: string }[]>`
+        INSERT INTO organizations (id, name, slug)
+        VALUES (${`org_b${Date.now()}`}, 'Tenant B', ${`b${Date.now()}`}) RETURNING id
+      `;
+      await storeProject(a!.id, SHARED_URL, "APIkeyAAA", "secret-aaa");
+      await storeProject(b!.id, SHARED_URL, "APIkeyBBB", "secret-bbb");
+
+      const projectA = await resolver.forOrganization(a!.id);
+      const projectB = await resolver.forOrganization(b!.id);
+
+      // Same server, different accounts. Everything that signs must differ.
+      expect(projectA.url).toBe(projectB.url);
+      expect(projectA.apiKey).toBe("APIkeyAAA");
+      expect(projectB.apiKey).toBe("APIkeyBBB");
+      expect(projectA.apiSecret).not.toBe(projectB.apiSecret);
+      expect(projectA.credentialId).not.toBe(projectB.credentialId);
+
+      // And the adapters -- which hold the signing pair, the RoomServiceClient and the
+      // AgentDispatchClient -- must not be the same object.
+      const adapterA = await factory.forOrganization(a!.id);
+      const adapterB = await factory.forOrganization(b!.id);
+      expect(adapterA).not.toBe(adapterB);
+
+      // The same organization asked twice still reuses one adapter, or the cache is pointless.
+      expect(await factory.forOrganization(a!.id)).toBe(adapterA);
+    });
+
+    it("does not alias a platform-backed project with an organization one on the same server", async () => {
+      // Same URL, different SOURCE. Identity is the account, not the address.
+      const [c] = await sql<{ id: string }[]>`
+        INSERT INTO organizations (id, name, slug)
+        VALUES (${`org_c${Date.now()}`}, 'Tenant C', ${`c${Date.now()}`}) RETURNING id
+      `;
+      await storeProject(c!.id, SHARED_URL, "APIkeyCCC", "secret-ccc");
+
+      const organization = await resolver.forOrganization(c!.id);
+      const platform = await resolver.forFrozenProject(c!.id, {
+        serverUrl: null, source: "platform", credentialId: null,
+      });
+      expect(organization.source).toBe("organization");
+      expect(platform.source).toBe("platform");
+      expect(organization.credentialId).toBeDefined();
+      expect(platform.credentialId).toBeUndefined();
+    });
+  });
+
+  describe("a session addresses the account it was provisioned against", () => {
+    it("still reaches P1 after the organization's default moves to P2", async () => {
+      // The freeze exists for exactly this. Resolving the CURRENT default would make a session
+      // whose frozen truth is perfectly intact unreachable.
+      const [org] = await sql<{ id: string }[]>`
+        INSERT INTO organizations (id, name, slug)
+        VALUES (${`org_p${Date.now()}`}, 'Mover', ${`p${Date.now()}`}) RETURNING id
+      `;
+      const p1 = await storeProject(org!.id, "wss://p1.livekit.cloud", "APIkeyP1", "secret-p1");
+
+      // The organization moves its default to a different served project.
+      await sql`UPDATE organization_credentials SET is_default = false WHERE id = ${p1}`;
+      await storeProject(org!.id, "wss://p2.livekit.cloud", "APIkeyP2", "secret-p2");
+      expect((await resolver.forOrganization(org!.id)).url).toBe("wss://p2.livekit.cloud");
+
+      // The existing session still resolves P1, through the credential it froze.
+      const frozen = await resolver.forFrozenProject(org!.id, {
+        serverUrl: "wss://p1.livekit.cloud", source: "organization", credentialId: p1,
+      });
+      expect(frozen.url).toBe("wss://p1.livekit.cloud");
+      expect(frozen.apiKey).toBe("APIkeyP1");
+      expect(frozen.credentialId).toBe(p1);
+    });
+
+    it("keeps its identity across a rotation and picks up the new secret", async () => {
+      const [org] = await sql<{ id: string }[]>`
+        INSERT INTO organizations (id, name, slug)
+        VALUES (${`org_r${Date.now()}`}, 'Rotator', ${`r${Date.now()}`}) RETURNING id
+      `;
+      const credentialId = await storeProject(org!.id, "wss://p1.livekit.cloud", "APIkeyR", "secret-before");
+      const before = await resolver.forFrozenProject(org!.id, {
+        serverUrl: "wss://p1.livekit.cloud", source: "organization", credentialId,
+      });
+      const adapterBefore = await factory.forOrganization(org!.id);
+
+      // Rotate the material behind the SAME credential identity, as the rotate path does.
+      const sealed = encryption.encrypt("secret-after", credentialAad(org!.id, credentialId));
+      await sql`
+        UPDATE organization_credentials
+           SET client_secret_ciphertext = ${sealed.ciphertext},
+               client_secret_iv = ${sealed.iv},
+               client_secret_tag = ${sealed.tag},
+               key_version = ${sealed.keyVersion},
+               secret_version = secret_version + 1
+         WHERE id = ${credentialId}
+      `;
+
+      const after = await resolver.forFrozenProject(org!.id, {
+        serverUrl: "wss://p1.livekit.cloud", source: "organization", credentialId,
+      });
+      // The session's frozen truth is untouched by a rotation: same credential, same project.
+      expect(after.credentialId).toBe(before.credentialId);
+      expect(after.url).toBe(before.url);
+      // But the material is current, and the cached client is a different generation -- so a
+      // rotation takes effect on the next admission rather than needing a worker restart.
+      expect(after.secretVersion).toBe(before.secretVersion + 1);
+      expect(await factory.forOrganization(org!.id)).not.toBe(adapterBefore);
+    });
+
+    it("fails explicitly when the frozen credential is revoked, and never falls back", async () => {
+      const [org] = await sql<{ id: string }[]>`
+        INSERT INTO organizations (id, name, slug)
+        VALUES (${`org_d${Date.now()}`}, 'Revoker', ${`d${Date.now()}`}) RETURNING id
+      `;
+      const credentialId = await storeProject(org!.id, "wss://p1.livekit.cloud");
+      await sql`UPDATE organization_credentials SET deleted_at = now() WHERE id = ${credentialId}`;
+
+      // Falling back to the platform project would sign with a key that has no authority over
+      // this room, and the symptom would be a participant that never arrives.
+      await expect(resolver.forFrozenProject(org!.id, {
+        serverUrl: "wss://p1.livekit.cloud", source: "organization", credentialId,
+      })).rejects.toMatchObject({ code: "LIVEKIT_PROJECT_CREDENTIAL_GONE" });
+    });
+
+    it("refuses another organization's credential id", async () => {
+      // The frozen reference is resolved org-scoped, so naming a foreign id finds nothing
+      // rather than resolving someone else's account.
+      const [owner] = await sql<{ id: string }[]>`
+        INSERT INTO organizations (id, name, slug)
+        VALUES (${`org_o${Date.now()}`}, 'Owner', ${`o${Date.now()}`}) RETURNING id
+      `;
+      const [stranger] = await sql<{ id: string }[]>`
+        INSERT INTO organizations (id, name, slug)
+        VALUES (${`org_s${Date.now()}`}, 'Stranger', ${`s${Date.now()}`}) RETURNING id
+      `;
+      const credentialId = await storeProject(owner!.id, "wss://p1.livekit.cloud");
+
+      await expect(resolver.forFrozenProject(stranger!.id, {
+        serverUrl: "wss://p1.livekit.cloud", source: "organization", credentialId,
+      })).rejects.toMatchObject({ code: "LIVEKIT_PROJECT_CREDENTIAL_GONE" });
+    });
+
+    it("refuses when the platform project itself has moved", async () => {
+      // No credential is involved: an operator editing LIVEKIT_URL moves the platform project
+      // with nothing in the database changing. A session frozen on the old one must fail
+      // rather than silently address the new server.
+      await expect(resolver.forFrozenProject(orgId, {
+        serverUrl: "wss://was-the-platform.livekit.cloud", source: "platform", credentialId: null,
+      })).rejects.toMatchObject({ code: "LIVEKIT_PROJECT_MOVED" });
+    });
   });
 });
