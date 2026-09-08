@@ -3,6 +3,7 @@ import { and, eq, inArray, isNull } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
 import { files } from "../../common/db/schema.js";
 import { EmbeddingProvider, normalizeVector } from "./embeddings/embedding-provider.js";
+import { EmbeddingCredentialService } from "./embeddings/embedding-credential.service.js";
 import { VectorIndex } from "./index/vector-index.js";
 import type { QueryKnowledgeBase } from "./knowledge-base.schemas.js";
 
@@ -63,6 +64,7 @@ export class KnowledgeBaseRetrievalService {
     private readonly database: Database,
     private readonly embeddings: EmbeddingProvider,
     private readonly index: VectorIndex,
+    private readonly credentials: EmbeddingCredentialService,
   ) {}
 
   async query(orgId: string, input: QueryKnowledgeBase): Promise<RetrievalResult> {
@@ -78,7 +80,12 @@ export class KnowledgeBaseRetrievalService {
       };
     }
 
-    const embedded = await this.embeddings.embed([input.query]);
+    // The query is embedded on the SAME account the organization's chunks were, so a
+    // customer is not billed for ingestion and Acalys for every search over it.
+    const embedded = await this.embeddings.embed(
+      [input.query],
+      await this.credentials.forProvider(this.embeddings, orgId),
+    );
     const found = await this.index.search({
       orgId,
       fileIds: searchable,

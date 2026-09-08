@@ -18,6 +18,44 @@ export type EmbeddingBatchResult = {
 };
 
 /**
+ * Whose account an embedding request bills.
+ *
+ * Deliberately a function rather than a record holding the key, for the same reason
+ * `RuntimeProviderSecrets` is: an object is one `console.log` or one spread into a diagnostic
+ * away from disclosing a customer's provider key, and nothing here should be sweepable by a
+ * generic serializer walking an ingestion job or a query.
+ *
+ * It is passed per CALL rather than held on the provider. The provider is a singleton built
+ * once from deployment configuration, so a key baked into it at boot is necessarily the
+ * deployment's own -- which is exactly the defect this shape removes.
+ */
+export type EmbeddingCredential = {
+  /** The secret to authenticate this request with. Never stored, never logged. */
+  secret(): string;
+};
+
+/** The deployment's own account, for organizations that have not brought one. */
+export function platformEmbeddingCredential(apiKey: string): EmbeddingCredential {
+  return { secret: () => apiKey };
+}
+
+/**
+ * For a provider that talks to nothing and therefore bills no one.
+ *
+ * Throws rather than returning `""`. A provider that needs no account must never read this,
+ * so a read is a bug -- and an empty string would travel quietly into an Authorization header
+ * and surface much later as a provider authentication failure nobody could trace back here.
+ */
+export function unbilledEmbeddingCredential(): EmbeddingCredential {
+  return {
+    secret(): string {
+      throw new EmbeddingError("embedding_credential_not_required",
+        "This embedding provider authenticates against nothing and has no account to read.", false);
+    },
+  };
+}
+
+/**
  * Failure classification, because the ingestion consumer's retry decision depends on it and
  * an HTTP status alone does not carry it: a 400 from a provider means this input will never
  * embed, while a 429 or a socket reset means this attempt failed and the next may not.
@@ -35,6 +73,14 @@ export class EmbeddingError extends Error {
 
 export abstract class EmbeddingProvider {
   abstract readonly provider: string;
+  /**
+   * The provider account an embedding request bills, or `null` when it bills nothing.
+   *
+   * A deployment can be configured with a provider that performs no network call at all. Such
+   * a provider has no account, so demanding an organization credential for it would refuse
+   * ingestion on a deployment that never needed a key in the first place.
+   */
+  abstract readonly billingProviderKey: string | null;
   abstract readonly model: string;
   abstract readonly dimensions: number;
   /** Largest number of inputs one `embed` call may carry. */
@@ -45,11 +91,20 @@ export abstract class EmbeddingProvider {
   }
 
   /**
-   * Embeds a batch. Implementations MUST return exactly one vector per input, in order --
-   * a provider that reorders or drops results would silently attach one chunk's vector to
-   * another chunk's text, so the base class verifies it below rather than trusting it.
+   * Embeds a batch, billing `credential`. Implementations MUST return exactly one vector per
+   * input, in order -- a provider that reorders or drops results would silently attach one
+   * chunk's vector to another chunk's text, so the base class verifies it below rather than
+   * trusting it.
+   *
+   * The MODEL is not part of the credential and never varies with it. Vectors are stored under
+   * a `modelKey`, and a query must search the space its chunks were written into, so making the
+   * model per-organization would orphan every vector already stored the moment an organization
+   * brought its own account. Changing who PAYS is safe; changing the space is not.
    */
-  abstract embed(inputs: readonly string[]): Promise<EmbeddingBatchResult>;
+  abstract embed(
+    inputs: readonly string[],
+    credential: EmbeddingCredential,
+  ): Promise<EmbeddingBatchResult>;
 
   /** Shared post-condition every implementation is checked against. */
   protected verify(inputs: readonly string[], vectors: readonly EmbeddingVector[]): void {
