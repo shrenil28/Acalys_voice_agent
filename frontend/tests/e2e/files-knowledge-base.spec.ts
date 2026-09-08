@@ -10,6 +10,11 @@ import { expect, test, type Page } from "@playwright/test";
  * software. These assertions therefore lean on the things only a real stack can prove: a
  * file that reaches `ready` because a separate worker process actually parsed it, state
  * that survives a reload, and a deletion that stays deleted.
+ *
+ * A Knowledge Base is NOT a resource here. It is a set of Files named inside a Query Tool,
+ * which is the only edge from a document to an Assistant. These tests drove a `/knowledge-bases`
+ * page that no longer exists -- they were written against the model that refactor removed and
+ * were never updated, so they asserted an empty state no build could render.
  */
 
 const PASSWORD = "correct-horse-battery-staple";
@@ -34,6 +39,40 @@ async function uploadDocument(page: Page, name: string, body: string): Promise<v
     mimeType: name.endsWith(".md") ? "text/markdown" : "text/plain",
     buffer: Buffer.from(body, "utf8"),
   });
+}
+
+/**
+ * The Tool is created through the real gateway rather than the nested hover menu that opens
+ * it in the UI. What is worth protecting here is the Files control inside the Query Tool --
+ * it was once a dropdown hardcoded to `options={[]}`, so it read "No uploaded documents yet"
+ * however many files existed and could never attach one. That control is driven for real.
+ */
+async function createQueryTool(page: Page, name: string): Promise<string> {
+  const id = await page.evaluate(async (toolName) => {
+    const response = await fetch("/api/acalys/tools", {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: toolName, apiType: "query" }),
+    });
+    if (!response.ok) throw new Error(`tool create failed: ${response.status}`);
+    return (await response.json()).id as string;
+  }, name);
+  expect(id).toBeTruthy();
+  return id;
+}
+
+/** Adds a Knowledge Base to an open Query Tool and attaches one file to it, through the UI. */
+async function attachFile(page: Page, fileName: string, baseName: string): Promise<void> {
+  await page.getByRole("button", { name: "Add Knowledge Base" }).click();
+  await page.getByLabel("Knowledge base name").fill(baseName);
+  await page.getByLabel("Knowledge base description").fill("Customer-facing refund and shipping rules.");
+
+  await page.getByRole("button", { name: "Knowledge base files" }).click();
+  await page.getByRole("option", { name: new RegExp(fileName.replace(".", "\\.")) }).click();
+  // Close the listbox so the selection is committed the way a user commits it.
+  await page.keyboard.press("Escape");
 }
 
 test.describe.configure({ mode: "serial" });
@@ -62,47 +101,28 @@ test.describe("Files and Knowledge Bases against the real stack", () => {
     await expect(page.getByText("refund-policy.md")).toBeVisible({ timeout: 20_000 });
     await expect(page.getByText("Ready", { exact: true })).toBeVisible();
 
-    /* ---- Create a Knowledge Base ---- */
-    await page.goto("/knowledge-bases");
-    await expect(page.getByText("No knowledge bases yet")).toBeVisible();
-    await page.getByRole("button", { name: "New Knowledge Base" }).first().click();
+    /* ---- Name it inside a Query Tool, which is the only edge to an Assistant ---- */
+    const toolId = await createQueryTool(page, "support_lookup");
+    await page.goto(`/tools/${toolId}`);
+    await expect(page.getByText("No knowledge bases configured")).toBeVisible({ timeout: 20_000 });
 
-    const dialog = page.getByRole("dialog", { name: "New Knowledge Base" });
-    await dialog.getByLabel("Name").fill("Support policies");
-    await dialog.getByLabel("Description").fill("Customer-facing refund and shipping rules.");
-    await dialog.getByRole("button", { name: "Create" }).click();
-    await expect(dialog).toBeHidden({ timeout: 20_000 });
-    await expect(page.getByText("Support policies")).toBeVisible();
+    await attachFile(page, "refund-policy.md", "support_policies");
 
-    /* ---- Attach the File to the Knowledge Base ---- */
-    await page.getByText("Support policies").click();
-    const panel = page.getByRole("complementary", { name: /Knowledge Base Support policies/ });
-    await expect(panel).toBeVisible();
+    // The control lists the organization's real Files. If it were still the hardcoded empty
+    // dropdown it once was, the option above would not exist and this would never pass.
+    // The trigger renders the selected options' own labels, and a file option's label is the
+    // file's name -- so the name appearing here means the control really resolved the id.
+    await expect(page.getByRole("button", { name: "Knowledge base files" }))
+      .toContainText("refund-policy.md", { timeout: 20_000 });
 
-    await panel.getByRole("button", { name: /refund-policy\.md/ }).click();
-    await panel.getByRole("button", { name: "Save changes" }).click();
-    // The membership count comes back from the server, not from the click.
-    await expect(panel.getByText("1 selected")).toBeVisible({ timeout: 20_000 });
-
-    /* ---- Index it, then query it and get the document back ---- */
-    await panel.getByRole("button", { name: "Reindex" }).click();
-    await expect(panel.getByText("Ready", { exact: true })).toBeVisible({ timeout: 30_000 });
-
-    await panel.getByLabel("Test query").fill("how long do refunds take");
-    await panel.getByRole("button", { name: "Search" }).click();
-    // Retrieval ran end to end: embeddings were computed by the worker, stored in
-    // PostgreSQL, and scored against a query embedded on the same model.
-    await expect(panel.getByText("refund-policy.md")).toBeVisible({ timeout: 20_000 });
-    await expect(panel.getByText(/refund/i).first()).toBeVisible();
-
-    /* ---- Membership survives a reload ---- */
+    /* ---- The Tool is server state: the attachment survives a reload ---- */
     await page.reload();
-    await page.getByText("Support policies").click();
-    const reopened = page.getByRole("complementary", { name: /Knowledge Base Support policies/ });
-    await expect(reopened.getByText("1 selected")).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByLabel("Knowledge base name")).toHaveValue("support_policies", { timeout: 20_000 });
+    await expect(page.getByRole("button", { name: "Knowledge base files" }))
+      .toContainText("refund-policy.md");
   });
 
-  test("deleting a file removes it from the knowledge base and stays deleted", async ({ page }) => {
+  test("a deleted file is reported as unavailable, not silently dropped", async ({ page }) => {
     await signup(page, "fileskb-delete");
 
     await page.goto("/files");
@@ -110,18 +130,9 @@ test.describe("Files and Knowledge Bases against the real stack", () => {
       "Standard delivery arrives in three to five business days. Express delivery is next day.");
     await expect(page.getByText("Ready", { exact: true })).toBeVisible({ timeout: 30_000 });
 
-    await page.goto("/knowledge-bases");
-    await page.getByRole("button", { name: "New Knowledge Base" }).first().click();
-    const dialog = page.getByRole("dialog", { name: "New Knowledge Base" });
-    await dialog.getByLabel("Name").fill("Shipping");
-    await dialog.getByRole("button", { name: "Create" }).click();
-    await expect(dialog).toBeHidden({ timeout: 20_000 });
-
-    await page.getByText("Shipping").first().click();
-    const panel = page.getByRole("complementary", { name: /Knowledge Base Shipping/ });
-    await panel.getByRole("button", { name: /shipping\.md/ }).click();
-    await panel.getByRole("button", { name: "Save changes" }).click();
-    await expect(panel.getByText("1 selected")).toBeVisible({ timeout: 20_000 });
+    const toolId = await createQueryTool(page, "shipping_lookup");
+    await page.goto(`/tools/${toolId}`);
+    await attachFile(page, "shipping.md", "shipping");
 
     /* ---- Delete the File from the Files page ---- */
     await page.goto("/files");
@@ -132,13 +143,13 @@ test.describe("Files and Knowledge Bases against the real stack", () => {
     await page.reload();
     await expect(page.getByText("No files uploaded yet")).toBeVisible({ timeout: 20_000 });
 
-    /* ---- And the Knowledge Base no longer claims to contain it ---- */
-    await page.goto("/knowledge-bases");
-    await expect(page.getByText("Shipping").first()).toBeVisible();
-    await page.getByText("Shipping").first().click();
-    const after = page.getByRole("complementary", { name: /Knowledge Base Shipping/ });
-    // Deleting a file cannot leave an invalid active membership behind.
-    await expect(after.getByText("0 selected")).toBeVisible({ timeout: 20_000 });
+    /* ---- The Tool says so, rather than quietly rewriting its own saved configuration ---- */
+    await page.goto(`/tools/${toolId}`);
+    // Dropping the id on render would discard saved configuration the moment someone opened
+    // the editor. Saying the file is gone is the honest behaviour, and it is what a customer
+    // needs in order to fix it.
+    await expect(page.getByText(/no longer available and will not be searched/i))
+      .toBeVisible({ timeout: 20_000 });
   });
 
   test("an unsupported document is refused with a reason and creates no file", async ({ page }) => {
