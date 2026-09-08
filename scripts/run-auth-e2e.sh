@@ -4,6 +4,7 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BACKEND_PID_FILE="${ACALYS_E2E_BACKEND_PID_FILE:-/tmp/acalys-e2e-backend.pid}"
 BACKEND_LOG="${ACALYS_E2E_BACKEND_LOG:-/tmp/acalys-e2e-backend.log}"
+FILES_WORKER_LOG="${ACALYS_E2E_FILES_WORKER_LOG:-/tmp/acalys-e2e-files-worker.log}"
 FRONTEND_LOG="${ACALYS_E2E_FRONTEND_LOG:-/tmp/acalys-e2e-frontend.log}"
 TLS_LOG="${ACALYS_E2E_TLS_LOG:-/tmp/acalys-e2e-tls.log}"
 TLS_KEY="${ACALYS_E2E_TLS_KEY:-/tmp/acalys-e2e.key}"
@@ -44,6 +45,12 @@ export SESSION_COOKIE_NAME="${SESSION_COOKIE_NAME:-__Host-acalys_session}"
 export SESSION_TTL_SECONDS="${SESSION_TTL_SECONDS:-3600}"
 export SESSION_IDLE_TTL_SECONDS="${SESSION_IDLE_TTL_SECONDS:-900}"
 export SESSION_TOUCH_INTERVAL_SECONDS="${SESSION_TOUCH_INTERVAL_SECONDS:-60}"
+# Uploaded content goes to a disposable filesystem root rather than the repository or a
+# real bucket. The Files domain never learns which storage backend it got.
+export FILE_STORAGE_PROVIDER="${FILE_STORAGE_PROVIDER:-filesystem}"
+export FILE_STORAGE_FILESYSTEM_ROOT="${FILE_STORAGE_FILESYSTEM_ROOT:-/tmp/acalys-e2e-object-store}"
+export EMBEDDING_PROVIDER="${EMBEDDING_PROVIDER:-deterministic}"
+export FILE_INGESTION_POLL_INTERVAL_MS="${FILE_INGESTION_POLL_INTERVAL_MS:-500}"
 export PLAYWRIGHT_BASE_URL="$FRONTEND_URL"
 export ACALYS_E2E_BACKEND_URL="$BACKEND_URL"
 export ACALYS_E2E_BACKEND_DIR="$ROOT/backend"
@@ -56,9 +63,11 @@ export ACALYS_TRUSTED_CLIENT_IP_SOURCE_HEADER=x-forwarded-for
 export ACALYS_SESSION_COOKIE_NAME="$SESSION_COOKIE_NAME"
 
 : >"$BACKEND_LOG"
+: >"$FILES_WORKER_LOG"
 : >"$FRONTEND_LOG"
 : >"$TLS_LOG"
 backend_pid=""
+files_worker_pid=""
 frontend_pid=""
 tls_pid=""
 
@@ -97,10 +106,12 @@ cleanup() {
   if [[ -f "$BACKEND_PID_FILE" ]]; then backend_pid="$(cat "$BACKEND_PID_FILE" 2>/dev/null || true)"; fi
   terminate_pid "$tls_pid" "TLS ingress" || status=1
   terminate_pid "$frontend_pid" "Next frontend" || status=1
+  terminate_pid "$files_worker_pid" "Files ingestion worker" || status=1
   terminate_pid "$backend_pid" "Nest backend" || status=1
   rm -f "$TLS_KEY" "$TLS_CERT"
   if [[ $status -ne 0 ]]; then
     echo "--- backend log ---" >&2; cat "$BACKEND_LOG" >&2 || true
+    echo "--- files worker log ---" >&2; cat "$FILES_WORKER_LOG" >&2 || true
     echo "--- frontend log ---" >&2; cat "$FRONTEND_LOG" >&2 || true
     echo "--- TLS ingress log ---" >&2; cat "$TLS_LOG" >&2 || true
   fi
@@ -131,6 +142,17 @@ openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
 backend_pid=$!
 printf '%s' "$backend_pid" >"$BACKEND_PID_FILE"
 
+# The File ingestion worker is a SEPARATE process in production, deliberately: it parses
+# untrusted customer documents, and a document that defeats the parser's limits must be able
+# to take down a worker whose lease returns its job to the queue rather than the API. Running
+# it here is what lets the browser suite observe a File actually reach `ready` instead of
+# asserting against a state nothing would ever advance.
+(
+  cd "$ROOT/backend"
+  exec node dist/bin/files-worker.js
+) >>"$FILES_WORKER_LOG" 2>&1 &
+files_worker_pid=$!
+
 (
   cd "$ROOT/frontend"
   exec ./node_modules/.bin/next start -H 127.0.0.1 -p "$NEXT_PORT"
@@ -151,5 +173,10 @@ fi
 
 (
   cd "$ROOT/frontend"
-  npm run test:e2e
+  # ACALYS_E2E_SPEC narrows the run to one suite. Unset, the whole mandatory suite runs.
+  if [[ -n "${ACALYS_E2E_SPEC:-}" ]]; then
+    npm run test:e2e -- "$ACALYS_E2E_SPEC"
+  else
+    npm run test:e2e
+  fi
 )

@@ -1,4 +1,7 @@
-# Dependencies and build output
+# Dependencies and build output.
+# Both forms: the trailing-slash pattern matches a directory but NOT a symlink of the same
+# name, and a worktree that links its dependencies from another checkout has exactly that.
+node_modules
 node_modules/
 .next/
 dist/
@@ -30,3 +33,10 @@ Thumbs.db
 *.zip
 .tmp/
 tmp/
+
+# Files/KB slice scratch runners (worktree-local)
+backend/.fk-*.mts
+
+# Local object storage for uploaded File content. Never belongs in the repository:
+# these are customer documents, not source.
+backend/.acalys-object-store/

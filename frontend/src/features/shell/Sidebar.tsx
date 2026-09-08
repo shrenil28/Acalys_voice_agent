@@ -5,16 +5,7 @@ import Link from "next/link";
 import Image from "next/image";
 import { usePathname } from "next/navigation";
 import { OrgMenu } from "./OrgMenu";
-import {
-  AudioWaveform,
-  Bell,
-  DollarSign,
-  FlaskConical,
-  Folder,
-  Gauge,
-  Play,
-  TriangleAlert,
-} from "lucide-react";
+import { AudioWaveform, Bell, DollarSign, FlaskConical, Folder, Gauge, Play, TriangleAlert } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
   ComposerIcon,

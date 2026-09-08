@@ -88,9 +88,26 @@ jobs:
           --health-interval 2s
           --health-timeout 3s
           --health-retries 30
+      # A SECOND database, because the extension is the thing under test. The main service is
+      # stock postgres and must stay that way -- the exact-index path has to keep being
+      # exercised against a database without pgvector, which is what most deployments are.
+      pgvector:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_DB: acalys_pgvec_test
+          POSTGRES_USER: acalys
+          POSTGRES_PASSWORD: acalys
+        ports:
+          - 5544:5432
+        options: >-
+          --health-cmd "pg_isready -U acalys -d acalys_pgvec_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
     env:
       TEST_DATABASE_URL: postgres://acalys:acalys@127.0.0.1:5432/acalys_test
       REDIS_URL: redis://127.0.0.1:6379
+      PGVECTOR_TEST_DATABASE_URL: postgres://acalys:acalys@127.0.0.1:5544/acalys_pgvec_test
     defaults:
       run:
         working-directory: backend
@@ -160,6 +177,11 @@ jobs:
       SESSION_TOUCH_INTERVAL_SECONDS: 60
       SESSION_COOKIE_NAME: __Host-acalys_session
       LOG_LEVEL: info
+      # There is no malware scanner on a CI runner. Production refuses to accept uploads
+      # without one unless the risk is acknowledged explicitly, and that refusal is correct --
+      # so it is acknowledged here rather than weakened in the guard. No real upload is served
+      # from this environment.
+      FILE_MALWARE_SCAN_ACKNOWLEDGE_DISABLED: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -251,6 +273,11 @@ jobs:
       SESSION_TOUCH_INTERVAL_SECONDS: 60
       SESSION_COOKIE_NAME: __Host-acalys_session
       LOG_LEVEL: info
+      # There is no malware scanner on a CI runner. Production refuses to accept uploads
+      # without one unless the risk is acknowledged explicitly, and that refusal is correct --
+      # so it is acknowledged here rather than weakened in the guard. No real upload is served
+      # from this environment.
+      FILE_MALWARE_SCAN_ACKNOWLEDGE_DISABLED: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

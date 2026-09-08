@@ -31,7 +31,8 @@ export type EventDomain =
   | "credentials"
   | "calls"
   | "squads"
-  | "phone_numbers";
+  | "phone_numbers"
+  | "files";
 
 export type EventVisibility = "customer" | "internal";
 
@@ -441,6 +442,84 @@ export const PLATFORM_EVENTS = [
     visibility: "customer",
     webhookDeliverable: true,
   },
+
+  // --- Files -------------------------------------------------------------------------
+  /**
+   * `file.created` is internal on purpose. It means "an upload was initiated", which is a
+   * claim about a client's intention, not about anything durable: the upload may be
+   * abandoned and reaped without a byte ever landing. `file.uploaded` is the first fact a
+   * customer integration can act on, because by then the content is stored and verified.
+   */
+  {
+    type: "file.created",
+    domain: "files",
+    aggregateType: "file",
+    label: "File upload initiated",
+    description: "A File record was created and an upload was initiated. Internal: the upload may never complete.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
+    type: "file.uploaded",
+    domain: "files",
+    aggregateType: "file",
+    label: "File uploaded",
+    description: "File content was stored and verified against its declared size and checksum.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+  {
+    type: "file.processing.started",
+    domain: "files",
+    aggregateType: "file",
+    label: "File processing started",
+    description: "Ingestion began parsing and chunking a File. Internal worker mechanics.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
+    type: "file.ready",
+    domain: "files",
+    aggregateType: "file",
+    label: "File ready",
+    description: "A File was parsed and chunked and can be added to a Knowledge Base.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+  {
+    type: "file.failed",
+    domain: "files",
+    aggregateType: "file",
+    label: "File failed",
+    description: "Ingestion failed. Carries the classified error code only, never document content.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+  {
+    type: "file.deleted",
+    domain: "files",
+    aggregateType: "file",
+    label: "File deleted",
+    description: "A File was deleted, removing it from every Knowledge Base that contained it.",
+    routingScope: "organization",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+
+  /**
+   * There are deliberately no `knowledge_base.*` events.
+   *
+   * A Knowledge Base is a named set of file ids inside a Query Tool's configuration, not a
+   * resource with its own lifecycle. Changing one IS a Tool change, which `tool.updated`
+   * already reports; adding a parallel event for the same state change would leave
+   * subscribers double-counting it or guessing which of the two is authoritative. The
+   * durable things -- the Files themselves -- have their own events above.
+   */
 
   // --- Calls: public lifecycle -------------------------------------------------------
   {

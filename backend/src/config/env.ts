@@ -69,6 +69,81 @@ const EnvSchema = z.object({
   DEEPGRAM_API_KEY: z.string().default(""),
   OPENAI_API_KEY: z.string().default(""),
   ACALYS_MANAGED_VOICE_MODEL: z.string().trim().min(1).max(160).default("aura-2-orion-en"),
+  /* --- Files + Knowledge Bases ---------------------------------------------------- */
+  /**
+   * Where uploaded File content lives. "filesystem" is a real, supported deployment for a
+   * single node with durable storage; "s3" covers AWS S3, R2, MinIO and other compatible
+   * gateways. The Files domain never learns which one it got.
+   */
+  FILE_STORAGE_PROVIDER: z.enum(["filesystem", "s3"]).default("filesystem"),
+  FILE_STORAGE_FILESYSTEM_ROOT: z.string().trim().default(".acalys-object-store"),
+  FILE_STORAGE_S3_ENDPOINT: z.string().trim().default(""),
+  FILE_STORAGE_S3_REGION: z.string().trim().default("us-east-1"),
+  FILE_STORAGE_S3_BUCKET: z.string().trim().default(""),
+  FILE_STORAGE_S3_ACCESS_KEY_ID: z.string().default(""),
+  FILE_STORAGE_S3_SECRET_ACCESS_KEY: z.string().default(""),
+  FILE_STORAGE_S3_FORCE_PATH_STYLE: z.enum(["true", "false"]).default("true").transform((v) => v === "true"),
+  FILE_STORAGE_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(20_000),
+  /**
+   * Upload ceiling. Cannot exceed the 100 MiB `files_size_chk` database constraint, which
+   * is the real backstop -- this is the policy limit the API enforces before reading a body.
+   */
+  FILE_MAX_UPLOAD_BYTES: z.coerce.number().int().min(1_024).max(104_857_600).default(26_214_400),
+  /** How long an initiated upload may stay unfinalized before the reaper reclaims it. */
+  FILE_UPLOAD_WINDOW_SECONDS: z.coerce.number().int().min(60).max(86_400).default(3_600),
+  FILE_INGESTION_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  FILE_INGESTION_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60_000).default(2_000),
+  FILE_INGESTION_LEASE_MS: z.coerce.number().int().min(5_000).max(300_000).default(60_000),
+  FILE_INGESTION_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),
+  /** Parser output ceiling. Bounds memory and stops a decompression bomb becoming chunks. */
+  FILE_MAX_EXTRACTED_CHARACTERS: z.coerce.number().int().min(1_000).max(20_000_000).default(4_000_000),
+  FILE_MAX_PDF_PAGES: z.coerce.number().int().min(1).max(10_000).default(2_000),
+  FILE_MAX_CHUNKS_PER_FILE: z.coerce.number().int().min(1).max(100_000).default(20_000),
+  /**
+   * Website crawling limits.
+   *
+   * Bounded because the destination is chosen by an untrusted party: without a byte ceiling a
+   * single page could exhaust the worker's memory, and without a wall-clock deadline a server
+   * that dribbles bytes could hold an ingestion attempt open indefinitely.
+   */
+  WEBSITE_MAX_PAGE_BYTES: z.coerce.number().int().min(1_024).max(52_428_800).default(5_242_880),
+  WEBSITE_FETCH_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(20_000),
+  WEBSITE_MAX_REDIRECTS: z.coerce.number().int().min(0).max(10).default(5),
+  /**
+   * Embedding provider. "deterministic" is a real, self-contained hashing embedder used by
+   * development and the test suite; it is NOT a stub -- retrieval genuinely works against
+   * it -- but it has no semantic understanding, so production uses a model provider.
+   */
+  EMBEDDING_PROVIDER: z.enum(["deterministic", "openai"]).default("deterministic"),
+  EMBEDDING_MODEL: z.string().trim().min(1).max(96).default("acalys-hash-v1"),
+  EMBEDDING_DIMENSIONS: z.coerce.number().int().min(8).max(8_192).default(256),
+  EMBEDDING_API_BASE_URL: z.string().trim().default("https://api.openai.com/v1"),
+  EMBEDDING_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(30_000),
+  EMBEDDING_MAX_BATCH: z.coerce.number().int().min(1).max(512).default(64),
+  EMBEDDING_MAX_RESPONSE_BYTES: z.coerce.number().int().min(65_536).max(134_217_728).default(33_554_432),
+  /**
+   * Which vector-search backend to use. "auto" asks the database whether `pgvector` is
+   * available and takes it if so -- the correct default, because the answer is a property
+   * of the deployment rather than a preference. "pgvector" makes it mandatory and fails
+   * boot if absent; "exact" forces the bounded scan.
+   */
+  VECTOR_INDEX: z.enum(["auto", "pgvector", "exact"]).default("auto"),
+  /**
+   * Malware scanning for uploaded content. "disabled" is a deliberate, visible choice --
+   * production refuses to boot with it unless FILE_MALWARE_SCAN_ACKNOWLEDGE_DISABLED is
+   * also set, so an unscanned deployment is never an accident.
+   */
+  FILE_MALWARE_SCAN_PROVIDER: z.enum(["disabled", "clamav"]).default("disabled"),
+  FILE_MALWARE_SCAN_ACKNOWLEDGE_DISABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  FILE_MALWARE_SCAN_HOST: z.string().trim().default("127.0.0.1"),
+  FILE_MALWARE_SCAN_PORT: z.coerce.number().int().min(1).max(65535).default(3310),
+  FILE_MALWARE_SCAN_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(300_000).default(30_000),
+  /** Must not exceed clamd's own StreamMaxLength, or it abandons the stream mid-scan. */
+  FILE_MALWARE_SCAN_MAX_BYTES: z.coerce.number().int().min(1_024).max(104_857_600).default(26_214_400),
+  /** Direct-to-storage uploads, where the backend can express a signed URL. */
+  FILE_PRESIGNED_UPLOAD_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  FILE_PRESIGNED_UPLOAD_TTL_SECONDS: z.coerce.number().int().min(60).max(900).default(300),
+  KNOWLEDGE_BASE_MAX_FILES: z.coerce.number().int().min(1).max(1_000).default(200),
   OUTBOX_PUBLISHER_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(8).default(0),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
@@ -125,6 +200,46 @@ const EnvSchema = z.object({
         message: "Runtime execution heartbeat must be less than half of the execution lease.",
       });
     }
+  }
+  if (value.FILE_STORAGE_PROVIDER === "s3") {
+    let endpoint: URL | undefined;
+    try {
+      endpoint = new URL(value.FILE_STORAGE_S3_ENDPOINT);
+    } catch {
+      ctx.addIssue({ code: "custom", path: ["FILE_STORAGE_S3_ENDPOINT"], message: "FILE_STORAGE_S3_ENDPOINT must be an absolute URL when the S3 storage provider is selected." });
+    }
+    if (endpoint && !["https:", "http:"].includes(endpoint.protocol)) {
+      ctx.addIssue({ code: "custom", path: ["FILE_STORAGE_S3_ENDPOINT"], message: "FILE_STORAGE_S3_ENDPOINT must be an http(s) endpoint." });
+    }
+    if (endpoint && value.NODE_ENV === "production" && endpoint.protocol !== "https:") {
+      ctx.addIssue({ code: "custom", path: ["FILE_STORAGE_S3_ENDPOINT"], message: "Production object storage must use HTTPS." });
+    }
+    if (!/^[a-z0-9][a-z0-9.-]{1,62}$/.test(value.FILE_STORAGE_S3_BUCKET)) {
+      ctx.addIssue({ code: "custom", path: ["FILE_STORAGE_S3_BUCKET"], message: "FILE_STORAGE_S3_BUCKET must be a valid bucket name when the S3 storage provider is selected." });
+    }
+    if (value.FILE_STORAGE_S3_ACCESS_KEY_ID.length < 3 || value.FILE_STORAGE_S3_SECRET_ACCESS_KEY.length < 8) {
+      ctx.addIssue({ code: "custom", path: ["FILE_STORAGE_S3_ACCESS_KEY_ID"], message: "S3 storage credentials are required when the S3 storage provider is selected." });
+    }
+  }
+  if (value.EMBEDDING_PROVIDER === "openai") {
+    if (!value.OPENAI_API_KEY) {
+      ctx.addIssue({ code: "custom", path: ["OPENAI_API_KEY"], message: "OPENAI_API_KEY is required when the OpenAI embedding provider is selected." });
+    }
+    // Outbound embedding traffic follows the same public-HTTPS rule as every other Acalys
+    // egress; an operator-supplied base URL is not an exemption from it.
+    if (!/^https:\/\//.test(value.EMBEDDING_API_BASE_URL)) {
+      ctx.addIssue({ code: "custom", path: ["EMBEDDING_API_BASE_URL"], message: "EMBEDDING_API_BASE_URL must be an https URL." });
+    }
+  }
+  if (value.FILE_MALWARE_SCAN_PROVIDER === "disabled"
+      && value.NODE_ENV === "production"
+      && !value.FILE_MALWARE_SCAN_ACKNOWLEDGE_DISABLED) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["FILE_MALWARE_SCAN_PROVIDER"],
+      message: "Production refuses to accept uploads without malware scanning. Configure a scanner, "
+        + "or set FILE_MALWARE_SCAN_ACKNOWLEDGE_DISABLED=true to accept the risk explicitly.",
+    });
   }
   if (value.NODE_ENV !== "production") return;
   if (!value.SESSION_COOKIE_NAME.startsWith("__Host-")) {

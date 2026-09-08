@@ -56,6 +56,68 @@ export function isForbiddenLiteralHost(hostname: string): boolean {
   return false;
 }
 
+/**
+ * Which schemes a destination may use.
+ *
+ * A PARAMETER rather than an environment read, so this module stays a pure security primitive
+ * that can be reasoned about and tested without a deployment. The caller decides the policy and
+ * therefore has to state it at the call site, which is where a reader looks to find out whether
+ * plaintext is possible.
+ */
+export type OutboundSchemePolicy = "https-only" | "https-or-http";
+
+function isPublicUrlWithPolicy(value: string, policy: OutboundSchemePolicy): boolean {
+  try {
+    const url = new URL(value);
+    const schemeAllowed = url.protocol === "https:"
+      || (policy === "https-or-http" && url.protocol === "http:");
+    return schemeAllowed
+      && url.username === ""
+      && url.password === ""
+      && url.hash === ""
+      && url.hostname.length > 0
+      && (url.port === "" || Number(url.port) > 0)
+      && !isForbiddenLiteralHost(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The store-time check for a destination that may be plaintext.
+ *
+ * Used only by the website crawler, whose policy is HTTPS-only in production and `http`
+ * elsewhere so a deterministic local fixture server can be plain HTTP without loosening
+ * anything real. Every other outbound path uses `isPublicHttpsUrl` and cannot reach plaintext
+ * at all.
+ */
+export function isPublicWebUrl(value: string, policy: OutboundSchemePolicy): boolean {
+  return isPublicUrlWithPolicy(value, policy);
+}
+
+/**
+ * The connect-time layer for a destination that may be plaintext.
+ *
+ * Identical to `resolvePublicHttpsAddresses` in every respect except the permitted scheme: DNS
+ * is re-resolved, every returned address must be a public destination, and the caller pins the
+ * connection to what came back. Relaxing the scheme does not relax any of that.
+ */
+export async function resolvePublicWebAddresses(
+  value: string,
+  policy: OutboundSchemePolicy,
+): Promise<ResolvedPublicHttpsUrl> {
+  if (!isPublicWebUrl(value, policy)) throw new Error("URL failed the store-time public-destination check.");
+  const hostname = new URL(value).hostname.replace(/^\[|\]$/g, "");
+  const records = await dns.promises.lookup(hostname, { all: true, verbatim: true });
+  if (records.length === 0) throw new Error("DNS resolution returned no addresses.");
+  for (const record of records) {
+    if (isForbiddenLiteralHost(record.address)) {
+      throw new Error(`Resolved address ${record.address} is not a public destination.`);
+    }
+  }
+  return { hostname, records: records.map((record) => ({ address: record.address, family: record.family as 4 | 6 })) };
+}
+
 export function isPublicHttpsUrl(value: string): boolean {
   try {
     const url = new URL(value);

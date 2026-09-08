@@ -74,4 +74,14 @@ export default [
       "no-control-regex": "off",
     },
   },
+  {
+    // Same reason, for parsed document text: this normalizer exists precisely to strip the
+    // C0/DEL bytes a customer-supplied document may carry, before they can reach a text
+    // column or a log line. The pattern is built from escapes rather than literals, so the
+    // source file stays free of the bytes it removes; the rule cannot tell the difference.
+    files: ["src/modules/files/ingestion/parsers/document-parser.ts"],
+    rules: {
+      "no-control-regex": "off",
+    },
+  },
 ];
