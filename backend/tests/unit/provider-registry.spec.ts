@@ -92,6 +92,17 @@ describe("verification probes", () => {
     }
   });
 
+  it("makes every provider declare what a 403 from its probe actually proves", () => {
+    // Required rather than defaulted, so adding a provider forces the decision to be made and
+    // cited. All ten are currently inconclusive, and that is a finding rather than a default:
+    // no enabled provider documents 403 as meaning the credential itself is invalid, and two
+    // document the opposite.
+    for (const entry of credentialBearingProviders()) {
+      if (!entry.credential.supported) continue;
+      expect(entry.credential.probe.forbidden, entry.providerKey).toBe("inconclusive");
+    }
+  });
+
   it("uses only read-only methods", () => {
     // Verification must never create, charge or mutate anything in a customer's provider
     // account. A probe that started a transcription to prove a key works would be billing the

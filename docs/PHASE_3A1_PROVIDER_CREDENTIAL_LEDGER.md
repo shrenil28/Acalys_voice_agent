@@ -199,13 +199,50 @@ rather than collapsed:
 
 ```text
 2xx                        -> stored, verification_status = 'verified'
-401 / 403                  -> REJECTED 422, nothing stored
+401                        -> REJECTED 422, nothing stored
+403                        -> PROVIDER-SPECIFIC (see below); inconclusive for all ten today
 timeout / DNS / 5xx / 429  -> stored, verification_status = 'unverified' + failure code
 any other status           -> stored, 'unverified' + failure code (our probe is wrong, not their key)
 ```
 
 Only an **authoritative negative** — the provider positively stating these credentials are bad —
 refuses the write. Everything else is an absence of evidence and is recorded as such.
+
+**403 is not an authoritative negative, and treating it as one was a defect** (corrected in
+review before acceptance). A provider commonly returns 403 for a *valid* key that lacks
+permission for the particular read-only endpoint being probed, which is an ordinary
+configuration — a key entitled to run inference but not to list account resources. Condemning
+it would have the customer re-issue a credential that was never broken.
+
+Each provider therefore declares `probe.forbidden` explicitly, with no default, so adding a
+provider forces the decision to be made and cited:
+
+| Declaration | Meaning |
+|---|---|
+| `authoritative` | this provider documents 403 as the credential itself being invalid |
+| `inconclusive` | 403 can mean a valid key lacking permission here — store `unverified` |
+
+All ten enabled providers are `inconclusive`, and that is a finding rather than a default.
+Two document the opposite of the original rule outright:
+
+- **Anthropic** — 401 is `authentication_error` (key malformed, revoked or expired); 403 is
+  `permission_error`, *"Your API key does not have permission to use the specified resource"*.
+  That is a statement about workspace scoping on `/v1/models`, not about the key.
+- **Deepgram** — 401 is *"Invalid credentials"*; 403 is valid credentials with inadequate
+  access rights, documented explicitly for *"when a project isn't found"* — which is precisely
+  the `/v1/projects` endpoint this build probes.
+- **OpenAI** uses 403 for conditions unrelated to key validity, including unsupported region.
+- **Gemini's** troubleshooting guide lumps 403 with 400 without separating an invalid key from
+  a permission failure. Ambiguous documentation is not authority to call a key bad.
+
+### What `verified` does and does not claim
+
+`verified` means the provider accepted the key **on a read-only probe**. That proves
+**authentication, not entitlement**: a verified OpenAI key is not thereby entitled to every
+model or voice the account may later be asked for. The API description says so explicitly, and
+capability/permission failures at execution time are Round 3's problem — they are not knowable
+from here, and presenting verification as "provider fully ready" would be a claim this probe
+cannot support.
 
 On **rotation** the same policy applies with one difference that matters: an authoritative
 negative must not replace a working secret. The rotation is rejected and the existing ciphertext
@@ -290,13 +327,25 @@ Stated so that absence is not later read as oversight:
 
 Executed locally on Node 24 / PostgreSQL 18.6 on 8 September 2026.
 
+Two measured baselines, because a review correction landed after the first commit.
+
+**At `5744c3c`** (the tree as first committed and pushed), re-measured rather than recalled:
+
 ```text
 backend lint            clean
 backend typecheck       clean
 backend build           clean
-unit + contract         1033/1033   (96 files; 4 new files, 53 new assertions)
-integration             823/823     (67 files; 1 new file, 46 assertions)
+unit                     930/930    (84 files)
+contract                 103/103    (12 files)
+integration              825/825    (67 files; 1 new file, 46 assertions)
 migration 0057 forward  applied onto a populated database already at 0056, in 160 ms
+```
+
+**After the 403 correction** (defect 4 below), which added three tests and no migration:
+
+```text
+unit + contract         1035/1035   (96 files)
+integration              826/826    (67 files)
 ```
 
 The provider inventory comparison is what the round actually turned on. Acalys' catalogue
@@ -309,9 +358,16 @@ cloud          0 ->  4      observability 0 -> 1     phone 6 -> 6 (unchanged)
 credential-bearing rows: 15, covering 10 provider accounts
 ```
 
+> **Count correction.** An earlier draft of this entry recorded `823/823` integration. The
+> exact figure at commit `5744c3c` is **825**, re-measured on that tree rather than recalled:
+> the 823 was written before the final two registry-projection tests were added and was never
+> updated. The commit message's 825 was correct. Test counts are checkpoint evidence here, so
+> the discrepancy is recorded rather than silently overwritten.
+
 ### Defects found and fixed inside this round
 
-Three, none of them noticed by reading the code:
+Three found during implementation, none of them noticed by reading the code, plus one found in
+review:
 
 1. **The managed voice provider was the wrong one.** The registry initially declared `vapi`
    executable for voice. `ProviderVoiceAdapter`'s union is `"acalys" | "deepgram" | "openai"`,
@@ -340,6 +396,11 @@ Three, none of them noticed by reading the code:
    One fixture in that suite was rewriting a secret in place to model a mid-window interloper.
    It now writes the way the system actually writes — ciphertext plus version — which makes the
    test more faithful, not less.
+
+4. **403 was treated as an authoritative rejection for every provider** (found in review, not
+   by a test — no test could have caught it, because the policy was self-consistent and simply
+   wrong about the outside world). Corrected to a required per-provider declaration, evidenced
+   from each provider's own error documentation. See the verification policy section above.
 
 ### A pre-existing defect this round found and did NOT fix
 

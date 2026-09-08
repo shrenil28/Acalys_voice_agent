@@ -11,10 +11,14 @@ export const PROVIDER_CREDENTIAL_VERIFIER = Symbol("PROVIDER_CREDENTIAL_VERIFIER
  * Three outcomes, not two, because "the provider says this key is bad" and "we could not get
  * an answer" are different facts and collapsing them loses the one that matters:
  *
- *   valid       the provider positively accepted the key
+ *   valid       the provider accepted the key ON THIS PROBE. That proves AUTHENTICATION, not
+ *               entitlement: a verified OpenAI key is not thereby entitled to every model or
+ *               voice the account might be asked for. Capability and permission failures at
+ *               execution time are Round 3's problem, and are not knowable from here.
  *   rejected    the provider positively refused it -- an AUTHORITATIVE negative
- *   inconclusive  no answer: timeout, DNS failure, 5xx, rate limit, or a status our probe
- *                 did not expect (which means our probe is wrong, not their key)
+ *   inconclusive  no answer: timeout, DNS failure, 5xx, rate limit, a permission failure that
+ *                 says nothing about the key, or a status our probe did not expect (which
+ *                 means our probe is wrong, not their key)
  *
  * Only `rejected` refuses a write. Treating `inconclusive` as a rejection would mean a
  * customer cannot add a key while their provider is having an incident; treating it as valid
@@ -44,13 +48,28 @@ const VERIFICATION_TIMEOUT_MS = 8_000;
  * round turns on: which statuses are the provider POSITIVELY saying the key is bad, and which
  * are merely an absence of an answer.
  */
-export function classifyProbeStatus(status: number): ProviderVerificationOutcome {
+export function classifyProbeStatus(
+  status: number,
+  /**
+   * What a 403 from this provider's probe proves. Declared per provider in the registry,
+   * because it genuinely differs and guessing it wrong tells a customer their working key is
+   * broken. No default: the caller must pass the provider's own declaration.
+   */
+  forbidden: "authoritative" | "inconclusive",
+): ProviderVerificationOutcome {
   if (status >= 200 && status < 300) return { outcome: "valid" };
-  // The only authoritative negatives. 401 is "this key is not valid". 403 is "this key is
-  // valid but not permitted here", which for a read-only probe still means the credential
-  // cannot do what Acalys would need it for.
+  // 401 is the one near-universal authoritative negative: the credential is not valid.
   if (status === 401) return { outcome: "rejected", failureCode: "provider_rejected_key" };
-  if (status === 403) return { outcome: "rejected", failureCode: "provider_forbade_key" };
+  // 403 is not. It routinely means a VALID key that lacks permission for this particular
+  // read-only endpoint -- Anthropic documents it as exactly that, and Deepgram documents it
+  // for "when a project isn't found", which is the endpoint this build probes. A key entitled
+  // to run inference but not to list account resources is an ordinary configuration, and
+  // rejecting it would have the customer re-issuing a credential that was never the problem.
+  if (status === 403) {
+    return forbidden === "authoritative"
+      ? { outcome: "rejected", failureCode: "provider_forbade_key" }
+      : { outcome: "inconclusive", failureCode: "provider_permission_denied" };
+  }
   if (status === 429) return { outcome: "inconclusive", failureCode: "provider_rate_limited" };
   if (status >= 500) return { outcome: "inconclusive", failureCode: "provider_unavailable" };
   // Never followed. Chasing one would send the customer's key to whatever host it names.
@@ -140,7 +159,7 @@ export class HttpProviderCredentialVerifier implements ProviderCredentialVerifie
         // already does, and a provider error page can contain anything -- including the key
         // that was just sent to it, echoed back into whatever reads this.
         res.resume();
-        finish(classifyProbeStatus(res.statusCode ?? 0));
+        finish(classifyProbeStatus(res.statusCode ?? 0, probe.forbidden));
       });
 
       // Node's `timeout` is an inactivity timeout rather than a wall-clock deadline, so a peer

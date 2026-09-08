@@ -87,6 +87,22 @@ export type ProviderVerificationProbe = {
   readonly url: string;
   readonly method: "GET";
   readonly headers: (secret: string, config: Readonly<Record<string, string>>) => Record<string, string>;
+  /**
+   * What a 403 from THIS probe actually proves.
+   *
+   * Required, with no default, so adding a provider forces the decision to be made and cited
+   * rather than inherited. 401 is near-universally "this key is not valid"; 403 is not, and
+   * treating it as such tells a customer their working key is broken.
+   *
+   * `authoritative`  the provider documents 403 as meaning the credential itself is invalid
+   * `inconclusive`   403 can mean a VALID key lacking permission for this particular endpoint
+   *
+   * Every provider below is currently `inconclusive`, and two of them document the reason
+   * explicitly. That is a finding, not a default: a key entitled to run inference but not to
+   * list account resources is an ordinary, correct configuration, and this probe reads exactly
+   * that as a failure.
+   */
+  readonly forbidden: "authoritative" | "inconclusive";
   /** Where the endpoint came from, so a later reader can re-verify it rather than trust it. */
   readonly documentedAt: string;
 };
@@ -183,6 +199,9 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
         url: "https://api.openai.com/v1/models",
         method: "GET",
         headers: (secret) => ({ authorization: `Bearer ${secret}` }),
+        // OpenAI uses 403 for conditions unrelated to key validity, including unsupported
+        // country/region. A key blocked by geography is not a key the customer should replace.
+        forbidden: "inconclusive",
         documentedAt: "https://developers.openai.com/api/reference/overview",
       },
     },
@@ -204,6 +223,11 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
         // sending Bearer produces a 401 that this policy would record as "the customer's key
         // is bad" -- rejecting a perfectly good key because of our own header.
         headers: (secret) => ({ authorization: `Token ${secret}` }),
+        // Deepgram documents 401 as "Invalid credentials" and 403 as valid credentials with
+        // inadequate access rights -- explicitly including "when a project isn't found",
+        // which is this very endpoint. A project-scoped key would 403 here while working
+        // perfectly for transcription.
+        forbidden: "inconclusive",
         documentedAt: "https://developers.deepgram.com/reference/manage/projects/list",
       },
     },
@@ -222,6 +246,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
         url: "https://api.elevenlabs.io/v1/models",
         method: "GET",
         headers: (secret) => ({ "xi-api-key": secret }),
+        forbidden: "inconclusive",
         documentedAt: "https://elevenlabs.io/docs/api-reference/authentication",
       },
     },
@@ -242,6 +267,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
         // Cartesia rejects a request carrying no `Cartesia-Version`, so the pinned date is
         // part of the probe rather than an optional extra.
         headers: (secret) => ({ authorization: `Bearer ${secret}`, "cartesia-version": "2026-08-14" }),
+        forbidden: "inconclusive",
         documentedAt: "https://docs.cartesia.ai/api-reference/voices/list",
       },
     },
@@ -305,6 +331,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
         // The raw key with no scheme prefix at all -- AssemblyAI declares
         // `type: apiKey, in: header, name: Authorization` rather than an HTTP auth scheme.
         headers: (secret) => ({ authorization: secret }),
+        forbidden: "inconclusive",
         documentedAt: "https://www.assemblyai.com/docs/api-reference/transcripts/list",
       },
     },
@@ -390,6 +417,11 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
         // policy records as "our probe is wrong" rather than as a bad key -- correct, but it
         // would leave every Anthropic credential permanently unverified.
         headers: (secret) => ({ "x-api-key": secret, "anthropic-version": "2023-06-01" }),
+        // Anthropic documents 401 as authentication_error (key malformed, revoked or expired)
+        // and 403 as permission_error -- "Your API key does not have permission to use the
+        // specified resource". That is a workspace scoping statement about /v1/models, not a
+        // verdict on the key.
+        forbidden: "inconclusive",
         documentedAt: "https://platform.claude.com/docs/en/api/models-list",
       },
     },
@@ -408,6 +440,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
         url: "https://api.groq.com/openai/v1/models",
         method: "GET",
         headers: (secret) => ({ authorization: `Bearer ${secret}` }),
+        forbidden: "inconclusive",
         documentedAt: "https://console.groq.com/docs/api-reference",
       },
     },
@@ -461,6 +494,10 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
         // choice: a secret in a query string is written to our outbound logs, Google's access
         // logs, and any proxy in between, none of which redact URLs.
         headers: (secret) => ({ "x-goog-api-key": secret }),
+        // Google's troubleshooting guide lumps 403 together with 400 as "issues like invalid
+        // API keys or bad syntax" without separating an invalid key from a permission
+        // failure. Ambiguous documentation is not authority to call a key bad.
+        forbidden: "inconclusive",
         documentedAt: "https://ai.google.dev/gemini-api/docs/api-key",
       },
     },
@@ -479,6 +516,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
         url: "https://api.mistral.ai/v1/models",
         method: "GET",
         headers: (secret) => ({ authorization: `Bearer ${secret}` }),
+        forbidden: "inconclusive",
         documentedAt: "https://docs.mistral.ai/api/",
       },
     },
@@ -508,6 +546,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
         url: "https://openrouter.ai/api/v1/key",
         method: "GET",
         headers: (secret) => ({ authorization: `Bearer ${secret}` }),
+        forbidden: "inconclusive",
         documentedAt: "https://openrouter.ai/docs/api-reference/limits",
       },
     },

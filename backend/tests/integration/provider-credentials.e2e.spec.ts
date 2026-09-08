@@ -192,6 +192,21 @@ describe("creating a provider credential", () => {
     expect(created.verificationCheckedAt).toBeTruthy();
   });
 
+  it("keeps a key the provider merely refused permission for, rather than condemning it", async () => {
+    // A 403 is not a verdict on the credential for any provider enabled today. Anthropic
+    // documents it as "your API key does not have permission to use the specified resource",
+    // and Deepgram documents it for "when a project isn't found" -- the exact endpoint probed.
+    // A key entitled to run inference but not to list account resources is ordinary, and
+    // rejecting it would have the customer re-issuing a credential that was never broken.
+    nextOutcome = { outcome: "inconclusive", failureCode: "provider_permission_denied" };
+    const stored = expectCreated(await createProviderCredential({ name: "Scoped key" }));
+    expect(stored).toMatchObject({
+      verificationStatus: "unverified",
+      verificationFailureCode: "provider_permission_denied",
+      verifiedAt: null,
+    });
+  });
+
   it("stores nothing at all when the provider positively rejects the key", async () => {
     nextOutcome = { outcome: "rejected", failureCode: "provider_rejected_key" };
     const before = await sql`SELECT count(*)::int AS n FROM organization_credentials WHERE org_id = ${orgId}`;
