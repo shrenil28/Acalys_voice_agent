@@ -3,6 +3,7 @@ import { env } from "../../config/env.js";
 import { AuthModule } from "../auth/auth.module.js";
 import { CredentialController } from "./credential.controller.js";
 import { CredentialService } from "./credential.service.js";
+import { ProviderAccountResolverService } from "./provider-account-resolver.service.js";
 import {
   HttpProviderCredentialVerifier,
   OfflineProviderCredentialVerifier,
@@ -14,6 +15,7 @@ import {
   controllers: [CredentialController],
   providers: [
     CredentialService,
+    ProviderAccountResolverService,
     {
       provide: PROVIDER_CREDENTIAL_VERIFIER,
       /**
@@ -28,6 +30,6 @@ import {
         : new HttpProviderCredentialVerifier()),
     },
   ],
-  exports: [CredentialService, PROVIDER_CREDENTIAL_VERIFIER],
+  exports: [CredentialService, ProviderAccountResolverService, PROVIDER_CREDENTIAL_VERIFIER],
 })
 export class CredentialModule {}

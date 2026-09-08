@@ -846,8 +846,15 @@ export class CallDispatcherService {
           const squadGraph = call.squadId
             ? await this.callService.resolveSquadGraphTx(tx, orgId, call.squadId, "outbound", call.assistantId)
             : null;
+          // Decided here, inside the admission transaction, so the account a Call bills is
+          // fixed at the same instant as the Assistant version and the Squad topology. A
+          // failure to resolve one throws into the existing catch below and dead-letters
+          // before the lease -- a Call is never admitted with an account it cannot use.
+          const providerAccounts = await this.callService.resolveProviderAccountsTx(tx, orgId, runtime);
           [resolution] = await tx.insert(callRuntimeResolutions)
-            .values(this.callService.runtimeResolutionValues(call.id, runtime, admissionAuthorityNow, squadGraph))
+            .values(this.callService.runtimeResolutionValues(
+              call.id, runtime, admissionAuthorityNow, squadGraph, providerAccounts,
+            ))
             .returning();
           // Round C.4: the whole reachable Squad universe, frozen atomically with the resolution.
           if (squadGraph) {
@@ -908,7 +915,10 @@ export class CallDispatcherService {
           const squadGraph = call.squadId
             ? await this.callService.resolveSquadGraphTx(tx, orgId, call.squadId, "outbound", call.assistantId)
             : null;
-          const values = this.callService.runtimeResolutionValues(call.id, runtime, admissionAuthorityNow, squadGraph);
+          const providerAccounts = await this.callService.resolveProviderAccountsTx(tx, orgId, runtime);
+          const values = this.callService.runtimeResolutionValues(
+            call.id, runtime, admissionAuthorityNow, squadGraph, providerAccounts,
+          );
           values.warnings = [
             ...values.warnings,
             {

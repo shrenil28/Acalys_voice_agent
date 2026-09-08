@@ -154,6 +154,21 @@ export type ProviderRegistryEntry = {
    * provider to exist there -- but should no longer be offered as a choice.
    */
   readonly catalogEnabled?: boolean;
+  /**
+   * The platform-owned provider account that backs this provider when the organization brings
+   * none, or when it may not bring one at all.
+   *
+   * Not an environment variable name: env names are a deployment detail and this value is
+   * frozen into durable Call history, where a later rename would silently reinterpret past
+   * records. It is the logical Acalys account that pays for the traffic.
+   *
+   * `acalys` names `deepgram` deliberately. The managed Acalys voice is synthesized through
+   * Deepgram TTS on ACALYS' OWN account, and an organization that brings its own Deepgram key
+   * must never have it billed for the managed voice -- that voice is Acalys' product. Because
+   * `acalys` declares no credential support, it can never resolve to an organization
+   * credential, so the rule holds without a special case anywhere else.
+   */
+  readonly platformAccount?: "openai" | "deepgram";
   /** Free-form catalogue metadata the dashboard already renders. Non-authoritative. */
   readonly catalogCapabilities: Readonly<Record<string, unknown>>;
 };
@@ -207,6 +222,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     },
     executableKinds: ["model", "voice"],
     assistantSelectableKinds: ["model", "voice"],
+    platformAccount: "openai",
     catalogCapabilities: { supportsCustomCredentials: true },
   },
   {
@@ -233,6 +249,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     },
     executableKinds: ["transcriber", "voice"],
     assistantSelectableKinds: ["transcriber", "voice"],
+    platformAccount: "deepgram",
     catalogCapabilities: { supportsLanguages: true },
   },
   {
@@ -820,6 +837,8 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     credential: { supported: false, reason: PLATFORM_MANAGED },
     executableKinds: ["voice"],
     assistantSelectableKinds: ["voice"],
+    // Synthesized through Deepgram TTS on Acalys' own account, never the customer's.
+    platformAccount: "deepgram",
     catalogCapabilities: { managed: true },
   },
   {
@@ -939,4 +958,17 @@ export function assistantSelectableProviders(kind: ProviderKind): readonly strin
   return PROVIDER_REGISTRY
     .filter((entry) => entry.assistantSelectableKinds.includes(kind))
     .map((entry) => entry.providerKey);
+}
+
+/**
+ * Providers whose account a Call must have resolved before it can run.
+ *
+ * Executable AND credential-bearing: a provider this deployment cannot drive needs no account
+ * because no Call using it will ever start, and a provider that accepts no customer credential
+ * has no selection to make. This is the set the admission freeze records.
+ */
+export function selectableProviderAccounts(): readonly ProviderRegistryEntry[] {
+  return PROVIDER_REGISTRY.filter(
+    (entry) => entry.credential.supported && entry.executableKinds.length > 0,
+  );
 }

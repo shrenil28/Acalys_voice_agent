@@ -61,7 +61,7 @@ checked is a Call that fails in front of a customer.
 | Round | Boundary | Status |
 |---|---|---|
 | **1** | Provider registry, provider-family credentials, capability derivation, verification on save | **COMPLETE (local); canonical CI pending** |
-| 2 | Selection policy + resolution frozen at Call admission | not started |
+| 2 | Selection policy + resolution frozen at Call admission | **COMPLETE (local); canonical CI pending** |
 | 3 | Worker-side decryption boundary and provider error normalization | not started |
 | 4 | Per-organization quotas, usage and cost attribution | not started |
 | 5 | LiveKit and remaining provider breadth | not started |
@@ -437,3 +437,175 @@ release risk recorded in `docs/BACKEND_INTEGRATION_STATUS_2026-09-06.md` for tha
 
 Round 2 adds selection policy and freezes the resolved credential reference — **the reference,
 never the material** — at Call admission.
+
+---
+
+# ROUND 2 — selection policy, and the account frozen at admission
+
+## 2.1 The question this round answers
+
+*Which provider account does this Call bill?*
+
+Today there is only one possible answer, so nothing had to ask: the worker reads
+`config.OPENAI_API_KEY` and `config.DEEPGRAM_API_KEY` at boot. Round 1 made a second answer
+possible without making anything ask for it.
+
+## 2.2 The reference is frozen; the material never is
+
+The invariant Round 1 handed over, and the one this round is built to satisfy:
+
+```text
+frozen at admission:   credentialId, secretVersion, source
+NEVER frozen:          ciphertext, IV, tag, key version, plaintext
+```
+
+Freezing material would put a provider key in durable Call history, where it would survive
+rotation, deletion and the customer's own attempt to revoke it. The reference is enough: the
+worker resolves the secret at execution time (Round 3), so a rotation performed during a Call
+takes effect on the next provider connection — which is the entire point of rotating a
+compromised key. `secretVersion` records which secret was current at admission, so attribution
+can still say "admitted under v2" when execution used v3.
+
+`call_runtime_resolutions` is already immutable (its trigger refuses every UPDATE) and already
+enforces a closed key allowlist on `tool_versions`, precisely so executable configuration and
+secrets cannot be stored there. The provider entries follow the same pattern, and the same
+allowlist test.
+
+## 2.3 Selection policy
+
+For a provider P and organization O, at admission:
+
+```text
+1. O's DEFAULT credential for P        -> source = "organization"
+2. else the platform account for P     -> source = "platform"
+3. else                                -> REFUSE ADMISSION
+```
+
+There is deliberately **no per-Assistant credential reference**. Adding one would be new
+versioned Assistant configuration, and inventing that surface is not what this round is for.
+Step 1 is unambiguous because Round 1's partial unique index permits exactly one default per
+`(organization, provider)` — the ambiguity was designed out rather than resolved here.
+
+**Platform fallback is not a courtesy, it is the compatibility path.** Every existing
+organization has no provider credential at all, so a policy without step 2 would refuse every
+Call on the deployment the moment it shipped. The fallback is recorded explicitly in the freeze
+rather than left implicit, so "which account did this Call bill" is answerable for a Call that
+used Acalys' own.
+
+### The managed voice is not the customer's Deepgram account
+
+`ProviderVoiceAdapter` synthesizes the `acalys` managed voice through Deepgram TTS using the
+platform key. An organization that brings its own Deepgram credential must **not** have it
+used for the managed voice: that voice is Acalys' product, billed by Acalys, on Acalys'
+account.
+
+This falls out of Round 1's registry rather than needing a special case — `acalys` declares no
+credential support, so it can never resolve to an organization credential. It is called out
+here because it is the one place where "the customer brought a Deepgram key" and "this Call
+uses Deepgram" are both true and must still resolve differently.
+
+## 2.4 What is frozen, and why it is not the snapshot's three providers
+
+The freeze records the organization's account selection for **every credential-bearing provider
+this deployment can execute**, not the three providers the admitted snapshot happens to name.
+
+The reason is Squads. A Call admits an entry Assistant, but a handoff can move it to a member
+with a different voice or model provider, and those member snapshots are frozen by a different
+service into a different table. Freezing only the entry Assistant's providers would leave a
+handoff target with no frozen account to resolve against. Freezing the organization's whole
+selection is complete across every reachable member, deterministic, and requires no snapshot
+traversal at all.
+
+Refusal is still driven by the admitted snapshot, because that is what decides whether a
+missing account actually stops this Call.
+
+## 2.5 Verification state at admission
+
+```text
+credential verification_status = 'verified'    -> admit
+                                'unverified'   -> admit, with a durable warning
+                                'failed'       -> REFUSE ADMISSION
+```
+
+`failed` means the provider positively rejected that key. Starting a Call on it puts the
+failure in front of a customer mid-sentence. `unverified` is an absence of evidence — often a
+provider outage during onboarding — and refusing it would make Round 1's whole
+store-unverified-rather-than-block policy pointless.
+
+The warning goes in the resolution's existing `warnings` array, whose codes AND exact messages
+are pinned by the database allowlist, so migration 0058 extends that allowlist rather than
+loosening it.
+
+## 2.6 Not in Round 2
+
+- **The worker still reads the platform key.** Round 2 decides and records the account; Round 3
+  makes the worker resolve it. Splitting there keeps the admission change reviewable on its own
+  and keeps a half-wired decryption path out of the runtime.
+- **Per-Assistant credential selection** — new versioned Assistant surface, not this round.
+- **Quotas and cost attribution** — Round 4, which consumes this freeze.
+
+## Round 2 result
+
+Executed locally on Node 24 / PostgreSQL 18.6 on 8 September 2026.
+
+```text
+backend lint / typecheck / build   clean
+unit + contract                    1057/1057  (97 files)
+integration                        849/849    (68 files; 1 new file, 23 assertions)
+migration 0058 forward             applied onto a populated database already at 0057, in 272 ms,
+                                   adding NO new trigger -- the validator is replaced in place
+```
+
+### Defects found inside this round
+
+**1. I coupled the control plane to the media worker's secrets.**
+
+The first version decided platform-account *availability* by reading `OPENAI_API_KEY` and
+`DEEPGRAM_API_KEY` in the API process. That refused Call creation on every deployment that does
+not put the worker's secrets in the API — including the test suite, which failed instantly.
+
+`runtimeWorkerEnv()` already states the rule this broke, in its own words: deployment-only
+runtime secrets are validated *"when the media worker starts, not when a control-plane-only API
+process boots... this keeps the two deployables independent."* The platform account is now a
+registry fact; whether its key is present stays the worker's fail-closed concern, and the worker
+already refuses to accept a single job without it.
+
+**2. Fourteen "the database refuses this" tests were passing for the wrong reason.**
+
+The helper created an ordinary Call and deleted its resolution before inserting its own.
+`reject_call_dispatch_history_delete` refuses that outright, so every rejection was the DELETE
+failing and *none of them reached the validator*. The suite looked like thorough adversarial
+coverage and tested nothing.
+
+It was caught by the one test written as a counterweight — "accepts the shape the application
+actually writes" — which failed because the same DELETE blocked the permitted case too. Without
+that positive control the whole group would have stayed green and hollow.
+
+Rebuilt on SCHEDULED Calls, which are the one admission path that creates no resolution of its
+own. Every rejection now also asserts WHICH rule fired, so a rejection-for-the-wrong-reason
+fails loudly instead of reading as coverage.
+
+**3. A cascading fixture failure, again.** A failing assertion left a rejected credential as the
+organization's default, so every later test in the file failed for an unrelated reason. Cleanup
+moved into `finally`. This is the second time in this phase; it is written down here because the
+pattern — shared mutable fixture state plus a mid-test failure — will keep recurring otherwise.
+
+**4. One misdiagnosis, corrected rather than shipped.** A test that inserted a resolution and
+read it back found nothing, and I attributed it to `expect(sql\`...\`).resolves` not executing
+postgres.js's lazy thenables. A probe disproved that — the pattern executes. The assertion now
+uses `RETURNING` (which removes the read-after-write question entirely) and the comment states
+what is actually true rather than the theory I had first.
+
+### What Round 3 inherits
+
+- Every admitted Call carries the account it bills, per provider, as a reference.
+- `PROVIDER_CREDENTIAL_UNVERIFIED` is durable on the resolution, so the runtime does not have to
+  re-derive whether a credential was ever confirmed.
+- A revoked credential stops the Call at admission — at creation as a 422, and in the dispatcher
+  as a dead-letter carrying `PROVIDER_CREDENTIAL_REJECTED` rather than an exception escaping the
+  claim loop.
+
+Round 3 makes the worker resolve `credentialId` to a secret inside the runtime process, decrypt
+it there and nowhere else, and normalize provider errors. **The worker still reads the platform
+key today** — Round 2 decided and recorded the account; it did not change what the worker does
+with it.

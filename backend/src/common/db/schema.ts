@@ -1138,6 +1138,22 @@ export const callRuntimeResolutions = pgTable(
       requestedVersion?: string | null;
       configHash?: string;
     }>>().notNull().default([]),
+    /**
+     * Which provider account this Call was admitted against, per provider.
+     *
+     * REFERENCES ONLY -- a credential id and the secret version current at admission. Never
+     * ciphertext, IV, tag, key version or plaintext: material frozen here would outlive the
+     * customer's own rotation, deletion and revocation. The worker resolves the secret at
+     * execution time, so a rotation during a Call takes effect on the next provider connection.
+     *
+     * Empty for Calls admitted before migration 0058, and on a deployment where every provider
+     * falls back to the platform account. The closed key allowlist is enforced by
+     * `validate_call_runtime_resolution`.
+     */
+    providerCredentials: jsonb("provider_credentials").$type<Array<
+      | { providerKey: string; source: "organization"; credentialId: string; secretVersion: number }
+      | { providerKey: string; source: "platform"; platformAccount: "openai" | "deepgram" }
+    >>().notNull().default([]),
     /** Set for a Squad Call: the Squad, the member that answered, and every admitted member. */
     squadId: text("squad_id"),
     squadEntryMemberName: text("squad_entry_member_name"),

@@ -38,6 +38,10 @@ const providerCredentialsSql = await readFile(
   new URL("../../migrations/0057_provider_credentials.sql", import.meta.url),
   "utf8",
 );
+const callProviderAccountSql = await readFile(
+  new URL("../../migrations/0058_call_provider_credential_resolution.sql", import.meta.url),
+  "utf8",
+);
 
 describe("foundation migration invariants", () => {
   it.each([
@@ -818,5 +822,96 @@ describe("provider credential migration (0057)", () => {
 
   it("re-runs safely against a database that already has the new catalogue rows", () => {
     expect(providerCredentialsSql).toContain("ON CONFLICT (kind, provider_key) DO NOTHING");
+  });
+});
+
+describe("frozen provider account migration (0058)", () => {
+  it("leaves transaction ownership to the migration runner", () => {
+    expect(callProviderAccountSql).not.toMatch(/^\s*BEGIN\s*;/im);
+    expect(callProviderAccountSql).not.toMatch(/COMMIT\s*;/i);
+  });
+
+  it("defaults to empty so a Call admitted before this column stays valid", () => {
+    // The resolutions table is immutable, so historical rows can never be backfilled. An empty
+    // array is the honest record of "this Call was admitted before accounts were decided".
+    expect(callProviderAccountSql).toMatch(/ADD COLUMN provider_credentials jsonb NOT NULL DEFAULT '\[\]'::jsonb/);
+  });
+
+  it("keeps credential material impossible to store, by closed allowlist", () => {
+    // The same construction `tool_versions` uses, for the same reason: this record answers
+    // "which account did this Call bill", and being careful in the writing service is not the
+    // same as making the wrong thing unstorable.
+    expect(callProviderAccountSql).toMatch(/key_name NOT IN \('providerKey', 'source', 'credentialId', 'secretVersion', 'platformAccount'\)/);
+    expect(callProviderAccountSql).toContain("may not contain credential material");
+    // The allowlist above is the guarantee. This is the second half: the validator never READS
+    // a secret column either, so there is no path by which material could be copied into the
+    // frozen row even if the allowlist were widened. (Asserted on the column prefix rather than
+    // on words like "ciphertext", which legitimately appear in the migration's own prose
+    // explaining why they are absent.)
+    expect(callProviderAccountSql).not.toContain("client_secret");
+  });
+
+  it("verifies an organization reference against the credential rather than trusting it", () => {
+    // Otherwise a resolution naming another tenant's credential, a deleted one, a server-auth
+    // one, or one belonging to a different provider would be storable by anything that can
+    // write this table.
+    expect(callProviderAccountSql).toMatch(/FROM organization_credentials WHERE id = entry ->> 'credentialId'/);
+    expect(callProviderAccountSql).toMatch(/credential_org <> NEW\.org_id/);
+    expect(callProviderAccountSql).toMatch(/credential_family <> 'provider'/);
+    expect(callProviderAccountSql).toMatch(/credential_deleted IS NOT NULL/);
+  });
+
+  it("refuses to admit a Call against a credential the provider rejected", () => {
+    expect(callProviderAccountSql).toMatch(/credential_verification = 'failed'/);
+    expect(callProviderAccountSql).toContain("cannot be admitted against a provider credential the provider rejected");
+  });
+
+  it("checks the recorded secret version against the credential, so it is evidence", () => {
+    expect(callProviderAccountSql).toMatch(/credential_secret_version IS DISTINCT FROM \(entry ->> 'secretVersion'\)::integer/);
+  });
+
+  it("keeps the two sources structurally exclusive", () => {
+    // A platform entry that also carried a credential id would make "which account" ambiguous
+    // on an immutable row that can never be corrected.
+    expect(callProviderAccountSql).toContain("an organization provider account must not name a platform account");
+    expect(callProviderAccountSql).toContain("a platform provider account must not reference an organization credential");
+    expect(callProviderAccountSql).toMatch(/entry ->> 'platformAccount' NOT IN \('openai', 'deepgram'\)/);
+  });
+
+  it("names one account per provider", () => {
+    expect(callProviderAccountSql).toContain("names a provider account twice");
+  });
+
+  it("pins the new warning message exactly, like the two before it", () => {
+    // The warnings array is a closed allowlist of code AND message, so it cannot become a
+    // free-text channel on a row nothing can ever update.
+    expect(callProviderAccountSql).toContain("'PROVIDER_CREDENTIAL_UNVERIFIED'");
+    expect(callProviderAccountSql).toContain("This Call was admitted against a provider credential that has not been verified against its provider.");
+  });
+
+  it("replaces the validator in place rather than adding a second one", () => {
+    // Two validators on one table raises an ordering question that has no good answer.
+    expect(callProviderAccountSql).toContain("CREATE OR REPLACE FUNCTION validate_call_runtime_resolution()");
+    expect(callProviderAccountSql).not.toMatch(/CREATE TRIGGER/i);
+  });
+
+  it("keeps every rule the previous validator enforced", () => {
+    // CREATE OR REPLACE swaps the whole body, so anything omitted here is silently repealed.
+    for (const preserved of [
+      "call runtime resolutions are immutable",
+      "runtime resolution cannot be removed from an executable call",
+      "runtime resolution must belong to the exact call organization and assistant",
+      "runtime resolution cannot be fabricated after a Call is terminal",
+      "runtime resolution assistant version must be an exact published version of the call assistant",
+      "runtime resolution must match the version already recorded on the call",
+      "runtime resolution contains duplicate tool ids",
+      "runtime resolution tool entries may not contain executable configuration or secrets",
+      "a pinned runtime resolution must record the requested label",
+      "runtime resolution configHash must equal the resolved tool version snapshot hash",
+      "LEGACY_ASSISTANT_VERSION_TOOL_SELECTIONS_UNVERSIONED",
+      "LEGACY_CALL_RUNTIME_REHYDRATED",
+    ]) {
+      expect(callProviderAccountSql, preserved).toContain(preserved);
+    }
   });
 });

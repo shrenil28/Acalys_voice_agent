@@ -4,7 +4,9 @@ import type { AssistantVersionSnapshot } from "./assistant-version.schemas.js";
 export type AssistantRuntimeWarning = {
   code:
     | "LEGACY_ASSISTANT_VERSION_TOOL_SELECTIONS_UNVERSIONED"
-    | "LEGACY_CALL_RUNTIME_REHYDRATED";
+    | "LEGACY_CALL_RUNTIME_REHYDRATED"
+    /** Admitted against an organization provider credential no provider has confirmed. */
+    | "PROVIDER_CREDENTIAL_UNVERIFIED";
   message: string;
 };
 
