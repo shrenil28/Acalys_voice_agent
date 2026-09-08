@@ -24,6 +24,7 @@ import {
 } from "./provider-credential-verifier.js";
 import { UnknownKeyVersionError } from "../../common/crypto/encryption-keyring.js";
 import { env } from "../../config/env.js";
+import { assertProjectIsServed, servedProjectUrls } from "../runtime/livekit-project.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 
 function normalizeCredentialName(value: string): string {
@@ -194,6 +195,15 @@ export class CredentialService {
     // holding a row lock across one hands an unrelated outage the power to block writers here.
     let verification: ProviderVerificationOutcome | undefined;
     if (isProvider) {
+      // A LiveKit project is refused here, before anything is written, when this deployment
+      // runs no media worker for it. A worker connects outward to ONE server at startup, so a
+      // room created in an unserved project is a room nothing ever joins -- a Call that rings
+      // forever rather than failing. Refusing at save time costs the customer one error while
+      // they are still configuring; accepting it would cost them their next Call.
+      if (input.providerKey === "livekit") {
+        const config = env();
+        assertProjectIsServed(input.providerConfig.url ?? "", servedProjectUrls(config));
+      }
       this.assertVerifierIsReal();
       verification = await this.verifier.verify({
         providerKey: input.providerKey,

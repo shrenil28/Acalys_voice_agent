@@ -113,6 +113,12 @@ export class HttpProviderCredentialVerifier implements ProviderCredentialVerifie
       return { outcome: "inconclusive", failureCode: "provider_not_verifiable" };
     }
     const probe = entry.credential.probe;
+    if (!probe) {
+      // A credential this deployment stores but cannot probe -- the registry says why. Reported
+      // as inconclusive rather than verified: claiming a key was checked when nothing checked
+      // it would put a green tick next to a credential nobody has tested.
+      return { outcome: "inconclusive", failureCode: "provider_not_verifiable" };
+    }
 
     const headers = probe.headers(input.secret, input.config);
     // A secret carrying CR/LF would split the request and could forge additional headers. It

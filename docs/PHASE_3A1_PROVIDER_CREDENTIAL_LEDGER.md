@@ -69,7 +69,7 @@ checked is a Call that fails in front of a customer.
 | 4A | Usage recording and cost attribution | **COMPLETE (local); canonical CI pending** |
 | 4B | Per-organization quotas and their enforcement | **COMPLETE (local); canonical CI pending** |
 | 5 | Provider breadth: ElevenLabs voice | **COMPLETE (local); canonical CI pending** |
-| 5b | LiveKit per-organization credentials | deferred — see the correction under "Why LiveKit is Round 5" |
+| 5b | LiveKit per-organization credentials | **COMPLETE (local); canonical CI pending** — credential and policy only, media plane not yet routed |
 | 6 | Per-organization Knowledge Base embedding credentials | **ACCEPTED** — merged in PR #25 |
 
 Rounds 3A-3D merged in [PR #23](https://github.com/shrenil28/Acalys_voice_agent/pull/23), and
@@ -1007,6 +1007,77 @@ have made the media worker import embeddings and a vector index to write one acc
 - **A price.** Rows carry quantities, not currency. What a provider charges per unit is
   operator configuration that changes independently of the work, and freezing a rate into an
   accounting row would make a later correction unrepresentable.
+
+---
+
+# ROUND 5b — an organization may bring its own LiveKit project
+
+## The real blocker, which was not the one recorded
+
+The ledger deferred this citing a constitutional reservation that does not exist (corrected
+above). Building it found the actual constraint, which is stronger and technical:
+
+**A media worker connects OUTWARD to exactly one LiveKit server when it starts**
+(`ServerOptions.wsURL`), so it can only answer rooms in that server's project. A room created
+in a project no Acalys worker is registered with is a room nothing ever joins -- the Call rings
+forever and no exception is raised anywhere.
+
+Silence is the worst available failure, and everything in this round exists to make it
+impossible to configure.
+
+## What was built
+
+| | |
+| --- | --- |
+| registry | `livekit` as a `cloud` provider with a three-field credential |
+| credential | `url` + `apiKey` as config, `apiSecret` encrypted -- Round 1's model already supported this |
+| catalogue | migration `0067`; migration 0031's trigger requires a catalogued provider before a credential may name it |
+| policy | the deployment declares served projects; an unserved one is refused when the credential is SAVED |
+
+Refused at save time, not at admission. A customer finds out while configuring rather than when
+their Calls stop.
+
+## Decisions that are easy to get wrong
+
+- **Projects compare by ORIGIN, not by string.** A trailing slash is the same server, and
+  treating the two as different would silently un-serve a deployment that listed its own
+  project the other way round.
+- **An unreadable entry in operator configuration narrows the served set, never widens it.**
+  Narrowing fails loudly at save time; widening produces the silent ringing failure.
+- **The served list is never echoed to a customer.** It is operator configuration, and
+  returning it would disclose which other deployments exist to anyone submitting a wrong URL.
+- **An invalid address and an unserved project are different errors.** Same report would send
+  someone to check their typing when the address was fine.
+
+## A type change, and what it caught
+
+`ProviderCredentialSupport` gained a third variant: supported, but not probe-verifiable, with a
+REQUIRED reason. LiveKit signs a JWT from the key AND secret together while a probe receives
+only the secret, so it structurally cannot mint one.
+
+Making the reason mandatory means "no probe" can never read as "somebody forgot a probe". The
+compiler then forced every consumer to handle the case, which is what surfaced the verifier
+needing to report such a credential as INCONCLUSIVE rather than verified -- a green tick beside
+a key nothing had tested.
+
+This is also the first place Round 1's rule bends: a provider was to be enabled only with a
+documented authenticated verification endpoint. Migration `0067` says so in its own words
+rather than letting a later reader assume LiveKit was checked like the other ten.
+
+## Mutation results
+
+| Mutation | Result |
+| --- | --- |
+| compare raw URL strings instead of origins | 3 failures |
+| echo the served project list back to the customer | 1 failure, the disclosure test |
+
+## Not in 5b
+
+- **Routing the media plane.** The credential is stored, validated and safe, but room creation
+  still uses the deployment's project. That is the next commit, and it is now unblocked: the
+  dangerous case can no longer be configured.
+- **Provider-side key verification.** Whether the key and secret are actually valid at LiveKit
+  is unchecked; only whether the project can be served is.
 
 ---
 

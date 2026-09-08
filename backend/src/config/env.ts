@@ -54,6 +54,19 @@ const EnvSchema = z.object({
   LIVEKIT_ROOM_EMPTY_TIMEOUT_SECONDS: z.coerce.number().int().min(60).max(3_600).default(300),
   LIVEKIT_ROOM_DEPARTURE_TIMEOUT_SECONDS: z.coerce.number().int().min(0).max(600).default(60),
   LIVEKIT_REQUEST_TIMEOUT_SECONDS: z.coerce.number().int().min(1).max(30).default(10),
+  /**
+   * Additional LiveKit projects this deployment runs a media worker for, comma-separated.
+   *
+   * An organization may bring its own LiveKit project, but a room in that project is only
+   * answerable if an Acalys worker is REGISTERED with it -- the worker connects outward to one
+   * server at startup (`ServerOptions.wsURL`), so it cannot join a project it was not started
+   * against. Routing a Call to an unserved project would produce a room nothing ever joins:
+   * a call that rings forever rather than failing.
+   *
+   * This list is therefore the deployment's honest answer to "whose projects can I serve".
+   * `LIVEKIT_URL` is always served and does not need listing.
+   */
+  LIVEKIT_ADDITIONAL_SERVED_PROJECT_URLS: z.string().trim().default(""),
   RUNTIME_AGENT_NAME: z.string().trim().min(1).max(63).default("acalys-web-runtime"),
   RUNTIME_AGENT_DEPLOYMENT: z.string().trim().max(63).default(""),
   RUNTIME_EXECUTION_LEASE_SECONDS: z.coerce.number().int().min(15).max(300).default(45),
