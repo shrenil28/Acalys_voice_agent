@@ -14,6 +14,7 @@ import type { AssistantVersionSnapshot } from "../assistants/assistant-version.s
 import type { TransportDispatchInput, TransportStatusResult } from "../calls/call-transport-provider.js";
 import { assertExecutablePipeline } from "./runtime-pipeline-support.js";
 import { RuntimeToolResolutionService } from "./runtime-tool-resolution.service.js";
+import { LiveKitRoomAdapterFactory } from "./livekit-room-adapter.factory.js";
 import { runtimeToolSetIssues } from "./runtime-tools.js";
 import { RUNTIME_ROOM_ADAPTER, type RuntimeRoomAdapter } from "./runtime-room-adapter.js";
 
@@ -35,7 +36,28 @@ export class RuntimeProvisioningService {
     private readonly database: Database,
     @Inject(RUNTIME_ROOM_ADAPTER) private readonly rooms: RuntimeRoomAdapter,
     private readonly toolResolution: RuntimeToolResolutionService,
+    /**
+     * Optional, and its absence means something specific rather than being a convenience.
+     *
+     * Without a factory this deployment has exactly one project, so the injected adapter is
+     * the answer for every organization -- which is both the pre-5b behaviour and what a test
+     * driving a fake adapter wants. With one, an organization may have brought its own.
+     */
+    private readonly roomAdapters?: LiveKitRoomAdapterFactory,
   ) {}
+
+  /**
+   * The adapter for this session's room.
+   *
+   * Resolved per organization and checked against the project the session FROZE. The injected
+   * singleton is no longer the answer: with organizations able to bring their own project, one
+   * adapter cannot address every room, and reaching for the wrong server finds nothing rather
+   * than failing loudly.
+   */
+  private async adapterFor(orgId: string, frozenUrl: string | null): Promise<RuntimeRoomAdapter> {
+    if (!this.roomAdapters) return this.rooms;
+    return this.roomAdapters.forFrozenProject(orgId, frozenUrl);
+  }
 
   async provision(input: TransportDispatchInput): Promise<RuntimeSessionRow> {
     const plan = await this.claim(input);
@@ -57,9 +79,13 @@ export class RuntimeProvisioningService {
           { unresolvable: tools.unresolvable, nameIssues },
         );
       }
-      await this.rooms.ensureRoom({ roomName: plan.row.providerRoomName, metadata });
+      // The organization's project, and the same adapter for both calls below: the room and
+      // the agent dispatch that answers it must exist on ONE server, or the dispatch waits in
+      // a project the room is not in.
+      const rooms = await this.adapterFor(input.orgId, plan.row.providerServerUrl);
+      await rooms.ensureRoom({ roomName: plan.row.providerRoomName, metadata });
       const config = env();
-      const dispatch = await this.rooms.ensureAgentDispatch({
+      const dispatch = await rooms.ensureAgentDispatch({
         roomName: plan.row.providerRoomName,
         agentName: config.RUNTIME_AGENT_NAME,
         ...(config.RUNTIME_AGENT_DEPLOYMENT ? { deployment: config.RUNTIME_AGENT_DEPLOYMENT } : {}),
@@ -67,8 +93,8 @@ export class RuntimeProvisioningService {
       });
       const completed = await this.complete(plan.row, plan.leaseToken, dispatch.dispatchId);
       if (completed.state === "ended") {
-        await this.rooms.deleteAgentDispatch(dispatch.dispatchId, completed.providerRoomName).catch(() => undefined);
-        await this.rooms.deleteRoom(completed.providerRoomName).catch(() => undefined);
+        await rooms.deleteAgentDispatch(dispatch.dispatchId, completed.providerRoomName).catch(() => undefined);
+        await rooms.deleteRoom(completed.providerRoomName).catch(() => undefined);
         throw Errors.conflict("CALL_ALREADY_ENDED", "The Call ended while its runtime was being provisioned.");
       }
       return completed;
@@ -146,10 +172,14 @@ export class RuntimeProvisioningService {
         "Runtime provider cleanup is allowed only after durable Call truth is terminal.",
       );
     }
+    // Cleanup addresses the project the room was CREATED in. Deleting against the
+    // deployment's project would silently leave a customer's room and dispatch behind,
+    // holding their LiveKit capacity for a Call that ended.
+    const rooms = await this.adapterFor(row.orgId, row.providerServerUrl);
     if (row.providerAgentDispatchId) {
-      await this.rooms.deleteAgentDispatch(row.providerAgentDispatchId, row.providerRoomName);
+      await rooms.deleteAgentDispatch(row.providerAgentDispatchId, row.providerRoomName);
     }
-    await this.rooms.deleteRoom(row.providerRoomName);
+    await rooms.deleteRoom(row.providerRoomName);
     return "already_terminal";
   }
 
@@ -209,6 +239,10 @@ export class RuntimeProvisioningService {
           assistantVersionId: call.resolvedAssistantVersionId,
           provider: "livekit",
           providerRoomName: id,
+          // Frozen with the row. A room cannot move between projects, so every later reach for
+          // it -- a reconnect, a browser re-fetch, a dispatcher retry -- must address the same
+          // server rather than whatever configuration says at that moment.
+          providerServerUrl: (await this.adapterFor(input.orgId, null)).serverUrl,
           dispatchIdempotencyKey: input.providerIdempotencyKey,
           state: "provisioning",
           provisionAttempt: 1,

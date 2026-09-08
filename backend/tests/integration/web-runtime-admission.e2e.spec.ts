@@ -262,6 +262,46 @@ describe.sequential("durable web runtime authority", () => {
     await expect(db.db.delete(runtimeSessions).where(eq(runtimeSessions.id, session.id))).rejects.toThrow();
   });
 
+  it("freezes the LiveKit project a room was created in, and refuses to move it", async () => {
+    // A room cannot migrate between projects. Permitting the column to change would point a
+    // live session at a server its room was never created on, and every reconnect after that
+    // would look in the wrong place and find nothing -- a participant that never arrives,
+    // with no error anywhere.
+    const call = await webCall(app, cookie, assistantId);
+    const rooms = new FakeRoomAdapter();
+    const session = await new RuntimeProvisioningService(db, rooms, toolResolution).provision(dispatchInput(call, orgId));
+
+    // Provisioning froze the project when it created the room, so there is already a value
+    // here -- that is the point. Read it rather than assuming one.
+    const [frozen] = await db.db.execute<{ provider_server_url: string | null }>(sql`
+      SELECT provider_server_url FROM runtime_sessions WHERE id = ${session.id}
+    `) as unknown as Array<{ provider_server_url: string | null }>;
+    expect(frozen!.provider_server_url).toBe(rooms.serverUrl);
+
+    let moved: any;
+    try {
+      await db.db.execute(sql`
+        UPDATE runtime_sessions SET provider_server_url = 'wss://elsewhere.livekit.cloud'
+         WHERE id = ${session.id}
+      `);
+    } catch (error) { moved = error; }
+    // The query builder wraps the driver error, so the SQLSTATE is on the cause. Checking the
+    // code rather than a message keeps this from passing on any unrelated query failure.
+    expect(moved?.cause?.code ?? moved?.code).toBe("23514");
+
+    // And the stored value really did not move, which is the property the trigger exists for.
+    const [after] = await db.db.execute<{ provider_server_url: string | null }>(sql`
+      SELECT provider_server_url FROM runtime_sessions WHERE id = ${session.id}
+    `) as unknown as Array<{ provider_server_url: string | null }>;
+    expect(after!.provider_server_url).toBe(frozen!.provider_server_url);
+
+    // Re-writing the SAME value is not a move, so an idempotent write still succeeds.
+    await expect(db.db.execute(sql`
+      UPDATE runtime_sessions SET provider_server_url = ${frozen!.provider_server_url}
+       WHERE id = ${session.id}
+    `)).resolves.toBeDefined();
+  });
+
   it("bills the Call's duration to every account it was admitted against, once", async () => {
     // The real terminal path, not a hand-written row. `finish` must record inside the same
     // transaction that ends the session: a usage row written outside it could survive a

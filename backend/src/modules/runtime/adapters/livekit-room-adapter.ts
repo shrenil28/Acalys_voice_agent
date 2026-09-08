@@ -9,24 +9,44 @@ export class LiveKitRoomAdapter implements RuntimeRoomAdapter {
   readonly serverUrl: string;
   private readonly rooms: RoomServiceClient;
   private readonly dispatches: AgentDispatchClient;
+  /**
+   * The signing pair for THIS project.
+   *
+   * Held because a participant token must be signed by the project the room lives in. Signing
+   * with the deployment's pair for a room in an organization's project produces a token
+   * LiveKit rejects at connect -- the browser would fail to join a room that exists.
+   */
+  private readonly apiKey: string;
+  private readonly apiSecret: string;
 
-  constructor(private readonly config: AppEnv) {
+  /**
+   * Built for ONE project.
+   *
+   * `project` defaults to the deployment's own, which is what every caller wanted while a
+   * single project served everyone. An organization that brings its own passes it instead, and
+   * the clients below are bound to that server for the life of this adapter -- there is no
+   * per-request switching, because a client that could point anywhere is a client that can
+   * point at the wrong place.
+   */
+  constructor(
+    private readonly config: AppEnv,
+    project?: { url: string; apiKey: string; apiSecret: string },
+  ) {
     if (config.RUNTIME_REALTIME_PROVIDER !== "livekit") {
       throw new Error("LiveKitRoomAdapter cannot be constructed while realtime transport is disabled.");
     }
-    this.serverUrl = config.LIVEKIT_URL;
-    this.rooms = new RoomServiceClient(
-      config.LIVEKIT_URL,
-      config.LIVEKIT_API_KEY,
-      config.LIVEKIT_API_SECRET,
-      { requestTimeout: config.LIVEKIT_REQUEST_TIMEOUT_SECONDS },
-    );
-    this.dispatches = new AgentDispatchClient(
-      config.LIVEKIT_URL,
-      config.LIVEKIT_API_KEY,
-      config.LIVEKIT_API_SECRET,
-      { requestTimeout: config.LIVEKIT_REQUEST_TIMEOUT_SECONDS },
-    );
+    const url = project?.url ?? config.LIVEKIT_URL;
+    const apiKey = project?.apiKey ?? config.LIVEKIT_API_KEY;
+    const apiSecret = project?.apiSecret ?? config.LIVEKIT_API_SECRET;
+    this.serverUrl = url;
+    this.apiKey = apiKey;
+    this.apiSecret = apiSecret;
+    this.rooms = new RoomServiceClient(url, apiKey, apiSecret, {
+      requestTimeout: config.LIVEKIT_REQUEST_TIMEOUT_SECONDS,
+    });
+    this.dispatches = new AgentDispatchClient(url, apiKey, apiSecret, {
+      requestTimeout: config.LIVEKIT_REQUEST_TIMEOUT_SECONDS,
+    });
   }
 
   async ensureAgentDispatch(input: EnsureRuntimeAgentDispatchInput): Promise<{ dispatchId: string }> {
@@ -86,7 +106,7 @@ export class LiveKitRoomAdapter implements RuntimeRoomAdapter {
 
   async mintParticipant(input: MintRuntimeParticipantInput): Promise<{ participantToken: string; expiresAt: Date }> {
     const ttl = this.config.LIVEKIT_PARTICIPANT_TOKEN_TTL_SECONDS;
-    const token = new AccessToken(this.config.LIVEKIT_API_KEY, this.config.LIVEKIT_API_SECRET, {
+    const token = new AccessToken(this.apiKey, this.apiSecret, {
       identity: input.identity,
       name: input.name,
       metadata: input.metadata,

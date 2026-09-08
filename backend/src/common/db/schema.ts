@@ -1224,6 +1224,8 @@ export const runtimeSessions = pgTable(
     assistantVersionId: text("assistant_version_id").notNull().references(() => assistantVersions.id, { onDelete: "restrict" }),
     provider: text("provider").$type<"livekit">().notNull(),
     providerRoomName: text("provider_room_name").notNull(),
+    /** The LiveKit project the room was created in. NULL predates per-organization projects. */
+    providerServerUrl: text("provider_server_url"),
     dispatchIdempotencyKey: text("dispatch_idempotency_key").notNull(),
     providerAgentDispatchId: text("provider_agent_dispatch_id"),
     state: runtimeSessionStateEnum("state").notNull(),

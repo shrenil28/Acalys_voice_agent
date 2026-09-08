@@ -9,6 +9,7 @@ import type { Principal } from "../../common/http/request-context.js";
 import { sha256Hex } from "../../common/security/hashing.js";
 import { newId } from "../../common/security/ids.js";
 import { RUNTIME_ROOM_ADAPTER, type RuntimeRoomAdapter } from "./runtime-room-adapter.js";
+import { LiveKitRoomAdapterFactory } from "./livekit-room-adapter.factory.js";
 
 export type WebRuntimeAdmission = {
   sessionId: string;
@@ -24,7 +25,24 @@ export class WebRuntimeAdmissionService {
   constructor(
     private readonly database: Database,
     @Inject(RUNTIME_ROOM_ADAPTER) private readonly rooms: RuntimeRoomAdapter,
+    /**
+     * Absent means this deployment has exactly one project, so the injected adapter answers
+     * for every organization -- the pre-5b behaviour, and what a test with a fake adapter wants.
+     */
+    private readonly roomAdapters?: LiveKitRoomAdapterFactory,
   ) {}
+
+  /**
+   * The adapter for the project this session's room was created in.
+   *
+   * Both the token and the URL handed to the browser must come from it. A token signed by the
+   * deployment's project for a room in the organization's would be rejected at connect, and a
+   * URL pointing at the wrong server would send the browser somewhere the room does not exist.
+   */
+  private async adapterFor(orgId: string, frozenUrl: string | null): Promise<RuntimeRoomAdapter> {
+    if (!this.roomAdapters) return this.rooms;
+    return this.roomAdapters.forFrozenProject(orgId, frozenUrl);
+  }
 
   async admit(orgId: string, callId: string, principal: Principal, requestId?: string): Promise<WebRuntimeAdmission> {
     try {
@@ -68,7 +86,8 @@ export class WebRuntimeAdmissionService {
 
         const actorId = principal.actorId ?? "anonymous";
         const identity = `web_${sha256Hex(`${orgId}\0${callId}\0${principal.authType}\0${actorId}`).slice(0, 40)}`;
-        const minted = await this.rooms.mintParticipant({
+        const rooms = await this.adapterFor(orgId, session.providerServerUrl);
+        const minted = await rooms.mintParticipant({
           roomName: session.providerRoomName,
           identity,
           name: "Web caller",
@@ -90,7 +109,7 @@ export class WebRuntimeAdmissionService {
         return {
           sessionId: session.id,
           provider: "livekit" as const,
-          serverUrl: this.rooms.serverUrl,
+          serverUrl: rooms.serverUrl,
           participantToken: minted.participantToken,
           expiresAt: minted.expiresAt.toISOString(),
         };

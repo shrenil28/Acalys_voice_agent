@@ -69,7 +69,7 @@ checked is a Call that fails in front of a customer.
 | 4A | Usage recording and cost attribution | **COMPLETE (local); canonical CI pending** |
 | 4B | Per-organization quotas and their enforcement | **COMPLETE (local); canonical CI pending** |
 | 5 | Provider breadth: ElevenLabs voice | **COMPLETE (local); canonical CI pending** |
-| 5b | LiveKit per-organization credentials | **COMPLETE (local); canonical CI pending** — credential and policy only, media plane not yet routed |
+| 5b | LiveKit per-organization credentials | **COMPLETE (local); canonical CI pending** |
 | 6 | Per-organization Knowledge Base embedding credentials | **ACCEPTED** — merged in PR #25 |
 
 Rounds 3A-3D merged in [PR #23](https://github.com/shrenil28/Acalys_voice_agent/pull/23), and
@@ -1071,13 +1071,42 @@ rather than letting a later reader assume LiveKit was checked like the other ten
 | compare raw URL strings instead of origins | 3 failures |
 | echo the served project list back to the customer | 1 failure, the disclosure test |
 
+## Routing the media plane
+
+`LiveKitProjectResolver` answers with the organization's project or the deployment's, and the
+room adapter is built for ONE project and cached by URL. The project is frozen on the session
+(migration `0068`) and made immutable by trigger: a room cannot move, so every later reach for
+it -- a reconnect, a browser re-fetching connection details, a dispatcher retry -- addresses the
+server it was created on.
+
+Serveability is re-checked at provisioning as well as at save. The two are separated by time:
+an operator can remove a project from the served list after a credential naming it was stored,
+and trusting the earlier check would then create rooms nothing answers.
+
+### Two bugs this surfaced
+
+- **Participant tokens were signed with the DEPLOYMENT's key** (`this.config.LIVEKIT_API_KEY`).
+  For a room in a customer's project that token is rejected at connect: the browser fails to
+  join a room that exists. The adapter now signs with the project's own pair.
+- **Cleanup addressed the wrong project**, which would silently leave a customer's room and
+  agent dispatch behind, holding their LiveKit capacity for a Call that had ended.
+
+Both share the round's central shape: nothing throws where the mistake is, and the symptom
+appears somewhere unrelated.
+
+### A cost stated rather than hidden
+
+Adapters are cached per project for the process lifetime, so a rotated LiveKit secret needs a
+worker restart. The alternative is a decrypt and a query on every admission to serve a rotation
+that is rare and already accompanied by a deployment change, since the worker fleet must be
+re-registered too.
+
 ## Not in 5b
 
-- **Routing the media plane.** The credential is stored, validated and safe, but room creation
-  still uses the deployment's project. That is the next commit, and it is now unblocked: the
-  dangerous case can no longer be configured.
 - **Provider-side key verification.** Whether the key and secret are actually valid at LiveKit
   is unchecked; only whether the project can be served is.
+- **A worker fleet manager.** Serving an organization's project still means an operator runs a
+  worker registered with it and lists it. Nothing here provisions that.
 
 ---
 
