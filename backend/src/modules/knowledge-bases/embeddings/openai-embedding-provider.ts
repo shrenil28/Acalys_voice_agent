@@ -49,7 +49,9 @@ export class OpenAiEmbeddingProvider extends EmbeddingProvider {
     inputs: readonly string[],
     credential: EmbeddingCredential,
   ): Promise<EmbeddingBatchResult> {
-    if (inputs.length === 0) return { vectors: [], modelKey: this.modelKey };
+    // No inputs means no request was made, so nothing was charged -- zero here is a fact,
+    // not an absence of information.
+    if (inputs.length === 0) return { vectors: [], modelKey: this.modelKey, billedTokens: 0 };
     if (inputs.length > this.maxBatch) {
       throw new EmbeddingError("embedding_batch_too_large",
         `Batch of ${inputs.length} exceeds the ${this.maxBatch} input limit.`, false);
@@ -110,7 +112,7 @@ export class OpenAiEmbeddingProvider extends EmbeddingProvider {
       vectors.push(normalizeVector(Float32Array.from(raw as number[])));
     }
     this.verify(inputs, vectors);
-    return { vectors, modelKey: this.modelKey };
+    return { vectors, modelKey: this.modelKey, billedTokens: readTokenUsage(payload) };
   }
 
   private async readBounded(response: Response): Promise<unknown> {
@@ -136,4 +138,19 @@ export class OpenAiEmbeddingProvider extends EmbeddingProvider {
       throw new EmbeddingError("embedding_response_malformed", "The embedding response was not valid JSON.", true);
     }
   }
+}
+
+/**
+ * The token count the provider charged for, when it reports one.
+ *
+ * Read defensively and never inferred. A count that is missing, negative or not a finite
+ * number becomes `null` rather than a guess, because a fabricated quantity here is a wrong
+ * number on a customer's usage record that nothing downstream could detect as wrong.
+ */
+function readTokenUsage(payload: unknown): number | null {
+  const usage = (payload as { usage?: unknown }).usage;
+  if (typeof usage !== "object" || usage === null) return null;
+  const total = (usage as { total_tokens?: unknown }).total_tokens;
+  if (typeof total !== "number" || !Number.isFinite(total) || total < 0) return null;
+  return total;
 }

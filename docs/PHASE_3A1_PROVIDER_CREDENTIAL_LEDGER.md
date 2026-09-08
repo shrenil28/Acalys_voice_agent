@@ -66,9 +66,10 @@ checked is a Call that fails in front of a customer.
 | 3B | Provider error normalization | **ACCEPTED** — merged in PR #23 |
 | 3C | Voice failure falls back instead of ending the Call | **ACCEPTED** — merged in PR #23 |
 | 3D | Tool-header / key-rotation incompatibility | **ACCEPTED** — merged in PR #23 |
-| 4 | Per-organization quotas, usage and cost attribution | not started |
+| 4A | Usage recording and cost attribution | **COMPLETE (local); canonical CI pending** |
+| 4B | Per-organization quotas and their enforcement | not started |
 | 5 | LiveKit and remaining provider breadth | not started |
-| 6 | Per-organization Knowledge Base embedding credentials | **COMPLETE (local); canonical CI pending** |
+| 6 | Per-organization Knowledge Base embedding credentials | **ACCEPTED** — merged in PR #25 |
 
 Rounds 3A-3D merged in [PR #23](https://github.com/shrenil28/Acalys_voice_agent/pull/23), and
 Files/KB in [PR #24](https://github.com/shrenil28/Acalys_voice_agent/pull/24), which together
@@ -894,6 +895,82 @@ integration                         855/855   (69 files)
 No migration: `fallbackPlan` is optional configuration inside the existing Assistant
 `configuration` and version-snapshot JSON, so published versions that predate it parse
 unchanged and no snapshot hash moves.
+
+---
+
+# ROUND 4A — what an organization used, and whose account paid for it
+
+## A standing instruction was overridden, deliberately
+
+`KNOWLEDGE_BASE_SOURCES_PLAN.md` §12 records "Usage metering -- excluded by standing
+instruction". That exclusion was raised before this round started and the decision was to build
+**full Round 4 including metering**. Recorded here so a later reader finds a decision rather
+than what looks like drift, and so the plan document's exclusion is known to be superseded
+rather than forgotten.
+
+Round 4 is taken in slices, as Rounds 3A-3D were, because it bundles three separable things.
+4A is the recording primitive the rest consumes.
+
+## The gap
+
+Rounds 1, 2, 3A and 6 decided WHICH account a unit of work authenticates against. Nothing
+recorded the consequence, so a deployment could answer "whose key ran this" but neither "how
+much has this organization used" nor "what is Acalys paying for on behalf of customers who
+brought no key". Migration `0065` adds `provider_usage_events`.
+
+## Two questions, one row
+
+```text
+usage  -- how much did this organization consume   (always recorded)
+cost   -- whose provider account bore it           (recorded when there IS an account)
+```
+
+They diverge, which is why `account_kind` has three values rather than two. A deployment whose
+embedding provider runs locally bills nobody, but the organization still consumed work a quota
+must be able to stop. Recording usage only where money changed hands would make such a
+deployment **unlimited** -- the opposite of what a quota is for -- so `none` records the
+consumption and positively states that no account bore it.
+
+## Decisions that are easy to get wrong
+
+- **`credential_id` is not a foreign key.** A credential is deleted when a customer revokes it,
+  and an accounting row that vanishes with it cannot be reconciled against a provider invoice.
+- **`null` tokens is not zero.** The OpenAI response carries `usage.total_tokens`, which was
+  being discarded; it is now parsed defensively. A provider that reports nothing records
+  `requests` instead, because a fabricated zero would make real work look free to every quota
+  and every reconciliation reading that total.
+- **`numeric`, not floating point.** A month's sum must not depend on the order rows were added.
+- **Immutable by trigger.** A correction is a new row. A record that can be rewritten is not
+  evidence.
+- **The account travels with the credential.** Attribution reads what the request actually
+  used rather than resolving again; a rotation landing in between would otherwise attribute
+  work to a credential that did not pay for it.
+
+## Counting once
+
+Every producer retries. An ingestion job that embedded successfully and then failed before
+committing runs again and re-reports. Uniqueness is `(org_id, resource_kind, resource_id, unit)`
+and is enforced by the DATABASE, not by a check-then-insert -- two workers racing the same job
+would both pass a check. The duplicate is swallowed rather than raised, because the second
+report is not an error; raising would fail a job that had genuinely succeeded, which would then
+retry and fail again.
+
+The `unit` in that key is load-bearing: one unit of work may be measured two ways (a Call
+records seconds and requests), and a key without it would keep only the first.
+
+## Mutation results
+
+| Mutation | Result |
+| --- | --- |
+| dedupe key drops `unit` (index and service aligned) | 1 failure, the units test |
+| uniqueness and conflict guard removed entirely | 1 failure, the double-count test |
+| dedupe key drops `unit` in the index only | 7 failures -- detected, but a loud break rather than a precise one |
+
+## Not in 4A
+
+- **Quota enforcement** -- 4B. This round records; nothing yet refuses.
+- **Call-side recording.** The two Knowledge Base paths record; a Call's seconds do not yet.
+  Calls are the larger cost and belong with the runtime worker rather than bolted on here.
 
 ---
 

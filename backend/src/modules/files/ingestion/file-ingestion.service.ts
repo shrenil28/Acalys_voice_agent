@@ -11,6 +11,7 @@ import { extractHtmlTitle, htmlToText } from "./website/html-text.js";
 import { WebsiteFetcher } from "./website/website-fetcher.js";
 import { EmbeddingError, EmbeddingProvider, encodeEmbedding } from "../../knowledge-bases/embeddings/embedding-provider.js";
 import { EmbeddingCredentialService } from "../../knowledge-bases/embeddings/embedding-credential.service.js";
+import { ProviderUsageService, usageAccountOf } from "../../usage/provider-usage.service.js";
 import { VectorIndex } from "../../knowledge-bases/index/vector-index.js";
 import { chunkDocument, normalizeChunkConfig, type ChunkConfig } from "./chunker.js";
 import { DocumentParseError, type ParsedDocument } from "./parsers/document-parser.js";
@@ -112,6 +113,7 @@ export class FileIngestionService {
     private readonly storage: ObjectStorage,
     private readonly embeddings: EmbeddingProvider,
     private readonly credentials: EmbeddingCredentialService,
+    private readonly usage: ProviderUsageService,
     private readonly index: VectorIndex,
     private readonly website: WebsiteFetcher,
   ) {}
@@ -246,7 +248,7 @@ export class FileIngestionService {
      */
     let vectors: readonly Float32Array[];
     try {
-      vectors = await this.embedChunks(orgId, chunked.chunks.map((chunk) => chunk.content));
+      vectors = await this.embedChunks(orgId, fileId, chunked.chunks.map((chunk) => chunk.content));
     } catch (error) {
       if (error instanceof EmbeddingError) {
         return this.fail(orgId, fileId, error.code, error.message, error.retryable);
@@ -510,17 +512,46 @@ export class FileIngestionService {
    * this attempt's vectors but nothing already committed: the chunks and embeddings are
    * written together at the end, so a retry recomputes rather than half-writing.
    */
-  private async embedChunks(orgId: string, contents: readonly string[]): Promise<readonly Float32Array[]> {
+  private async embedChunks(
+    orgId: string,
+    fileId: string,
+    contents: readonly string[],
+  ): Promise<readonly Float32Array[]> {
     const batchSize = Math.max(1, Math.min(this.embeddings.maxBatch, env().EMBEDDING_MAX_BATCH));
     // Resolved once for the file, not per batch: every batch of one document bills the same
     // account, and re-reading the credential between batches would let a rotation land
     // half-way through a single file's embeddings.
     const credential = await this.credentials.forProvider(this.embeddings, orgId);
     const vectors: Float32Array[] = [];
+    // Accumulated across batches and recorded ONCE, keyed on the file. A file is one unit of
+    // work however many requests it takes, and a job that fails after embedding and retries
+    // must not bill twice -- the database enforces that, and this keeps the key honest.
+    let tokens = 0;
+    let reportedTokens = false;
+    let requests = 0;
     for (let start = 0; start < contents.length; start += batchSize) {
       const result = await this.embeddings.embed(contents.slice(start, start + batchSize), credential);
       vectors.push(...result.vectors);
+      requests += 1;
+      if (result.billedTokens !== null) {
+        tokens += result.billedTokens;
+        reportedTokens = true;
+      }
     }
+
+    const account = usageAccountOf(credential);
+    // Tokens when the provider reports them, requests when it does not. Recording zero tokens
+    // for a provider that simply does not report would make real work look free, and every
+    // quota and reconciliation reading that total would be wrong in the same direction.
+    await this.usage.record({
+      orgId,
+      providerKey: this.embeddings.billingProviderKey ?? this.embeddings.provider,
+      unit: reportedTokens ? "tokens" : "requests",
+      quantity: reportedTokens ? tokens : requests,
+      account,
+      resourceKind: "file_ingestion",
+      resourceId: fileId,
+    });
     return vectors;
   }
 

@@ -3,7 +3,9 @@ import { and, eq, inArray, isNull } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
 import { files } from "../../common/db/schema.js";
 import { EmbeddingProvider, normalizeVector } from "./embeddings/embedding-provider.js";
+import { newId } from "../../common/security/ids.js";
 import { EmbeddingCredentialService } from "./embeddings/embedding-credential.service.js";
+import { ProviderUsageService, usageAccountOf } from "../usage/provider-usage.service.js";
 import { VectorIndex } from "./index/vector-index.js";
 import type { QueryKnowledgeBase } from "./knowledge-base.schemas.js";
 
@@ -65,6 +67,7 @@ export class KnowledgeBaseRetrievalService {
     private readonly embeddings: EmbeddingProvider,
     private readonly index: VectorIndex,
     private readonly credentials: EmbeddingCredentialService,
+    private readonly usage: ProviderUsageService,
   ) {}
 
   async query(orgId: string, input: QueryKnowledgeBase): Promise<RetrievalResult> {
@@ -82,10 +85,21 @@ export class KnowledgeBaseRetrievalService {
 
     // The query is embedded on the SAME account the organization's chunks were, so a
     // customer is not billed for ingestion and Acalys for every search over it.
-    const embedded = await this.embeddings.embed(
-      [input.query],
-      await this.credentials.forProvider(this.embeddings, orgId),
-    );
+    const credential = await this.credentials.forProvider(this.embeddings, orgId);
+    const embedded = await this.embeddings.embed([input.query], credential);
+
+    // A query is a unit of work in its own right, and it is the one an organization performs
+    // most often. Keyed on a fresh id rather than on the file set: two identical searches are
+    // two searches, and collapsing them would under-count the thing done most.
+    await this.usage.record({
+      orgId,
+      providerKey: this.embeddings.billingProviderKey ?? this.embeddings.provider,
+      unit: embedded.billedTokens !== null ? "tokens" : "requests",
+      quantity: embedded.billedTokens ?? 1,
+      account: usageAccountOf(credential),
+      resourceKind: "kb_query",
+      resourceId: newId("providerUsageEvent"),
+    });
     const found = await this.index.search({
       orgId,
       fileIds: searchable,

@@ -100,7 +100,7 @@ export class EmbeddingCredentialService {
         );
       }
       const secret = await this.decrypt(orgId, row);
-      return { secret: () => secret };
+      return { secret: () => secret, accountKind: "organization", credentialId: row.id };
     }
 
     // No organization credential. The platform account is the compatibility path, not a

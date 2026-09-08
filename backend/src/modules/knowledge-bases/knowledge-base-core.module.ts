@@ -3,6 +3,7 @@ import { env } from "../../config/env.js";
 import { Database } from "../../common/db/database.js";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { SecurityModule } from "../../common/security/security.module.js";
+import { ProviderUsageService } from "../usage/provider-usage.service.js";
 import { DeterministicEmbeddingProvider } from "./embeddings/deterministic-embedding-provider.js";
 import { EmbeddingCredentialService } from "./embeddings/embedding-credential.service.js";
 import { EmbeddingProvider } from "./embeddings/embedding-provider.js";
@@ -61,9 +62,13 @@ import { KnowledgeBaseRetrievalService } from "./knowledge-base-retrieval.servic
       useFactory: (database: Database, encryption: EncryptionService) =>
         new EmbeddingCredentialService(database, encryption, env().OPENAI_API_KEY ?? ""),
     },
+    ProviderUsageService,
     KnowledgeBaseRetrievalService,
     { provide: VectorIndex, useClass: ResolvedVectorIndex },
   ],
-  exports: [EmbeddingProvider, EmbeddingCredentialService, KnowledgeBaseRetrievalService, VectorIndex],
+  exports: [
+    EmbeddingProvider, EmbeddingCredentialService, ProviderUsageService,
+    KnowledgeBaseRetrievalService, VectorIndex,
+  ],
 })
 export class KnowledgeBaseCoreModule {}
