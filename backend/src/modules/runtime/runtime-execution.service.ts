@@ -135,6 +135,9 @@ export class RuntimeExecutionService {
             conversationType: "voice",
             ...(phoneNumber?.provider ? { provider: phoneNumber.provider } : {}),
           },
+          // The account this Call bills, read from the durable resolution like everything else
+          // here. References only; the worker decrypts.
+          providerAccounts: resolution.providerCredentials,
           // Read from the durable resolution, never from current Squad state.
           ...(resolution.squadId && resolution.squadEntryMemberName
             ? {

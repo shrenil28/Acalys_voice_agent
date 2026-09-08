@@ -1,3 +1,4 @@
+import type { FrozenProviderAccount } from "../credentials/provider-account-resolver.service.js";
 import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import type {
   ModelAdapter, RealtimeAdapter, RealtimeSession, RuntimeContextMessage, RuntimeConversationMessage,
@@ -36,6 +37,15 @@ import type { RuntimeExecutionAuthority } from "./runtime-execution-fence.js";
 export type AdmittedAssistantRuntime = {
   /** Carried so the worker can resolve org-scoped Tools without a second lookup. */
   orgId: string;
+  /**
+   * Which provider account this Call was admitted against, per provider.
+   *
+   * REFERENCES, exactly as frozen at admission -- never secret material. The worker turns them
+   * into secrets through `RuntimeProviderSecretsService`, in its own process, and holds the
+   * result in a lookup function rather than anywhere this object can reach. Empty for a Call
+   * admitted before migration 0058, which falls back to the platform account per provider.
+   */
+  providerAccounts?: ReadonlyArray<FrozenProviderAccount>;
   /**
    * The Squad this Call was admitted to, and the members frozen with it.
    *

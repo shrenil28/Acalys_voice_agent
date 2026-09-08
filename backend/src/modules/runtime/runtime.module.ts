@@ -6,6 +6,7 @@ import { env } from "../../config/env.js";
 import { LiveKitRoomAdapter } from "./adapters/livekit-room-adapter.js";
 import { UnavailableRuntimeRoomAdapter } from "./adapters/unavailable-room-adapter.js";
 import { RUNTIME_ROOM_ADAPTER } from "./runtime-room-adapter.js";
+import { RuntimeProviderSecretsService } from "./runtime-provider-secrets.service.js";
 import { WebRuntimeAdmissionService } from "./web-runtime-admission.service.js";
 import { RuntimeProvisioningService } from "./runtime-provisioning.service.js";
 import { RuntimeExecutionService } from "./runtime-execution.service.js";
@@ -71,6 +72,7 @@ import { CallArtifactHistoryResolutionService } from "./context-history/call-art
     RecordingRestatementService,
     CallArtifactHistoryResolutionService,
     WebRuntimeAdmissionService,
+    RuntimeProviderSecretsService,
     RuntimeProvisioningService,
     RuntimeExecutionService,
     RuntimeToolResolutionService,
@@ -100,6 +102,7 @@ import { CallArtifactHistoryResolutionService } from "./context-history/call-art
     RecordingRestatementService,
     CallArtifactHistoryResolutionService,
     WebRuntimeAdmissionService,
+    RuntimeProviderSecretsService,
     RuntimeProvisioningService,
     RuntimeExecutionService,
     RuntimeToolResolutionService,

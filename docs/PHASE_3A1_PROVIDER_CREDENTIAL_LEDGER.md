@@ -60,9 +60,10 @@ checked is a Call that fails in front of a customer.
 
 | Round | Boundary | Status |
 |---|---|---|
-| **1** | Provider registry, provider-family credentials, capability derivation, verification on save | **COMPLETE (local); canonical CI pending** |
-| 2 | Selection policy + resolution frozen at Call admission | **COMPLETE (local); canonical CI pending** |
-| 3 | Worker-side decryption boundary and provider error normalization | not started |
+| **1** | Provider registry, provider-family credentials, capability derivation, verification on save | **ACCEPTED** — canonical CI green |
+| 2 | Selection policy + resolution frozen at Call admission | **ACCEPTED** — canonical CI green |
+| 3A | Worker-side decryption boundary | **IN PROGRESS** |
+| 3B | Provider error normalization | not started |
 | 4 | Per-organization quotas, usage and cost attribution | not started |
 | 5 | LiveKit and remaining provider breadth | not started |
 
@@ -609,3 +610,106 @@ Round 3 makes the worker resolve `credentialId` to a secret inside the runtime p
 it there and nowhere else, and normalize provider errors. **The worker still reads the platform
 key today** — Round 2 decided and recorded the account; it did not change what the worker does
 with it.
+
+---
+
+# ROUND 3A — the worker decrypts, and nothing else does
+
+Round 3 is split. The decryption boundary and provider error normalization share a round in the
+original plan but not a design: one is about where a secret may exist, the other is about what a
+Call reports when a provider refuses it. Taking them together would have meant shipping half of
+each, so 3A closes the boundary and 3B is stated below with its own scope.
+
+## 3A.1 Where a provider secret is allowed to exist
+
+```text
+control plane   decides WHICH account a Call bills          (Round 2)   never sees a key
+worker          turns that reference into a secret          (Round 3A)  the only plaintext
+adapter         is handed the secret and drives a provider              holds it, logs nothing
+```
+
+The control plane never needed the key to choose the account, which is why Round 2's resolver
+was corrected to stop reading `OPENAI_API_KEY` in the API process. `RuntimeProviderSecretsService`
+lives in the runtime module and is invoked from `runtime-worker.ts`, so plaintext exists only in
+the media worker, only between resolution and an adapter constructor.
+
+**Resolved eagerly, before the session starts.** A key that cannot be resolved must stop the
+Call before a caller is connected, not part-way through a sentence when the voice adapter first
+needs one — the same reasoning that puts `assertExecutablePipeline` at admission.
+
+**Held as a lookup function, not a record.** `RuntimeProviderSecrets` exposes `forProvider()`
+and nothing else, so `JSON.stringify` of a session, an admission or an adapter finds no key
+material to sweep up, and there is no object to `console.log` or spread into a diagnostic. A
+contract test asserts the worker never stringifies, spreads or logs it, and that the resolver
+itself contains no logging call at all.
+
+## 3A.2 The case that would have billed the wrong party
+
+`acalys` and `deepgram` voices are both synthesized through Deepgram. An organization that
+brings its own Deepgram key must have it used for a `deepgram` voice and **not** for the managed
+`acalys` voice, which is Acalys' product on Acalys' account.
+
+`ProviderVoiceAdapter` previously took `{ deepgramApiKey, openaiApiKey }`. That shape cannot
+express this: one field would have to serve both providers, and whichever way it was set, one of
+the two would bill the wrong party. It now takes a per-provider lookup and asks for its own
+provider key by name — `acalys` asks for `acalys`, which the resolver routes to the platform
+account because the registry says `acalys` accepts no customer credential.
+
+## 3A.3 What a failure may say
+
+Every refusal names the provider and nothing else. A decrypt failure's own message can quote
+ciphertext, so no branch passes the cause through:
+
+```text
+RUNTIME_PROVIDER_SECRET_UNAVAILABLE          no account of any kind backs this provider
+RUNTIME_PROVIDER_CREDENTIAL_GONE             deleted between admission and execution
+RUNTIME_PROVIDER_CREDENTIAL_KEY_UNAVAILABLE  this worker does not hold the encryption key
+RUNTIME_PROVIDER_CREDENTIAL_UNDECRYPTABLE    the ciphertext failed authentication
+```
+
+A deleted credential is **refused, not fallen back on**. Silently using the platform account
+instead would mean a customer who revoked a key has Acalys quietly pay for the traffic.
+
+## 3A.4 Rotation during a Call
+
+The reference is frozen; the material is not. A Call already running keeps the secret it
+resolved at start, and the next Call — or the next resolution — picks up the rotated one. That
+is the behaviour a compromised key requires, and it is proven both ways in the integration
+suite: a rotation is visible to a new resolution and invisible to an already-resolved bundle.
+
+## 3A.5 Deliberately unchanged
+
+`runtimeWorkerEnv()` still requires `OPENAI_API_KEY` and `DEEPGRAM_API_KEY` before the worker
+accepts a job. That is correct while the platform account is the fallback for every organization
+that brings no credential. A deployment where every tenant brings their own keys could drop
+them, and that is a Round 5 question, not one to answer by relaxing a fail-closed check now.
+
+---
+
+# ROUND 3B — provider error normalization (not started)
+
+The remaining half of the original Round 3, stated so its absence is not read as oversight.
+
+When a provider refuses or fails mid-Call — a revoked key, a rate limit, a regional block, an
+outage — the runtime currently surfaces whatever the provider SDK threw. That is wrong in two
+directions: it can carry provider text (and, for an authentication failure, the key that was
+sent) into a Call failure reason, and it gives an operator no stable taxonomy to alert on.
+
+3B owes a normalized failure taxonomy, a mapping from each executable adapter, and a decision
+about which classes are retryable mid-Call versus terminal. It is deliberately not started here.
+
+---
+
+## Canonical CI acceptance — Rounds 1 and 2
+
+**GitHub Actions run `34185369638` on `main` at `67b8c8c`: all six jobs green** —
+`repository-hygiene`, `frontend`, `backend`, `playwright-e2e`,
+`production-boot-gateway-smoke`, `containers`.
+
+That run covers both rounds together. PR #22 was merged on the maintainer's explicit
+instruction before Round 2 had ever been through canonical CI, which was flagged at the time as
+the one consequence of pushing Round 2 onto the open PR branch; `backend` passing on `main` is
+what closes it. Nothing needed fixing after the merge.
+
+The two jobs that cannot be run locally — `production-boot-gateway-smoke` and the container
+builds — passed here for the first time on this code.
