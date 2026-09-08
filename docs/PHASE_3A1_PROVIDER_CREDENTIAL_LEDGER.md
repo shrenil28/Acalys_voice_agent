@@ -62,12 +62,16 @@ checked is a Call that fails in front of a customer.
 |---|---|---|
 | **1** | Provider registry, provider-family credentials, capability derivation, verification on save | **ACCEPTED** — canonical CI green |
 | 2 | Selection policy + resolution frozen at Call admission | **ACCEPTED** — canonical CI green |
-| 3A | Worker-side decryption boundary | **COMPLETE (local); canonical CI running on PR #23** |
-| 3B | Provider error normalization | **COMPLETE (local); canonical CI pending** |
-| 3D | Tool-header / key-rotation incompatibility | **COMPLETE (local); canonical CI pending** |
+| 3A | Worker-side decryption boundary | **COMPLETE** — canonical CI green on PR #23, not merged |
+| 3B | Provider error normalization | **COMPLETE** — canonical CI green on PR #23, not merged |
+| 3C | Voice failure falls back instead of ending the Call | **COMPLETE** — canonical CI green on PR #23, not merged |
+| 3D | Tool-header / key-rotation incompatibility | **COMPLETE** — canonical CI green on PR #23, not merged |
 | 4 | Per-organization quotas, usage and cost attribution | not started |
-| 6 | Per-organization Knowledge Base embedding credentials | not started — blocked on Files/KB landing |
 | 5 | LiveKit and remaining provider breadth | not started |
+| 6 | Per-organization Knowledge Base embedding credentials | not started — blocked on PR #23 and PR #24 both merging |
+
+Rounds 3A-3D are green on [PR #23](https://github.com/shrenil28/Acalys_voice_agent/pull/23) and
+awaiting a merge decision. "Green on a PR" is not "accepted": accepted means merged to `main`.
 
 The ordering is forced, not preferential. Round 2 cannot resolve a credential that Round 1 has
 no way to create; Round 4 cannot attribute cost to an account Round 2 has not yet selected.
@@ -949,6 +953,16 @@ Blocked on Files/KB landing, and on PR #23, because the fix needs
 `RuntimeProviderSecretsService` from Round 3A. Order: merge PR #23, merge Files/KB, then this
 round on a branch off the merged `main`. Writing it before either would mean writing against
 modules that are not on `main`.
+
+**Status, 8 September 2026.** Both prerequisites are now open PRs, neither merged:
+
+| | PR | State |
+| --- | --- | --- |
+| Phase 3A.1 Rounds 3A-3D | [#23](https://github.com/shrenil28/Acalys_voice_agent/pull/23) | green, mergeable |
+| Files & Knowledge Base | [#24](https://github.com/shrenil28/Acalys_voice_agent/pull/24) | opened, CI pending |
+
+Migrations were numbered so the two do not collide -- 3A.1 holds `0057`-`0059`, Files/KB holds
+`0060`-`0064` -- so they may merge in either order. This round starts once both are on `main`.
 
 ---
 
