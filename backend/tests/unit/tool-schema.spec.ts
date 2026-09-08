@@ -77,11 +77,31 @@ describe("tool publish invariants", () => {
 
   it("enforces the Query knowledge-base requirements already surfaced by the frontend", () => {
     const query = entity("query");
-    query.query.knowledgeBases = [{ id: "x", name: "1bad-name", description: "", model: "Gemini 2.5 Flash", fileIds: [] }];
+    query.query.knowledgeBases = [{ id: "x", name: "1bad-name", description: "", model: "Gemini 2.5 Flash", fileIds: [], textIds: [] }];
     const issues = publishValidation(query);
     expect(issues).toHaveProperty("query.knowledgeBases.0.name");
     expect(issues).toHaveProperty("query.knowledgeBases.0.description");
     expect(issues).toHaveProperty("query.knowledgeBases.0.fileIds");
+  });
+
+  it("accepts a Knowledge Base built entirely from text sources", () => {
+    // A Knowledge Base needs at least one SOURCE, not at least one FILE. Requiring a file
+    // would make a Knowledge Base of pasted notes impossible to save.
+    const query = entity("query");
+    query.query.knowledgeBases = [{
+      id: "x", name: "policies", description: "Company policies",
+      model: "Gemini 2.5 Flash", fileIds: [], textIds: ["file_text_1"],
+    }];
+    expect(publishValidation(query)).not.toHaveProperty("query.knowledgeBases.0.fileIds");
+  });
+
+  it("still refuses a Knowledge Base with no sources of any kind", () => {
+    const query = entity("query");
+    query.query.knowledgeBases = [{
+      id: "x", name: "empty", description: "Nothing here",
+      model: "Gemini 2.5 Flash", fileIds: [], textIds: [],
+    }];
+    expect(publishValidation(query)).toHaveProperty("query.knowledgeBases.0.fileIds");
   });
 
   it("blocks literal-private outbound URLs and header injection at publish time", () => {

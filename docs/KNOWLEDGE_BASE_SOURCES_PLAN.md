@@ -325,7 +325,82 @@ HTTP fetching uses Node's built-in `fetch` with a pinned `lookup`, as
 
 ---
 
+## 8A. Decisions taken — 8 September 2026
+
+The four §9 questions were put to the maintainer. Three are answered; the fourth keeps the
+plan's recommendation.
+
+### 8A.1 KB model — keep it INLINE (§9.1 option b, not the plan's recommended a)
+
+> "currently use same, we will add a link field and text like that for website and text
+> sources in the tool section of the Query Tool itself"
+
+No `knowledge_sources` resource. The Query Tool's `knowledgeBases[]` entries gain `websites[]`
+and `texts[]` beside `fileIds[]`, authored in the same place a customer already picks files.
+
+**The cost, stated plainly because the plan argued against this option:** each new source type
+adds another array, which is the parallel-model shape the earlier collapse removed. Accepted
+deliberately in exchange for no breaking migration of existing Query Tool configuration and no
+reversal of a decision taken two rounds ago.
+
+### 8A.2 Where ingested content lives — `files`, widened by source
+
+This is the question the inline decision does NOT answer: a crawled page and a pasted text
+still need durable storage with generations, and chunks currently hang off `files`.
+
+The answer is already in the schema. `files` carries:
+
+```sql
+source text NOT NULL DEFAULT 'upload',
+CONSTRAINT files_source_chk CHECK (source IN ('upload')),
+```
+
+One admitted value, deliberately narrow, with a discriminator column that exists for no other
+reason than to admit more later. Widening it to `('upload', 'text', 'website')` reuses
+chunking, embedding, the vector index, generations (`processing_version` /
+`target_processing_version`), tenancy and retrieval **wholesale** — none of which has anything
+to do with a file having been uploaded.
+
+The upload-specific columns (`storage_provider`, `storage_key`, `mime_type`,
+`declared_mime_type`, `original_filename`, and the `declared_*` pair) become conditionally
+required BY SOURCE rather than unconditionally:
+
+```text
+source='upload'    requires storage and mime columns, exactly as today
+source='text'      requires them ABSENT -- there is no object and no transfer to verify
+source='website'   requires them ABSENT; the URL is the provenance
+```
+
+That is the same move migration `0031` made for `organization_credentials`, where "this
+credential has a token endpoint" moved from the column to the kind. It is what keeps this from
+being the fake-uploaded-`.txt` anti-pattern §18 forbids: a text source does not pretend to have
+been uploaded, it declares that it was not.
+
+**One source of truth.** The Query Tool config entry carries the row id plus display fields
+(the URL, the name); the CONTENT lives in the row. Storing text in both would make "which one
+is authoritative after an edit" unanswerable.
+
+### 8A.3 Crawl scheme — HTTPS-only in production (§9.3)
+
+`http` permitted only when `NODE_ENV !== production`, so the deterministic fixture server in
+tests can be plain HTTP without loosening anything real. Every destination and every redirect
+target still passes the full chain unchanged: literal-host check, DNS resolution, all resolved
+addresses public, connection pinned to the validated address.
+
+### 8A.4 Public API — dashboard-only for this phase (§9.2)
+
+Vapi KB V2 compatibility is new work, not a constraint (§3.2). Pinning a public contract to a
+source shape that has not been exercised would mean versioning or breaking it almost at once.
+
+### 8A.5 Hybrid retrieval — separate phase (§9.4, unchanged)
+
+Keeps the plan's recommendation.
+
+---
+
 ## 9. Decisions required before implementation starts
+
+> **All answered — see §8A above.** Kept for the reasoning behind each option.
 
 1. **Reintroduce a KB resource?** (§3.1 blocker.) Website and Text need a durable home.
    Options: (a) full `knowledge_sources` model above — correct, but reverses the recent

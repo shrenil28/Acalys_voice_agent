@@ -10,7 +10,7 @@ import { DashboardOriginGuard } from "../../common/security/dashboard-origin.gua
 import { PermissionGuard } from "../../common/security/permission.guard.js";
 import { parseWith } from "../../common/validation/zod.js";
 import { SessionAuthGuard } from "../auth/session-auth.guard.js";
-import { FileListSchema, InitiateFileUploadSchema, RenameFileSchema } from "./file.schemas.js";
+import { CreateTextSourceSchema, FileListSchema, InitiateFileUploadSchema, RenameFileSchema } from "./file.schemas.js";
 import { FileService } from "./file.service.js";
 
 export function requiredFileRevision(value: string | undefined): number {
@@ -65,6 +65,31 @@ export class FileController {
     if (!key) throw new ApiError(400, "IDEMPOTENCY_KEY_REQUIRED", "Provide an Idempotency-Key to initiate an upload.");
     const result = await this.filesService.initiateUpload(
       principal.orgId, parseWith(InitiateFileUploadSchema, body), { principal, requestId }, key);
+    reply.header("etag", revisionEtag(result.revision));
+    reply.header("location", `/dashboard/v1/files/${result.id}`);
+    return result;
+  }
+
+  /**
+   * Creates a text knowledge source.
+   *
+   * One step, not two: the content arrives with the request, so there is no reservation to
+   * hold open and no upload window to expire. The response is a File in `uploaded` with its
+   * ingestion already enqueued.
+   */
+  @Post("text")
+  @RequirePermissions("file:write")
+  @Header("Cache-Control", "private, no-store")
+  async createText(
+    @Body() body: unknown,
+    @Headers("idempotency-key") key: string | undefined,
+    @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ) {
+    if (!key) throw new ApiError(400, "IDEMPOTENCY_KEY_REQUIRED", "Provide an Idempotency-Key to create a text source.");
+    const result = await this.filesService.createTextSource(
+      principal.orgId, parseWith(CreateTextSourceSchema, body), { principal, requestId }, key);
     reply.header("etag", revisionEtag(result.revision));
     reply.header("location", `/dashboard/v1/files/${result.id}`);
     return result;

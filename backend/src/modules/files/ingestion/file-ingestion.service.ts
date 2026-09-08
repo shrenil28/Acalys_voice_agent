@@ -13,6 +13,18 @@ import { chunkDocument, normalizeChunkConfig, type ChunkConfig } from "./chunker
 import { DocumentParseError, type ParsedDocument } from "./parsers/document-parser.js";
 import { parserForFormat } from "./parsers/parser-registry.js";
 
+/**
+ * A text source, as the document the rest of the pipeline already understands.
+ *
+ * `chunkDocument` takes a `ParsedDocument` and has never heard of files, so a text source
+ * converges with an upload here and nothing downstream needs to know which it was. `parserId`
+ * names the producer honestly rather than borrowing a real parser's identity -- a retrieval hit
+ * should say where its text came from.
+ */
+function textSourceDocument(text: string): ParsedDocument {
+  return { parserId: "text-source", text, pages: [], notices: [] };
+}
+
 type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
 
 /** What the consumer needs back: whether to retry, and what to record. */
@@ -57,46 +69,68 @@ export class FileIngestionService {
     const { row, processingVersion } = claimed;
 
     const startedAt = Date.now();
-    let body: Buffer;
-    try {
-      body = await this.storage.get(row.storageKey);
-    } catch (error) {
-      if (error instanceof ObjectNotFoundError) {
-        // The row promises content the store does not have. No number of retries fixes
-        // that, and retrying would burn the whole attempt budget rediscovering it.
-        return this.fail(orgId, fileId, "storage_object_missing",
-          "The stored content for this file could not be found.", false);
-      }
-      return this.fail(orgId, fileId, "storage_unavailable", "Stored content could not be read.", true);
-    }
-
-    // The bytes must still be the bytes the row was accepted for. A mismatch means the
-    // object was replaced or corrupted underneath us, and indexing it would put content
-    // into a Knowledge Base that no longer matches the file the customer uploaded.
-    if (row.checksumSha256 && sha256Buffer(body) !== row.checksumSha256) {
-      return this.fail(orgId, fileId, "content_integrity_failed",
-        "Stored content no longer matches its verified checksum.", false);
-    }
-
-    const format = detectFormat(body, row.originalFilename);
-    if (!format.supported) {
-      return this.fail(orgId, fileId, format.code, unsupportedFormatMessage(format.code), false);
-    }
-
     const config = env();
+
+    /**
+     * Producing the document is where the sources differ, and the only place they differ.
+     *
+     * An upload has to be fetched, checksum-verified, format-sniffed and parsed. A text source
+     * has none of those: the content arrived with the row and is already text. Everything after
+     * this point -- chunking, embedding, indexing, the generation switch -- is identical, which
+     * is the whole reason text lives in `files` rather than in a parallel model.
+     */
     let document: ParsedDocument;
-    try {
-      document = await parserForFormat(format.format).parse(body, {
-        maxCharacters: config.FILE_MAX_EXTRACTED_CHARACTERS,
-        maxPdfPages: config.FILE_MAX_PDF_PAGES,
-      });
-    } catch (error) {
-      if (error instanceof DocumentParseError) {
-        return this.fail(orgId, fileId, error.code, error.message, error.retryable);
+    let bytesProcessed: number;
+    if (row.source === "text") {
+      if (row.textContent === null) {
+        // The database refuses a live text row with no content, so this is a broken row rather
+        // than a customer problem. Not retryable: nothing about waiting makes text appear.
+        return this.fail(orgId, fileId, "text_content_missing",
+          "This text source has no stored content.", false);
       }
-      // An unexpected parser fault is retryable: it may be an allocation failure rather
-      // than a property of the document. The attempt budget stops it looping forever.
-      return this.fail(orgId, fileId, "parse_failed", "The document could not be parsed.", true);
+      document = textSourceDocument(row.textContent);
+      bytesProcessed = Buffer.byteLength(row.textContent, "utf8");
+    } else {
+      let body: Buffer;
+      try {
+        body = await this.storage.get(row.storageKey!);
+      } catch (error) {
+        if (error instanceof ObjectNotFoundError) {
+          // The row promises content the store does not have. No number of retries fixes
+          // that, and retrying would burn the whole attempt budget rediscovering it.
+          return this.fail(orgId, fileId, "storage_object_missing",
+            "The stored content for this file could not be found.", false);
+        }
+        return this.fail(orgId, fileId, "storage_unavailable", "Stored content could not be read.", true);
+      }
+
+      // The bytes must still be the bytes the row was accepted for. A mismatch means the
+      // object was replaced or corrupted underneath us, and indexing it would put content
+      // into a Knowledge Base that no longer matches the file the customer uploaded.
+      if (row.checksumSha256 && sha256Buffer(body) !== row.checksumSha256) {
+        return this.fail(orgId, fileId, "content_integrity_failed",
+          "Stored content no longer matches its verified checksum.", false);
+      }
+
+      const format = detectFormat(body, row.originalFilename ?? "");
+      if (!format.supported) {
+        return this.fail(orgId, fileId, format.code, unsupportedFormatMessage(format.code), false);
+      }
+
+      try {
+        document = await parserForFormat(format.format).parse(body, {
+          maxCharacters: config.FILE_MAX_EXTRACTED_CHARACTERS,
+          maxPdfPages: config.FILE_MAX_PDF_PAGES,
+        });
+      } catch (error) {
+        if (error instanceof DocumentParseError) {
+          return this.fail(orgId, fileId, error.code, error.message, error.retryable);
+        }
+        // An unexpected parser fault is retryable: it may be an allocation failure rather
+        // than a property of the document. The attempt budget stops it looping forever.
+        return this.fail(orgId, fileId, "parse_failed", "The document could not be parsed.", true);
+      }
+      bytesProcessed = body.byteLength;
     }
 
     let chunkConfig: ChunkConfig;
@@ -151,7 +185,7 @@ export class FileIngestionService {
       parserId: document.parserId,
       chunkCount: chunked.chunks.length,
       textCharCount: document.text.length,
-      bytesProcessed: body.byteLength,
+      bytesProcessed,
       embeddingModel: this.embeddings.modelKey,
       durationMs: Date.now() - startedAt,
     });
@@ -412,7 +446,8 @@ export class FileIngestionService {
     // The index first: a vector pointing at content that is about to disappear would keep
     // returning a chunk whose file no longer exists.
     await this.index.forget(orgId, fileId);
-    await this.storage.delete(row.storageKey);
+    // A text source has no object to remove; its content lives in the row and goes with it.
+    if (row.storageKey !== null) await this.storage.delete(row.storageKey);
 
     await this.database.db.transaction(async (tx) => {
       const [current] = await tx.select().from(files)

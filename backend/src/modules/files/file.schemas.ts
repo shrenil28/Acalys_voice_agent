@@ -43,6 +43,26 @@ export const InitiateFileUploadSchema = z.object({
   name: z.string().trim().min(1).max(255).optional(),
 }).strict();
 
+/**
+ * Creating a text knowledge source.
+ *
+ * Deliberately NOT an upload with a synthetic filename. A text source declares what it is, and
+ * the database refuses to let it carry a storage key, a MIME type or an original filename --
+ * which is what keeps a pasted note distinguishable from an uploaded `.txt` afterwards.
+ */
+export const CreateTextSourceSchema = z.object({
+  /** Display name. Required, because unlike an upload there is no filename to fall back on. */
+  name: z.string().trim().min(1).max(255),
+  /**
+   * The text itself.
+   *
+   * Bounded well below `FILE_MAX_EXTRACTED_CHARACTERS`, which governs how much text may be
+   * pulled out of a 25MB PDF. This is text a human pasted into a form, and the same limit is
+   * enforced by a database CHECK so a caller bypassing this schema cannot exceed it either.
+   */
+  content: z.string().min(1).max(1_000_000),
+}).strict();
+
 export const FileListSchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
   after: z.string().min(1).max(100).regex(/^[a-zA-Z0-9_-]+$/).optional(),
@@ -56,5 +76,6 @@ export const RenameFileSchema = z.object({
 }).strict();
 
 export type InitiateFileUpload = z.infer<typeof InitiateFileUploadSchema>;
+export type CreateTextSource = z.infer<typeof CreateTextSourceSchema>;
 export type FileListQuery = z.infer<typeof FileListSchema>;
 export type RenameFile = z.infer<typeof RenameFileSchema>;

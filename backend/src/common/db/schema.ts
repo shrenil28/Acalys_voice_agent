@@ -1781,18 +1781,32 @@ export const files = pgTable(
     id: text("id").primaryKey(),
     orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
     name: text("name").notNull(),
-    originalFilename: text("original_filename").notNull(),
-    storageProvider: text("storage_provider").notNull(),
-    storageKey: text("storage_key").notNull(),
+    /**
+     * Upload-only columns.
+     *
+     * Nullable since migration 0063, and required BY SOURCE rather than unconditionally: a
+     * pasted text has no object, no transfer to verify, no declared MIME type and no original
+     * filename, and inventing values would make a synthetic source indistinguishable from a
+     * real upload afterwards. `files_source_shape_chk` enforces the split.
+     */
+    originalFilename: text("original_filename"),
+    storageProvider: text("storage_provider"),
+    storageKey: text("storage_key"),
     /** Sniffed server-side at finalize. The only MIME the parser selection may trust. */
-    mimeType: text("mime_type").notNull(),
-    declaredMimeType: text("declared_mime_type").notNull(),
+    mimeType: text("mime_type"),
+    declaredMimeType: text("declared_mime_type"),
     sizeBytes: bigint("size_bytes", { mode: "number" }),
     checksumSha256: text("checksum_sha256"),
     /** What the reservation promised; compared against the verified values at finalize. */
     declaredSizeBytes: bigint("declared_size_bytes", { mode: "number" }),
     declaredChecksumSha256: text("declared_checksum_sha256"),
-    source: text("source").notNull().default("upload"),
+    /**
+     * Where this row's content came from. `upload` is a transferred object; `text` is content
+     * a customer pasted, which lives in `textContent` and has no object at all.
+     */
+    source: text("source").$type<"upload" | "text">().notNull().default("upload"),
+    /** The source text for `source = "text"`, and null for every other source. */
+    textContent: text("text_content"),
     status: text("status").$type<FileStatus>().notNull().default("awaiting_upload"),
     revision: integer("revision").notNull().default(1),
     parserId: text("parser_id"),

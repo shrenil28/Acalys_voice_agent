@@ -17,7 +17,7 @@ import { env } from "../../config/env.js";
 import { DurableJobService } from "../durable-jobs/durable-job.service.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
 import { detectFormat, unsupportedFormatMessage } from "./file-content.js";
-import type { FileListQuery, InitiateFileUpload, RenameFile } from "./file.schemas.js";
+import type { CreateTextSource, FileListQuery, InitiateFileUpload, RenameFile } from "./file.schemas.js";
 import { MalwareScanUnavailableError, MalwareScanner } from "./scanning/malware-scanner.js";
 import { ObjectStorage, buildStorageKey, sha256Buffer } from "./storage/object-storage.js";
 
@@ -26,6 +26,37 @@ export const FILE_PURGE_JOB_KIND = "file.purge";
 
 type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
 type FileRow = typeof files.$inferSelect;
+
+/**
+ * A row whose content is a transferred object.
+ *
+ * Migration 0063 made the upload-only columns conditional on `source`, so every path that
+ * reaches for a storage key or an original filename now has to say which sources it serves.
+ * Narrowing here rather than asserting non-null at each site is what turns "this is an upload"
+ * from an assumption into a checked statement -- and gives a text source an honest refusal
+ * instead of a null dereference.
+ */
+type UploadFileRow = FileRow & {
+  storageProvider: string;
+  storageKey: string;
+  mimeType: string;
+  declaredMimeType: string;
+  originalFilename: string;
+};
+
+function asUpload(row: FileRow): UploadFileRow {
+  if (
+    row.source !== "upload"
+    || row.storageProvider === null || row.storageKey === null
+    || row.mimeType === null || row.declaredMimeType === null || row.originalFilename === null
+  ) {
+    throw Errors.conflict(
+      "FILE_NOT_AN_UPLOAD",
+      "This operation is only available for uploaded files. A text source has no stored object.",
+    );
+  }
+  return row as UploadFileRow;
+}
 type Context = { principal: Principal; requestId?: string };
 
 /**
@@ -40,6 +71,14 @@ export function presentFile(row: FileRow) {
   return {
     id: row.id,
     name: row.name,
+    /**
+     * Where this source's content came from.
+     *
+     * Exposed because a client cannot otherwise tell a text source from an uploaded file, and
+     * the two behave differently: only an upload has an original filename, a MIME type or
+     * something to download.
+     */
+    source: row.source,
     originalFilename: row.originalFilename,
     mimeType: row.mimeType,
     sizeBytes: row.sizeBytes,
@@ -103,6 +142,81 @@ export class FileService {
    * says where to send the content; issuing it is explicitly not a claim that anything was
    * received.
    */
+  /**
+   * Create a text knowledge source.
+   *
+   * Unlike an upload this is a SINGLE step: the content arrives with the request, so there is
+   * no reservation to hold open, no transfer to wait for and no window to expire. The row is
+   * created directly in `uploaded` -- which the lifecycle already means "content is present and
+   * verified" -- and ingestion is enqueued in the same transaction.
+   *
+   * Idempotent on the same key, matching the upload path: a client retrying after a dropped
+   * response must not end up with the same note twice in its Knowledge Base.
+   */
+  async createTextSource(orgId: string, input: CreateTextSource, context: Context, rawKey: string) {
+    let key: string;
+    try {
+      key = validateIdempotencyKey(rawKey);
+    } catch {
+      throw Errors.validation({ idempotencyKey: "Use 1-255 visible ASCII characters." });
+    }
+
+    const hash = requestHash(input);
+    const route = `POST /dashboard/v1/files/text:${context.principal.actorId}`;
+    return this.database.db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify([orgId, route, key])}, 0))`);
+      await tx.delete(idempotencyKeys).where(and(
+        eq(idempotencyKeys.orgId, orgId), eq(idempotencyKeys.route, route), eq(idempotencyKeys.key, key),
+        sql`${idempotencyKeys.expiresAt} <= clock_timestamp()`));
+      const [prior] = await tx.select().from(idempotencyKeys).where(and(
+        eq(idempotencyKeys.orgId, orgId), eq(idempotencyKeys.route, route), eq(idempotencyKeys.key, key)));
+      if (prior) {
+        if (prior.requestHash !== hash) {
+          throw Errors.conflict("IDEMPOTENCY_KEY_REUSED", "This key was used for a different text source.");
+        }
+        return prior.responseBody as ReturnType<typeof presentFile>;
+      }
+
+      const id = newId("file");
+      const bytes = Buffer.byteLength(input.content, "utf8");
+      const [row] = await tx.insert(files).values({
+        id,
+        orgId,
+        name: input.name,
+        source: "text",
+        status: "uploaded",
+        textContent: input.content,
+        // True statements about content the server already holds, not claims about a transfer.
+        // The `declared_*` columns stay null precisely because nobody promised anything.
+        sizeBytes: bytes,
+        checksumSha256: sha256Buffer(Buffer.from(input.content, "utf8")),
+        uploadedAt: sql`clock_timestamp()`,
+        createdByUserId: context.principal.userId ?? null,
+      }).returning();
+      if (!row) throw new Error("Text source insert returned no row.");
+
+      await this.audit(tx, context, orgId, id, "file.created", { source: "text", characterCount: input.content.length });
+      await emitPlatformEvent(tx, {
+        orgId,
+        type: "file.created",
+        aggregateId: id,
+        // Never the content. A Knowledge Base source's text is customer data, and an outbox
+        // row is delivered to a customer-configured URL.
+        payload: { id, name: row.name, source: "text" },
+      });
+      await this.enqueueIngestion(tx, orgId, id);
+
+      const [enqueued] = await tx.select().from(files).where(and(eq(files.orgId, orgId), eq(files.id, id)));
+      const response = presentFile(enqueued ?? row);
+      await tx.insert(idempotencyKeys).values({
+        id: newId("idempotency"), orgId, route, key, requestHash: hash,
+        resourceType: "file", resourceId: id, responseStatus: 201, responseBody: response,
+        expiresAt: sql`clock_timestamp() + interval '24 hours'`,
+      });
+      return response;
+    });
+  }
+
   async initiateUpload(orgId: string, input: InitiateFileUpload, context: Context, rawKey: string) {
     let key: string;
     try {
@@ -178,11 +292,14 @@ export class FileService {
    * before the File leaves `awaiting_upload`, exactly as the proxied path does.
    */
   private async uploadTarget(row: FileRow) {
+    // Only an upload has a transfer to target. A text source never reaches `awaiting_upload`,
+    // which the database also enforces, so this is the application saying the same thing.
+    const upload = asUpload(row);
     const config = env();
     const presigned = config.FILE_PRESIGNED_UPLOAD_ENABLED
       ? await this.storage.presignUpload({
-          key: row.storageKey,
-          contentType: row.declaredMimeType,
+          key: upload.storageKey,
+          contentType: upload.declaredMimeType,
           maxBytes: config.FILE_MAX_UPLOAD_BYTES,
           expiresInSeconds: config.FILE_PRESIGNED_UPLOAD_TTL_SECONDS,
         })
@@ -225,11 +342,14 @@ export class FileService {
    * from storage rather than left as an orphan somebody later has to explain.
    */
   async finalizeUpload(orgId: string, id: string, context: Context) {
-    const reservation = await this.requireLive(orgId, id);
-    if (reservation.status !== "awaiting_upload") {
-      if (reservation.checksumSha256) return presentFile(reservation);
+    const live = await this.requireLive(orgId, id);
+    if (live.status !== "awaiting_upload") {
+      if (live.checksumSha256) return presentFile(live);
       throw Errors.conflict("FILE_ALREADY_UPLOADED", "This file already has stored content.");
     }
+    // A text source can never be `awaiting_upload` -- the database refuses it -- so narrowing
+    // here asserts an invariant rather than handling a case that can occur.
+    const reservation = asUpload(live);
 
     let body: Buffer;
     try {
@@ -267,7 +387,7 @@ export class FileService {
       }
       throw Errors.conflict("FILE_ALREADY_UPLOADED", "This file already has stored content.");
     }
-    return this.acceptContent(orgId, id, body, context, reservation);
+    return this.acceptContent(orgId, id, body, context, asUpload(reservation));
   }
 
   /**
@@ -277,7 +397,7 @@ export class FileService {
    * skipped one of these checks would be a hole reachable only in the configuration that
    * enables it, which is the hardest kind to notice.
    */
-  private async acceptContent(orgId: string, id: string, body: Buffer, context: Context, reservation: FileRow) {
+  private async acceptContent(orgId: string, id: string, body: Buffer, context: Context, reservation: UploadFileRow) {
 
     if (reservation.declaredSizeBytes !== null && reservation.declaredSizeBytes !== body.byteLength) {
       throw Errors.validation({
@@ -376,7 +496,11 @@ export class FileService {
   }
 
   async download(orgId: string, id: string): Promise<{ body: Buffer; row: FileRow }> {
-    const row = await this.requireLive(orgId, id);
+    const live = await this.requireLive(orgId, id);
+    // Download returns the ORIGINAL object. A text source has none: its content is the text,
+    // which the read endpoints already return, and inventing a .txt download here would be the
+    // fake-file shape migration 0063 exists to prevent.
+    const row = asUpload(live);
     if (!row.checksumSha256) throw Errors.conflict("FILE_NOT_UPLOADED", "This file has no stored content yet.");
     const body = await this.storage.get(row.storageKey);
     // The stored bytes are re-verified on the way out. A silently corrupted or swapped

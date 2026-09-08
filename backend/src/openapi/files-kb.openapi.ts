@@ -80,6 +80,25 @@ export const FILES_KB_PATHS: Record<string, any> = {
       },
     },
   },
+  "/dashboard/v1/files/text": {
+    post: {
+      ...fileTags,
+      summary: "Create a text knowledge source",
+      description:
+        "Creates a knowledge source from text supplied directly, for a note or a policy that was never a file. ONE step, unlike an upload: the content arrives with the request, so there is no reservation to hold open and no upload window to expire. The File is created in uploaded with its ingestion already enqueued, and reaches ready once chunked and embedded. A text source is NOT a synthetic upload -- it carries no storage key, MIME type or original filename, and the database refuses to let it claim any, so it stays distinguishable from an uploaded .txt afterwards. It therefore has no download. Requires file:write. Replays return the original response for 24 hours.",
+      parameters: [idempotency],
+      requestBody: { required: true, content: { "application/json": {
+        schema: { $ref: "#/components/schemas/TextKnowledgeSourceInput" } } } },
+      responses: {
+        ...errors,
+        "201": {
+          description: "Text source created and queued for ingestion",
+          headers: { ETag: { schema: { type: "string" } }, Location: { schema: { type: "string" } } },
+          content: { "application/json": { schema: { $ref: "#/components/schemas/AcalysFile" } } },
+        },
+      },
+    },
+  },
   "/dashboard/v1/files/{id}": {
     get: { ...fileTags, summary: "Get a file", parameters: [id], responses: { ...errors, "200": fileResponse("File") } },
     patch: {
@@ -215,8 +234,12 @@ export const FILES_KB_PATHS: Record<string, any> = {
 const fileProperties = {
   id: { type: "string", example: "file_01..." },
   name: { type: "string" },
-  originalFilename: { type: "string" },
-  mimeType: { type: "string", description: "Sniffed from the stored bytes, never the declared type." },
+  source: {
+    type: "string", enum: ["upload", "text"],
+    description: "Where this source's content came from. Only an upload has an original filename, a MIME type or content to download; a text source has none of them and the database refuses to let it claim any.",
+  },
+  originalFilename: { type: ["string", "null"], description: "Null for a text source, which was never a file." },
+  mimeType: { type: ["string", "null"], description: "Sniffed from the stored bytes, never the declared type. Null for a text source." },
   sizeBytes: { type: ["integer", "null"] },
   checksumSha256: { type: ["string", "null"], pattern: "^[0-9a-f]{64}$" },
   status: { type: "string", enum: [...FILE_STATUSES] },
@@ -242,7 +265,7 @@ const fileProperties = {
 } as const;
 
 const fileRequired = [
-  "id", "name", "originalFilename", "mimeType", "sizeBytes", "checksumSha256", "status", "revision",
+  "id", "name", "source", "originalFilename", "mimeType", "sizeBytes", "checksumSha256", "status", "revision",
   "chunkCount", "textCharCount", "processingVersion", "parserId", "embeddingModel", "reindexing",
   "errorCode", "errorMessage",
   "uploadedAt", "readyAt", "createdAt", "updatedAt",
@@ -279,6 +302,13 @@ const knowledgeBaseRequired = [
 ];
 
 export const FILES_KB_SCHEMAS: Record<string, any> = {
+  TextKnowledgeSourceInput: {
+    type: "object", required: ["name", "content"], additionalProperties: false,
+    properties: {
+      name: { type: "string", minLength: 1, maxLength: 255, description: "Display name. Required, because unlike an upload there is no filename to fall back on." },
+      content: { type: "string", minLength: 1, maxLength: 1000000, description: "The text itself. Bounded far below the extraction limit that governs how much text may be pulled out of a large PDF, because this is text a human pasted into a form. The same limit is enforced by a database CHECK, so a caller bypassing this schema cannot exceed it either." },
+    },
+  },
   FileUploadInitiation: z.toJSONSchema(InitiateFileUploadSchema, { io: "input" }),
   FileRename: z.toJSONSchema(RenameFileSchema, { io: "input" }),
   FileListQuery: z.toJSONSchema(FileListSchema, { io: "input" }),
