@@ -6,6 +6,7 @@ import { EmbeddingProvider, normalizeVector } from "./embeddings/embedding-provi
 import { newId } from "../../common/security/ids.js";
 import { EmbeddingCredentialService } from "./embeddings/embedding-credential.service.js";
 import { ProviderUsageService, usageAccountOf } from "../usage/provider-usage.service.js";
+import { ProviderQuotaService } from "../usage/provider-quota.service.js";
 import { VectorIndex } from "./index/vector-index.js";
 import type { QueryKnowledgeBase } from "./knowledge-base.schemas.js";
 
@@ -68,9 +69,19 @@ export class KnowledgeBaseRetrievalService {
     private readonly index: VectorIndex,
     private readonly credentials: EmbeddingCredentialService,
     private readonly usage: ProviderUsageService,
+    private readonly quotas: ProviderQuotaService,
   ) {}
 
   async query(orgId: string, input: QueryKnowledgeBase): Promise<RetrievalResult> {
+    // The quota is checked FIRST, before the file set is even resolved.
+    //
+    // Placed after the empty-set early return, an organization over its limit would get an
+    // empty result rather than a refusal -- indistinguishable from "your documents are still
+    // processing", which sends someone to look at ingestion for a billing problem. Refusing up
+    // front is the honest answer, and it is also the cheaper one.
+    const providerKey = this.embeddings.billingProviderKey ?? this.embeddings.provider;
+    await this.quotas.assertWithinQuota(orgId, providerKey);
+
     const requested = [...new Set(input.fileIds)];
     const { searchable, unavailable } = await this.resolveFileSet(orgId, requested);
 
@@ -93,7 +104,7 @@ export class KnowledgeBaseRetrievalService {
     // two searches, and collapsing them would under-count the thing done most.
     await this.usage.record({
       orgId,
-      providerKey: this.embeddings.billingProviderKey ?? this.embeddings.provider,
+      providerKey,
       unit: embedded.billedTokens !== null ? "tokens" : "requests",
       quantity: embedded.billedTokens ?? 1,
       account: usageAccountOf(credential),

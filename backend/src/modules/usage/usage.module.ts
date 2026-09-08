@@ -1,4 +1,5 @@
 import { Global, Module } from "@nestjs/common";
+import { ProviderQuotaService } from "./provider-quota.service.js";
 import { ProviderUsageService } from "./provider-usage.service.js";
 
 /**
@@ -14,7 +15,7 @@ import { ProviderUsageService } from "./provider-usage.service.js";
  */
 @Global()
 @Module({
-  providers: [ProviderUsageService],
-  exports: [ProviderUsageService],
+  providers: [ProviderUsageService, ProviderQuotaService],
+  exports: [ProviderUsageService, ProviderQuotaService],
 })
 export class UsageModule {}

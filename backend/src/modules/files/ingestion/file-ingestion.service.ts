@@ -12,6 +12,7 @@ import { WebsiteFetcher } from "./website/website-fetcher.js";
 import { EmbeddingError, EmbeddingProvider, encodeEmbedding } from "../../knowledge-bases/embeddings/embedding-provider.js";
 import { EmbeddingCredentialService } from "../../knowledge-bases/embeddings/embedding-credential.service.js";
 import { ProviderUsageService, usageAccountOf } from "../../usage/provider-usage.service.js";
+import { ProviderQuotaService } from "../../usage/provider-quota.service.js";
 import { VectorIndex } from "../../knowledge-bases/index/vector-index.js";
 import { chunkDocument, normalizeChunkConfig, type ChunkConfig } from "./chunker.js";
 import { DocumentParseError, type ParsedDocument } from "./parsers/document-parser.js";
@@ -114,6 +115,7 @@ export class FileIngestionService {
     private readonly embeddings: EmbeddingProvider,
     private readonly credentials: EmbeddingCredentialService,
     private readonly usage: ProviderUsageService,
+    private readonly quotas: ProviderQuotaService,
     private readonly index: VectorIndex,
     private readonly website: WebsiteFetcher,
   ) {}
@@ -521,6 +523,10 @@ export class FileIngestionService {
     // Resolved once for the file, not per batch: every batch of one document bills the same
     // account, and re-reading the credential between batches would let a rotation land
     // half-way through a single file's embeddings.
+    const providerKey = this.embeddings.billingProviderKey ?? this.embeddings.provider;
+    // Checked BEFORE the work. Recording first and refusing the next one would let a single
+    // large document overshoot by its whole size, which is the case a limit exists to prevent.
+    await this.quotas.assertWithinQuota(orgId, providerKey);
     const credential = await this.credentials.forProvider(this.embeddings, orgId);
     const vectors: Float32Array[] = [];
     // Accumulated across batches and recorded ONCE, keyed on the file. A file is one unit of
@@ -545,7 +551,7 @@ export class FileIngestionService {
     // quota and reconciliation reading that total would be wrong in the same direction.
     await this.usage.record({
       orgId,
-      providerKey: this.embeddings.billingProviderKey ?? this.embeddings.provider,
+      providerKey,
       unit: reportedTokens ? "tokens" : "requests",
       quantity: reportedTokens ? tokens : requests,
       account,

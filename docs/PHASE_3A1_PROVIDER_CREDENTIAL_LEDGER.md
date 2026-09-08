@@ -67,7 +67,7 @@ checked is a Call that fails in front of a customer.
 | 3C | Voice failure falls back instead of ending the Call | **ACCEPTED** — merged in PR #23 |
 | 3D | Tool-header / key-rotation incompatibility | **ACCEPTED** — merged in PR #23 |
 | 4A | Usage recording and cost attribution | **COMPLETE (local); canonical CI pending** |
-| 4B | Per-organization quotas and their enforcement | not started |
+| 4B | Per-organization quotas and their enforcement | **COMPLETE (local); canonical CI pending** |
 | 5 | LiveKit and remaining provider breadth | not started |
 | 6 | Per-organization Knowledge Base embedding credentials | **ACCEPTED** — merged in PR #25 |
 
@@ -994,10 +994,79 @@ have made the media worker import embeddings and a vector index to write one acc
 
 ## Not in 4A
 
-- **Quota enforcement** -- 4B. This round records; nothing yet refuses.
+- **Quota enforcement** -- 4B, now built.
 - **A price.** Rows carry quantities, not currency. What a provider charges per unit is
   operator configuration that changes independently of the work, and freezing a rate into an
   accounting row would make a later correction unrepresentable.
+
+---
+
+# ROUND 4B — a limit an organization cannot exceed
+
+4A recorded what was used; nothing stopped it. Where the account bearing the cost is the
+deployment's own -- every organization that has brought no key -- unbounded use lands on Acalys
+with no ceiling and no signal until an invoice arrives. Migration `0066` adds
+`organization_provider_quotas`.
+
+## Two states that must not collapse into one
+
+| | Meaning |
+| --- | --- |
+| no row | no limit |
+| a row saying `0` | stopped entirely |
+
+No row means no limit for the same reason the platform credential fallback exists: every
+organization predating the table has none, and a default applied to all of them would be an
+outage dressed as a feature. Zero is a real limit -- it is what suspending an organization
+looks like -- which is why the two cannot be the same state. A mutation treating zero as
+unlimited fails two tests.
+
+## A different exhaustion from the provider's
+
+`provider_quota_exhausted` in the runtime taxonomy means the customer's account with the
+PROVIDER ran out, and the remedy is to top that account up. `ORGANIZATION_QUOTA_EXHAUSTED` is a
+limit Acalys imposes, and the remedy is a different conversation. Reporting one as the other
+sends a customer to fix something that is not broken.
+
+The refusal carries `limit` and `consumed`. Withholding them would make the limit impossible to
+plan against, and neither is secret: both are the organization's own numbers.
+
+## Calendar windows, not rolling
+
+A rolling window resists bursts better but cannot be explained without describing an algorithm,
+and never resets at a moment anyone can point to. A calendar month is what an invoice uses and
+what "your limit resets on the 1st" means. `windowStart` is exported and asserted directly,
+because an off-by-one there silently widens or narrows every limit on the deployment.
+
+## An ordering bug the tests found
+
+The check was first placed after `query()`'s empty-file-set early return. An organization over
+its limit would have received an empty result rather than a refusal -- indistinguishable from
+"your documents are still processing", which sends someone to investigate ingestion for a
+billing problem. It now runs before the file set is resolved, which is both honest and cheaper.
+
+## What this deliberately does NOT promise
+
+Exactness under concurrency. Two requests that both check while under the limit both proceed,
+so a limit can be exceeded by the work already in flight. Closing that would mean holding a
+lock across the work itself -- seconds for an embedding batch, minutes for a Call -- which
+would serialise an organization's traffic to make an accounting total exact. The overshoot is
+bounded by concurrency, and is stated in the service rather than left to be discovered in a
+reconciliation.
+
+## Mutation results
+
+| Mutation | Result |
+| --- | --- |
+| zero limit treated as unlimited | 2 failures |
+| only the first configured unit checked | 1 failure, the multi-unit test |
+| window ignored, all time counted | 1 failure, the window test |
+
+## Not in 4B
+
+- **Call admission.** Ingestion and retrieval refuse; a Call is not yet stopped at admission.
+  Admission has its own frozen-resolution transaction and belongs in its own slice.
+- **An operator surface.** Quotas are set in the database; there is no endpoint to manage them.
 
 ---
 
