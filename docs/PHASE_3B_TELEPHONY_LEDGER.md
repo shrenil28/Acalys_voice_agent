@@ -95,6 +95,7 @@ answering, and it is unique by database constraint.
 | --- | --- |
 | A real LiveKit/Twilio end-to-end run | Every layer is proven against a fake provider and a real database. The provider-facing halves — that LiveKit accepts the trunk and rule Acalys asks for, and that a real INVITE lands in the expected room — need credentials this environment does not have. |
 | Outbound (`3B.5`), transfer and DTMF (`3B.6`) | Unchanged in scope. The SIP binding and room-token model are what they will build on. |
+| Automatic private-project isolation | A customer wanting a private trunk and credential gets one by bringing their own LiveKit project, but serving it still needs an operator-provisioned worker fleet. Closing the inherited 3A.1 worker-fleet gate is what makes that boundary self-service rather than a support ticket. |
 
 ---
 
@@ -109,44 +110,122 @@ rule scoped to it, the SIP credential the carrier authenticates with, and the ca
 webhook record. **3B.4B** owns the per-call transport — room token, `SipAnswerPlan`, the
 answering document, and driving `answered → provisioning → active`.
 
-## The requirement that could not be built, and why
+## ACCEPTED CONSTRAINT: LiveKit selects a trunk before it authenticates one
 
-The slice was specified with **one long-lived LiveKit inbound trunk per Acalys Phone Number**,
-each with its own SIP credential, so every number would have an independent lifecycle,
-credential, revocation boundary and blast radius. That is not implementable on LiveKit, and the
-reason was read out of the matcher rather than inferred. From `livekit/protocol`, `sip/sip.go`:
+The slice was specified with **one inbound trunk per Acalys Phone Number**, each with its own
+SIP credential, so every number would have an independent lifecycle, credential, revocation
+boundary and blast radius. It was then re-specified with `numbers = []` plus distinct
+`authUsername`/`authPassword` per number, on the reading that LiveKit permits an empty number
+list when access is restricted by credentials.
 
-- `MatchTrunkDetailed` selects an inbound trunk on the **called number** (`numbers`), the
-  **calling number** (`allowedNumbers`) and the **source address** (`allowedAddresses`).
-  `authUsername` / `authPassword` take no part in selection at all — authentication is applied
-  *after* a trunk has been chosen (`InboundTrunkAuthPrompt`).
-- Acalys puts a per-call opaque room token in the SIP `To` username, because that is the only
-  thing that makes a `callee` dispatch rule name the room deterministically. The called number
-  is therefore different on every call, so no trunk can enumerate it: the trunk **must** be a
-  wildcard (`numbers: []`).
-- `ValidateTrunksIter` refuses to create a second wildcard trunk in one project —
-  *"Conflicting inbound SIP Trunks: %q and %q, using the same number(s) %s without
-  AllowedNumbers set"*.
-- And at call time `MatchTrunkDetailed` fails closed on `DefaultTrunkCount > 1` —
-  *"Multiple default SIP Trunks matched for %q"*.
+**Neither is implementable, and this was proven by execution rather than by reading.** Run
+against `github.com/livekit/protocol v1.51.0` — LiveKit's own published library, the same code
+its server calls:
 
-So per-number trunks would fail `CreateSIPInboundTrunk` on the **second** number in a project,
-and if they somehow existed, every inbound call in that project would be rejected. This is a
-hard constraint, not a scale trade-off, and it would have been discovered only against a real
-LiveKit project.
+```
+CASE 1  two inbound trunks, numbers=[], distinct authUsername/authPassword
+  ValidateTrunks (what create enforces)   ERROR: twirp error invalid_argument:
+      Conflicting inbound SIP Trunks: "ST_B" and "ST_A", using the same number(s) <any>
+      without AllowedNumbers set
+  MatchTrunk on a UUID To-user            ERROR: twirp error failed_precondition:
+      Multiple default SIP Trunks matched for "8ad6d53b-1111-4222-8333-444455556666"
 
-**What is built instead:** the binding is keyed by **LiveKit project**, and the isolation
-boundary lands where LiveKit actually has one. An organization that brings its own LiveKit
-project (Phase 3A.1) gets its own trunk, its own SIP credential, its own revocation boundary
-and its own blast radius. Organizations on a shared project share one trunk, defended by the
-trunk credential, by `allowedAddresses` pinned to carrier egress, and by a room token that is
-opaque, unguessable and bound to exactly one admitted Call.
+CASE 2  a single inbound trunk, numbers=[], auth set
+  ValidateTrunks                          ok
+  MatchTrunk on a UUID To-user            matched ST_A
 
-Two things about the room-token design were **confirmed** in the same file, not assumed:
-`EvaluateDispatchRule` sets `room = to` verbatim for a `callee` rule when `roomPrefix` is empty
-and `randomize` is false, and an `individual` rule builds the room name from the **caller's**
-number — which is why the rule shape is asserted field by field in
-`tests/unit/livekit-sip-spec.spec.ts`.
+CASE 3  two inbound trunks, numbers=[<E.164>], distinct auth
+  ValidateTrunks                          ok
+  MatchTrunk on the dialled E.164         matched ST_D
+  MatchTrunk on a UUID To-user            <nil>   (no trunk matches)
+
+CASE 4  two wildcard trunks with IDENTICAL auth (is auth consulted?)
+  ValidateTrunks                          ERROR: ...the same error, verbatim
+```
+
+**CASE 4 is what settles it.** Identical credentials produce the same conflict as distinct
+credentials, so `authUsername`/`authPassword` play no part in either the conflict check or
+selection. `InboundTrunkAuthPrompt(trunk)` takes an already-selected trunk: LiveKit challenges
+for credentials *after* choosing one, and therefore cannot use them to choose.
+
+It is enforced by the server, not only the library — `livekit/livekit`, `pkg/service/sip.go`:
+
+```go
+func (s *SIPService) CreateSIPInboundTrunk(...) {
+    // Validate all trunks including the new one first.
+    it, err := ListSIPInboundTrunk(ctx, s.store, ...)
+    if err = sip.ValidateTrunksIter(it); err != nil { return nil, err }
+```
+
+So the **second** Acalys Phone Number in a project would fail `CreateSIPInboundTrunk` outright.
+
+### Why per-number trunks cannot be rescued by moving the token elsewhere
+
+Every composite `To`-user that might carry both a number and a per-call token was tested:
+
+```
+per-number trunk numbers=["+14155551001"] — which To-user values select it?
+  "+14155551001"                            matched ST_C
+  "14155551001"                             matched ST_C
+  "+14155551001-8ad6d53b1111422283334444"   NO TRUNK
+  "+14155551001;acalys=8ad6d53b"            NO TRUNK
+  "8ad6d53b-1111-4222-8333-444455556666"    NO TRUNK
+```
+
+Only the bare E.164 selects a per-number trunk, and a `callee` rule then names the room after it
+verbatim. That forces one of two broken rooms:
+
+- `randomize = false` → **every concurrent caller to that number lands in one room**, meeting
+  each other and a single Assistant;
+- `randomize = true` → `<E164>_<guid>`, which Acalys cannot know before answering (so the room
+  cannot be frozen, and replay/recovery cannot target it) and which carries the number.
+
+Both are unacceptable, and the second breaks retry idempotency at the media layer: a carrier
+retry would produce a different room, putting the caller and the worker in separate ones.
+
+## Accepted architecture and isolation semantics
+
+One wildcard inbound SIP ingress binding per LiveKit project:
+
+```
+LiveKit project P1
+  → one wildcard inbound SIP trunk        (numbers = [])
+  → one SIP credential
+  → allowedAddresses restricted to carrier egress where supported
+  → one long-lived callee dispatch rule   (roomPrefix = "", randomize = false)
+  → sip:<UUID_ROOM_TOKEN>@P1-SIP-ENDPOINT
+  → room = UUID_ROOM_TOKEN
+```
+
+Stated honestly, without softening:
+
+| | SIP ingress / trunk credential |
+| --- | --- |
+| same LiveKit project | **shared** |
+| different LiveKit project | independent |
+
+**The LiveKit project is the SIP infrastructure isolation boundary.** Acalys does not claim
+per-number SIP credential isolation inside one project, and nothing in this codebase should be
+written as though it did.
+
+For the platform-managed project, several ordinary tenants share the underlying SIP ingress.
+That is acceptable managed multi-tenant infrastructure *provided* tenant authorization is
+enforced above it and the shared secret stays internal — which is what
+`tests/integration/livekit-sip-transport.e2e.spec.ts` ("two tenants sharing one LiveKit
+project") exists to prove, between two real tenants whose calls genuinely travel one trunk.
+
+A customer needing a hard media-infrastructure boundary gets one by bringing their own LiveKit
+project: private trunk, private credential, private dispatch rule, private worker fleet. Phase
+3A.1 already supports selecting and freeze-routing it. **The open worker-fleet provisioning gate
+is therefore what stands between that boundary being automatic and being operator-managed**, and
+it is the gate that matters most for this story.
+
+Every other tenant boundary is unchanged and separately asserted: carrier webhook
+authentication, organization ownership, Phone Number ownership, Call ownership, provider-account
+resolution, frozen runtime resolution, UUID room identity, usage and quota attribution, audit,
+and secret isolation. The project SIP secret reaches exactly one place — the answering document
+handed to the carrier — and never an API response, frontend state, Call row, log line, audit or
+outbox record, or error body.
 
 ## The key is the SERVER, not the credential — and the room-adapter key is still the credential
 
@@ -214,6 +293,7 @@ off the ringing path structurally rather than by convention.
 | Real SIP bridge | 3B.4B. `INBOUND_TELEPHONY_TRANSPORT` still defaults to `disabled`, and `livekit-sip` still resolves to the unavailable transport — nothing on the ringing path changed in this slice. |
 | `answered → provisioning → active` | 3B.4B. Needs the bridge and the room token. |
 | Collecting a binding for a project no organization uses | Bindings are keyed by server, so a binding an organization moves away from may still carry another organization's calls. Answering "can any call still require this" needs a scan this slice does not own; an idle binding costs one row and one reconciliation pass. |
+| Upstream: auth-based wildcard trunk disambiguation | **Tracked, not blocking.** The behaviour Acalys wants is: within one project, several `numbers = []` inbound trunks with different inbound auth credentials, selected by auth identity. LiveKit does not do this today (CASE 1/CASE 4 above). If it ever does, revisit whether per-number or per-tenant trunks inside one project buy worthwhile isolation *without* giving up deterministic UUID rooms. 3B.4 does not wait for it. |
 | Deprovisioning a retired binding's remote objects | A binding retired because its administering credential became unusable leaves its trunk and rule behind in LiveKit — deleting them needs the credential that is gone. `delete_pending` records the intent; nothing acts on it. The orphan is inert: the project has a new live binding with its own trunk, and the retired row is never applied again. |
 | Re-pointing a shared binding when its administering credential is revoked | Self-heals only when some organization still resolves that project: `ensureForOrganization` retires the unusable binding and provisions a fresh one. If nobody does, the binding goes `failed`, `isReady()` is false, and calls get 503 — fail-closed and visible, but not self-repairing. |
 | LiveKit provider-side key validation | Inherited from 3A.1. Still unverified; only serveability is checked. |

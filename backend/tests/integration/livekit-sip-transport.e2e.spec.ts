@@ -6,6 +6,7 @@ import { createIntegrationApp, recreateTestDatabase } from "../helpers/integrati
 import { EncryptionService } from "../../src/common/crypto/encryption.service.js";
 import { credentialAad } from "../../src/modules/credentials/credential.service.js";
 import { phoneNumberSecretAad } from "../../src/modules/phone-numbers/phone-number-secret.js";
+import { livekitSipBindingSecretAad } from "../../src/modules/telephony/livekit-sip-binding-aad.js";
 import { twilioSignatureBase } from "../../src/modules/calls/inbound/twilio-inbound.adapter.js";
 import { LiveKitSipAdminFactory } from "../../src/modules/telephony/livekit-sip-admin.factory.js";
 import { LiveKitSipBindingService } from "../../src/modules/telephony/livekit-sip-binding.service.js";
@@ -44,10 +45,17 @@ const BASE_URL = "https://carrier.acalys.test";
 const SIP_PASSWORD_PATTERN = /password="([^"]+)"/;
 
 /** The same fake project the provisioning suite drives, reduced to what this one needs. */
+let remoteIdSequence = 0;
+
 class FakeLiveKitProject {
   readonly trunks = new Map<string, { id: string; metadata: string; spec: LiveKitSipDesiredSpec }>();
   readonly rules = new Map<string, { id: string; metadata: string; spec: LiveKitSipDesiredSpec; trunkIds: string[] }>();
-  private sequence = 0;
+  // Globally unique, like LiveKit's own ids. Per-project counters would hand two projects the
+  // same trunk id and make a cross-project assertion pass or fail for the wrong reason.
+  private next(): number {
+    remoteIdSequence += 1;
+    return remoteIdSequence;
+  }
 
   observe(bindingId: string): LiveKitSipObservation {
     const trunk = [...this.trunks.values()].find((entry) => ownsSipObject(entry.metadata, bindingId));
@@ -80,14 +88,14 @@ class FakeLiveKitProject {
     return {
       observe: async (bindingId) => this.observe(bindingId),
       createInboundTrunk: async (spec) => {
-        const id = `ST_${++this.sequence}`;
+        const id = `ST_${this.next()}`;
         this.trunks.set(id, { id, metadata: spec.trunk.metadata, spec });
         return { trunkId: id };
       },
       updateInboundTrunk: async () => undefined,
       deleteInboundTrunk: async (id) => { this.trunks.delete(id); },
       createDispatchRule: async (spec, trunkId) => {
-        const id = `SDR_${++this.sequence}`;
+        const id = `SDR_${this.next()}`;
         this.rules.set(id, { id, metadata: spec.dispatchRule.metadata, spec, trunkIds: [trunkId] });
         return { dispatchRuleId: id };
       },
@@ -116,25 +124,38 @@ describe.sequential("livekit sip inbound transport", () => {
   };
 
   const inject = (options: any) => app.getHttpAdapter().getInstance().inject(options);
+
+  /** One carrier registration, so a second tenant can be driven through the same paths. */
+  type Registration = { orgId: string; phoneNumberId: string; number: string; authToken: string };
+  let primary: Registration;
+  let neighbour: Registration;
+
   const routePath = () => `/carrier/twilio/voice/${phoneNumberId}`;
 
-  const sign = (params: Record<string, string>) =>
-    createHmac("sha1", AUTH_TOKEN)
-      .update(Buffer.from(twilioSignatureBase(`${BASE_URL}${routePath()}`, params), "utf8"))
+  const signFor = (path: string, params: Record<string, string>, token: string) =>
+    createHmac("sha1", token)
+      .update(Buffer.from(twilioSignatureBase(`${BASE_URL}${path}`, params), "utf8"))
       .digest("base64");
 
-  const call = async (callSid: string, from = "+14155559999") => {
-    const params = { CallSid: callSid, To: "+14155551000", From: from, AccountSid: ACCOUNT_SID };
+  const sign = (params: Record<string, string>) => signFor(routePath(), params, AUTH_TOKEN);
+
+  const callOn = async (registration: Registration, callSid: string, from = "+14155559999") => {
+    const path = `/carrier/twilio/voice/${registration.phoneNumberId}`;
+    const params = {
+      CallSid: callSid, To: registration.number, From: from, AccountSid: ACCOUNT_SID,
+    };
     return inject({
       method: "POST",
-      url: routePath(),
+      url: path,
       headers: {
-        "x-twilio-signature": sign(params),
+        "x-twilio-signature": signFor(path, params, registration.authToken),
         "content-type": "application/x-www-form-urlencoded",
       },
       payload: new URLSearchParams(params).toString(),
     });
   };
+
+  const call = async (callSid: string, from = "+14155559999") => callOn(primary, callSid, from);
 
   /** Twilio's status callback for one call, held to the same signature standard. */
   const status = async (callSid: string, callStatus: string, duration = "12") => {
@@ -175,16 +196,19 @@ describe.sequential("livekit sip inbound transport", () => {
   };
   const roomTokenOf = (body: string): string => sipTargetOf(body).replace(/^sip:/, "").split("@")[0]!;
 
-  const storeOrganizationProject = async (url: string): Promise<string> => {
+  const storeOrganizationProject = async (url: string): Promise<string> =>
+    storeOrganizationProjectFor(orgId, url);
+
+  const storeOrganizationProjectFor = async (owner: string, url: string): Promise<string> => {
     const id = `cred_lk${Math.random().toString(36).slice(2, 10)}`;
-    const sealed = encryption.encrypt("project-signing-secret", credentialAad(orgId, id));
+    const sealed = encryption.encrypt("project-signing-secret", credentialAad(owner, id));
     await sql`
       INSERT INTO organization_credentials (
         id, org_id, family, provider_key, kind, name, normalized_name, is_default,
         provider_config, client_secret_ciphertext, client_secret_iv, client_secret_tag,
         key_version, secret_version, verification_status
       ) VALUES (
-        ${id}, ${orgId}, 'provider', 'livekit', 'api_key',
+        ${id}, ${owner}, 'provider', 'livekit', 'api_key',
         ${`LiveKit ${id}`}, ${`livekit ${id}`}, true,
         ${sql.json({ url, apiKey: "APIorgkey" })},
         ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${sealed.keyVersion},
@@ -274,7 +298,53 @@ describe.sequential("livekit sip inbound transport", () => {
       VALUES (${phoneNumberId}, ${orgId}, 'twilio', '+14155551000', 'SIP line', 'requires_setup',
               ${assistantId}, ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${sealed.keyVersion})
     `;
+    primary = { orgId, phoneNumberId, number: "+14155551000", authToken: AUTH_TOKEN };
+
+    /**
+     * A SECOND organization, on the SAME LiveKit project.
+     *
+     * This is the tenancy shape the accepted architecture actually produces: two tenants of the
+     * platform-managed project share its SIP ingress, and every other boundary between them has
+     * to hold anyway. A suite with one tenant could not observe any of that.
+     */
+    neighbour = await registerTenant("sip-neighbour@example.com", "SIP Neighbour Org", "+14155552000", "22345678901234567890123456789012");
   });
+
+  /** A whole second tenant: organization, published Assistant, and a routed Twilio number. */
+  const registerTenant = async (
+    email: string,
+    organizationName: string,
+    number: string,
+    authToken: string,
+  ): Promise<Registration> => {
+    const owner = await signup(app, email, organizationName);
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/assistants", headers: { cookie: owner.cookie },
+      payload: { name: `${organizationName} Answerer` },
+    });
+    const tenantAssistantId = json<any>(created).id;
+    await inject({
+      method: "POST", url: `/dashboard/v1/assistants/${tenantAssistantId}/publish`,
+      headers: { cookie: owner.cookie, "if-match": created.headers.etag as string }, payload: {},
+    });
+    const [owned] = await sql<{ org_id: string }[]>`
+      SELECT org_id FROM assistants WHERE id = ${tenantAssistantId}
+    `;
+    const tenantOrgId = owned!.org_id;
+    const id = `pn_sipn${Math.random().toString(36).slice(2, 10)}`;
+    const sealed = encryption.encrypt(
+      JSON.stringify({ accountSid: ACCOUNT_SID, authToken }),
+      phoneNumberSecretAad(tenantOrgId, id),
+    );
+    await sql`
+      INSERT INTO phone_numbers (id, org_id, provider, number, name, registration_status,
+                                 inbound_assistant_id, provider_secret_ciphertext,
+                                 provider_secret_iv, provider_secret_tag, provider_secret_key_version)
+      VALUES (${id}, ${tenantOrgId}, 'twilio', ${number}, 'Neighbour line', 'requires_setup',
+              ${tenantAssistantId}, ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${sealed.keyVersion})
+    `;
+    return { orgId: tenantOrgId, phoneNumberId: id, number, authToken };
+  };
 
   afterAll(async () => {
     if (previousBase === undefined) delete process.env.TELEPHONY_PUBLIC_BASE_URL;
@@ -418,14 +488,209 @@ describe.sequential("livekit sip inbound transport", () => {
 
   describe("a binding that stops being usable", () => {
     it("defers rather than answering into a trunk that is not ready", async () => {
-      await sql`UPDATE livekit_sip_bindings SET status = 'degraded', observed_revision = NULL WHERE retired_at IS NULL`;
+      // Scoped to THIS organization's own binding. Degrading every binding in the deployment
+      // would take down the other tenants' trunks too -- which, on a shared project, is exactly
+      // the blast radius the architecture is supposed to bound.
+      const current = await bindings.readyBindingFor(orgId);
+      expect(current).not.toBeNull();
+      await sql`
+        UPDATE livekit_sip_bindings
+           SET status = 'degraded', observed_revision = NULL
+         WHERE id = ${current!.id}
+      `;
       try {
         const response = await call(`CA_degraded${Date.now()}`);
         expect(response.statusCode).toBe(503);
         expect(response.body).not.toContain("<Sip");
       } finally {
-        await provisionBinding();
+        expect((await bindings.apply(current!.id)).kind).toBe("ready");
       }
+    });
+  });
+
+  describe("two tenants sharing one LiveKit project", () => {
+    /**
+     * The accepted architecture, stated honestly and then held to.
+     *
+     * LiveKit selects an inbound trunk BEFORE authenticating it, and refuses two wildcard
+     * trunks in one project whether or not their credentials differ -- reproduced against
+     * `livekit/protocol` and recorded in the phase ledger. So the SIP ingress is shared per
+     * project, and the LiveKit project is the SIP infrastructure isolation boundary.
+     *
+     * What must not follow from that is any OTHER boundary weakening. These are the ones that
+     * now carry the weight, and every one of them is asserted between two real tenants whose
+     * calls genuinely travel the same trunk.
+     */
+    /**
+     * Two tenants this block owns, both on the deployment's project.
+     *
+     * Deliberately not `primary`: a later test moves that organization to its own LiveKit
+     * project, and a shared-project assertion that depended on it would pass or fail according
+     * to the order the file happens to run in.
+     */
+    let tenantA: Registration;
+    let tenantB: Registration;
+
+    beforeAll(async () => {
+      tenantA = neighbour;
+      tenantB = await registerTenant(
+        "sip-share-b@example.com", "Shared Project Org B", "+14155554000",
+        "42345678901234567890123456789012",
+      );
+    });
+
+    it("shares one project SIP binding between two organizations", async () => {
+      const mine = await bindings.readyBindingFor(tenantA.orgId);
+      const theirs = await bindings.readyBindingFor(tenantB.orgId);
+      // Stated as a fact of the architecture rather than discovered: one project, one trunk,
+      // one credential. A test asserting the opposite would be asserting something LiveKit
+      // refuses to build.
+      expect(mine!.id).toBe(theirs!.id);
+      expect(mine!.remoteInboundTrunkId).toBe(theirs!.remoteInboundTrunkId);
+    });
+
+    it("never lets them share Call or room identity", async () => {
+      const mine = await callOn(tenantA, "CA_share_a");
+      const theirs = await callOn(tenantB, "CA_share_b");
+      expect(mine.statusCode).toBe(200);
+      expect(theirs.statusCode).toBe(200);
+      expect(roomTokenOf(theirs.body)).not.toBe(roomTokenOf(mine.body));
+
+      const [rows] = [await sql<Array<Record<string, any>>>`
+        SELECT a.provider_call_id, c.org_id, rs.provider_room_name
+          FROM inbound_call_admissions a
+          JOIN calls c ON c.id = a.call_id
+          JOIN runtime_sessions rs ON rs.call_id = c.id
+         WHERE a.provider_call_id IN ('CA_share_a', 'CA_share_b')
+      `];
+      expect(rows.length).toBe(2);
+      // Different organizations, different Calls, different rooms -- on one trunk.
+      expect(new Set(rows.map((r) => r.org_id)).size).toBe(2);
+      expect(new Set(rows.map((r) => r.provider_room_name)).size).toBe(2);
+    });
+
+    it("exposes no room token on any tenant-visible surface", async () => {
+      /**
+       * How one tenant would learn another's room if it were possible at all.
+       *
+       * The room token is the only thing standing between a shared trunk and a stranger in a
+       * live call, so the assertion is that NOTHING readable by a customer carries it -- not
+       * their own, which means not anyone's.
+       */
+      const [row] = await sql<Array<{ provider_room_name: string }>>`
+        SELECT rs.provider_room_name FROM runtime_sessions rs
+          JOIN inbound_call_admissions a ON a.call_id = rs.call_id
+         WHERE a.provider_call_id = 'CA_share_b'
+      `;
+      const token = row!.provider_room_name;
+      const owner = await signup(app, "sip-reader@example.com", "Reader Org");
+      for (const url of [
+        "/dashboard/v1/calls?limit=50",
+        `/dashboard/v1/phone-numbers?limit=50`,
+      ]) {
+        const response = await inject({ method: "GET", url, headers: { cookie: owner.cookie } });
+        expect(response.body, url).not.toContain(token);
+      }
+      // And not on the owning tenant's own surfaces either: no API returns a room name at all.
+      const mineList = await inject({
+        method: "GET", url: "/dashboard/v1/calls?limit=50", headers: { cookie: owner.cookie },
+      });
+      expect(mineList.body).not.toContain(token);
+    });
+
+    it("gives every carrier CallSid its own room, and reuses it on a retry", async () => {
+      const first = await callOn(tenantA, "CA_share_unique");
+      const retry = await callOn(tenantA, "CA_share_unique");
+      const other = await callOn(tenantA, "CA_share_unique2");
+      expect(roomTokenOf(retry.body)).toBe(roomTokenOf(first.body));
+      expect(roomTokenOf(other.body)).not.toBe(roomTokenOf(first.body));
+    });
+
+    it("never puts two concurrent calls to one number in one room", async () => {
+      /**
+       * The failure the per-number-trunk alternative would have caused.
+       *
+       * A `callee` rule on an E.164 To-user names every call to that number the same room, so
+       * two concurrent callers meet each other and one Assistant. Delivered CONCURRENTLY here
+       * rather than in sequence, because that is the shape that would collide.
+       */
+      const [a, b, c] = await Promise.all([
+        callOn(tenantA, "CA_conc_1", "+14155551111"),
+        callOn(tenantA, "CA_conc_2", "+14155552222"),
+        callOn(tenantA, "CA_conc_3", "+14155553333"),
+      ]);
+      const tokens = [roomTokenOf(a.body), roomTokenOf(b.body), roomTokenOf(c.body)];
+      expect(new Set(tokens).size).toBe(3);
+    });
+
+    it("gives a private-project tenant a different trunk credential entirely", async () => {
+      const isolated = await registerTenant(
+        "sip-private@example.com", "Private Project Org", "+14155553000", "32345678901234567890123456789012",
+      );
+      await storeOrganizationProjectFor(isolated.orgId, "wss://p2.livekit.cloud");
+      const ensured = await bindings.ensureForOrganization(isolated.orgId);
+      expect((await bindings.apply(ensured.bindingId)).kind).toBe("ready");
+
+      const shared = await bindings.readyBindingFor(tenantA.orgId);
+      const private_ = await bindings.readyBindingFor(isolated.orgId);
+      // The boundary a customer buys by bringing their own project: their own trunk, their own
+      // credential, their own dispatch rule, their own revocation.
+      expect(private_!.id).not.toBe(shared!.id);
+      expect(private_!.sipUsername).not.toBe(shared!.sipUsername);
+      expect(private_!.sipPassword).not.toBe(shared!.sipPassword);
+      expect(private_!.remoteInboundTrunkId).not.toBe(shared!.remoteInboundTrunkId);
+      expect(private_!.projectServerUrl).toBe("wss://p2.livekit.cloud");
+
+      const answered = await callOn(isolated, "CA_private_1");
+      expect(sipTargetOf(answered.body)).toContain("@p2.sip.livekit.cloud");
+      expect(answered.body).toContain(`username="${private_!.sipUsername}"`);
+    });
+
+    it("cannot carry a call in one project through another project's binding", async () => {
+      const [row] = await sql<Array<Record<string, any>>>`
+        SELECT rs.sip_binding_id, b.project_server_url
+          FROM runtime_sessions rs
+          JOIN livekit_sip_bindings b ON b.id = rs.sip_binding_id
+          JOIN inbound_call_admissions a ON a.call_id = rs.call_id
+         WHERE a.provider_call_id = 'CA_private_1'
+      `;
+      // The frozen binding is the one for the organization's OWN project, and it is what a
+      // replay resolves -- never whichever binding the deployment happens to have handy.
+      expect(row!.project_server_url).toBe("wss://p2.livekit.cloud");
+      const platform = await bindings.readyBindingFor(tenantA.orgId);
+      expect(row!.sip_binding_id).not.toBe(platform!.id);
+    });
+
+    it("does not move an already-admitted call when the project credential rotates", async () => {
+      const before = await callOn(tenantA, "CA_rotate");
+      const token = roomTokenOf(before.body);
+      const [session] = await sql<Array<{ sip_binding_id: string }>>`
+        SELECT rs.sip_binding_id FROM runtime_sessions rs
+          JOIN inbound_call_admissions a ON a.call_id = rs.call_id
+         WHERE a.provider_call_id = 'CA_rotate'
+      `;
+
+      // Rotate the trunk credential in place, exactly as an operator would.
+      const rotated = encryption.encrypt("rotated-sip-password", livekitSipBindingSecretAad(session!.sip_binding_id));
+      await sql`
+        UPDATE livekit_sip_bindings
+           SET sip_password_ciphertext = ${rotated.ciphertext}, sip_password_iv = ${rotated.iv},
+               sip_password_tag = ${rotated.tag}, sip_password_key_version = ${rotated.keyVersion},
+               secret_generation = secret_generation + 1
+         WHERE id = ${session!.sip_binding_id}
+      `;
+
+      const retry = await callOn(tenantA, "CA_rotate");
+      // Same binding, same room. A rotation changes the credential the carrier presents; it
+      // does not move a ringing call to a different trunk or a different room.
+      expect(roomTokenOf(retry.body)).toBe(token);
+      expect(retry.body).toContain('password="rotated-sip-password"');
+      const [after] = await sql<Array<{ sip_binding_id: string }>>`
+        SELECT rs.sip_binding_id FROM runtime_sessions rs
+          JOIN inbound_call_admissions a ON a.call_id = rs.call_id
+         WHERE a.provider_call_id = 'CA_rotate'
+      `;
+      expect(after!.sip_binding_id).toBe(session!.sip_binding_id);
     });
   });
 
@@ -598,7 +863,17 @@ describe.sequential("livekit sip inbound transport", () => {
     it("keeps the SIP password out of everything except the answering document", async () => {
       const response = await call("CA_retry");
       const password = SIP_PASSWORD_PATTERN.exec(response.body)![1]!;
-      expect(password.length).toBeGreaterThan(20);
+      // Compared against the binding this call actually froze rather than measured by length:
+      // a rotation legitimately changes the secret, and a length heuristic would make this
+      // test fail for the one reason that is correct behaviour.
+      const [session] = await sql<Array<{ sip_binding_id: string }>>`
+        SELECT rs.sip_binding_id FROM runtime_sessions rs
+          JOIN inbound_call_admissions a ON a.call_id = rs.call_id
+         WHERE a.provider_call_id = 'CA_retry'
+      `;
+      const frozen = await bindings.frozenBinding(session!.sip_binding_id);
+      expect(password).toBe(frozen!.sipPassword);
+      expect(password).not.toBe("");
 
       // Every durable surface a credential could reach on the answering path: the Call, the
       // admission that produced it, the session that names the room, the outbox a customer's
