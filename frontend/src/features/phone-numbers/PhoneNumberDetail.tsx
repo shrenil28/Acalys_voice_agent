@@ -38,6 +38,7 @@ import { useCredentials } from "../assistants/use-credentials";
 import { PhoneNumbersIcon } from "@/components/dashboard/icons";
 import { formatLogTime } from "../logs/log-cells";
 import { phoneProviderDef } from "./phone-number-providers";
+import { telephonyBanner, type TelephonyBanner } from "./phone-number-telephony";
 import { useInboundTargets } from "./use-inbound-targets";
 import type {
   AcalysPhoneNumber,
@@ -105,6 +106,15 @@ function patchOf(number: AcalysPhoneNumber, draft: Draft): PhoneNumberPatch {
 
   return patch;
 }
+
+/** One class list per tone, so the banner reads as the same component in every state. */
+const TELEPHONY_TONE: Record<TelephonyBanner["tone"], string> = {
+  neutral: "border-zinc-800 text-zinc-400",
+  pending: "border-sky-500/30 bg-sky-500/5 text-sky-200",
+  ready: "border-emerald-500/30 bg-emerald-500/5 text-emerald-200",
+  action: "border-amber-500/30 bg-amber-500/5 text-amber-200",
+  error: "border-rose-500/30 bg-rose-500/5 text-rose-200",
+};
 
 export function PhoneNumberDetail({
   number,
@@ -192,6 +202,8 @@ export function PhoneNumberDetail({
     return options;
   }, [credentials.items, draft.credentialId]);
 
+  const telephony = telephonyBanner(number.telephony);
+
   return (
     <div className="hide-scrollbar grow overflow-y-auto p-6">
       <div className="mx-auto w-full max-w-[760px] space-y-5 pb-24">
@@ -216,10 +228,25 @@ export function PhoneNumberDetail({
           </button>
         </div>
 
-        <p role="status" className="rounded-lg border border-zinc-800 p-4 text-sm text-zinc-400">
-          {number.status === "requires_setup"
-            ? "Setup required — provider routing is not connected. This number cannot place or receive calls through Acalys yet, so what you configure here takes effect once it can."
-            : "Existing endpoint — provider reconciliation is required before editing."}
+        {/*
+          * Reachability, which is a different fact from registration.
+          *
+          * `number.status` says whether Acalys holds this number's credentials. It said nothing
+          * about whether the provider actually delivers calls here -- and that failure is
+          * silent from the customer's side: no request arrives, nothing logs, and all they see
+          * is a phone that does not ring. Acalys now configures the provider itself, so this
+          * banner reports what it observed rather than restating the registration state.
+          */}
+        <p
+          role="status"
+          className={cn(
+            "rounded-lg border p-4 text-sm",
+            TELEPHONY_TONE[telephony.tone],
+          )}
+        >
+          <span className="font-medium">{telephony.headline}</span>
+          {" — "}
+          {telephony.detail}
         </p>
 
         <Section title="Phone Number Details" description="Give your phone number a descriptive name to help identify it in your list.">

@@ -164,4 +164,41 @@ if curl --silent -k --max-time 1 "$FRONTEND_URL/login" >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "Production auth/gateway smoke passed with secure ingress and clean SIGTERM shutdown."
+# ---------------------------------------------------------------------------
+# The worker deployables must boot from the same built artifacts
+# ---------------------------------------------------------------------------
+#
+# A worker is a separate process with its own Nest container, and neither of the two ways it
+# breaks is visible to any test suite. Vitest transpiles, so a named import from a CommonJS
+# dependency (`twilio`) passes every suite and then fails to resolve under native ESM -- which
+# is exactly how a build that was green everywhere could not boot. And a worker module that
+# transitively imports the API's container drags in `AuthModule`, which needs Redis and the
+# session machinery a worker deployment does not have.
+#
+# Booting them here, from `dist`, is what catches both. Each is started and immediately asked
+# to stop; the assertion is that the container builds and the process exits cleanly.
+for worker in telephony-worker files-worker; do
+  worker_log="/tmp/acalys-smoke-$worker.log"
+  : >"$worker_log"
+  (
+    cd "$ROOT/backend"
+    exec node "dist/bin/$worker.js"
+  ) >>"$worker_log" 2>&1 &
+  worker_pid=$!
+  booted=0
+  for _ in $(seq 1 120); do
+    if grep -q "_worker_started" "$worker_log" 2>/dev/null; then booted=1; break; fi
+    if ! kill -0 "$worker_pid" 2>/dev/null; then break; fi
+    sleep 0.25
+  done
+  if [[ "$booted" != "1" ]]; then
+    echo "$worker did not report a clean start from dist/" >&2
+    cat "$worker_log" >&2 || true
+    kill -TERM "$worker_pid" 2>/dev/null || true
+    exit 1
+  fi
+  stop_cleanly "$worker_pid" "$worker"
+  rm -f "$worker_log"
+done
+
+echo "Production auth/gateway smoke passed with secure ingress, worker boots and clean SIGTERM shutdown."

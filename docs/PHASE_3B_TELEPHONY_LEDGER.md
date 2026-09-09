@@ -1,3 +1,135 @@
+# PHASE 3B.4A — THE SIP CONTROL PLANE
+
+**In progress on `slice/3b4-livekit-sip-transport`, from baseline
+`b2f15160e6d34eb6eade98da790eca667720193c`.**
+
+3B.4 was split in two at the customer's direction. **3B.4A** owns the long-lived configuration
+an inbound call depends on and never touches while ringing: a LiveKit inbound trunk, a dispatch
+rule scoped to it, the SIP credential the carrier authenticates with, and the carrier's own
+webhook record. **3B.4B** owns the per-call transport — room token, `SipAnswerPlan`, the
+answering document, and driving `answered → provisioning → active`.
+
+## The requirement that could not be built, and why
+
+The slice was specified with **one long-lived LiveKit inbound trunk per Acalys Phone Number**,
+each with its own SIP credential, so every number would have an independent lifecycle,
+credential, revocation boundary and blast radius. That is not implementable on LiveKit, and the
+reason was read out of the matcher rather than inferred. From `livekit/protocol`, `sip/sip.go`:
+
+- `MatchTrunkDetailed` selects an inbound trunk on the **called number** (`numbers`), the
+  **calling number** (`allowedNumbers`) and the **source address** (`allowedAddresses`).
+  `authUsername` / `authPassword` take no part in selection at all — authentication is applied
+  *after* a trunk has been chosen (`InboundTrunkAuthPrompt`).
+- Acalys puts a per-call opaque room token in the SIP `To` username, because that is the only
+  thing that makes a `callee` dispatch rule name the room deterministically. The called number
+  is therefore different on every call, so no trunk can enumerate it: the trunk **must** be a
+  wildcard (`numbers: []`).
+- `ValidateTrunksIter` refuses to create a second wildcard trunk in one project —
+  *"Conflicting inbound SIP Trunks: %q and %q, using the same number(s) %s without
+  AllowedNumbers set"*.
+- And at call time `MatchTrunkDetailed` fails closed on `DefaultTrunkCount > 1` —
+  *"Multiple default SIP Trunks matched for %q"*.
+
+So per-number trunks would fail `CreateSIPInboundTrunk` on the **second** number in a project,
+and if they somehow existed, every inbound call in that project would be rejected. This is a
+hard constraint, not a scale trade-off, and it would have been discovered only against a real
+LiveKit project.
+
+**What is built instead:** the binding is keyed by **LiveKit project**, and the isolation
+boundary lands where LiveKit actually has one. An organization that brings its own LiveKit
+project (Phase 3A.1) gets its own trunk, its own SIP credential, its own revocation boundary
+and its own blast radius. Organizations on a shared project share one trunk, defended by the
+trunk credential, by `allowedAddresses` pinned to carrier egress, and by a room token that is
+opaque, unguessable and bound to exactly one admitted Call.
+
+Two things about the room-token design were **confirmed** in the same file, not assumed:
+`EvaluateDispatchRule` sets `room = to` verbatim for a `callee` rule when `roomPrefix` is empty
+and `randomize` is false, and an `individual` rule builds the room name from the **caller's**
+number — which is why the rule shape is asserted field by field in
+`tests/unit/livekit-sip-spec.spec.ts`.
+
+## The key is the SERVER, not the credential — and the room-adapter key is still the credential
+
+The live-binding unique index is on `project_server_url` alone. A LiveKit project has one trunk
+namespace and may have several API keys, so two organizations holding different credentials for
+one server are two accounts against one namespace; giving each its own binding would put two
+wildcard trunks in one project.
+
+This is the mirror image of the Round 5b defect and both facts are true at once. There, the
+**address was too coarse** to identify a signing account, so `LiveKitRoomAdapterFactory` keys on
+`source · credentialId · secretVersion · url`. Here, the **credential is too fine** to identify
+a trunk namespace. Two different questions, two legitimately different keys.
+
+The consequence is recorded rather than hidden: organizations sharing a project share its trunk
+and its SIP credential. The way to get a private one is to bring a private project.
+
+## Correction: Twilio does NOT retry a 5xx by default
+
+The 3B foundation baseline carried a gate reading *"Twilio retry policy — not provisioned on the
+number. The 503 path assumes a policy an operator must set; Twilio's default is not 'retry every
+5xx'."* That was **right**, and it matters more than it looked.
+
+Twilio's HTTP connection overrides default to `rp=ct` — retry on TCP connect failure only, with
+`rc=1`, `ct=5000`, `rt=15000`. So an honest 503 from the readiness boundary PR #35 built is not
+retried at all by default: a transient outage silently **drops** calls instead of deferring them,
+which is the opposite of what the 503 was for. Acalys now provisions
+`#rp=5xx,ct,rt&rc=2&ct=5000&rt=15000` onto both webhook URLs, which closes that gate.
+
+Sent as a URL **fragment**, which is safe: Twilio excludes the fragment from the signature
+computation (*"these URL fragments do not make it into the signature computation and should be
+left out on your side as well"*), and `CarrierWebhookService` builds the URL it verifies from
+`TELEPHONY_PUBLIC_BASE_URL` plus the route path, with no fragment either. Pinned by test.
+
+## The two overrides that make a correct webhook URL do nothing
+
+Twilio ignores every voice URL on a number while `voice_application_sid` **or** `trunk_sid` is
+set. A number configured by Acalys would then read back with a perfectly correct voice URL and
+still never call it — an imported number is exactly where a leftover application or trunk
+assignment lives. Both are therefore part of the desired state as fields Acalys wants **empty**,
+and the mismatch codes are named for the consequence (`voice_application_overrides_url`) rather
+than for the field.
+
+## Readiness is a conjunction, and both halves are observed
+
+`livekit_sip_bindings.status = 'ready'` is refused by a CHECK constraint unless both remote ids
+exist **and** `observed_revision = desired_revision`. `phone_numbers` carries the same rule for
+the carrier half. Neither is a label a service may set because a provider call returned 200:
+every apply pass ends by reading the object back, and a binding that cannot be repaired is
+`degraded`, never `ready`.
+
+`isReady()` is therefore answerable from one local row, which is what keeps SIP administration
+off the ringing path structurally rather than by convention.
+
+## What 3B.4A closes
+
+| Carried gate | State |
+| --- | --- |
+| Twilio retry policy | **closed.** Provisioned and verified as connection overrides on both webhook URLs. |
+| `expireUnsettled` scheduled | **closed.** Runs on the telephony worker's tick, claimed by a state-scoped update so ten replicas do it once. Proven by driving the worker, not the method. |
+
+## What 3B.4A leaves open, deliberately
+
+| Gate | Why |
+| --- | --- |
+| Real SIP bridge | 3B.4B. `INBOUND_TELEPHONY_TRANSPORT` still defaults to `disabled`, and `livekit-sip` still resolves to the unavailable transport — nothing on the ringing path changed in this slice. |
+| `answered → provisioning → active` | 3B.4B. Needs the bridge and the room token. |
+| Collecting a binding for a project no organization uses | Bindings are keyed by server, so a binding an organization moves away from may still carry another organization's calls. Answering "can any call still require this" needs a scan this slice does not own; an idle binding costs one row and one reconciliation pass. |
+| Deprovisioning a retired binding's remote objects | A binding retired because its administering credential became unusable leaves its trunk and rule behind in LiveKit — deleting them needs the credential that is gone. `delete_pending` records the intent; nothing acts on it. The orphan is inert: the project has a new live binding with its own trunk, and the retired row is never applied again. |
+| Re-pointing a shared binding when its administering credential is revoked | Self-heals only when some organization still resolves that project: `ensureForOrganization` retires the unusable binding and provisions a fresh one. If nobody does, the binding goes `failed`, `isReady()` is false, and calls get 503 — fail-closed and visible, but not self-repairing. |
+| LiveKit provider-side key validation | Inherited from 3A.1. Still unverified; only serveability is checked. |
+| Worker-fleet provisioning | Inherited from 3A.1. |
+
+## A method note, again
+
+The trunk-per-number requirement would have compiled, passed a fake, and failed against the
+first real project with a second phone number on it. What caught it was reading
+`livekit/protocol/sip/sip.go` — the matcher itself — rather than the prose documentation, which
+does not state the precedence rules at all. The same read confirmed the `callee` room-name
+derivation the whole token design rests on. **When a design depends on a provider's selection
+or matching behaviour, read the selection code.**
+
+---
+
 # PHASE 3B — TELEPHONY FOUNDATION ACCEPTED
 
 **Canonical telephony-foundation baseline: `b2f15160e6d34eb6eade98da790eca667720193c`**

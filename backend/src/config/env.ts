@@ -89,6 +89,39 @@ const EnvSchema = z.object({
    * silence and bill them for it. Enabling this is a deliberate act by an operator who has one.
    */
   INBOUND_TELEPHONY_TRANSPORT: z.enum(["disabled", "livekit-sip"]).default("disabled"),
+  /**
+   * Where a carrier sends the SIP INVITE for a LiveKit project, when it cannot be derived.
+   *
+   * A comma-separated list of `<project ws url>=<sip host>` pairs. LiveKit Cloud publishes a
+   * SIP host derived from the project host, and that derivation is applied automatically; a
+   * self-hosted project has no such rule, so its host must be stated. A project with neither
+   * a mapping nor a derivable host cannot be provisioned, and its binding says so rather than
+   * guessing a hostname and handing it to a carrier.
+   */
+  LIVEKIT_SIP_ENDPOINT_HOSTS: z.string().trim().default(""),
+  /**
+   * The source addresses an inbound SIP trunk accepts, as CIDR masks or hostnames.
+   *
+   * The second factor on a shared trunk. Trunk selection ignores credentials entirely -- it
+   * matches on called number, calling number and SOURCE ADDRESS -- so pinning this to the
+   * carrier's published egress ranges means a stolen SIP password is not on its own enough to
+   * reach the trunk. Empty means no address restriction, which is why a deployment that shares
+   * one project across tenants should set it.
+   */
+  LIVEKIT_SIP_ALLOWED_ADDRESSES: z.string().trim().default(""),
+  /** How often the telephony worker takes a tick. */
+  TELEPHONY_WORKER_POLL_INTERVAL_MS: z.coerce.number().int().min(250).max(60_000).default(2_000),
+  /** How stale a SIP binding's last observation may get before it is checked again. */
+  TELEPHONY_SIP_RECONCILE_INTERVAL_MS: z.coerce.number().int().min(30_000).max(3_600_000).default(300_000),
+  /**
+   * How long an admission may sit in `answer_requested` before it is settled as NOT answered.
+   *
+   * A crash between committing `answer_requested` and the response leaving means the carrier
+   * may never have been asked, so no callback is coming and the row would sit forever --
+   * indistinguishable from a call still connecting. Longer than any carrier's own callback
+   * latency, so a slow callback settles the row honestly rather than racing this sweep.
+   */
+  TELEPHONY_ANSWER_SETTLE_TIMEOUT_SECONDS: z.coerce.number().int().min(60).max(3_600).default(600),
   RUNTIME_AGENT_NAME: z.string().trim().min(1).max(63).default("acalys-web-runtime"),
   RUNTIME_AGENT_DEPLOYMENT: z.string().trim().max(63).default(""),
   RUNTIME_EXECUTION_LEASE_SECONDS: z.coerce.number().int().min(15).max(300).default(45),

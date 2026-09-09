@@ -1,0 +1,60 @@
+import { Module } from "@nestjs/common";
+import { SecurityModule } from "../../common/security/security.module.js";
+import { DurableJobModule } from "../durable-jobs/durable-job.module.js";
+import { LiveKitProjectResolver } from "../runtime/livekit-project-resolver.service.js";
+import { InboundCallbackService } from "../calls/inbound/inbound-callback.service.js";
+import { CarrierNumberProvisioningService } from "./carrier-number-provisioning.service.js";
+import { LiveKitSipAdminFactory } from "./livekit-sip-admin.factory.js";
+import { LiveKitSipBindingService } from "./livekit-sip-binding.service.js";
+import { TelephonyMaintenanceConsumer } from "./telephony-maintenance.consumer.js";
+import { TelephonyProvisioningService } from "./telephony-provisioning.service.js";
+
+/**
+ * The telephony control plane.
+ *
+ * Deliberately separate from `CallModule`. That module owns a call in flight -- admission,
+ * the carrier webhook, the answering decision. This one owns the long-lived configuration a
+ * call depends on and never touches during one: trunks, dispatch rules, SIP credentials and
+ * the carrier's own webhook record.
+ *
+ * It is imported by the API as well as by the worker, and the invariant that matters is NOT
+ * "the API cannot reach these classes" -- it already reaches `LiveKitRoomAdapterFactory`
+ * through `RuntimeModule`. It is that provisioning is only ever ENTERED from a durable job or
+ * a reconciliation sweep, both of which run on the worker. The carrier webhook controller
+ * holds no reference to anything here, and `TelephonyMaintenanceConsumer.start` is called
+ * from exactly one place: `src/bin/telephony-worker.ts`.
+ *
+ * `InboundCallbackService` is declared here as well as in `CallModule`: the maintenance worker
+ * needs the expiry sweep and must not import the call module's controllers to get it. The
+ * service holds no state, so two instances in two containers is two objects over one database.
+ */
+@Module({
+  imports: [SecurityModule, DurableJobModule],
+  providers: [
+    /**
+     * Provided here rather than imported from `RuntimeModule`.
+     *
+     * Importing that module would drag the whole runtime container -- and through it
+     * `AuthModule`, which needs Redis and the session machinery -- into a worker process that
+     * serves no requests and has no session to guard. The files worker learned the same lesson
+     * and records it in its own module.
+     *
+     * The resolver holds no state: it reads a credential and decrypts it. Two instances over
+     * one database are two objects, not two answers.
+     */
+    LiveKitProjectResolver,
+    LiveKitSipAdminFactory,
+    LiveKitSipBindingService,
+    CarrierNumberProvisioningService,
+    TelephonyProvisioningService,
+    TelephonyMaintenanceConsumer,
+    InboundCallbackService,
+  ],
+  exports: [
+    LiveKitSipBindingService,
+    CarrierNumberProvisioningService,
+    TelephonyProvisioningService,
+    TelephonyMaintenanceConsumer,
+  ],
+})
+export class TelephonyModule {}

@@ -1,0 +1,163 @@
+import { Injectable, Logger, type OnModuleDestroy } from "@nestjs/common";
+import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js";
+import { env } from "../../config/env.js";
+import { DurableJobService, type DurableJobClaim } from "../durable-jobs/durable-job.service.js";
+import { InboundCallbackService } from "../calls/inbound/inbound-callback.service.js";
+import {
+  TELEPHONY_NUMBER_PROVISION_JOB_KIND, TelephonyProvisioningService,
+} from "./telephony-provisioning.service.js";
+
+/**
+ * The process that keeps telephony configuration true.
+ *
+ * Three responsibilities, all of them things that must survive a restart and none of which may
+ * happen on the ringing path:
+ *
+ * 1. Provisioning a number, as a durable job, so a customer's save does not wait on two
+ *    providers and does not fail when one of them is slow.
+ * 2. Re-observing SIP bindings, so remote drift -- a trunk edited in LiveKit's console, a
+ *    dispatch rule deleted -- is discovered by us rather than by a caller.
+ * 3. Settling admissions the carrier never came back about.
+ *
+ * ## Why none of this is a `setInterval` in the API
+ *
+ * A timer in the API process runs on every replica at once and disappears when one restarts.
+ * The provisioning work rides the durable job engine, which leases and dead-letters. The two
+ * sweeps CLAIM their work in SQL -- `FOR UPDATE SKIP LOCKED` for bindings, a state-scoped
+ * update for admissions -- so running this on ten replicas does each piece of work once.
+ */
+@Injectable()
+export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
+  private readonly logger = new Logger(TelephonyMaintenanceConsumer.name);
+  private timer: NodeJS.Timeout | null = null;
+  private stopped = true;
+
+  constructor(
+    private readonly jobs: DurableJobService,
+    private readonly provisioning: TelephonyProvisioningService,
+    private readonly callbacks: InboundCallbackService,
+  ) {}
+
+  onModuleDestroy(): void {
+    this.stop();
+  }
+
+  start(workerId: string): void {
+    this.stopped = false;
+    this.scheduleNext(workerId, 0);
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  private scheduleNext(workerId: string, delayMs: number): void {
+    if (this.stopped) return;
+    // Self-scheduling, so a slow provider round trip cannot make two ticks overlap on one
+    // instance. Deliberately not unref'd: this timer is what keeps the worker process alive.
+    this.timer = setTimeout(() => {
+      this.runOnce(workerId)
+        .catch((error) => this.logger.error({
+          event: "telephony_worker_tick_failed",
+          component: "telephony_maintenance_consumer",
+          errorName: error instanceof Error ? error.name : typeof error,
+          errorMessage: sanitizeDiagnosticMessage(
+            error instanceof Error ? error.message : error,
+            { fallback: "worker tick failed", limit: 300 },
+          ),
+        }))
+        .finally(() => this.scheduleNext(workerId, env().TELEPHONY_WORKER_POLL_INTERVAL_MS));
+    }, delayMs);
+  }
+
+  async runOnce(workerId: string): Promise<void> {
+    const config = env();
+    await this.jobs.recoverExpired({ limit: 50 });
+    await this.consumeProvisioning(workerId);
+    await this.reconcileBindings(config.TELEPHONY_SIP_RECONCILE_INTERVAL_MS);
+    await this.settleUnanswered(config.TELEPHONY_ANSWER_SETTLE_TIMEOUT_SECONDS);
+  }
+
+  private async consumeProvisioning(workerId: string): Promise<void> {
+    const claim = await this.jobs.claimNext(TELEPHONY_NUMBER_PROVISION_JOB_KIND, workerId, {
+      // Long enough for two provider round trips and their retries; the lease is what returns
+      // the job if this worker dies mid-provision.
+      leaseMs: 120_000,
+    });
+    if (!claim) return;
+    try {
+      await this.runProvisioning(claim);
+    } catch (error) {
+      await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+        code: "worker_fault",
+        message: error instanceof Error ? error.name : "unknown",
+        retryable: true,
+      }).catch(() => {});
+    }
+  }
+
+  private async runProvisioning(claim: DurableJobClaim): Promise<void> {
+    const phoneNumberId = typeof claim.payload.phoneNumberId === "string"
+      ? claim.payload.phoneNumberId
+      : null;
+    if (!phoneNumberId) {
+      // A malformed payload cannot become well-formed on retry.
+      await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+        code: "invalid_payload",
+        message: "Telephony provisioning payload has no phoneNumberId.",
+        retryable: false,
+      });
+      return;
+    }
+
+    const outcome = await this.provisioning.provisionNumber(claim.orgId, phoneNumberId);
+    if (outcome.ready) {
+      await this.jobs.reportSuccess(claim.orgId, claim.jobId, claim.leaseToken, {
+        sip: outcome.sip, carrier: outcome.carrier,
+      });
+      return;
+    }
+    /**
+     * A number that is not ready is a FAILED job, not a quiet success.
+     *
+     * The alternative -- succeeding and leaving the state on the row -- makes the queue look
+     * healthy while numbers sit unprovisioned. Reporting failure gives the state a bounded
+     * retry and, when it cannot be reached, a dead-letter row an operator can find. The
+     * outcome decides retryability: a credential without permission is not retried, because
+     * the next identical attempt is refused identically.
+     */
+    await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+      code: outcome.code ?? `telephony_not_ready:${outcome.sip}:${outcome.carrier}`,
+      message: `sip=${outcome.sip} carrier=${outcome.carrier}`,
+      retryable: outcome.retryable,
+    });
+  }
+
+  private async reconcileBindings(staleAfterMs: number): Promise<void> {
+    const bindingIds = await this.provisioning.claimBindingsForReconciliation(5, staleAfterMs);
+    for (const bindingId of bindingIds) {
+      // One binding's failure must not stop the others: they are different projects, and a
+      // customer's unreachable project is not a reason to stop observing everyone else's.
+      await this.provisioning.reconcileBinding(bindingId).catch((error) => this.logger.warn({
+        event: "sip_binding_reconcile_failed",
+        component: "telephony_maintenance_consumer",
+        bindingId,
+        errorName: error instanceof Error ? error.name : typeof error,
+      }));
+    }
+  }
+
+  private async settleUnanswered(timeoutSeconds: number): Promise<void> {
+    const olderThan = new Date(Date.now() - (timeoutSeconds * 1_000));
+    const settled = await this.callbacks.expireUnsettled(olderThan, 100);
+    if (settled > 0) {
+      this.logger.log({
+        event: "inbound_admissions_expired",
+        component: "telephony_maintenance_consumer",
+        settled,
+      });
+    }
+  }
+}
