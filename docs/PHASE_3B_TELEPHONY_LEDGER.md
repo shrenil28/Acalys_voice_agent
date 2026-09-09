@@ -82,15 +82,36 @@ The ordering is forced, not preferential, in the same way 3A.1's was.
 | Slice | Boundary | Depends on |
 | --- | --- | --- |
 | ~~3B.1~~ | ~~Inbound routing as configuration~~ -- **delivered by `0070` and `0071`**, with the dashboard surface that edits it. Not this phase's to build. | — |
-| **3B.2** | Carrier credentials as first-class provider credentials, with the registry's `accepts_credential` rule applied to Twilio/Telnyx/Vonage/BYO-SIP | 3A.1 Round 1 |
+| ~~3B.2~~ | ~~Carrier credentials as first-class provider credentials~~ -- **struck: it reverses a decision the registry already took.** See below. | — |
 | **3B.3** | Inbound admission: a carrier webhook becomes an admitted `inboundPhoneCall` with a frozen resolution, or is refused | 3B.1, 3B.2 |
 | **3B.4** | SIP transport: a `CallTransportProvider` that bridges a carrier leg into a LiveKit room | 3B.3 |
 | **3B.5** | Outbound: `outboundPhoneCall` dispatched through the SIP transport | 3B.4 |
 | **3B.6** | `transferCall` and DTMF send/receive | 3B.4 |
 | **3B.7** | Call status reconciliation against carrier truth, and carrier failure normalization into the existing owner taxonomy | 3B.4 |
 
-With routing already delivered, the first slice this phase actually owns is **3B.2** (carrier
-credentials), and the ordering below is unchanged for everything after it.
+## 3B. Two slices struck, and the same mistake behind both
+
+**3B.1 was already delivered** (`0070`/`0071`), and **3B.2 reverses a decision already taken.**
+`provider-registry.ts` records it in the code, as `CARRIER_CREDENTIALS_LIVE_ELSEWHERE`:
+
+> Carrier credentials belong to the Phone Number registration domain (migration 0053), which
+> already stores them encrypted and organization/number-bound. A second store for the same
+> secret is a divergence waiting to happen, not a feature.
+
+Twilio, Vonage, Telnyx and BYO-SIP are therefore `credential: { supported: false }` in the
+registry ON PURPOSE. Making them credential-bearing would build precisely the second store that
+note exists to prevent. §4 listed "where carrier secrets live" as a decision to take; it was
+already taken, and taken against 3B.2.
+
+Both errors have one cause: the plan was written from a partial read. 3B.1 was surveyed by
+reading only the migration that introduced `phone_numbers`; 3B.2 by reading the phase's own
+ambitions rather than the registry that already answered them. **A slice is not real until the
+existing code has been searched for it** -- the whole migration set, the registry, and the
+module list, not the one file that seems most relevant.
+
+The first slice this phase actually owns is **3B.3**, verified unbuilt: `inboundPhoneCall`
+exists as an enum value and as an EXCLUSION in the dispatcher, nothing constructs one, and
+there is no carrier ingress module.
 
 ## 3A. Coordination with parallel work
 
@@ -107,11 +128,8 @@ recorded so they are not rediscovered:
 
 Recorded now so they are decisions rather than accidents.
 
-- **Where carrier secrets live.** `phone_numbers` already holds an encrypted provider secret,
-  and `organization_credentials` holds provider credentials. Two stores for one kind of secret
-  is a divergence waiting to happen; the registry already says so for carriers
-  (`CARRIER_CREDENTIALS_LIVE_ELSEWHERE`). This must be settled explicitly, not by whichever
-  code is written first.
+- ~~Where carrier secrets live.~~ **Already settled** by the registry: the Phone Number
+  registration domain, per number, encrypted. Not a decision this phase reopens.
 - **Whether an inbound Call is admitted before or after the carrier is answered.** Admitting
   first risks paying for a leg that is then refused; answering first risks a caller hearing
   silence while admission runs.
