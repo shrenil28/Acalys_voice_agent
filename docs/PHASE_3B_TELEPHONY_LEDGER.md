@@ -1,0 +1,105 @@
+# PHASE 3B — TELEPHONY
+
+**Started from the Phase 3A.1 canonical baseline `ddfdb28a1cae614936909069fe9a5aab10d9c471`.**
+
+Phase 3A.1 closed with per-organization provider credentials, usage and cost attribution,
+quotas, a failure taxonomy by owner, and an organization's own LiveKit project. Telephony was
+deliberately sequenced after it, and this document records why that ordering was right rather
+than cautious: every one of those primitives is something telephony would otherwise have had to
+invent in parallel and reconcile later.
+
+| What telephony would have needed | What 3A.1 already provides |
+| --- | --- |
+| carrier credentials per organization | `organization_credentials`, encrypted, org-scoped, rotatable |
+| whose account a Call bills | frozen provider accounts on `call_runtime_resolutions` |
+| carrier failure classification | `runtime-provider-failures.ts`, owner-classified |
+| per-organization call limits | `organization_provider_quotas` + `organization_concurrency_limits` |
+| per-minute cost attribution | `provider_usage_events`, seconds recorded per provider per Call |
+
+---
+
+## 1. What actually exists today
+
+Read from the baseline, not assumed.
+
+| | State |
+| --- | --- |
+| `call_type` enum | already `webCall`, `outboundPhoneCall`, `inboundPhoneCall` |
+| `phone_numbers` (migration 0053) | `provider`, `number`, `sip_uri`, `registration_status`, and an ENCRYPTED provider secret |
+| `CallTransportProvider` | a real seam, with exactly one implementation: `LiveKitWebCallTransportProvider` |
+| Runtime provisioning | `if (call.type !== "webCall") throw CALL_NOT_WEB` |
+| Dispatcher | explicitly excludes `inboundPhoneCall` from outbound dispatch |
+| Phone number → Assistant | **does not exist.** `phone_numbers` has no `assistant_id` or `squad_id` |
+
+So the shape is honest: the control plane can represent a phone number and a phone Call, and
+the runtime refuses to execute one. Nothing pretends to work. What is missing is a telephony
+TRANSPORT, and the routing that decides which Assistant answers a number.
+
+## 2. The one constraint that shapes the phase
+
+The same one that shaped Round 5b, for the same reason.
+
+A media worker connects outward to exactly one LiveKit server and answers rooms there. Phone
+media reaches Acalys through a SIP gateway that bridges into a LiveKit room -- so an inbound
+call is, after the bridge, the runtime that already exists. The telephony work is therefore
+NOT a second runtime. It is:
+
+1. getting a carrier's call into a room, and
+2. deciding which Assistant that room should run.
+
+Anything that duplicates the runtime is the wrong answer.
+
+## 3. Slices, in forced order
+
+The ordering is forced, not preferential, in the same way 3A.1's was.
+
+| Slice | Boundary | Depends on |
+| --- | --- | --- |
+| **3B.1** | Inbound routing as CONFIGURATION: a phone number binds to an Assistant or a Squad, versioned and revision-guarded | nothing |
+| **3B.2** | Carrier credentials as first-class provider credentials, with the registry's `accepts_credential` rule applied to Twilio/Telnyx/Vonage/BYO-SIP | 3A.1 Round 1 |
+| **3B.3** | Inbound admission: a carrier webhook becomes an admitted `inboundPhoneCall` with a frozen resolution, or is refused | 3B.1, 3B.2 |
+| **3B.4** | SIP transport: a `CallTransportProvider` that bridges a carrier leg into a LiveKit room | 3B.3 |
+| **3B.5** | Outbound: `outboundPhoneCall` dispatched through the SIP transport | 3B.4 |
+| **3B.6** | `transferCall` and DTMF send/receive | 3B.4 |
+| **3B.7** | Call status reconciliation against carrier truth, and carrier failure normalization into the existing owner taxonomy | 3B.4 |
+
+3B.1 is first because it is the only piece with no external dependency and the only one that is
+pure control plane. It is also the piece a customer can see working before any carrier is
+connected.
+
+## 4. Decisions to take before 3B.3, not during
+
+Recorded now so they are decisions rather than accidents.
+
+- **Where carrier secrets live.** `phone_numbers` already holds an encrypted provider secret,
+  and `organization_credentials` holds provider credentials. Two stores for one kind of secret
+  is a divergence waiting to happen; the registry already says so for carriers
+  (`CARRIER_CREDENTIALS_LIVE_ELSEWHERE`). This must be settled explicitly, not by whichever
+  code is written first.
+- **Whether an inbound Call is admitted before or after the carrier is answered.** Admitting
+  first risks paying for a leg that is then refused; answering first risks a caller hearing
+  silence while admission runs.
+- **What a number bound to a deleted Assistant does.** Refusing an inbound call is visible to a
+  caller; falling back silently is worse.
+
+## 5. Explicitly out of scope for 3B
+
+- **Number provisioning/purchase through a carrier API.** Importing an existing number is in
+  scope; buying one is a billing relationship, not a telephony primitive.
+- **Answering-machine detection.** A provider capability, not an Acalys one, and it belongs
+  after outbound works at all.
+- **Telephony recording.** The recording coordinator exists and is unavailable-by-default in
+  this build; wiring it to phone media is its own slice with its own consent questions.
+
+## 6. Inherited gates
+
+Phase 3A.1 closed with two follow-up gates. Neither blocks 3B, and 3B must not silently close
+either:
+
+- **LiveKit provider-side key validation** -- still unverified; only serveability is checked.
+- **Worker-fleet provisioning** -- serving an organization's LiveKit project still requires an
+  operator to run a worker registered with it.
+
+3B.4 touches the same media plane, so it is the slice most likely to be tempted into solving
+worker-fleet provisioning by accident. It should not: a SIP bridge into an existing room does
+not need a new worker topology, and if it appears to, that is a signal the design has drifted.

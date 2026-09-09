@@ -69,7 +69,7 @@ const RESERVED_HEADER_NAMES = new Set([
 ]);
 
 /** Set only by the credential/secret layer, never by a user-supplied header. */
-const AUTH_HEADER_NAMES = new Set(["authorization", "proxy-authorization"]);
+export const AUTH_HEADER_NAMES = new Set(["authorization", "proxy-authorization"]);
 
 export const MAX_RUNTIME_SERVER_HEADERS = 25;
 export const MAX_HEADER_NAME_LENGTH = 128;
@@ -87,7 +87,30 @@ export const DEFAULT_TIMEOUT_SECONDS = 20;
 export const STATIC_EGRESS_SUPPORTED = false;
 export const PAYLOAD_ENCRYPTION_SUPPORTED = false;
 
-const HeaderSchema = z.object({
+/** Empty means "no destination configured", which is a valid, explicit state. */
+export const ServerUrlSchema = z.union([
+  z.literal(""),
+  z.string().trim().min(1).max(2_048).refine(isPublicHttpsUrl, {
+    message: "Server URL must be a public HTTPS URL. Private, loopback, link-local and metadata addresses are rejected.",
+  }),
+]);
+
+export const ServerTimeoutSchema = z.number().int().min(MIN_TIMEOUT_SECONDS).max(MAX_TIMEOUT_SECONDS);
+
+/** Modelled, and refused while Acalys operates no fixed egress range. */
+export const StaticEgressSchema = z.boolean().refine((enabled) => !enabled || STATIC_EGRESS_SUPPORTED, {
+  message: "Static egress addresses are not available yet. Acalys does not operate a fixed egress range, so enabling this would promise a guarantee it cannot keep.",
+});
+
+/**
+ * One outbound header, shared with every other Acalys surface that lets a customer add
+ * headers to a request Acalys makes on their behalf.
+ *
+ * Exported rather than copied: the reserved-name list and the field-safety rules are a
+ * security boundary, and a second definition of that boundary is a second thing to forget to
+ * update when the list changes.
+ */
+export const HttpHeaderSchema = z.object({
   name: z.string().trim().min(1).max(MAX_HEADER_NAME_LENGTH)
     .refine(isSafeHttpFieldName, { message: "Header name contains characters that are not valid in an HTTP field name." })
     .refine((name) => !RESERVED_HEADER_NAMES.has(name.toLowerCase()), {
@@ -121,9 +144,7 @@ const RetryPolicySchema = RetryPolicyObject.superRefine((policy, ctx) => {
 });
 
 const NetworkPolicySchema = z.object({
-  staticEgressEnabled: z.boolean().refine((enabled) => !enabled || STATIC_EGRESS_SUPPORTED, {
-    message: "Static egress addresses are not available yet. Acalys does not operate a fixed egress range, so enabling this would promise a guarantee it cannot keep.",
-  }),
+  staticEgressEnabled: StaticEgressSchema,
 }).strict();
 
 const EncryptionPolicySchema = z.object({
@@ -134,19 +155,13 @@ const EncryptionPolicySchema = z.object({
 }).strict();
 
 const RuntimeServerConfigObject = z.object({
-  /** Empty means "no Runtime Server configured", which is a valid, explicit state. */
-  url: z.union([
-    z.literal(""),
-    z.string().trim().min(1).max(2_048).refine(isPublicHttpsUrl, {
-      message: "Runtime Server URL must be a public HTTPS URL. Private, loopback, link-local and metadata addresses are rejected.",
-    }),
-  ]),
-  timeoutSeconds: z.number().int().min(MIN_TIMEOUT_SECONDS).max(MAX_TIMEOUT_SECONDS),
+  url: ServerUrlSchema,
+  timeoutSeconds: ServerTimeoutSchema,
   messages: z.array(z.string().refine(isRuntimeMessageType, {
     message: "Unknown runtime message type. Runtime message subscriptions must name a type registered in the Acalys runtime message catalog.",
   })).max(RUNTIME_MESSAGE_TYPES.length),
   credentialId: z.string().trim().min(1).max(100).nullable(),
-  headers: z.array(HeaderSchema).max(MAX_RUNTIME_SERVER_HEADERS),
+  headers: z.array(HttpHeaderSchema).max(MAX_RUNTIME_SERVER_HEADERS),
   retryPolicy: RetryPolicySchema,
   networkPolicy: NetworkPolicySchema,
   encryptionPolicy: EncryptionPolicySchema,
