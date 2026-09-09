@@ -1,6 +1,16 @@
 import { Injectable } from "@nestjs/common";
 import { and, eq, isNull } from "drizzle-orm";
-import { validateRequest } from "twilio";
+/**
+ * Imported as a DEFAULT and destructured, not as a named import.
+ *
+ * `twilio` is CommonJS. A named import resolves under the test runner's module interop and
+ * fails under Node's native ESM in the production build -- `does not provide an export named
+ * 'validateRequest'` -- so the built artifact could not boot while every test passed. Reaching
+ * through the default export is what both agree on.
+ */
+import twilioSdk from "twilio";
+
+const { validateRequest } = twilioSdk;
 import { EncryptionService } from "../../../common/crypto/encryption.service.js";
 import { Database } from "../../../common/db/database.js";
 import { phoneNumbers } from "../../../common/db/schema.js";
