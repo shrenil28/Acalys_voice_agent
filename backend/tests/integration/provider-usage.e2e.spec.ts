@@ -3,6 +3,7 @@ import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import postgres from "postgres";
 import { createIntegrationApp, recreateTestDatabase } from "../helpers/integration-app.js";
 import { ProviderUsageService } from "../../src/modules/usage/provider-usage.service.js";
+import { Database } from "../../src/common/db/database.js";
 import { FileIngestionConsumer } from "../../src/modules/files/ingestion/file-ingestion.consumer.js";
 import { json, signup, uploadFile } from "../helpers/files-kb-fixtures.js";
 
@@ -255,5 +256,86 @@ describe.sequential("provider usage recording", () => {
       isolated, "openai", "tokens", new Date(Date.now() + 60_000),
     );
     expect(future).toBe(0);
+  });
+
+  describe("the maintained counter a quota reads", () => {
+    const counterFor = (organization: string, unit: string, windowKind: string) => sql<Array<{ quantity: string }>>`
+      SELECT quantity::text AS quantity FROM provider_usage_counters
+       WHERE org_id = ${organization} AND provider_key = 'openai' AND unit = ${unit}
+         AND window_kind = ${windowKind}
+         AND window_start = date_trunc(${windowKind}, now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+    `;
+
+    it("agrees with the events it summarises", async () => {
+      // The counter is an index over the events, not a second source of truth. If the two can
+      // disagree, the faster one is the one a quota reads -- and it would be wrong.
+      const [org] = await sql<{ id: string }[]>`
+        INSERT INTO organizations (id, name, slug)
+        VALUES (${`org_ctr${Date.now()}`}, 'Counter', ${`ctr${Date.now()}`}) RETURNING id
+      `;
+      for (const quantity of [10, 25.5, 4.25]) {
+        await usage.record({
+          orgId: org!.id, providerKey: "openai", unit: "tokens", quantity,
+          account: { kind: "platform" }, resourceKind: "call",
+          resourceId: `call_c${Math.random().toString(36).slice(2, 10)}`,
+        });
+      }
+
+      const [summed] = await sql<Array<{ total: string }>>`
+        SELECT COALESCE(SUM(quantity), 0)::text AS total FROM provider_usage_events
+         WHERE org_id = ${org!.id} AND provider_key = 'openai' AND unit = 'tokens'
+      `;
+      const [monthly] = await counterFor(org!.id, "tokens", "month");
+      expect(Number(monthly!.quantity)).toBe(Number(summed!.total));
+      expect(Number(monthly!.quantity)).toBe(39.75);
+
+      // Both windows, because a quota may be configured on either.
+      const [daily] = await counterFor(org!.id, "tokens", "day");
+      expect(Number(daily!.quantity)).toBe(39.75);
+    });
+
+    it("does not move when a retry inserts nothing", async () => {
+      // The failure this prevents is a quota refusing a customer who never used that much. The
+      // event insert is deduplicated, so a retry writes no row -- and must increment no counter.
+      const [org] = await sql<{ id: string }[]>`
+        INSERT INTO organizations (id, name, slug)
+        VALUES (${`org_rty${Date.now()}`}, 'Retry', ${`rty${Date.now()}`}) RETURNING id
+      `;
+      const resourceId = `file_rty${Date.now()}`;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        await usage.record({
+          orgId: org!.id, providerKey: "openai", unit: "tokens", quantity: 100,
+          account: { kind: "platform" }, resourceKind: "file_ingestion", resourceId,
+        });
+      }
+
+      const [monthly] = await counterFor(org!.id, "tokens", "month");
+      // One hundred, not four hundred.
+      expect(Number(monthly!.quantity)).toBe(100);
+    });
+
+    it("commits with the work it counts, or not at all", async () => {
+      // Inside a caller's transaction, the event and the counter must both survive a rollback
+      // or neither. A counter that outlived a rolled-back Call would charge a quota for work
+      // that never happened.
+      const [org] = await sql<{ id: string }[]>`
+        INSERT INTO organizations (id, name, slug)
+        VALUES (${`org_rb${Date.now()}`}, 'Rollback', ${`rb${Date.now()}`}) RETURNING id
+      `;
+      await expect(app.get(Database).db.transaction(async (tx) => {
+        await usage.record({
+          orgId: org!.id, providerKey: "openai", unit: "tokens", quantity: 500,
+          account: { kind: "platform" }, resourceKind: "call", resourceId: `call_rb${Date.now()}`,
+        }, tx);
+        throw new Error("the work failed after recording");
+      })).rejects.toThrow();
+
+      const counters = await counterFor(org!.id, "tokens", "month");
+      expect(counters).toHaveLength(0);
+      const [events] = await sql<Array<{ n: string }>>`
+        SELECT count(*)::text AS n FROM provider_usage_events WHERE org_id = ${org!.id}
+      `;
+      expect(events!.n).toBe("0");
+    });
   });
 });

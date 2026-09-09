@@ -76,8 +76,17 @@ export class ProviderQuotaService {
 
     for (const quota of quotas) {
       const limit = Number(quota.limit_quantity);
-      const consumed = await this.usage.consumedSince(
-        orgId, providerKey, quota.unit, windowStart(quota.window_kind, at),
+      /**
+       * Read from the maintained counter, not by summing the events.
+       *
+       * Measured before changing: summing one organization's month over 500,000 events took
+       * 53 ms as a sequential scan of 136,057 rows, and a covering index did not help because
+       * summing those rows IS the work. The cost grew with what the customer had used, so the
+       * busiest organizations -- the ones a quota exists for -- got the slowest answers, on a
+       * path where a caller is listening to silence.
+       */
+      const consumed = await this.usage.consumedInWindow(
+        orgId, providerKey, quota.unit, quota.window_kind,
       );
       if (consumed >= limit) {
         throw new ApiError(
