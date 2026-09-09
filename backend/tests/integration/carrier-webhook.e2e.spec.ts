@@ -64,11 +64,27 @@ describe.sequential("carrier webhook boundary", () => {
    */
   const readyTransport: InboundTelephonyTransport = {
     kind: "test-ready",
-    isReady: () => true,
-    buildAnswer: ({ callId }): InboundAnswerPlan => ({
+    isReady: async () => true,
+    /**
+     * Freezes a room the way the real transport does, minus the binding.
+     *
+     * The room name is stable per Call rather than random, so the retry assertions below are
+     * assertions about the SAME room rather than about a coincidence.
+     */
+    freezeTx: async (_tx, { callId }) => ({
       kind: "sip",
-      uri: "sip:runtime@acalys.test",
-      headers: { "X-Acalys-Call-Id": callId },
+      roomName: `room-${callId}`,
+      endpointHost: "sip.acalys.test",
+      username: "acalys-test",
+      password: "test-sip-password",
+      bindingId: "lksip_test",
+    }),
+    buildAnswer: (target): InboundAnswerPlan => ({
+      kind: "sip",
+      uri: `sip:${target.roomName}@${target.endpointHost};transport=tcp`,
+      username: target.username,
+      password: target.password,
+      headers: {},
     }),
   };
 
@@ -84,12 +100,18 @@ describe.sequential("carrier webhook boundary", () => {
     const container = app.get<Record<string, unknown>>(INBOUND_TELEPHONY_TRANSPORT);
     const original = {
       isReady: container.isReady,
+      freezeTx: container.freezeTx,
       buildAnswer: container.buildAnswer,
       kind: container.kind,
     };
-    container.isReady = () => transport.isReady();
-    container.buildAnswer = (request: Parameters<InboundTelephonyTransport["buildAnswer"]>[0]) =>
-      transport.buildAnswer(request);
+    container.isReady = (input: Parameters<InboundTelephonyTransport["isReady"]>[0]) =>
+      transport.isReady(input);
+    container.freezeTx = (
+      tx: Parameters<InboundTelephonyTransport["freezeTx"]>[0],
+      input: Parameters<InboundTelephonyTransport["freezeTx"]>[1],
+    ) => transport.freezeTx(tx, input);
+    container.buildAnswer = (target: Parameters<InboundTelephonyTransport["buildAnswer"]>[0]) =>
+      transport.buildAnswer(target);
     container.kind = transport.kind;
     try {
       return await run();
@@ -134,9 +156,14 @@ describe.sequential("carrier webhook boundary", () => {
      * which would be exercised at all if every request stopped at the readiness gate.
      */
     const containerTransport = app.get<Record<string, unknown>>(INBOUND_TELEPHONY_TRANSPORT);
-    containerTransport.isReady = () => readyTransport.isReady();
-    containerTransport.buildAnswer = (request: Parameters<InboundTelephonyTransport["buildAnswer"]>[0]) =>
-      readyTransport.buildAnswer(request);
+    containerTransport.isReady = (input: Parameters<InboundTelephonyTransport["isReady"]>[0]) =>
+      readyTransport.isReady(input);
+    containerTransport.freezeTx = (
+      tx: Parameters<InboundTelephonyTransport["freezeTx"]>[0],
+      input: Parameters<InboundTelephonyTransport["freezeTx"]>[1],
+    ) => readyTransport.freezeTx(tx, input);
+    containerTransport.buildAnswer = (target: Parameters<InboundTelephonyTransport["buildAnswer"]>[0]) =>
+      readyTransport.buildAnswer(target);
     containerTransport.kind = readyTransport.kind;
 
     phoneNumberId = `pn_carrier${Date.now()}`;
@@ -538,7 +565,10 @@ describe.sequential("carrier webhook boundary", () => {
   });
 
   describe("a deployment that cannot carry a call does not answer one", () => {
-    const disabled = new UnavailableInboundTelephonyTransport();
+    // Typed as the interface on purpose: the assertions below call it the way the controller
+    // does, so they prove the refusal is reachable through the contract rather than through
+    // this class's own narrower signatures.
+    const disabled: InboundTelephonyTransport = new UnavailableInboundTelephonyTransport();
 
     it("returns 503 for a perfectly valid call, and writes nothing", async () => {
       // The hazard this boundary removes: a real Twilio number pointed at this endpoint while
@@ -601,8 +631,13 @@ describe.sequential("carrier webhook boundary", () => {
     it("cannot be made to produce an answering document", async () => {
       // The type permits asking; the implementation refuses. That is what makes the readiness
       // check load-bearing rather than a convention a later caller can skip.
-      expect(disabled.isReady()).toBe(false);
-      expect(() => disabled.buildAnswer()).toThrow(/cannot be answered/i);
+      expect(await disabled.isReady({ phoneNumberId })).toBe(false);
+      // It cannot freeze a room either, so nothing downstream can be handed a target to
+      // render -- the refusal is not one check that a later caller could route around.
+      expect(await disabled.freezeTx(null as never, {
+        orgId, callId: "call_never", assistantVersionId: "asstv_never",
+      })).toBeNull();
+      expect(() => disabled.buildAnswer(null as never)).toThrow(/cannot be answered/i);
     });
   });
 });

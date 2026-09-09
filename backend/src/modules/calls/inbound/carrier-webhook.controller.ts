@@ -81,7 +81,7 @@ export class CarrierWebhookController {
      * Deliberately AFTER the signature check. Asked earlier, this endpoint would let an
      * unauthenticated caller probe what a deployment can do.
      */
-    if (!this.transport.isReady()) return this.unavailable(reply);
+    if (!await this.transport.isReady({ phoneNumberId })) return this.unavailable(reply);
 
     let outcome;
     try {
@@ -110,13 +110,26 @@ export class CarrierWebhookController {
      * would assert that the carrier connected the call, which this process cannot know: it may
      * crash before the bytes leave. `answer_requested` says only what is true -- that we are
      * about to ask -- and the carrier's own callback settles whether it happened.
+     *
+     * The room this call will be carried in is committed in the SAME transaction, so the
+     * answer we are about to send names a room that durably exists on our side.
      */
-    await this.ingress.markAnswerRequested(outcome.admissionId);
-    return this.twiml(reply, twilioAnswerDocument(this.transport.buildAnswer({
-      orgId: outcome.orgId,
-      callId: outcome.callId,
-      admissionId: outcome.admissionId,
-    })));
+    let media;
+    try {
+      media = await this.ingress.prepareAnswer(outcome.admissionId);
+    } catch {
+      return this.unavailable(reply);
+    }
+    /**
+     * Ready a moment ago, and not by the time the room had to be committed.
+     *
+     * Nothing has been told to the carrier and the admission is still `admitted`, so this is a
+     * deferral rather than a decision: the carrier retries, and the next delivery replays the
+     * same admitted Call. Answering anyway would connect a caller we have nowhere to put.
+     */
+    if (!media) return this.unavailable(reply);
+
+    return this.twiml(reply, twilioAnswerDocument(this.transport.buildAnswer(media)));
   }
 
   /**

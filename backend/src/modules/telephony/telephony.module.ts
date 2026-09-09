@@ -3,9 +3,11 @@ import { SecurityModule } from "../../common/security/security.module.js";
 import { DurableJobModule } from "../durable-jobs/durable-job.module.js";
 import { LiveKitProjectResolver } from "../runtime/livekit-project-resolver.service.js";
 import { InboundCallbackService } from "../calls/inbound/inbound-callback.service.js";
+import { InboundRuntimeBridgeService } from "../calls/inbound/inbound-runtime-bridge.service.js";
 import { CarrierNumberProvisioningService } from "./carrier-number-provisioning.service.js";
 import { LiveKitSipAdminFactory } from "./livekit-sip-admin.factory.js";
 import { LiveKitSipBindingService } from "./livekit-sip-binding.service.js";
+import { LiveKitSipInboundTransport } from "./livekit-sip-inbound.transport.js";
 import { TelephonyMaintenanceConsumer } from "./telephony-maintenance.consumer.js";
 import { TelephonyProvisioningService } from "./telephony-provisioning.service.js";
 
@@ -24,9 +26,11 @@ import { TelephonyProvisioningService } from "./telephony-provisioning.service.j
  * holds no reference to anything here, and `TelephonyMaintenanceConsumer.start` is called
  * from exactly one place: `src/bin/telephony-worker.ts`.
  *
- * `InboundCallbackService` is declared here as well as in `CallModule`: the maintenance worker
- * needs the expiry sweep and must not import the call module's controllers to get it. The
- * service holds no state, so two instances in two containers is two objects over one database.
+ * `InboundCallbackService` and `InboundRuntimeBridgeService` are declared here as well as in
+ * `CallModule`: the maintenance worker needs their two expiry sweeps -- one for calls the
+ * carrier never came back about, one for calls that were answered and never bridged -- and must
+ * not import the call module's controllers to get them. Both hold no state, so two instances in
+ * two containers is two objects over one database.
  */
 @Module({
   imports: [SecurityModule, DurableJobModule],
@@ -45,13 +49,16 @@ import { TelephonyProvisioningService } from "./telephony-provisioning.service.j
     LiveKitProjectResolver,
     LiveKitSipAdminFactory,
     LiveKitSipBindingService,
+    LiveKitSipInboundTransport,
     CarrierNumberProvisioningService,
     TelephonyProvisioningService,
     TelephonyMaintenanceConsumer,
     InboundCallbackService,
+    InboundRuntimeBridgeService,
   ],
   exports: [
     LiveKitSipBindingService,
+    LiveKitSipInboundTransport,
     CarrierNumberProvisioningService,
     TelephonyProvisioningService,
     TelephonyMaintenanceConsumer,

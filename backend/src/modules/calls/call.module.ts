@@ -17,19 +17,22 @@ import { InboundAdmissionService } from "./inbound-admission.service.js";
 import { InboundIngressService } from "./inbound/inbound-ingress.service.js";
 import { CarrierWebhookService } from "./inbound/carrier-webhook.service.js";
 import { InboundCallbackService } from "./inbound/inbound-callback.service.js";
+import { InboundRuntimeBridgeService } from "./inbound/inbound-runtime-bridge.service.js";
 import { CarrierWebhookController } from "./inbound/carrier-webhook.controller.js";
 import {
   INBOUND_TELEPHONY_TRANSPORT,
-  UnavailableInboundTelephonyTransport,
+  selectInboundTelephonyTransport,
   type InboundTelephonyTransport,
 } from "./inbound/inbound-telephony-transport.js";
 import { RuntimeModule } from "../runtime/runtime.module.js";
+import { TelephonyModule } from "../telephony/telephony.module.js";
+import { LiveKitSipInboundTransport } from "../telephony/livekit-sip-inbound.transport.js";
 import { env } from "../../config/env.js";
 import { RuntimeProvisioningService } from "../runtime/runtime-provisioning.service.js";
 import { LiveKitWebCallTransportProvider } from "../runtime/livekit-web-call-transport.provider.js";
 
 @Module({
-  imports: [AssistantModule, AuthModule, ApiKeyModule, RuntimeModule, CredentialModule],
+  imports: [AssistantModule, AuthModule, ApiKeyModule, RuntimeModule, CredentialModule, TelephonyModule],
   controllers: [
     PublicCallController,
     DashboardCallController,
@@ -44,14 +47,18 @@ import { LiveKitWebCallTransportProvider } from "../runtime/livekit-web-call-tra
       /**
        * The inbound media transport, `disabled` unless an operator installed one.
        *
-       * `livekit-sip` has no implementation yet, so it resolves to the unavailable transport
-       * too -- configuring it must not conjure a media path that does not exist. 3B.4 replaces
-       * that arm with a real implementation and changes nothing else here.
+       * The default is the refusing transport, and that default is the safety property: a
+       * deployment that has not been configured for telephony answers no calls rather than
+       * connecting callers to silence. Turning it on is a deliberate act, and even then the
+       * transport itself refuses per registration until a SIP binding is locally ready.
        */
       provide: INBOUND_TELEPHONY_TRANSPORT,
-      useFactory: (): InboundTelephonyTransport => new UnavailableInboundTelephonyTransport(),
+      inject: [LiveKitSipInboundTransport],
+      useFactory: (sip: LiveKitSipInboundTransport): InboundTelephonyTransport =>
+        selectInboundTelephonyTransport(env().INBOUND_TELEPHONY_TRANSPORT, sip),
     },
     InboundCallbackService,
+    InboundRuntimeBridgeService,
     CallSquadUniverseService,
     CallQueryService,
     CallDispatcherService,

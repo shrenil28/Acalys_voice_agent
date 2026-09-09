@@ -31,6 +31,8 @@ import { RuntimeGraphDirectory } from "../modules/runtime/runtime-graph-director
 import { RuntimeDynamicDestinationService } from "../modules/runtime/runtime-dynamic-destination.service.js";
 import { RuntimeSession, type RuntimeSessionEnd } from "../modules/runtime/runtime-session.js";
 import { RuntimeWorkerModule } from "../runtime-worker.module.js";
+import { InboundRuntimeBridgeService } from "../modules/calls/inbound/inbound-runtime-bridge.service.js";
+import { isFrozenRoom, isSipParticipant } from "../modules/calls/inbound/sip-participant.js";
 
 const JobMetadataSchema = z.object({
   sessionId: z.string().regex(/^rts_[0-9a-hjkmnp-tv-z]{26}$/),
@@ -40,6 +42,47 @@ function parseJobMetadata(raw: string): z.infer<typeof JobMetadataSchema> {
   let decoded: unknown;
   try { decoded = JSON.parse(raw); } catch { throw new Error("Runtime job metadata is not valid JSON."); }
   return JobMetadataSchema.parse(decoded);
+}
+
+/**
+ * Which session this job is for.
+ *
+ * Two dispatch paths reach this worker, and they identify the session differently on purpose.
+ *
+ * A WEB Call is dispatched per call by `RuntimeProvisioningService`, which knows the session id
+ * and puts it in the job metadata.
+ *
+ * A PHONE call is dispatched by a LiveKit SIP dispatch rule, which is long-lived configuration
+ * shared by every call on its trunk -- so its metadata is the same string for all of them and
+ * cannot name a session. The room name is the per-call identity there, and it is a better one:
+ * Acalys chose it, committed it before the carrier was answered, and it is unique across every
+ * session by database constraint. A worker in a room no Call froze gets nothing back rather
+ * than being attached to the nearest plausible session.
+ */
+type ResolvedJobSession = {
+  readonly sessionId: string;
+  readonly sip: { readonly orgId: string; readonly callId: string; readonly roomName: string } | null;
+};
+
+async function resolveJobSession(
+  ctx: JobContext,
+  bridge: InboundRuntimeBridgeService,
+): Promise<ResolvedJobSession> {
+  if (ctx.job.metadata) {
+    return { sessionId: parseJobMetadata(ctx.job.metadata).sessionId, sip: null };
+  }
+  const roomName = ctx.job.room?.name ?? "";
+  if (roomName === "") throw new Error("Runtime job names neither a session nor a room.");
+  // Binds the worker to the Call and moves the admission to `provisioning` in one transaction.
+  // Both are the same fact -- the runtime is being brought up for this call -- and committing
+  // them apart would leave a session nothing will claim, or an admission claiming a runtime
+  // that was never attached.
+  const attached = await bridge.attachSipDispatch(roomName, ctx.job.id);
+  if (!attached) throw new Error("No inbound call froze this room.");
+  return {
+    sessionId: attached.sessionId,
+    sip: { orgId: attached.orgId, callId: attached.callId, roomName },
+  };
 }
 
 let workerContext: Promise<INestApplicationContext> | null = null;
@@ -65,14 +108,15 @@ function applicationContext(): Promise<INestApplicationContext> {
 
 async function execute(ctx: JobContext): Promise<void> {
   const config = runtimeWorkerEnv();
-  const metadata = parseJobMetadata(ctx.job.metadata);
   const application = await applicationContext();
   const executions = application.get(RuntimeExecutionService);
+  const bridge = application.get(InboundRuntimeBridgeService);
+  const session = await resolveJobSession(ctx, bridge);
   // Not wrapped to close the context on failure: it is shared with every other job on this
   // worker, so one rejected claim must not tear down the calls running beside it.
-  const claim = await executions.claim(metadata.sessionId, ctx.workerId, ctx.job.id);
+  const claim = await executions.claim(session.sessionId, ctx.workerId, ctx.job.id);
   const authority = {
-    sessionId: metadata.sessionId,
+    sessionId: session.sessionId,
     attempt: claim.attempt,
     workerId: ctx.workerId,
     jobId: ctx.job.id,
@@ -208,6 +252,24 @@ async function execute(ctx: JobContext): Promise<void> {
     }
     await ctx.connect(undefined, AutoSubscribe.AUDIO_ONLY);
     const caller = await waitForCaller(ctx, config.RUNTIME_PARTICIPANT_WAIT_SECONDS * 1_000);
+    /**
+     * `active` means BOTH halves of the bridge are in the room Acalys froze.
+     *
+     * A room existing proves nothing -- LiveKit creates one the moment a SIP participant
+     * arrives, with or without an agent, and an agent can be dispatched into a room no caller
+     * ever reached. So this is asserted from inside the room, on the participant that actually
+     * joined, against the room name the Call committed before the carrier was answered.
+     *
+     * Not fatal when it does not hold. The call is running and the caller can hear the
+     * Assistant; what is wrong is our evidence, and failing the call over a bookkeeping
+     * mismatch would be worse than leaving the admission for the sweep to settle.
+     */
+    if (session.sip) {
+      const inFrozenRoom = isFrozenRoom(ctx.room.name ?? "", session.sip.roomName);
+      if (inFrozenRoom && isSipParticipant(caller)) {
+        await bridge.markActive(session.sip.orgId, session.sip.callId).catch(() => undefined);
+      }
+    }
     const voiceProvider = claim.admission.snapshot.voice.provider as ExecutableVoiceProvider;
     const toolSet = buildRuntimeToolSet(claim.admission.snapshot, {
       tools: resolvedTools.executable,
@@ -395,6 +457,40 @@ async function execute(ctx: JobContext): Promise<void> {
       callId: claim.admission.callId,
     }).catch(() => undefined);
     stopHeartbeat();
+    /**
+     * A phone call that never reached `active` is a bridge that failed.
+     *
+     * Written here, in the one place that runs whatever happened, because the shapes of
+     * failure are many -- the caller never joined, tools stopped resolving, the worker threw
+     * before connecting -- and they all mean the same thing to the admission: it was answered
+     * and could not be carried. A row left at `answered` or `provisioning` reads identically
+     * to a call still being brought up, which is the one distinction an operator needs.
+     *
+     * `markProvisioningFailed` is scoped to those two states, so a call that DID reach `active`
+     * is untouched by this and ends as the Call's own history records.
+     */
+    if (session.sip) {
+      /**
+       * The caller leaving and the bridge breaking are different outcomes.
+       *
+       * `participant_left` is a person who hung up; everything else is something on our side
+       * that did not work. Recording the first as a provisioning failure would attribute a
+       * customer's caller's impatience to a defect in Acalys, in exactly the metric an operator
+       * uses to ask how often the bridge actually breaks.
+       *
+       * Both writes are scoped to `answered`/`provisioning`, so a call that reached `active`
+       * is untouched by either and ends as the Call's own history records.
+       */
+      const settle = outcome.reason === "participant_left"
+        ? bridge.markCallerAbandoned(session.sip.orgId, session.sip.callId, "caller_left_during_bridge")
+        : bridge.markProvisioningFailed(
+            session.sip.orgId,
+            session.sip.callId,
+            "runtime_bridge_failed",
+            "The runtime worker ended before the call was carried.",
+          );
+      await settle.catch(() => undefined);
+    }
     try {
       await executions.finish(authority, outcome);
     } catch {

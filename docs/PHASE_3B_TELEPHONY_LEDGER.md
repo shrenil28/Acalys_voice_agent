@@ -1,3 +1,103 @@
+# PHASE 3B.4B — THE SIP CALL TRANSPORT
+
+**In progress on `slice/3b4-livekit-sip-transport`, on top of 3B.4A.**
+
+3B.4A made the trunk, the dispatch rule and the carrier's webhook record durable local truth.
+This half carries one call over them: an admitted Call gets a room, the carrier is told to dial
+it, and the states after `answered` are driven by evidence rather than left unreachable.
+
+## One value carries the whole design
+
+Acalys generates an opaque room token, commits it to the Call **before** the carrier is
+answered, and puts it in the SIP destination username. LiveKit's long-lived `callee` dispatch
+rule names the room after that username verbatim (`EvaluateDispatchRule`: `room = to`, with no
+prefix and no randomisation). So the room the caller lands in is the room Acalys chose — not one
+LiveKit invented after the call arrived and that nothing on our side could have predicted.
+
+A UUID, and nothing derived. Room names reach LiveKit's logs, traces and dashboards, so a name
+built from the caller's number, the Assistant, or an Acalys id would put identity there on every
+call. Migration `0075` turns that into a database fact rather than a convention: a SIP-carried
+session's `provider_room_name` must match a UUID pattern, which a phone number, an email address
+and an Acalys id all fail.
+
+## `freeze` then `buildAnswer`, and the split is the point
+
+`freezeTx` writes durable truth inside the ingress's own transaction — the room, the binding,
+the frozen project — and the admission's move to `answer_requested` commits with it. They are
+one fact: a room frozen for a call never marked as answering is a room nothing will join, and an
+admission marked as answering with no room is a caller told to connect to nowhere.
+
+`buildAnswer` is pure. Nothing on this path calls a provider administration API, because a caller
+is waiting.
+
+Idempotency is structural: `runtime_sessions_call_uidx` permits one session per Call, so a
+carrier retry physically cannot mint a second room token. Two tokens for one ringing phone would
+put the caller in one room and the worker in another, with no error on either side.
+
+## Three web-Call invariants re-stated rather than removed
+
+`runtime_sessions` was built for web Calls, and migration `0075` had to widen three of its rules.
+Each became a `CASE` on `sip_binding_id`, so both shapes stay constrained and neither can borrow
+the other's:
+
+| Invariant | Web | SIP |
+| --- | --- | --- |
+| room identity | `provider_room_name = id` | a UUID room token |
+| `provisioning` | must hold a provisioning lease | must hold none — LiveKit's dispatch rule does the work, and a lease nobody holds would make an unowned row look owned to the recovery path |
+| parent Call | must be a `webCall` | must be an `inboundPhoneCall` |
+
+`sip_binding_id` is immutable, so a call that has been answered cannot be moved to another
+trunk — not another tenant's, and not its own organization's new project either.
+
+## Readiness gates the media path, not the carrier's record
+
+`isReady()` consults the SIP binding and deliberately **not** the carrier's provisioning state.
+A signed webhook arriving for a number is evidence that the carrier is delivering here; refusing
+it because our own record says otherwise would refuse a call on the strength of a belief the
+call itself disproves. Our observation is the stale thing in that moment, not the caller.
+
+"Readiness requires both halves" still holds where it belongs: `TelephonyProvisioningService`
+reports a NUMBER ready only when the carrier record and the binding are both converged, and that
+is what the customer sees.
+
+## The states after `answered`, and what proves each
+
+| Transition | Evidence |
+| --- | --- |
+| `answered` | the carrier's own status callback. Unchanged from 3B.3. |
+| `answered → provisioning` | a runtime worker holding a job for the room this Call froze, bound to it by `attachSipDispatch` in the same transaction that moves the session to `ready` |
+| `provisioning → active` | the worker, from **inside** the room: the room name matches what the Call froze, and the participant that joined is a SIP participant |
+| `answered`/`provisioning` → `provisioning_failed` | the worker ended without carrying the call, or the sweep found the row overdue |
+| `answered`/`provisioning` → `caller_abandoned` | the session ended with `participant_left` |
+
+`active` means **both** halves, not either. A room existing proves nothing — LiveKit creates one
+the moment a SIP participant arrives, with or without an agent, and an agent can be dispatched
+into a room no caller ever reached. Either alone is a caller listening to silence.
+
+Migration `0076` adds the two edges a real bridge needs and 0072 did not: `answered →
+provisioning_failed` (without it, a call the carrier connected and nothing carried is stuck at
+`answered` forever, which reads identically to one still being brought up) and
+`answered`/`provisioning` → `caller_abandoned` (a person hanging up is not a defect, and it is
+exactly the population an operator excludes when asking how often the bridge breaks).
+
+## Agent dispatch has exactly one owner
+
+The SIP dispatch rule's `roomConfig.agents` brings the fixed Acalys runtime worker into the
+room; `RuntimeProvisioningService` is untouched and still refuses anything that is not a
+`webCall`. The worker identifies its session by the room name rather than by job metadata,
+because a long-lived dispatch rule's metadata is the same string for every call on its trunk and
+cannot name one. The room name is a better identity anyway: Acalys chose it, committed it before
+answering, and it is unique by database constraint.
+
+## What 3B.4B leaves open
+
+| Gate | Why |
+| --- | --- |
+| A real LiveKit/Twilio end-to-end run | Every layer is proven against a fake provider and a real database. The provider-facing halves — that LiveKit accepts the trunk and rule Acalys asks for, and that a real INVITE lands in the expected room — need credentials this environment does not have. |
+| Outbound (`3B.5`), transfer and DTMF (`3B.6`) | Unchanged in scope. The SIP binding and room-token model are what they will build on. |
+
+---
+
 # PHASE 3B.4A — THE SIP CONTROL PLANE
 
 **In progress on `slice/3b4-livekit-sip-transport`, from baseline

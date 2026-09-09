@@ -122,6 +122,15 @@ const EnvSchema = z.object({
    * latency, so a slow callback settles the row honestly rather than racing this sweep.
    */
   TELEPHONY_ANSWER_SETTLE_TIMEOUT_SECONDS: z.coerce.number().int().min(60).max(3_600).default(600),
+  /**
+   * How long a call may sit answered-but-not-bridged before it is settled as a failure.
+   *
+   * Must exceed a healthy bridge: a SIP INVITE, LiveKit creating the room, the dispatch rule
+   * bringing in the worker, and the worker claiming and joining. Shorter than that and a slow
+   * call is failed while it is succeeding; much longer and a dead one stays indistinguishable
+   * from a live one for as long as the deadline lasts.
+   */
+  TELEPHONY_BRIDGE_SETTLE_TIMEOUT_SECONDS: z.coerce.number().int().min(30).max(1_800).default(120),
   RUNTIME_AGENT_NAME: z.string().trim().min(1).max(63).default("acalys-web-runtime"),
   RUNTIME_AGENT_DEPLOYMENT: z.string().trim().max(63).default(""),
   RUNTIME_EXECUTION_LEASE_SECONDS: z.coerce.number().int().min(15).max(300).default(45),

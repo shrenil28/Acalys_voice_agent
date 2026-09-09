@@ -1,7 +1,12 @@
-import { Injectable } from "@nestjs/common";
+import { Inject, Injectable } from "@nestjs/common";
 import { and, eq, sql } from "drizzle-orm";
 import { Database } from "../../../common/db/database.js";
-import { inboundCallAdmissions } from "../../../common/db/schema.js";
+import { calls as callsTable, inboundCallAdmissions } from "../../../common/db/schema.js";
+import {
+  INBOUND_TELEPHONY_TRANSPORT,
+  type FrozenSipMediaTarget,
+  type InboundTelephonyTransport,
+} from "./inbound-telephony-transport.js";
 import { newId } from "../../../common/security/ids.js";
 import { AssistantRuntimeResolver } from "../../assistants/assistant-runtime-resolver.service.js";
 import { CallService } from "../call.service.js";
@@ -57,6 +62,7 @@ export class InboundIngressService {
     private readonly admission: InboundAdmissionService,
     private readonly calls: CallService,
     private readonly assistantRuntime: AssistantRuntimeResolver,
+    @Inject(INBOUND_TELEPHONY_TRANSPORT) private readonly transport: InboundTelephonyTransport,
   ) {}
 
   async handle(input: {
@@ -170,22 +176,56 @@ export class InboundIngressService {
   }
 
   /**
-   * Record that the answer is ABOUT to be requested, before the instruction is produced.
+   * Freeze where this call's media will go, and record that the answer is about to be
+   * requested -- in ONE transaction.
    *
-   * The transition is `admitted -> answer_requested`, and only from `admitted`: a retry that
+   * They are one fact. A room frozen for a call never marked as answering is a room nothing
+   * will join; an admission marked as answering with no room is a caller told to connect to
+   * nowhere. Committing them apart makes both of those reachable by a crash in between.
+   *
+   * The state move is `admitted -> answer_requested` and only from `admitted`: a retry that
    * arrives while the row is already past that point must not rewind it, and the database
-   * refuses the move anyway. The update is scoped to the expected state rather than checked
-   * first, so two concurrent deliveries cannot both believe they were the one that advanced it.
+   * refuses the move anyway. It is scoped to the expected state rather than checked first, so
+   * two concurrent deliveries cannot both believe they were the one that advanced it -- and
+   * the loser still gets the SAME frozen target back, because freezing is idempotent by Call.
+   *
+   * Returns `null` when the media target cannot be frozen. That is not a refusal: nothing has
+   * been told to the carrier, the admission stays `admitted`, and a retry will try again. The
+   * caller answers 503 rather than connecting a call it cannot carry.
    */
-  async markAnswerRequested(admissionId: string): Promise<void> {
-    await this.database.db.update(inboundCallAdmissions).set({
-      state: "answer_requested",
-      answerRequestedAt: sql`clock_timestamp()`,
-      updatedAt: sql`clock_timestamp()`,
-    }).where(and(
-      eq(inboundCallAdmissions.id, admissionId),
-      eq(inboundCallAdmissions.state, "admitted"),
-    ));
+  async prepareAnswer(admissionId: string): Promise<FrozenSipMediaTarget | null> {
+    return this.database.db.transaction(async (tx) => {
+      const [admission] = await tx.select().from(inboundCallAdmissions)
+        .where(eq(inboundCallAdmissions.id, admissionId)).limit(1).for("update");
+      if (!admission?.orgId || !admission.callId) return null;
+
+      const [call] = await tx.select({
+        assistantVersionId: callsTable.resolvedAssistantVersionId,
+      }).from(callsTable).where(and(
+        eq(callsTable.orgId, admission.orgId),
+        eq(callsTable.id, admission.callId),
+      )).limit(1);
+      // A Call with no admitted version cannot be executed by anything, so there is no room
+      // worth freezing for it.
+      if (!call?.assistantVersionId) return null;
+
+      const target = await this.transport.freezeTx(tx, {
+        orgId: admission.orgId,
+        callId: admission.callId,
+        assistantVersionId: call.assistantVersionId,
+      });
+      if (!target) return null;
+
+      await tx.update(inboundCallAdmissions).set({
+        state: "answer_requested",
+        answerRequestedAt: sql`clock_timestamp()`,
+        updatedAt: sql`clock_timestamp()`,
+      }).where(and(
+        eq(inboundCallAdmissions.id, admissionId),
+        eq(inboundCallAdmissions.state, "admitted"),
+      ));
+      return target;
+    });
   }
 
   /**

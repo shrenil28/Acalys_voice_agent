@@ -3,6 +3,7 @@ import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js"
 import { env } from "../../config/env.js";
 import { DurableJobService, type DurableJobClaim } from "../durable-jobs/durable-job.service.js";
 import { InboundCallbackService } from "../calls/inbound/inbound-callback.service.js";
+import { InboundRuntimeBridgeService } from "../calls/inbound/inbound-runtime-bridge.service.js";
 import {
   TELEPHONY_NUMBER_PROVISION_JOB_KIND, TelephonyProvisioningService,
 } from "./telephony-provisioning.service.js";
@@ -17,7 +18,8 @@ import {
  *    providers and does not fail when one of them is slow.
  * 2. Re-observing SIP bindings, so remote drift -- a trunk edited in LiveKit's console, a
  *    dispatch rule deleted -- is discovered by us rather than by a caller.
- * 3. Settling admissions the carrier never came back about.
+ * 3. Settling admissions the carrier never came back about, and calls that were answered and
+ *    then never bridged.
  *
  * ## Why none of this is a `setInterval` in the API
  *
@@ -36,6 +38,7 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     private readonly jobs: DurableJobService,
     private readonly provisioning: TelephonyProvisioningService,
     private readonly callbacks: InboundCallbackService,
+    private readonly bridge: InboundRuntimeBridgeService,
   ) {}
 
   onModuleDestroy(): void {
@@ -78,6 +81,7 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     await this.consumeProvisioning(workerId);
     await this.reconcileBindings(config.TELEPHONY_SIP_RECONCILE_INTERVAL_MS);
     await this.settleUnanswered(config.TELEPHONY_ANSWER_SETTLE_TIMEOUT_SECONDS);
+    await this.settleUnbridged(config.TELEPHONY_BRIDGE_SETTLE_TIMEOUT_SECONDS);
   }
 
   private async consumeProvisioning(workerId: string): Promise<void> {
@@ -146,6 +150,25 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
         bindingId,
         errorName: error instanceof Error ? error.name : typeof error,
       }));
+    }
+  }
+
+  /**
+   * Calls the carrier connected and nothing ever carried.
+   *
+   * A worker that dies between being dispatched and reporting leaves a row nothing else will
+   * move, and left alone it is indistinguishable from a call still being brought up -- which
+   * is precisely the failure an operator most needs to be able to see.
+   */
+  private async settleUnbridged(timeoutSeconds: number): Promise<void> {
+    const olderThan = new Date(Date.now() - (timeoutSeconds * 1_000));
+    const settled = await this.bridge.expireUnbridged(olderThan, 100);
+    if (settled > 0) {
+      this.logger.log({
+        event: "inbound_bridges_expired",
+        component: "telephony_maintenance_consumer",
+        settled,
+      });
     }
   }
 
