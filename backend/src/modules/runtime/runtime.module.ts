@@ -11,6 +11,8 @@ import { WebRuntimeAdmissionService } from "./web-runtime-admission.service.js";
 import { RuntimeProvisioningService } from "./runtime-provisioning.service.js";
 import { RuntimeExecutionService } from "./runtime-execution.service.js";
 import { UsageModule } from "../usage/usage.module.js";
+import { LiveKitProjectResolver } from "./livekit-project-resolver.service.js";
+import { LiveKitRoomAdapterFactory } from "./livekit-room-adapter.factory.js";
 import { RuntimeToolResolutionService } from "./runtime-tool-resolution.service.js";
 import { RuntimeSquadResolutionService } from "./runtime-squad-resolution.service.js";
 import { RuntimeDynamicDestinationService } from "./runtime-dynamic-destination.service.js";
@@ -75,6 +77,8 @@ import { CallArtifactHistoryResolutionService } from "./context-history/call-art
     WebRuntimeAdmissionService,
     RuntimeProviderSecretsService,
     RuntimeProvisioningService,
+    LiveKitProjectResolver,
+    LiveKitRoomAdapterFactory,
     RuntimeExecutionService,
     RuntimeToolResolutionService,
     RuntimeSquadResolutionService,

@@ -68,7 +68,8 @@ checked is a Call that fails in front of a customer.
 | 3D | Tool-header / key-rotation incompatibility | **ACCEPTED** — merged in PR #23 |
 | 4A | Usage recording and cost attribution | **COMPLETE (local); canonical CI pending** |
 | 4B | Per-organization quotas and their enforcement | **COMPLETE (local); canonical CI pending** |
-| 5 | LiveKit and remaining provider breadth | not started |
+| 5 | Provider breadth: ElevenLabs voice | **COMPLETE (local); canonical CI pending** |
+| 5b | LiveKit per-organization credentials | **COMPLETE (local); canonical CI pending** |
 | 6 | Per-organization Knowledge Base embedding credentials | **ACCEPTED** — merged in PR #25 |
 
 Rounds 3A-3D merged in [PR #23](https://github.com/shrenil28/Acalys_voice_agent/pull/23), and
@@ -82,9 +83,17 @@ no way to create; Round 4 cannot attribute cost to an account Round 2 has not ye
 
 LiveKit is infrastructure Acalys operates, not a provider the customer chooses per Assistant. Its
 credential is a `(url, key, secret)` triple that provisions rooms, and a per-organization
-LiveKit project changes where the media plane lives — which is the reserved customer-hosted
-runtime differentiator the constitution says must not be built early. Round 1 models the shape so
-Round 5 needs no second credential redesign, and creates none.
+LiveKit project changes where the media plane lives. Round 1 models the shape so a later round
+needs no second credential redesign, and creates none.
+
+**Correction, 9 September 2026.** This paragraph previously said per-organization LiveKit was
+"the reserved customer-hosted runtime differentiator the constitution says must not be built
+early". `ENGINEERING_CONSTITUTION.md` was searched for that reservation and it is not there:
+§10 selects LiveKit as the media layer and holds that PostgreSQL, not LiveKit, is authoritative
+for Calls, but reserves nothing about per-organization projects. The deferral is a PROJECT
+decision -- moving the media plane per organization is a large architectural commitment that
+should be taken deliberately -- and is recorded as one here rather than attributed to a
+document that does not say it.
 
 ---
 
@@ -998,6 +1007,222 @@ have made the media worker import embeddings and a vector index to write one acc
 - **A price.** Rows carry quantities, not currency. What a provider charges per unit is
   operator configuration that changes independently of the work, and freezing a rate into an
   accounting row would make a later correction unrepresentable.
+
+---
+
+# ROUND 5b — an organization may bring its own LiveKit project
+
+## The real blocker, which was not the one recorded
+
+The ledger deferred this citing a constitutional reservation that does not exist (corrected
+above). Building it found the actual constraint, which is stronger and technical:
+
+**A media worker connects OUTWARD to exactly one LiveKit server when it starts**
+(`ServerOptions.wsURL`), so it can only answer rooms in that server's project. A room created
+in a project no Acalys worker is registered with is a room nothing ever joins -- the Call rings
+forever and no exception is raised anywhere.
+
+Silence is the worst available failure, and everything in this round exists to make it
+impossible to configure.
+
+## What was built
+
+| | |
+| --- | --- |
+| registry | `livekit` as a `cloud` provider with a three-field credential |
+| credential | `url` + `apiKey` as config, `apiSecret` encrypted -- Round 1's model already supported this |
+| catalogue | migration `0067`; migration 0031's trigger requires a catalogued provider before a credential may name it |
+| policy | the deployment declares served projects; an unserved one is refused when the credential is SAVED |
+
+Refused at save time, not at admission. A customer finds out while configuring rather than when
+their Calls stop.
+
+## Decisions that are easy to get wrong
+
+- **Projects compare by ORIGIN, not by string.** A trailing slash is the same server, and
+  treating the two as different would silently un-serve a deployment that listed its own
+  project the other way round.
+- **An unreadable entry in operator configuration narrows the served set, never widens it.**
+  Narrowing fails loudly at save time; widening produces the silent ringing failure.
+- **The served list is never echoed to a customer.** It is operator configuration, and
+  returning it would disclose which other deployments exist to anyone submitting a wrong URL.
+- **An invalid address and an unserved project are different errors.** Same report would send
+  someone to check their typing when the address was fine.
+
+## A type change, and what it caught
+
+`ProviderCredentialSupport` gained a third variant: supported, but not probe-verifiable, with a
+REQUIRED reason. LiveKit signs a JWT from the key AND secret together while a probe receives
+only the secret, so it structurally cannot mint one.
+
+Making the reason mandatory means "no probe" can never read as "somebody forgot a probe". The
+compiler then forced every consumer to handle the case, which is what surfaced the verifier
+needing to report such a credential as INCONCLUSIVE rather than verified -- a green tick beside
+a key nothing had tested.
+
+This is also the first place Round 1's rule bends: a provider was to be enabled only with a
+documented authenticated verification endpoint. Migration `0067` says so in its own words
+rather than letting a later reader assume LiveKit was checked like the other ten.
+
+## Mutation results
+
+| Mutation | Result |
+| --- | --- |
+| compare raw URL strings instead of origins | 3 failures |
+| echo the served project list back to the customer | 1 failure, the disclosure test |
+
+## Routing the media plane
+
+`LiveKitProjectResolver` answers with the organization's project or the deployment's, and the
+room adapter is built for ONE project and cached by URL. The project is frozen on the session
+(migration `0068`) and made immutable by trigger: a room cannot move, so every later reach for
+it -- a reconnect, a browser re-fetching connection details, a dispatcher retry -- addresses the
+server it was created on.
+
+Serveability is re-checked at provisioning as well as at save. The two are separated by time:
+an operator can remove a project from the served list after a credential naming it was stored,
+and trusting the earlier check would then create rooms nothing answers.
+
+### Two bugs this surfaced
+
+- **Participant tokens were signed with the DEPLOYMENT's key** (`this.config.LIVEKIT_API_KEY`).
+  For a room in a customer's project that token is rejected at connect: the browser fails to
+  join a room that exists. The adapter now signs with the project's own pair.
+- **Cleanup addressed the wrong project**, which would silently leave a customer's room and
+  agent dispatch behind, holding their LiveKit capacity for a Call that had ended.
+
+Both share the round's central shape: nothing throws where the mistake is, and the symptom
+appears somewhere unrelated.
+
+### A release-blocking defect found in review, and a wrong justification withdrawn
+
+The first version keyed the adapter cache on the project URL alone. That is not an identity:
+two organizations can legitimately hold DIFFERENT LiveKit key/secret pairs for the SAME server
+-- a self-hosted deployment serving several tenants, or two keys issued on one project -- so
+whichever populated the cache first supplied its signing pair, its `RoomServiceClient` and its
+`AgentDispatchClient` to the other. One customer's rooms created and signed with another
+customer's credential. CI could not have caught it: the test deployment served one project, so
+the discriminating case could not be expressed.
+
+The key is now `source · credentialId · secretVersion · url`. No secret material is in it.
+`secretVersion` advances on every rotation and only on a rotation, enforced in both directions
+by 0057's trigger, so a rotated credential yields a new adapter.
+
+**The earlier justification for that cache was false.** It claimed the cache avoided "a decrypt
+and a query per admission". Resolution runs BEFORE the cache lookup and always costs both; the
+cache saves client construction only. The worker restart previously "stated rather than hidden"
+was therefore a cost accepted for a benefit that did not exist. A rotation now takes effect on
+the next admission.
+
+### Freezing an address was not enough either
+
+`forFrozenProject` resolved the organization's CURRENT default and compared its URL to the
+frozen one. A session provisioned under P1 then became unreachable the moment the organization
+changed its default to P2 -- even though its frozen truth was intact and the room was exactly
+where the session said.
+
+Migration `0069` freezes the ACCOUNT as well: the source, and for an organization source the
+credential id. An identifier only; never plaintext, never ciphertext. Resolution now reads that
+exact credential, org-scoped, so naming a foreign id resolves nothing.
+
+Every failure is explicit -- revoked (`LIVEKIT_PROJECT_CREDENTIAL_GONE`), unserved, undecryptable,
+or moved (`LIVEKIT_PROJECT_MOVED`). None falls back to the current default or to the platform
+project, because both would sign with a key holding no authority over the room and the symptom
+would be a participant that never arrives.
+
+**The URL check is kept alongside the identity, not replaced by it.** The platform project's
+address comes from `LIVEKIT_URL` in the environment, so an operator editing it moves that
+project with no credential changing at all. Identity alone would then hand back the new server
+for a session frozen on the old one.
+
+### Mutation results
+
+| Mutation | Result |
+| --- | --- |
+| cache by URL only (the original defect) | 2 failures |
+| resolve the current default instead of the frozen credential | 5 failures |
+| trigger never fires | 1 failure, the freeze test |
+
+## Not in 5b
+
+- **Provider-side key verification.** Whether the key and secret are actually valid at LiveKit
+  is unchecked; only whether the project can be served is.
+- **A worker fleet manager.** Serving an organization's project still means an operator runs a
+  worker registered with it and lists it. Nothing here provisions that.
+
+---
+
+# ROUND 5 — a fifth provider this deployment can actually drive
+
+Round 5 was specified as "LiveKit per-organization credentials, and provider breadth beyond the
+four executable pairs". Those are independent, and only the second was built. The first is
+deferred deliberately (see the correction above).
+
+## The gap breadth actually closes
+
+The registry catalogues 57 providers. Before this round exactly three had any executable kind:
+
+```text
+openai      model, voice
+deepgram    transcriber, voice
+acalys      voice  (managed, billed to Acalys' own Deepgram account)
+```
+
+ElevenLabs was already catalogued, credential-bearing with a verification probe, and
+SELECTABLE by customers -- so an organization could store an ElevenLabs key, configure an
+ElevenLabs voice, and have the Call refused at admission. That refusal was correct: there was
+no adapter. Round 5 supplies one.
+
+Voice ONLY. ElevenLabs is catalogued as a transcriber too, and claiming that kind without an
+STT adapter would admit Calls this deployment could not finish. A mutation adding
+`transcriber` fails the registry test.
+
+## Why this provider, and not Anthropic
+
+`@livekit/agents-plugin-elevenlabs` publishes `1.5.0`, matching the pinned `@livekit/agents`
+core. `@livekit/agents-plugin-anthropic` does not publish `1.5.0` at all, so adding a model
+provider would have forced a core upgrade -- a change with its own risk that should not ride
+along inside a provider round.
+
+## The invariant this round broke, on purpose
+
+A unit test asserted that EVERY selectable provider account has a platform account to fall back
+to. That held only while the executable set was OpenAI and Deepgram, both of which Acalys has
+its own account for. Acalys has no ElevenLabs account, and inventing one would be a lie in the
+registry.
+
+The invariant is restated rather than relaxed:
+
+| | |
+| --- | --- |
+| with a platform account | a Call proceeds even if the organization brought no key |
+| without a platform account | the organization MUST bring one, or admission refuses |
+
+**The second case needed no new code.** `assertProviderAccounts` already refuses at admission
+with a 422 naming the provider, because Round 1 designed for a provider whose credential is
+mandatory even though none existed yet. The alternative would have been a 500 from the media
+worker part-way through a Call, when synthesis first reached for a key that was never there.
+
+## An adapter difference worth knowing
+
+This plugin's `synthesize` takes no abort signal, unlike the OpenAI and Deepgram ones. An abort
+therefore stops CONSUMPTION at the next frame boundary rather than cancelling the request in
+flight. Audibly identical -- nothing further is emitted -- but a barge-in still costs the
+characters already sent. Recorded because it is a real difference in what an interruption costs.
+
+## Mutation results
+
+| Mutation | Result |
+| --- | --- |
+| adapter reads the `deepgram` key for an ElevenLabs voice | 1 failure, the attribution test |
+| registry claims `transcriber` with no STT adapter | 1 failure, the adapter-truth test |
+
+## Not in Round 5
+
+- **LiveKit per-organization credentials** -- deferred as a project decision, above.
+- **ElevenLabs as a transcriber** -- no STT adapter, so the kind is not claimed.
+- **Anthropic and the other 50 catalogued providers** -- each is an adapter, not a registry
+  edit, and each should carry its own version-compatibility check.
 
 ---
 

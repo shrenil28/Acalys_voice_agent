@@ -18,19 +18,47 @@ const platform = (providerKey: string, platformAccount: "openai" | "deepgram"): 
 
 describe("which providers get an account frozen", () => {
   it("covers exactly the providers this deployment can drive AND that accept a credential", () => {
-    // Narrower than "every credential-bearing provider": holding an ElevenLabs key is
-    // meaningful, but no Call can use it until an adapter exists, so freezing a choice for it
-    // would record a decision nothing can act on.
+    // Narrower than "every credential-bearing provider": holding a Cartesia key is meaningful,
+    // but no Call can use it until an adapter exists, so freezing a choice for it would record
+    // a decision nothing can act on.
     expect(selectableProviderAccounts().map((entry) => entry.providerKey).sort())
-      .toEqual(["deepgram", "openai"]);
+      .toEqual(["deepgram", "elevenlabs", "openai"]);
   });
 
-  it("gives every one of them a platform account to fall back to", () => {
-    // Without this, shipping Round 2 would refuse every Call on the deployment: no organization
-    // that existed before Round 1 has a provider credential at all.
-    for (const entry of selectableProviderAccounts()) {
-      expect(resolver.platformAccountFor(entry.providerKey), entry.providerKey).toBeDefined();
-    }
+  it("distinguishes a provider Acalys can pay for from one only the customer can", () => {
+    // This USED to assert that every selectable provider has a platform account, which held
+    // only while the executable set happened to be OpenAI and Deepgram. ElevenLabs is
+    // executable now and Acalys has no ElevenLabs account, so the invariant restated:
+    //
+    //   with a platform account    -> a Call proceeds even if the organization brought no key
+    //   without a platform account -> the organization MUST bring one, or admission refuses
+    //
+    // The second is not a gap. It is refused at admission by `assertProviderAccounts` with a
+    // 422 naming the provider, rather than failing mid-Call when synthesis first needs a key.
+    const withPlatform = selectableProviderAccounts()
+      .filter((entry) => resolver.platformAccountFor(entry.providerKey) !== undefined)
+      .map((entry) => entry.providerKey).sort();
+    const customerOnly = selectableProviderAccounts()
+      .filter((entry) => resolver.platformAccountFor(entry.providerKey) === undefined)
+      .map((entry) => entry.providerKey).sort();
+
+    expect(withPlatform).toEqual(["deepgram", "openai"]);
+    expect(customerOnly).toEqual(["elevenlabs"]);
+  });
+
+  it("refuses admission for a customer-only provider the organization has no key for", () => {
+    // The consequence of the row above, asserted rather than implied. Without this the failure
+    // would surface as a 500 from the media worker part-way through a Call.
+    expect(() => resolver.assertProviderAccounts(
+      [{ kind: "voice", providerKey: "elevenlabs" }],
+      [],
+    )).toThrowError(/provider account/i);
+
+    // With the organization's own key frozen, the same Call is admitted.
+    expect(() => resolver.assertProviderAccounts(
+      [{ kind: "voice", providerKey: "elevenlabs" }],
+      [organization("elevenlabs")],
+    )).not.toThrow();
   });
 });
 
@@ -96,8 +124,10 @@ describe("refusal is driven by what the Call actually uses", () => {
   it("does not refuse over a provider this deployment cannot drive", () => {
     // `assertExecutablePipeline` refuses that at provisioning with a clearer reason. Reporting
     // a missing account would send an operator looking for the wrong fix.
+    // Cartesia is catalogued and credential-bearing but has no adapter, so it stands where
+    // ElevenLabs stood before Round 5.
     expect(() => resolver.assertProviderAccounts(
-      [{ kind: "voice", providerKey: "elevenlabs" }],
+      [{ kind: "voice", providerKey: "cartesia" }],
       [],
     )).not.toThrow();
     expect(() => resolver.assertProviderAccounts(

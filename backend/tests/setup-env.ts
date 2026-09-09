@@ -59,3 +59,19 @@ process.env.EMBEDDING_PROVIDER = "deterministic";
 process.env.EMBEDDING_MODEL = "acalys-hash-v1";
 process.env.EMBEDDING_DIMENSIONS = "256";
 process.env.LOG_LEVEL = process.env.LOG_LEVEL ?? "silent";
+
+/**
+ * A LiveKit deployment with more than one served project.
+ *
+ * Needed so the per-organization project tests can exercise the case that actually matters:
+ * two organizations holding DIFFERENT key/secret pairs for the SAME server. A deployment that
+ * serves one project cannot express that, and the cross-tenant aliasing it guards against
+ * would go undetected.
+ */
+process.env.RUNTIME_REALTIME_PROVIDER = process.env.RUNTIME_REALTIME_PROVIDER ?? "livekit";
+process.env.LIVEKIT_URL = process.env.LIVEKIT_URL ?? "wss://platform.livekit.cloud";
+process.env.LIVEKIT_API_KEY = process.env.LIVEKIT_API_KEY ?? "APIplatformkey";
+process.env.LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET ?? "platform-signing-secret";
+process.env.LIVEKIT_ADDITIONAL_SERVED_PROJECT_URLS =
+  process.env.LIVEKIT_ADDITIONAL_SERVED_PROJECT_URLS
+  ?? "wss://shared.livekit.cloud,wss://p1.livekit.cloud,wss://p2.livekit.cloud,wss://acme.livekit.cloud";

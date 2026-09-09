@@ -55,12 +55,23 @@ describe("provider registry shape", () => {
 });
 
 describe("verification probes", () => {
-  it("targets a public HTTPS URL for every credential-bearing provider", () => {
+  it("targets a public HTTPS URL for every provider that has a probe", () => {
     for (const entry of credentialBearingProviders()) {
       const probe = entry.credential.supported ? entry.credential.probe : undefined;
-      expect(probe, entry.providerKey).toBeDefined();
-      expect(isPublicHttpsUrl(probe!.url), `${entry.providerKey} -> ${probe!.url}`).toBe(true);
-      expect(probe!.documentedAt.startsWith("https://"), entry.providerKey).toBe(true);
+      if (!probe) continue;
+      expect(isPublicHttpsUrl(probe.url), `${entry.providerKey} -> ${probe.url}`).toBe(true);
+      expect(probe.documentedAt.startsWith("https://"), entry.providerKey).toBe(true);
+    }
+  });
+
+  it("makes a provider without a probe say why, rather than omitting one quietly", () => {
+    // A credential accepted unverified is a credential whose misconfiguration surfaces later,
+    // so the absence of a probe has to be a stated decision. Without this, "no probe" and
+    // "somebody forgot a probe" would look identical in the registry.
+    for (const entry of credentialBearingProviders()) {
+      if (!entry.credential.supported || entry.credential.probe) continue;
+      expect(entry.credential.unverifiableReason, entry.providerKey).toBeTruthy();
+      expect(entry.credential.unverifiableReason.length, entry.providerKey).toBeGreaterThan(40);
     }
   });
 
@@ -70,7 +81,7 @@ describe("verification probes", () => {
     // which redact query strings. This test is what stops that form being reintroduced.
     const sentinel = "SENTINEL-SECRET-VALUE-0123456789";
     for (const entry of credentialBearingProviders()) {
-      if (!entry.credential.supported) continue;
+      if (!entry.credential.supported || !entry.credential.probe) continue;
       const probe = entry.credential.probe;
       expect(probe.url, entry.providerKey).not.toContain(sentinel);
       const headers = probe.headers(sentinel, {});
@@ -84,7 +95,7 @@ describe("verification probes", () => {
     // byte-identical destinations. A customer-influenced target would be an SSRF primitive
     // that arrives pre-authenticated with the customer's own key.
     for (const entry of credentialBearingProviders()) {
-      if (!entry.credential.supported) continue;
+      if (!entry.credential.supported || !entry.credential.probe) continue;
       const first = entry.credential.probe.url;
       const second = entry.credential.probe.url;
       expect(second).toBe(first);
@@ -98,7 +109,7 @@ describe("verification probes", () => {
     // no enabled provider documents 403 as meaning the credential itself is invalid, and two
     // document the opposite.
     for (const entry of credentialBearingProviders()) {
-      if (!entry.credential.supported) continue;
+      if (!entry.credential.supported || !entry.credential.probe) continue;
       expect(entry.credential.probe.forbidden, entry.providerKey).toBe("inconclusive");
     }
   });
@@ -108,14 +119,14 @@ describe("verification probes", () => {
     // account. A probe that started a transcription to prove a key works would be billing the
     // customer to check their own key.
     for (const entry of credentialBearingProviders()) {
-      if (!entry.credential.supported) continue;
+      if (!entry.credential.supported || !entry.credential.probe) continue;
       expect(entry.credential.probe.method, entry.providerKey).toBe("GET");
     }
   });
 
   it("declares exactly one secret field per credential-bearing provider", () => {
     for (const entry of credentialBearingProviders()) {
-      if (!entry.credential.supported) continue;
+      if (!entry.credential.supported || !entry.credential.probe) continue;
       const secrets = entry.credential.fields.filter((field) => field.secret);
       expect(secrets.length, entry.providerKey).toBe(1);
       expect(secrets[0]!.name, entry.providerKey).toBe("apiKey");
@@ -165,12 +176,17 @@ describe("the three sources of provider truth agree", () => {
     const executable = PROVIDER_REGISTRY
       .flatMap((entry) => entry.executableKinds.map((kind) => `${entry.providerKey}:${kind}`))
       .sort();
-    // Pinned deliberately. This deployment drives four provider/kind pairs, and a fifth
-    // appearing here without an adapter would let admission accept a Call that cannot run.
+    // Pinned deliberately. A pair appearing here without an adapter behind it would let
+    // admission accept a Call that cannot run, which is the failure this list exists to catch.
+    //
+    // `elevenlabs:voice` was added in Round 5 with a real adapter. Note it is voice ONLY: the
+    // provider is catalogued as a transcriber too, and claiming that kind without an STT
+    // adapter would admit Calls this deployment cannot finish.
     expect(executable).toEqual([
       "acalys:voice",
       "deepgram:transcriber",
       "deepgram:voice",
+      "elevenlabs:voice",
       "openai:model",
       "openai:voice",
     ]);
@@ -178,10 +194,14 @@ describe("the three sources of provider truth agree", () => {
 });
 
 describe("credential-bearing providers", () => {
-  it("enables exactly the providers with a documented probe", () => {
+  it("enables exactly the providers a customer may hold a credential for", () => {
+    // `livekit` is here without a probe: LiveKit signs a JWT from the key AND secret together,
+    // and a probe receives only the secret, so it structurally cannot mint one. The failure
+    // that actually breaks a Call -- a project this deployment runs no worker for -- is caught
+    // at save time instead.
     expect(credentialBearingProviders().map((entry) => entry.providerKey).sort()).toEqual([
       "anthropic", "assembly-ai", "cartesia", "deepgram", "elevenlabs",
-      "gemini", "groq", "mistral", "openai", "openrouter",
+      "gemini", "groq", "livekit", "mistral", "openai", "openrouter",
     ]);
   });
 

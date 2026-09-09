@@ -120,6 +120,21 @@ export type ProviderCredentialSupport =
       readonly fields: readonly ProviderCredentialField[];
       readonly probe: ProviderVerificationProbe;
     }
+  | {
+      /**
+       * A credential this deployment stores but cannot verify with a static-header probe.
+       *
+       * Distinct from `supported: false`, which means the credential cannot be held at all.
+       * Here it can: the value is real and is used. What is absent is the probe, and the
+       * reason is required so this can never be a quiet omission -- a provider whose key is
+       * accepted unverified is a provider whose misconfiguration surfaces later, and the
+       * reader deserves to know which one they are looking at.
+       */
+      readonly supported: true;
+      readonly fields: readonly ProviderCredentialField[];
+      readonly probe?: undefined;
+      readonly unverifiableReason: string;
+    }
   | { readonly supported: false; readonly reason: string };
 
 export type ProviderRegistryEntry = {
@@ -267,7 +282,13 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
         documentedAt: "https://elevenlabs.io/docs/api-reference/authentication",
       },
     },
-    executableKinds: [],
+    /**
+     * Executable as a voice since Round 5.
+     *
+     * Deliberately NOT executable as a transcriber: this deployment has a TTS adapter and no
+     * STT one, and claiming both would let admission accept a Call it could not finish.
+     */
+    executableKinds: ["voice"],
     assistantSelectableKinds: ["voice"],
     catalogCapabilities: { supportsOwnedVoices: true },
   },
@@ -758,6 +779,37 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
   // admitted only four, so these had nowhere to live despite the dashboard
   // already rendering a Cloud Providers section.
   // ===========================================================================
+  {
+    providerKey: "livekit",
+    displayName: "LiveKit",
+    kinds: [{ kind: "cloud", sortOrder: 5 }],
+    credential: {
+      supported: true,
+      /**
+       * Three fields, not one. `url` and `apiKey` identify the project and are not secret;
+       * only `apiSecret` is, and it is the one the encrypted column holds.
+       */
+      fields: [
+        { name: "url", label: "Server URL", secret: false, required: true, maxLength: 512 },
+        { name: "apiKey", label: "API Key", secret: false, required: true, maxLength: 512 },
+        { name: "apiSecret", label: "API Secret", secret: true, required: true, maxLength: 8_192 },
+      ],
+      unverifiableReason:
+        "LiveKit authenticates with a JWT signed from the key AND secret together, while a probe "
+        + "receives only the secret, so it cannot mint one. The failure that actually breaks a "
+        + "Call is caught instead at save time: a project this deployment runs no worker for is "
+        + "refused outright. Provider-side key validity is not yet checked.",
+    },
+    /**
+     * Not `executableKinds`. A LiveKit project is where a Call's media lives, not a
+     * transcriber, model or voice the pipeline drives, so it is never named in an Assistant
+     * snapshot and `assertExecutablePipeline` has nothing to judge. Its selection happens at
+     * provisioning instead -- see `LiveKitProjectResolver`.
+     */
+    executableKinds: [],
+    assistantSelectableKinds: [],
+    catalogCapabilities: { realtimeMedia: true, bringYourOwnProject: true },
+  },
   {
     providerKey: "aws-s3",
     displayName: "AWS S3",
