@@ -29,7 +29,8 @@ Read from the baseline, not assumed.
 | `CallTransportProvider` | a real seam, with exactly one implementation: `LiveKitWebCallTransportProvider` |
 | Runtime provisioning | `if (call.type !== "webCall") throw CALL_NOT_WEB` |
 | Dispatcher | explicitly excludes `inboundPhoneCall` from outbound dispatch |
-| Phone number → Assistant | **EXISTS**, in migration `0070_phone_number_routing.sql`: `inbound_target_kind` ('none' / 'assistant' / 'squad'), `inbound_assistant_id`, `inbound_squad_id`, a `fallback_destination`, a per-number Server URL and its credential reference |
+| Phone number → Assistant | **EXISTS**, in `0070_phone_number_inbound_routing.sql`: `inbound_assistant_id`, `inbound_squad_id` (mutually exclusive, same-org composite FKs) and a `fallback_destination` |
+| Phone number → Server URL | **EXISTS**, in `0071_phone_number_server_config.sql`: `server` (url, timeout, header names, network policy), `server_credential_id`, and encrypted header values in `phone_number_server_headers` |
 
 So the shape is honest: the control plane can represent a phone number, its route and a phone
 Call, and the runtime refuses to execute one. Nothing pretends to work. What is missing is a
@@ -38,12 +39,27 @@ telephony TRANSPORT.
 **Correction, 9 September 2026.** This section first stated that phone-number routing did not
 exist. That was wrong, and the error is recorded rather than quietly fixed because of how it
 happened: the survey read migration `0053` and stopped, instead of reading every migration that
-touches `phone_numbers`. Routing landed later, in `0070`, with a design better than the one
-this plan was about to duplicate -- a target-kind discriminator rather than two nullable ids
-inferred from each other, plus a fallback destination the duplicate had no concept of.
+touches `phone_numbers`.
+
+**Second correction, same day.** The first correction then described the delivered design as a
+`inbound_target_kind` discriminator, and called that better than two nullable ids "inferred from
+each other". Both halves were wrong once the two parallel drafts were reconciled:
+
+- What shipped is two nullable ids plus `phone_numbers_single_inbound_target_chk`. With that
+  constraint the kind is DERIVED, not inferred: at most one id is ever non-null, so the mapping
+  to none/assistant/squad is total and cannot disagree with the row. A discriminator would be a
+  third column stating what the other two already state, and the CHECK tying them together is
+  the same amount of work it was supposed to save.
+- Tenancy is a composite `(org_id, id)` foreign key with `ON DELETE RESTRICT`, not a row
+  trigger: the same mechanism `squads_entry_assistant_org_fk` already uses, it costs no per-row
+  plpgsql, and it cannot be left disabled by an `ALTER TABLE ... DISABLE TRIGGER`.
+- The API surface is the discriminated union -- `inboundTarget: {kind, ...}` -- so "an Assistant
+  AND a Squad" is not expressible in a request. The union belongs at the boundary that has to
+  reject it; the storage is already exclusive by constraint.
 
 The lesson is specific: "does X exist" is answered by searching the whole migration set and the
-schema, never by reading the migration that introduced the table.
+schema, never by reading the migration that introduced the table -- and when two drafts of the
+same slice exist, the ledger records the reconciled design rather than whichever was read first.
 
 ## 2. The one constraint that shapes the phase
 
@@ -65,7 +81,7 @@ The ordering is forced, not preferential, in the same way 3A.1's was.
 
 | Slice | Boundary | Depends on |
 | --- | --- | --- |
-| ~~3B.1~~ | ~~Inbound routing as configuration~~ -- **already delivered by `0070`, and under active parallel work.** Not this phase's to build. | — |
+| ~~3B.1~~ | ~~Inbound routing as configuration~~ -- **delivered by `0070` and `0071`**, with the dashboard surface that edits it. Not this phase's to build. | — |
 | **3B.2** | Carrier credentials as first-class provider credentials, with the registry's `accepts_credential` rule applied to Twilio/Telnyx/Vonage/BYO-SIP | 3A.1 Round 1 |
 | **3B.3** | Inbound admission: a carrier webhook becomes an admitted `inboundPhoneCall` with a frozen resolution, or is refused | 3B.1, 3B.2 |
 | **3B.4** | SIP transport: a `CallTransportProvider` that bridges a carrier leg into a LiveKit room | 3B.3 |
@@ -83,7 +99,7 @@ recorded so they are not rediscovered:
 
 - **This phase does not touch `phone_numbers` routing columns.** Anything needing them reads
   them.
-- **Migration numbers must be reserved before use.** `0070` is taken. A slice here claims its
+- **Migration numbers must be reserved before use.** `0070` and `0071` are taken. A slice here claims its
   number by writing the file first and checking nothing else holds it, exactly as Phase 3A.1
   and the Files/KB branch kept `0057`-`0059` and `0060`-`0064` apart.
 

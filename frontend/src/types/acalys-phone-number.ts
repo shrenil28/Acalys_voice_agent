@@ -17,13 +17,61 @@ export type PhoneNumberDraft = {
   smsEnabled: boolean;
 };
 
+/**
+ * What answers a number when it rings.
+ *
+ * A tagged union, matching the API and the database's mutual-exclusion constraint. Two
+ * nullable ids would let the dashboard hold "both", and something would then have to decide
+ * which wins at the moment a real call is arriving.
+ */
+export type PhoneNumberInboundTarget =
+  | { kind: "none" }
+  | { kind: "assistant"; assistantId: string }
+  | { kind: "squad"; squadId: string };
+
+/** One header sent with this number's server requests. */
+export type PhoneNumberServerHeader = { name: string; value: string };
+
+/**
+ * Where Acalys reports on calls to this number.
+ *
+ * `headers[].value` is WRITE-ONLY: a read always returns "", because the stored value is
+ * encrypted and never echoed. Sending a blank value back therefore means "keep the stored
+ * one" -- which is what lets an unrelated save avoid destroying a working credential.
+ */
+export type PhoneNumberServer = {
+  url: string;
+  timeoutSeconds: number;
+  credentialId: string | null;
+  headers: PhoneNumberServerHeader[];
+  networkPolicy: { staticEgressEnabled: boolean };
+};
+
 export type AcalysPhoneNumber = PhoneNumberDraft & {
   id: string;
   createdAt: string;
   updatedAt: string;
   revision: number;
   status: "legacy" | "requires_setup";
+  inboundTarget: PhoneNumberInboundTarget;
+  /** E.164, or "" when an unanswerable call should be refused rather than transferred. */
+  fallbackDestination: string;
+  server: PhoneNumberServer;
   hasProviderCredentials: boolean;
+};
+
+/**
+ * A partial update. Every field is optional and none is defaulted, so omitting one leaves the
+ * stored value alone rather than resetting it.
+ */
+export type PhoneNumberPatch = {
+  label?: string;
+  smsEnabled?: boolean;
+  inboundTarget?: PhoneNumberInboundTarget;
+  fallbackDestination?: string;
+  server?: Partial<Omit<PhoneNumberServer, "networkPolicy">> & {
+    networkPolicy?: Partial<PhoneNumberServer["networkPolicy"]>;
+  };
 };
 
 /** Request-only secrets. Never place these fields in browser storage. */

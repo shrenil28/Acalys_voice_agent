@@ -59,9 +59,16 @@ describe("Phone number registration boundary", () => {
     const presented = presentPhoneNumber({ id: "pn_test", orgId: "org_a", provider: "twilio", number: twilio.number,
       sipUri: null, name: "Support", revision: 1, registrationStatus: "requires_setup", smsEnabled: false,
       providerSecretCiphertext: "ciphertext", providerSecretIv: "iv", providerSecretTag: "tag", providerSecretKeyVersion: 1,
+      server: { url: "", timeoutSeconds: 20, headerNames: [], networkPolicy: { staticEgressEnabled: false } },
+      serverCredentialId: null, inboundAssistantId: null, inboundSquadId: null,
+      fallbackDestination: "",
       deletedAt: null, createdAt: new Date(0), updatedAt: new Date(0) });
     expect(presented.hasProviderCredentials).toBe(true);
-    expect(Object.keys(presented).sort()).toEqual(["createdAt", "hasProviderCredentials", "id", "label", "number", "provider", "revision", "smsEnabled", "status", "updatedAt"].sort());
+    // Pinned deliberately: a key appearing here that nobody added on purpose is how secret
+    // material or tenant identity reaches a response. `inboundTarget` and `fallbackDestination`
+    // are configuration the customer wrote and must be able to read back; neither carries a
+    // secret, and the header VALUES behind `server` are not presented at all.
+    expect(Object.keys(presented).sort()).toEqual(["createdAt", "fallbackDestination", "hasProviderCredentials", "id", "inboundTarget", "label", "number", "provider", "revision", "server", "smsEnabled", "status", "updatedAt"].sort());
   });
 
   it("limits credential-bearing registration to owners and admins", () => {

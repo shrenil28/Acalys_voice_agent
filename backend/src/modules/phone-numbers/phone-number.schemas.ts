@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PhoneNumberServerPatchSchema } from "./phone-number-server.schemas.js";
 
 const NumberSchema = z.string().trim().regex(/^\+[1-9][0-9]{6,14}$/, "Use an E.164 number with its country code.");
 const SecretSchema = z.string().min(1).max(4096);
@@ -14,9 +15,44 @@ export const ImportPhoneNumberSchema = z.discriminatedUnion("provider", [
   z.object({ ...common, provider: z.literal("telnyx"), apiKey: SecretSchema }).strict(),
 ]);
 
+/**
+ * What answers this number when it rings.
+ *
+ * A DISCRIMINATED UNION rather than three nullable fields, because that is the shape the
+ * database already enforces: `phone_numbers_inbound_target_chk` permits `none` with no ids,
+ * `assistant` with only an Assistant, `squad` with only a Squad. Three nullable fields would
+ * let a caller submit a kind with nothing attached, or two answerers at once, and the request
+ * would then fail as a constraint violation rather than a field-level validation error.
+ *
+ * Expressing it this way means the impossible states cannot be written down.
+ */
+export const InboundTargetSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("none") }).strict(),
+  z.object({ kind: z.literal("assistant"), assistantId: z.string().trim().min(1).max(100) }).strict(),
+  z.object({ kind: z.literal("squad"), squadId: z.string().trim().min(1).max(100) }).strict(),
+]);
+
 export const UpdatePhoneNumberSchema = z.object({
   label: z.string().trim().max(120).optional(),
   smsEnabled: z.boolean().optional(),
+  /** Absent leaves the current route alone; `{ kind: "none" }` removes it. */
+  inboundTarget: InboundTargetSchema.optional(),
+  /**
+   * Where Acalys reports on calls to this number. A PARTIAL patch: the service merges it over
+   * what is stored and validates the result, because the cross-field rules -- an Authorization
+   * header against an attached credential, auth without a destination -- can only be judged on
+   * a complete configuration.
+   */
+  server: PhoneNumberServerPatchSchema.optional(),
+  /**
+   * Where a call goes when the routed target cannot take it. Empty string means no fallback,
+   * matching the column's own "empty means none" rule rather than inventing a second way to
+   * say it with `null`.
+   */
+  fallbackDestination: z.union([
+    z.literal(""),
+    z.string().trim().regex(/^\+[1-9][0-9]{6,14}$/, "Provide an E.164 address such as +14155551234."),
+  ]).optional(),
 }).strict().refine((input) => Object.keys(input).length > 0, "Provide a field to update.");
 
 export const PhoneNumberListSchema = z.object({
@@ -25,6 +61,7 @@ export const PhoneNumberListSchema = z.object({
   search: z.string().trim().max(120).optional(),
 }).strict();
 
+export type InboundTarget = z.infer<typeof InboundTargetSchema>;
 export type ImportPhoneNumber = z.infer<typeof ImportPhoneNumberSchema>;
 export type UpdatePhoneNumber = z.infer<typeof UpdatePhoneNumberSchema>;
 export type PhoneNumberList = z.infer<typeof PhoneNumberListSchema>;

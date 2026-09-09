@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { phoneNumbersApi } from "@/lib/api/phone-numbers";
 import { AcalysApiError, messageOf } from "@/lib/api/client";
-import type { AcalysPhoneNumber, PhoneNumberImport } from "@/types/acalys-phone-number";
+import type { AcalysPhoneNumber, PhoneNumberImport, PhoneNumberPatch } from "@/types/acalys-phone-number";
 
 /** The containing view remounts when the authenticated organization changes. */
 export function usePhoneNumbers() {
@@ -60,7 +60,7 @@ export function usePhoneNumbers() {
     mutate(() => phoneNumbersApi.register(draft, key), (row) =>
       setNumbers((rows) => [row, ...rows.filter((item) => item.id !== row.id)])), [mutate]);
 
-  const updateNumber = useCallback((number: AcalysPhoneNumber, patch: { label?: string; smsEnabled?: boolean }) =>
+  const updateNumber = useCallback((number: AcalysPhoneNumber, patch: PhoneNumberPatch) =>
     mutate(() => phoneNumbersApi.update(number, patch), (row) =>
       setNumbers((rows) => rows.map((item) => item.id === row.id ? row : item))), [mutate]);
 

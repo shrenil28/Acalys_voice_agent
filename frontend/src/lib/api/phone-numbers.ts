@@ -1,5 +1,5 @@
 import { api } from "./client";
-import type { AcalysPhoneNumber, PhoneNumberImport } from "@/types/acalys-phone-number";
+import type { AcalysPhoneNumber, PhoneNumberImport, PhoneNumberPatch } from "@/types/acalys-phone-number";
 
 export const phoneNumbersApi = {
   async list(signal?: AbortSignal): Promise<AcalysPhoneNumber[]> {
@@ -21,7 +21,7 @@ export const phoneNumbersApi = {
     return numbers;
   },
   register: (input: PhoneNumberImport, key: string) => api.postIdempotent<AcalysPhoneNumber>("/phone-numbers", input, key),
-  update: (number: AcalysPhoneNumber, patch: { label?: string; smsEnabled?: boolean }) =>
+  update: (number: AcalysPhoneNumber, patch: PhoneNumberPatch) =>
     api.patch<AcalysPhoneNumber>(`/phone-numbers/${encodeURIComponent(number.id)}`, patch, `"${number.revision}"`),
   remove: (number: AcalysPhoneNumber) => api.delete(`/phone-numbers/${encodeURIComponent(number.id)}`, `"${number.revision}"`),
 };

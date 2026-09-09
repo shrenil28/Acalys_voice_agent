@@ -1,4 +1,4 @@
-import { phoneNumberSecretAad } from "../../modules/phone-numbers/phone-number-secret.js";
+import { phoneNumberSecretAad, phoneNumberServerHeaderAad } from "../../modules/phone-numbers/phone-number-secret.js";
 import { credentialAad } from "../../modules/credentials/credential.service.js";
 import { assistantDraftSecretAad, assistantSecretAad } from "../../modules/assistants/assistant-secret-aad.js";
 import { toolVersionHeaderAad } from "../../modules/tools/tool-version-integrity.js";
@@ -59,6 +59,21 @@ export const ENCRYPTED_DOMAINS: readonly EncryptedDomain[] = [
     aadColumns: ["org_id"],
     aad: (row) => phoneNumberSecretAad(text(row, "org_id"), text(row, "id")),
     nullable: true,
+  },
+  {
+    name: "phone_number_server_headers",
+    table: "phone_number_server_headers",
+    ciphertextColumn: "value_ciphertext",
+    ivColumn: "value_iv",
+    tagColumn: "value_tag",
+    keyVersionColumn: "key_version",
+    // Composite primary key, so identity is two columns rather than one.
+    identityColumns: ["phone_number_id", "name"],
+    aadColumns: ["org_id"],
+    // Bound to the number rather than the header row: a rename is a delete plus an insert,
+    // and binding to the name would make one indistinguishable from a replayed ciphertext.
+    aad: (row) => phoneNumberServerHeaderAad(text(row, "org_id"), text(row, "phone_number_id")),
+    nullable: false,
   },
   {
     name: "organization_webhook_signing_secret",

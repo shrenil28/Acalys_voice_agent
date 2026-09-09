@@ -54,12 +54,48 @@ export const PHONE_NUMBER_SCHEMAS: Record<string, any> = {
   PhoneNumberRegistrationUpdate: { ...z.toJSONSchema(UpdatePhoneNumberSchema, { io: "input" }), minProperties: 1 },
   PhoneNumberRegistration: {
     type: "object", additionalProperties: false,
-    required: ["id", "provider", "number", "label", "smsEnabled", "revision", "status", "hasProviderCredentials", "createdAt", "updatedAt"],
+    required: ["id", "provider", "number", "label", "smsEnabled", "revision", "status", "inboundTarget",
+      "fallbackDestination", "server", "hasProviderCredentials", "createdAt", "updatedAt"],
     properties: {
       id: { type: "string" }, provider: { type: "string" }, number: { type: "string" }, label: { type: "string" },
       smsEnabled: { type: "boolean" }, revision: { type: "integer", minimum: 1 },
-      status: { type: "string", enum: ["legacy", "requires_setup"] }, hasProviderCredentials: { type: "boolean" },
+      status: { type: "string", enum: ["legacy", "requires_setup"] },
+      inboundTarget: { $ref: "#/components/schemas/PhoneNumberInboundTarget" },
+      fallbackDestination: { type: "string", description: "E.164 address used when the routed target cannot take the call. Empty means the call is refused rather than transferred somewhere nobody chose." },
+      server: { $ref: "#/components/schemas/PhoneNumberServer" },
+      hasProviderCredentials: { type: "boolean" },
       createdAt: { type: "string", format: "date-time" }, updatedAt: { type: "string", format: "date-time" },
+    },
+  },
+  PhoneNumberInboundTarget: {
+    description: "What answers this number. Exactly one arm, mirroring the database's mutual-exclusion constraint.",
+    oneOf: [
+      { type: "object", additionalProperties: false, required: ["kind"],
+        properties: { kind: { type: "string", enum: ["none"] } } },
+      { type: "object", additionalProperties: false, required: ["kind", "assistantId"],
+        properties: { kind: { type: "string", enum: ["assistant"] }, assistantId: { type: "string" } } },
+      { type: "object", additionalProperties: false, required: ["kind", "squadId"],
+        properties: { kind: { type: "string", enum: ["squad"] }, squadId: { type: "string" } } },
+    ],
+  },
+  PhoneNumberServer: {
+    type: "object", additionalProperties: false,
+    required: ["url", "timeoutSeconds", "credentialId", "headers", "networkPolicy"],
+    description: "Where Acalys reports on calls to this number. Header values are write-only and always read back empty.",
+    properties: {
+      url: { type: "string", maxLength: 2048 },
+      timeoutSeconds: { type: "integer", minimum: 1, maximum: 300 },
+      credentialId: { type: ["string", "null"] },
+      headers: { type: "array", maxItems: 25, items: {
+        type: "object", additionalProperties: false, required: ["name", "value"],
+        properties: {
+          name: { type: "string", maxLength: 128 },
+          // Sent on write, never returned: a read echoing a secret is the defect this avoids.
+          value: { type: "string", maxLength: 2048, writeOnly: true },
+        },
+      } },
+      networkPolicy: { type: "object", additionalProperties: false, required: ["staticEgressEnabled"],
+        properties: { staticEgressEnabled: { type: "boolean", description: "Modelled and refused while Acalys operates no fixed egress range." } } },
     },
   },
 };

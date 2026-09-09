@@ -3,6 +3,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import postgres from "postgres";
 import { createIntegrationApp, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
+import { EncryptionService } from "../../src/common/crypto/encryption.service.js";
+import { phoneNumberServerHeaderAad } from "../../src/modules/phone-numbers/phone-number-secret.js";
 
 let app: NestFastifyApplication;
 let db: ReturnType<typeof postgres>;
@@ -111,6 +113,147 @@ describe("Phone number management with PostgreSQL", () => {
     await expect(db`UPDATE phone_numbers SET registration_status = 'legacy' WHERE id = ${id}`).rejects.toMatchObject({ code: "23514" });
     await expect(db`UPDATE phone_numbers SET number = '+14155550999' WHERE id = ${id}`).rejects.toMatchObject({ code: "23514" });
     await expect(db`UPDATE phone_numbers SET name = 'Bypass revision' WHERE id = ${id}`).rejects.toMatchObject({ code: "23514" });
+  });
+
+  it("routes a number to an Assistant and advances the revision", async () => {
+    const created = await register("+14155550110");
+    const id = created.json().id;
+    expect(created.json().inboundTarget).toEqual({ kind: "none" });
+
+    const assistant = await request("POST", "/dashboard/v1/assistants", { name: "Riley" });
+    expect(assistant.statusCode, assistant.body).toBe(201);
+    const assistantId = assistant.json().id;
+
+    const routed = await request("PATCH", `${endpoint}/${id}`,
+      { inboundTarget: { kind: "assistant", assistantId } }, { "if-match": '"1"' });
+    expect(routed.statusCode, routed.body).toBe(200);
+    expect(routed.json()).toMatchObject({ inboundTarget: { kind: "assistant", assistantId }, revision: 2 });
+
+    const [row] = await db`SELECT * FROM phone_numbers WHERE id = ${id}`;
+    expect(row!.inbound_assistant_id).toBe(assistantId);
+    expect(row!.inbound_squad_id).toBeNull();
+
+    // Switching arms clears the other one, so no row ever names two answerers.
+    const cleared = await request("PATCH", `${endpoint}/${id}`,
+      { inboundTarget: { kind: "none" } }, { "if-match": '"2"' });
+    expect(cleared.statusCode, cleared.body).toBe(200);
+    expect(cleared.json().inboundTarget).toEqual({ kind: "none" });
+  });
+
+  it("refuses another organization's Assistant exactly as it refuses a missing one", async () => {
+    const created = await register("+14155550111");
+    const id = created.json().id;
+
+    const foreign = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: "/dashboard/v1/assistants", payload: { name: "Not yours" },
+      headers: { cookie: otherCookie },
+    });
+    expect(foreign.statusCode, foreign.body).toBe(201);
+
+    const stolen = await request("PATCH", `${endpoint}/${id}`,
+      { inboundTarget: { kind: "assistant", assistantId: foreign.json().id } }, { "if-match": '"1"' });
+    const absent = await request("PATCH", `${endpoint}/${id}`,
+      { inboundTarget: { kind: "assistant", assistantId: "asst_missing" } }, { "if-match": '"1"' });
+    expect(stolen.statusCode).toBe(404);
+    expect(stolen.json().error.code).toBe(absent.json().error.code);
+
+    // And the database refuses it even with the service bypassed entirely.
+    await expect(
+      db`UPDATE phone_numbers SET inbound_assistant_id = ${foreign.json().id}, revision = revision + 1 WHERE id = ${id}`,
+    ).rejects.toMatchObject({ code: "23503" });
+  });
+
+  it("stores a server header encrypted, never echoes it, and keeps it across an unrelated save", async () => {
+    const created = await register("+14155550112");
+    const id = created.json().id;
+    const headerSecret = "header-token-never-returned";
+
+    const configured = await request("PATCH", `${endpoint}/${id}`, {
+      server: {
+        url: "https://hooks.example.com/acalys",
+        timeoutSeconds: 45,
+        headers: [{ name: "X-Trace", value: headerSecret }],
+      },
+    }, { "if-match": '"1"' });
+    expect(configured.statusCode, configured.body).toBe(200);
+    // The name and order come back; the value never does.
+    expect(configured.json().server).toMatchObject({
+      url: "https://hooks.example.com/acalys", timeoutSeconds: 45,
+      headers: [{ name: "X-Trace", value: "" }],
+    });
+    expect(configured.body).not.toContain(headerSecret);
+
+    const [stored] = await db`SELECT * FROM phone_number_server_headers WHERE phone_number_id = ${id}`;
+    expect(stored!.value_ciphertext).toBeTruthy();
+    expect(JSON.stringify(stored)).not.toContain(headerSecret);
+    const [row] = await db`SELECT server FROM phone_numbers WHERE id = ${id}`;
+    expect(JSON.stringify(row!.server)).not.toContain(headerSecret);
+
+    // A save that round-trips the blank value keeps the stored ciphertext rather than
+    // blanking a working credential.
+    const unrelated = await request("PATCH", `${endpoint}/${id}`, {
+      server: { timeoutSeconds: 60, headers: [{ name: "X-Trace", value: "" }] },
+    }, { "if-match": '"2"' });
+    expect(unrelated.statusCode, unrelated.body).toBe(200);
+    const [kept] = await db`SELECT * FROM phone_number_server_headers WHERE phone_number_id = ${id}`;
+    // The VALUE survives; the ciphertext deliberately does not. A rewrite re-encrypts under a
+    // fresh IV, and reusing the old IV to keep the bytes identical would be the actual defect.
+    expect(new EncryptionService().decrypt({
+      ciphertext: kept!.value_ciphertext as string, iv: kept!.value_iv as string,
+      tag: kept!.value_tag as string, keyVersion: kept!.key_version as number,
+    }, phoneNumberServerHeaderAad(orgId, id))).toBe(headerSecret);
+
+    // Dropping the name is how a header is removed, and that erases the value.
+    const removed = await request("PATCH", `${endpoint}/${id}`, { server: { headers: [] } }, { "if-match": '"3"' });
+    expect(removed.statusCode, removed.body).toBe(200);
+    expect(await db`SELECT * FROM phone_number_server_headers WHERE phone_number_id = ${id}`).toHaveLength(0);
+  });
+
+  it("refuses a destination the runtime must never be pointed at", async () => {
+    const created = await register("+14155550113");
+    const id = created.json().id;
+    for (const url of ["http://hooks.example.com/a", "https://127.0.0.1/a", "https://169.254.169.254/latest"]) {
+      const rejected = await request("PATCH", `${endpoint}/${id}`, { server: { url } }, { "if-match": '"1"' });
+      expect(rejected.statusCode, url).toBe(422);
+    }
+    // The database refuses it too, so bypassing the API does not get an SSRF-capable
+    // destination stored.
+    await expect(db`
+      UPDATE phone_numbers
+      SET server = jsonb_build_object('url', 'https://127.0.0.1/a', 'timeoutSeconds', 20,
+        'headerNames', '[]'::jsonb, 'networkPolicy', jsonb_build_object('staticEgressEnabled', false)),
+        revision = revision + 1
+      WHERE id = ${id}
+    `).rejects.toMatchObject({ code: "23514" });
+  });
+
+  it("erases server headers and releases the route when a registration is removed", async () => {
+    const created = await register("+14155550114");
+    const id = created.json().id;
+    await request("PATCH", `${endpoint}/${id}`, {
+      server: { url: "https://hooks.example.com/acalys", headers: [{ name: "X-Trace", value: "secret-header" }] },
+      fallbackDestination: "+14155559999",
+    }, { "if-match": '"1"' });
+
+    expect((await request("DELETE", `${endpoint}/${id}`, undefined, { "if-match": '"2"' })).statusCode).toBe(204);
+    expect(await db`SELECT * FROM phone_number_server_headers WHERE phone_number_id = ${id}`).toHaveLength(0);
+    const [row] = await db`SELECT * FROM phone_numbers WHERE id = ${id}`;
+    expect(row!.server_credential_id).toBeNull();
+    expect(row!.fallback_destination).toBe("");
+    expect(JSON.stringify(row!.server)).not.toContain("hooks.example.com");
+  });
+
+  it("makes a configuration change advance the revision, like every other edit", async () => {
+    const created = await register("+14155550115");
+    const id = created.json().id;
+    // Without this the guard would let routing change under a client that still believes it
+    // holds the current revision, and its next If-Match would pass against stale state.
+    await expect(db`
+      UPDATE phone_numbers SET fallback_destination = '+14155558888' WHERE id = ${id}
+    `).rejects.toMatchObject({ code: "23514" });
+    await expect(db`
+      UPDATE phone_numbers SET server_credential_id = NULL, revision = revision WHERE id = ${id}
+    `).resolves.toBeDefined();
   });
 
   it("denies registration after the session's membership loses write access", async () => {
