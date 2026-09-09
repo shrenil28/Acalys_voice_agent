@@ -1,0 +1,608 @@
+import { createHmac } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { NestFastifyApplication } from "@nestjs/platform-fastify";
+import postgres from "postgres";
+import { createIntegrationApp, recreateTestDatabase } from "../helpers/integration-app.js";
+import { EncryptionService } from "../../src/common/crypto/encryption.service.js";
+import { phoneNumberSecretAad } from "../../src/modules/phone-numbers/phone-number-secret.js";
+import { twilioSignatureBase } from "../../src/modules/calls/inbound/twilio-inbound.adapter.js";
+import { InboundCallbackService } from "../../src/modules/calls/inbound/inbound-callback.service.js";
+import {
+  INBOUND_TELEPHONY_TRANSPORT, UnavailableInboundTelephonyTransport,
+  type InboundAnswerPlan, type InboundTelephonyTransport,
+} from "../../src/modules/calls/inbound/inbound-telephony-transport.js";
+import { json, signup } from "../helpers/files-kb-fixtures.js";
+
+/**
+ * The carrier ingress, as an HTTP boundary.
+ *
+ * Two different failures are guarded here, and they are not the same shape.
+ *
+ * A forged webhook that is merely refused LATER has still written a record of a call that never
+ * happened -- and on a system that bills per call, that record is the damage. So the assertions
+ * about invalid signatures are about the ABSENCE of writes, not about the status code.
+ *
+ * A valid webhook answered too eagerly connects and bills a caller. So the assertions about the
+ * answering path are about what was committed BEFORE the response was produced.
+ */
+
+const ACCOUNT_SID = "AC00000000000000000000000000000001";
+const AUTH_TOKEN = "12345678901234567890123456789012";
+const BASE_URL = "https://carrier.acalys.test";
+
+describe.sequential("carrier webhook boundary", () => {
+  let app: NestFastifyApplication;
+  let sql: ReturnType<typeof postgres>;
+  let encryption: EncryptionService;
+  let cookie: string;
+  let orgId: string;
+  let assistantId: string;
+  let phoneNumberId: string;
+  let previousBase: string | undefined;
+
+  const inject = (options: any) => app.getHttpAdapter().getInstance().inject(options);
+
+  const routePath = () => `/carrier/twilio/voice/${phoneNumberId}`;
+
+  const sign = (params: Record<string, string>, url = `${BASE_URL}${routePath()}`, token = AUTH_TOKEN) =>
+    createHmac("sha1", token).update(Buffer.from(twilioSignatureBase(url, params), "utf8")).digest("base64");
+
+  const post = (params: Record<string, string>, signature: string, headers: Record<string, string> = {}) =>
+    inject({
+      method: "POST",
+      url: routePath(),
+      headers: { "x-twilio-signature": signature, "content-type": "application/x-www-form-urlencoded", ...headers },
+      payload: new URLSearchParams(params).toString(),
+    });
+
+  /**
+   * A transport that can carry a call, so the answering assertions stay meaningful.
+   *
+   * The production default refuses, which is the point of the boundary -- but a suite that only
+   * ever saw the refusal would stop testing admission, replay and `answer_requested` entirely.
+   * Injected by replacing the container's instance, the same seam the embedding provider uses.
+   */
+  const readyTransport: InboundTelephonyTransport = {
+    kind: "test-ready",
+    isReady: () => true,
+    buildAnswer: ({ callId }): InboundAnswerPlan => ({
+      kind: "sip",
+      uri: "sip:runtime@acalys.test",
+      headers: { "X-Acalys-Call-Id": callId },
+    }),
+  };
+
+  /**
+   * Swap the container's transport for the duration of one test.
+   *
+   * The methods are copied EXPLICITLY and bound, not spread. `Object.assign` takes only own
+   * enumerable properties, and a class instance keeps its methods on the prototype -- so
+   * spreading `UnavailableInboundTelephonyTransport` would silently leave the previous
+   * `isReady` in place and the test would pass against the wrong transport.
+   */
+  const withTransport = async <T>(transport: InboundTelephonyTransport, run: () => Promise<T>): Promise<T> => {
+    const container = app.get<Record<string, unknown>>(INBOUND_TELEPHONY_TRANSPORT);
+    const original = {
+      isReady: container.isReady,
+      buildAnswer: container.buildAnswer,
+      kind: container.kind,
+    };
+    container.isReady = () => transport.isReady();
+    container.buildAnswer = (request: Parameters<InboundTelephonyTransport["buildAnswer"]>[0]) =>
+      transport.buildAnswer(request);
+    container.kind = transport.kind;
+    try {
+      return await run();
+    } finally {
+      Object.assign(container, original);
+    }
+  };
+
+  const admissionRows = () => sql<Array<{ n: string }>>`
+    SELECT count(*)::text AS n FROM inbound_call_admissions
+  `;
+  const callRows = () => sql<Array<{ n: string }>>`SELECT count(*)::text AS n FROM calls`;
+
+  beforeAll(async () => {
+    previousBase = process.env.TELEPHONY_PUBLIC_BASE_URL;
+    process.env.TELEPHONY_PUBLIC_BASE_URL = BASE_URL;
+
+    await recreateTestDatabase();
+    app = await createIntegrationApp();
+    encryption = app.get(EncryptionService);
+    sql = postgres(process.env.DATABASE_URL!, { max: 2, prepare: false });
+
+    const owner = await signup(app, "carrier-owner@example.com", "Carrier Org");
+    cookie = owner.cookie;
+
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/assistants", headers: { cookie }, payload: { name: "Carrier Answerer" },
+    });
+    assistantId = json<any>(created).id;
+    await inject({
+      method: "POST", url: `/dashboard/v1/assistants/${assistantId}/publish`,
+      headers: { cookie, "if-match": created.headers.etag as string }, payload: {},
+    });
+    const [owned] = await sql<{ org_id: string }[]>`SELECT org_id FROM assistants WHERE id = ${assistantId}`;
+    orgId = owned!.org_id;
+
+    /**
+     * This suite runs with a transport that CAN carry a call.
+     *
+     * The production default refuses, and the block at the end of this file asserts exactly
+     * that. Everything else here is about admission, replay and the answering boundary, none of
+     * which would be exercised at all if every request stopped at the readiness gate.
+     */
+    const containerTransport = app.get<Record<string, unknown>>(INBOUND_TELEPHONY_TRANSPORT);
+    containerTransport.isReady = () => readyTransport.isReady();
+    containerTransport.buildAnswer = (request: Parameters<InboundTelephonyTransport["buildAnswer"]>[0]) =>
+      readyTransport.buildAnswer(request);
+    containerTransport.kind = readyTransport.kind;
+
+    phoneNumberId = `pn_carrier${Date.now()}`;
+    const sealed = encryption.encrypt(
+      JSON.stringify({ accountSid: ACCOUNT_SID, authToken: AUTH_TOKEN }),
+      phoneNumberSecretAad(orgId, phoneNumberId),
+    );
+    await sql`
+      INSERT INTO phone_numbers (id, org_id, provider, number, name, registration_status,
+                                 inbound_assistant_id, provider_secret_ciphertext,
+                                 provider_secret_iv, provider_secret_tag, provider_secret_key_version)
+      VALUES (${phoneNumberId}, ${orgId}, 'twilio', '+14155551000', 'Carrier line', 'requires_setup',
+              ${assistantId}, ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${sealed.keyVersion})
+    `;
+  });
+
+  afterAll(async () => {
+    if (previousBase === undefined) delete process.env.TELEPHONY_PUBLIC_BASE_URL;
+    else process.env.TELEPHONY_PUBLIC_BASE_URL = previousBase;
+    await sql?.end({ timeout: 2 });
+    await app?.close();
+  });
+
+  describe("a request that cannot prove it is Twilio writes nothing", () => {
+    const unauthenticated = async (
+      params: Record<string, string>,
+      signature: string,
+      headers: Record<string, string> = {},
+    ) => {
+      const [beforeAdmissions] = await admissionRows();
+      const [beforeCalls] = await callRows();
+      const response = await post(params, signature, headers);
+      const [afterAdmissions] = await admissionRows();
+      const [afterCalls] = await callRows();
+
+      expect(response.statusCode).toBe(403);
+      // The point of the whole ordering: no admission, no Call. A forged webhook that merely
+      // failed later would still have left a record of a call that never happened.
+      expect(afterAdmissions!.n).toBe(beforeAdmissions!.n);
+      expect(afterCalls!.n).toBe(beforeCalls!.n);
+      // And no call-control instruction, so nothing can be answered by accident.
+      expect(response.body).not.toContain("<Response>");
+      return response;
+    };
+
+    it("refuses a forged signature", async () => {
+      const params = { CallSid: `CA_forge${Date.now()}`, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      await unauthenticated(params, "not-a-real-signature");
+    });
+
+    it("refuses an absent signature", async () => {
+      const params = { CallSid: `CA_none${Date.now()}`, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      await unauthenticated(params, "");
+    });
+
+    it("refuses a signature computed against a different URL", async () => {
+      // The URL is part of what Twilio signs. Without this, a signature captured from any other
+      // Acalys endpoint would authorise creating a Call.
+      const params = { CallSid: `CA_url${Date.now()}`, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      await unauthenticated(params, sign(params, "https://carrier.acalys.test/carrier/twilio/status"));
+    });
+
+    it("cannot be redirected by forged forwarding headers", async () => {
+      // The signed URL comes from deployment configuration, never from the request. If these
+      // headers chose the verification target, an attacker could sign against a host they
+      // control and have us verify their message instead of Twilio's.
+      const params = { CallSid: `CA_fwd${Date.now()}`, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      await unauthenticated(params, sign(params, "https://attacker.example" + routePath()), {
+        host: "attacker.example",
+        "x-forwarded-host": "attacker.example",
+        "x-forwarded-proto": "https",
+      });
+    });
+
+    it("refuses a valid signature from the wrong Twilio account", async () => {
+      // A valid signature proves an ACCOUNT, not an entitlement to this registration. Any
+      // Twilio customer can sign a request; only the one that owns this number may drive it.
+      const params = {
+        CallSid: `CA_acct${Date.now()}`, To: "+14155551000", From: "+14155559999",
+        AccountSid: "AC00000000000000000000000000000099",
+      };
+      await unauthenticated(params, sign(params));
+    });
+
+    it("refuses an unknown registration exactly as it refuses a bad signature", async () => {
+      // Same status, same body. A different answer would tell an unauthenticated caller which
+      // numbers this deployment serves.
+      const params = { CallSid: `CA_unk${Date.now()}`, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      const response = await inject({
+        method: "POST", url: "/carrier/twilio/voice/pn_does_not_exist",
+        headers: { "x-twilio-signature": sign(params), "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams(params).toString(),
+      });
+      expect(response.statusCode).toBe(403);
+      expect(response.body).toBe("forbidden");
+    });
+  });
+
+  describe("validation covers every parameter Twilio sent", () => {
+    it("includes fields this deployment does not parse", async () => {
+      // Validating only `{CallSid, To, From}` would mean a request whose other parameters were
+      // altered still verified -- and would break outright the day Twilio adds a field.
+      const params = {
+        CallSid: `CA_extra${Date.now()}`, To: "+14155551000", From: "+14155559999",
+        AccountSid: ACCOUNT_SID, CallStatus: "ringing", Direction: "inbound",
+        SomeFutureTwilioField: "a-value-nobody-here-knows-about",
+      };
+      const valid = await post(params, sign(params));
+      expect(valid.statusCode).toBe(200);
+
+      // Alter only the unknown field. The signature no longer matches, and it must be refused.
+      const tampered = { ...params, CallSid: `CA_extra2${Date.now()}`, SomeFutureTwilioField: "changed" };
+      const signature = sign({ ...tampered, SomeFutureTwilioField: "a-value-nobody-here-knows-about" });
+      const response = await post(tampered, signature);
+      expect(response.statusCode).toBe(403);
+    });
+  });
+
+  describe("an authenticated call", () => {
+    it("commits answer_requested BEFORE producing the answering instruction", async () => {
+      const providerCallId = `CA_ok${Date.now()}`;
+      const params = { CallSid: providerCallId, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      const response = await post(params, sign(params));
+
+      expect(response.statusCode).toBe(200);
+      expect(response.headers["content-type"]).toContain("text/xml");
+
+      const [row] = await sql<Array<{ state: string; call_id: string | null; answer_requested_at: Date | null }>>`
+        SELECT state, call_id, answer_requested_at FROM inbound_call_admissions
+         WHERE provider = 'twilio' AND provider_call_id = ${providerCallId}
+      `;
+      // The commit happened before the body was produced, so by the time a response exists the
+      // durable record already says we were about to ask.
+      expect(row!.state).toBe("answer_requested");
+      expect(row!.answer_requested_at).not.toBeNull();
+      expect(row!.call_id).not.toBeNull();
+    });
+
+    it("never writes answered", async () => {
+      // This process cannot know whether its own response arrived. `answered` means the carrier
+      // proved it, and only a callback or reconciliation can.
+      const [answered] = await sql<Array<{ n: string }>>`
+        SELECT count(*)::text AS n FROM inbound_call_admissions WHERE state = 'answered'
+      `;
+      expect(answered!.n).toBe("0");
+    });
+
+    it("gives one Call to a retry of the same CallSid", async () => {
+      // Twilio's retry carries a different idempotency token but the SAME CallSid, which is the
+      // business identity. Two Calls for one caller is a double charge.
+      const providerCallId = `CA_retry${Date.now()}`;
+      const first = { CallSid: providerCallId, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      await post(first, sign(first));
+      const retry = { ...first, RetryCount: "1" };
+      const second = await post(retry, sign(retry), { "i-twilio-idempotency-token": "a-different-token" });
+
+      expect(second.statusCode).toBe(200);
+      const [count] = await sql<Array<{ n: string }>>`
+        SELECT count(*)::text AS n FROM inbound_call_admissions
+         WHERE provider = 'twilio' AND provider_call_id = ${providerCallId}
+      `;
+      expect(count!.n).toBe("1");
+    });
+  });
+
+  describe("a call that must not be answered", () => {
+    it("rejects a number with nothing configured to answer it, without answering", async () => {
+      const unrouted = `pn_unrouted${Date.now()}`;
+      const sealed = encryption.encrypt(
+        JSON.stringify({ accountSid: ACCOUNT_SID, authToken: AUTH_TOKEN }),
+        phoneNumberSecretAad(orgId, unrouted),
+      );
+      await sql`
+        INSERT INTO phone_numbers (id, org_id, provider, number, name, registration_status,
+                                   provider_secret_ciphertext, provider_secret_iv,
+                                   provider_secret_tag, provider_secret_key_version)
+        VALUES (${unrouted}, ${orgId}, 'twilio', '+14155551001', 'Unrouted', 'requires_setup',
+                ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${sealed.keyVersion})
+      `;
+      const path = `/carrier/twilio/voice/${unrouted}`;
+      const params = { CallSid: `CA_unrouted${Date.now()}`, To: "+14155551001", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      const signature = createHmac("sha1", AUTH_TOKEN)
+        .update(Buffer.from(twilioSignatureBase(`${BASE_URL}${path}`, params), "utf8")).digest("base64");
+
+      const response = await inject({
+        method: "POST", url: path,
+        headers: { "x-twilio-signature": signature, "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams(params).toString(),
+      });
+
+      expect(response.statusCode).toBe(200);
+      // Exactly one call-control element, and it is Reject. Anything before it would answer --
+      // and would connect and bill the very call being refused.
+      expect(response.body).toContain('<Reject reason="rejected"/>');
+      expect(response.body).not.toMatch(/<Say|<Play|<Pause|<Gather|<Dial/);
+      const elements = [...response.body.matchAll(/<([A-Za-z]+)[\s/>]/g)].map((match) => match[1]);
+      expect(elements.filter((name) => name !== "Response")).toEqual(["Reject"]);
+    });
+  });
+
+  describe("nothing secret reaches a response", () => {
+    it("returns no token, signature or ciphertext on any path", async () => {
+      const params = { CallSid: `CA_leak${Date.now()}`, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      const good = await post(params, sign(params));
+      const bad = await post({ ...params, CallSid: `CA_leak2${Date.now()}` }, "forged");
+
+      for (const body of [good.body, bad.body]) {
+        expect(body).not.toContain(AUTH_TOKEN);
+        expect(body).not.toContain(ACCOUNT_SID);
+        expect(body).not.toContain("authToken");
+        expect(body).not.toContain("ciphertext");
+      }
+    });
+  });
+
+  describe("the carrier settles whether it answered", () => {
+    const statusPath = () => `/carrier/twilio/status/${phoneNumberId}`;
+
+    const signFor = (path: string, params: Record<string, string>) =>
+      createHmac("sha1", AUTH_TOKEN)
+        .update(Buffer.from(twilioSignatureBase(`${BASE_URL}${path}`, params), "utf8"))
+        .digest("base64");
+
+    const postStatus = (params: Record<string, string>, signature?: string) => inject({
+      method: "POST", url: statusPath(),
+      headers: {
+        "x-twilio-signature": signature ?? signFor(statusPath(), params),
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      payload: new URLSearchParams(params).toString(),
+    });
+
+    /** A call taken all the way to `answer_requested` through the real voice webhook. */
+    const answerRequested = async (): Promise<string> => {
+      const providerCallId = `CA_cb${Math.random().toString(36).slice(2, 10)}`;
+      const params = { CallSid: providerCallId, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      const response = await post(params, sign(params));
+      expect(response.statusCode).toBe(200);
+      return providerCallId;
+    };
+
+    const stateOf = async (providerCallId: string) => {
+      const [row] = await sql<Array<{ state: string; failure_code: string | null; answered_at: Date | null }>>`
+        SELECT state, failure_code, answered_at FROM inbound_call_admissions
+         WHERE provider = 'twilio' AND provider_call_id = ${providerCallId}
+      `;
+      return row!;
+    };
+
+    it("refuses to settle a call on a forged callback", async () => {
+      // The sharpest reason this endpoint needs the same signature standard as the voice
+      // webhook: it is the only thing that can write `answered`. Unauthenticated, anyone could
+      // forge a connected call and walk straight past the state machine.
+      const providerCallId = await answerRequested();
+      const response = await postStatus(
+        { CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID },
+        "forged-signature",
+      );
+
+      expect(response.statusCode).toBe(403);
+      expect((await stateOf(providerCallId)).state).toBe("answer_requested");
+    });
+
+    it("settles to answered only on carrier evidence", async () => {
+      const providerCallId = await answerRequested();
+      expect((await stateOf(providerCallId)).state).toBe("answer_requested");
+
+      const response = await postStatus({
+        CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID, To: "+14155551000",
+      });
+      expect(response.statusCode).toBe(204);
+
+      const settled = await stateOf(providerCallId);
+      expect(settled.state).toBe("answered");
+      expect(settled.answered_at).not.toBeNull();
+    });
+
+    it("treats a completed call of zero seconds as never connected", async () => {
+      // Twilio reports `completed` for calls that were never picked up. Reading that as
+      // answered would record a connected call nobody was ever on -- a charge for silence on a
+      // per-minute product.
+      const providerCallId = await answerRequested();
+      await postStatus({
+        CallSid: providerCallId, CallStatus: "completed", CallDuration: "0",
+        AccountSid: ACCOUNT_SID, To: "+14155551000",
+      });
+
+      const settled = await stateOf(providerCallId);
+      expect(settled.state).toBe("answer_failed");
+      expect(settled.failure_code).toBe("carrier_completed_without_connecting");
+    });
+
+    it("settles to answer_failed when the carrier says it never connected", async () => {
+      for (const [status, code] of [
+        ["busy", "carrier_reported_busy"],
+        ["no-answer", "carrier_reported_no_answer"],
+        ["failed", "carrier_reported_failed"],
+      ] as const) {
+        const providerCallId = await answerRequested();
+        await postStatus({ CallSid: providerCallId, CallStatus: status, AccountSid: ACCOUNT_SID, To: "+14155551000" });
+        const settled = await stateOf(providerCallId);
+        expect(settled.state, status).toBe("answer_failed");
+        expect(settled.failure_code, status).toBe(code);
+      }
+    });
+
+    it("ignores a status that is not evidence either way", async () => {
+      // `ringing` says nothing about whether the call connected. Settling on it would decide
+      // the question on evidence that does not exist.
+      const providerCallId = await answerRequested();
+      const response = await postStatus({
+        CallSid: providerCallId, CallStatus: "ringing", AccountSid: ACCOUNT_SID, To: "+14155551000",
+      });
+      expect(response.statusCode).toBe(204);
+      expect((await stateOf(providerCallId)).state).toBe("answer_requested");
+    });
+
+    it("is unmoved by duplicate and out-of-order callbacks", async () => {
+      // Carriers deliver twice and out of order. A `completed` can arrive before the
+      // `in-progress` that preceded it. Reconciliation only ever moves forward, so both are
+      // no-ops rather than corrections that need a sequence number nobody can guarantee.
+      const providerCallId = await answerRequested();
+      await postStatus({ CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID, To: "+14155551000" });
+      const first = await stateOf(providerCallId);
+      expect(first.state).toBe("answered");
+
+      // The same callback again.
+      await postStatus({ CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID, To: "+14155551000" });
+      // And a LATER-arriving earlier status, plus a failure status that would contradict it.
+      await postStatus({ CallSid: providerCallId, CallStatus: "ringing", AccountSid: ACCOUNT_SID, To: "+14155551000" });
+      await postStatus({ CallSid: providerCallId, CallStatus: "no-answer", AccountSid: ACCOUNT_SID, To: "+14155551000" });
+
+      const after = await stateOf(providerCallId);
+      expect(after.state).toBe("answered");
+      // Not rewritten: the timestamp from the first settlement stands.
+      expect(after.answered_at).toEqual(first.answered_at);
+    });
+
+    it("never settles a call that was refused before it was ever answered", async () => {
+      // A callback naming an admission that never reached `answer_requested` must not resurrect
+      // it. `refused` is terminal, and the update is scoped so nothing else can be touched.
+      const unrouted = `pn_cbunrouted${Date.now()}`;
+      const sealed = encryption.encrypt(
+        JSON.stringify({ accountSid: ACCOUNT_SID, authToken: AUTH_TOKEN }),
+        phoneNumberSecretAad(orgId, unrouted),
+      );
+      await sql`
+        INSERT INTO phone_numbers (id, org_id, provider, number, name, registration_status,
+                                   provider_secret_ciphertext, provider_secret_iv,
+                                   provider_secret_tag, provider_secret_key_version)
+        VALUES (${unrouted}, ${orgId}, 'twilio', '+14155551002', 'Unrouted cb', 'requires_setup',
+                ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${sealed.keyVersion})
+      `;
+      const voicePath = `/carrier/twilio/voice/${unrouted}`;
+      const providerCallId = `CA_cbref${Date.now()}`;
+      const voiceParams = { CallSid: providerCallId, To: "+14155551002", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      await inject({
+        method: "POST", url: voicePath,
+        headers: { "x-twilio-signature": signFor(voicePath, voiceParams), "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams(voiceParams).toString(),
+      });
+      expect((await stateOf(providerCallId)).state).toBe("refused");
+
+      await postStatus({ CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID, To: "+14155551000" });
+      expect((await stateOf(providerCallId)).state).toBe("refused");
+    });
+
+    it("settles a call the carrier never came back about", async () => {
+      // The crash case. If the process died between committing `answer_requested` and the
+      // response leaving, the carrier may never have been asked -- and no callback is coming.
+      // Left alone the row is indistinguishable from a call still connecting.
+      const providerCallId = await answerRequested();
+      await sql`
+        UPDATE inbound_call_admissions
+           SET answer_requested_at = now() - interval '10 minutes'
+         WHERE provider = 'twilio' AND provider_call_id = ${providerCallId}
+      `;
+
+      const swept = await app.get(InboundCallbackService)
+        .expireUnsettled(new Date(Date.now() - 60_000));
+      expect(swept).toBeGreaterThan(0);
+
+      const settled = await stateOf(providerCallId);
+      // Settled as NOT answered. Assuming a call connected because we asked for it would record
+      // connected calls that never happened -- and charge for them.
+      expect(settled.state).toBe("answer_failed");
+      expect(settled.failure_code).toBe("answer_never_confirmed");
+    });
+
+    it("leaves a recent answer_requested alone", async () => {
+      // The sweep must not settle a call that is simply still connecting. A caller who picks up
+      // three seconds in would otherwise find the call already recorded as failed.
+      const providerCallId = await answerRequested();
+      const swept = await app.get(InboundCallbackService)
+        .expireUnsettled(new Date(Date.now() - 60_000));
+      expect(swept).toBe(0);
+      expect((await stateOf(providerCallId)).state).toBe("answer_requested");
+    });
+  });
+
+  describe("a deployment that cannot carry a call does not answer one", () => {
+    const disabled = new UnavailableInboundTelephonyTransport();
+
+    it("returns 503 for a perfectly valid call, and writes nothing", async () => {
+      // The hazard this boundary removes: a real Twilio number pointed at this endpoint while
+      // no media path exists would have answered, connected a caller to silence, and billed
+      // them for it. Documentation calling the answer a placeholder is not a control.
+      const providerCallId = `CA_off${Date.now()}`;
+      const params = { CallSid: providerCallId, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+
+      const [beforeAdmissions] = await admissionRows();
+      const [beforeCalls] = await callRows();
+      const response = await withTransport(disabled, () => post(params, sign(params)));
+      const [afterAdmissions] = await admissionRows();
+      const [afterCalls] = await callRows();
+
+      expect(response.statusCode).toBe(503);
+      // No admission, no Call. There is no valid admission decision to take when Acalys cannot
+      // serve the call, so none is recorded.
+      expect(afterAdmissions!.n).toBe(beforeAdmissions!.n);
+      expect(afterCalls!.n).toBe(beforeCalls!.n);
+
+      const [row] = await sql<Array<{ state: string }>>`
+        SELECT state FROM inbound_call_admissions
+         WHERE provider = 'twilio' AND provider_call_id = ${providerCallId}
+      `;
+      expect(row).toBeUndefined();
+    });
+
+    it("returns no call-control instruction at all", async () => {
+      // Not a refusal either. `<Reject>` would tell the caller's carrier this number declined
+      // them, when the truth is that Acalys is unavailable -- a different fact with a different
+      // remedy, and one that must not be recorded against the customer's configuration.
+      const params = { CallSid: `CA_off2${Date.now()}`, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      const response = await withTransport(disabled, () => post(params, sign(params)));
+
+      expect(response.body).not.toContain("<Response>");
+      expect(response.body).not.toContain("<Reject");
+      expect(response.body).not.toMatch(/<Dial|<Say|<Play|<Pause/);
+    });
+
+    it("never writes answer_requested", async () => {
+      const providerCallId = `CA_off3${Date.now()}`;
+      const params = { CallSid: providerCallId, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      await withTransport(disabled, () => post(params, sign(params)));
+
+      const [any] = await sql<Array<{ n: string }>>`
+        SELECT count(*)::text AS n FROM inbound_call_admissions
+         WHERE state = 'answer_requested' AND provider_call_id = ${providerCallId}
+      `;
+      expect(any!.n).toBe("0");
+    });
+
+    it("still fails an unauthenticated request at the security boundary first", async () => {
+      // Readiness is checked AFTER the signature. Otherwise this endpoint would answer 503 to
+      // anyone, turning it into a probe for what a deployment can do.
+      const params = { CallSid: `CA_off4${Date.now()}`, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      const response = await withTransport(disabled, () => post(params, "forged-signature"));
+      expect(response.statusCode).toBe(403);
+    });
+
+    it("cannot be made to produce an answering document", async () => {
+      // The type permits asking; the implementation refuses. That is what makes the readiness
+      // check load-bearing rather than a convention a later caller can skip.
+      expect(disabled.isReady()).toBe(false);
+      expect(() => disabled.buildAnswer()).toThrow(/cannot be answered/i);
+    });
+  });
+});

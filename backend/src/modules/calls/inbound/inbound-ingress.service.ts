@@ -1,0 +1,274 @@
+import { Injectable } from "@nestjs/common";
+import { and, eq, sql } from "drizzle-orm";
+import { Database } from "../../../common/db/database.js";
+import { inboundCallAdmissions } from "../../../common/db/schema.js";
+import { newId } from "../../../common/security/ids.js";
+import { AssistantRuntimeResolver } from "../../assistants/assistant-runtime-resolver.service.js";
+import { CallService } from "../call.service.js";
+import { callRuntimeResolutions, callStateTransitions } from "../../../common/db/schema.js";
+import {
+  InboundAdmissionService, type InboundRefusalCode,
+} from "../inbound-admission.service.js";
+import { dispositionForRefusal, type CarrierDisposition } from "./inbound-disposition.js";
+
+/**
+ * Turning a carrier webhook into exactly one Acalys Call, or exactly one refusal.
+ *
+ * ## The claim comes first
+ *
+ * The first durable action is an insert keyed on `(provider, provider_call_id)`. That insert IS
+ * the idempotency claim: two retries racing two processes both attempt it, the unique index
+ * picks one, and the loser reads the winner's row instead of admitting again.
+ *
+ * ## A retry replays the DECISION, it does not re-take it
+ *
+ * This is the property that matters most here. A carrier retries seconds or minutes later, and
+ * configuration can change in between -- a number rerouted, an Assistant published, a limit
+ * raised. Re-running admission on a retry would let one ringing phone be refused and then
+ * admitted, or admitted against a NEWER Assistant version than the Call that already exists.
+ *
+ * So a retry reads what was committed and replays it. A call refused stays refused even if an
+ * operator has since fixed the configuration; a call admitted continues the SAME Call, against
+ * the version frozen the first time. The fix reaches the next caller, not this one.
+ */
+
+export type InboundIngressOutcome =
+  | {
+      /** Admitted. The carrier should be told to answer, and this Call is the one to run. */
+      readonly kind: "answer";
+      readonly admissionId: string;
+      readonly callId: string;
+      readonly orgId: string;
+      /** True when this outcome replays a decision an earlier delivery committed. */
+      readonly replayed: boolean;
+    }
+  | {
+      readonly kind: "refuse";
+      readonly disposition: CarrierDisposition;
+      /** Durable, for operators. NEVER rendered to the caller. */
+      readonly code: InboundRefusalCode | "admission_unavailable";
+      readonly replayed: boolean;
+    };
+
+@Injectable()
+export class InboundIngressService {
+  constructor(
+    private readonly database: Database,
+    private readonly admission: InboundAdmissionService,
+    private readonly calls: CallService,
+    private readonly assistantRuntime: AssistantRuntimeResolver,
+  ) {}
+
+  async handle(input: {
+    provider: string;
+    providerCallId: string;
+    dialled: string;
+    /**
+     * The caller, in E.164 where the carrier supplied one.
+     *
+     * Required rather than optional because the database requires it: an `inboundPhoneCall`
+     * with no customer is refused by `calls_type_shape_chk`. A call nobody can attribute to a
+     * caller is not a record of an inbound call.
+     */
+    caller: string;
+  }): Promise<InboundIngressOutcome> {
+    const claimed = await this.claim(input.provider, input.providerCallId);
+    if (claimed.kind === "replay") return this.replay(claimed.row);
+
+    const startedAt = process.hrtime.bigint();
+    const decision = await this.admission.decide(input.dialled);
+    const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
+
+    if (decision.outcome === "refuse") {
+      await this.database.db.update(inboundCallAdmissions).set({
+        state: "refused",
+        refusalCode: decision.code,
+        refusalMessage: decision.message,
+        ...(decision.orgId ? { orgId: decision.orgId } : {}),
+        ...(decision.phoneNumberId ? { phoneNumberId: decision.phoneNumberId } : {}),
+        admissionDurationMs: Math.round(durationMs),
+        updatedAt: sql`clock_timestamp()`,
+      }).where(eq(inboundCallAdmissions.id, claimed.id));
+
+      return {
+        kind: "refuse",
+        disposition: dispositionForRefusal(decision.code),
+        code: decision.code,
+        replayed: false,
+      };
+    }
+
+    // The Call and the admission commit TOGETHER. A Call without its admission would be a call
+    // nothing can explain; an admission naming a Call that was never written would send the
+    // carrier an answer for something that does not exist.
+    const callId = newId("call");
+    await this.database.db.transaction(async (tx) => {
+      /**
+       * The runtime truth is frozen in the SAME transaction as the Call and the admission.
+       *
+       * Not an optimisation -- `enforce_call_runtime_commit_consistency` refuses an executable
+       * Call that has no resolution, so the three genuinely cannot be written apart. That is
+       * the invariant doing exactly what it should: a Call the runtime cannot resolve is a
+       * caller connected to nothing.
+       *
+       * Resolved through the SAME services the create and dispatcher paths use, so inbound
+       * cannot drift into a third account-selection policy.
+       */
+      const runtime = await this.assistantRuntime.resolveTx(tx, decision.orgId, decision.assistantId, {
+        source: "inbound",
+      });
+      const providerAccounts = await this.calls.resolveProviderAccountsTx(tx, decision.orgId, runtime);
+
+      await tx.execute(sql`
+        INSERT INTO calls (
+          id, org_id, type, status, assistant_id, created_by_actor_type, customer,
+          phone_number_id, resolved_assistant_version_id, resolved_assistant_version_label
+        )
+        VALUES (
+          ${callId}, ${decision.orgId}, 'inboundPhoneCall', 'queued', ${decision.assistantId},
+          'system', ${JSON.stringify({ number: input.caller })}::jsonb,
+          ${decision.phoneNumberId}, ${runtime.assistantVersionId}, ${runtime.assistantVersion}
+        )
+      `);
+      /**
+       * The Call's status must match its append-only history, enforced by trigger. A status
+       * written with no transition behind it is a Call whose current state nothing can
+       * explain -- which is the whole reason the history exists.
+       *
+       * Deliberately NO dispatch job: an inbound call is not dispatched. It has already
+       * arrived, which is why the dispatcher excludes `inboundPhoneCall` from every queue it
+       * reads.
+       */
+      await tx.insert(callStateTransitions).values({
+        id: newId("callTransition"),
+        orgId: decision.orgId,
+        callId,
+        sequence: 1,
+        fromStatus: null,
+        toStatus: "queued",
+        reason: "call.inbound.admitted",
+        actorType: "system",
+        actorId: null,
+        metadata: {},
+        createdAt: new Date(),
+      });
+      await tx.insert(callRuntimeResolutions).values(
+        this.calls.runtimeResolutionValues(callId, runtime, new Date(), undefined, providerAccounts),
+      );
+      await tx.update(inboundCallAdmissions).set({
+        state: "admitted",
+        orgId: decision.orgId,
+        phoneNumberId: decision.phoneNumberId,
+        callId,
+        admittedAt: sql`clock_timestamp()`,
+        admissionDurationMs: Math.round(durationMs),
+        updatedAt: sql`clock_timestamp()`,
+      }).where(eq(inboundCallAdmissions.id, claimed.id));
+    });
+
+    return { kind: "answer", admissionId: claimed.id, callId, orgId: decision.orgId, replayed: false };
+  }
+
+  /**
+   * Record that the answer is ABOUT to be requested, before the instruction is produced.
+   *
+   * The transition is `admitted -> answer_requested`, and only from `admitted`: a retry that
+   * arrives while the row is already past that point must not rewind it, and the database
+   * refuses the move anyway. The update is scoped to the expected state rather than checked
+   * first, so two concurrent deliveries cannot both believe they were the one that advanced it.
+   */
+  async markAnswerRequested(admissionId: string): Promise<void> {
+    await this.database.db.update(inboundCallAdmissions).set({
+      state: "answer_requested",
+      answerRequestedAt: sql`clock_timestamp()`,
+      updatedAt: sql`clock_timestamp()`,
+    }).where(and(
+      eq(inboundCallAdmissions.id, admissionId),
+      eq(inboundCallAdmissions.state, "admitted"),
+    ));
+  }
+
+  /**
+   * Claim this ringing phone, or discover somebody already has.
+   *
+   * `ON CONFLICT DO NOTHING` rather than a read-then-insert: two deliveries can reach two
+   * processes in the same instant and both would pass a check.
+   */
+  private async claim(provider: string, providerCallId: string): Promise<
+    | { kind: "claimed"; id: string }
+    | { kind: "replay"; row: typeof inboundCallAdmissions.$inferSelect }
+  > {
+    const id = newId("inboundAdmission");
+    const inserted = await this.database.db.execute(sql`
+      INSERT INTO inbound_call_admissions (id, provider, provider_call_id, state)
+      VALUES (${id}, ${provider}, ${providerCallId}, 'admitting')
+      ON CONFLICT (provider, provider_call_id) DO NOTHING
+      RETURNING id
+    `);
+    if ((inserted as unknown as unknown[]).length > 0) return { kind: "claimed", id };
+
+    const [existing] = await this.database.db.select().from(inboundCallAdmissions).where(and(
+      eq(inboundCallAdmissions.provider, provider),
+      eq(inboundCallAdmissions.providerCallId, providerCallId),
+    )).limit(1);
+    if (!existing) {
+      // The row was claimed and then removed between the two statements. Nothing sane does
+      // that, so this is treated as an inability to decide rather than as a fresh call.
+      throw new Error("Inbound admission claim vanished between insert and read.");
+    }
+    return { kind: "replay", row: existing };
+  }
+
+  /**
+   * Replay a decision already committed, without re-running admission.
+   *
+   * Every branch reads what the earlier delivery wrote. None re-resolves configuration, which
+   * is the whole point: an operator fixing a number between two webhook deliveries must not
+   * turn one refused call into an admitted one, and a publish between them must not move an
+   * admitted call onto a newer Assistant version than the Call it already has.
+   */
+  private replay(row: typeof inboundCallAdmissions.$inferSelect): InboundIngressOutcome {
+    switch (row.state) {
+      case "refused":
+        return {
+          kind: "refuse",
+          disposition: dispositionForRefusal(row.refusalCode as InboundRefusalCode),
+          code: row.refusalCode as InboundRefusalCode,
+          replayed: true,
+        };
+
+      case "admitting":
+        // Another delivery holds the claim and has not committed yet. We do not know the
+        // answer, and guessing either way is worse than saying so: refusing would decline a
+        // call that is about to be admitted, answering would connect one that may be refused.
+        return {
+          kind: "refuse",
+          disposition: "temporary_failure",
+          code: "admission_unavailable",
+          replayed: true,
+        };
+
+      case "caller_abandoned":
+      case "answer_failed":
+      case "provisioning_failed":
+        // Terminal after admission. The call is over; a retry must not resurrect it.
+        return {
+          kind: "refuse",
+          disposition: "temporary_failure",
+          code: "admission_unavailable",
+          replayed: true,
+        };
+
+      default:
+        // admitted, answer_requested, answered, provisioning, active -- all continue the SAME
+        // Call. The answer is replayed; admission is not re-taken.
+        return {
+          kind: "answer",
+          admissionId: row.id,
+          callId: row.callId!,
+          orgId: row.orgId!,
+          replayed: true,
+        };
+    }
+  }
+}

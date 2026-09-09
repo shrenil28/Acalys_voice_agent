@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import type { RuntimeServerConfigStored } from "../../modules/assistants/runtime-server.schemas.js";
+import { DEFAULT_PHONE_NUMBER_SERVER, type PhoneNumberServerStored } from "../../modules/phone-numbers/phone-number-server.schemas.js";
 import {
   bigint,
   boolean,
@@ -967,6 +968,30 @@ export const phoneNumbers = pgTable(
     name: text("name").notNull().default(""),
     revision: integer("revision").notNull().default(1),
     smsEnabled: boolean("sms_enabled").notNull().default(false),
+    /**
+     * What answers this number. At most one is set; both null means the number is unrouted,
+     * and an inbound call is refused rather than answered by a default.
+     *
+     * No third "kind" column: two nullable ids plus the mutual-exclusion CHECK already make
+     * every state say exactly one thing, and a redundant discriminator would be one more
+     * value that can disagree with the ids it describes.
+     */
+    inboundAssistantId: text("inbound_assistant_id"),
+    inboundSquadId: text("inbound_squad_id"),
+    /** Dialable E.164 used when the routed target cannot take the call; empty means none. */
+    fallbackDestination: text("fallback_destination").notNull().default(""),
+    /**
+     * Where Acalys reports on a call to THIS number, and the header names those requests
+     * carry. Header VALUES live encrypted in `phoneNumberServerHeaders`; only the names are
+     * here, so a read can describe the configuration without decrypting anything.
+     */
+    server: jsonb("server").$type<PhoneNumberServerStored>().notNull().default(DEFAULT_PHONE_NUMBER_SERVER),
+    /**
+     * A real column rather than a key inside `server`, so a composite foreign key can prove
+     * same-organization ownership and ON DELETE RESTRICT can refuse to delete a credential a
+     * number still authenticates with.
+     */
+    serverCredentialId: text("server_credential_id"),
     registrationStatus: text("registration_status").notNull().default("legacy"),
     providerSecretCiphertext: text("provider_secret_ciphertext"),
     providerSecretIv: text("provider_secret_iv"),
@@ -976,7 +1001,64 @@ export const phoneNumbers = pgTable(
     ...timestamps,
   },
   (table) => [
+    // Tenancy is structural: a composite key cannot be pointed at another organization's
+    // Assistant, Squad or credential, and RESTRICT refuses a hard delete rather than
+    // silently unrouting a number that is still ringing.
+    foreignKey({
+      columns: [table.orgId, table.inboundAssistantId],
+      foreignColumns: [assistants.orgId, assistants.id],
+      name: "phone_numbers_inbound_assistant_org_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    foreignKey({
+      columns: [table.orgId, table.inboundSquadId],
+      foreignColumns: [squads.orgId, squads.id],
+      name: "phone_numbers_inbound_squad_org_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    foreignKey({
+      columns: [table.orgId, table.serverCredentialId],
+      foreignColumns: [organizationCredentials.orgId, organizationCredentials.id],
+      name: "phone_numbers_server_credential_fk",
+    }).onDelete("restrict"),
+    check(
+      "phone_numbers_single_inbound_target_chk",
+      sql`NOT (${table.inboundAssistantId} IS NOT NULL AND ${table.inboundSquadId} IS NOT NULL)`,
+    ),
+    check(
+      "phone_numbers_fallback_destination_chk",
+      sql`${table.fallbackDestination} = '' OR ${table.fallbackDestination} ~ '^\+[1-9][0-9]{6,14}$'`,
+    ),
     index("phone_numbers_org_created_idx").on(table.orgId, table.createdAt),
+    index("phone_numbers_inbound_assistant_idx").on(table.orgId, table.inboundAssistantId)
+      .where(sql`${table.inboundAssistantId} IS NOT NULL`),
+    index("phone_numbers_inbound_squad_idx").on(table.orgId, table.inboundSquadId)
+      .where(sql`${table.inboundSquadId} IS NOT NULL`),
+  ],
+);
+
+/**
+ * Encrypted Server URL header VALUES for a phone number.
+ *
+ * Header values routinely carry API keys, so they are held here rather than in the
+ * configuration document -- the shape `toolHttpHeaders` and `assistantRuntimeServerHeaders`
+ * already use -- which keeps them out of anything diffable or loggable.
+ */
+export const phoneNumberServerHeaders = pgTable(
+  "phone_number_server_headers",
+  {
+    phoneNumberId: text("phone_number_id").notNull().references(() => phoneNumbers.id, { onDelete: "cascade" }),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    valueCiphertext: text("value_ciphertext").notNull(),
+    valueIv: text("value_iv").notNull(),
+    valueTag: text("value_tag").notNull(),
+    keyVersion: integer("key_version").notNull().default(1),
+    position: integer("position").notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.phoneNumberId, table.name] }),
+    uniqueIndex("phone_number_server_headers_position_uidx").on(table.phoneNumberId, table.position),
+    index("phone_number_server_headers_org_idx").on(table.orgId, table.phoneNumberId, table.position),
   ],
 );
 
@@ -2018,5 +2100,40 @@ export const providerUsageEvents = pgTable(
       .on(table.orgId, table.providerKey, table.resourceKind, table.resourceId, table.unit),
     index("provider_usage_events_org_window_idx")
       .on(table.orgId, table.providerKey, table.occurredAt),
+  ],
+);
+
+/**
+ * The decision to answer an inbound carrier call, committed BEFORE the carrier is told to
+ * answer. Unique per (provider, provider_call_id), which is what makes a carrier retry map to
+ * one Call. See migration 0072.
+ */
+export const inboundCallAdmissions = pgTable(
+  "inbound_call_admissions",
+  {
+    id: text("id").primaryKey(),
+    provider: text("provider").notNull(),
+    providerCallId: text("provider_call_id").notNull(),
+    orgId: text("org_id").references(() => organizations.id, { onDelete: "cascade" }),
+    phoneNumberId: text("phone_number_id"),
+    callId: text("call_id"),
+    state: text("state").$type<
+      | "admitting" | "refused" | "admitted" | "answer_requested" | "answered"
+      | "provisioning" | "active" | "caller_abandoned" | "answer_failed" | "provisioning_failed"
+    >().notNull(),
+    refusalCode: text("refusal_code"),
+    refusalMessage: text("refusal_message"),
+    failureCode: text("failure_code"),
+    failureMessage: text("failure_message"),
+    admissionDurationMs: integer("admission_duration_ms"),
+    receivedAt: timestamp("received_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    admittedAt: timestamp("admitted_at", { withTimezone: true, mode: "date" }),
+    answerRequestedAt: timestamp("answer_requested_at", { withTimezone: true, mode: "date" }),
+    answeredAt: timestamp("answered_at", { withTimezone: true, mode: "date" }),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("inbound_call_admissions_carrier_identity_idx")
+      .on(table.provider, table.providerCallId),
   ],
 );

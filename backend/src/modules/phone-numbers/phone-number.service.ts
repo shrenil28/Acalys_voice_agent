@@ -2,7 +2,7 @@ import { Injectable } from "@nestjs/common";
 import { and, desc, eq, isNull, lt, sql, type SQL } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { Database } from "../../common/db/database.js";
-import { auditEvents, idempotencyKeys, phoneNumbers } from "../../common/db/schema.js";
+import { assistants, auditEvents, idempotencyKeys, organizationCredentials, phoneNumberServerHeaders, phoneNumbers, squads } from "../../common/db/schema.js";
 import { isPostgresConstraint } from "../../common/db/postgres-error.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
@@ -10,17 +10,46 @@ import type { Principal } from "../../common/http/request-context.js";
 import { newId } from "../../common/security/ids.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
 import { phoneNumberSecret, type ImportPhoneNumber, type PhoneNumberList, type UpdatePhoneNumber } from "./phone-number.schemas.js";
-import { phoneNumberSecretAad } from "./phone-number-secret.js";
+import { phoneNumberSecretAad, phoneNumberServerHeaderAad } from "./phone-number-secret.js";
+import { hasCapability } from "../credentials/credential-policy.js";
+import {
+  DEFAULT_PHONE_NUMBER_SERVER,
+  mergePhoneNumberServerPatch,
+  phoneNumberServerToInput,
+  presentPhoneNumberServer,
+  PhoneNumberServerSchema,
+  readStoredPhoneNumberServer,
+  toStoredPhoneNumberServer,
+} from "./phone-number-server.schemas.js";
+import type { InboundTarget } from "./phone-number.schemas.js";
 
 type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
 type Row = typeof phoneNumbers.$inferSelect;
 type Context = { principal: Principal; requestId?: string };
 type PhoneEvent = "phone_number.registered" | "phone_number.updated" | "phone_number.deleted";
 
+/**
+ * The route in the shape the API accepts it, not two nullable columns a caller must reassemble.
+ *
+ * Derived from which id is set rather than from a stored discriminator. The mutual-exclusion
+ * CHECK guarantees at most one is ever non-null, so this mapping is total and cannot disagree
+ * with the row; a separate "kind" column would be a second value saying the same thing, and
+ * the two could drift.
+ */
+function presentInboundTarget(row: Row) {
+  if (row.inboundAssistantId !== null) return { kind: "assistant" as const, assistantId: row.inboundAssistantId };
+  if (row.inboundSquadId !== null) return { kind: "squad" as const, squadId: row.inboundSquadId };
+  return { kind: "none" as const };
+}
+
 export function presentPhoneNumber(row: Row) {
   return {
     id: row.id, provider: row.provider, number: row.number ?? row.sipUri ?? "", label: row.name,
     smsEnabled: row.smsEnabled, revision: row.revision, status: row.registrationStatus,
+    inboundTarget: presentInboundTarget(row),
+    fallbackDestination: row.fallbackDestination,
+    // Header values are never echoed; the view carries names and order only.
+    server: presentPhoneNumberServer(readStoredPhoneNumberServer(row.server), row.serverCredentialId),
     hasProviderCredentials: row.providerSecretCiphertext !== null,
     createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString(),
   };
@@ -112,12 +141,173 @@ export class PhoneNumberService {
       if (input.smsEnabled !== undefined && row.provider !== "twilio") {
         throw Errors.validation({ smsEnabled: "SMS configuration is supported only for Twilio registrations." });
       }
-      const [next] = await tx.update(phoneNumbers).set({ name: input.label ?? row.name,
-        smsEnabled: input.smsEnabled ?? row.smsEnabled, revision: row.revision + 1, updatedAt: sql`clock_timestamp()`,
+
+      const routing = input.inboundTarget
+        ? await this.resolveInboundTarget(tx, orgId, input.inboundTarget)
+        : { inboundAssistantId: row.inboundAssistantId, inboundSquadId: row.inboundSquadId };
+
+      const server = input.server ? await this.applyServerPatch(tx, orgId, id, row, input.server) : null;
+
+      const [next] = await tx.update(phoneNumbers).set({
+        name: input.label ?? row.name,
+        smsEnabled: input.smsEnabled ?? row.smsEnabled,
+        inboundAssistantId: routing.inboundAssistantId,
+        inboundSquadId: routing.inboundSquadId,
+        fallbackDestination: input.fallbackDestination ?? row.fallbackDestination,
+        ...(server ? { server: server.stored, serverCredentialId: server.credentialId } : {}),
+        revision: row.revision + 1,
+        updatedAt: sql`clock_timestamp()`,
       }).where(and(eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, id))).returning();
       await this.event(tx, context, orgId, id, "phone_number.updated");
       return presentPhoneNumber(next!);
     });
+  }
+
+  /**
+   * Confirm the Assistant or Squad a number is being pointed at can actually answer it.
+   *
+   * The composite foreign keys already make a cross-organization route unwritable, but a
+   * foreign key cannot express "not soft-deleted", and a raw violation would surface as a 500
+   * rather than a usable validation error. The row is locked FOR SHARE so a concurrent delete
+   * cannot land between this check and the write that depends on it.
+   *
+   * Not-found is returned for another organization's target as well as for one that does not
+   * exist, so the response cannot be used to probe which ids are real in someone else's tenant.
+   */
+  private async resolveInboundTarget(tx: Transaction, orgId: string, target: InboundTarget) {
+    if (target.kind === "assistant") {
+      const [assistant] = await tx.select({ id: assistants.id }).from(assistants)
+        .where(and(
+          eq(assistants.id, target.assistantId),
+          eq(assistants.orgId, orgId),
+          isNull(assistants.deletedAt),
+        ))
+        .limit(1).for("share");
+      if (!assistant) throw Errors.notFound("assistant");
+      return { inboundAssistantId: target.assistantId, inboundSquadId: null };
+    }
+    if (target.kind === "squad") {
+      const [squad] = await tx.select({ id: squads.id }).from(squads)
+        .where(and(
+          eq(squads.id, target.squadId),
+          eq(squads.orgId, orgId),
+          isNull(squads.deletedAt),
+        ))
+        .limit(1).for("share");
+      if (!squad) throw Errors.notFound("squad");
+      return { inboundAssistantId: null, inboundSquadId: target.squadId };
+    }
+    return { inboundAssistantId: null, inboundSquadId: null };
+  }
+
+  /**
+   * Merge, validate and persist a Server URL patch, including its encrypted header values.
+   *
+   * The merge happens against STORED configuration and the result is validated whole, because
+   * the cross-field rules cannot be judged on a fragment: whether an `Authorization` header
+   * conflicts depends on whether a credential ends up attached, which the patch alone does not
+   * know.
+   */
+  private async applyServerPatch(
+    tx: Transaction,
+    orgId: string,
+    id: string,
+    row: Row,
+    patch: NonNullable<UpdatePhoneNumber["server"]>,
+  ) {
+    const current = phoneNumberServerToInput(readStoredPhoneNumberServer(row.server), row.serverCredentialId);
+    const config = PhoneNumberServerSchema.parse(mergePhoneNumberServerPatch(current, patch));
+    await this.assertServerCredentialUsable(tx, orgId, config.credentialId);
+
+    const values = await this.resolveHeaderValues(tx, orgId, id, config.headers);
+
+    // Rewritten rather than diffed: a header set is small, and delete-then-insert is the only
+    // ordering that cannot collide with the (phone_number_id, position) unique index when
+    // headers are reordered within one statement.
+    await tx.delete(phoneNumberServerHeaders)
+      .where(and(eq(phoneNumberServerHeaders.orgId, orgId), eq(phoneNumberServerHeaders.phoneNumberId, id)));
+    if (values.length) {
+      await tx.insert(phoneNumberServerHeaders).values(values.map((header, position) => {
+        const encrypted = this.encryption.encrypt(header.value, phoneNumberServerHeaderAad(orgId, id));
+        return {
+          phoneNumberId: id, orgId, name: header.name, position,
+          valueCiphertext: encrypted.ciphertext, valueIv: encrypted.iv,
+          valueTag: encrypted.tag, keyVersion: encrypted.keyVersion,
+        };
+      }));
+    }
+
+    return { stored: toStoredPhoneNumberServer(config), credentialId: config.credentialId };
+  }
+
+  /**
+   * Work out the header values to store, given what the caller submitted.
+   *
+   * Values are write-only: a read returns "" because the stored value is encrypted and never
+   * echoed. A caller editing an unrelated setting therefore round-trips blank values, and
+   * treating those as "clear this header" would silently destroy working credentials on an
+   * unrelated save. An empty submitted value means KEEP what is stored; removing a header is
+   * expressed by dropping its name from the list, which is visible in the dashboard.
+   */
+  private async resolveHeaderValues(
+    tx: Transaction,
+    orgId: string,
+    id: string,
+    submitted: { name: string; value: string }[],
+  ): Promise<{ name: string; value: string }[]> {
+    const blanks = submitted.some((header) => header.value === "");
+    const stored = blanks ? await this.readHeaderValues(tx, orgId, id) : new Map<string, string>();
+    return submitted.map((header) => ({
+      name: header.name,
+      value: header.value !== "" ? header.value : (stored.get(header.name) ?? ""),
+    }));
+  }
+
+  private async readHeaderValues(tx: Transaction, orgId: string, id: string): Promise<Map<string, string>> {
+    const rows = await tx.select().from(phoneNumberServerHeaders)
+      .where(and(eq(phoneNumberServerHeaders.orgId, orgId), eq(phoneNumberServerHeaders.phoneNumberId, id)));
+    const values = new Map<string, string>();
+    for (const header of rows) {
+      values.set(header.name, this.encryption.decrypt({
+        ciphertext: header.valueCiphertext, iv: header.valueIv, tag: header.valueTag, keyVersion: header.keyVersion,
+      }, phoneNumberServerHeaderAad(orgId, id)));
+    }
+    return values;
+  }
+
+  /**
+   * Confirm a Server URL credential may actually be used by this organization.
+   *
+   * Same reasoning as the Assistant's Runtime Server: the composite foreign key makes a
+   * cross-organization reference unwritable, but it cannot express "not soft-deleted", and a
+   * third-party provider key cannot authenticate an arbitrary outbound request to the
+   * customer's own server -- attaching one would produce a configuration that silently fails
+   * to authenticate at delivery time.
+   */
+  private async assertServerCredentialUsable(tx: Transaction, orgId: string, credentialId: string | null) {
+    if (credentialId === null) return;
+    const [credential] = await tx.select({
+      id: organizationCredentials.id,
+      family: organizationCredentials.family,
+      providerKey: organizationCredentials.providerKey,
+      kind: organizationCredentials.kind,
+    }).from(organizationCredentials)
+      .where(and(
+        eq(organizationCredentials.id, credentialId),
+        eq(organizationCredentials.orgId, orgId),
+        isNull(organizationCredentials.deletedAt),
+      ))
+      .limit(1).for("share");
+    if (!credential) throw Errors.notFound("credential");
+
+    if (!hasCapability(
+      { family: credential.family, providerKey: credential.providerKey, kind: credential.kind },
+      "runtime_server_auth",
+    )) {
+      throw Errors.validation({
+        "server.credentialId": "This credential cannot authenticate Server URL requests.",
+      });
+    }
   }
 
   async remove(orgId: string, id: string, revision: number, context: Context) {
@@ -126,9 +316,19 @@ export class PhoneNumberService {
       if (row.registrationStatus !== "requires_setup") {
         throw Errors.conflict("PHONE_NUMBER_RELEASE_REQUIRED", "This existing endpoint must be released through its provider before removal.");
       }
+      // Header values are secret material of the same kind as the carrier credentials, so
+      // removal erases them too. A soft delete leaves the row in place, and ON DELETE CASCADE
+      // never fires for it -- header ciphertext would otherwise outlive the registration that
+      // gave it meaning, with nothing left able to read or rotate it.
+      await tx.delete(phoneNumberServerHeaders)
+        .where(and(eq(phoneNumberServerHeaders.orgId, orgId), eq(phoneNumberServerHeaders.phoneNumberId, id)));
       await tx.update(phoneNumbers).set({ deletedAt: sql`clock_timestamp()`, updatedAt: sql`clock_timestamp()`,
         revision: row.revision + 1, providerSecretCiphertext: null, providerSecretIv: null,
         providerSecretTag: null, providerSecretKeyVersion: null,
+        // The configuration is released with the registration: a detached credential can then
+        // be deleted, and a removed number stops holding a route to a live Assistant.
+        server: DEFAULT_PHONE_NUMBER_SERVER, serverCredentialId: null,
+        inboundAssistantId: null, inboundSquadId: null, fallbackDestination: "",
       }).where(and(eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, id)));
       await this.event(tx, context, orgId, id, "phone_number.deleted");
     });

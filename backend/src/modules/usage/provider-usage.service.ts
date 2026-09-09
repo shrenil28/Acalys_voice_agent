@@ -66,7 +66,17 @@ export class ProviderUsageService {
     // Written inside the caller's transaction when one is given, so a usage row commits with
     // the work it records or not at all -- a row that outlived a rolled-back Call would bill
     // for something that never happened.
-    await (tx ?? this.database.db).execute(sql`
+    const write = tx ?? this.database.db;
+
+    /**
+     * The event, and only if it was actually written, the counters over it.
+     *
+     * `RETURNING id` is what makes this correct rather than merely fast. The insert is
+     * deduplicated by unique index, so a retried job inserts nothing -- and must therefore
+     * increment nothing. Incrementing unconditionally would make the counter drift upward on
+     * every retry, and a quota reading it would refuse a customer who never used that much.
+     */
+    const inserted = await write.execute(sql`
       INSERT INTO provider_usage_events (
         id, org_id, provider_key, unit, quantity, account_kind, credential_id,
         resource_kind, resource_id
@@ -76,7 +86,48 @@ export class ProviderUsageService {
         ${usage.resourceKind}, ${usage.resourceId}
       )
       ON CONFLICT (org_id, provider_key, resource_kind, resource_id, unit) DO NOTHING
+      RETURNING id
     `);
+    if ((inserted as unknown as unknown[]).length === 0) return;
+
+    // Both windows, because a quota may be set on either and the answer must be a primary-key
+    // read for both. Written in the SAME transaction as the event, so the two cannot disagree.
+    for (const windowKind of ["day", "month"] as const) {
+      await write.execute(sql`
+        INSERT INTO provider_usage_counters (org_id, provider_key, unit, window_kind, window_start, quantity)
+        VALUES (
+          ${usage.orgId}, ${usage.providerKey}, ${usage.unit}, ${windowKind},
+          date_trunc(${windowKind}, now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC',
+          ${usage.quantity}
+        )
+        ON CONFLICT (org_id, provider_key, unit, window_kind, window_start)
+        DO UPDATE SET quantity = provider_usage_counters.quantity + EXCLUDED.quantity,
+                      updated_at = clock_timestamp()
+      `);
+    }
+  }
+
+  /**
+   * What an organization has consumed in the CURRENT window, read by primary key.
+   *
+   * The bounded answer a quota gate needs. `consumedSince` still exists and still sums the
+   * events -- it is the honest answer for an arbitrary range, and it is what a reconciliation
+   * against this counter would use.
+   */
+  async consumedInWindow(
+    orgId: string,
+    providerKey: string,
+    unit: ProviderUsageRecord["unit"],
+    windowKind: "day" | "month",
+  ): Promise<number> {
+    const rows = await this.database.db.execute<{ quantity: string }>(sql`
+      SELECT quantity::text AS quantity FROM provider_usage_counters
+       WHERE org_id = ${orgId} AND provider_key = ${providerKey} AND unit = ${unit}
+         AND window_kind = ${windowKind}
+         AND window_start = date_trunc(${windowKind}, now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+    `);
+    const total = (rows as unknown as Array<{ quantity: string }>)[0]?.quantity;
+    return total === undefined ? 0 : Number(total);
   }
 
   /**

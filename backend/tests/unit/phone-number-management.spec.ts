@@ -7,6 +7,7 @@ import { EncryptionService } from "../../src/common/crypto/encryption.service.js
 import { encryptedDomain } from "../../src/common/crypto/encrypted-domain-registry.js";
 import { permissionsForRole } from "../../src/common/security/permissions.js";
 import { PHONE_NUMBER_SCHEMAS } from "../../src/openapi/phone-number.openapi.js";
+import { hasConcurrencyHeadroom } from "../../src/modules/calls/inbound-admission.service.js";
 
 const twilio = { provider: "twilio", number: "+14155550123", accountSid: `AC${"a".repeat(32)}`, authToken: "test-provider-secret" };
 
@@ -59,9 +60,16 @@ describe("Phone number registration boundary", () => {
     const presented = presentPhoneNumber({ id: "pn_test", orgId: "org_a", provider: "twilio", number: twilio.number,
       sipUri: null, name: "Support", revision: 1, registrationStatus: "requires_setup", smsEnabled: false,
       providerSecretCiphertext: "ciphertext", providerSecretIv: "iv", providerSecretTag: "tag", providerSecretKeyVersion: 1,
+      server: { url: "", timeoutSeconds: 20, headerNames: [], networkPolicy: { staticEgressEnabled: false } },
+      serverCredentialId: null, inboundAssistantId: null, inboundSquadId: null,
+      fallbackDestination: "",
       deletedAt: null, createdAt: new Date(0), updatedAt: new Date(0) });
     expect(presented.hasProviderCredentials).toBe(true);
-    expect(Object.keys(presented).sort()).toEqual(["createdAt", "hasProviderCredentials", "id", "label", "number", "provider", "revision", "smsEnabled", "status", "updatedAt"].sort());
+    // Pinned deliberately: a key appearing here that nobody added on purpose is how secret
+    // material or tenant identity reaches a response. `inboundTarget` and `fallbackDestination`
+    // are configuration the customer wrote and must be able to read back; neither carries a
+    // secret, and the header VALUES behind `server` are not presented at all.
+    expect(Object.keys(presented).sort()).toEqual(["createdAt", "fallbackDestination", "hasProviderCredentials", "id", "inboundTarget", "label", "number", "provider", "revision", "server", "smsEnabled", "status", "updatedAt"].sort());
   });
 
   it("limits credential-bearing registration to owners and admins", () => {
@@ -80,5 +88,22 @@ describe("Phone number registration boundary", () => {
         if (variant.properties[field]) expect(variant.properties[field].writeOnly).toBe(true);
       }
     }
+  });
+});
+
+describe("inbound concurrency headroom", () => {
+  it("treats the limit as a ceiling, not a threshold to exceed", () => {
+    // A limit of 2 means two concurrent calls, not three. Getting this off by one would let
+    // every organization run one call more than it is entitled to, on every deployment.
+    expect(hasConcurrencyHeadroom(2, 0)).toBe(true);
+    expect(hasConcurrencyHeadroom(2, 1)).toBe(true);
+    expect(hasConcurrencyHeadroom(2, 2)).toBe(false);
+    expect(hasConcurrencyHeadroom(2, 3)).toBe(false);
+  });
+
+  it("refuses everything when the limit is zero", () => {
+    // Not reachable through the API today, but it is the shape of suspending an organization
+    // and must not read as "unlimited".
+    expect(hasConcurrencyHeadroom(0, 0)).toBe(false);
   });
 });

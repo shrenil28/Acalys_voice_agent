@@ -1,0 +1,214 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * A saved number used to show a label and an SMS toggle, so everything that decides what
+ * actually HAPPENS on a call -- who answers it, where it falls back to, where Acalys reports
+ * on it and how those requests authenticate -- had no surface at all.
+ *
+ * What is asserted here is the part that is easy to get wrong once the surface exists: that a
+ * save sends only what changed, that a write-only header value is not blanked by a save that
+ * never touched it, that a number cannot be pointed at two answerers, and that a capability
+ * the platform does not have cannot be switched on from the dashboard.
+ */
+
+const api = vi.hoisted(() => ({ listAssistants: vi.fn(), listSquads: vi.fn(), listCredentials: vi.fn() }));
+
+vi.mock("@/lib/api/assistants", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/api/assistants")>("@/lib/api/assistants");
+  return { ...actual, listAssistants: api.listAssistants };
+});
+vi.mock("@/lib/api/squads", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/api/squads")>("@/lib/api/squads");
+  return { ...actual, listSquads: api.listSquads };
+});
+vi.mock("@/lib/api/credentials", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/api/credentials")>("@/lib/api/credentials");
+  return { ...actual, listCredentials: api.listCredentials };
+});
+
+import { PhoneNumberDetail } from "@/features/phone-numbers/PhoneNumberDetail";
+import type { AcalysPhoneNumber } from "@/types/acalys-phone-number";
+
+function numberRow(overrides: Partial<AcalysPhoneNumber> = {}): AcalysPhoneNumber {
+  return {
+    id: "pn_1",
+    provider: "twilio",
+    number: "+17722569385",
+    label: "Support",
+    smsEnabled: false,
+    revision: 3,
+    status: "requires_setup",
+    hasProviderCredentials: true,
+    inboundTarget: { kind: "none" },
+    fallbackDestination: "",
+    server: { url: "", timeoutSeconds: 20, credentialId: null, headers: [], networkPolicy: { staticEgressEnabled: false } },
+    createdAt: new Date(0).toISOString(),
+    updatedAt: new Date(0).toISOString(),
+    ...overrides,
+  };
+}
+
+async function mounted(row = numberRow(), onSave = vi.fn().mockResolvedValue(undefined)) {
+  render(<PhoneNumberDetail number={row} disabled={false} onSave={onSave} onDelete={vi.fn()} />);
+  // The pickers load their options before anything can be chosen from them.
+  await waitFor(() => expect(api.listAssistants).toHaveBeenCalled());
+  return { onSave };
+}
+
+const save = () => fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+beforeEach(() => {
+  api.listAssistants.mockResolvedValue([{ id: "asst_1", name: "Riley" }]);
+  api.listSquads.mockResolvedValue([{ id: "squad_1", name: "Front desk" }]);
+  api.listCredentials.mockResolvedValue([{ id: "cred_1", name: "Partner API" }]);
+});
+
+describe("Editing a phone number", () => {
+  it("sends only the fields that changed", async () => {
+    const { onSave } = await mounted();
+
+    fireEvent.change(screen.getByLabelText("Phone Number Label"), { target: { value: "Main line" } });
+    save();
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    // Not the label plus a full copy of everything else: a whole-object save would carry
+    // stale values for sections this editor never touched.
+    expect(onSave.mock.calls[0][0]).toEqual({ label: "Main line" });
+  });
+
+  it("cannot save until something changes, and Reset puts it back", async () => {
+    await mounted();
+
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("Phone Number Label"), { target: { value: "Main line" } });
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    expect((screen.getByLabelText("Phone Number Label") as HTMLInputElement).value).toBe("Support");
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("routes to an Assistant or a Squad, but never to both", async () => {
+    const { onSave } = await mounted();
+
+    fireEvent.click(screen.getByRole("button", { name: "Answered by" }));
+    fireEvent.click(screen.getByRole("button", { name: "Front desk · Squad" }));
+    save();
+
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    // One tagged target, so "an Assistant AND a Squad" is not a state this pane can produce.
+    expect(onSave.mock.calls[0][0]).toEqual({ inboundTarget: { kind: "squad", squadId: "squad_1" } });
+  });
+
+  it("unroutes a number without deleting it", async () => {
+    const { onSave } = await mounted(numberRow({ inboundTarget: { kind: "assistant", assistantId: "asst_1" } }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Answered by" }));
+    fireEvent.click(screen.getByRole("button", { name: "Not routed" }));
+    save();
+
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    expect(onSave.mock.calls[0][0]).toEqual({ inboundTarget: { kind: "none" } });
+  });
+
+  it("keeps a saved header value that the editor never touched", async () => {
+    const row = numberRow({
+      server: {
+        url: "https://hooks.example.com/acalys", timeoutSeconds: 20, credentialId: null,
+        // What a read returns: the name, and an empty value, because the stored one is
+        // encrypted and never echoed.
+        headers: [{ name: "X-Trace", value: "" }],
+        networkPolicy: { staticEgressEnabled: false },
+      },
+    });
+    const { onSave } = await mounted(row);
+
+    const value = screen.getByLabelText("Header 1 value") as HTMLInputElement;
+    expect(value.value).toBe("");
+    expect(value.placeholder).toContain("leave blank to keep");
+
+    fireEvent.change(screen.getByLabelText("Timeout"), { target: { value: "45" } });
+    save();
+
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    // Headers are absent from the patch entirely: sending them back with blank values is what
+    // would destroy a working credential on an unrelated save.
+    expect(onSave.mock.calls[0][0]).toEqual({ server: { timeoutSeconds: 45 } });
+  });
+
+  it("never renders a stored header value", async () => {
+    await mounted(numberRow({
+      server: {
+        url: "https://hooks.example.com/acalys", timeoutSeconds: 20, credentialId: null,
+        headers: [{ name: "Authorization", value: "" }],
+        networkPolicy: { staticEgressEnabled: false },
+      },
+    }));
+
+    const value = screen.getByLabelText("Header 1 value") as HTMLInputElement;
+    expect(value.type).toBe("password");
+    expect(document.body.textContent).not.toContain("Bearer");
+  });
+
+  it("detaches a credential as an explicit choice", async () => {
+    const { onSave } = await mounted(numberRow({
+      server: { url: "https://hooks.example.com/acalys", timeoutSeconds: 20, credentialId: "cred_1", headers: [], networkPolicy: { staticEgressEnabled: false } },
+    }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Credential" }));
+    fireEvent.click(screen.getByRole("button", { name: "No authentication" }));
+    save();
+
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    // null rather than an omitted key: omitting it means "unchanged", which would make
+    // detaching impossible.
+    expect(onSave.mock.calls[0][0]).toEqual({ server: { credentialId: null } });
+  });
+
+  it("says so when a number is routed to something that no longer exists", async () => {
+    // A soft-deleted Assistant keeps its binding on purpose, so the number must not read as
+    // "Not routed" -- it is routed, at a target that can no longer take the call.
+    await mounted(numberRow({ inboundTarget: { kind: "assistant", assistantId: "asst_deleted" } }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("no longer exists"));
+    // The picker names the stored target rather than falling back to the placeholder.
+    expect(screen.getByRole("button", { name: "Answered by" }).textContent).toContain("asst_deleted");
+  });
+
+  it("offers no way to switch on static egress", async () => {
+    await mounted();
+
+    expect(screen.getByText("Unavailable")).toBeTruthy();
+    expect(screen.queryByRole("switch", { name: /static/i })).toBeNull();
+  });
+
+  it("still lets the rest be edited when the target list cannot load", async () => {
+    api.listAssistants.mockRejectedValue(new Error("Assistants are unavailable"));
+    await mounted();
+
+    await waitFor(() => expect(screen.getByText("Assistants are unavailable")).toBeTruthy());
+    fireEvent.change(screen.getByLabelText("Phone Number Label"), { target: { value: "Main line" } });
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("reports a rejected save instead of pretending it landed", async () => {
+    const onSave = vi.fn().mockRejectedValue(new Error("This number changed somewhere else."));
+    await mounted(numberRow(), onSave);
+
+    fireEvent.change(screen.getByLabelText("Phone Number Label"), { target: { value: "Main line" } });
+    save();
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("changed somewhere else"));
+    // The edit is still on screen and still saveable, so the work is not lost.
+    expect((screen.getByLabelText("Phone Number Label") as HTMLInputElement).value).toBe("Main line");
+  });
+
+  it("locks the whole pane for a registration that cannot be edited yet", async () => {
+    render(<PhoneNumberDetail number={numberRow({ status: "legacy" })} disabled onSave={vi.fn()} onDelete={vi.fn()} />);
+    await waitFor(() => expect(api.listAssistants).toHaveBeenCalled());
+
+    expect((screen.getByLabelText("Phone Number Label") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});

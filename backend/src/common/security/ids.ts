@@ -40,6 +40,7 @@ const PREFIX = {
   file: "file",
   knowledgeBase: "kb",
   providerUsageEvent: "usage",
+  inboundAdmission: "inadm",
 } as const;
 
 export type IdKind = keyof typeof PREFIX;

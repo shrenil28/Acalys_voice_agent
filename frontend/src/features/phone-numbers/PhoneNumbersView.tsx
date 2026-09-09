@@ -7,17 +7,14 @@
  */
 
 import { useState } from "react";
-import { Plus, Trash2 } from "lucide-react";
+import { Plus } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PhoneNumbersIcon, SidebarCollapseIcon } from "@/components/dashboard/icons";
-import { Toggle } from "../assistants/panel-primitives";
-import { formatLogTime } from "../logs/log-cells";
 import { ImportPhoneNumberModal } from "./ImportPhoneNumberModal";
 import { PhoneNumbersListPanel } from "./PhoneNumbersListPanel";
-import { phoneProviderDef } from "./phone-number-providers";
+import { PhoneNumberDetail } from "./PhoneNumberDetail";
 import { useAuth } from "@/features/auth/AuthProvider";
 import { usePhoneNumbers } from "@/features/phone-numbers/use-phone-numbers";
-import type { AcalysPhoneNumber } from "@/types/acalys-phone-number";
 
 export function PhoneNumbersView() {
   const { session } = useAuth();
@@ -95,11 +92,9 @@ function OrganizationPhoneNumbers({ canWrite }: { canWrite: boolean }) {
           <div className="grow" />
         ) : selected ? (
           <PhoneNumberDetail
-            key={`${selected.id}:${selected.revision}`}
             number={selected}
             disabled={!canWrite || working || selected.status === "legacy"}
-            onLabelChange={async (label) => { await updateNumber(selected, { label }); }}
-            onSmsChange={(smsEnabled) => { void updateNumber(selected, { smsEnabled }).catch(() => {}); }}
+            onSave={async (patch) => { await updateNumber(selected, patch); }}
             onDelete={() => {
               void deleteNumber(selected).then(() => setSelectedId(null)).catch(() => {});
             }}
@@ -127,86 +122,6 @@ function OrganizationPhoneNumbers({ canWrite }: { canWrite: boolean }) {
           onCreate={async (draft, key) => { const created = await createNumber(draft, key); setSelectedId(created.id); }}
         />
       ) : null}
-    </div>
-  );
-}
-
-function PhoneNumberDetail({
-  number,
-  disabled,
-  onLabelChange,
-  onSmsChange,
-  onDelete,
-}: {
-  number: AcalysPhoneNumber;
-  disabled: boolean;
-  onLabelChange: (label: string) => Promise<void>;
-  onSmsChange: (smsEnabled: boolean) => void;
-  onDelete: () => void;
-}) {
-  const def = phoneProviderDef(number.provider);
-  const [label, setLabel] = useState(number.label);
-
-  return (
-    <div className="hide-scrollbar grow overflow-y-auto p-6">
-      <div className="mx-auto w-full max-w-[640px] space-y-5">
-        <div className="flex items-start gap-3">
-          <span
-            className={cn(
-              "flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border",
-              def.badge,
-            )}
-          >
-            <PhoneNumbersIcon className="h-5 w-5" />
-          </span>
-          <div className="min-w-0 grow">
-            <h1 className="truncate font-mono text-lg font-medium text-white">{number.number}</h1>
-            <p className="mt-0.5 text-sm text-white/40">
-              {def.shortLabel} · Added {formatLogTime(number.createdAt)}
-            </p>
-          </div>
-          <button
-            type="button"
-            aria-label={`Delete ${number.number}`}
-            disabled={disabled}
-            onClick={onDelete}
-            className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-white/40 transition-colors hover:bg-rose-500/10 hover:text-rose-300"
-          >
-            <Trash2 className="h-4 w-4" />
-          </button>
-        </div>
-
-        <p role="status" className="rounded-lg border border-zinc-800 p-4 text-sm text-zinc-400">
-          {number.status === "requires_setup" ? "Setup required — provider routing is not connected. This number cannot place or receive calls through Acalys yet." : "Existing endpoint — provider reconciliation is required before editing."}
-        </p>
-        <div>
-          <label htmlFor="detail-label" className="mb-2 block text-sm font-medium text-white">
-            Label
-          </label>
-          <input
-            id="detail-label"
-            value={label}
-            disabled={disabled}
-            placeholder="Label for Phone Number"
-            onChange={(e) => setLabel(e.target.value)}
-            className="h-10 w-full rounded-md border border-zinc-800 bg-neutral-950 px-3 text-sm text-white outline-none transition-colors placeholder:text-zinc-500 hover:border-zinc-700 focus:border-teal-500/60"
-          />
-        </div>
-
-        <button type="button" disabled={disabled || label === number.label} onClick={() => void onLabelChange(label).catch(() => {})} className="rounded-md border border-zinc-700 px-4 py-2 text-sm disabled:opacity-40">Save label</button>
-
-        {number.provider === "twilio" ? (
-          <div className="flex items-center justify-between gap-4 rounded-lg border border-zinc-800 bg-white/[0.02] p-4">
-            <div className="min-w-0">
-              <p className="text-sm font-medium text-white">SMS Enabled</p>
-              <p className="mt-1 text-sm text-white/50">
-                Enable SMS messaging for this phone number
-              </p>
-            </div>
-            <Toggle on={number.smsEnabled} onChange={(value) => { if (!disabled) onSmsChange(value); }} label="SMS enabled" />
-          </div>
-        ) : null}
-      </div>
     </div>
   );
 }

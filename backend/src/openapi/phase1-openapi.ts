@@ -345,6 +345,111 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     ...PHONE_NUMBER_PATHS,
     ...FILES_KB_PATHS,
 
+    /**
+     * Carrier ingress. Documented because the application serves it, NOT because a customer
+     * calls it: the only legitimate caller is a carrier Acalys configured, and it authenticates
+     * with a carrier signature rather than an Acalys session.
+     */
+    /**
+     * Held to the SAME signature standard as the voice webhook, and for a sharper reason: this
+     * is the only endpoint that can write `answered`. Unauthenticated, anyone could forge a
+     * connected call and walk past the state machine the voice path exists to protect.
+     */
+    "/carrier/twilio/status/{phoneNumberId}": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Twilio status callback",
+        description:
+          "Called by Twilio as a call's status changes. Settles whether the carrier actually "
+          + "connected the call we asked it to answer.\n\n"
+          + "Reconciliation is monotonic: a callback proposes a settlement and is applied only "
+          + "if it moves the admission forward from `answer_requested`. Duplicate and "
+          + "out-of-order callbacks are therefore no-ops by construction.\n\n"
+          + "Always answers 204 once authenticated. A carrier is reporting, not asking, and "
+          + "reporting whether the callback changed anything would leak the call's state.",
+        parameters: [{
+          name: "phoneNumberId", in: "path", required: true,
+          schema: { type: "string" },
+          description: "The registration Acalys wrote into the carrier's webhook configuration.",
+        }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/x-www-form-urlencoded": {
+              schema: {
+                type: "object",
+                properties: {
+                  CallSid: { type: "string", description: "Identifies which admission this settles." },
+                  CallStatus: { type: "string", description: "`in-progress` and `completed` with a non-zero duration are evidence the call connected; `busy`, `no-answer`, `failed` and `canceled` are evidence it did not. Anything else is not authoritative and changes nothing." },
+                  CallDuration: { type: "string", description: "Seconds. A `completed` call of zero seconds never connected." },
+                  AccountSid: { type: "string" },
+                  To: { type: "string" },
+                },
+                required: ["CallSid"],
+              },
+            },
+          },
+        },
+        responses: {
+          "204": { description: "The callback was authenticated and reconciled, whether or not it changed anything." },
+          "403": { description: "The request could not be proven to come from the carrier account that owns this registration." },
+          "503": { description: "Acalys could not verify or reconcile." },
+        },
+      },
+    },
+
+    "/carrier/twilio/voice/{phoneNumberId}": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Twilio inbound voice webhook",
+        description:
+          "Called by Twilio when a call arrives on a registered number. Authenticated by "
+          + "`X-Twilio-Signature` over the canonical public URL and the complete form body -- "
+          + "never by a session. The registration is identified by the path so credential "
+          + "resolution never depends on a field the caller controls.\n\n"
+          + "The response is a call-control instruction: a refusal returns TwiML whose only "
+          + "element is `<Reject>`, so the call is never answered and never billed. A 503 "
+          + "carries no TwiML at all, because an Acalys-side failure is not an instruction.",
+        parameters: [{
+          name: "phoneNumberId", in: "path", required: true,
+          schema: { type: "string" },
+          description: "The registration Acalys wrote into the carrier's webhook configuration.",
+        }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/x-www-form-urlencoded": {
+              schema: {
+                type: "object",
+                description: "Twilio's voice webhook parameters. Every parameter is covered by the signature, including ones this deployment does not read.",
+                properties: {
+                  CallSid: { type: "string", description: "The carrier's call identity, and the idempotency key for the resulting Acalys Call." },
+                  AccountSid: { type: "string" },
+                  To: { type: "string" },
+                  From: { type: "string" },
+                },
+                required: ["CallSid", "To"],
+              },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "A call-control instruction: either an answer, or TwiML whose only element is `<Reject>`.",
+            content: { "text/xml": { schema: { type: "string" } } },
+          },
+          "403": {
+            description: "The request could not be proven to come from the carrier account that owns this registration. Identical for an unknown registration, so the endpoint reveals nothing about which numbers exist.",
+            content: { "text/plain": { schema: { type: "string" } } },
+          },
+          "503": {
+            description: "Acalys could not decide. No call-control instruction is returned, and the carrier applies the retry policy configured on the number.",
+            content: { "text/plain": { schema: { type: "string" } } },
+          },
+        },
+      },
+    },
+
     "/assistant/{id}/draft": {
       post: {
         tags: ["Public Assistants"],

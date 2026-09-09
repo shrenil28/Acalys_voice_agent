@@ -13,6 +13,16 @@ import { CALL_TRANSPORT_PROVIDER, type CallTransportProvider } from "./call-tran
 import { CallQueryService } from "./call-query.service.js";
 import { CallSquadUniverseService } from "./call-squad-universe.service.js";
 import { CallService } from "./call.service.js";
+import { InboundAdmissionService } from "./inbound-admission.service.js";
+import { InboundIngressService } from "./inbound/inbound-ingress.service.js";
+import { CarrierWebhookService } from "./inbound/carrier-webhook.service.js";
+import { InboundCallbackService } from "./inbound/inbound-callback.service.js";
+import { CarrierWebhookController } from "./inbound/carrier-webhook.controller.js";
+import {
+  INBOUND_TELEPHONY_TRANSPORT,
+  UnavailableInboundTelephonyTransport,
+  type InboundTelephonyTransport,
+} from "./inbound/inbound-telephony-transport.js";
 import { RuntimeModule } from "../runtime/runtime.module.js";
 import { env } from "../../config/env.js";
 import { RuntimeProvisioningService } from "../runtime/runtime-provisioning.service.js";
@@ -24,10 +34,24 @@ import { LiveKitWebCallTransportProvider } from "../runtime/livekit-web-call-tra
     PublicCallController,
     DashboardCallController,
     DashboardCallLogsController,
-    DashboardCallFilterOptionHydrationController,
-  ],
+    DashboardCallFilterOptionHydrationController, CarrierWebhookController],
   providers: [
     CallService,
+    InboundAdmissionService,
+    InboundIngressService,
+    CarrierWebhookService,
+    {
+      /**
+       * The inbound media transport, `disabled` unless an operator installed one.
+       *
+       * `livekit-sip` has no implementation yet, so it resolves to the unavailable transport
+       * too -- configuring it must not conjure a media path that does not exist. 3B.4 replaces
+       * that arm with a real implementation and changes nothing else here.
+       */
+      provide: INBOUND_TELEPHONY_TRANSPORT,
+      useFactory: (): InboundTelephonyTransport => new UnavailableInboundTelephonyTransport(),
+    },
+    InboundCallbackService,
     CallSquadUniverseService,
     CallQueryService,
     CallDispatcherService,
@@ -46,6 +70,6 @@ import { LiveKitWebCallTransportProvider } from "../runtime/livekit-web-call-tra
         new CallDispatchOrchestratorService(dispatcher, transport),
     },
   ],
-  exports: [CallService, CallQueryService, CallDispatcherService, CallDispatchOrchestratorService, CALL_TRANSPORT_PROVIDER],
+  exports: [CallService, InboundAdmissionService, InboundIngressService, CallQueryService, CallDispatcherService, CallDispatchOrchestratorService, CALL_TRANSPORT_PROVIDER],
 })
 export class CallModule {}
