@@ -16,6 +16,7 @@ import { CallService } from "./call.service.js";
 import { InboundAdmissionService } from "./inbound-admission.service.js";
 import { InboundIngressService } from "./inbound/inbound-ingress.service.js";
 import { CarrierWebhookService } from "./inbound/carrier-webhook.service.js";
+import { InboundCallbackService } from "./inbound/inbound-callback.service.js";
 import { CarrierWebhookController } from "./inbound/carrier-webhook.controller.js";
 import { RuntimeModule } from "../runtime/runtime.module.js";
 import { env } from "../../config/env.js";
@@ -34,6 +35,7 @@ import { LiveKitWebCallTransportProvider } from "../runtime/livekit-web-call-tra
     InboundAdmissionService,
     InboundIngressService,
     CarrierWebhookService,
+    InboundCallbackService,
     CallSquadUniverseService,
     CallQueryService,
     CallDispatcherService,

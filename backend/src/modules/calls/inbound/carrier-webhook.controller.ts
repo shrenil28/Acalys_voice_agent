@@ -3,6 +3,7 @@ import type { FastifyReply } from "fastify";
 import { InboundIngressService } from "./inbound-ingress.service.js";
 import { CarrierWebhookService } from "./carrier-webhook.service.js";
 import { twilioRefusalDocument } from "./twilio-inbound.adapter.js";
+import { InboundCallbackService, settlementFromTwilioStatus } from "./inbound-callback.service.js";
 
 /**
  * Where a carrier reaches Acalys.
@@ -25,6 +26,7 @@ export class CarrierWebhookController {
   constructor(
     private readonly carriers: CarrierWebhookService,
     private readonly ingress: InboundIngressService,
+    private readonly callbacks: InboundCallbackService,
   ) {}
 
   /**
@@ -93,6 +95,55 @@ export class CarrierWebhookController {
      */
     await this.ingress.markAnswerRequested(outcome.admissionId);
     return this.twiml(reply, answeringDocument());
+  }
+
+  /**
+   * Twilio's status callback for a call on one registration.
+   *
+   * Held to the SAME signature standard as the voice webhook, and for a sharper reason: this
+   * endpoint is the only thing that can write `answered`. An unauthenticated version would let
+   * anyone forge a connected call and walk straight past the state machine the voice path
+   * exists to protect.
+   *
+   * Returns 204 whatever the settlement. A carrier is reporting, not asking, and telling it
+   * whether its callback changed anything would leak the call's internal state to whoever can
+   * reach the endpoint.
+   */
+  @Post("status/:phoneNumberId")
+  @HttpCode(204)
+  async status(
+    @Param("phoneNumberId") phoneNumberId: string,
+    @Headers("x-twilio-signature") signature: string | undefined,
+    @Body() body: unknown,
+    @Res() reply: FastifyReply,
+  ): Promise<void> {
+    const params = readFormParameters(body);
+    if (!params) return this.reject(reply);
+
+    let authenticated;
+    try {
+      authenticated = await this.carriers.authenticateTwilio({
+        phoneNumberId,
+        routePath: `/carrier/twilio/status/${phoneNumberId}`,
+        signature: signature ?? "",
+        params,
+      });
+    } catch {
+      return this.unavailable(reply);
+    }
+    if (authenticated.kind === "rejected") return this.reject(reply);
+
+    const duration = Number.parseInt(params.CallDuration ?? "", 10);
+    await this.callbacks.reconcile({
+      provider: "twilio",
+      providerCallId: authenticated.providerCallId,
+      settlement: settlementFromTwilioStatus(
+        params.CallStatus ?? "",
+        Number.isFinite(duration) ? duration : null,
+      ),
+    });
+
+    void reply.status(204).send();
   }
 
   private twiml(reply: FastifyReply, document: string): void {

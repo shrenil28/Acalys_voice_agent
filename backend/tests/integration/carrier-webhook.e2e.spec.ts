@@ -6,6 +6,7 @@ import { createIntegrationApp, recreateTestDatabase } from "../helpers/integrati
 import { EncryptionService } from "../../src/common/crypto/encryption.service.js";
 import { phoneNumberSecretAad } from "../../src/modules/phone-numbers/phone-number-secret.js";
 import { twilioSignatureBase } from "../../src/modules/calls/inbound/twilio-inbound.adapter.js";
+import { InboundCallbackService } from "../../src/modules/calls/inbound/inbound-callback.service.js";
 import { json, signup } from "../helpers/files-kb-fixtures.js";
 
 /**
@@ -288,6 +289,191 @@ describe.sequential("carrier webhook boundary", () => {
         expect(body).not.toContain("authToken");
         expect(body).not.toContain("ciphertext");
       }
+    });
+  });
+
+  describe("the carrier settles whether it answered", () => {
+    const statusPath = () => `/carrier/twilio/status/${phoneNumberId}`;
+
+    const signFor = (path: string, params: Record<string, string>) =>
+      createHmac("sha1", AUTH_TOKEN)
+        .update(Buffer.from(twilioSignatureBase(`${BASE_URL}${path}`, params), "utf8"))
+        .digest("base64");
+
+    const postStatus = (params: Record<string, string>, signature?: string) => inject({
+      method: "POST", url: statusPath(),
+      headers: {
+        "x-twilio-signature": signature ?? signFor(statusPath(), params),
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      payload: new URLSearchParams(params).toString(),
+    });
+
+    /** A call taken all the way to `answer_requested` through the real voice webhook. */
+    const answerRequested = async (): Promise<string> => {
+      const providerCallId = `CA_cb${Math.random().toString(36).slice(2, 10)}`;
+      const params = { CallSid: providerCallId, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      const response = await post(params, sign(params));
+      expect(response.statusCode).toBe(200);
+      return providerCallId;
+    };
+
+    const stateOf = async (providerCallId: string) => {
+      const [row] = await sql<Array<{ state: string; failure_code: string | null; answered_at: Date | null }>>`
+        SELECT state, failure_code, answered_at FROM inbound_call_admissions
+         WHERE provider = 'twilio' AND provider_call_id = ${providerCallId}
+      `;
+      return row!;
+    };
+
+    it("refuses to settle a call on a forged callback", async () => {
+      // The sharpest reason this endpoint needs the same signature standard as the voice
+      // webhook: it is the only thing that can write `answered`. Unauthenticated, anyone could
+      // forge a connected call and walk straight past the state machine.
+      const providerCallId = await answerRequested();
+      const response = await postStatus(
+        { CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID },
+        "forged-signature",
+      );
+
+      expect(response.statusCode).toBe(403);
+      expect((await stateOf(providerCallId)).state).toBe("answer_requested");
+    });
+
+    it("settles to answered only on carrier evidence", async () => {
+      const providerCallId = await answerRequested();
+      expect((await stateOf(providerCallId)).state).toBe("answer_requested");
+
+      const response = await postStatus({
+        CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID, To: "+14155551000",
+      });
+      expect(response.statusCode).toBe(204);
+
+      const settled = await stateOf(providerCallId);
+      expect(settled.state).toBe("answered");
+      expect(settled.answered_at).not.toBeNull();
+    });
+
+    it("treats a completed call of zero seconds as never connected", async () => {
+      // Twilio reports `completed` for calls that were never picked up. Reading that as
+      // answered would record a connected call nobody was ever on -- a charge for silence on a
+      // per-minute product.
+      const providerCallId = await answerRequested();
+      await postStatus({
+        CallSid: providerCallId, CallStatus: "completed", CallDuration: "0",
+        AccountSid: ACCOUNT_SID, To: "+14155551000",
+      });
+
+      const settled = await stateOf(providerCallId);
+      expect(settled.state).toBe("answer_failed");
+      expect(settled.failure_code).toBe("carrier_completed_without_connecting");
+    });
+
+    it("settles to answer_failed when the carrier says it never connected", async () => {
+      for (const [status, code] of [
+        ["busy", "carrier_reported_busy"],
+        ["no-answer", "carrier_reported_no_answer"],
+        ["failed", "carrier_reported_failed"],
+      ] as const) {
+        const providerCallId = await answerRequested();
+        await postStatus({ CallSid: providerCallId, CallStatus: status, AccountSid: ACCOUNT_SID, To: "+14155551000" });
+        const settled = await stateOf(providerCallId);
+        expect(settled.state, status).toBe("answer_failed");
+        expect(settled.failure_code, status).toBe(code);
+      }
+    });
+
+    it("ignores a status that is not evidence either way", async () => {
+      // `ringing` says nothing about whether the call connected. Settling on it would decide
+      // the question on evidence that does not exist.
+      const providerCallId = await answerRequested();
+      const response = await postStatus({
+        CallSid: providerCallId, CallStatus: "ringing", AccountSid: ACCOUNT_SID, To: "+14155551000",
+      });
+      expect(response.statusCode).toBe(204);
+      expect((await stateOf(providerCallId)).state).toBe("answer_requested");
+    });
+
+    it("is unmoved by duplicate and out-of-order callbacks", async () => {
+      // Carriers deliver twice and out of order. A `completed` can arrive before the
+      // `in-progress` that preceded it. Reconciliation only ever moves forward, so both are
+      // no-ops rather than corrections that need a sequence number nobody can guarantee.
+      const providerCallId = await answerRequested();
+      await postStatus({ CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID, To: "+14155551000" });
+      const first = await stateOf(providerCallId);
+      expect(first.state).toBe("answered");
+
+      // The same callback again.
+      await postStatus({ CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID, To: "+14155551000" });
+      // And a LATER-arriving earlier status, plus a failure status that would contradict it.
+      await postStatus({ CallSid: providerCallId, CallStatus: "ringing", AccountSid: ACCOUNT_SID, To: "+14155551000" });
+      await postStatus({ CallSid: providerCallId, CallStatus: "no-answer", AccountSid: ACCOUNT_SID, To: "+14155551000" });
+
+      const after = await stateOf(providerCallId);
+      expect(after.state).toBe("answered");
+      // Not rewritten: the timestamp from the first settlement stands.
+      expect(after.answered_at).toEqual(first.answered_at);
+    });
+
+    it("never settles a call that was refused before it was ever answered", async () => {
+      // A callback naming an admission that never reached `answer_requested` must not resurrect
+      // it. `refused` is terminal, and the update is scoped so nothing else can be touched.
+      const unrouted = `pn_cbunrouted${Date.now()}`;
+      const sealed = encryption.encrypt(
+        JSON.stringify({ accountSid: ACCOUNT_SID, authToken: AUTH_TOKEN }),
+        phoneNumberSecretAad(orgId, unrouted),
+      );
+      await sql`
+        INSERT INTO phone_numbers (id, org_id, provider, number, name, registration_status,
+                                   provider_secret_ciphertext, provider_secret_iv,
+                                   provider_secret_tag, provider_secret_key_version)
+        VALUES (${unrouted}, ${orgId}, 'twilio', '+14155551002', 'Unrouted cb', 'requires_setup',
+                ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${sealed.keyVersion})
+      `;
+      const voicePath = `/carrier/twilio/voice/${unrouted}`;
+      const providerCallId = `CA_cbref${Date.now()}`;
+      const voiceParams = { CallSid: providerCallId, To: "+14155551002", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      await inject({
+        method: "POST", url: voicePath,
+        headers: { "x-twilio-signature": signFor(voicePath, voiceParams), "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams(voiceParams).toString(),
+      });
+      expect((await stateOf(providerCallId)).state).toBe("refused");
+
+      await postStatus({ CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID, To: "+14155551000" });
+      expect((await stateOf(providerCallId)).state).toBe("refused");
+    });
+
+    it("settles a call the carrier never came back about", async () => {
+      // The crash case. If the process died between committing `answer_requested` and the
+      // response leaving, the carrier may never have been asked -- and no callback is coming.
+      // Left alone the row is indistinguishable from a call still connecting.
+      const providerCallId = await answerRequested();
+      await sql`
+        UPDATE inbound_call_admissions
+           SET answer_requested_at = now() - interval '10 minutes'
+         WHERE provider = 'twilio' AND provider_call_id = ${providerCallId}
+      `;
+
+      const swept = await app.get(InboundCallbackService)
+        .expireUnsettled(new Date(Date.now() - 60_000));
+      expect(swept).toBeGreaterThan(0);
+
+      const settled = await stateOf(providerCallId);
+      // Settled as NOT answered. Assuming a call connected because we asked for it would record
+      // connected calls that never happened -- and charge for them.
+      expect(settled.state).toBe("answer_failed");
+      expect(settled.failure_code).toBe("answer_never_confirmed");
+    });
+
+    it("leaves a recent answer_requested alone", async () => {
+      // The sweep must not settle a call that is simply still connecting. A caller who picks up
+      // three seconds in would otherwise find the call already recorded as failed.
+      const providerCallId = await answerRequested();
+      const swept = await app.get(InboundCallbackService)
+        .expireUnsettled(new Date(Date.now() - 60_000));
+      expect(swept).toBe(0);
+      expect((await stateOf(providerCallId)).state).toBe("answer_requested");
     });
   });
 });

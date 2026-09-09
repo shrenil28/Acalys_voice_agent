@@ -350,6 +350,54 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
      * calls it: the only legitimate caller is a carrier Acalys configured, and it authenticates
      * with a carrier signature rather than an Acalys session.
      */
+    /**
+     * Held to the SAME signature standard as the voice webhook, and for a sharper reason: this
+     * is the only endpoint that can write `answered`. Unauthenticated, anyone could forge a
+     * connected call and walk past the state machine the voice path exists to protect.
+     */
+    "/carrier/twilio/status/{phoneNumberId}": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Twilio status callback",
+        description:
+          "Called by Twilio as a call's status changes. Settles whether the carrier actually "
+          + "connected the call we asked it to answer.\n\n"
+          + "Reconciliation is monotonic: a callback proposes a settlement and is applied only "
+          + "if it moves the admission forward from `answer_requested`. Duplicate and "
+          + "out-of-order callbacks are therefore no-ops by construction.\n\n"
+          + "Always answers 204 once authenticated. A carrier is reporting, not asking, and "
+          + "reporting whether the callback changed anything would leak the call's state.",
+        parameters: [{
+          name: "phoneNumberId", in: "path", required: true,
+          schema: { type: "string" },
+          description: "The registration Acalys wrote into the carrier's webhook configuration.",
+        }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/x-www-form-urlencoded": {
+              schema: {
+                type: "object",
+                properties: {
+                  CallSid: { type: "string", description: "Identifies which admission this settles." },
+                  CallStatus: { type: "string", description: "`in-progress` and `completed` with a non-zero duration are evidence the call connected; `busy`, `no-answer`, `failed` and `canceled` are evidence it did not. Anything else is not authoritative and changes nothing." },
+                  CallDuration: { type: "string", description: "Seconds. A `completed` call of zero seconds never connected." },
+                  AccountSid: { type: "string" },
+                  To: { type: "string" },
+                },
+                required: ["CallSid"],
+              },
+            },
+          },
+        },
+        responses: {
+          "204": { description: "The callback was authenticated and reconciled, whether or not it changed anything." },
+          "403": { description: "The request could not be proven to come from the carrier account that owns this registration." },
+          "503": { description: "Acalys could not verify or reconcile." },
+        },
+      },
+    },
+
     "/carrier/twilio/voice/{phoneNumberId}": {
       post: {
         tags: ["Telephony"],
