@@ -1,3 +1,23 @@
+# PHASE 3A.1 — CLOSED
+
+**Canonical baseline: `ddfdb28a1cae614936909069fe9a5aab10d9c471`** (merge of PR #27 into `main`,
+9 September 2026). Every round below is on that commit. Canonical GitHub Actions CI was green on
+the exact head SHA `2ea95bc298e10c58d1c3c8948dbeb238767ec56b` before merge: `repository-hygiene`,
+`frontend`, `backend`, `playwright-e2e`, `production-boot-gateway-smoke`, `containers`.
+
+Counts at close: **997 integration · 1102 unit · 103 contract.**
+
+The phase is closed. The two items below are follow-up GATES tracked against later work, not
+reopened rounds -- neither is a defect in what shipped, and both are stated in the code and in
+this ledger rather than implied.
+
+| Gate | What is missing | Why it is a gate, not a bug |
+| --- | --- | --- |
+| **LiveKit provider-side validation** | Whether a stored LiveKit key/secret is actually valid AT LiveKit is unchecked. Only whether the deployment can serve the project is. | LiveKit signs a JWT from the key AND secret together while a verification probe receives only the secret, so the existing probe contract structurally cannot mint one. The registry records this in `unverifiableReason` and the verifier reports such a credential as INCONCLUSIVE, never verified -- so nothing claims a check that did not happen. Closing it needs a credential-aware probe, which is its own slice. |
+| **Worker-fleet provisioning** | Serving an organization's LiveKit project still requires an operator to run a media worker registered with that project and list it in `LIVEKIT_ADDITIONAL_SERVED_PROJECT_URLS`. Nothing provisions that. | A worker connects outward to exactly one LiveKit server at startup, so this is a deployment-topology concern rather than a code path. The dangerous case is already unconfigurable: a project the deployment cannot serve is refused when the credential is saved, and again at provisioning. |
+
+---
+
 # Phase 3A.1 — per-organization provider credentials
 
 Opened 8 September 2026. Branch `slice/3b1-squads-persistence`.
@@ -66,10 +86,10 @@ checked is a Call that fails in front of a customer.
 | 3B | Provider error normalization | **ACCEPTED** — merged in PR #23 |
 | 3C | Voice failure falls back instead of ending the Call | **ACCEPTED** — merged in PR #23 |
 | 3D | Tool-header / key-rotation incompatibility | **ACCEPTED** — merged in PR #23 |
-| 4A | Usage recording and cost attribution | **COMPLETE (local); canonical CI pending** |
-| 4B | Per-organization quotas and their enforcement | **COMPLETE (local); canonical CI pending** |
-| 5 | Provider breadth: ElevenLabs voice | **COMPLETE (local); canonical CI pending** |
-| 5b | LiveKit per-organization credentials | **COMPLETE (local); canonical CI pending** |
+| 4A | Usage recording and cost attribution | **ACCEPTED** — merged in PR #26 |
+| 4B | Per-organization quotas and their enforcement | **ACCEPTED** — merged in PR #26 |
+| 5 | Provider breadth: ElevenLabs voice | **ACCEPTED** — merged in PR #27 |
+| 5b | LiveKit per-organization credentials | **ACCEPTED** — merged in PR #27 |
 | 6 | Per-organization Knowledge Base embedding credentials | **ACCEPTED** — merged in PR #25 |
 
 Rounds 3A-3D merged in [PR #23](https://github.com/shrenil28/Acalys_voice_agent/pull/23), and
