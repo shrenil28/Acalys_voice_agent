@@ -11,6 +11,7 @@ import { LiveKitSipAdminFactory } from "../../src/modules/telephony/livekit-sip-
 import { LiveKitSipBindingService } from "../../src/modules/telephony/livekit-sip-binding.service.js";
 import { LiveKitSipInboundTransport } from "../../src/modules/telephony/livekit-sip-inbound.transport.js";
 import { InboundRuntimeBridgeService } from "../../src/modules/calls/inbound/inbound-runtime-bridge.service.js";
+import { RuntimeProvisioningService } from "../../src/modules/runtime/runtime-provisioning.service.js";
 import {
   INBOUND_TELEPHONY_TRANSPORT, type InboundTelephonyTransport,
 } from "../../src/modules/calls/inbound/inbound-telephony-transport.js";
@@ -477,6 +478,51 @@ describe.sequential("livekit sip inbound transport", () => {
 
       expect(await bridge.markActive(admission.org_id, admission.call_id)).toBe("advanced");
       expect((await admissionOf("CA_bridge_ok")).state).toBe("active");
+    });
+
+    it("has exactly one dispatcher, and it is the SIP rule", async () => {
+      /**
+       * The duplicate-dispatch failure this guards against is silent and expensive.
+       *
+       * Two agents in one room both answer the caller, both bill, and both write to the same
+       * Call. So there is one authority: the long-lived SIP dispatch rule brings the runtime
+       * worker in, and Acalys' own web provisioning path must refuse the same Call rather than
+       * being a second way in.
+       */
+      const admission = await admissionOf("CA_bridge_ok");
+      const [resolution] = await sql<Array<{ assistant_version_id: string }>>`
+        SELECT assistant_version_id FROM call_runtime_resolutions WHERE call_id = ${admission.call_id}
+      `;
+      await expect(app.get(RuntimeProvisioningService).provision({
+        orgId: admission.org_id,
+        callId: admission.call_id,
+        providerIdempotencyKey: `acalys-call-${admission.call_id}`,
+        runtime: { assistantVersionId: resolution!.assistant_version_id },
+      } as never)).rejects.toMatchObject({ code: "CALL_NOT_WEB" });
+
+      // And nothing was created behind that refusal: still one session, still the dispatch
+      // identity the SIP worker committed.
+      const [sessions] = await sql<Array<{ n: string }>>`
+        SELECT count(*)::text AS n FROM runtime_sessions WHERE call_id = ${admission.call_id}
+      `;
+      expect(sessions!.n).toBe("1");
+      const [session] = await sql<Array<{ provider_agent_dispatch_id: string }>>`
+        SELECT provider_agent_dispatch_id FROM runtime_sessions WHERE call_id = ${admission.call_id}
+      `;
+      expect(session!.provider_agent_dispatch_id).toBe("job_1");
+    });
+
+    it("keeps the first worker's dispatch identity when a second attaches", async () => {
+      // A re-dispatched job must not overwrite the committed identity: the durable record of
+      // WHICH dispatch is running this call is what a later reconciliation reads.
+      const room = await bridged("CA_bridge_second");
+      const bridge = app.get(InboundRuntimeBridgeService);
+      await bridge.attachSipDispatch(room, "job_first");
+      await bridge.attachSipDispatch(room, "job_second");
+      const [session] = await sql<Array<{ provider_agent_dispatch_id: string }>>`
+        SELECT provider_agent_dispatch_id FROM runtime_sessions WHERE provider_room_name = ${room}
+      `;
+      expect(session!.provider_agent_dispatch_id).toBe("job_first");
     });
 
     it("refuses to attach a worker to a room no call froze", async () => {
