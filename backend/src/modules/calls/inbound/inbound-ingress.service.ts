@@ -170,6 +170,25 @@ export class InboundIngressService {
   }
 
   /**
+   * Record that the answer is ABOUT to be requested, before the instruction is produced.
+   *
+   * The transition is `admitted -> answer_requested`, and only from `admitted`: a retry that
+   * arrives while the row is already past that point must not rewind it, and the database
+   * refuses the move anyway. The update is scoped to the expected state rather than checked
+   * first, so two concurrent deliveries cannot both believe they were the one that advanced it.
+   */
+  async markAnswerRequested(admissionId: string): Promise<void> {
+    await this.database.db.update(inboundCallAdmissions).set({
+      state: "answer_requested",
+      answerRequestedAt: sql`clock_timestamp()`,
+      updatedAt: sql`clock_timestamp()`,
+    }).where(and(
+      eq(inboundCallAdmissions.id, admissionId),
+      eq(inboundCallAdmissions.state, "admitted"),
+    ));
+  }
+
+  /**
    * Claim this ringing phone, or discover somebody already has.
    *
    * `ON CONFLICT DO NOTHING` rather than a read-then-insert: two deliveries can reach two

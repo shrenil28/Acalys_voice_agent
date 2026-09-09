@@ -345,6 +345,63 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     ...PHONE_NUMBER_PATHS,
     ...FILES_KB_PATHS,
 
+    /**
+     * Carrier ingress. Documented because the application serves it, NOT because a customer
+     * calls it: the only legitimate caller is a carrier Acalys configured, and it authenticates
+     * with a carrier signature rather than an Acalys session.
+     */
+    "/carrier/twilio/voice/{phoneNumberId}": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Twilio inbound voice webhook",
+        description:
+          "Called by Twilio when a call arrives on a registered number. Authenticated by "
+          + "`X-Twilio-Signature` over the canonical public URL and the complete form body -- "
+          + "never by a session. The registration is identified by the path so credential "
+          + "resolution never depends on a field the caller controls.\n\n"
+          + "The response is a call-control instruction: a refusal returns TwiML whose only "
+          + "element is `<Reject>`, so the call is never answered and never billed. A 503 "
+          + "carries no TwiML at all, because an Acalys-side failure is not an instruction.",
+        parameters: [{
+          name: "phoneNumberId", in: "path", required: true,
+          schema: { type: "string" },
+          description: "The registration Acalys wrote into the carrier's webhook configuration.",
+        }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/x-www-form-urlencoded": {
+              schema: {
+                type: "object",
+                description: "Twilio's voice webhook parameters. Every parameter is covered by the signature, including ones this deployment does not read.",
+                properties: {
+                  CallSid: { type: "string", description: "The carrier's call identity, and the idempotency key for the resulting Acalys Call." },
+                  AccountSid: { type: "string" },
+                  To: { type: "string" },
+                  From: { type: "string" },
+                },
+                required: ["CallSid", "To"],
+              },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "A call-control instruction: either an answer, or TwiML whose only element is `<Reject>`.",
+            content: { "text/xml": { schema: { type: "string" } } },
+          },
+          "403": {
+            description: "The request could not be proven to come from the carrier account that owns this registration. Identical for an unknown registration, so the endpoint reveals nothing about which numbers exist.",
+            content: { "text/plain": { schema: { type: "string" } } },
+          },
+          "503": {
+            description: "Acalys could not decide. No call-control instruction is returned, and the carrier applies the retry policy configured on the number.",
+            content: { "text/plain": { schema: { type: "string" } } },
+          },
+        },
+      },
+    },
+
     "/assistant/{id}/draft": {
       post: {
         tags: ["Public Assistants"],

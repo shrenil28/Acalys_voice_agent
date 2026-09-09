@@ -75,3 +75,13 @@ process.env.LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET ?? "platform-sig
 process.env.LIVEKIT_ADDITIONAL_SERVED_PROJECT_URLS =
   process.env.LIVEKIT_ADDITIONAL_SERVED_PROJECT_URLS
   ?? "wss://shared.livekit.cloud,wss://p1.livekit.cloud,wss://p2.livekit.cloud,wss://acme.livekit.cloud";
+
+/**
+ * The public URL a carrier signs against.
+ *
+ * Deployment configuration rather than anything derived per request: a carrier signature covers
+ * the URL, and reconstructing it from `Host`/`X-Forwarded-*` would let the party being
+ * authenticated choose the message being verified.
+ */
+process.env.TELEPHONY_PUBLIC_BASE_URL =
+  process.env.TELEPHONY_PUBLIC_BASE_URL ?? "https://carrier.acalys.test";

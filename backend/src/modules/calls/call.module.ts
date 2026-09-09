@@ -15,6 +15,8 @@ import { CallSquadUniverseService } from "./call-squad-universe.service.js";
 import { CallService } from "./call.service.js";
 import { InboundAdmissionService } from "./inbound-admission.service.js";
 import { InboundIngressService } from "./inbound/inbound-ingress.service.js";
+import { CarrierWebhookService } from "./inbound/carrier-webhook.service.js";
+import { CarrierWebhookController } from "./inbound/carrier-webhook.controller.js";
 import { RuntimeModule } from "../runtime/runtime.module.js";
 import { env } from "../../config/env.js";
 import { RuntimeProvisioningService } from "../runtime/runtime-provisioning.service.js";
@@ -26,12 +28,12 @@ import { LiveKitWebCallTransportProvider } from "../runtime/livekit-web-call-tra
     PublicCallController,
     DashboardCallController,
     DashboardCallLogsController,
-    DashboardCallFilterOptionHydrationController,
-  ],
+    DashboardCallFilterOptionHydrationController, CarrierWebhookController],
   providers: [
     CallService,
     InboundAdmissionService,
     InboundIngressService,
+    CarrierWebhookService,
     CallSquadUniverseService,
     CallQueryService,
     CallDispatcherService,

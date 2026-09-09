@@ -1,0 +1,150 @@
+import { Body, Controller, Headers, HttpCode, Param, Post, Res } from "@nestjs/common";
+import type { FastifyReply } from "fastify";
+import { InboundIngressService } from "./inbound-ingress.service.js";
+import { CarrierWebhookService } from "./carrier-webhook.service.js";
+import { twilioRefusalDocument } from "./twilio-inbound.adapter.js";
+
+/**
+ * Where a carrier reaches Acalys.
+ *
+ * Carries no session guard, deliberately: a carrier has no Acalys session and never will. It is
+ * not unauthenticated -- a request is trusted only once its carrier signature verifies, which
+ * is a stronger check than a cookie because it proves the account, not merely a logged-in user. That check runs before any
+ * durable write, so a forged webhook leaves nothing behind -- no admission row, no Call, no
+ * event. On a system that bills per call, a record of a call that never happened IS the damage.
+ *
+ * ## The response is a call-control instruction
+ *
+ * Twilio answers by what this returns. That makes every response here a decision about whether
+ * a customer is charged, which is why the answering path commits `answer_requested` BEFORE the
+ * body is produced, and why `answered` is never written here at all -- this process cannot know
+ * whether its own response arrived.
+ */
+@Controller("carrier/twilio")
+export class CarrierWebhookController {
+  constructor(
+    private readonly carriers: CarrierWebhookService,
+    private readonly ingress: InboundIngressService,
+  ) {}
+
+  /**
+   * An inbound voice call on one registration.
+   *
+   * The registration is named by the PATH -- an identifier Acalys wrote into the carrier's
+   * configuration -- so which credential verifies this request never depends on a field the
+   * caller controls.
+   */
+  @Post("voice/:phoneNumberId")
+  @HttpCode(200)
+  async voice(
+    @Param("phoneNumberId") phoneNumberId: string,
+    @Headers("x-twilio-signature") signature: string | undefined,
+    @Body() body: unknown,
+    @Res() reply: FastifyReply,
+  ): Promise<void> {
+    const params = readFormParameters(body);
+    if (!params) return this.reject(reply);
+
+    let authenticated;
+    try {
+      authenticated = await this.carriers.authenticateTwilio({
+        phoneNumberId,
+        routePath: `/carrier/twilio/voice/${phoneNumberId}`,
+        signature: signature ?? "",
+        params,
+      });
+    } catch {
+      // This deployment cannot verify signatures at all -- a missing public base URL. Answering
+      // 403 would blame the carrier for our misconfiguration and send an operator hunting an
+      // attack that is not happening.
+      return this.unavailable(reply);
+    }
+    // One response for every authentication failure. A different status or body for "unknown
+    // number" would tell an unauthenticated caller which numbers this deployment serves.
+    if (authenticated.kind === "rejected") return this.reject(reply);
+
+    let outcome;
+    try {
+      outcome = await this.ingress.handle({
+        provider: "twilio",
+        providerCallId: authenticated.providerCallId,
+        dialled: authenticated.dialled,
+        caller: authenticated.caller,
+      });
+    } catch {
+      // Acalys could not decide. That is NOT a refusal -- refusing would tell the customer
+      // their configuration is wrong when our database was unreachable -- so no call-control
+      // instruction is returned at all and the carrier applies its retry policy.
+      return this.unavailable(reply);
+    }
+
+    if (outcome.kind === "refuse") {
+      if (outcome.disposition === "temporary_failure") return this.unavailable(reply);
+      return this.twiml(reply, twilioRefusalDocument(outcome.disposition));
+    }
+
+    /**
+     * Committed BEFORE the answering instruction is produced.
+     *
+     * The commit and the delivery of this response are not atomic. Writing `answered` here
+     * would assert that the carrier connected the call, which this process cannot know: it may
+     * crash before the bytes leave. `answer_requested` says only what is true -- that we are
+     * about to ask -- and the carrier's own callback settles whether it happened.
+     */
+    await this.ingress.markAnswerRequested(outcome.admissionId);
+    return this.twiml(reply, answeringDocument());
+  }
+
+  private twiml(reply: FastifyReply, document: string): void {
+    void reply.status(200).header("content-type", "text/xml; charset=utf-8").send(document);
+  }
+
+  /** A refusal that carries no reason. The caller learns nothing about why. */
+  private reject(reply: FastifyReply): void {
+    void reply.status(403).header("content-type", "text/plain; charset=utf-8").send("forbidden");
+  }
+
+  /**
+   * Acalys could not decide.
+   *
+   * No TwiML: a failure of ours is not a call-control instruction, and returning one would
+   * claim a decision had been reached. 503 is the carrier's cue to apply the retry policy
+   * configured on the number -- which is configured deliberately rather than assumed, because
+   * Twilio's default retry behaviour is not "retry every 5xx".
+   */
+  private unavailable(reply: FastifyReply): void {
+    void reply.status(503).header("content-type", "text/plain; charset=utf-8").send("unavailable");
+  }
+}
+
+/**
+ * The form body, or nothing.
+ *
+ * Every value must be a string: Twilio signs `key + value` concatenations, so a nested object
+ * or an array cannot be part of a signature Twilio produced. Rejecting the shape outright is
+ * safer than coercing it into one that verifies against something Twilio never sent.
+ */
+function readFormParameters(body: unknown): Record<string, string> | null {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return null;
+  const entries = Object.entries(body as Record<string, unknown>);
+  // A ceiling, so a hostile body cannot make signature validation expensive. Twilio's voice
+  // webhook sends far fewer than this.
+  if (entries.length > 200) return null;
+  const params: Record<string, string> = {};
+  for (const [key, value] of entries) {
+    if (typeof value !== "string") return null;
+    params[key] = value;
+  }
+  return params;
+}
+
+/**
+ * The answering document.
+ *
+ * A placeholder until the SIP bridge exists: it answers and holds the caller rather than
+ * connecting them to a runtime that is not wired yet. Deliberately explicit about that, so
+ * nobody reads this as a working media path.
+ */
+function answeringDocument(): string {
+  return '<?xml version="1.0" encoding="UTF-8"?><Response><Pause length="1"/></Response>';
+}

@@ -67,6 +67,20 @@ const EnvSchema = z.object({
    * `LIVEKIT_URL` is always served and does not need listing.
    */
   LIVEKIT_ADDITIONAL_SERVED_PROJECT_URLS: z.string().trim().default(""),
+  /**
+   * The PUBLIC base URL a carrier reaches this deployment on, e.g. `https://api.acalys.com`.
+   *
+   * Carrier signatures cover the URL that was requested, so verification needs to know it --
+   * and it may NOT be reconstructed from `Host`, `X-Forwarded-Host` or `X-Forwarded-Proto`.
+   * Those are attacker-controlled on any deployment that does not strip them, and letting a
+   * request choose the message we verify hands an attacker the ability to forge one. Behind a
+   * reverse proxy the request also arrives as `http://backend:4100/...` while the carrier
+   * signed `https://api.acalys.com/...`, so trusting the request would break every valid call.
+   *
+   * This is the same value written into the carrier's webhook configuration, which is why it
+   * is deployment configuration rather than anything derived per request.
+   */
+  TELEPHONY_PUBLIC_BASE_URL: z.string().trim().default(""),
   RUNTIME_AGENT_NAME: z.string().trim().min(1).max(63).default("acalys-web-runtime"),
   RUNTIME_AGENT_DEPLOYMENT: z.string().trim().max(63).default(""),
   RUNTIME_EXECUTION_LEASE_SECONDS: z.coerce.number().int().min(15).max(300).default(45),
