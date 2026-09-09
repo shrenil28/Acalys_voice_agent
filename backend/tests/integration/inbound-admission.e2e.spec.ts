@@ -3,6 +3,7 @@ import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import postgres from "postgres";
 import { createIntegrationApp, recreateTestDatabase } from "../helpers/integration-app.js";
 import { InboundAdmissionService } from "../../src/modules/calls/inbound-admission.service.js";
+import { InboundIngressService } from "../../src/modules/calls/inbound/inbound-ingress.service.js";
 import { json, signup } from "../helpers/files-kb-fixtures.js";
 
 /**
@@ -17,6 +18,7 @@ import { json, signup } from "../helpers/files-kb-fixtures.js";
 describe.sequential("inbound call admission", () => {
   let app: NestFastifyApplication;
   let admission: InboundAdmissionService;
+  let ingress: InboundIngressService;
   let sql: ReturnType<typeof postgres>;
   let cookie: string;
   let orgId: string;
@@ -85,6 +87,7 @@ describe.sequential("inbound call admission", () => {
     await recreateTestDatabase();
     app = await createIntegrationApp();
     admission = app.get(InboundAdmissionService);
+    ingress = app.get(InboundIngressService);
     sql = postgres(process.env.DATABASE_URL!, { max: 2, prepare: false });
 
     const owner = await signup(app, "inbound-owner@example.com", "Inbound Org");
@@ -404,6 +407,117 @@ describe.sequential("inbound call admission", () => {
       // provider request at all, so no third party can extend it. A regression that added one
       // would blow this by orders of magnitude, not by a margin.
       expect(p95).toBeLessThan(250);
+    });
+  });
+
+  describe("a carrier retry replays the decision rather than re-taking it", () => {
+    const deliver = (providerCallId: string, dialled: string) =>
+      ingress.handle({ provider: "twilio", providerCallId, dialled, caller: "+14155559999" });
+
+    it("creates exactly one Call for one ringing phone", async () => {
+      await registerNumber("+14155550400", { assistantId });
+      const providerCallId = `CA_one${Date.now()}`;
+
+      const first = await deliver(providerCallId, "+14155550400");
+      const second = await deliver(providerCallId, "+14155550400");
+
+      expect(first.kind).toBe("answer");
+      expect(second.kind).toBe("answer");
+      if (first.kind !== "answer" || second.kind !== "answer") return;
+      // The SAME Call. A second Call for one caller is a double charge and two Assistants
+      // answering one person.
+      expect(second.callId).toBe(first.callId);
+      expect(second.replayed).toBe(true);
+
+      const [count] = await sql<{ n: string }[]>`
+        SELECT count(*)::text AS n FROM calls WHERE id = ${first.callId}
+      `;
+      expect(count!.n).toBe("1");
+    });
+
+    it("keeps a refusal refused even after an operator fixes the configuration", async () => {
+      // The property that makes this a replay rather than a retry. A carrier redelivers seconds
+      // or minutes later, and configuration can change in between. Re-running admission would
+      // let one ringing phone be refused and then admitted.
+      const id = await registerNumber("+14155550401");
+      const providerCallId = `CA_fix${Date.now()}`;
+
+      const first = await deliver(providerCallId, "+14155550401");
+      expect(first).toMatchObject({ kind: "refuse", code: "number_not_routed", replayed: false });
+
+      // An operator routes the number. The fix is real, and it reaches the NEXT caller.
+      await sql`
+        UPDATE phone_numbers SET inbound_assistant_id = ${assistantId}, revision = revision + 1
+         WHERE id = ${id}
+      `;
+
+      const second = await deliver(providerCallId, "+14155550401");
+      expect(second).toMatchObject({ kind: "refuse", code: "number_not_routed", replayed: true });
+
+      // And the next caller does get through, which is what proves the fix took effect rather
+      // than the replay simply masking everything.
+      const next = await deliver(`CA_next${Date.now()}`, "+14155550401");
+      expect(next.kind).toBe("answer");
+    });
+
+    it("continues the same Call rather than resolving a newer version", async () => {
+      // A publish between two deliveries must not move an admitted call onto a newer Assistant
+      // version than the Call that already exists and is already running.
+      await registerNumber("+14155550402", { assistantId });
+      const providerCallId = `CA_ver${Date.now()}`;
+      const first = await deliver(providerCallId, "+14155550402");
+      expect(first.kind).toBe("answer");
+      if (first.kind !== "answer") return;
+
+      const [before] = await sql<{ v: string }[]>`
+        SELECT resolved_assistant_version_id AS v FROM calls WHERE id = ${first.callId}
+      `;
+
+      // Publish a new version of the same Assistant.
+      const patched = await app.getHttpAdapter().getInstance().inject({
+        method: "GET", url: `/dashboard/v1/assistants/${assistantId}`, headers: { cookie },
+      });
+      await app.getHttpAdapter().getInstance().inject({
+        method: "POST", url: `/dashboard/v1/assistants/${assistantId}/publish`,
+        headers: { cookie, "if-match": patched.headers.etag as string }, payload: {},
+      });
+
+      const second = await deliver(providerCallId, "+14155550402");
+      expect(second).toMatchObject({ kind: "answer", callId: first.callId, replayed: true });
+      const [after] = await sql<{ v: string }[]>`
+        SELECT resolved_assistant_version_id AS v FROM calls WHERE id = ${first.callId}
+      `;
+      expect(after!.v).toBe(before!.v);
+    });
+
+    it("does not guess while another delivery still holds the claim", async () => {
+      // Mid-flight: the first delivery claimed the row and has not committed. Refusing would
+      // decline a call about to be admitted; answering would connect one that may be refused.
+      // Saying "cannot determine" is the only honest answer, and it is a temporary failure
+      // rather than a customer-shaped refusal.
+      const providerCallId = `CA_race${Date.now()}`;
+      await sql`
+        INSERT INTO inbound_call_admissions (id, provider, provider_call_id, state)
+        VALUES (${`inadm_race${Date.now()}`}, 'twilio', ${providerCallId}, 'admitting')
+      `;
+      const outcome = await deliver(providerCallId, "+14155550400");
+      expect(outcome).toMatchObject({
+        kind: "refuse", disposition: "temporary_failure", code: "admission_unavailable",
+      });
+    });
+
+    it("records how long the decision took", async () => {
+      await registerNumber("+14155550403", { assistantId });
+      const providerCallId = `CA_lat${Date.now()}`;
+      await deliver(providerCallId, "+14155550403");
+
+      const [row] = await sql<{ admission_duration_ms: number | null }[]>`
+        SELECT admission_duration_ms FROM inbound_call_admissions
+         WHERE provider = 'twilio' AND provider_call_id = ${providerCallId}
+      `;
+      // Measured on the row that is written anyway, so p50/p95/p99 cost nothing extra to read.
+      expect(row!.admission_duration_ms).not.toBeNull();
+      expect(row!.admission_duration_ms!).toBeGreaterThanOrEqual(0);
     });
   });
 });

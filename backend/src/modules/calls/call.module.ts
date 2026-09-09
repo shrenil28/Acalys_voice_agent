@@ -14,6 +14,7 @@ import { CallQueryService } from "./call-query.service.js";
 import { CallSquadUniverseService } from "./call-squad-universe.service.js";
 import { CallService } from "./call.service.js";
 import { InboundAdmissionService } from "./inbound-admission.service.js";
+import { InboundIngressService } from "./inbound/inbound-ingress.service.js";
 import { RuntimeModule } from "../runtime/runtime.module.js";
 import { env } from "../../config/env.js";
 import { RuntimeProvisioningService } from "../runtime/runtime-provisioning.service.js";
@@ -30,6 +31,7 @@ import { LiveKitWebCallTransportProvider } from "../runtime/livekit-web-call-tra
   providers: [
     CallService,
     InboundAdmissionService,
+    InboundIngressService,
     CallSquadUniverseService,
     CallQueryService,
     CallDispatcherService,
@@ -48,6 +50,6 @@ import { LiveKitWebCallTransportProvider } from "../runtime/livekit-web-call-tra
         new CallDispatchOrchestratorService(dispatcher, transport),
     },
   ],
-  exports: [CallService, InboundAdmissionService, CallQueryService, CallDispatcherService, CallDispatchOrchestratorService, CALL_TRANSPORT_PROVIDER],
+  exports: [CallService, InboundAdmissionService, InboundIngressService, CallQueryService, CallDispatcherService, CallDispatchOrchestratorService, CALL_TRANSPORT_PROVIDER],
 })
 export class CallModule {}
