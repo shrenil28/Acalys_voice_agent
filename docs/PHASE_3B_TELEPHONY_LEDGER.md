@@ -1,3 +1,36 @@
+# PHASE 3B — TELEPHONY FOUNDATION ACCEPTED
+
+**Canonical telephony-foundation baseline: `b2f15160e6d34eb6eade98da790eca667720193c`**
+(merge of PR #35 into `main`, 9 September 2026). Canonical GitHub Actions CI was green on the
+exact pre-merge head `45e9a6c94d3c35401e970072aaec5bc65f2ba384`: `repository-hygiene`,
+`frontend`, `backend`, `playwright-e2e`, `production-boot-gateway-smoke`, `containers`.
+
+Counts at acceptance: **1058 integration · 1133 unit · 103 contract**, plus `build` and a native
+ESM import of `dist/app.module.js`.
+
+## What is safe about this baseline
+
+An inbound call can be authenticated, admitted and refused, and a carrier can settle whether it
+answered. What CANNOT happen is a call being answered by a deployment that has no way to carry
+it: `INBOUND_TELEPHONY_TRANSPORT` defaults to `disabled`, the readiness check runs after the
+carrier signature verifies, and an unavailable transport's `buildAnswer` throws rather than
+returning an inert document. Pointing a live carrier number at this baseline yields 503 and
+nothing written -- not dead air a customer pays for.
+
+## Carried forward as explicit gates
+
+| Gate | State |
+| --- | --- |
+| Real SIP bridge | absent. `livekit-sip` resolves to the unavailable transport on purpose -- setting the variable must not conjure a media path. |
+| `answered -> provisioning -> active` | accepted by the state machine, never driven. Needs the bridge. |
+| `expireUnsettled` | tested, not scheduled. Nothing invokes the crash sweep in production. |
+| Twilio retry policy | not provisioned on the number. The 503 path assumes a policy an operator must set; Twilio's default is not "retry every 5xx". |
+
+Inherited from Phase 3A.1 and still open: LiveKit provider-side key validation, and worker-fleet
+provisioning.
+
+---
+
 # PHASE 3B — TELEPHONY
 
 **Started from the Phase 3A.1 canonical baseline `ddfdb28a1cae614936909069fe9a5aab10d9c471`.**
