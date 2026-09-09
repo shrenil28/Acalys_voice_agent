@@ -1,0 +1,213 @@
+import { Injectable } from "@nestjs/common";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { Database } from "../../common/db/database.js";
+import {
+  assistants, assistantVersions, organizationConcurrencyLimits, phoneNumbers, squads,
+} from "../../common/db/schema.js";
+import { newId } from "../../common/security/ids.js";
+
+/**
+ * Deciding whether to answer an inbound carrier call, before answering it.
+ *
+ * Answering is the moment a call becomes connected and billable. Everything knowable must
+ * therefore be known first: an unrouted number, a deleted Assistant, an organization already at
+ * its concurrency limit. Discovering any of those afterwards means a customer paid for a leg
+ * that was never going to run.
+ *
+ * ## What may run here, and what may not
+ *
+ * ONLY local PostgreSQL state. No model, transcriber, voice or LiveKit request may sit on this
+ * path -- not a verification probe, not a room provisioning call, not a warm-up. A caller is
+ * listening to silence while this executes, and a slow third party must not be able to hold
+ * them there.
+ *
+ * That is a rule about the SHAPE of the code, not a performance target that can be traded away
+ * later: answering early to hide latency does not remove the latency, it converts it into the
+ * customer's money.
+ *
+ * ## Why refusal is not failure
+ *
+ * Every outcome here is a decision. A refusal is the system working -- it is the cheap half of
+ * the reason this stage exists -- so refusals carry a normalized code rather than an exception,
+ * and the caller of this service decides what the carrier hears.
+ */
+
+/** Every way an inbound call can be refused before it is answered. */
+export type InboundRefusalCode =
+  | "number_unknown"
+  | "number_not_registered"
+  | "number_not_routed"
+  | "route_target_missing"
+  | "route_target_unpublished"
+  | "organization_concurrency_exhausted";
+
+export type InboundAdmissionDecision =
+  | {
+      readonly outcome: "admit";
+      readonly orgId: string;
+      readonly phoneNumberId: string;
+      readonly assistantId: string;
+      readonly assistantVersionId: string;
+    }
+  | {
+      readonly outcome: "refuse";
+      readonly code: InboundRefusalCode;
+      /** Acalys' words about a category. Never a carrier's body. */
+      readonly message: string;
+      /** Present when resolution got far enough to know whose call this was. */
+      readonly orgId?: string;
+      readonly phoneNumberId?: string;
+    };
+
+const REFUSAL_MESSAGES: Record<InboundRefusalCode, string> = {
+  number_unknown: "No registration matches the dialled number.",
+  number_not_registered: "This number holds no carrier credentials, so a call on it cannot be answered.",
+  number_not_routed: "This number has no Assistant or Squad configured to answer it.",
+  route_target_missing: "The Assistant or Squad this number routes to no longer exists.",
+  route_target_unpublished: "The Assistant this number routes to has no published version.",
+  organization_concurrency_exhausted: "This organization is already at its concurrent call limit.",
+};
+
+@Injectable()
+export class InboundAdmissionService {
+  constructor(private readonly database: Database) {}
+
+  /**
+   * Decide, from local state alone, whether this call may be answered.
+   *
+   * Gates run cheapest-first and stop at the first refusal. That ordering is not only
+   * performance: a number that does not exist has no organization, so asking about its
+   * concurrency limit would be meaningless as well as wasteful.
+   */
+  async decide(dialled: string): Promise<InboundAdmissionDecision> {
+    const [number] = await this.database.db.select({
+      id: phoneNumbers.id,
+      orgId: phoneNumbers.orgId,
+      registrationStatus: phoneNumbers.registrationStatus,
+      hasCarrierSecret: sql<boolean>`${phoneNumbers.providerSecretCiphertext} IS NOT NULL`,
+      inboundAssistantId: phoneNumbers.inboundAssistantId,
+      inboundSquadId: phoneNumbers.inboundSquadId,
+    }).from(phoneNumbers).where(and(
+      eq(phoneNumbers.number, dialled),
+      // A deleted registration is not a number this deployment answers. Matching it and then
+      // refusing later would be the same answer at more cost.
+      isNull(phoneNumbers.deletedAt),
+    )).limit(1);
+
+    if (!number) return this.refuse("number_unknown");
+
+    // The gate is CARRIER CREDENTIALS, not the status label.
+    //
+    // `requires_setup` reads like an incomplete state and is not: it is what `register()`
+    // writes for a properly registered number, and the name refers to activation pending on
+    // the CARRIER's side. `legacy` is the historical rows, which carry no credentials at all.
+    // Refusing on the label would have refused every correctly registered number and admitted
+    // the ones with nothing to authenticate a carrier with.
+    if (!number.hasCarrierSecret) {
+      return this.refuse("number_not_registered", number.orgId, number.id);
+    }
+
+    // Squads are routable configuration but their entry Assistant resolution belongs to the
+    // Squad admission path, which is not yet wired for inbound. Refusing with a reason naming
+    // the gap is honest; answering and then failing to start would not be.
+    if (number.inboundSquadId !== null) {
+      const [squad] = await this.database.db.select({ id: squads.id }).from(squads).where(and(
+        eq(squads.orgId, number.orgId), eq(squads.id, number.inboundSquadId), isNull(squads.deletedAt),
+      )).limit(1);
+      if (!squad) return this.refuse("route_target_missing", number.orgId, number.id);
+      return this.refuse("route_target_unpublished", number.orgId, number.id);
+    }
+
+    if (number.inboundAssistantId === null) {
+      return this.refuse("number_not_routed", number.orgId, number.id);
+    }
+
+    const [assistant] = await this.database.db.select({ id: assistants.id })
+      .from(assistants).where(and(
+        eq(assistants.orgId, number.orgId),
+        eq(assistants.id, number.inboundAssistantId),
+        // Soft-deleted. The routing column still names it -- deliberately, so the refusal can
+        // say WHICH Assistant is gone rather than reporting the number as merely unrouted.
+        isNull(assistants.deletedAt),
+      )).limit(1);
+    if (!assistant) return this.refuse("route_target_missing", number.orgId, number.id);
+
+    // The version an inbound Call would execute. Resolved here rather than at provisioning
+    // because "this Assistant has never been published" is knowable now, and discovering it
+    // after answering costs a connected leg.
+    const [version] = await this.database.db.select({ id: assistantVersions.id })
+      .from(assistantVersions).where(and(
+        eq(assistantVersions.orgId, number.orgId),
+        eq(assistantVersions.assistantId, assistant.id),
+        sql`${assistantVersions.publishedAt} IS NOT NULL`,
+      )).orderBy(sql`${assistantVersions.publishedAt} DESC`).limit(1);
+    if (!version) return this.refuse("route_target_unpublished", number.orgId, number.id);
+
+    if (!(await this.hasConcurrencyHeadroom(number.orgId))) {
+      return this.refuse("organization_concurrency_exhausted", number.orgId, number.id);
+    }
+
+    return {
+      outcome: "admit",
+      orgId: number.orgId,
+      phoneNumberId: number.id,
+      assistantId: assistant.id,
+      assistantVersionId: version.id,
+    };
+  }
+
+  /**
+   * Whether the organization may start one more call.
+   *
+   * Read from the counter the dispatcher already maintains rather than by counting live calls.
+   * Counting would be a scan on the ringing path, and the counter is the same number the
+   * outbound path is limited by -- inbound and outbound sharing one limit is the point.
+   *
+   * A missing row means no limit has been provisioned for this organization; migration 0013
+   * creates one per organization by trigger, so its absence is a data gap rather than a
+   * licence to exceed a limit nobody set. It is treated as headroom because refusing every
+   * inbound call for an organization whose counter row is missing would be a far larger
+   * failure than briefly exceeding a limit.
+   */
+  private async hasConcurrencyHeadroom(orgId: string): Promise<boolean> {
+    const [row] = await this.database.db.select({
+      limit: organizationConcurrencyLimits.concurrencyLimit,
+      active: organizationConcurrencyLimits.activeLeaseCount,
+    }).from(organizationConcurrencyLimits)
+      .where(eq(organizationConcurrencyLimits.orgId, orgId)).limit(1);
+    if (!row) return true;
+    return hasConcurrencyHeadroom(row.limit, row.active);
+  }
+
+  private refuse(code: InboundRefusalCode, orgId?: string, phoneNumberId?: string): InboundAdmissionDecision {
+    return {
+      outcome: "refuse",
+      code,
+      message: REFUSAL_MESSAGES[code],
+      ...(orgId ? { orgId } : {}),
+      ...(phoneNumberId ? { phoneNumberId } : {}),
+    };
+  }
+}
+
+/** A new admission id, so callers do not reach for the id factory directly. */
+export function newInboundAdmissionId(): string {
+  return newId("inboundAdmission");
+}
+
+/**
+ * Whether one more concurrent call fits.
+ *
+ * Exported as a pure comparison because the counter it reads cannot be fabricated: a trigger
+ * holds `active_lease_count` equal to the number of unreleased `call_concurrency_leases`, and
+ * a lease requires a whole dispatch chain -- a job, an attempt and a Call. Exercising
+ * exhaustion end to end would therefore test the dispatcher's fixtures rather than this rule,
+ * so the boundary is asserted here directly and the integration suite covers that the gate
+ * consults the counter at all.
+ *
+ * At the limit is exhausted, not "one more allowed": a limit of 2 means two concurrent calls,
+ * not three.
+ */
+export function hasConcurrencyHeadroom(limit: number, active: number): boolean {
+  return active < limit;
+}

@@ -2102,3 +2102,35 @@ export const providerUsageEvents = pgTable(
       .on(table.orgId, table.providerKey, table.occurredAt),
   ],
 );
+
+/**
+ * The decision to answer an inbound carrier call, committed BEFORE the carrier is told to
+ * answer. Unique per (provider, provider_call_id), which is what makes a carrier retry map to
+ * one Call. See migration 0072.
+ */
+export const inboundCallAdmissions = pgTable(
+  "inbound_call_admissions",
+  {
+    id: text("id").primaryKey(),
+    provider: text("provider").notNull(),
+    providerCallId: text("provider_call_id").notNull(),
+    orgId: text("org_id").references(() => organizations.id, { onDelete: "cascade" }),
+    phoneNumberId: text("phone_number_id"),
+    callId: text("call_id"),
+    state: text("state").$type<
+      "admitting" | "refused" | "admitted" | "answer_requested" | "answered" | "provisioning" | "active"
+    >().notNull(),
+    refusalCode: text("refusal_code"),
+    refusalMessage: text("refusal_message"),
+    admissionDurationMs: integer("admission_duration_ms"),
+    receivedAt: timestamp("received_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    admittedAt: timestamp("admitted_at", { withTimezone: true, mode: "date" }),
+    answerRequestedAt: timestamp("answer_requested_at", { withTimezone: true, mode: "date" }),
+    answeredAt: timestamp("answered_at", { withTimezone: true, mode: "date" }),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("inbound_call_admissions_carrier_identity_idx")
+      .on(table.provider, table.providerCallId),
+  ],
+);

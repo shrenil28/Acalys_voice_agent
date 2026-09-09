@@ -13,6 +13,7 @@ import { CALL_TRANSPORT_PROVIDER, type CallTransportProvider } from "./call-tran
 import { CallQueryService } from "./call-query.service.js";
 import { CallSquadUniverseService } from "./call-squad-universe.service.js";
 import { CallService } from "./call.service.js";
+import { InboundAdmissionService } from "./inbound-admission.service.js";
 import { RuntimeModule } from "../runtime/runtime.module.js";
 import { env } from "../../config/env.js";
 import { RuntimeProvisioningService } from "../runtime/runtime-provisioning.service.js";
@@ -28,6 +29,7 @@ import { LiveKitWebCallTransportProvider } from "../runtime/livekit-web-call-tra
   ],
   providers: [
     CallService,
+    InboundAdmissionService,
     CallSquadUniverseService,
     CallQueryService,
     CallDispatcherService,
@@ -46,6 +48,6 @@ import { LiveKitWebCallTransportProvider } from "../runtime/livekit-web-call-tra
         new CallDispatchOrchestratorService(dispatcher, transport),
     },
   ],
-  exports: [CallService, CallQueryService, CallDispatcherService, CallDispatchOrchestratorService, CALL_TRANSPORT_PROVIDER],
+  exports: [CallService, InboundAdmissionService, CallQueryService, CallDispatcherService, CallDispatchOrchestratorService, CALL_TRANSPORT_PROVIDER],
 })
 export class CallModule {}

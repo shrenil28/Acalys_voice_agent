@@ -7,6 +7,7 @@ import { EncryptionService } from "../../src/common/crypto/encryption.service.js
 import { encryptedDomain } from "../../src/common/crypto/encrypted-domain-registry.js";
 import { permissionsForRole } from "../../src/common/security/permissions.js";
 import { PHONE_NUMBER_SCHEMAS } from "../../src/openapi/phone-number.openapi.js";
+import { hasConcurrencyHeadroom } from "../../src/modules/calls/inbound-admission.service.js";
 
 const twilio = { provider: "twilio", number: "+14155550123", accountSid: `AC${"a".repeat(32)}`, authToken: "test-provider-secret" };
 
@@ -87,5 +88,22 @@ describe("Phone number registration boundary", () => {
         if (variant.properties[field]) expect(variant.properties[field].writeOnly).toBe(true);
       }
     }
+  });
+});
+
+describe("inbound concurrency headroom", () => {
+  it("treats the limit as a ceiling, not a threshold to exceed", () => {
+    // A limit of 2 means two concurrent calls, not three. Getting this off by one would let
+    // every organization run one call more than it is entitled to, on every deployment.
+    expect(hasConcurrencyHeadroom(2, 0)).toBe(true);
+    expect(hasConcurrencyHeadroom(2, 1)).toBe(true);
+    expect(hasConcurrencyHeadroom(2, 2)).toBe(false);
+    expect(hasConcurrencyHeadroom(2, 3)).toBe(false);
+  });
+
+  it("refuses everything when the limit is zero", () => {
+    // Not reachable through the API today, but it is the shape of suspending an organization
+    // and must not read as "unlimited".
+    expect(hasConcurrencyHeadroom(0, 0)).toBe(false);
   });
 });
