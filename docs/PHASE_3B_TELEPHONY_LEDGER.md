@@ -29,11 +29,21 @@ Read from the baseline, not assumed.
 | `CallTransportProvider` | a real seam, with exactly one implementation: `LiveKitWebCallTransportProvider` |
 | Runtime provisioning | `if (call.type !== "webCall") throw CALL_NOT_WEB` |
 | Dispatcher | explicitly excludes `inboundPhoneCall` from outbound dispatch |
-| Phone number → Assistant | **does not exist.** `phone_numbers` has no `assistant_id` or `squad_id` |
+| Phone number → Assistant | **EXISTS**, in migration `0070_phone_number_routing.sql`: `inbound_target_kind` ('none' / 'assistant' / 'squad'), `inbound_assistant_id`, `inbound_squad_id`, a `fallback_destination`, a per-number Server URL and its credential reference |
 
-So the shape is honest: the control plane can represent a phone number and a phone Call, and
-the runtime refuses to execute one. Nothing pretends to work. What is missing is a telephony
-TRANSPORT, and the routing that decides which Assistant answers a number.
+So the shape is honest: the control plane can represent a phone number, its route and a phone
+Call, and the runtime refuses to execute one. Nothing pretends to work. What is missing is a
+telephony TRANSPORT.
+
+**Correction, 9 September 2026.** This section first stated that phone-number routing did not
+exist. That was wrong, and the error is recorded rather than quietly fixed because of how it
+happened: the survey read migration `0053` and stopped, instead of reading every migration that
+touches `phone_numbers`. Routing landed later, in `0070`, with a design better than the one
+this plan was about to duplicate -- a target-kind discriminator rather than two nullable ids
+inferred from each other, plus a fallback destination the duplicate had no concept of.
+
+The lesson is specific: "does X exist" is answered by searching the whole migration set and the
+schema, never by reading the migration that introduced the table.
 
 ## 2. The one constraint that shapes the phase
 
@@ -55,7 +65,7 @@ The ordering is forced, not preferential, in the same way 3A.1's was.
 
 | Slice | Boundary | Depends on |
 | --- | --- | --- |
-| **3B.1** | Inbound routing as CONFIGURATION: a phone number binds to an Assistant or a Squad, versioned and revision-guarded | nothing |
+| ~~3B.1~~ | ~~Inbound routing as configuration~~ -- **already delivered by `0070`, and under active parallel work.** Not this phase's to build. | — |
 | **3B.2** | Carrier credentials as first-class provider credentials, with the registry's `accepts_credential` rule applied to Twilio/Telnyx/Vonage/BYO-SIP | 3A.1 Round 1 |
 | **3B.3** | Inbound admission: a carrier webhook becomes an admitted `inboundPhoneCall` with a frozen resolution, or is refused | 3B.1, 3B.2 |
 | **3B.4** | SIP transport: a `CallTransportProvider` that bridges a carrier leg into a LiveKit room | 3B.3 |
@@ -63,9 +73,19 @@ The ordering is forced, not preferential, in the same way 3A.1's was.
 | **3B.6** | `transferCall` and DTMF send/receive | 3B.4 |
 | **3B.7** | Call status reconciliation against carrier truth, and carrier failure normalization into the existing owner taxonomy | 3B.4 |
 
-3B.1 is first because it is the only piece with no external dependency and the only one that is
-pure control plane. It is also the piece a customer can see working before any carrier is
-connected.
+With routing already delivered, the first slice this phase actually owns is **3B.2** (carrier
+credentials), and the ordering below is unchanged for everything after it.
+
+## 3A. Coordination with parallel work
+
+Phone-number routing is being worked on in parallel outside this phase. Two consequences,
+recorded so they are not rediscovered:
+
+- **This phase does not touch `phone_numbers` routing columns.** Anything needing them reads
+  them.
+- **Migration numbers must be reserved before use.** `0070` is taken. A slice here claims its
+  number by writing the file first and checking nothing else holds it, exactly as Phase 3A.1
+  and the Files/KB branch kept `0057`-`0059` and `0060`-`0064` apart.
 
 ## 4. Decisions to take before 3B.3, not during
 
