@@ -39,7 +39,14 @@ export type InboundRefusalCode =
   | "number_not_routed"
   | "route_target_missing"
   | "route_target_unpublished"
-  | "organization_concurrency_exhausted";
+  | "organization_concurrency_exhausted"
+  /**
+   * The organization has no concurrency row. Migration 0013 creates one per organization by
+   * trigger, so its absence is corruption -- and corruption must not read as unlimited
+   * capacity. Refused, and named distinctly so an operator sees an invariant breach rather
+   * than a customer at their limit.
+   */
+  | "concurrency_invariant_missing";
 
 export type InboundAdmissionDecision =
   | {
@@ -66,6 +73,7 @@ const REFUSAL_MESSAGES: Record<InboundRefusalCode, string> = {
   route_target_missing: "The Assistant or Squad this number routes to no longer exists.",
   route_target_unpublished: "The Assistant this number routes to has no published version.",
   organization_concurrency_exhausted: "This organization is already at its concurrent call limit.",
+  concurrency_invariant_missing: "This organization has no concurrency allocation, so no call can be admitted.",
 };
 
 @Injectable()
@@ -96,6 +104,11 @@ export class InboundAdmissionService {
 
     if (!number) return this.refuse("number_unknown");
 
+    // A STRUCTURAL gate: credentials exist, so there is material to authenticate the carrier
+    // with. It does not prove the carrier account is currently valid -- nothing local can, and
+    // asking the carrier would put a network call on the ringing path. The authoritative local
+    // check is the webhook signature, which runs immediately before this.
+    //
     // The gate is CARRIER CREDENTIALS, not the status label.
     //
     // `requires_setup` reads like an incomplete state and is not: it is what `register()`
@@ -107,25 +120,34 @@ export class InboundAdmissionService {
       return this.refuse("number_not_registered", number.orgId, number.id);
     }
 
-    // Squads are routable configuration but their entry Assistant resolution belongs to the
-    // Squad admission path, which is not yet wired for inbound. Refusing with a reason naming
-    // the gap is honest; answering and then failing to start would not be.
+    /**
+     * A Squad answers at its ENTRY member, which is an Assistant like any other.
+     *
+     * Resolved here rather than refused as unsupported. `squads.entry_assistant_id` is a real
+     * column with an organization-scoped composite foreign key, so the entry Assistant is
+     * knowable from local state exactly as a directly-routed one is -- and reporting an
+     * existing Squad as "unpublished" would name a reason that is simply false.
+     */
+    let targetAssistantId: string;
     if (number.inboundSquadId !== null) {
-      const [squad] = await this.database.db.select({ id: squads.id }).from(squads).where(and(
-        eq(squads.orgId, number.orgId), eq(squads.id, number.inboundSquadId), isNull(squads.deletedAt),
-      )).limit(1);
+      const [squad] = await this.database.db.select({ entryAssistantId: squads.entryAssistantId })
+        .from(squads).where(and(
+          eq(squads.orgId, number.orgId),
+          eq(squads.id, number.inboundSquadId),
+          isNull(squads.deletedAt),
+        )).limit(1);
       if (!squad) return this.refuse("route_target_missing", number.orgId, number.id);
-      return this.refuse("route_target_unpublished", number.orgId, number.id);
-    }
-
-    if (number.inboundAssistantId === null) {
+      targetAssistantId = squad.entryAssistantId;
+    } else if (number.inboundAssistantId !== null) {
+      targetAssistantId = number.inboundAssistantId;
+    } else {
       return this.refuse("number_not_routed", number.orgId, number.id);
     }
 
     const [assistant] = await this.database.db.select({ id: assistants.id })
       .from(assistants).where(and(
         eq(assistants.orgId, number.orgId),
-        eq(assistants.id, number.inboundAssistantId),
+        eq(assistants.id, targetAssistantId),
         // Soft-deleted. The routing column still names it -- deliberately, so the refusal can
         // say WHICH Assistant is gone rather than reporting the number as merely unrouted.
         isNull(assistants.deletedAt),
@@ -143,9 +165,8 @@ export class InboundAdmissionService {
       )).orderBy(sql`${assistantVersions.publishedAt} DESC`).limit(1);
     if (!version) return this.refuse("route_target_unpublished", number.orgId, number.id);
 
-    if (!(await this.hasConcurrencyHeadroom(number.orgId))) {
-      return this.refuse("organization_concurrency_exhausted", number.orgId, number.id);
-    }
+    const concurrency = await this.concurrencyVerdict(number.orgId);
+    if (concurrency !== "headroom") return this.refuse(concurrency, number.orgId, number.id);
 
     return {
       outcome: "admit",
@@ -163,20 +184,23 @@ export class InboundAdmissionService {
    * Counting would be a scan on the ringing path, and the counter is the same number the
    * outbound path is limited by -- inbound and outbound sharing one limit is the point.
    *
-   * A missing row means no limit has been provisioned for this organization; migration 0013
-   * creates one per organization by trigger, so its absence is a data gap rather than a
-   * licence to exceed a limit nobody set. It is treated as headroom because refusing every
-   * inbound call for an organization whose counter row is missing would be a far larger
-   * failure than briefly exceeding a limit.
+   * A MISSING row fails closed. Migration 0013 creates one per organization by trigger, so its
+   * absence is corruption -- and an earlier version of this returned "headroom" for it, which
+   * is the same as saying a broken invariant grants unlimited capacity. The failure an operator
+   * needs to see is the missing row, not an organization quietly running without a limit.
    */
-  private async hasConcurrencyHeadroom(orgId: string): Promise<boolean> {
+  private async concurrencyVerdict(
+    orgId: string,
+  ): Promise<"headroom" | "organization_concurrency_exhausted" | "concurrency_invariant_missing"> {
     const [row] = await this.database.db.select({
       limit: organizationConcurrencyLimits.concurrencyLimit,
       active: organizationConcurrencyLimits.activeLeaseCount,
     }).from(organizationConcurrencyLimits)
       .where(eq(organizationConcurrencyLimits.orgId, orgId)).limit(1);
-    if (!row) return true;
-    return hasConcurrencyHeadroom(row.limit, row.active);
+    if (!row) return "concurrency_invariant_missing";
+    return hasConcurrencyHeadroom(row.limit, row.active)
+      ? "headroom"
+      : "organization_concurrency_exhausted";
   }
 
   private refuse(code: InboundRefusalCode, orgId?: string, phoneNumberId?: string): InboundAdmissionDecision {
@@ -204,6 +228,9 @@ export function newInboundAdmissionId(): string {
  * exhaustion end to end would therefore test the dispatcher's fixtures rather than this rule,
  * so the boundary is asserted here directly and the integration suite covers that the gate
  * consults the counter at all.
+ *
+ * The MISSING-row case is not this function's: it is a verdict, not a comparison, and it fails
+ * closed in `concurrencyVerdict`.
  *
  * At the limit is exhausted, not "one more allowed": a limit of 2 means two concurrent calls,
  * not three.

@@ -2118,10 +2118,13 @@ export const inboundCallAdmissions = pgTable(
     phoneNumberId: text("phone_number_id"),
     callId: text("call_id"),
     state: text("state").$type<
-      "admitting" | "refused" | "admitted" | "answer_requested" | "answered" | "provisioning" | "active"
+      | "admitting" | "refused" | "admitted" | "answer_requested" | "answered"
+      | "provisioning" | "active" | "caller_abandoned" | "answer_failed" | "provisioning_failed"
     >().notNull(),
     refusalCode: text("refusal_code"),
     refusalMessage: text("refusal_message"),
+    failureCode: text("failure_code"),
+    failureMessage: text("failure_message"),
     admissionDurationMs: integer("admission_duration_ms"),
     receivedAt: timestamp("received_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
     admittedAt: timestamp("admitted_at", { withTimezone: true, mode: "date" }),

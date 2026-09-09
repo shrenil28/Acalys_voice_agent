@@ -41,10 +41,19 @@ CREATE TABLE inbound_call_admissions (
 
   state text NOT NULL,
 
-  -- Why a call was refused, in Acalys' words. Never a carrier's body: that is third-party text
-  -- and this value is read by an operator and may reach a customer.
+  -- Why the PRE-ANSWER decision said no. Only ever set on `refused`.
+  --
+  -- Acalys' words about a category, never a carrier's body: that is third-party text, and this
+  -- value is read by an operator and may reach a customer.
   refusal_code text,
   refusal_message text,
+
+  -- Why a call that WAS admitted did not go on to run. Deliberately a second pair rather than
+  -- reusing the refusal columns: "we decided not to take this call" and "we took it and then
+  -- something failed" are different events with different owners, and one column holding both
+  -- would make them indistinguishable in every report that reads it.
+  failure_code text,
+  failure_message text,
 
   -- ---------------------------------------------------------------------------
   -- The latency of the decision itself
@@ -62,35 +71,48 @@ CREATE TABLE inbound_call_admissions (
   updated_at timestamptz NOT NULL DEFAULT now(),
 
   -- ---------------------------------------------------------------------------
-  -- Six states, not seven
+  -- Ten states
   -- ---------------------------------------------------------------------------
   --
-  -- There is deliberately no `received` state. The ROW'S EXISTENCE is receipt, and making the
-  -- first durable action an insert in `admitting` gives the same information while making that
-  -- insert the idempotency claim -- the unique index below is what serialises two concurrent
-  -- carrier retries. A separate `received` write would add a round trip to the one path that
-  -- must be fast, to record something the row already says.
+  -- There is deliberately no `received`. The ROW'S EXISTENCE is receipt, and making the first
+  -- durable action an insert in `admitting` gives the same information while making that insert
+  -- the idempotency claim -- the unique index below is what serialises two concurrent carrier
+  -- retries. A separate `received` write would add a round trip to the one path that must be
+  -- fast, to record something the row already says.
   --
-  -- `answer_requested` and `answered` are NOT collapsed, because a crash between them is the
-  -- case recovery cannot guess: the carrier may or may not have received the answer. They are
-  -- permitted to occur in the same transaction, though, because for a carrier that answers by
-  -- RESPONDING TO THE WEBHOOK there is no window between them -- requiring both to be distinct
-  -- moments would make such an adapter unable to ever reach `answered`.
+  -- `answer_requested` and `answered` are SEMANTICALLY separate and may not be collapsed, even
+  -- for a carrier that answers by responding to the webhook. The commit and the delivery of
+  -- that response are not atomic: a process can commit and then crash before the response
+  -- reaches the carrier. `answered` therefore means the carrier PROVED it -- by callback or
+  -- reconciliation -- never that we intended to answer. They may be milliseconds apart; they
+  -- may not be the same write.
+  --
+  -- The three terminal failures are distinct from `refused` on purpose. `refused` means the
+  -- pre-answer decision said no, and nothing was ever attempted. Overloading it for a call we
+  -- admitted and then lost would erase the difference between "we declined" and "we failed",
+  -- which is the difference between a working system and a broken one.
   CONSTRAINT inbound_call_admissions_state_chk CHECK (state IN (
-    'admitting', 'refused', 'admitted', 'answer_requested', 'answered', 'provisioning', 'active'
+    'admitting', 'refused', 'admitted', 'answer_requested', 'answered', 'provisioning', 'active',
+    'caller_abandoned', 'answer_failed', 'provisioning_failed'
   )),
 
-  -- A refusal names its reason, and nothing else does. Without this, a refusal with no code
-  -- would be a call nobody can explain, and an admitted call carrying one would read as
-  -- refused to anything scanning for problems.
+  -- A refusal names its reason, and ONLY a refusal does.
   CONSTRAINT inbound_call_admissions_refusal_shape_chk CHECK (
     (state = 'refused') = (refusal_code IS NOT NULL)
   ),
 
+  -- A post-admission failure names its reason, and only those do.
+  CONSTRAINT inbound_call_admissions_failure_shape_chk CHECK (
+    (state IN ('caller_abandoned', 'answer_failed', 'provisioning_failed')) = (failure_code IS NOT NULL)
+  ),
+
   -- Past `admitted`, the row must name what it admitted. A state claiming a live call with no
   -- organization or Call attached cannot be acted on by anything.
+  --
+  -- `caller_abandoned` is exempt because a caller can hang up DURING admission, before the
+  -- resolution that would have named them.
   CONSTRAINT inbound_call_admissions_admitted_shape_chk CHECK (
-    state IN ('admitting', 'refused')
+    state IN ('admitting', 'refused', 'caller_abandoned')
     OR (org_id IS NOT NULL AND phone_number_id IS NOT NULL AND call_id IS NOT NULL)
   ),
 
@@ -127,36 +149,55 @@ COMMENT ON COLUMN inbound_call_admissions.admission_duration_ms IS
   'How long the pre-answer decision took. The carrier timeout is not the budget -- a caller hears silence long before a carrier gives up.';
 
 -- ---------------------------------------------------------------------------
--- A call moves forward, never back
+-- An explicit transition graph, not a ranking
 -- ---------------------------------------------------------------------------
 --
--- Recovery reads this column to decide what may already have happened externally. If a state
--- could move backwards, `answer_requested` could be rewritten to `admitting` and a second
--- answer issued for a call already connected -- the exact double-answer this table exists to
--- prevent.
+-- A rank comparison ("the new state must not be lower") is not the rule. It permits
+-- `admitted -> refused`, which would rewrite a call we took as one we declined, and
+-- `admitted -> active`, which would skip the two states recovery depends on. Only the edges
+-- below are legal, and every one of them is a thing that actually happens:
+--
+--   admitting        -> refused             the pre-answer decision said no
+--   admitting        -> admitted            it said yes
+--   admitting        -> caller_abandoned    the caller hung up while we were deciding
+--   admitted         -> answer_requested    committed BEFORE the answer leaves the process
+--   admitted         -> caller_abandoned    the caller hung up before we answered
+--   answer_requested -> answered            the CARRIER proved the call connected
+--   answer_requested -> answer_failed       the carrier proved it never did
+--   answered         -> provisioning        media and runtime are being brought up
+--   provisioning     -> active              the Assistant is running
+--   provisioning     -> provisioning_failed answered, then could not be run
+--
+-- `answer_requested -> answered` is the edge that makes this table worth having. It may only
+-- be taken on evidence FROM THE CARRIER, because the commit and the delivery of our response
+-- are not atomic: a process can commit and crash before the carrier ever receives it.
 CREATE OR REPLACE FUNCTION enforce_inbound_admission_transition() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
-  rank_of jsonb := '{
-    "admitting": 0, "refused": 1, "admitted": 1,
-    "answer_requested": 2, "answered": 3, "provisioning": 4, "active": 5
+  legal jsonb := '{
+    "admitting":        ["refused", "admitted", "caller_abandoned"],
+    "admitted":         ["answer_requested", "caller_abandoned"],
+    "answer_requested": ["answered", "answer_failed"],
+    "answered":         ["provisioning"],
+    "provisioning":     ["active", "provisioning_failed"]
   }'::jsonb;
-  old_rank integer := (rank_of ->> OLD.state)::integer;
-  new_rank integer := (rank_of ->> NEW.state)::integer;
 BEGIN
-  IF NEW.state IS DISTINCT FROM OLD.state AND new_rank < old_rank THEN
-    RAISE EXCEPTION 'inbound admission cannot move from % back to %', OLD.state, NEW.state
-      USING ERRCODE = '23514';
+  IF NEW.state IS DISTINCT FROM OLD.state THEN
+    -- A state with no outgoing edges is terminal: refused, caller_abandoned, answer_failed,
+    -- provisioning_failed and active. Naming them by their ABSENCE from the map above means a
+    -- new terminal state cannot be added and silently left mutable.
+    IF NOT (legal ? OLD.state) THEN
+      RAISE EXCEPTION 'inbound admission state % is terminal and cannot change', OLD.state
+        USING ERRCODE = '23514';
+    END IF;
+    IF NOT (legal -> OLD.state ? NEW.state) THEN
+      RAISE EXCEPTION 'inbound admission cannot move from % to %', OLD.state, NEW.state
+        USING ERRCODE = '23514';
+    END IF;
   END IF;
 
-  -- `refused` is terminal. A refusal that could later become admitted would mean a call we
-  -- told the carrier we would not take is answered anyway.
-  IF OLD.state = 'refused' AND NEW.state <> 'refused' THEN
-    RAISE EXCEPTION 'a refused inbound admission is terminal' USING ERRCODE = '23514';
-  END IF;
-
-  -- The carrier's identity for a call never changes. Rewriting it would move an admission
-  -- onto a different ringing phone and break the idempotency the unique index provides.
+  -- The carrier's identity for a call never changes. Rewriting it would move an admission onto
+  -- a different ringing phone and break the idempotency the unique index provides.
   IF NEW.provider IS DISTINCT FROM OLD.provider
      OR NEW.provider_call_id IS DISTINCT FROM OLD.provider_call_id THEN
     RAISE EXCEPTION 'inbound admission carrier identity is immutable' USING ERRCODE = '23514';
