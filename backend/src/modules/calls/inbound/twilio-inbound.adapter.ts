@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { CarrierDisposition } from "./inbound-disposition.js";
+import type { InboundAnswerPlan } from "./inbound-telephony-transport.js";
 
 /**
  * Twilio's inbound voice webhook: proving it is Twilio, reading it, and answering it.
@@ -93,6 +94,33 @@ export function parseTwilioInboundEvent(
 export function twilioRefusalDocument(disposition: Exclude<CarrierDisposition, "temporary_failure">): string {
   const reason = disposition === "busy" ? "busy" : "rejected";
   return `<?xml version="1.0" encoding="UTF-8"?><Response><Reject reason="${reason}"/></Response>`;
+}
+
+/**
+ * The TwiML that bridges a call to the media plane.
+ *
+ * Rendered from a carrier-neutral plan rather than built by whoever happens to be answering, so
+ * "where does this call go" is decided by the transport and "how does Twilio express it" is
+ * decided here. There is deliberately no version of this that produces a document without a
+ * destination: an answer with nothing behind it is dead air a customer pays for.
+ */
+export function twilioAnswerDocument(plan: InboundAnswerPlan): string {
+  const headers = Object.entries(plan.headers)
+    .map(([name, value]) => `${encodeURIComponent(name)}=${encodeURIComponent(value)}`)
+    .join("&");
+  const target = headers === "" ? plan.uri : `${plan.uri}?${headers}`;
+  return '<?xml version="1.0" encoding="UTF-8"?>'
+    + `<Response><Dial><Sip>${escapeXml(target)}</Sip></Dial></Response>`;
+}
+
+/** Only the five predefined entities; a SIP URI carries `&` and `=` routinely. */
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
 }
 
 /**

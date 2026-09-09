@@ -81,6 +81,14 @@ const EnvSchema = z.object({
    * is deployment configuration rather than anything derived per request.
    */
   TELEPHONY_PUBLIC_BASE_URL: z.string().trim().default(""),
+  /**
+   * Whether this deployment can carry an inbound call's media.
+   *
+   * `disabled` by DEFAULT, and that default is the safety property. Until a SIP bridge exists
+   * there is no media path, and a deployment that answered anyway would connect a caller to
+   * silence and bill them for it. Enabling this is a deliberate act by an operator who has one.
+   */
+  INBOUND_TELEPHONY_TRANSPORT: z.enum(["disabled", "livekit-sip"]).default("disabled"),
   RUNTIME_AGENT_NAME: z.string().trim().min(1).max(63).default("acalys-web-runtime"),
   RUNTIME_AGENT_DEPLOYMENT: z.string().trim().max(63).default(""),
   RUNTIME_EXECUTION_LEASE_SECONDS: z.coerce.number().int().min(15).max(300).default(45),

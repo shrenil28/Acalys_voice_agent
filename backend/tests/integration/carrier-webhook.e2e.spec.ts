@@ -7,6 +7,10 @@ import { EncryptionService } from "../../src/common/crypto/encryption.service.js
 import { phoneNumberSecretAad } from "../../src/modules/phone-numbers/phone-number-secret.js";
 import { twilioSignatureBase } from "../../src/modules/calls/inbound/twilio-inbound.adapter.js";
 import { InboundCallbackService } from "../../src/modules/calls/inbound/inbound-callback.service.js";
+import {
+  INBOUND_TELEPHONY_TRANSPORT, UnavailableInboundTelephonyTransport,
+  type InboundAnswerPlan, type InboundTelephonyTransport,
+} from "../../src/modules/calls/inbound/inbound-telephony-transport.js";
 import { json, signup } from "../helpers/files-kb-fixtures.js";
 
 /**
@@ -51,6 +55,49 @@ describe.sequential("carrier webhook boundary", () => {
       payload: new URLSearchParams(params).toString(),
     });
 
+  /**
+   * A transport that can carry a call, so the answering assertions stay meaningful.
+   *
+   * The production default refuses, which is the point of the boundary -- but a suite that only
+   * ever saw the refusal would stop testing admission, replay and `answer_requested` entirely.
+   * Injected by replacing the container's instance, the same seam the embedding provider uses.
+   */
+  const readyTransport: InboundTelephonyTransport = {
+    kind: "test-ready",
+    isReady: () => true,
+    buildAnswer: ({ callId }): InboundAnswerPlan => ({
+      kind: "sip",
+      uri: "sip:runtime@acalys.test",
+      headers: { "X-Acalys-Call-Id": callId },
+    }),
+  };
+
+  /**
+   * Swap the container's transport for the duration of one test.
+   *
+   * The methods are copied EXPLICITLY and bound, not spread. `Object.assign` takes only own
+   * enumerable properties, and a class instance keeps its methods on the prototype -- so
+   * spreading `UnavailableInboundTelephonyTransport` would silently leave the previous
+   * `isReady` in place and the test would pass against the wrong transport.
+   */
+  const withTransport = async <T>(transport: InboundTelephonyTransport, run: () => Promise<T>): Promise<T> => {
+    const container = app.get<Record<string, unknown>>(INBOUND_TELEPHONY_TRANSPORT);
+    const original = {
+      isReady: container.isReady,
+      buildAnswer: container.buildAnswer,
+      kind: container.kind,
+    };
+    container.isReady = () => transport.isReady();
+    container.buildAnswer = (request: Parameters<InboundTelephonyTransport["buildAnswer"]>[0]) =>
+      transport.buildAnswer(request);
+    container.kind = transport.kind;
+    try {
+      return await run();
+    } finally {
+      Object.assign(container, original);
+    }
+  };
+
   const admissionRows = () => sql<Array<{ n: string }>>`
     SELECT count(*)::text AS n FROM inbound_call_admissions
   `;
@@ -78,6 +125,19 @@ describe.sequential("carrier webhook boundary", () => {
     });
     const [owned] = await sql<{ org_id: string }[]>`SELECT org_id FROM assistants WHERE id = ${assistantId}`;
     orgId = owned!.org_id;
+
+    /**
+     * This suite runs with a transport that CAN carry a call.
+     *
+     * The production default refuses, and the block at the end of this file asserts exactly
+     * that. Everything else here is about admission, replay and the answering boundary, none of
+     * which would be exercised at all if every request stopped at the readiness gate.
+     */
+    const containerTransport = app.get<Record<string, unknown>>(INBOUND_TELEPHONY_TRANSPORT);
+    containerTransport.isReady = () => readyTransport.isReady();
+    containerTransport.buildAnswer = (request: Parameters<InboundTelephonyTransport["buildAnswer"]>[0]) =>
+      readyTransport.buildAnswer(request);
+    containerTransport.kind = readyTransport.kind;
 
     phoneNumberId = `pn_carrier${Date.now()}`;
     const sealed = encryption.encrypt(
@@ -474,6 +534,75 @@ describe.sequential("carrier webhook boundary", () => {
         .expireUnsettled(new Date(Date.now() - 60_000));
       expect(swept).toBe(0);
       expect((await stateOf(providerCallId)).state).toBe("answer_requested");
+    });
+  });
+
+  describe("a deployment that cannot carry a call does not answer one", () => {
+    const disabled = new UnavailableInboundTelephonyTransport();
+
+    it("returns 503 for a perfectly valid call, and writes nothing", async () => {
+      // The hazard this boundary removes: a real Twilio number pointed at this endpoint while
+      // no media path exists would have answered, connected a caller to silence, and billed
+      // them for it. Documentation calling the answer a placeholder is not a control.
+      const providerCallId = `CA_off${Date.now()}`;
+      const params = { CallSid: providerCallId, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+
+      const [beforeAdmissions] = await admissionRows();
+      const [beforeCalls] = await callRows();
+      const response = await withTransport(disabled, () => post(params, sign(params)));
+      const [afterAdmissions] = await admissionRows();
+      const [afterCalls] = await callRows();
+
+      expect(response.statusCode).toBe(503);
+      // No admission, no Call. There is no valid admission decision to take when Acalys cannot
+      // serve the call, so none is recorded.
+      expect(afterAdmissions!.n).toBe(beforeAdmissions!.n);
+      expect(afterCalls!.n).toBe(beforeCalls!.n);
+
+      const [row] = await sql<Array<{ state: string }>>`
+        SELECT state FROM inbound_call_admissions
+         WHERE provider = 'twilio' AND provider_call_id = ${providerCallId}
+      `;
+      expect(row).toBeUndefined();
+    });
+
+    it("returns no call-control instruction at all", async () => {
+      // Not a refusal either. `<Reject>` would tell the caller's carrier this number declined
+      // them, when the truth is that Acalys is unavailable -- a different fact with a different
+      // remedy, and one that must not be recorded against the customer's configuration.
+      const params = { CallSid: `CA_off2${Date.now()}`, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      const response = await withTransport(disabled, () => post(params, sign(params)));
+
+      expect(response.body).not.toContain("<Response>");
+      expect(response.body).not.toContain("<Reject");
+      expect(response.body).not.toMatch(/<Dial|<Say|<Play|<Pause/);
+    });
+
+    it("never writes answer_requested", async () => {
+      const providerCallId = `CA_off3${Date.now()}`;
+      const params = { CallSid: providerCallId, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      await withTransport(disabled, () => post(params, sign(params)));
+
+      const [any] = await sql<Array<{ n: string }>>`
+        SELECT count(*)::text AS n FROM inbound_call_admissions
+         WHERE state = 'answer_requested' AND provider_call_id = ${providerCallId}
+      `;
+      expect(any!.n).toBe("0");
+    });
+
+    it("still fails an unauthenticated request at the security boundary first", async () => {
+      // Readiness is checked AFTER the signature. Otherwise this endpoint would answer 503 to
+      // anyone, turning it into a probe for what a deployment can do.
+      const params = { CallSid: `CA_off4${Date.now()}`, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      const response = await withTransport(disabled, () => post(params, "forged-signature"));
+      expect(response.statusCode).toBe(403);
+    });
+
+    it("cannot be made to produce an answering document", async () => {
+      // The type permits asking; the implementation refuses. That is what makes the readiness
+      // check load-bearing rather than a convention a later caller can skip.
+      expect(disabled.isReady()).toBe(false);
+      expect(() => disabled.buildAnswer()).toThrow(/cannot be answered/i);
     });
   });
 });

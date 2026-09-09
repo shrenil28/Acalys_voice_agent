@@ -1,8 +1,11 @@
-import { Body, Controller, Headers, HttpCode, Param, Post, Res } from "@nestjs/common";
+import { Body, Controller, Headers, HttpCode, Inject, Param, Post, Res } from "@nestjs/common";
 import type { FastifyReply } from "fastify";
 import { InboundIngressService } from "./inbound-ingress.service.js";
 import { CarrierWebhookService } from "./carrier-webhook.service.js";
-import { twilioRefusalDocument } from "./twilio-inbound.adapter.js";
+import { twilioAnswerDocument, twilioRefusalDocument } from "./twilio-inbound.adapter.js";
+import {
+  INBOUND_TELEPHONY_TRANSPORT, type InboundTelephonyTransport,
+} from "./inbound-telephony-transport.js";
 import { InboundCallbackService, settlementFromTwilioStatus } from "./inbound-callback.service.js";
 
 /**
@@ -27,6 +30,7 @@ export class CarrierWebhookController {
     private readonly carriers: CarrierWebhookService,
     private readonly ingress: InboundIngressService,
     private readonly callbacks: InboundCallbackService,
+    @Inject(INBOUND_TELEPHONY_TRANSPORT) private readonly transport: InboundTelephonyTransport,
   ) {}
 
   /**
@@ -65,6 +69,20 @@ export class CarrierWebhookController {
     // number" would tell an unauthenticated caller which numbers this deployment serves.
     if (authenticated.kind === "rejected") return this.reject(reply);
 
+    /**
+     * Can this deployment carry a call at all?
+     *
+     * Asked BEFORE admission, and answered without touching the database. There is no valid
+     * admission decision to take when Acalys cannot serve the call: writing a `refused` row
+     * would blame the customer's configuration, and `busy` would blame their capacity, when in
+     * fact the media transport is not installed. Nothing is created -- no admission, no Call,
+     * no `answer_requested` -- and the carrier applies its retry policy.
+     *
+     * Deliberately AFTER the signature check. Asked earlier, this endpoint would let an
+     * unauthenticated caller probe what a deployment can do.
+     */
+    if (!this.transport.isReady()) return this.unavailable(reply);
+
     let outcome;
     try {
       outcome = await this.ingress.handle({
@@ -94,7 +112,11 @@ export class CarrierWebhookController {
      * about to ask -- and the carrier's own callback settles whether it happened.
      */
     await this.ingress.markAnswerRequested(outcome.admissionId);
-    return this.twiml(reply, answeringDocument());
+    return this.twiml(reply, twilioAnswerDocument(this.transport.buildAnswer({
+      orgId: outcome.orgId,
+      callId: outcome.callId,
+      admissionId: outcome.admissionId,
+    })));
   }
 
   /**
@@ -187,15 +209,4 @@ function readFormParameters(body: unknown): Record<string, string> | null {
     params[key] = value;
   }
   return params;
-}
-
-/**
- * The answering document.
- *
- * A placeholder until the SIP bridge exists: it answers and holds the caller rather than
- * connecting them to a runtime that is not wired yet. Deliberately explicit about that, so
- * nobody reads this as a working media path.
- */
-function answeringDocument(): string {
-  return '<?xml version="1.0" encoding="UTF-8"?><Response><Pause length="1"/></Response>';
 }
