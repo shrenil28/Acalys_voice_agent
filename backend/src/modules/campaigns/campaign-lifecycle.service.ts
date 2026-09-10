@@ -396,20 +396,45 @@ export class CampaignLifecycleService {
   }
 
   /** In-progress campaigns worth a dispatch pass, most-recently-started first. */
+  /**
+   * Take the next runnable campaigns, in rotation.
+   *
+   * Ordered by `last_serviced_at` rather than `started_at`, and the take is what STAMPS it. The
+   * previous ordering was stable, which meant the per-tick bound decided not how many campaigns
+   * ran but WHICH ones ever did: with more runnable campaigns than the bound, the same oldest N
+   * were chosen on every tick and the rest waited for one of them to stop being runnable. A
+   * ten-thousand-contact campaign does not stop being runnable for a long time, so a large
+   * campaign went instead of the others rather than merely before them.
+   *
+   * Stamping happens BEFORE any work, so a campaign that throws, finds nothing to claim, or is
+   * poisoned by a slow pre-dial server still yields its turn. That is what keeps one bad
+   * campaign from holding the front of the queue.
+   *
+   * `SKIP LOCKED` keeps two workers ticking at the same moment from contending on the same rows
+   * here. It does not stop them working the same campaign -- the row lock lives only for this
+   * statement, and concurrent workers sharing a campaign's contacts is the intended design.
+   */
   async runnableCampaignIds(limit = 100): Promise<string[]> {
-    const rows = await this.database.db.select({ id: campaigns.id }).from(campaigns)
-      .where(and(
-        eq(campaigns.status, "in-progress"),
-        sql`${campaigns.activeSlotCount} < ${campaigns.maxConcurrency}`,
-        sql`(${campaigns.dispatchDeadlineAt} IS NULL OR ${campaigns.dispatchDeadlineAt} > clock_timestamp())`,
-        sql`EXISTS (
-          SELECT 1 FROM campaign_contacts contact
-          WHERE contact.campaign_id = ${campaigns.id} AND contact.status = 'contact.pending'
-        )`,
-      ))
-      .orderBy(asc(campaigns.startedAt), asc(campaigns.id))
-      .limit(limit);
-    return rows.map((row) => row.id);
+    const rows = await this.database.db.execute<{ id: string }>(sql`
+      UPDATE ${campaigns} SET last_serviced_at = clock_timestamp()
+      WHERE ${campaigns.id} IN (
+        SELECT candidate.id FROM ${campaigns} AS candidate
+        WHERE candidate.status = 'in-progress'
+          AND candidate.active_slot_count < candidate.max_concurrency
+          AND (candidate.dispatch_deadline_at IS NULL OR candidate.dispatch_deadline_at > clock_timestamp())
+          AND EXISTS (
+            SELECT 1 FROM campaign_contacts contact
+            WHERE contact.campaign_id = candidate.id AND contact.status = 'contact.pending'
+          )
+        ORDER BY candidate.last_serviced_at ASC NULLS FIRST, candidate.started_at ASC, candidate.id ASC
+        LIMIT ${limit}
+        FOR UPDATE SKIP LOCKED
+      )
+      RETURNING ${campaigns.id}
+    `);
+    // Rotation decides who is taken; the tick still works them oldest-first so a campaign's own
+    // contacts keep their dial order relative to other campaigns started before it.
+    return [...rows].map((row) => row.id).sort();
   }
 
   private async recordTransitionTx(

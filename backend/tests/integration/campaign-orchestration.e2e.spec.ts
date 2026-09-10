@@ -1350,3 +1350,62 @@ describe("human and machine answers", () => {
       .where(eq(calls.id, callIds[0]!))).rejects.toThrow();
   });
 });
+
+/**
+ * No campaign starves behind another, however big the one in front of it is.
+ *
+ * The worker bounds how many campaigns it serves per tick, which is right -- unbounded fan-out
+ * across campaigns is how one tick starves everything else. What matters is that the bound
+ * limits how MANY are served, not WHICH ones ever are.
+ */
+describe("scheduler fairness", () => {
+  it("rotates through more runnable campaigns than one tick can serve", async () => {
+    // Four runnable campaigns and a bound of two: the ordering is what decides whether the last
+    // two ever run at all. Created oldest-first, so a stable started_at ordering would return
+    // the same first two on every tick.
+    const ids: string[] = [];
+    for (const name of ["first", "second", "third", "fourth"]) {
+      const campaign = await createCampaign(simple({ name: `fair-${name}`, customers: customers(4) }));
+      ids.push(campaign.id);
+    }
+
+    const servedPerTick: string[][] = [];
+    for (let tick = 0; tick < 4; tick += 1) {
+      servedPerTick.push(await lifecycle.runnableCampaignIds(2));
+    }
+
+    // Two per tick, never more: the bound still holds.
+    for (const served of servedPerTick) expect(served.length).toBe(2);
+
+    // And across four ticks every campaign was served, which a stable ordering could not do.
+    const everyoneServed = new Set(servedPerTick.flat());
+    for (const id of ids) expect(everyoneServed.has(id), id).toBe(true);
+  });
+
+  it("gives a newly started campaign a turn without waiting for a full cycle", async () => {
+    const established = await createCampaign(simple({ name: "fair-established", customers: customers(4) }));
+    await lifecycle.runnableCampaignIds(50);
+
+    // It has been served; a campaign created now has never been.
+    const fresh = await createCampaign(simple({ name: "fair-fresh", customers: customers(4) }));
+    const served = await lifecycle.runnableCampaignIds(1);
+
+    expect(served).toEqual([fresh.id]);
+    expect(served).not.toContain(established.id);
+  });
+
+  it("does not let a campaign that makes no progress hold the front of the queue", async () => {
+    // A campaign is stamped when it is TAKEN, not when it succeeds. A campaign that dispatches
+    // nothing therefore still yields its turn -- which is what stops one poisoned campaign, or
+    // one with a very slow pre-dial server, from blocking every campaign behind it.
+    const stuck = await createCampaign(simple({ name: "fair-stuck", customers: customers(4) }));
+    const other = await createCampaign(simple({ name: "fair-other", customers: customers(4) }));
+
+    const firstTick = await lifecycle.runnableCampaignIds(1);
+    expect(firstTick).toEqual([stuck.id]);
+    // Nothing was dispatched for it between the ticks; it is still runnable and still first by
+    // start order. Only the rotation key moved.
+    const secondTick = await lifecycle.runnableCampaignIds(1);
+    expect(secondTick).toEqual([other.id]);
+  });
+});

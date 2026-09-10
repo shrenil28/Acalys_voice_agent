@@ -2385,6 +2385,16 @@ export const campaigns = pgTable(
      */
     dispatchDeadlineAt: timestamp("dispatch_deadline_at", { withTimezone: true, mode: "date" }),
 
+    /**
+     * Round-robin key: when the worker last TOOK this campaign for a tick.
+     *
+     * Stamped before the work, so a campaign that errors or makes no progress still yields its
+     * turn. NULL sorts first, so a newly started campaign is served ahead of the rotation
+     * rather than behind all of it. Says when the campaign was last CONSIDERED -- deliberately
+     * not when it last dispatched, and not a lease.
+     */
+    lastServicedAt: timestamp("last_serviced_at", { withTimezone: true, mode: "date" }),
+
     startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }),
     endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),
     cancelledAt: timestamp("cancelled_at", { withTimezone: true, mode: "date" }),

@@ -71,6 +71,7 @@ Reserved for Campaigns: **0078–0082**. Nothing else on any branch may take the
 | `0081_campaign_indexes.sql` | The eligibility/claim/aggregate indexes, added separately so their plans can be reasoned about on their own |
 | `0082_campaign_call_rollup.sql` | The covering index behind `sortBy=duration` / `sortBy=cost`, replacing 0081's dialed index |
 | `0083_call_answer_classification.sql` | `calls.answer_kind` and its provenance, plus the trigger that makes the first observation final. A Call-domain migration, driven by a Campaign need — see §12a |
+| `0084_campaign_service_rotation.sql` | `campaigns.last_serviced_at` and the rotation index behind fair runnable-campaign selection — see §7a |
 
 **0082 is now used**, by the thing that actually needed it. The contact→Call uniqueness and the
 reconciliation access path both belonged in 0078 and 0079, where the constraints they enforce
@@ -528,6 +529,34 @@ of the rollup becomes index-only and the Calls side a primary-key probe; the pre
 leading column are identical, so keeping both would have meant maintaining two indexes over the
 same rows for the same queries.
 
+### §7a. Fairness — the bound was limiting the wrong thing
+
+The worker takes a bounded number of runnable campaigns per tick
+(`CAMPAIGN_WORKER_MAX_CAMPAIGNS_PER_TICK`, default 25). The bound is right: unbounded fan-out
+across campaigns is how one tick starves everything else. The **ordering** was not:
+
+```sql
+ORDER BY started_at ASC, id ASC LIMIT 25
+```
+
+That is stable. With more than 25 runnable campaigns, the same oldest 25 were selected on every
+tick, forever, and the 26th ran only once one of them stopped being runnable — which a
+ten-thousand-contact campaign does not do for a long time. A large campaign did not go *before*
+the others; it went **instead of** them, and nothing in the system noticed.
+
+Migration **0084** adds `campaigns.last_serviced_at` and makes selection a rotation: the take is
+an atomic `UPDATE ... RETURNING` that stamps the key *before* any work happens, so a campaign
+that throws, claims nothing, or is poisoned by a slow pre-dial server still yields its turn.
+NULL sorts first, so a newly started campaign is served ahead of the rotation rather than behind
+all of it. `SKIP LOCKED` keeps two workers ticking simultaneously from contending on the same
+rows; it does not stop them sharing a campaign's contacts, which is the intended design.
+
+The bound now limits how **many** campaigns are served per tick rather than **which** campaigns
+are ever served. Three tests hold it, and each fails under the previous ordering: four runnable
+campaigns against a bound of two are all served within four ticks; a newly started campaign does
+not wait a full cycle; and a campaign that dispatches nothing does not keep the front of the
+queue.
+
 ### §12a. Who answered, and why it stopped being a substring search
 
 `callMetrics.connected` and `callMetrics.voicemail` were separated like this:
@@ -697,6 +726,7 @@ work has caused a telephone to ring**, and nothing below should be read as claim
 | BACKOFF PLAN EXECUTION | **PASS** | `type`, `maxRetries`, `excludedStatusCodes` drive delivery. §10a |
 | PAYLOAD ENCRYPTION (`encryptedPaths`) | **PASS** | Shared AEAD primitive with the runtime Tool path; encryption and signing share one credential resolution. §10a |
 | STATIC EGRESS | **PASS (deployment-gated)** | Pinned CONNECT tunnel; fails closed where unconfigured. §10a |
+| SCHEDULER FAIRNESS | **PASS** | Round-robin rotation stamped before the work; bound limits how many are served, not which. §7a |
 | ANSWER CLASSIFICATION (evidence + consumer) | **PASS** | Authoritative `answer_kind` on the Call; first observation immutable by trigger; replay and contradiction proven; counters read evidence, never prose. §12a |
 | AUTOMATIC VOICEMAIL DETECTION (producer) | **EXTERNAL-RESOURCE BLOCKED** | No carrier AMD signal exists to call `recordAnswerDetection`; same dependency that paused Phase 3B.5. §12a |
 | DURATION / COST SORT | **PASS** | Real Call rollups, both directions, zero-Call campaigns retained, pagination stable; migration 0082. §10b |
