@@ -59,6 +59,28 @@ As applicable, acceptance requires:
 
 If any mandatory gate fails or is unverified, remain on the same slice and repair it.
 
+## Verify externally mutating operations, do not trust the exit code
+
+An operation that changes state outside this repository -- a PR body, a label, a release, a
+provider resource -- is not confirmed by its command succeeding. Read the state back and assert
+it is what was intended.
+
+This is not hypothetical. `gh pr edit --body-file` returned exit code 0 while silently failing
+on an unrelated GitHub GraphQL deprecation (`Projects (classic) is being deprecated`), leaving
+the PR body completely unchanged. It was caught only because the body was read back and grepped
+for a phrase that should have been in it; the fix was to PATCH through the REST API instead. A
+report of "PR body updated" would otherwise have been false, and the reviewer would have read a
+description of a design that no longer existed.
+
+The rule generalises to every provider write this system makes, which is why the SIP binding
+and carrier-number reconcilers already end every apply pass by reading the object back. Apply it
+to tooling too:
+
+- after editing a PR body/title, read it back and assert on its content;
+- after a merge, assert the resulting state and the merge SHA rather than the command's success;
+- after provisioning a provider resource, observe it -- and where the provider cannot report a
+  field back (an inbound trunk's password, for instance), record explicit write evidence instead.
+
 ## Vapi parity rule
 
 Observable behavior is in scope down to minor controls. Filters, cursor semantics, query parameters, deep links, deleted historical resources, stale conflicts, retry states, and tiny dashboard actions all count as product behavior. Do not leave mock/localStorage behavior behind a UI and call the feature complete.

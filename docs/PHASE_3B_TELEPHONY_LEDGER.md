@@ -1,3 +1,101 @@
+# PHASE 3B.4 — ACCEPTED, CODE-COMPLETE, NOT YET PROVIDER-ACCEPTED
+
+**Canonical Phase 3B.4 code-level SIP baseline: `3ea9e3112e8359ba012c72e13ce36587b011df04`**
+(squash merge of PR #36 into `main`, 10 September 2026). Its tree is identical to the reviewed
+head `ea445eb15971282571d96d269e8710870114bcef`, on which canonical GitHub Actions CI run
+`34429940820` was green across all six jobs: `repository-hygiene`, `frontend`, `backend`,
+`playwright-e2e`, `production-boot-gateway-smoke`, `containers`.
+
+Counts at acceptance: **1185 unit · 1117 integration · 103 contract · 349 frontend behavior**,
+plus both builds, native ESM import of every entrypoint, and API + all three workers booted from
+`dist`. Migrations `0074`-`0077`.
+
+## The distinction this banner exists to hold
+
+> **Inbound PSTN/SIP is code-complete and production-safe-by-default. It is NOT provider-accepted.**
+
+Every layer is proven against a fake provider and a real PostgreSQL. What has never happened is
+a real call: LiveKit accepting the trunk and rule Acalys asks for, a real Twilio INVITE landing
+in the expected room, and a caller hearing an Assistant. Until that succeeds under the failure
+and retry cases below, inbound telephony is not production-ready, and nothing in this repository
+should describe it as such.
+
+`INBOUND_TELEPHONY_TRANSPORT` remains `disabled` by default. Merging this baseline changes
+nothing on a live deployment until an operator sets it.
+
+## What is settled and must not be relitigated without new provider evidence
+
+- **The LiveKit project is the SIP infrastructure isolation boundary.** Trunk selection happens
+  before authentication, so credentials cannot disambiguate two wildcard trunks in one project.
+  Proven by executing `livekit/protocol v1.51.0`; see the constraint section below.
+- Organizations sharing a project share its trunk and SIP credential. A private boundary comes
+  from bringing a private LiveKit project.
+- Rotation is fenced on genuinely live execution, read from the runtime session -- never from a
+  terminal `active` admission state.
+
+## Carried forward
+
+| Gate | State |
+| --- | --- |
+| **Real provider acceptance (3B.5)** | **The next gate, and the one that matters.** Scope recorded below. |
+| Worker-fleet provisioning | Inherited from 3A.1. It is what makes private-project isolation self-service rather than a support ticket. |
+| LiveKit provider-side key validation | Inherited from 3A.1. Still unverified; only serveability is checked. |
+| Collecting a binding for a project no organization uses | Bindings are keyed by server; an idle one costs a row and a reconciliation pass. |
+| Deprovisioning a retired binding's remote objects | Needs the credential that made retirement necessary. |
+| Upstream: auth-based wildcard trunk disambiguation | Tracked, non-blocking. |
+
+---
+
+# PHASE 3B.5 — REAL PROVIDER TELEPHONY ACCEPTANCE
+
+**Branch: `slice/3b5-real-provider-telephony-acceptance`, from `3ea9e311`.**
+
+Narrow but deep. This slice adds no fake-provider telephony features; it proves the existing
+ones against real Twilio and real LiveKit, or finds out where they are wrong.
+
+The chain that has to work end to end:
+
+```
+real Twilio number
+  -> real signed inbound webhook
+  -> Acalys admission
+  -> frozen SIP binding + UUID room
+  -> real TwiML <Dial><Sip>
+  -> real LiveKit wildcard trunk
+  -> real trunk-scoped callee dispatch rule
+  -> the EXPECTED UUID room
+  -> real SIP participant
+  -> exactly one runtime worker
+  -> real STT -> real LLM -> real TTS
+  -> caller hears the Assistant
+  -> two-way conversation
+  -> interruption / barge-in
+  -> hangup
+  -> signed Twilio callback
+  -> runtime/session termination
+  -> usage, artifacts, reconciliation, cleanup
+```
+
+A hard acceptance gate, not a smoke call. Minimum scenarios:
+
+| # | Scenario | What it would catch |
+| --- | --- | --- |
+| 1 | Normal inbound call | The chain above, at all |
+| 2 | Concurrent callers to one number | The room-per-call design under real load |
+| 3 | Duplicate / retried voice webhook | **Two SIP legs or two agents** -- the sharpest one. Acalys-side idempotency is proven; whether a carrier retry produces a second INVITE is not. |
+| 4 | Caller hangup during provisioning | `caller_abandoned` versus `provisioning_failed` on real timing |
+| 5 | Carrier hangup after `active` | Session termination and artifact finalisation |
+| 6 | Invalid SIP credential | That LiveKit actually rejects, and how Acalys observes it |
+| 7 | Temporarily missing LiveKit trunk / rule | Reconciliation adopting rather than duplicating |
+| 8 | Runtime-worker failure and restart | Fencing and recovery against a live dialog |
+| 9 | BYO-LiveKit project | Private trunk, credential and dispatch rule end to end |
+
+Scenario 3 is the one to design for first. Everything upstream of the carrier is idempotent by
+construction here; what no test in this repository can currently establish is what Twilio does
+on the wire when it retries a voice webhook that already produced a `<Dial><Sip>`.
+
+---
+
 # PHASE 3B.4 P0 — THE ROTATION FENCE, CORRECTED TWICE
 
 Found in the second review of PR #36. The fence built for the first round was right in intent
