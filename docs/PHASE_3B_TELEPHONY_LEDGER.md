@@ -1,3 +1,63 @@
+# ACTION REGISTER — everything currently waiting on someone
+
+Compiled when telephony was paused. Split by who can actually do it, because most of the
+telephony backlog is not waiting on engineering.
+
+## A. Needs YOU — external, paid, or dashboard-only
+
+| # | Action | Unblocks | Cost |
+| --- | --- | --- | --- |
+| A1 | **Upgrade Twilio and buy a voice number.** Trials no longer include one. | Every carrier-facing gate: real webhook, carrier adapter, Twilio -> LiveKit SIP | ~$20 top-up; number ~$1.15/mo |
+| A2 | **Or rent the LiveKit-managed US number** (Cloud -> Telephony -> Phone Numbers). | Real PSTN -> LiveKit -> runtime -> STT/LLM/TTS. Bypasses the Twilio adapter, so it does NOT close carrier acceptance. | Free on Build plan |
+| A3 | **Verify `+919723611323` under Twilio Verified Caller IDs.** Trial rejects inbound from unverified numbers, and that list is empty. | Any Twilio inbound test | Free |
+| A4 | **Send the LiveKit support ticket** for the `404 No trunk found`. Written and ready in this ledger; never sent. | The direct-SIP path, currently INCONCLUSIVE | Free |
+| A5 | **Assign a rented number to a dispatch rule in the dashboard.** No SDK or CLI exposes a Phone Numbers API. | Any LiveKit-native PSTN test | Free |
+| A6 | **Be present with a headset.** Audio and barge-in verdicts cannot be taken from logs. | `REAL TWO-WAY AUDIO`, `REAL BARGE-IN` | Free |
+| A7 | **Decide: $5 OpenAI top-up?** The runtime currently points at a third-party OpenAI-compatible gateway on free models. | `DIRECT OPENAI PROVIDER`, currently NOT TESTED | $5 |
+
+## B. Needs a DECISION from you before work starts
+
+| # | Question | Why it blocks |
+| --- | --- | --- |
+| B1 | **3B.7 scope:** reconcile the `calls` table against carrier truth (status, duration, ended reason -- meaning carrier-driven Call state transitions that touch the 3B.3 state machine), or only normalize carrier failures into the owner taxonomy without touching Call lifecycle? | Changes the slice shape materially. The ledger phrase "Call status reconciliation" suggests the former. |
+| B2 | **`OPENAI_BASE_URL`:** promote to its own PR, or leave parked? | Sits on `acceptance/3b5-real-livekit-sip` (`4a9a130`), approved but deliberately not on main. |
+| B3 | **Carrier breadth priority:** Vonage, Telnyx, BYO-SIP. Only Twilio has an adapter. | A programme, not a slice. Needed for Vapi-level parity. |
+
+## C. Needs a CODING SESSION — no external dependency
+
+These can all be implemented now; only their *acceptance* is blocked.
+
+| # | Work |
+| --- | --- |
+| C1 | **Campaigns** -- the agreed next slice |
+| C2 | 3B.5 Outbound: `outboundPhoneCall` through the SIP transport |
+| C3 | 3B.6 `transferCall` and DTMF send/receive |
+| C4 | 3B.7 carrier status reconciliation (after B1) |
+| C5 | Worker-fleet provisioning (inherited 3A.1) -- what makes private-project isolation self-service |
+| C6 | LiveKit provider-side key validation (inherited 3A.1) |
+| C7 | Binding GC for projects no organization uses |
+| C8 | Deprovisioning a retired binding's remote trunk and rule |
+
+## D. Housekeeping on this machine
+
+| # | Item | Note |
+| --- | --- | --- |
+| D1 | **18 stale `acalys-test-postgres-*` containers** | Left by integration runs. `docker rm` them. |
+| D2 | **API on :4100 and cloudflared still running** | The tunnel URL is stale for any future test; a *named* tunnel would survive restarts. |
+| D3 | **Ten stale local branches** | `acceptance/3b5-real-livekit-sip` and `slice/3b4-livekit-sip-transport` are worth keeping; the rest look abandoned. |
+| D4 | **`backend/.env` holds live third-party secrets** | Deepgram key, the apinex gateway key, LiveKit key/secret. Gitignored and verified clean, but real. |
+| D5 | **`.env.example` incident** | Real LiveKit credentials were pasted into the tracked template once. Caught before commit, moved, template restored. Worth remembering: `.env.example` ships in the repo. |
+
+## E. Process lessons worth keeping
+
+| # | Lesson |
+| --- | --- |
+| E1 | **An externally mutating command succeeding is not evidence it worked.** `gh pr edit` returned 0 while silently failing on a GitHub GraphQL deprecation, leaving the PR body unchanged. Recorded in `docs/ORCHESTRATION.md`. |
+| E2 | **Same class, second occurrence:** a docs commit landed on the wrong branch, so `git push origin main` was a silent no-op. Caught only by a failing branch delete. Verify the resulting state, not the exit code. |
+| E3 | **`attachSipDispatch()` refusing arbitrary rooms is a correlation invariant**, not an inconvenience. It was tempting to weaken it to make acceptance easier. Do not. |
+
+---
+
 # PHASE 3B — PAUSED. EVERYTHING STILL OUTSTANDING, IN ONE PLACE
 
 Telephony is set down here deliberately, not abandoned. Work resumes only on an explicit
