@@ -1,3 +1,84 @@
+# PHASE 3B.4 P0 — THE ROTATION FENCE, CORRECTED TWICE
+
+Found in the second review of PR #36. The fence built for the first round was right in intent
+and wrong in two mechanisms.
+
+## 1. Rotation and admission were not serialized
+
+`rotateSecret` counted live calls and then wrote, with no lock shared with admission. Classic
+write skew:
+
+```
+T1 rotation:  count = 0
+T2 inbound:   reads the binding as READY at generation N
+T1:           persists N+1, stands the binding down, changes LiveKit to N+1
+T2:           admits and is answered with generation N
+```
+
+The carrier receives credential N moments before LiveKit stops accepting it, and the caller
+never connects. Nothing reports a failure.
+
+Both sides now take the binding's row lock, and the locks conflict:
+
+| | lock | then |
+| --- | --- | --- |
+| admission | `FOR SHARE`, inside the transaction that commits `admitted` | revalidates every readiness condition under it |
+| rotation | `FOR UPDATE`, before counting anything | counts live calls, then writes |
+
+Shared on the admission side deliberately: concurrent admissions are not in conflict with each
+other and must not queue behind each other on a busy number. Only the two orderings are
+possible, and both are safe — admission first commits a live call that rotation then counts and
+defers on; rotation first stands the binding down, and admission's revalidation refuses rather
+than admitting against a generation about to be replaced.
+
+**The controller's readiness read is a precheck, not authority.** It keeps an unservable
+deployment from writing anything; correctness lives in the transaction that commits `admitted`.
+
+### The claim had to move with it
+
+Binding revalidation is a new way for admission to fail *after* the `admitting` claim existed —
+and the claim used to commit on its own. Any such failure left a row nothing would ever move,
+and every later retry of that CallSid replayed it as `admission_unavailable`: a transient
+problem became a permanently unanswerable call.
+
+The claim is now inside the same transaction as the decision, so a rollback removes it. Two
+concurrent deliveries still cannot both admit — the unique index makes the loser wait for the
+winner to commit and then read what it wrote, which is a better answer than the `admitting`
+replay it used to get.
+
+## 2. `active` is terminal, so it could not be the liveness test
+
+The admission state machine has no outgoing edge from `active`. That table records the admission
+and its bridge outcome; the Call and its runtime session own execution lifetime. So
+
+```sql
+state IN ('admitted','answer_requested','answered','provisioning','active')
+```
+
+did not mean "a call is running". It meant **"any call that ever reached active"** — and one
+successful production call would have deferred rotation on that project forever.
+
+Liveness now comes from the canonical runtime source:
+
+```
+block rotation when an admission on this binding is
+    admitted | answer_requested | answered | provisioning
+  OR
+    active AND its runtime session is state IN (provisioning, ready, active)
+             AND ended_at IS NULL
+```
+
+A session that has ended or failed leaves a historical `active` admission that no longer holds a
+credential hostage. Proven with ninety-nine ended admissions plus one genuinely live session:
+ninety-nine count as none, one counts as one.
+
+**The conservative policy is unchanged.** `active` with a live session is still protected,
+because a SIP dialog can be re-challenged on an in-dialog request and there is no provider
+evidence here that LiveKit never does. The correction is to fence on live execution rather than
+on historical admission outcome. It was not weakened; it was made to mean what it said.
+
+---
+
 # PHASE 3B.4 P0 — TWO CRASH WINDOWS CLOSED
 
 Found in review of PR #36, before merge. Both ended the same way: a call carried by

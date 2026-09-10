@@ -62,6 +62,17 @@ export class LiveKitSipInboundTransport implements InboundTelephonyTransport {
   }
 
   /**
+   * Lock the binding for this admission and revalidate every readiness condition under it.
+   *
+   * Deliberately re-checks what `bindingForNewCall` already checked. That read happened outside
+   * this transaction and is only a precheck -- correctness lives here, where the lock makes the
+   * answer stable until the admission commits.
+   */
+  async lockForAdmissionTx(tx: InboundMediaTransaction, bindingId: string): Promise<boolean> {
+    return this.bindings.lockForAdmissionTx(tx, bindingId);
+  }
+
+  /**
    * Commit the room this call will be carried in.
    *
    * Idempotent by the CALL, structurally: `runtime_sessions_call_uidx` permits one session per

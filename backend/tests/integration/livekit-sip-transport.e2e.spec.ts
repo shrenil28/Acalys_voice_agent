@@ -13,6 +13,7 @@ import { LiveKitSipBindingService } from "../../src/modules/telephony/livekit-si
 import { LiveKitSipInboundTransport } from "../../src/modules/telephony/livekit-sip-inbound.transport.js";
 import { InboundRuntimeBridgeService } from "../../src/modules/calls/inbound/inbound-runtime-bridge.service.js";
 import { InboundIngressService } from "../../src/modules/calls/inbound/inbound-ingress.service.js";
+import { RuntimeExecutionService } from "../../src/modules/runtime/runtime-execution.service.js";
 import { RuntimeProvisioningService } from "../../src/modules/runtime/runtime-provisioning.service.js";
 import {
   INBOUND_TELEPHONY_TRANSPORT, type InboundTelephonyTransport,
@@ -290,6 +291,10 @@ describe.sequential("livekit sip inbound transport", () => {
     container.isInstalled = () => sip.isInstalled();
     container.bindingForNewCall = (input: Parameters<InboundTelephonyTransport["bindingForNewCall"]>[0]) =>
       sip.bindingForNewCall(input);
+    container.lockForAdmissionTx = (
+      tx: Parameters<InboundTelephonyTransport["lockForAdmissionTx"]>[0],
+      bindingId: string,
+    ) => sip.lockForAdmissionTx(tx, bindingId);
     container.freezeTx = (
       tx: Parameters<InboundTelephonyTransport["freezeTx"]>[0],
       input: Parameters<InboundTelephonyTransport["freezeTx"]>[1],
@@ -910,7 +915,7 @@ describe.sequential("livekit sip inbound transport", () => {
       // One credential serves the whole trunk, and this call's answering document already
       // carries it. Changing what LiveKit expects now would invalidate a credential the carrier
       // is about to present, and the caller would never connect.
-      expect(await bindings.rotateSecret(bindingId)).toEqual({ kind: "deferred", unsettledCalls: 1 });
+      expect(await bindings.rotateSecret(bindingId)).toEqual({ kind: "deferred", liveCalls: 1 });
       expect((await bindingRow()).secret_generation).toBe(1);
     });
 
@@ -1008,6 +1013,232 @@ describe.sequential("livekit sip inbound transport", () => {
                remote_secret_generation = secret_generation + 1
          WHERE id = ${bindingId}
       `).rejects.toThrow(/remote_generation_chk/i);
+    });
+
+    /**
+     * A second connection, so one transaction can be held open while another is observed.
+     *
+     * Serialization cannot be proven on a single pooled connection: the two statements would
+     * simply run in order and nothing would ever block.
+     */
+    const holder = () => postgres(process.env.DATABASE_URL!, { max: 1, prepare: false });
+
+    /** Whether a promise is still pending. Deterministic: it is asked after a settled tick. */
+    const stillPending = async (work: Promise<unknown>): Promise<boolean> => {
+      const marker = Symbol("pending");
+      const raced = await Promise.race([
+        work.then(() => "settled" as const, () => "settled" as const),
+        new Promise<typeof marker>((resolve) => { setTimeout(() => resolve(marker), 750); }),
+      ]);
+      return raced === marker;
+    };
+
+    it("blocks a new admission while a rotation holds the binding, and refuses it after", async () => {
+      /**
+       * ROTATION FIRST.
+       *
+       * The interleaving is deterministic: the rotation's exclusive lock is taken and HELD
+       * before the admission is attempted, so the admission cannot proceed until it commits.
+       * Without the shared lock on the admission side, the admission would read the binding as
+       * ready, admit, and be answered with a credential the provider is about to replace.
+       */
+      await drain();
+      const held = holder();
+      let released: (() => void) | null = null;
+      let acquired: (() => void) | null = null;
+      // The lock must be PROVEN held before the admission is attempted. Starting them together
+      // and hoping would make this a race, and a race that usually passes proves nothing.
+      const lockHeld = new Promise<void>((resolve) => { acquired = resolve; });
+      const rotationDone = held.begin(async (tx) => {
+        await tx`SELECT * FROM livekit_sip_bindings WHERE id = ${bindingId} FOR UPDATE`;
+        acquired!();
+        await new Promise<void>((resolve) => { released = resolve; });
+        // What a rotation does under that lock: stand the binding down for new calls.
+        await tx`
+          UPDATE livekit_sip_bindings
+             SET status = 'provisioning', observed_revision = NULL,
+                 secret_generation = secret_generation + 1
+           WHERE id = ${bindingId}
+        `;
+      });
+
+      try {
+        await lockHeld;
+        const admitting = callOn(rotating, "CA_lock_rotation_first");
+        // Still waiting on the row lock: it has not been allowed to read the binding at all.
+        expect(await stillPending(admitting)).toBe(true);
+
+        released!();
+        await rotationDone;
+
+        const response = await admitting;
+        // Revalidated under the lock it finally obtained, and refused. Nothing was written.
+        expect(response.statusCode).toBe(503);
+        expect(response.body).not.toContain("<Sip");
+        const [row] = await sql<Array<{ n: string }>>`
+          SELECT count(*)::text AS n FROM inbound_call_admissions
+           WHERE provider_call_id = 'CA_lock_rotation_first'
+        `;
+        // And no stranded `admitting` claim: the rollback took it with everything else, so the
+        // carrier's next retry is a fresh decision rather than a permanent replay of a failure.
+        expect(row!.n).toBe("0");
+      } finally {
+        await held.end({ timeout: 5 });
+        // Put the binding back where the rest of this block expects it.
+        await sql`
+          UPDATE livekit_sip_bindings SET remote_secret_generation = secret_generation
+           WHERE id = ${bindingId}
+        `;
+        expect((await bindings.apply(bindingId)).kind).toBe("ready");
+      }
+    });
+
+    it("blocks a rotation while an admission holds the binding, and defers it after", async () => {
+      /**
+       * ADMISSION FIRST -- the inverse ordering.
+       *
+       * A transaction shaped exactly like an admission's: take the shared lock, write an
+       * admission naming the binding, and hold. The rotation must not be able to count past it.
+       * Without the exclusive lock on the rotation side, the count would run before this
+       * commits, see nothing, and rotate a credential out from under a call in flight.
+       */
+      await drain();
+      const generationBefore = (await bindingRow()).secret_generation;
+      const held = holder();
+      let released: (() => void) | null = null;
+      let acquired: (() => void) | null = null;
+      const lockHeld = new Promise<void>((resolve) => { acquired = resolve; });
+      const admissionDone = held.begin(async (tx) => {
+        await tx`SELECT * FROM livekit_sip_bindings WHERE id = ${bindingId} FOR SHARE`;
+        await tx`
+          INSERT INTO inbound_call_admissions (id, provider, provider_call_id, state)
+          VALUES ('inadm_lockorder', 'twilio', 'CA_lock_admission_first', 'admitting')
+        `;
+        await tx`
+          UPDATE inbound_call_admissions
+             SET state = 'admitted', org_id = ${rotating.orgId},
+                 phone_number_id = ${rotating.phoneNumberId}, call_id = 'call_lockorder',
+                 sip_binding_id = ${bindingId}
+           WHERE id = 'inadm_lockorder'
+        `;
+        acquired!();
+        await new Promise<void>((resolve) => { released = resolve; });
+      });
+
+      try {
+        await lockHeld;
+        const rotation = bindings.rotateSecret(bindingId);
+        expect(await stillPending(rotation)).toBe(true);
+
+        released!();
+        await admissionDone;
+
+        // It waited, and then saw the call the admission committed.
+        expect(await rotation).toEqual({ kind: "deferred", liveCalls: 1 });
+        // Relative, because earlier tests in this block legitimately advance it.
+        expect((await bindingRow()).secret_generation).toBe(generationBefore);
+      } finally {
+        await held.end({ timeout: 5 });
+        await sql`
+          UPDATE inbound_call_admissions
+             SET state = 'caller_abandoned', failure_code = 'drained_for_rotation'
+           WHERE id = 'inadm_lockorder'
+        `;
+      }
+    });
+
+    it("does not treat a historical `active` admission as a live call", async () => {
+      /**
+       * `active` is TERMINAL in the admission state machine.
+       *
+       * That table records the admission and its bridge outcome; the Call and its runtime
+       * session own execution lifetime. So an admission that reached `active` stays there
+       * forever, and counting the state alone as "live" meant a single successful production
+       * call would defer rotation on that project for good.
+       *
+       * Liveness comes from the canonical runtime source instead.
+       */
+      await drain();
+      const answered = await callOn(rotating, "CA_live_active");
+      expect(answered.statusCode).toBe(200);
+      const [session] = await sql<Array<{ id: string; call_id: string }>>`
+        SELECT rs.id, rs.call_id FROM runtime_sessions rs
+          JOIN inbound_call_admissions a ON a.call_id = rs.call_id
+         WHERE a.provider_call_id = 'CA_live_active'
+      `;
+      // Walk it to a genuinely live call: admission `active`, session `active`.
+      await sql`
+        UPDATE inbound_call_admissions SET state = 'answered', answered_at = clock_timestamp()
+         WHERE provider_call_id = 'CA_live_active'
+      `;
+      const bridge = app.get(InboundRuntimeBridgeService);
+      const attached = await bridge.attachSipDispatch(
+        (await sql<Array<{ provider_room_name: string }>>`
+          SELECT provider_room_name FROM runtime_sessions WHERE id = ${session!.id}
+        `)[0]!.provider_room_name,
+        "job_live",
+      );
+      expect(attached).not.toBeNull();
+      /**
+       * Taken live through the REAL execution path, not by hand.
+       *
+       * `runtime_sessions_dispatch_execution_shape_chk` refuses an `active` session without a
+       * worker, a job and a live lease -- which is the constraint doing its job. Hand-writing a
+       * row that satisfied it would also be inventing a second definition of "live", and the
+       * whole point of this fix is to use the canonical one.
+       */
+      const executions = app.get(RuntimeExecutionService);
+      const claim = await executions.claim(session!.id, "worker-live-test", "job_live");
+      expect(await bridge.markActive(rotating.orgId, session!.call_id)).toBe("advanced");
+
+      // Live session -> deferred.
+      expect(await bindings.rotateSecret(bindingId)).toEqual({ kind: "deferred", liveCalls: 1 });
+
+      // The very same admission, still `active`, once its session has ended -- ended through
+      // the same authority that started it.
+      await executions.finish({
+        sessionId: session!.id,
+        attempt: claim.attempt,
+        workerId: "worker-live-test",
+        jobId: "job_live",
+        leaseToken: claim.leaseToken,
+      }, { reason: "stopped" });
+      const [admission] = await sql<Array<{ state: string }>>`
+        SELECT state FROM inbound_call_admissions WHERE provider_call_id = 'CA_live_active'
+      `;
+      expect(admission!.state).toBe("active");
+      // History must not hold a credential hostage.
+      const rotated = await bindings.rotateSecret(bindingId);
+      expect(rotated.kind).toBe("rotating");
+
+      // Put the binding back for anything that follows.
+      expect((await bindings.apply(bindingId)).kind).toBe("ready");
+    });
+
+    it("counts many ended calls as none, and one live call as one", async () => {
+      const [ended] = await sql<Array<{ call_id: string }>>`
+        SELECT call_id FROM inbound_call_admissions WHERE provider_call_id = 'CA_live_active'
+      `;
+      const endedCall = ended!.call_id;
+      // Ninety-nine more historical `active` admissions on this binding, all with sessions that
+      // have ended. A count keyed on admission state alone would report 100 live calls.
+      await sql`
+        INSERT INTO inbound_call_admissions (
+          id, provider, provider_call_id, state, org_id, phone_number_id, call_id,
+          sip_binding_id, admitted_at, answer_requested_at, answered_at
+        )
+        SELECT 'inadm_hist' || g, 'twilio', 'CA_hist_' || g, 'active',
+               ${rotating.orgId}, ${rotating.phoneNumberId}, ${endedCall},
+               ${bindingId}, clock_timestamp(), clock_timestamp(), clock_timestamp()
+          FROM generate_series(1, 99) AS g
+      `;
+      expect((await bindings.rotateSecret(bindingId)).kind).toBe("rotating");
+      expect((await bindings.apply(bindingId)).kind).toBe("ready");
+
+      // Now one genuinely live call alongside the ninety-nine.
+      const live = await callOn(rotating, "CA_live_alongside");
+      expect(live.statusCode).toBe(200);
+      expect(await bindings.rotateSecret(bindingId)).toEqual({ kind: "deferred", liveCalls: 1 });
     });
   });
 

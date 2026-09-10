@@ -4,6 +4,10 @@ import postgres from "postgres";
 import { createIntegrationApp, recreateTestDatabase } from "../helpers/integration-app.js";
 import { InboundAdmissionService } from "../../src/modules/calls/inbound-admission.service.js";
 import { InboundIngressService } from "../../src/modules/calls/inbound/inbound-ingress.service.js";
+import {
+  INBOUND_TELEPHONY_TRANSPORT, type InboundTelephonyTransport,
+} from "../../src/modules/calls/inbound/inbound-telephony-transport.js";
+import { LiveKitSipBindingService } from "../../src/modules/telephony/livekit-sip-binding.service.js";
 import { json, signup } from "../helpers/files-kb-fixtures.js";
 
 /**
@@ -105,13 +109,29 @@ describe.sequential("inbound call admission", () => {
       INSERT INTO livekit_sip_bindings (
         id, org_id, project_source, project_credential_id, project_server_url,
         sip_endpoint_host, sip_username, sip_password_ciphertext, sip_password_iv,
-        sip_password_tag, sip_password_key_version, desired_revision, status
+        sip_password_tag, sip_password_key_version, desired_revision,
+        remote_inbound_trunk_id, remote_dispatch_rule_id, observed_revision,
+        secret_generation, remote_secret_generation, status
       ) VALUES (
         ${sipBindingId}, NULL, 'platform', NULL, 'wss://platform.livekit.cloud',
         'platform.sip.livekit.cloud', 'acalys-admission-fixture', 'c', 'i', 't', 1,
-        'fixture-revision', 'pending'
+        'fixture-revision', 'ST_fixture', 'SDR_fixture', 'fixture-revision', 1, 1, 'ready'
       )
     `;
+
+    /**
+     * The REAL admission lock, against a fixture binding that is genuinely ready.
+     *
+     * The default transport refuses everything, which would make every `handle()` here throw.
+     * Delegating to the binding service instead means this suite exercises the same
+     * revalidation production does -- and a mutation removing the lock fails here too.
+     */
+    const container = app.get<Record<string, unknown>>(INBOUND_TELEPHONY_TRANSPORT);
+    const bindingService = app.get(LiveKitSipBindingService);
+    container.lockForAdmissionTx = (
+      tx: Parameters<InboundTelephonyTransport["lockForAdmissionTx"]>[0],
+      bindingId: string,
+    ) => bindingService.lockForAdmissionTx(tx, bindingId);
 
     const owner = await signup(app, "inbound-owner@example.com", "Inbound Org");
     cookie = owner.cookie;

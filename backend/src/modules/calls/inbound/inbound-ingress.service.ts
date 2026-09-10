@@ -5,8 +5,23 @@ import { calls as callsTable, inboundCallAdmissions } from "../../../common/db/s
 import {
   INBOUND_TELEPHONY_TRANSPORT,
   type FrozenSipMediaTarget,
+  type InboundMediaTransaction,
   type InboundTelephonyTransport,
 } from "./inbound-telephony-transport.js";
+
+/**
+ * The binding this call was about to be admitted against can no longer carry one.
+ *
+ * Thrown rather than returned, because the correct response is to roll the whole admission
+ * back -- including the claim. A durable `refused` row would make a transient rotation into a
+ * permanent verdict on a CallSid the carrier is about to retry.
+ */
+export class InboundBindingUnavailableError extends Error {
+  constructor(public readonly bindingId: string) {
+    super("The media binding this call was admitted against can no longer carry a call.");
+    this.name = "InboundBindingUnavailableError";
+  }
+}
 import { newId } from "../../../common/security/ids.js";
 import { AssistantRuntimeResolver } from "../../assistants/assistant-runtime-resolver.service.js";
 import { CallService } from "../call.service.js";
@@ -88,37 +103,67 @@ export class InboundIngressService {
      */
     sipBindingId: string;
   }): Promise<InboundIngressOutcome> {
-    const claimed = await this.claim(input.provider, input.providerCallId);
-    if (claimed.kind === "replay") return this.replay(claimed.row);
+    /**
+     * ONE transaction, from the claim to the committed decision.
+     *
+     * The claim used to commit on its own, ahead of everything it was claiming for. Any failure
+     * after it -- and binding revalidation below is now one such failure -- left an `admitting`
+     * row that nothing would ever move, and every later retry of that CallSid replayed it as
+     * `admission_unavailable`. The CallSid was poisoned permanently: a transient problem became
+     * a call that could never be answered.
+     *
+     * Inside one transaction a rollback removes the claim with everything else, so a retry gets
+     * a genuinely fresh decision. Two concurrent deliveries still cannot both admit -- the
+     * unique index makes the loser wait for the winner to commit and then read what it wrote.
+     */
+    return this.database.db.transaction(async (tx) => {
+      const claimed = await this.claimTx(tx, input.provider, input.providerCallId);
+      if (claimed.kind === "replay") return this.replay(claimed.row);
 
-    const startedAt = process.hrtime.bigint();
-    const decision = await this.admission.decide(input.dialled);
-    const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
+      /**
+       * Take the binding's lock BEFORE deciding anything, and revalidate under it.
+       *
+       * The controller's readiness read is a precheck: it keeps an unservable deployment from
+       * writing anything, and it is not authority. Between that read and this transaction a
+       * rotation can start, and the write skew is not theoretical -- the carrier would be
+       * handed credential N moments before LiveKit is changed to N+1, and the caller would
+       * never connect.
+       *
+       * `FOR SHARE` here and `FOR UPDATE` in `rotateSecret` conflict, so the two orderings are
+       * the only ones possible. Admission first: it commits as a live call, and rotation then
+       * sees it and defers. Rotation first: the binding is no longer ready, and this
+       * revalidation refuses rather than admitting against a generation about to be replaced.
+       */
+      if (!await this.transport.lockForAdmissionTx(tx, input.sipBindingId)) {
+        // Rolls the claim back with it. Nothing durable records this delivery, so the carrier's
+        // retry is a new decision rather than a replay of a failure.
+        throw new InboundBindingUnavailableError(input.sipBindingId);
+      }
 
-    if (decision.outcome === "refuse") {
-      await this.database.db.update(inboundCallAdmissions).set({
-        state: "refused",
-        refusalCode: decision.code,
-        refusalMessage: decision.message,
-        ...(decision.orgId ? { orgId: decision.orgId } : {}),
-        ...(decision.phoneNumberId ? { phoneNumberId: decision.phoneNumberId } : {}),
-        admissionDurationMs: Math.round(durationMs),
-        updatedAt: sql`clock_timestamp()`,
-      }).where(eq(inboundCallAdmissions.id, claimed.id));
+      const startedAt = process.hrtime.bigint();
+      const decision = await this.admission.decide(input.dialled);
+      const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
 
-      return {
-        kind: "refuse",
-        disposition: dispositionForRefusal(decision.code),
-        code: decision.code,
-        replayed: false,
-      };
-    }
+      if (decision.outcome === "refuse") {
+        await tx.update(inboundCallAdmissions).set({
+          state: "refused",
+          refusalCode: decision.code,
+          refusalMessage: decision.message,
+          ...(decision.orgId ? { orgId: decision.orgId } : {}),
+          ...(decision.phoneNumberId ? { phoneNumberId: decision.phoneNumberId } : {}),
+          admissionDurationMs: Math.round(durationMs),
+          updatedAt: sql`clock_timestamp()`,
+        }).where(eq(inboundCallAdmissions.id, claimed.id));
 
-    // The Call and the admission commit TOGETHER. A Call without its admission would be a call
-    // nothing can explain; an admission naming a Call that was never written would send the
-    // carrier an answer for something that does not exist.
-    const callId = newId("call");
-    await this.database.db.transaction(async (tx) => {
+        return {
+          kind: "refuse" as const,
+          disposition: dispositionForRefusal(decision.code),
+          code: decision.code,
+          replayed: false,
+        };
+      }
+
+      const callId = newId("call");
       /**
        * The runtime truth is frozen in the SAME transaction as the Call and the admission.
        *
@@ -190,12 +235,16 @@ export class InboundIngressService {
         admissionDurationMs: Math.round(durationMs),
         updatedAt: sql`clock_timestamp()`,
       }).where(eq(inboundCallAdmissions.id, claimed.id));
-    });
 
-    return {
-      kind: "answer", admissionId: claimed.id, callId, orgId: decision.orgId,
-      sipBindingId: input.sipBindingId, replayed: false,
-    };
+      return {
+        kind: "answer" as const,
+        admissionId: claimed.id,
+        callId,
+        orgId: decision.orgId,
+        sipBindingId: input.sipBindingId,
+        replayed: false,
+      };
+    });
   }
 
   /**
@@ -283,12 +332,16 @@ export class InboundIngressService {
    * `ON CONFLICT DO NOTHING` rather than a read-then-insert: two deliveries can reach two
    * processes in the same instant and both would pass a check.
    */
-  private async claim(provider: string, providerCallId: string): Promise<
+  private async claimTx(
+    tx: InboundMediaTransaction,
+    provider: string,
+    providerCallId: string,
+  ): Promise<
     | { kind: "claimed"; id: string }
     | { kind: "replay"; row: typeof inboundCallAdmissions.$inferSelect }
   > {
     const id = newId("inboundAdmission");
-    const inserted = await this.database.db.execute(sql`
+    const inserted = await tx.execute(sql`
       INSERT INTO inbound_call_admissions (id, provider, provider_call_id, state)
       VALUES (${id}, ${provider}, ${providerCallId}, 'admitting')
       ON CONFLICT (provider, provider_call_id) DO NOTHING
@@ -296,7 +349,7 @@ export class InboundIngressService {
     `);
     if ((inserted as unknown as unknown[]).length > 0) return { kind: "claimed", id };
 
-    const [existing] = await this.database.db.select().from(inboundCallAdmissions).where(and(
+    const [existing] = await tx.select().from(inboundCallAdmissions).where(and(
       eq(inboundCallAdmissions.provider, provider),
       eq(inboundCallAdmissions.providerCallId, providerCallId),
     )).limit(1);

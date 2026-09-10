@@ -118,6 +118,20 @@ export interface InboundTelephonyTransport {
   bindingForNewCall(input: { phoneNumberId: string }): Promise<{ bindingId: string } | null>;
 
   /**
+   * Take the binding's lock for the rest of this admission, and confirm it can still carry one.
+   *
+   * Called inside the transaction that commits `admitted`, because that is the only place the
+   * answer can be authoritative. The readiness read the ingress made earlier is a precheck: a
+   * credential rotation can start between the two, and the write skew is not theoretical --
+   * the carrier would be handed the old credential moments before the provider is changed to
+   * the new one, and the caller would simply never connect.
+   *
+   * The lock is shared, so concurrent admissions do not contend with each other; it conflicts
+   * only with the exclusive lock a rotation takes.
+   */
+  lockForAdmissionTx(tx: InboundMediaTransaction, bindingId: string): Promise<boolean>;
+
+  /**
    * Commit the room this call will be carried in, or report that it cannot be.
    *
    * Idempotent by the Call: a carrier retry must reach the SAME room, never a new one, or two
@@ -161,6 +175,10 @@ export class UnavailableInboundTelephonyTransport implements InboundTelephonyTra
 
   async bindingForNewCall(): Promise<{ bindingId: string } | null> {
     return null;
+  }
+
+  async lockForAdmissionTx(): Promise<boolean> {
+    return false;
   }
 
   async freezeTx(): Promise<FrozenSipMediaTarget | null> {

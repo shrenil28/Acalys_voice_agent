@@ -5,6 +5,7 @@ import postgres from "postgres";
 import { createIntegrationApp, recreateTestDatabase } from "../helpers/integration-app.js";
 import { EncryptionService } from "../../src/common/crypto/encryption.service.js";
 import { phoneNumberSecretAad } from "../../src/modules/phone-numbers/phone-number-secret.js";
+import { LiveKitSipBindingService } from "../../src/modules/telephony/livekit-sip-binding.service.js";
 import { twilioSignatureBase } from "../../src/modules/calls/inbound/twilio-inbound.adapter.js";
 import { InboundCallbackService } from "../../src/modules/calls/inbound/inbound-callback.service.js";
 import {
@@ -75,6 +76,10 @@ describe.sequential("carrier webhook boundary", () => {
     kind: "test-ready",
     isInstalled: () => true,
     bindingForNewCall: async () => ({ bindingId: sipBindingId }),
+    // The REAL lock and revalidation, against a fixture binding that is genuinely ready. A stub
+    // returning `true` would have made this suite pass with the serialization removed.
+    lockForAdmissionTx: (tx, bindingId) =>
+      app.get(LiveKitSipBindingService).lockForAdmissionTx(tx, bindingId),
     /**
      * Freezes a room the way the real transport does, minus the binding.
      *
@@ -111,6 +116,7 @@ describe.sequential("carrier webhook boundary", () => {
     const original = {
       isInstalled: container.isInstalled,
       bindingForNewCall: container.bindingForNewCall,
+      lockForAdmissionTx: container.lockForAdmissionTx,
       freezeTx: container.freezeTx,
       buildAnswer: container.buildAnswer,
       kind: container.kind,
@@ -118,6 +124,10 @@ describe.sequential("carrier webhook boundary", () => {
     container.isInstalled = () => transport.isInstalled();
     container.bindingForNewCall = (input: Parameters<InboundTelephonyTransport["bindingForNewCall"]>[0]) =>
       transport.bindingForNewCall(input);
+    container.lockForAdmissionTx = (
+      tx: Parameters<InboundTelephonyTransport["lockForAdmissionTx"]>[0],
+      bindingId: string,
+    ) => transport.lockForAdmissionTx(tx, bindingId);
     container.freezeTx = (
       tx: Parameters<InboundTelephonyTransport["freezeTx"]>[0],
       input: Parameters<InboundTelephonyTransport["freezeTx"]>[1],
@@ -151,11 +161,13 @@ describe.sequential("carrier webhook boundary", () => {
       INSERT INTO livekit_sip_bindings (
         id, org_id, project_source, project_credential_id, project_server_url,
         sip_endpoint_host, sip_username, sip_password_ciphertext, sip_password_iv,
-        sip_password_tag, sip_password_key_version, desired_revision, status
+        sip_password_tag, sip_password_key_version, desired_revision,
+        remote_inbound_trunk_id, remote_dispatch_rule_id, observed_revision,
+        secret_generation, remote_secret_generation, status
       ) VALUES (
         ${sipBindingId}, NULL, 'platform', NULL, 'wss://platform.livekit.cloud',
         'platform.sip.livekit.cloud', 'acalys-carrier-fixture', 'c', 'i', 't', 1,
-        'fixture-revision', 'pending'
+        'fixture-revision', 'ST_fixture', 'SDR_fixture', 'fixture-revision', 1, 1, 'ready'
       )
     `;
 
@@ -184,6 +196,10 @@ describe.sequential("carrier webhook boundary", () => {
     containerTransport.isInstalled = () => readyTransport.isInstalled();
     containerTransport.bindingForNewCall = (input: Parameters<InboundTelephonyTransport["bindingForNewCall"]>[0]) =>
       readyTransport.bindingForNewCall(input);
+    containerTransport.lockForAdmissionTx = (
+      tx: Parameters<InboundTelephonyTransport["lockForAdmissionTx"]>[0],
+      bindingId: string,
+    ) => readyTransport.lockForAdmissionTx(tx, bindingId);
     containerTransport.freezeTx = (
       tx: Parameters<InboundTelephonyTransport["freezeTx"]>[0],
       input: Parameters<InboundTelephonyTransport["freezeTx"]>[1],

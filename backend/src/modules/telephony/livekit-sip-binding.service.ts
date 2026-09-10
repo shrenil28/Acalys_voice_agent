@@ -23,6 +23,9 @@ import {
 
 export type SipBindingRow = typeof livekitSipBindings.$inferSelect;
 
+/** The caller's open transaction, so a lock taken here lasts as long as their decision. */
+type BindingTransaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
+
 /**
  * A binding an inbound call may actually be carried by.
  *
@@ -410,6 +413,32 @@ export class LiveKitSipBindingService {
    */
 
   /**
+   * Hold this binding for the duration of an admission, and confirm it can still carry a call.
+   *
+   * `FOR SHARE` rather than `FOR UPDATE`: concurrent admissions are not in conflict with one
+   * another and must not queue behind each other on a busy number. It conflicts with exactly
+   * one thing -- the exclusive lock `rotateSecret` takes -- which is what makes the two
+   * orderings the only ones possible, and both of them safe.
+   *
+   * Every readiness condition is re-checked here rather than trusted from the caller's earlier
+   * read. That read happened in a different transaction; this one is where the answer has to
+   * still be true when the admission commits.
+   */
+  async lockForAdmissionTx(tx: BindingTransaction, bindingId: string): Promise<boolean> {
+    const [row] = await tx.select().from(livekitSipBindings)
+      .where(eq(livekitSipBindings.id, bindingId)).limit(1).for("share");
+    if (!row) return false;
+    return row.retiredAt === null
+      && row.status === "ready"
+      && row.remoteInboundTrunkId !== null
+      && row.remoteDispatchRuleId !== null
+      && row.observedRevision !== null
+      && row.observedRevision === row.desiredRevision
+      // The provider must already hold the credential this call is about to be answered with.
+      && row.remoteSecretGeneration === row.secretGeneration;
+  }
+
+  /**
    * Rotate this binding's SIP credential, once nothing can still present the old one.
    *
    * ## Why rotation has to be fenced
@@ -433,40 +462,80 @@ export class LiveKitSipBindingService {
    */
   async rotateSecret(bindingId: string): Promise<
     | { readonly kind: "rotating"; readonly generation: number }
-    | { readonly kind: "deferred"; readonly unsettledCalls: number }
+    | { readonly kind: "deferred"; readonly liveCalls: number }
     | { readonly kind: "absent" }
   > {
-    const row = await this.readBinding(bindingId);
-    if (!row) return { kind: "absent" };
+    return this.database.db.transaction(async (tx) => {
+      /**
+       * Exclusive, and taken BEFORE anything is counted.
+       *
+       * Counting first and locking later is a write skew: an admission that had already read
+       * the binding as ready could commit between the count and the stand-down, and the carrier
+       * would be handed the old credential moments before the provider is changed. This lock
+       * conflicts with the shared one every admission takes, so either the admission commits
+       * first and is counted here, or it waits and then finds the binding no longer ready.
+       */
+      const [row] = await tx.select().from(livekitSipBindings)
+        .where(eq(livekitSipBindings.id, bindingId)).limit(1).for("update");
+      if (!row) return { kind: "absent" as const };
 
-    const [pending] = await this.database.db.execute(sql`
-      SELECT count(*)::int AS unsettled
-        FROM inbound_call_admissions
-       WHERE sip_binding_id = ${bindingId}
-         AND state IN ('admitted', 'answer_requested', 'answered', 'provisioning', 'active')
-    `) as unknown as Array<{ unsettled: number }>;
-    const unsettledCalls = pending?.unsettled ?? 0;
-    if (unsettledCalls > 0) return { kind: "deferred", unsettledCalls };
+      const liveCalls = await this.countLiveCallsTx(tx, bindingId);
+      if (liveCalls > 0) return { kind: "deferred" as const, liveCalls };
 
-    const generation = row.secretGeneration + 1;
-    const sealed = this.encryption.encrypt(randomToken(32), livekitSipBindingSecretAad(bindingId));
-    await this.database.db.update(livekitSipBindings).set({
-      sipPasswordCiphertext: sealed.ciphertext,
-      sipPasswordIv: sealed.iv,
-      sipPasswordTag: sealed.tag,
-      sipPasswordKeyVersion: sealed.keyVersion,
-      secretGeneration: generation,
-      // Stood down for NEW calls until the provider has accepted the credential. The database
-      // would refuse `ready` anyway; saying so here means no window where it looks answerable.
-      status: "provisioning",
-      observedRevision: null,
-      updatedAt: sql`clock_timestamp()`,
-    }).where(and(
-      eq(livekitSipBindings.id, bindingId),
-      // Scoped to the generation just read, so two rotations cannot both advance it.
-      eq(livekitSipBindings.secretGeneration, row.secretGeneration),
-    ));
-    return { kind: "rotating", generation };
+      const generation = row.secretGeneration + 1;
+      const sealed = this.encryption.encrypt(randomToken(32), livekitSipBindingSecretAad(bindingId));
+      await tx.update(livekitSipBindings).set({
+        sipPasswordCiphertext: sealed.ciphertext,
+        sipPasswordIv: sealed.iv,
+        sipPasswordTag: sealed.tag,
+        sipPasswordKeyVersion: sealed.keyVersion,
+        secretGeneration: generation,
+        // Stood down for NEW calls until the provider has accepted the credential. The database
+        // would refuse `ready` anyway; saying so here means no window where it looks answerable.
+        status: "provisioning",
+        observedRevision: null,
+        updatedAt: sql`clock_timestamp()`,
+      }).where(eq(livekitSipBindings.id, bindingId));
+      return { kind: "rotating" as const, generation };
+    });
+  }
+
+  /**
+   * How many calls on this binding could still present its credential.
+   *
+   * ## Why `active` alone is not the question
+   *
+   * The admission state machine makes `active` TERMINAL: an admission that reaches it never
+   * transitions again, because this table records the admission and its bridge outcome, while
+   * the Call and its runtime session own execution lifetime. Counting `active` as live would
+   * therefore mean "any call that EVER connected on this binding" -- so a single successful
+   * production call would defer rotation on that project forever.
+   *
+   * Liveness comes from the canonical source instead. An admission before the bridge completes
+   * is live by definition; one that reached `active` is live only while its runtime session
+   * still is. A session that has ended or failed leaves a historical `active` admission that
+   * must not hold a credential hostage.
+   *
+   * Everything up to `provisioning` is still counted conservatively, and so is a genuinely live
+   * session: a SIP dialog can be re-challenged on an in-dialog request, and there is no
+   * provider evidence here that LiveKit never does.
+   */
+  private async countLiveCallsTx(tx: BindingTransaction, bindingId: string): Promise<number> {
+    const rows = await tx.execute(sql`
+      SELECT count(*)::int AS live
+        FROM inbound_call_admissions a
+        LEFT JOIN runtime_sessions rs ON rs.call_id = a.call_id
+       WHERE a.sip_binding_id = ${bindingId}
+         AND (
+           a.state IN ('admitted', 'answer_requested', 'answered', 'provisioning')
+           OR (
+             a.state = 'active'
+             AND rs.state IN ('provisioning', 'ready', 'active')
+             AND rs.ended_at IS NULL
+           )
+         )
+    `) as unknown as Array<{ live: number }>;
+    return rows[0]?.live ?? 0;
   }
 
   /**
