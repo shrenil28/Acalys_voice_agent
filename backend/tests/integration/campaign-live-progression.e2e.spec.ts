@@ -80,12 +80,24 @@ async function advanceCall(callId: string, to: "ringing" | "in-progress", reason
  * which is exactly right — a test that wrote it by hand would be asserting against a state the
  * platform cannot produce. A call nobody picked up therefore ends straight from `ringing`.
  */
-async function endCall(callId: string, endedReason: string, answered = true) {
+/**
+ * End a Call the way a real one ends.
+ *
+ * `answered` and `reachedNetwork` are separate because the contact outcome distinguishes them:
+ * a call that rang and was not picked up DID reach the network and completes, while one that
+ * was dead-lettered before it ever rang did not and fails. The outcome reads the Call's own
+ * transition history, so a Call that reached the network has to actually ring here rather than
+ * jumping from queued straight to ended.
+ */
+async function endCall(callId: string, endedReason: string, answered = true, reachedNetwork = true) {
   const [current] = await database.db.select({ status: calls.status }).from(calls)
     .where(eq(calls.id, callId)).limit(1);
 
+  if (reachedNetwork && current!.status === "queued") {
+    await advanceCall(callId, "ringing", "test.ringing");
+  }
+
   if (answered && current!.status !== "in-progress") {
-    if (current!.status === "queued") await advanceCall(callId, "ringing", "test.ringing");
     await advanceCall(callId, "in-progress", "test.answered");
   }
   await database.db.transaction(async (tx) => {
@@ -260,7 +272,7 @@ describe("the progression an operator watches, one poll at a time", () => {
     /* --- poll 4: the third fails, and the campaign finishes ------------ */
 
     // A call that never reached the network, so this contact FAILS rather than completing.
-    await endCall(thirdCallId, "dispatch-dead-lettered", false);
+    await endCall(thirdCallId, "dispatch-dead-lettered", false, false);
     await tick();
 
     campaign = await pollCampaign(campaignId);

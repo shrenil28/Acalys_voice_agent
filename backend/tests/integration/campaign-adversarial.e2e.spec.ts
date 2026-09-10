@@ -405,6 +405,12 @@ describe("reconciliation is idempotent under repetition", () => {
 
     for (const contact of contacts) {
       await database.db.transaction(async (tx) => {
+        // A customer answered and hung up, so the Call rang first. That transition is the
+        // evidence the contact outcome reads, and a fixture that skipped it would be asserting
+        // against a state the platform never produces.
+        await callService.transitionTx(tx, orgId, contact.callId!, "ringing", {
+          actorType: "system", reason: "test.ringing",
+        });
         await callService.transitionTx(tx, orgId, contact.callId!, "ended", {
           actorType: "system", endedReason: "customer-ended-call",
         });

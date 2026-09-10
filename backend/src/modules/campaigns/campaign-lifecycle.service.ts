@@ -225,6 +225,14 @@ export class CampaignLifecycleService {
       callId: campaignCapacityLeases.callId,
       callStatus: calls.status,
       callEndedReason: calls.endedReason,
+      callStartedAt: calls.startedAt,
+      // The Call's own append-only history. Reaching `ringing` or beyond means it got to the
+      // network, whatever it did afterwards and whatever its ended reason ends up being called.
+      callReachedNetwork: sql<boolean>`EXISTS (
+        SELECT 1 FROM call_state_transitions transition
+        WHERE transition.call_id = ${calls.id}
+          AND transition.to_status IN ('ringing', 'in-progress', 'forwarding')
+      )`,
     }).from(campaignCapacityLeases)
       .innerJoin(calls, eq(calls.id, campaignCapacityLeases.callId))
       .where(and(
@@ -247,6 +255,8 @@ export class CampaignLifecycleService {
     contactId: string;
     callId: string | null;
     callEndedReason: string | null;
+    callStartedAt: Date | null;
+    callReachedNetwork: boolean;
   }): Promise<boolean> {
     return this.database.db.transaction(async (tx) => {
       const [campaign] = await tx.select().from(campaigns)
@@ -264,7 +274,10 @@ export class CampaignLifecycleService {
       // correct; changing the outcome would not be.
       if (contact.status !== "contact.dispatched") return released;
 
-      const status = this.contactOutcomeFor(row.callEndedReason);
+      const status = this.contactOutcomeFor({
+        reachedNetwork: row.callReachedNetwork,
+        startedAt: row.callStartedAt,
+      });
       await tx.update(campaignContacts).set({
         status,
         terminalAt: now,
@@ -314,25 +327,33 @@ export class CampaignLifecycleService {
    * result was worth. Only a Call that never reached the network is a campaign-side failure.
    *
    * Voicemail is therefore `completed`, and separately does not count as `connected` in
-   * `callMetrics`. Those two are different questions and conflating them would either inflate
+   * `callMetrics`. Those two are different questions, and conflating them would either inflate
    * every pickup rate on the platform or under-report every campaign's reach.
    *
-   * The decision reads the Call's own ended reason. It is never inferred from an HTTP exception
-   * shape, which would make campaign outcomes depend on how a failure happened to be thrown.
+   * ## Why this stopped reading the ended reason
+   *
+   * It used to answer by searching the ended reason for markers like `provider` or `transport`.
+   * An ended reason is prose: the platform renames them freely because they are descriptions,
+   * not identifiers. A reason renamed to mention "provider" would silently start failing
+   * contacts on live campaigns, and a genuine transport failure renamed to something else would
+   * silently start passing -- with no test anywhere failing either way. It was also plainly
+   * wrong on wording alone: a customer whose ended reason merely CONTAINED "error" was recorded
+   * as never dialed.
+   *
+   * The Call's own state machine already knows the answer and records it in append-only
+   * history. A Call that ever reached `ringing`, `in-progress` or `forwarding` got to the
+   * network; a Call that answered has `started_at`. Neither can be changed by renaming a
+   * description, and neither duplicates the Call state machine -- this reads it.
    */
-  contactOutcomeFor(endedReason: string | null): "contact.completed" | "contact.failed" {
-    const reason = (endedReason ?? "").toLowerCase();
-    if (reason === "") return "contact.completed";
-
-    // Never reached the network: admission refused it, the dispatcher gave up, the transport
-    // rejected it, or a provider credential was unusable by the time it ran.
-    const neverDialed = [
-      "dispatch", "dead-letter", "dead_letter", "transport", "provider",
-      "credential", "admission", "cancel", "unavailable", "refused", "error",
-    ];
-    return neverDialed.some((marker) => reason.includes(marker))
-      ? "contact.failed"
-      : "contact.completed";
+  contactOutcomeFor(evidence: {
+    /** Whether the Call ever reached `ringing` or beyond, from its own transition history. */
+    reachedNetwork: boolean;
+    /** When something answered. Proof of reaching the network on its own. */
+    startedAt: Date | null;
+  }): "contact.completed" | "contact.failed" {
+    return evidence.reachedNetwork || evidence.startedAt !== null
+      ? "contact.completed"
+      : "contact.failed";
   }
 
   /**

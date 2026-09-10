@@ -557,6 +557,35 @@ campaigns against a bound of two are all served within four ticks; a newly start
 not wait a full cycle; and a campaign that dispatches nothing does not keep the front of the
 queue.
 
+### §12b. Contact outcomes stopped being a word search too
+
+`contactOutcomeFor` answered "did this Call reach the network?" by searching the ended reason:
+
+```ts
+const neverDialed = ["dispatch", "dead-letter", "transport", "provider",
+                     "credential", "admission", "cancel", "unavailable", "refused", "error"];
+return neverDialed.some((marker) => reason.includes(marker)) ? "contact.failed" : "contact.completed";
+```
+
+Same defect as the pick-up counters, with a sharper edge: a customer whose ended reason merely
+*contained* the word `error` was recorded as a contact that was never dialed. Rename one ended
+reason to mention "provider" and live campaigns start failing contacts; rename a genuine
+transport failure to something else and they start passing. Nothing would have failed either way.
+
+It now reads the Call's **own append-only transition history**: a Call that ever reached
+`ringing`, `in-progress` or `forwarding` got to the network, and one with `started_at` was
+answered. Both are facts the Call state machine already records, neither can be changed by
+renaming a description, and reading them duplicates nothing — the ledger's rule that the Call is
+authoritative for its own outcome is exactly what this now relies on.
+
+The fixtures moved with it. Tests that meant "this call rang" now ring the Call through its real
+state machine instead of jumping from `queued` to `ended`, and `answered` and `reachedNetwork`
+became separate knobs because the outcome genuinely distinguishes them: a call that rang and was
+not picked up completes, one dead-lettered before it ever rang fails. An earlier attempt forged
+`call_dispatch_jobs.dispatched_at` instead and was refused by migration 0017 — that column may
+only be written on the exact `leased -> dispatched` transition. The refusal was right, and it
+pointed at better evidence.
+
 ### §12a. Who answered, and why it stopped being a substring search
 
 `callMetrics.connected` and `callMetrics.voicemail` were separated like this:
@@ -727,6 +756,7 @@ work has caused a telephone to ring**, and nothing below should be read as claim
 | PAYLOAD ENCRYPTION (`encryptedPaths`) | **PASS** | Shared AEAD primitive with the runtime Tool path; encryption and signing share one credential resolution. §10a |
 | STATIC EGRESS | **PASS (deployment-gated)** | Pinned CONNECT tunnel; fails closed where unconfigured. §10a |
 | SCHEDULER FAIRNESS | **PASS** | Round-robin rotation stamped before the work; bound limits how many are served, not which. §7a |
+| CONTACT OUTCOME CLASSIFICATION | **PASS** | Reads the Call's own transition history and `started_at`, never ended-reason wording. §12b |
 | ANSWER CLASSIFICATION (evidence + consumer) | **PASS** | Authoritative `answer_kind` on the Call; first observation immutable by trigger; replay and contradiction proven; counters read evidence, never prose. §12a |
 | AUTOMATIC VOICEMAIL DETECTION (producer) | **EXTERNAL-RESOURCE BLOCKED** | No carrier AMD signal exists to call `recordAnswerDetection`; same dependency that paused Phase 3B.5. §12a |
 | DURATION / COST SORT | **PASS** | Real Call rollups, both directions, zero-Call campaigns retained, pagination stable; migration 0082. §10b |

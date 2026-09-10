@@ -128,16 +128,38 @@ async function campaignRow(campaignId: string) {
  * wrote around those would be reconciling against a state the platform can never actually
  * produce.
  */
-async function endCall(callId: string, endedReason: string) {
+async function endCall(callId: string, endedReason: string, options: {
+  /** Whether something picked up. A no-answer leaves `startedAt` null. */
+  answered?: boolean;
+  /**
+   * Whether the Call ever rang.
+   *
+   * The contact outcome reads the Call's own transition history, so a test simulating a Call
+   * that never reached the network has to say so rather than relying on its ended reason.
+   */
+  reachedNetwork?: boolean;
+} = {}) {
+  const answered = options.answered ?? endedReason !== "customer-did-not-answer";
+  const reachedNetwork = options.reachedNetwork ?? true;
+  // A Call that reached the network rang first. That transition is the evidence the contact
+  // outcome reads, so the fixture produces it through the Call's own state machine.
+  if (reachedNetwork) {
+    await database.db.transaction(async (tx) => {
+      await callService.transitionTx(tx, orgId, callId, "ringing", {
+        actorType: "system", reason: "test.ringing",
+      });
+    });
+  }
   await database.db.transaction(async (tx) => {
-    await tx.update(callDispatchJobs).set({ state: "cancelled" }).where(eq(callDispatchJobs.callId, callId));
+    await tx.update(callDispatchJobs).set({ state: "cancelled" })
+      .where(eq(callDispatchJobs.callId, callId));
     await callService.transitionTx(tx, orgId, callId, "ended", {
       actorType: "system",
       reason: "test.call_terminal",
       endedReason,
     });
     // `startedAt` is what makes a Call count as answered, so a no-answer leaves it null.
-    if (endedReason !== "customer-did-not-answer") {
+    if (answered) {
       await tx.update(calls).set({ startedAt: new Date() }).where(eq(calls.id, callId));
     }
   });
@@ -689,7 +711,8 @@ describe("Call result reconciliation", () => {
     const campaign = await createCampaign(simple({ name: "Dead letter", customers: customers(1, 4200) }));
     await tick();
     const [contact] = await contactsOf(campaign.id);
-    await endCall(contact!.callId!, "dispatch-dead-lettered");
+    // Never handed to the transport and never answered -- the only campaign-side failure.
+    await endCall(contact!.callId!, "dispatch-dead-lettered", { answered: false, reachedNetwork: false });
     await tick();
 
     const [after] = await contactsOf(campaign.id);
@@ -714,13 +737,34 @@ describe("Call result reconciliation", () => {
     expect(leases[0]!.releaseReason).toBe("call_terminal");
   });
 
-  it("maps every terminal reason without guessing from exceptions", () => {
-    for (const reason of ["customer-ended-call", "assistant-ended-call", "voicemail", "customer-did-not-answer", "customer-busy"]) {
-      expect(lifecycle.contactOutcomeFor(reason), reason).toBe("contact.completed");
-    }
-    for (const reason of ["dispatch-dead-lettered", "transport-refused", "provider-unavailable", "credential-revoked", "admission-error"]) {
-      expect(lifecycle.contactOutcomeFor(reason), reason).toBe("contact.failed");
-    }
+  it("decides the outcome from the Call's own history, not the ended reason's wording", () => {
+    const at = new Date();
+
+    // Reached the network. Rang out, went to a machine, was declined, was hung up after two
+    // seconds -- all of it is a call the campaign successfully placed.
+    expect(lifecycle.contactOutcomeFor({ reachedNetwork: true, startedAt: at })).toBe("contact.completed");
+    expect(lifecycle.contactOutcomeFor({ reachedNetwork: true, startedAt: null })).toBe("contact.completed");
+    // Answered: something picked up, so it plainly reached, whatever the history says.
+    expect(lifecycle.contactOutcomeFor({ reachedNetwork: false, startedAt: at })).toBe("contact.completed");
+
+    // Never rang and never answered: the only campaign-side failure.
+    expect(lifecycle.contactOutcomeFor({ reachedNetwork: false, startedAt: null })).toBe("contact.failed");
+  });
+
+  it("does not fail a contact because its ended reason happens to say 'error'", async () => {
+    // The regression this exists to prevent. The classification used to search the ended reason
+    // for markers like `provider` and `error`, so a customer hang-up described with either word
+    // was recorded as a call that never reached the network. Ended reasons are prose and get
+    // renamed; outcomes must not move when they do.
+    const campaign = await createCampaign(simple({ name: "Wording", customers: customers(1, 5500) }));
+    await tick();
+    const [contact] = await contactsOf(campaign.id);
+    await endCall(contact!.callId!, "provider-error-customer-ended-call");
+    await tick();
+
+    const [after] = await contactsOf(campaign.id);
+    expect(after!.status).toBe("contact.completed");
+    expect(after!.endedReason).toBe("provider-error-customer-ended-call");
   });
 });
 
