@@ -83,10 +83,14 @@ async function publishedAssistant(page: Page, name: string) {
 /**
  * One account and one fixture set for both halves.
  *
- * The harness deliberately leaves the global edge rate limiter at its production default, so
- * the suite runs close to that ceiling on purpose. A second signup and a second set of
- * Assistants here was enough to push an unrelated spec into a 429 -- the cost of a test is not
- * only its own runtime.
+ * Originally because the harness left the global edge rate limiter at its production default and
+ * the suite ran close to that ceiling: a second signup and a second set of Assistants here was
+ * once enough to push an unrelated spec into a 429. The harness now raises that limiter for
+ * itself -- see `scripts/run-auth-e2e.sh` -- because squeezing every test to fit a ceiling this
+ * suite does not assert was coupling unrelated specs together.
+ *
+ * Sharing the fixtures is still right on its own terms: the cost of a test is not only its own
+ * runtime, and neither half of this spec needs an account the other half cannot see.
  */
 test("a Squad Call freezes the graph the runtime will execute, and later edits do not touch it", async ({ page }) => {
   await signup(page, "squad-admission");
