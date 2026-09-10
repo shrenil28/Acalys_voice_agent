@@ -58,6 +58,28 @@ export type AcalysPhoneNumber = PhoneNumberDraft & {
   fallbackDestination: string;
   server: PhoneNumberServer;
   hasProviderCredentials: boolean;
+  /**
+   * Whether the CARRIER will actually deliver this number's calls to Acalys.
+   *
+   * A different question from `status`, which says whether Acalys holds the number's
+   * credentials. A number can be fully registered and still unreachable because its voice
+   * webhook names a previous vendor -- and that failure is invisible from the customer's side:
+   * no request arrives, nothing logs, and the only symptom is a phone that does not ring.
+   */
+  telephony: PhoneNumberTelephonyState;
+};
+
+export type PhoneNumberTelephonyStatus =
+  | "not_provisioned"
+  | "pending"
+  | "ready"
+  | "requires_setup"
+  | "failed";
+
+export type PhoneNumberTelephonyState = {
+  status: PhoneNumberTelephonyStatus;
+  /** Acalys' own closed vocabulary. Never carrier text, which can quote a request. */
+  failureCode: string | null;
 };
 
 /**

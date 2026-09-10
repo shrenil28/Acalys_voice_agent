@@ -4,6 +4,7 @@ import { assistantDraftSecretAad, assistantSecretAad } from "../../modules/assis
 import { toolVersionHeaderAad } from "../../modules/tools/tool-version-integrity.js";
 import { toolDraftHeaderAad, toolHeaderAad } from "../../modules/tools/tool.service.js";
 import { organizationSigningSecretAad } from "../../modules/webhooks/webhook-signing.js";
+import { livekitSipBindingSecretAad } from "../../modules/telephony/livekit-sip-binding-aad.js";
 
 /**
  * Every place this system stores an encrypted value.
@@ -73,6 +74,20 @@ export const ENCRYPTED_DOMAINS: readonly EncryptedDomain[] = [
     // Bound to the number rather than the header row: a rename is a delete plus an insert,
     // and binding to the name would make one indistinguishable from a replayed ciphertext.
     aad: (row) => phoneNumberServerHeaderAad(text(row, "org_id"), text(row, "phone_number_id")),
+    nullable: false,
+  },
+  {
+    name: "livekit_sip_binding_password",
+    table: "livekit_sip_bindings",
+    ciphertextColumn: "sip_password_ciphertext",
+    ivColumn: "sip_password_iv",
+    tagColumn: "sip_password_tag",
+    keyVersionColumn: "sip_password_key_version",
+    identityColumns: ["id"],
+    // No tenant column: the platform binding belongs to no organization, and an AAD with a
+    // conditional tenant would be two different bindings wearing one name.
+    aadColumns: [],
+    aad: (row) => livekitSipBindingSecretAad(text(row, "id")),
     nullable: false,
   },
   {

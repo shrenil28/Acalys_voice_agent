@@ -1,7 +1,27 @@
-import { Injectable } from "@nestjs/common";
+import { Inject, Injectable } from "@nestjs/common";
 import { and, eq, sql } from "drizzle-orm";
 import { Database } from "../../../common/db/database.js";
-import { inboundCallAdmissions } from "../../../common/db/schema.js";
+import { calls as callsTable, inboundCallAdmissions } from "../../../common/db/schema.js";
+import {
+  INBOUND_TELEPHONY_TRANSPORT,
+  type FrozenSipMediaTarget,
+  type InboundMediaTransaction,
+  type InboundTelephonyTransport,
+} from "./inbound-telephony-transport.js";
+
+/**
+ * The binding this call was about to be admitted against can no longer carry one.
+ *
+ * Thrown rather than returned, because the correct response is to roll the whole admission
+ * back -- including the claim. A durable `refused` row would make a transient rotation into a
+ * permanent verdict on a CallSid the carrier is about to retry.
+ */
+export class InboundBindingUnavailableError extends Error {
+  constructor(public readonly bindingId: string) {
+    super("The media binding this call was admitted against can no longer carry a call.");
+    this.name = "InboundBindingUnavailableError";
+  }
+}
 import { newId } from "../../../common/security/ids.js";
 import { AssistantRuntimeResolver } from "../../assistants/assistant-runtime-resolver.service.js";
 import { CallService } from "../call.service.js";
@@ -39,6 +59,8 @@ export type InboundIngressOutcome =
       readonly admissionId: string;
       readonly callId: string;
       readonly orgId: string;
+      /** What this call was admitted against. Never re-resolved. */
+      readonly sipBindingId: string;
       /** True when this outcome replays a decision an earlier delivery committed. */
       readonly replayed: boolean;
     }
@@ -57,6 +79,7 @@ export class InboundIngressService {
     private readonly admission: InboundAdmissionService,
     private readonly calls: CallService,
     private readonly assistantRuntime: AssistantRuntimeResolver,
+    @Inject(INBOUND_TELEPHONY_TRANSPORT) private readonly transport: InboundTelephonyTransport,
   ) {}
 
   async handle(input: {
@@ -71,38 +94,76 @@ export class InboundIngressService {
      * caller is not a record of an inbound call.
      */
     caller: string;
+    /**
+     * The media binding this call is being ADMITTED against.
+     *
+     * Resolved by the caller before the claim, and frozen here with everything else the
+     * admission decides. Ignored on a replay: a delivery that finds an existing admission uses
+     * what that admission froze, never what the organization's project resolves to now.
+     */
+    sipBindingId: string;
   }): Promise<InboundIngressOutcome> {
-    const claimed = await this.claim(input.provider, input.providerCallId);
-    if (claimed.kind === "replay") return this.replay(claimed.row);
+    /**
+     * ONE transaction, from the claim to the committed decision.
+     *
+     * The claim used to commit on its own, ahead of everything it was claiming for. Any failure
+     * after it -- and binding revalidation below is now one such failure -- left an `admitting`
+     * row that nothing would ever move, and every later retry of that CallSid replayed it as
+     * `admission_unavailable`. The CallSid was poisoned permanently: a transient problem became
+     * a call that could never be answered.
+     *
+     * Inside one transaction a rollback removes the claim with everything else, so a retry gets
+     * a genuinely fresh decision. Two concurrent deliveries still cannot both admit -- the
+     * unique index makes the loser wait for the winner to commit and then read what it wrote.
+     */
+    return this.database.db.transaction(async (tx) => {
+      const claimed = await this.claimTx(tx, input.provider, input.providerCallId);
+      if (claimed.kind === "replay") return this.replay(claimed.row);
 
-    const startedAt = process.hrtime.bigint();
-    const decision = await this.admission.decide(input.dialled);
-    const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
+      /**
+       * Take the binding's lock BEFORE deciding anything, and revalidate under it.
+       *
+       * The controller's readiness read is a precheck: it keeps an unservable deployment from
+       * writing anything, and it is not authority. Between that read and this transaction a
+       * rotation can start, and the write skew is not theoretical -- the carrier would be
+       * handed credential N moments before LiveKit is changed to N+1, and the caller would
+       * never connect.
+       *
+       * `FOR SHARE` here and `FOR UPDATE` in `rotateSecret` conflict, so the two orderings are
+       * the only ones possible. Admission first: it commits as a live call, and rotation then
+       * sees it and defers. Rotation first: the binding is no longer ready, and this
+       * revalidation refuses rather than admitting against a generation about to be replaced.
+       */
+      if (!await this.transport.lockForAdmissionTx(tx, input.sipBindingId)) {
+        // Rolls the claim back with it. Nothing durable records this delivery, so the carrier's
+        // retry is a new decision rather than a replay of a failure.
+        throw new InboundBindingUnavailableError(input.sipBindingId);
+      }
 
-    if (decision.outcome === "refuse") {
-      await this.database.db.update(inboundCallAdmissions).set({
-        state: "refused",
-        refusalCode: decision.code,
-        refusalMessage: decision.message,
-        ...(decision.orgId ? { orgId: decision.orgId } : {}),
-        ...(decision.phoneNumberId ? { phoneNumberId: decision.phoneNumberId } : {}),
-        admissionDurationMs: Math.round(durationMs),
-        updatedAt: sql`clock_timestamp()`,
-      }).where(eq(inboundCallAdmissions.id, claimed.id));
+      const startedAt = process.hrtime.bigint();
+      const decision = await this.admission.decide(input.dialled);
+      const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
 
-      return {
-        kind: "refuse",
-        disposition: dispositionForRefusal(decision.code),
-        code: decision.code,
-        replayed: false,
-      };
-    }
+      if (decision.outcome === "refuse") {
+        await tx.update(inboundCallAdmissions).set({
+          state: "refused",
+          refusalCode: decision.code,
+          refusalMessage: decision.message,
+          ...(decision.orgId ? { orgId: decision.orgId } : {}),
+          ...(decision.phoneNumberId ? { phoneNumberId: decision.phoneNumberId } : {}),
+          admissionDurationMs: Math.round(durationMs),
+          updatedAt: sql`clock_timestamp()`,
+        }).where(eq(inboundCallAdmissions.id, claimed.id));
 
-    // The Call and the admission commit TOGETHER. A Call without its admission would be a call
-    // nothing can explain; an admission naming a Call that was never written would send the
-    // carrier an answer for something that does not exist.
-    const callId = newId("call");
-    await this.database.db.transaction(async (tx) => {
+        return {
+          kind: "refuse" as const,
+          disposition: dispositionForRefusal(decision.code),
+          code: decision.code,
+          replayed: false,
+        };
+      }
+
+      const callId = newId("call");
       /**
        * The runtime truth is frozen in the SAME transaction as the Call and the admission.
        *
@@ -160,32 +221,109 @@ export class InboundIngressService {
         orgId: decision.orgId,
         phoneNumberId: decision.phoneNumberId,
         callId,
+        /**
+         * Frozen in the SAME transaction that commits `admitted`.
+         *
+         * This is the fix for a crash window that carried calls through the wrong project: the
+         * binding used to be committed one transaction later, when the answer was produced, so
+         * a process that died in between left the carrier's retry resolving whatever project
+         * the organization had moved to since. Which trunk carries a call is part of the
+         * admission decision, exactly like the Assistant version frozen beside it.
+         */
+        sipBindingId: input.sipBindingId,
         admittedAt: sql`clock_timestamp()`,
         admissionDurationMs: Math.round(durationMs),
         updatedAt: sql`clock_timestamp()`,
       }).where(eq(inboundCallAdmissions.id, claimed.id));
-    });
 
-    return { kind: "answer", admissionId: claimed.id, callId, orgId: decision.orgId, replayed: false };
+      return {
+        kind: "answer" as const,
+        admissionId: claimed.id,
+        callId,
+        orgId: decision.orgId,
+        sipBindingId: input.sipBindingId,
+        replayed: false,
+      };
+    });
   }
 
   /**
-   * Record that the answer is ABOUT to be requested, before the instruction is produced.
+   * Freeze where this call's media will go, and record that the answer is about to be
+   * requested -- in ONE transaction.
    *
-   * The transition is `admitted -> answer_requested`, and only from `admitted`: a retry that
+   * They are one fact. A room frozen for a call never marked as answering is a room nothing
+   * will join; an admission marked as answering with no room is a caller told to connect to
+   * nowhere. Committing them apart makes both of those reachable by a crash in between.
+   *
+   * The state move is `admitted -> answer_requested` and only from `admitted`: a retry that
    * arrives while the row is already past that point must not rewind it, and the database
-   * refuses the move anyway. The update is scoped to the expected state rather than checked
-   * first, so two concurrent deliveries cannot both believe they were the one that advanced it.
+   * refuses the move anyway. It is scoped to the expected state rather than checked first, so
+   * two concurrent deliveries cannot both believe they were the one that advanced it -- and
+   * the loser still gets the SAME frozen target back, because freezing is idempotent by Call.
+   *
+   * Returns `null` when the media target cannot be frozen. That is not a refusal: nothing has
+   * been told to the carrier, the admission stays `admitted`, and a retry will try again. The
+   * caller answers 503 rather than connecting a call it cannot carry.
    */
-  async markAnswerRequested(admissionId: string): Promise<void> {
-    await this.database.db.update(inboundCallAdmissions).set({
-      state: "answer_requested",
-      answerRequestedAt: sql`clock_timestamp()`,
-      updatedAt: sql`clock_timestamp()`,
-    }).where(and(
-      eq(inboundCallAdmissions.id, admissionId),
-      eq(inboundCallAdmissions.state, "admitted"),
-    ));
+  async prepareAnswer(admissionId: string): Promise<FrozenSipMediaTarget | null> {
+    return this.database.db.transaction(async (tx) => {
+      const [admission] = await tx.select().from(inboundCallAdmissions)
+        .where(eq(inboundCallAdmissions.id, admissionId)).limit(1).for("update");
+      if (!admission?.orgId || !admission.callId) return null;
+
+      const [call] = await tx.select({
+        assistantVersionId: callsTable.resolvedAssistantVersionId,
+      }).from(callsTable).where(and(
+        eq(callsTable.orgId, admission.orgId),
+        eq(callsTable.id, admission.callId),
+      )).limit(1);
+      // A Call with no admitted version cannot be executed by anything, so there is no room
+      // worth freezing for it.
+      if (!call?.assistantVersionId) return null;
+
+      // A call with no frozen binding was never admitted against a media path, so there is
+      // nothing to answer it with. The database refuses such a row past `admitting` anyway.
+      if (!admission.sipBindingId) return null;
+
+      const target = await this.transport.freezeTx(tx, {
+        orgId: admission.orgId,
+        callId: admission.callId,
+        assistantVersionId: call.assistantVersionId,
+        sipBindingId: admission.sipBindingId,
+      });
+      if (!target) return null;
+
+      await tx.update(inboundCallAdmissions).set({
+        state: "answer_requested",
+        answerRequestedAt: sql`clock_timestamp()`,
+        updatedAt: sql`clock_timestamp()`,
+      }).where(and(
+        eq(inboundCallAdmissions.id, admissionId),
+        eq(inboundCallAdmissions.state, "admitted"),
+      ));
+      return target;
+    });
+  }
+
+  /**
+   * What, if anything, is already recorded for this ringing phone.
+   *
+   * Read by the carrier ingress before it decides whether to consult CURRENT project
+   * readiness. A delivery for a call that has already been admitted must be answered from what
+   * that admission froze -- refusing it because the organization's new project is not ready yet
+   * would strand a call that was admitted perfectly well against the old one.
+   */
+  async existingAdmission(provider: string, providerCallId: string): Promise<
+    { readonly state: string; readonly sipBindingId: string | null } | null
+  > {
+    const [row] = await this.database.db.select({
+      state: inboundCallAdmissions.state,
+      sipBindingId: inboundCallAdmissions.sipBindingId,
+    }).from(inboundCallAdmissions).where(and(
+      eq(inboundCallAdmissions.provider, provider),
+      eq(inboundCallAdmissions.providerCallId, providerCallId),
+    )).limit(1);
+    return row ?? null;
   }
 
   /**
@@ -194,12 +332,16 @@ export class InboundIngressService {
    * `ON CONFLICT DO NOTHING` rather than a read-then-insert: two deliveries can reach two
    * processes in the same instant and both would pass a check.
    */
-  private async claim(provider: string, providerCallId: string): Promise<
+  private async claimTx(
+    tx: InboundMediaTransaction,
+    provider: string,
+    providerCallId: string,
+  ): Promise<
     | { kind: "claimed"; id: string }
     | { kind: "replay"; row: typeof inboundCallAdmissions.$inferSelect }
   > {
     const id = newId("inboundAdmission");
-    const inserted = await this.database.db.execute(sql`
+    const inserted = await tx.execute(sql`
       INSERT INTO inbound_call_admissions (id, provider, provider_call_id, state)
       VALUES (${id}, ${provider}, ${providerCallId}, 'admitting')
       ON CONFLICT (provider, provider_call_id) DO NOTHING
@@ -207,7 +349,7 @@ export class InboundIngressService {
     `);
     if ((inserted as unknown as unknown[]).length > 0) return { kind: "claimed", id };
 
-    const [existing] = await this.database.db.select().from(inboundCallAdmissions).where(and(
+    const [existing] = await tx.select().from(inboundCallAdmissions).where(and(
       eq(inboundCallAdmissions.provider, provider),
       eq(inboundCallAdmissions.providerCallId, providerCallId),
     )).limit(1);
@@ -267,6 +409,8 @@ export class InboundIngressService {
           admissionId: row.id,
           callId: row.callId!,
           orgId: row.orgId!,
+          // What the FIRST delivery froze. A replay never reconsiders it.
+          sipBindingId: row.sipBindingId!,
           replayed: true,
         };
     }

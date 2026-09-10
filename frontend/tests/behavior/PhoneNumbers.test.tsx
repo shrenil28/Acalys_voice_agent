@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({ list: vi.fn(), register: vi.fn(), update: vi.f
 vi.mock("@/lib/api/phone-numbers", () => ({ phoneNumbersApi: mocks }));
 const row: AcalysPhoneNumber = { id: "pn_server", provider: "twilio", number: "+14155550123", label: "Support",
   smsEnabled: false, revision: 1, status: "requires_setup", hasProviderCredentials: true,
+  telephony: { status: "not_provisioned", failureCode: null },
   inboundTarget: { kind: "none" }, fallbackDestination: "",
   server: { url: "", timeoutSeconds: 20, credentialId: null, headers: [], networkPolicy: { staticEgressEnabled: false } },
   createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString() };

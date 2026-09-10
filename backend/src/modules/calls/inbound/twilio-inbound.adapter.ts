@@ -109,8 +109,23 @@ export function twilioAnswerDocument(plan: InboundAnswerPlan): string {
     .map(([name, value]) => `${encodeURIComponent(name)}=${encodeURIComponent(value)}`)
     .join("&");
   const target = headers === "" ? plan.uri : `${plan.uri}?${headers}`;
+  /**
+   * The SIP credential travels as attributes on `<Sip>`.
+   *
+   * This document is the ONE place the trunk password appears outside the database, and it
+   * reaches exactly one recipient: the carrier, over the response to its own authenticated
+   * webhook. It is escaped as an XML attribute value rather than interpolated, because a
+   * generated secret contains arbitrary bytes and an unescaped `"` would close the attribute
+   * and let the rest of it be read as markup.
+   *
+   * Nothing logs this document. A response body that carries a credential must not be echoed
+   * into a log line, an error, or a durable failure column.
+   */
+  const credentials = plan.username === ""
+    ? ""
+    : ` username="${escapeXml(plan.username)}" password="${escapeXml(plan.password)}"`;
   return '<?xml version="1.0" encoding="UTF-8"?>'
-    + `<Response><Dial><Sip>${escapeXml(target)}</Sip></Dial></Response>`;
+    + `<Response><Dial><Sip${credentials}>${escapeXml(target)}</Sip></Dial></Response>`;
 }
 
 /** Only the five predefined entities; a SIP URI carries `&` and `=` routinely. */

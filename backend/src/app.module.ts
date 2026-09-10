@@ -14,6 +14,7 @@ import { CredentialModule } from "./modules/credentials/credential.module.js";
 import { ProviderCatalogModule } from "./modules/provider-catalog/provider-catalog.module.js";
 import { ToolModule } from "./modules/tools/tool.module.js";
 import { CallModule } from "./modules/calls/call.module.js";
+import { TelephonyModule } from "./modules/telephony/telephony.module.js";
 import { DurableJobModule } from "./modules/durable-jobs/durable-job.module.js";
 import { WebhookModule } from "./modules/webhooks/webhook.module.js";
 import { RuntimeVariableCatalogModule } from "./modules/runtime/runtime-variable-catalog.module.js";
@@ -37,6 +38,7 @@ import { KnowledgeBaseModule } from "./modules/knowledge-bases/knowledge-base.mo
     ProviderCatalogModule,
     ToolModule,
     CallModule,
+    TelephonyModule,
     WebhookModule,
     DurableJobModule,
     RuntimeVariableCatalogModule,

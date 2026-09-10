@@ -5,6 +5,7 @@ import postgres from "postgres";
 import { createIntegrationApp, recreateTestDatabase } from "../helpers/integration-app.js";
 import { EncryptionService } from "../../src/common/crypto/encryption.service.js";
 import { phoneNumberSecretAad } from "../../src/modules/phone-numbers/phone-number-secret.js";
+import { LiveKitSipBindingService } from "../../src/modules/telephony/livekit-sip-binding.service.js";
 import { twilioSignatureBase } from "../../src/modules/calls/inbound/twilio-inbound.adapter.js";
 import { InboundCallbackService } from "../../src/modules/calls/inbound/inbound-callback.service.js";
 import {
@@ -39,6 +40,15 @@ describe.sequential("carrier webhook boundary", () => {
   let assistantId: string;
   let phoneNumberId: string;
   let previousBase: string | undefined;
+  /**
+   * A media binding for the admission to freeze.
+   *
+   * Admission now records WHICH LiveKit trunk a call was admitted against, in the same
+   * transaction -- so a crash before the answer cannot let a retry resolve the organization's
+   * current project instead. This suite is about the HTTP boundary rather than the media path,
+   * so the row is inserted directly rather than provisioned.
+   */
+  let sipBindingId: string;
 
   const inject = (options: any) => app.getHttpAdapter().getInstance().inject(options);
 
@@ -64,11 +74,32 @@ describe.sequential("carrier webhook boundary", () => {
    */
   const readyTransport: InboundTelephonyTransport = {
     kind: "test-ready",
-    isReady: () => true,
-    buildAnswer: ({ callId }): InboundAnswerPlan => ({
+    isInstalled: () => true,
+    bindingForNewCall: async () => ({ bindingId: sipBindingId }),
+    // The REAL lock and revalidation, against a fixture binding that is genuinely ready. A stub
+    // returning `true` would have made this suite pass with the serialization removed.
+    lockForAdmissionTx: (tx, bindingId) =>
+      app.get(LiveKitSipBindingService).lockForAdmissionTx(tx, bindingId),
+    /**
+     * Freezes a room the way the real transport does, minus the binding.
+     *
+     * The room name is stable per Call rather than random, so the retry assertions below are
+     * assertions about the SAME room rather than about a coincidence.
+     */
+    freezeTx: async (_tx, { callId }) => ({
       kind: "sip",
-      uri: "sip:runtime@acalys.test",
-      headers: { "X-Acalys-Call-Id": callId },
+      roomName: `room-${callId}`,
+      endpointHost: "sip.acalys.test",
+      username: "acalys-test",
+      password: "test-sip-password",
+      bindingId: "lksip_test",
+    }),
+    buildAnswer: (target): InboundAnswerPlan => ({
+      kind: "sip",
+      uri: `sip:${target.roomName}@${target.endpointHost};transport=tcp`,
+      username: target.username,
+      password: target.password,
+      headers: {},
     }),
   };
 
@@ -83,13 +114,26 @@ describe.sequential("carrier webhook boundary", () => {
   const withTransport = async <T>(transport: InboundTelephonyTransport, run: () => Promise<T>): Promise<T> => {
     const container = app.get<Record<string, unknown>>(INBOUND_TELEPHONY_TRANSPORT);
     const original = {
-      isReady: container.isReady,
+      isInstalled: container.isInstalled,
+      bindingForNewCall: container.bindingForNewCall,
+      lockForAdmissionTx: container.lockForAdmissionTx,
+      freezeTx: container.freezeTx,
       buildAnswer: container.buildAnswer,
       kind: container.kind,
     };
-    container.isReady = () => transport.isReady();
-    container.buildAnswer = (request: Parameters<InboundTelephonyTransport["buildAnswer"]>[0]) =>
-      transport.buildAnswer(request);
+    container.isInstalled = () => transport.isInstalled();
+    container.bindingForNewCall = (input: Parameters<InboundTelephonyTransport["bindingForNewCall"]>[0]) =>
+      transport.bindingForNewCall(input);
+    container.lockForAdmissionTx = (
+      tx: Parameters<InboundTelephonyTransport["lockForAdmissionTx"]>[0],
+      bindingId: string,
+    ) => transport.lockForAdmissionTx(tx, bindingId);
+    container.freezeTx = (
+      tx: Parameters<InboundTelephonyTransport["freezeTx"]>[0],
+      input: Parameters<InboundTelephonyTransport["freezeTx"]>[1],
+    ) => transport.freezeTx(tx, input);
+    container.buildAnswer = (target: Parameters<InboundTelephonyTransport["buildAnswer"]>[0]) =>
+      transport.buildAnswer(target);
     container.kind = transport.kind;
     try {
       return await run();
@@ -111,6 +155,21 @@ describe.sequential("carrier webhook boundary", () => {
     app = await createIntegrationApp();
     encryption = app.get(EncryptionService);
     sql = postgres(process.env.DATABASE_URL!, { max: 2, prepare: false });
+
+    sipBindingId = `lksip_carrier${Date.now()}`;
+    await sql`
+      INSERT INTO livekit_sip_bindings (
+        id, org_id, project_source, project_credential_id, project_server_url,
+        sip_endpoint_host, sip_username, sip_password_ciphertext, sip_password_iv,
+        sip_password_tag, sip_password_key_version, desired_revision,
+        remote_inbound_trunk_id, remote_dispatch_rule_id, observed_revision,
+        secret_generation, remote_secret_generation, status
+      ) VALUES (
+        ${sipBindingId}, NULL, 'platform', NULL, 'wss://platform.livekit.cloud',
+        'platform.sip.livekit.cloud', 'acalys-carrier-fixture', 'c', 'i', 't', 1,
+        'fixture-revision', 'ST_fixture', 'SDR_fixture', 'fixture-revision', 1, 1, 'ready'
+      )
+    `;
 
     const owner = await signup(app, "carrier-owner@example.com", "Carrier Org");
     cookie = owner.cookie;
@@ -134,9 +193,19 @@ describe.sequential("carrier webhook boundary", () => {
      * which would be exercised at all if every request stopped at the readiness gate.
      */
     const containerTransport = app.get<Record<string, unknown>>(INBOUND_TELEPHONY_TRANSPORT);
-    containerTransport.isReady = () => readyTransport.isReady();
-    containerTransport.buildAnswer = (request: Parameters<InboundTelephonyTransport["buildAnswer"]>[0]) =>
-      readyTransport.buildAnswer(request);
+    containerTransport.isInstalled = () => readyTransport.isInstalled();
+    containerTransport.bindingForNewCall = (input: Parameters<InboundTelephonyTransport["bindingForNewCall"]>[0]) =>
+      readyTransport.bindingForNewCall(input);
+    containerTransport.lockForAdmissionTx = (
+      tx: Parameters<InboundTelephonyTransport["lockForAdmissionTx"]>[0],
+      bindingId: string,
+    ) => readyTransport.lockForAdmissionTx(tx, bindingId);
+    containerTransport.freezeTx = (
+      tx: Parameters<InboundTelephonyTransport["freezeTx"]>[0],
+      input: Parameters<InboundTelephonyTransport["freezeTx"]>[1],
+    ) => readyTransport.freezeTx(tx, input);
+    containerTransport.buildAnswer = (target: Parameters<InboundTelephonyTransport["buildAnswer"]>[0]) =>
+      readyTransport.buildAnswer(target);
     containerTransport.kind = readyTransport.kind;
 
     phoneNumberId = `pn_carrier${Date.now()}`;
@@ -538,7 +607,10 @@ describe.sequential("carrier webhook boundary", () => {
   });
 
   describe("a deployment that cannot carry a call does not answer one", () => {
-    const disabled = new UnavailableInboundTelephonyTransport();
+    // Typed as the interface on purpose: the assertions below call it the way the controller
+    // does, so they prove the refusal is reachable through the contract rather than through
+    // this class's own narrower signatures.
+    const disabled: InboundTelephonyTransport = new UnavailableInboundTelephonyTransport();
 
     it("returns 503 for a perfectly valid call, and writes nothing", async () => {
       // The hazard this boundary removes: a real Twilio number pointed at this endpoint while
@@ -601,8 +673,14 @@ describe.sequential("carrier webhook boundary", () => {
     it("cannot be made to produce an answering document", async () => {
       // The type permits asking; the implementation refuses. That is what makes the readiness
       // check load-bearing rather than a convention a later caller can skip.
-      expect(disabled.isReady()).toBe(false);
-      expect(() => disabled.buildAnswer()).toThrow(/cannot be answered/i);
+      expect(disabled.isInstalled()).toBe(false);
+      expect(await disabled.bindingForNewCall({ phoneNumberId })).toBeNull();
+      // It cannot freeze a room either, so nothing downstream can be handed a target to
+      // render -- the refusal is not one check that a later caller could route around.
+      expect(await disabled.freezeTx(null as never, {
+        orgId, callId: "call_never", assistantVersionId: "asstv_never", sipBindingId,
+      })).toBeNull();
+      expect(() => disabled.buildAnswer(null as never)).toThrow(/cannot be answered/i);
     });
   });
 });

@@ -74,7 +74,14 @@ process.env.LIVEKIT_API_KEY = process.env.LIVEKIT_API_KEY ?? "APIplatformkey";
 process.env.LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET ?? "platform-signing-secret";
 process.env.LIVEKIT_ADDITIONAL_SERVED_PROJECT_URLS =
   process.env.LIVEKIT_ADDITIONAL_SERVED_PROJECT_URLS
-  ?? "wss://shared.livekit.cloud,wss://p1.livekit.cloud,wss://p2.livekit.cloud,wss://acme.livekit.cloud";
+  ?? "wss://shared.livekit.cloud,wss://p1.livekit.cloud,wss://p2.livekit.cloud,wss://acme.livekit.cloud"
+    // A project no other suite provisions into, so a test can revoke the credential that
+    // administers its SIP binding without disturbing another test's binding. SIP bindings are
+    // keyed by SERVER, so two suites sharing a URL share one binding.
+    + ",wss://revoked.livekit.cloud"
+    // Two more projects a single suite can own outright. Bindings are keyed by SERVER, so a
+    // test that rotates a credential or fails a project needs one no other test depends on.
+    + ",wss://rotate.livekit.cloud,wss://crashed.livekit.cloud";
 
 /**
  * The public URL a carrier signs against.

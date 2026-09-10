@@ -40,6 +40,7 @@ function numberRow(overrides: Partial<AcalysPhoneNumber> = {}): AcalysPhoneNumbe
     revision: 3,
     status: "requires_setup",
     hasProviderCredentials: true,
+    telephony: { status: "not_provisioned", failureCode: null },
     inboundTarget: { kind: "none" },
     fallbackDestination: "",
     server: { url: "", timeoutSeconds: 20, credentialId: null, headers: [], networkPolicy: { staticEgressEnabled: false } },
@@ -62,6 +63,64 @@ beforeEach(() => {
   api.listAssistants.mockResolvedValue([{ id: "asst_1", name: "Riley" }]);
   api.listSquads.mockResolvedValue([{ id: "squad_1", name: "Front desk" }]);
   api.listCredentials.mockResolvedValue([{ id: "cred_1", name: "Partner API" }]);
+});
+
+describe("Telling a customer whether their number can take a call", () => {
+  /**
+   * The failure this banner exists for is silent.
+   *
+   * A number whose provider still points at a previous vendor never reaches Acalys: no request
+   * arrives, nothing logs, and the only symptom the customer experiences is a phone that does
+   * not ring. This is the one place they can find out, so each state has to say what is true
+   * and what they would do about it.
+   */
+  it("says the number is connected once the provider delivers its calls", async () => {
+    await mounted(numberRow({ telephony: { status: "ready", failureCode: null } }));
+    const banner = screen.getByRole("status");
+    expect(banner.textContent).toContain("Connected");
+    expect(banner.textContent).toContain("delivering calls");
+  });
+
+  it("names what to do when the stored credentials cannot configure the number", async () => {
+    await mounted(numberRow({
+      telephony: { status: "requires_setup", failureCode: "carrier_permission_denied" },
+    }));
+    const banner = screen.getByRole("status");
+    expect(banner.textContent).toContain("Action needed");
+    // The actionable half. "Something went wrong" would leave them with the same silence.
+    expect(banner.textContent).toContain("credentials that can update phone numbers");
+  });
+
+  it("explains an override that keeps a correct webhook from being used", async () => {
+    await mounted(numberRow({
+      telephony: {
+        status: "requires_setup",
+        failureCode: "carrier_config_not_applied:voice_application_overrides_url",
+      },
+    }));
+    expect(screen.getByRole("status").textContent).toContain("application or trunk");
+  });
+
+  it("does not blame the customer for a failure that is ours", async () => {
+    await mounted(numberRow({ telephony: { status: "failed", failureCode: null } }));
+    const banner = screen.getByRole("status");
+    expect(banner.textContent).toContain("Setup failed");
+    expect(banner.textContent).toContain("Acalys could not configure this number");
+  });
+
+  it("never renders a raw failure code at the customer", async () => {
+    await mounted(numberRow({
+      telephony: { status: "requires_setup", failureCode: "some_code_nobody_wrote_a_sentence_for" },
+    }));
+    const banner = screen.getByRole("status");
+    expect(banner.textContent).not.toContain("some_code_nobody_wrote_a_sentence_for");
+    expect(banner.textContent).toContain("could not finish configuring");
+  });
+
+  it("says a number is not connected yet before anything has been provisioned", async () => {
+    await mounted(numberRow({ telephony: { status: "not_provisioned", failureCode: null } }));
+    expect(screen.getByRole("status").textContent).toContain("Not connected");
+  });
 });
 
 describe("Editing a phone number", () => {

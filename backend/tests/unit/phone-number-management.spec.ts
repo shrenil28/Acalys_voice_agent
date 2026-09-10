@@ -63,13 +63,18 @@ describe("Phone number registration boundary", () => {
       server: { url: "", timeoutSeconds: 20, headerNames: [], networkPolicy: { staticEgressEnabled: false } },
       serverCredentialId: null, inboundAssistantId: null, inboundSquadId: null,
       fallbackDestination: "",
+      carrierProvisioningStatus: "not_provisioned", carrierDesiredRevision: null,
+      carrierObservedRevision: null, carrierFailureCode: null, carrierReconciledAt: null,
       deletedAt: null, createdAt: new Date(0), updatedAt: new Date(0) });
     expect(presented.hasProviderCredentials).toBe(true);
+    // Reachability is reported, and it is a different answer from `status`. A number can hold
+    // credentials and still be unreachable because its carrier webhook names another vendor.
+    expect(presented.telephony).toEqual({ status: "not_provisioned", failureCode: null });
     // Pinned deliberately: a key appearing here that nobody added on purpose is how secret
     // material or tenant identity reaches a response. `inboundTarget` and `fallbackDestination`
     // are configuration the customer wrote and must be able to read back; neither carries a
     // secret, and the header VALUES behind `server` are not presented at all.
-    expect(Object.keys(presented).sort()).toEqual(["createdAt", "fallbackDestination", "hasProviderCredentials", "id", "inboundTarget", "label", "number", "provider", "revision", "server", "smsEnabled", "status", "updatedAt"].sort());
+    expect(Object.keys(presented).sort()).toEqual(["createdAt", "fallbackDestination", "hasProviderCredentials", "id", "inboundTarget", "label", "number", "provider", "revision", "server", "smsEnabled", "status", "telephony", "updatedAt"].sort());
   });
 
   it("limits credential-bearing registration to owners and admins", () => {

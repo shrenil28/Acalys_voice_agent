@@ -41,6 +41,7 @@ const PREFIX = {
   knowledgeBase: "kb",
   providerUsageEvent: "usage",
   inboundAdmission: "inadm",
+  livekitSipBinding: "lksip",
 } as const;
 
 export type IdKind = keyof typeof PREFIX;

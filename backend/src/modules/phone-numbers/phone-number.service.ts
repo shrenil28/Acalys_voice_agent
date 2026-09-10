@@ -8,6 +8,7 @@ import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import type { Principal } from "../../common/http/request-context.js";
 import { newId } from "../../common/security/ids.js";
+import { TELEPHONY_NUMBER_PROVISION_JOB_KIND } from "../telephony/telephony-jobs.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
 import { phoneNumberSecret, type ImportPhoneNumber, type PhoneNumberList, type UpdatePhoneNumber } from "./phone-number.schemas.js";
 import { phoneNumberSecretAad, phoneNumberServerHeaderAad } from "./phone-number-secret.js";
@@ -51,6 +52,21 @@ export function presentPhoneNumber(row: Row) {
     // Header values are never echoed; the view carries names and order only.
     server: presentPhoneNumberServer(readStoredPhoneNumberServer(row.server), row.serverCredentialId),
     hasProviderCredentials: row.providerSecretCiphertext !== null,
+    /**
+     * Whether the CARRIER will actually deliver this number's calls here.
+     *
+     * Presented because the failure it reports is invisible from the customer's side: a
+     * credential without permission to reconfigure the number leaves the line pointing at a
+     * previous vendor, no request ever arrives, and the only symptom is a phone that does not
+     * ring. `status` above answers a different question -- whether Acalys holds credentials.
+     *
+     * The failure code is Acalys' own closed vocabulary. No carrier text is propagated into
+     * it: that is third-party content and can quote an authenticated request.
+     */
+    telephony: {
+      status: row.carrierProvisioningStatus,
+      failureCode: row.carrierFailureCode,
+    },
     createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString(),
   };
 }
@@ -105,10 +121,25 @@ export class PhoneNumberService {
         const encrypted = this.encryption.encrypt(JSON.stringify(phoneNumberSecret(input)), phoneNumberSecretAad(orgId, id));
         const [row] = await tx.insert(phoneNumbers).values({ id, orgId, provider: input.provider,
           number: input.number, name: input.label, smsEnabled: input.provider === "twilio" && input.smsEnabled,
-          registrationStatus: "requires_setup", providerSecretCiphertext: encrypted.ciphertext,
+          registrationStatus: "requires_setup",
+          /**
+           * Written with the row, not after it.
+           *
+           * `pending` says provisioning was ASKED for, which is a different fact from
+           * `not_provisioned` -- and the response is rendered from THIS row, so setting it in
+           * a follow-up statement would return a status that was already stale by the time it
+           * was serialised.
+           */
+          carrierProvisioningStatus: "pending",
+          providerSecretCiphertext: encrypted.ciphertext,
           providerSecretIv: encrypted.iv, providerSecretTag: encrypted.tag, providerSecretKeyVersion: encrypted.keyVersion,
         }).returning();
         const result = presentPhoneNumber(row!);
+        // A registered number is one Acalys is now responsible for answering, so the carrier
+        // has to be told to send its calls here and the project's SIP configuration has to
+        // exist. Enqueued in THIS transaction: a job without the number could not find it, and
+        // a number without the job would sit unreachable with nothing scheduled to fix it.
+        await this.enqueueTelephonyProvisioning(tx, orgId, id);
         await this.event(tx, context, orgId, id, "phone_number.registered");
         await tx.insert(idempotencyKeys).values({ id: newId("idempotency"), orgId, route, key, requestHash: hash,
           resourceType: "phone_number", resourceId: id, responseStatus: 201, responseBody: result,
@@ -155,9 +186,26 @@ export class PhoneNumberService {
         inboundSquadId: routing.inboundSquadId,
         fallbackDestination: input.fallbackDestination ?? row.fallbackDestination,
         ...(server ? { server: server.stored, serverCredentialId: server.credentialId } : {}),
+        // Same reason as registration: the response is rendered from this row, so a route
+        // change that re-arms provisioning has to say so here rather than in a later statement.
+        ...(input.inboundTarget
+          ? {
+              carrierProvisioningStatus: "pending" as const,
+              carrierObservedRevision: null,
+              carrierFailureCode: null,
+            }
+          : {}),
         revision: row.revision + 1,
         updatedAt: sql`clock_timestamp()`,
       }).where(and(eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, id))).returning();
+      /**
+       * Re-converge when the ROUTE changed, not on every edit.
+       *
+       * A label change does not alter what the carrier or LiveKit must be configured with, and
+       * enqueueing on it would put two provider round trips behind every rename. Routing is
+       * the field that turns a number into one Acalys must be able to answer.
+       */
+      if (input.inboundTarget) await this.enqueueTelephonyProvisioning(tx, orgId, id);
       await this.event(tx, context, orgId, id, "phone_number.updated");
       return presentPhoneNumber(next!);
     });
@@ -332,6 +380,25 @@ export class PhoneNumberService {
       }).where(and(eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, id)));
       await this.event(tx, context, orgId, id, "phone_number.deleted");
     });
+  }
+
+  /**
+   * Ask the telephony worker to make this number answerable.
+   *
+   * Written straight into `durable_jobs` inside the caller's transaction rather than through
+   * `DurableJobService.enqueue`, which opens its own -- that would let the job commit while
+   * the registration rolls back, and a job naming a number that does not exist dead-letters
+   * for a reason nobody can act on.
+   *
+   * The number's own `pending` status is written by the caller's own INSERT or UPDATE, so the
+   * row this method's transaction commits is the row the response is rendered from.
+   */
+  private async enqueueTelephonyProvisioning(tx: Transaction, orgId: string, id: string): Promise<void> {
+    await tx.execute(sql`
+      INSERT INTO durable_jobs (id, org_id, kind, payload, max_attempts)
+      VALUES (${newId("durableJob")}, ${orgId}, ${TELEPHONY_NUMBER_PROVISION_JOB_KIND},
+              ${JSON.stringify({ phoneNumberId: id })}::jsonb, 8)
+    `);
   }
 
   private async lock(tx: Transaction, orgId: string, id: string, revision: number) {

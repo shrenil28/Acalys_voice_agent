@@ -4,6 +4,10 @@ import postgres from "postgres";
 import { createIntegrationApp, recreateTestDatabase } from "../helpers/integration-app.js";
 import { InboundAdmissionService } from "../../src/modules/calls/inbound-admission.service.js";
 import { InboundIngressService } from "../../src/modules/calls/inbound/inbound-ingress.service.js";
+import {
+  INBOUND_TELEPHONY_TRANSPORT, type InboundTelephonyTransport,
+} from "../../src/modules/calls/inbound/inbound-telephony-transport.js";
+import { LiveKitSipBindingService } from "../../src/modules/telephony/livekit-sip-binding.service.js";
 import { json, signup } from "../helpers/files-kb-fixtures.js";
 
 /**
@@ -23,6 +27,16 @@ describe.sequential("inbound call admission", () => {
   let cookie: string;
   let orgId: string;
   let assistantId: string;
+  /**
+   * A media binding for the admission to freeze.
+   *
+   * Admission now records WHICH LiveKit trunk a call was admitted against, in the same
+   * transaction, so that a crash before the answer cannot let a retry resolve the
+   * organization's current project instead. That makes a binding part of the fixture: this
+   * suite is about the admission decision, not the media path, so the row is inserted directly
+   * rather than provisioned.
+   */
+  let sipBindingId: string;
 
   /** A registered number, routed however the test needs. */
   const registerNumber = async (
@@ -89,6 +103,35 @@ describe.sequential("inbound call admission", () => {
     admission = app.get(InboundAdmissionService);
     ingress = app.get(InboundIngressService);
     sql = postgres(process.env.DATABASE_URL!, { max: 2, prepare: false });
+
+    sipBindingId = `lksip_admission${Date.now()}`;
+    await sql`
+      INSERT INTO livekit_sip_bindings (
+        id, org_id, project_source, project_credential_id, project_server_url,
+        sip_endpoint_host, sip_username, sip_password_ciphertext, sip_password_iv,
+        sip_password_tag, sip_password_key_version, desired_revision,
+        remote_inbound_trunk_id, remote_dispatch_rule_id, observed_revision,
+        secret_generation, remote_secret_generation, status
+      ) VALUES (
+        ${sipBindingId}, NULL, 'platform', NULL, 'wss://platform.livekit.cloud',
+        'platform.sip.livekit.cloud', 'acalys-admission-fixture', 'c', 'i', 't', 1,
+        'fixture-revision', 'ST_fixture', 'SDR_fixture', 'fixture-revision', 1, 1, 'ready'
+      )
+    `;
+
+    /**
+     * The REAL admission lock, against a fixture binding that is genuinely ready.
+     *
+     * The default transport refuses everything, which would make every `handle()` here throw.
+     * Delegating to the binding service instead means this suite exercises the same
+     * revalidation production does -- and a mutation removing the lock fails here too.
+     */
+    const container = app.get<Record<string, unknown>>(INBOUND_TELEPHONY_TRANSPORT);
+    const bindingService = app.get(LiveKitSipBindingService);
+    container.lockForAdmissionTx = (
+      tx: Parameters<InboundTelephonyTransport["lockForAdmissionTx"]>[0],
+      bindingId: string,
+    ) => bindingService.lockForAdmissionTx(tx, bindingId);
 
     const owner = await signup(app, "inbound-owner@example.com", "Inbound Org");
     cookie = owner.cookie;
@@ -259,7 +302,8 @@ describe.sequential("inbound call admission", () => {
       await claim("twilio", `CA_adref${Date.now()}`, id);
       await sql`
         UPDATE inbound_call_admissions
-           SET state = 'admitted', org_id = ${orgId}, phone_number_id = 'pn_x', call_id = 'call_x'
+           SET state = 'admitted', org_id = ${orgId}, phone_number_id = 'pn_x', call_id = 'call_x',
+               sip_binding_id = ${sipBindingId}
          WHERE id = ${id}
       `;
       await expect(sql`
@@ -276,7 +320,8 @@ describe.sequential("inbound call admission", () => {
       await claim("twilio", `CA_skip${Date.now()}`, id);
       await sql`
         UPDATE inbound_call_admissions
-           SET state = 'admitted', org_id = ${orgId}, phone_number_id = 'pn_x', call_id = 'call_x'
+           SET state = 'admitted', org_id = ${orgId}, phone_number_id = 'pn_x', call_id = 'call_x',
+               sip_binding_id = ${sipBindingId}
          WHERE id = ${id}
       `;
       // admitted -> answered skips answer_requested, the commit boundary before the side effect.
@@ -297,7 +342,8 @@ describe.sequential("inbound call admission", () => {
       `;
       await sql`
         UPDATE inbound_call_admissions
-           SET state = 'admitted', org_id = ${orgId}, phone_number_id = 'pn_x', call_id = 'call_x'
+           SET state = 'admitted', org_id = ${orgId}, phone_number_id = 'pn_x', call_id = 'call_x',
+               sip_binding_id = ${sipBindingId}
          WHERE id = ${id}
       `;
       for (const state of ["answer_requested", "answered", "provisioning", "active"]) {
@@ -314,7 +360,8 @@ describe.sequential("inbound call admission", () => {
       await claim("twilio", `CA_fail${Date.now()}`, id);
       await sql`
         UPDATE inbound_call_admissions
-           SET state = 'admitted', org_id = ${orgId}, phone_number_id = 'pn_x', call_id = 'call_x'
+           SET state = 'admitted', org_id = ${orgId}, phone_number_id = 'pn_x', call_id = 'call_x',
+               sip_binding_id = ${sipBindingId}
          WHERE id = ${id}
       `;
       await sql`UPDATE inbound_call_admissions SET state = 'answer_requested' WHERE id = ${id}`;
@@ -341,7 +388,8 @@ describe.sequential("inbound call admission", () => {
       await claim("twilio", `CA_back${Date.now()}`, id);
       await sql`
         UPDATE inbound_call_admissions
-           SET state = 'admitted', org_id = ${orgId}, phone_number_id = 'pn_x', call_id = 'call_x'
+           SET state = 'admitted', org_id = ${orgId}, phone_number_id = 'pn_x', call_id = 'call_x',
+               sip_binding_id = ${sipBindingId}
          WHERE id = ${id}
       `;
       await sql`UPDATE inbound_call_admissions SET state = 'answer_requested' WHERE id = ${id}`;
@@ -361,7 +409,8 @@ describe.sequential("inbound call admission", () => {
          WHERE id = ${id}
       `;
       await expect(sql`
-        UPDATE inbound_call_admissions SET state = 'admitted' WHERE id = ${id}
+        UPDATE inbound_call_admissions
+           SET state = 'admitted', sip_binding_id = ${sipBindingId} WHERE id = ${id}
       `).rejects.toMatchObject({ code: "23514" });
     });
 
@@ -412,7 +461,7 @@ describe.sequential("inbound call admission", () => {
 
   describe("a carrier retry replays the decision rather than re-taking it", () => {
     const deliver = (providerCallId: string, dialled: string) =>
-      ingress.handle({ provider: "twilio", providerCallId, dialled, caller: "+14155559999" });
+      ingress.handle({ provider: "twilio", providerCallId, dialled, caller: "+14155559999", sipBindingId });
 
     it("creates exactly one Call for one ringing phone", async () => {
       await registerNumber("+14155550400", { assistantId });
