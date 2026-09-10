@@ -1,3 +1,103 @@
+# PHASE 3B — PAUSED. EVERYTHING STILL OUTSTANDING, IN ONE PLACE
+
+Telephony is set down here deliberately, not abandoned. Work resumes only on an explicit
+instruction. The next implementation work is **Campaigns**, started in a fresh session.
+
+## The one thing that unblocks most of this
+
+> **A real, dialable phone number is required, and there isn't one.** Nothing below marked
+> BLOCKED can move without it. Twilio now requires an account upgrade before a number can be
+> bought (trial accounts get none), and the LiveKit-managed number was never rented.
+
+Everything downstream of a number is therefore untested against reality: no PSTN call has ever
+reached Acalys, no caller has ever heard an Assistant, and no carrier has ever sent us a webhook
+we did not sign ourselves.
+
+## What IS real today
+
+| | |
+| --- | --- |
+| Inbound control plane | Code-complete, merged at `3ea9e31`, CI green |
+| LiveKit trunk + dispatch rule | **Provisioned for real** on project `shrenil-i6loyiha`, verified field by field |
+| Reconciliation | Real second-apply idempotency, real drift repair, real fail-closed recovery |
+| Ringing path | Proven end to end with locally signed carrier events -- admission, binding freeze, UUID room, TwiML |
+| `INBOUND_TELEPHONY_TRANSPORT` | `disabled` by default. Nothing answers a call unless an operator turns it on. |
+
+## Outstanding — telephony slices
+
+| Slice | State | Needs a number? |
+| --- | --- | --- |
+| **3B.5 Outbound** (`outboundPhoneCall` through the SIP transport) | **Not started.** The slice number was temporarily reused for provider acceptance; the outbound work itself does not exist. | Yes, to accept |
+| **3B.6 Transfer + DTMF** (`transferCall`, DTMF send/receive) | **Not started.** | Yes, to accept |
+| **3B.7 Carrier status reconciliation** | **Not started.** Branch was empty and has been deleted. Scope below. | Partly |
+
+### 3B.7, in detail, since the branch is gone
+
+What exists from 3B.3/3B.4: `InboundCallbackService.reconcile()` drives
+`answer_requested -> answered | answer_failed`, and `expireUnsettled()` sweeps rows the carrier
+never came back about.
+
+What does NOT exist, and is the actual slice:
+
+- **Post-answer carrier truth.** `reconcile()` is scoped to `answer_requested` only. A
+  `completed`, `busy`, `no-answer` or `failed` arriving once a call is live is ignored, so the
+  Call's status never reconciles against what the carrier says happened.
+- **Carrier failure normalization** into `runtime-provider-failures.ts`'s owner taxonomy. Twilio
+  error codes map to nothing today.
+- **Duration and disposition truth** -- `CallDuration`, `SipResponseCode`, answered-by -- never
+  reaches the Call record. This is the gap that costs money to get wrong.
+
+An open scoping question, recorded rather than guessed: does 3B.7 reconcile the `calls` table
+itself (status, duration, ended reason -- which means carrier-driven Call state transitions,
+touching the 3B.3 state machine), or only normalize carrier failures without touching Call
+lifecycle? The ledger phrase "Call status reconciliation" suggests the former.
+
+## Outstanding — provider acceptance
+
+| Gate | State |
+| --- | --- |
+| Real Twilio webhook -> Acalys | **BLOCKED — no number.** Twilio requires an upgrade to buy one. |
+| Twilio number provisioning via the carrier adapter | **BLOCKED — no number.** Code is written and untested against Twilio. |
+| Twilio -> LiveKit SIP INVITE | **BLOCKED — no number.** |
+| Real PSTN -> STT/LLM/TTS -> two-way audio -> barge-in | **DEFERRED.** Needs a number and a person with a headset. |
+| Direct softphone -> third-party trunk | **INCONCLUSIVE.** LiveKit Cloud returns `404 No trunk found`; a control trunk with `numbers=[E.164]` fails identically, so it is not an Acalys defect. Support reproduction written and unsent. |
+| Direct OpenAI provider | **NOT TESTED.** A third-party OpenAI-compatible gateway stood in. Needs its own acceptance row. |
+
+## Outstanding — inherited and structural
+
+| Gate | Why it matters |
+| --- | --- |
+| Worker-fleet provisioning (3A.1) | Serving a customer's own LiveKit project still needs an operator to run a worker. This is what makes private-project isolation self-service instead of a support ticket. |
+| LiveKit provider-side key validation (3A.1) | Only serveability is checked; the credential is never proven against LiveKit. |
+| Carrier breadth | Only Twilio has an adapter. Vonage and Telnyx are registry entries with no implementation, and BYO-SIP does not exist. Vapi-level breadth is a separate programme. |
+| Binding GC | A binding for a project no organization uses is never collected. |
+| Retired-binding deprovisioning | Its remote trunk and rule are left behind; deleting them needs the credential that became unusable. |
+| Upstream LiveKit request | Auth-based wildcard inbound-trunk disambiguation. Tracked, non-blocking. |
+| `OPENAI_BASE_URL` | Approved and committed on `acceptance/3b5-real-livekit-sip` (`4a9a130`), deliberately not on main. Needs its own reviewed PR. |
+
+## Live resources left in place
+
+Do not delete these; the reconciler would simply recreate them, and they are the evidence behind
+3B.5A acceptance.
+
+```
+binding        lksip_01m25de03w8zjtgrbwf3xkfkb0
+trunk          ST_NqyNn8gfNMiv
+dispatch rule  SDR_wWXzq3yfNGTW
+project        wss://shrenil-i6loyiha.livekit.cloud
+SIP endpoint   shrenil-i6loyiha.sip.livekit.cloud
+```
+
+## Two invariants discovered under real conditions -- keep them
+
+- **`attachSipDispatch()` refuses arbitrary rooms.** A PSTN acceptance call must be injected into
+  a room Acalys froze. That refusal is what makes "this agent belongs to this Call" true rather
+  than assumed. It was tempting to weaken it for test convenience; it must not be.
+- **No SDK or CLI exposes a LiveKit Phone Numbers API.** Assigning a rented number to a dispatch
+  rule is a dashboard step, so any future acceptance runbook has a manual link in it.
+
+---
+
 # PHASE 3B.5 — FROZEN: PARTIALLY ACCEPTED / RESOURCE-BLOCKED
 
 Provider acceptance is **frozen** pending external resources. Do not resume without an explicit
