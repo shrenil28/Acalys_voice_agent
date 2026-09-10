@@ -12,7 +12,15 @@ export const JsonValueSchema: z.ZodType<JsonValue> = z.lazy(() => z.union([
 const SensitiveOverrideKey = /(?:secret|password|api[-_]?key|authorization|credential|token)$/i;
 const DangerousObjectKeys = new Set(["__proto__", "prototype", "constructor"]);
 
-function assertSafeJsonObject(value: Record<string, JsonValue>, ctx: z.RefinementCtx, field: string, maxBytes = 64 * 1024): void {
+/**
+ * The shared override-safety gate: size, depth, prototype-mutating keys, and keys whose name
+ * says they carry a secret.
+ *
+ * `surface` names the API in the message because the same rules now guard Call overrides and
+ * Campaign overrides, and an error telling a Campaign caller about "the Call API" would send
+ * them to the wrong documentation.
+ */
+export function assertSafeJsonObject(value: Record<string, JsonValue>, ctx: z.RefinementCtx, field: string, maxBytes = 64 * 1024, surface = "Call"): void {
   const serialized = JSON.stringify(value);
   if (Buffer.byteLength(serialized, "utf8") > maxBytes) {
     ctx.addIssue({ code: "custom", path: [field], message: `${field} must be ${maxBytes} bytes or smaller.` });
@@ -32,15 +40,43 @@ function assertSafeJsonObject(value: Record<string, JsonValue>, ctx: z.Refinemen
     if (current.value && typeof current.value === "object") {
       for (const [key, child] of Object.entries(current.value)) {
         if (DangerousObjectKeys.has(key)) {
-          ctx.addIssue({ code: "custom", path: [...current.path, key], message: "Prototype-mutating object keys are not accepted by the Call API." });
+          ctx.addIssue({ code: "custom", path: [...current.path, key], message: `Prototype-mutating object keys are not accepted by the ${surface} API.` });
           continue;
         }
         if (SensitiveOverrideKey.test(key)) {
-          ctx.addIssue({ code: "custom", path: [...current.path, key], message: "Secret-bearing override fields are not accepted by the Call API." });
+          ctx.addIssue({ code: "custom", path: [...current.path, key], message: `Secret-bearing override fields are not accepted by the ${surface} API.` });
         }
         stack.push({ value: child, path: [...current.path, key], depth: current.depth + 1 });
       }
     }
+  }
+}
+
+/**
+ * What makes a customer destination dialable.
+ *
+ * Exported because Campaigns validate the same thing about ten thousand rows at a time, and
+ * a second copy of these rules would be a second thing to forget when one of them changes.
+ * The Campaign customer shape carries more fields than a Call's, but "is this number
+ * dialable" is one question with one answer, so it is asked here and only here.
+ *
+ * `path` is a parameter rather than a fixed `["number"]` because a CSV row's error has to
+ * point at the row the operator can actually go and fix.
+ */
+export function assertDialableNumber(
+  number: string,
+  numberE164CheckEnabled: boolean,
+  ctx: z.RefinementCtx,
+  path: Array<string | number> = ["number"],
+): void {
+  if (numberE164CheckEnabled && !/^\+[1-9][0-9]{7,14}$/.test(number)) {
+    ctx.addIssue({ code: "custom", path, message: "number must be E.164 unless numberE164CheckEnabled is false." });
+  }
+  if (!numberE164CheckEnabled && !/^\+?[a-zA-Z0-9]+$/.test(number)) {
+    ctx.addIssue({ code: "custom", path, message: "number may contain only an optional leading + and alphanumeric characters when E.164 checking is disabled." });
+  }
+  if (/\r|\n|\0/.test(number)) {
+    ctx.addIssue({ code: "custom", path, message: "number contains forbidden control characters." });
   }
 }
 
@@ -51,15 +87,7 @@ export const CallCustomerSchema = z.object({
   email: z.string().trim().email().max(320).optional(),
   externalId: z.string().trim().max(256).optional(),
 }).strict().superRefine((customer, ctx) => {
-  if (customer.numberE164CheckEnabled && !/^\+[1-9][0-9]{7,14}$/.test(customer.number)) {
-    ctx.addIssue({ code: "custom", path: ["number"], message: "number must be E.164 unless numberE164CheckEnabled is false." });
-  }
-  if (!customer.numberE164CheckEnabled && !/^\+?[a-zA-Z0-9]+$/.test(customer.number)) {
-    ctx.addIssue({ code: "custom", path: ["number"], message: "number may contain only an optional leading + and alphanumeric characters when E.164 checking is disabled." });
-  }
-  if (/\r|\n|\0/.test(customer.number)) {
-    ctx.addIssue({ code: "custom", path: ["number"], message: "number contains forbidden control characters." });
-  }
+  assertDialableNumber(customer.number, customer.numberE164CheckEnabled, ctx);
 });
 
 export const CallSchedulePlanSchema = z.object({

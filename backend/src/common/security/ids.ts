@@ -42,6 +42,14 @@ const PREFIX = {
   providerUsageEvent: "usage",
   inboundAdmission: "inadm",
   livekitSipBinding: "lksip",
+  campaign: "camp",
+  campaignContact: "cont",
+  campaignServerHeader: "camph",
+  campaignCapacityLease: "campcl",
+  campaignTransition: "camptr",
+  campaignServerMessage: "campsm",
+  campaignServerMessageDelivery: "campsd",
+  campaignPredialAttempt: "camppd",
 } as const;
 
 export type IdKind = keyof typeof PREFIX;

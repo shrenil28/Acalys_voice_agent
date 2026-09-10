@@ -3,6 +3,7 @@ import { FILES_KB_PATHS, FILES_KB_SCHEMAS } from "./files-kb.openapi.js";
 import type { OpenAPIObject } from "@nestjs/swagger";
 import { TOOL_PATHS, TOOL_SCHEMAS } from "./tool.openapi.js";
 import { CALL_PATHS, CALL_SCHEMAS } from "./call.openapi.js";
+import { CAMPAIGN_PATHS, CAMPAIGN_SCHEMAS } from "./campaign.openapi.js";
 import { SQUAD_PATHS, SQUAD_SCHEMAS } from "./squad.openapi.js";
 
 const errorResponse = (description: string) => ({
@@ -58,6 +59,8 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     { name: "Assistant Tool Bindings" },
     { name: "Public Assistants" },
     { name: "Public Squads" },
+    { name: "Campaigns" },
+    { name: "Dashboard Campaigns" },
     { name: "Calls" },
     { name: "Dashboard Calls" },
     { name: "Runtime Variables" },
@@ -341,6 +344,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
 
     ...TOOL_PATHS,
     ...CALL_PATHS,
+    ...CAMPAIGN_PATHS,
     ...SQUAD_PATHS,
     ...PHONE_NUMBER_PATHS,
     ...FILES_KB_PATHS,
@@ -554,6 +558,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     schemas: {
       ...TOOL_SCHEMAS,
       ...CALL_SCHEMAS,
+      ...CAMPAIGN_SCHEMAS,
       ...SQUAD_SCHEMAS,
       ...PHONE_NUMBER_SCHEMAS,
       ...FILES_KB_SCHEMAS,

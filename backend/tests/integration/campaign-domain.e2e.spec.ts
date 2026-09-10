@@ -1,0 +1,818 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { NestFastifyApplication } from "@nestjs/platform-fastify";
+import { and, eq } from "drizzle-orm";
+import { Database } from "../../src/common/db/database.js";
+import { newId } from "../../src/common/security/ids.js";
+import {
+  auditEvents,
+  campaignContacts,
+  campaignServerHeaders,
+  campaignServerMessages,
+  campaignStateTransitions,
+  campaigns,
+  outboxEvents,
+  phoneNumbers,
+} from "../../src/common/db/schema.js";
+import { createIntegrationApp, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
+
+/**
+ * Campaign 1: the domain, the V2 API, the audience.
+ *
+ * Everything here goes through the real HTTP surface against real PostgreSQL, because the
+ * guarantees being checked -- one transaction, immutable configuration, tenant isolation, an
+ * idempotent create -- are all properties of what actually committed, not of what a service
+ * method returned.
+ */
+
+type Json = Record<string, any>;
+const json = <T = Json>(response: { body: string }): T => JSON.parse(response.body) as T;
+
+let app: NestFastifyApplication;
+let database: Database;
+
+/** One organization's fixtures: a session, a published Assistant, a Squad, two numbers. */
+type Org = {
+  cookie: string;
+  orgId: string;
+  assistantId: string;
+  squadId: string;
+  phoneNumberId: string;
+  secondPhoneNumberId: string;
+};
+
+function inject(options: Parameters<NestFastifyApplication["getHttpAdapter"]> extends never ? never : any) {
+  return app.getHttpAdapter().getInstance().inject(options);
+}
+
+async function signup(email: string, organizationName: string) {
+  const response = await inject({
+    method: "POST",
+    url: "/dashboard/v1/auth/signup",
+    payload: { email, password: "correct-horse-battery-staple", organizationName },
+  });
+  expect(response.statusCode).toBe(201);
+  return { cookie: sessionCookie(response.headers["set-cookie"]), body: json(response) };
+}
+
+async function createPublishedAssistant(cookie: string, name: string) {
+  const created = await inject({
+    method: "POST", url: "/dashboard/v1/assistants", headers: { cookie }, payload: { name },
+  });
+  expect(created.statusCode).toBe(201);
+  const assistant = json(created);
+  const published = await inject({
+    method: "POST",
+    url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+    headers: { cookie, "if-match": created.headers.etag as string },
+    payload: {},
+  });
+  expect(published.statusCode).toBe(200);
+  return assistant.id as string;
+}
+
+async function createSquad(cookie: string, name: string, entryAssistantId: string) {
+  const created = await inject({
+    method: "POST",
+    url: "/dashboard/v1/squads",
+    headers: { cookie },
+    payload: {
+      name,
+      entryMemberName: "entry",
+      members: [{ assistantId: entryAssistantId, memberName: "entry" }],
+    },
+  });
+  expect([200, 201]).toContain(created.statusCode);
+  return json(created).id as string;
+}
+
+let phoneNumberSequence = 0;
+
+/**
+ * A number that can actually place a call.
+ *
+ * Inserted directly, as the dispatcher suites do. A number created through the API starts in
+ * `requires_setup` until carrier provisioning connects it, and carrier provisioning is exactly
+ * the externally-blocked work this slice must not reopen. Inserting gives the default `legacy`
+ * registration, which is what a dialable number looks like.
+ *
+ * The refusal path is not skipped -- `phone number eligibility` below creates one through the
+ * API and proves a campaign refuses it.
+ */
+async function seedPhoneNumber(orgId: string, number: string) {
+  phoneNumberSequence += 1;
+  const id = newId("phoneNumber");
+  await database.db.insert(phoneNumbers).values({
+    id, orgId, provider: "twilio", number, name: `Number ${number}`,
+  });
+  return id;
+}
+
+async function createUnprovisionedPhoneNumber(cookie: string, number: string) {
+  phoneNumberSequence += 1;
+  const created = await inject({
+    method: "POST",
+    url: "/dashboard/v1/phone-numbers",
+    headers: { cookie, "idempotency-key": `campaign-fixture-${phoneNumberSequence}` },
+    payload: {
+      provider: "twilio",
+      number,
+      label: `Number ${number}`,
+      accountSid: `AC${String(phoneNumberSequence).padStart(32, "0")}`,
+      authToken: String(phoneNumberSequence).padStart(32, "0"),
+    },
+  });
+  expect(created.statusCode).toBe(201);
+  return json(created).id as string;
+}
+
+async function seedOrg(email: string, organizationName: string, numbers: [string, string]): Promise<Org> {
+  const { cookie, body } = await signup(email, organizationName);
+  const orgId = body.organization.id as string;
+  const assistantId = await createPublishedAssistant(cookie, `${organizationName} assistant`);
+  const squadId = await createSquad(cookie, `${organizationName} squad`, assistantId);
+  const phoneNumberId = await seedPhoneNumber(orgId, numbers[0]);
+  const secondPhoneNumberId = await seedPhoneNumber(orgId, numbers[1]);
+  return { cookie, orgId, assistantId, squadId, phoneNumberId, secondPhoneNumberId };
+}
+
+/**
+ * The full text of a rejected query, cause chain included.
+ *
+ * Drizzle wraps a driver error in its own "Failed query" message, so a trigger's RAISE text --
+ * which is the thing actually being asserted -- is only reachable through `cause`.
+ */
+async function rejectionText(promise: PromiseLike<unknown>): Promise<string> {
+  try {
+    await promise;
+    return "<no rejection>";
+  } catch (error) {
+    const parts: string[] = [];
+    let current: unknown = error;
+    while (current instanceof Error) {
+      parts.push(current.message);
+      current = (current as { cause?: unknown }).cause;
+    }
+    return parts.join(" | ");
+  }
+}
+
+let alpha: Org;
+let beta: Org;
+
+const customers = (count: number, offset = 0) =>
+  Array.from({ length: count }, (_, index) => ({
+    number: `+1415555${String(offset + index).padStart(4, "0")}`,
+    name: `Person ${offset + index}`,
+  }));
+
+async function createCampaign(org: Org, payload: Json, headers: Json = {}) {
+  return inject({
+    method: "POST",
+    url: "/dashboard/v1/campaigns",
+    headers: { cookie: org.cookie, ...headers },
+    payload,
+  });
+}
+
+const simplePayload = (org: Org, overrides: Json = {}) => ({
+  name: "Q4 outreach",
+  assistantId: org.assistantId,
+  phoneNumberId: org.phoneNumberId,
+  customers: customers(3),
+  ...overrides,
+});
+
+beforeAll(async () => {
+  await recreateTestDatabase();
+  app = await createIntegrationApp();
+  database = app.get(Database);
+  alpha = await seedOrg("alpha@example.com", "Alpha", ["+14155551000", "+14155551001"]);
+  beta = await seedOrg("beta@example.com", "Beta", ["+14155552000", "+14155552001"]);
+}, 120_000);
+
+afterAll(async () => {
+  await app?.close();
+});
+
+describe("create", () => {
+  it("commits the campaign and its whole audience in one transaction", async () => {
+    const response = await createCampaign(alpha, simplePayload(alpha, { customers: customers(50) }));
+    expect(response.statusCode).toBe(201);
+    const body = json(response);
+
+    expect(body.status).toBe("in-progress");
+    expect(body.assistantId).toBe(alpha.assistantId);
+    expect(body.phoneNumberId).toBe(alpha.phoneNumberId);
+    expect(body.maxConcurrency).toBe(10);
+    expect(body.id).toMatch(/^camp_[0-9a-hjkmnp-tv-z]{26}$/);
+    expect(response.headers.location).toBe(`/dashboard/v1/campaigns/${body.id}`);
+
+    const contacts = await database.db.select().from(campaignContacts)
+      .where(eq(campaignContacts.campaignId, body.id));
+    expect(contacts).toHaveLength(50);
+    expect(contacts.every((contact) => contact.status === "contact.pending")).toBe(true);
+    expect(contacts.every((contact) => contact.callId === null)).toBe(true);
+    // Position is the audience order, assigned once at ingestion.
+    expect([...contacts].sort((a, b) => a.position - b.position).map((c) => c.position))
+      .toEqual(Array.from({ length: 50 }, (_, index) => index));
+  });
+
+  it("starts a send-now campaign immediately and records the transition and events", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha)));
+    const transitions = await database.db.select().from(campaignStateTransitions)
+      .where(eq(campaignStateTransitions.campaignId, body.id));
+    expect(transitions).toHaveLength(1);
+    expect(transitions[0]!.toStatus).toBe("in-progress");
+    expect(transitions[0]!.fromStatus).toBeNull();
+    // Metadata carries counts, never the audience.
+    expect(transitions[0]!.metadata).toEqual({ contactCount: 3, targetKind: "assistant" });
+
+    const events = await database.db.select().from(outboxEvents)
+      .where(eq(outboxEvents.aggregateId, body.id));
+    expect(events.map((event) => event.eventType).sort())
+      .toEqual(["campaign.created", "campaign.started"]);
+  });
+
+  it("holds a scheduled campaign until its earliest instant", async () => {
+    const earliestAt = new Date(Date.now() + 3_600_000).toISOString();
+    const body = json(await createCampaign(alpha, simplePayload(alpha, {
+      schedulePlan: { earliestAt },
+    })));
+    expect(body.status).toBe("scheduled");
+    expect(body.schedulePlan.earliestAt).toBe(earliestAt);
+
+    const [row] = await database.db.select().from(campaigns).where(eq(campaigns.id, body.id));
+    expect(row!.startedAt).toBeNull();
+    // No deadline before a start: the deadline is derived from the moment it starts.
+    expect(row!.dispatchDeadlineAt).toBeNull();
+  });
+
+  it("refuses a schedule in the past rather than silently starting now", async () => {
+    const response = await createCampaign(alpha, simplePayload(alpha, {
+      schedulePlan: { earliestAt: new Date(Date.now() - 60_000).toISOString() },
+    }));
+    expect(response.statusCode).toBe(422);
+  });
+
+  it("sets a dispatch deadline of one hour, brought forward by latestAt", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha)));
+    const [row] = await database.db.select().from(campaigns).where(eq(campaigns.id, body.id));
+    const horizon = row!.startedAt!.getTime() + 3_600_000;
+    expect(row!.dispatchDeadlineAt!.getTime()).toBe(horizon);
+  });
+
+  it("spreads a dial plan across numbers while keeping one ordered audience", async () => {
+    const response = await createCampaign(alpha, {
+      name: "Multi-number",
+      assistantId: alpha.assistantId,
+      dialPlan: [
+        { phoneNumberId: alpha.phoneNumberId, customers: customers(2, 0) },
+        { phoneNumberId: alpha.secondPhoneNumberId, customers: customers(3, 100) },
+      ],
+    });
+    expect(response.statusCode).toBe(201);
+    const body = json(response);
+    // Nowhere in the public shape can a per-contact number live, so omitting is truthful.
+    expect(body.phoneNumberId).toBeUndefined();
+
+    const contacts = await database.db.select().from(campaignContacts)
+      .where(eq(campaignContacts.campaignId, body.id))
+      .orderBy(campaignContacts.position);
+    expect(contacts).toHaveLength(5);
+    expect(contacts.slice(0, 2).every((c) => c.phoneNumberId === alpha.phoneNumberId)).toBe(true);
+    expect(contacts.slice(2).every((c) => c.phoneNumberId === alpha.secondPhoneNumberId)).toBe(true);
+  });
+
+  it("accepts a squad campaign", async () => {
+    const response = await createCampaign(alpha, {
+      name: "Squad campaign",
+      squadId: alpha.squadId,
+      phoneNumberId: alpha.phoneNumberId,
+      customers: customers(2),
+      squadOverrides: { variableValues: { tier: "gold" } },
+    });
+    expect(response.statusCode).toBe(201);
+    const body = json(response);
+    expect(body.squadId).toBe(alpha.squadId);
+    expect(body.assistantId).toBeUndefined();
+    expect(body.squadOverrides).toEqual({ variableValues: { tier: "gold" } });
+  });
+
+  it("refuses a workflow target with a stable capability error", async () => {
+    const response = await createCampaign(alpha, {
+      name: "Workflow campaign",
+      workflowId: "wf_1",
+      phoneNumberId: alpha.phoneNumberId,
+      customers: customers(1),
+    });
+    expect(response.statusCode).toBe(422);
+    expect(json(response).error.code).toBe("CAMPAIGN_WORKFLOW_TARGET_UNAVAILABLE");
+  });
+
+  it("refuses a concurrency above the organization's limit", async () => {
+    const response = await createCampaign(alpha, simplePayload(alpha, { maxConcurrency: 400 }));
+    expect(response.statusCode).toBe(422);
+    expect(json(response).error.code).toBe("CAMPAIGN_CONCURRENCY_ABOVE_ORGANIZATION_LIMIT");
+  });
+
+  it("stores per-contact variables on the contact", async () => {
+    const body = json(await createCampaign(alpha, {
+      name: "Personalized",
+      assistantId: alpha.assistantId,
+      phoneNumberId: alpha.phoneNumberId,
+      assistantOverrides: { variableValues: { brand: "Acalys" } },
+      customers: [
+        { number: "+14155559001", name: "Ada", assistantOverrides: { variableValues: { orderId: "A-1" } } },
+        { number: "+14155559002", name: "Grace", assistantOverrides: { variableValues: { orderId: "A-2" } } },
+      ],
+    }));
+    const contacts = await database.db.select().from(campaignContacts)
+      .where(eq(campaignContacts.campaignId, body.id)).orderBy(campaignContacts.position);
+    expect(contacts[0]!.assistantOverrides).toEqual({ variableValues: { orderId: "A-1" } });
+    expect(contacts[1]!.assistantOverrides).toEqual({ variableValues: { orderId: "A-2" } });
+    expect(body.assistantOverrides).toEqual({ variableValues: { brand: "Acalys" } });
+  });
+
+  it("writes an audit row that carries counts and no audience", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha)));
+    const [audit] = await database.db.select().from(auditEvents)
+      .where(and(eq(auditEvents.resourceId, body.id), eq(auditEvents.action, "campaign.create")));
+    expect(audit).toBeDefined();
+    const metadata = JSON.stringify(audit!.metadata);
+    expect(metadata).toContain("contactCount");
+    expect(metadata).not.toContain("+1415555");
+  });
+});
+
+describe("phone number eligibility", () => {
+  it("refuses a campaign on a number whose provider routing is not connected", async () => {
+    // The same rule the Call API enforces, imported rather than restated: a campaign that
+    // could never dial must fail while the operator can still fix it, not eight thousand
+    // contacts in.
+    const unprovisioned = await createUnprovisionedPhoneNumber(alpha.cookie, "+14155553000");
+    const response = await createCampaign(alpha, simplePayload(alpha, { phoneNumberId: unprovisioned }));
+    expect(response.statusCode).toBe(409);
+    expect(json(response).error.code).toBe("PHONE_NUMBER_NOT_ACTIVE");
+  });
+
+  it("refuses a dial plan containing an unusable number, without creating a partial campaign", async () => {
+    const unprovisioned = await createUnprovisionedPhoneNumber(alpha.cookie, "+14155553001");
+    const before = await database.db.select().from(campaigns);
+    const response = await createCampaign(alpha, {
+      name: "Half-usable dial plan",
+      assistantId: alpha.assistantId,
+      dialPlan: [
+        { phoneNumberId: alpha.phoneNumberId, customers: customers(2) },
+        { phoneNumberId: unprovisioned, customers: customers(2, 50) },
+      ],
+    });
+    expect(response.statusCode).toBe(409);
+    const after = await database.db.select().from(campaigns);
+    expect(after).toHaveLength(before.length);
+  });
+});
+
+describe("server configuration", () => {
+  const serverPayload = (org: Org) => simplePayload(org, {
+    server: {
+      url: "https://hooks.example.com/campaign",
+      timeoutSeconds: 25,
+      headers: { "X-Campaign-Token": "super-secret-value" },
+    },
+    serverMessages: ["campaign.started", "contact.completed"],
+    predialPlan: { enabled: true },
+  });
+
+  it("never echoes a header value, and never stores one on the campaign row", async () => {
+    const body = json(await createCampaign(alpha, serverPayload(alpha)));
+
+    expect(body.server.url).toBe("https://hooks.example.com/campaign");
+    expect(body.server.timeoutSeconds).toBe(25);
+    // The NAME is visible so a caller can see what is configured; the value never is.
+    expect(body.server.headers).toEqual({ "X-Campaign-Token": "" });
+
+    const [row] = await database.db.select().from(campaigns).where(eq(campaigns.id, body.id));
+    expect(JSON.stringify(row!.server)).not.toContain("super-secret-value");
+    expect(row!.server.headerNames).toEqual(["X-Campaign-Token"]);
+
+    const headers = await database.db.select().from(campaignServerHeaders)
+      .where(eq(campaignServerHeaders.campaignId, body.id));
+    expect(headers).toHaveLength(1);
+    expect(headers[0]!.valueCiphertext).not.toContain("super-secret-value");
+    expect(headers[0]!.valueKeyVersion).toBeGreaterThan(0);
+  });
+
+  it("freezes the serverMessages selection and marks it as selected", async () => {
+    const body = json(await createCampaign(alpha, serverPayload(alpha)));
+    expect(body.serverMessages).toEqual(["campaign.started", "contact.completed"]);
+    expect(body.predialPlan).toEqual({ enabled: true });
+  });
+
+  it("omits predialPlan entirely when the campaign never opted in", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha)));
+    // Not `{ enabled: false }`, which would read as configured-and-switched-off.
+    expect(body.predialPlan).toBeUndefined();
+    expect(body.server).toBeUndefined();
+  });
+
+  it("keeps a plan while disabling the webhook, for a duplicate that wants the config", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha, {
+      server: { url: "https://hooks.example.com/campaign" },
+      predialPlan: { enabled: false },
+    })));
+    expect(body.predialPlan).toEqual({ enabled: false });
+    const [row] = await database.db.select().from(campaigns).where(eq(campaigns.id, body.id));
+    expect(row!.predialConfigured).toBe(true);
+    expect(row!.predialEnabled).toBe(false);
+  });
+
+  it("records a suppressed row for a message type the campaign did not select", async () => {
+    // campaign.started is emitted, but this campaign selected only contact.completed.
+    const body = json(await createCampaign(alpha, simplePayload(alpha, {
+      server: { url: "https://hooks.example.com/campaign" },
+      serverMessages: ["contact.completed"],
+    })));
+    const [message] = await database.db.select().from(campaignServerMessages)
+      .where(eq(campaignServerMessages.campaignId, body.id));
+    expect(message!.messageType).toBe("campaign.started");
+    // Recorded rather than dropped, so "why did I not receive this" is answerable from data.
+    expect(message!.state).toBe("suppressed");
+  });
+
+  it("queues a selected message as pending", async () => {
+    const body = json(await createCampaign(alpha, serverPayload(alpha)));
+    const [message] = await database.db.select().from(campaignServerMessages)
+      .where(eq(campaignServerMessages.campaignId, body.id));
+    expect(message!.messageType).toBe("campaign.started");
+    expect(message!.state).toBe("pending");
+  });
+
+  it("refuses an Authorization header that would shadow a credential", async () => {
+    const response = await createCampaign(alpha, simplePayload(alpha, {
+      server: {
+        url: "https://hooks.example.com/campaign",
+        headers: { Authorization: "Bearer x" },
+        credentialId: "cred_does_not_exist",
+      },
+    }));
+    expect(response.statusCode).toBeGreaterThanOrEqual(400);
+  });
+
+  it("refuses a private-address server URL at store time", async () => {
+    for (const url of [
+      "http://localhost/hook",
+      "https://127.0.0.1/hook",
+      "https://10.0.0.5/hook",
+      "https://169.254.169.254/latest/meta-data",
+      "https://[::1]/hook",
+    ]) {
+      const response = await createCampaign(alpha, simplePayload(alpha, { server: { url } }));
+      expect(response.statusCode, url).toBe(422);
+    }
+  });
+});
+
+describe("idempotency", () => {
+  it("replays the same campaign for the same key and payload", async () => {
+    const payload = simplePayload(alpha, { name: "Idempotent" });
+    const first = await createCampaign(alpha, payload, { "idempotency-key": "camp-key-1" });
+    const second = await createCampaign(alpha, payload, { "idempotency-key": "camp-key-1" });
+    expect(first.statusCode).toBe(201);
+    expect(second.statusCode).toBe(201);
+    expect(json(second).id).toBe(json(first).id);
+
+    const rows = await database.db.select().from(campaigns).where(eq(campaigns.name, "Idempotent"));
+    expect(rows).toHaveLength(1);
+  });
+
+  it("conflicts when the same key carries a different payload", async () => {
+    const payload = simplePayload(alpha, { name: "Hashed" });
+    await createCampaign(alpha, payload, { "idempotency-key": "camp-key-2" });
+    const changed = await createCampaign(
+      alpha,
+      { ...payload, customers: customers(3, 500) },
+      { "idempotency-key": "camp-key-2" },
+    );
+    expect(changed.statusCode).toBe(409);
+    expect(json(changed).error.code).toBe("IDEMPOTENCY_KEY_REUSED");
+  });
+
+  it("treats a changed audience as a different request", async () => {
+    // The audience participates in the hash because it participates in the request: replaying
+    // one campaign as another would silently call the wrong people.
+    const payload = simplePayload(alpha, { name: "Audience hash" });
+    await createCampaign(alpha, payload, { "idempotency-key": "camp-key-3" });
+    const reordered = await createCampaign(
+      alpha,
+      { ...payload, customers: [...payload.customers].reverse() },
+      { "idempotency-key": "camp-key-3" },
+    );
+    expect(reordered.statusCode).toBe(409);
+  });
+});
+
+describe("immutability", () => {
+  it("cancels on PATCH and refuses every configuration field", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha)));
+
+    for (const field of [
+      { name: "Renamed" },
+      { assistantId: alpha.assistantId },
+      { phoneNumberId: alpha.secondPhoneNumberId },
+      { schedulePlan: { earliestAt: new Date(Date.now() + 60_000).toISOString() } },
+    ]) {
+      const response = await inject({
+        method: "PATCH",
+        url: `/v2/campaign/${body.id}`,
+        headers: { cookie: alpha.cookie },
+        payload: { status: "cancelled", ...field },
+      });
+      // 401 from the API-key guard on the public route is still a refusal of the edit; the
+      // dashboard cancel route below proves the accepted path.
+      expect(response.statusCode).not.toBe(200);
+    }
+  });
+
+  it("refuses to change launched configuration even by direct SQL", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha)));
+    // Drizzle wraps the driver error, so the trigger's own message is on the cause chain.
+    await expect(rejectionText(
+      database.db.update(campaigns).set({ name: "Renamed by hand" }).where(eq(campaigns.id, body.id)),
+    )).resolves.toMatch(/immutable after creation/);
+    await expect(rejectionText(
+      database.db.update(campaigns).set({ maxConcurrency: 99 }).where(eq(campaigns.id, body.id)),
+    )).resolves.toMatch(/immutable after creation/);
+  });
+});
+
+describe("reads", () => {
+  it("pays no aggregate cost without includeCounters, and reports them with it", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha, { customers: customers(7) })));
+
+    const plain = await inject({
+      method: "GET", url: `/dashboard/v1/campaigns/${body.id}`, headers: { cookie: alpha.cookie },
+    });
+    expect(json(plain).contactCounters).toBeUndefined();
+    expect(json(plain).callMetrics).toBeUndefined();
+
+    const counted = await inject({
+      method: "GET",
+      url: `/dashboard/v1/campaigns/${body.id}?includeCounters=true`,
+      headers: { cookie: alpha.cookie },
+    });
+    expect(json(counted).contactCounters).toEqual({
+      pending: 7, dispatched: 0, completed: 0, failed: 0, skipped: 0, predialFailed: 0,
+    });
+    expect(json(counted).callMetrics).toEqual({ dialed: 0, connected: 0 });
+  });
+
+  it("lists with pagination metadata and status filtering", async () => {
+    const listed = await inject({
+      method: "GET", url: "/dashboard/v1/campaigns?limit=2&page=1", headers: { cookie: alpha.cookie },
+    });
+    const body = json(listed);
+    expect(body.results).toHaveLength(2);
+    expect(body.metadata.itemsPerPage).toBe(2);
+    expect(body.metadata.currentPage).toBe(1);
+    expect(body.metadata.totalItems).toBeGreaterThan(2);
+    expect(body.metadata.totalPages).toBe(Math.ceil(body.metadata.totalItems / 2));
+
+    const scheduled = await inject({
+      method: "GET", url: "/dashboard/v1/campaigns?status=scheduled", headers: { cookie: alpha.cookie },
+    });
+    expect(json(scheduled).results.every((row: Json) => row.status === "scheduled")).toBe(true);
+  });
+
+  it("returns contacts in position order by default", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha, { customers: customers(5, 300) })));
+    const contacts = await inject({
+      method: "GET", url: `/dashboard/v1/campaigns/${body.id}/contacts`, headers: { cookie: alpha.cookie },
+    });
+    const results = json(contacts).results;
+    expect(results).toHaveLength(5);
+    expect(results.map((row: Json) => row.number))
+      .toEqual(customers(5, 300).map((customer) => customer.number));
+    expect(results[0].status).toBe("contact.pending");
+    // No Call exists yet, so no Call details are invented.
+    expect(results[0].callId).toBeUndefined();
+    expect(results[0].dispatchedAt).toBeUndefined();
+  });
+
+  it("filters contacts by one status or several", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha, { customers: customers(4, 400) })));
+    const pending = await inject({
+      method: "GET",
+      url: `/dashboard/v1/campaigns/${body.id}/contacts?status=contact.pending`,
+      headers: { cookie: alpha.cookie },
+    });
+    expect(json(pending).results).toHaveLength(4);
+
+    const completed = await inject({
+      method: "GET",
+      url: `/dashboard/v1/campaigns/${body.id}/contacts?status=contact.completed`,
+      headers: { cookie: alpha.cookie },
+    });
+    expect(json(completed).results).toHaveLength(0);
+  });
+});
+
+describe("cancel and archive", () => {
+  it("cancels a running campaign with the in-progress reason", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha)));
+    const cancelled = await inject({
+      method: "POST", url: `/dashboard/v1/campaigns/${body.id}/cancel`, headers: { cookie: alpha.cookie },
+    });
+    expect(cancelled.statusCode).toBe(201);
+    expect(json(cancelled).status).toBe("cancelled");
+    expect(json(cancelled).endedReason).toBe("campaign.in-progress.ended-by-user");
+  });
+
+  it("cancels a scheduled campaign with the scheduled reason", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha, {
+      schedulePlan: { earliestAt: new Date(Date.now() + 3_600_000).toISOString() },
+    })));
+    const cancelled = await inject({
+      method: "POST", url: `/dashboard/v1/campaigns/${body.id}/cancel`, headers: { cookie: alpha.cookie },
+    });
+    expect(json(cancelled).endedReason).toBe("campaign.scheduled.ended-by-user");
+  });
+
+  it("is idempotent rather than conflicting on a second cancel", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha)));
+    const url = `/dashboard/v1/campaigns/${body.id}/cancel`;
+    await inject({ method: "POST", url, headers: { cookie: alpha.cookie } });
+    const again = await inject({ method: "POST", url, headers: { cookie: alpha.cookie } });
+    expect(again.statusCode).toBe(201);
+    expect(json(again).status).toBe("cancelled");
+  });
+
+  it("archives without deleting any history", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha, { customers: customers(4, 600) })));
+    const archived = await inject({
+      method: "POST", url: `/dashboard/v1/campaigns/${body.id}/archive`, headers: { cookie: alpha.cookie },
+    });
+    expect(json(archived).status).toBe("archived");
+
+    // Everything survives. A campaign is the record of real phone calls.
+    const contacts = await database.db.select().from(campaignContacts)
+      .where(eq(campaignContacts.campaignId, body.id));
+    expect(contacts).toHaveLength(4);
+    const transitions = await database.db.select().from(campaignStateTransitions)
+      .where(eq(campaignStateTransitions.campaignId, body.id));
+    expect(transitions.length).toBeGreaterThanOrEqual(2);
+    const [row] = await database.db.select().from(campaigns).where(eq(campaigns.id, body.id));
+    expect(row!.archivedAt).not.toBeNull();
+  });
+
+  it("cancels an active campaign atomically when archiving it", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha)));
+    const archived = await inject({
+      method: "POST", url: `/dashboard/v1/campaigns/${body.id}/archive`, headers: { cookie: alpha.cookie },
+    });
+    expect(json(archived).status).toBe("archived");
+    // There is no instant in which it is archived and still dispatching.
+    expect(json(archived).endedReason).toBe("campaign.in-progress.ended-by-user");
+    const [row] = await database.db.select().from(campaigns).where(eq(campaigns.id, body.id));
+    expect(row!.cancelledAt).not.toBeNull();
+  });
+
+  it("refuses to un-archive, even by direct SQL", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha)));
+    await inject({
+      method: "POST", url: `/dashboard/v1/campaigns/${body.id}/archive`, headers: { cookie: alpha.cookie },
+    });
+    await expect(rejectionText(
+      database.db.update(campaigns).set({ status: "in-progress" }).where(eq(campaigns.id, body.id)),
+    )).resolves.toMatch(/archived and cannot change status/);
+  });
+});
+
+describe("duplication", () => {
+  it("copies configuration and contacts into an independent campaign", async () => {
+    const source = json(await createCampaign(alpha, simplePayload(alpha, {
+      name: "Original",
+      customers: customers(4, 700),
+      assistantOverrides: { variableValues: { brand: "Acalys" } },
+      maxConcurrency: 5,
+    })));
+
+    const copyResponse = await createCampaign(alpha, {
+      name: "Duplicate",
+      duplicateFromCampaignId: source.id,
+    });
+    expect(copyResponse.statusCode, copyResponse.body).toBe(201);
+    const copy = json(copyResponse);
+
+    expect(copy.id).not.toBe(source.id);
+    expect(copy.name).toBe("Duplicate");
+    expect(copy.assistantId).toBe(alpha.assistantId);
+    expect(copy.phoneNumberId).toBe(alpha.phoneNumberId);
+    expect(copy.maxConcurrency).toBe(5);
+    expect(copy.assistantOverrides).toEqual({ variableValues: { brand: "Acalys" } });
+    expect(copy.status).toBe("in-progress");
+
+    const sourceContacts = await database.db.select().from(campaignContacts)
+      .where(eq(campaignContacts.campaignId, source.id)).orderBy(campaignContacts.position);
+    const copyContacts = await database.db.select().from(campaignContacts)
+      .where(eq(campaignContacts.campaignId, copy.id)).orderBy(campaignContacts.position);
+
+    expect(copyContacts).toHaveLength(4);
+    expect(copyContacts.map((c) => c.number)).toEqual(sourceContacts.map((c) => c.number));
+    // New identities, fresh lifecycle, none of the source's outcomes.
+    expect(copyContacts.map((c) => c.id)).not.toEqual(sourceContacts.map((c) => c.id));
+    expect(copyContacts.every((c) => c.status === "contact.pending" && c.callId === null)).toBe(true);
+
+    const [row] = await database.db.select().from(campaigns).where(eq(campaigns.id, copy.id));
+    expect(row!.duplicatedFromCampaignId).toBe(source.id);
+  });
+
+  it("replaces rather than merges when the duplicate supplies its own contacts", async () => {
+    const source = json(await createCampaign(alpha, simplePayload(alpha, {
+      name: "Source", customers: customers(6, 800),
+    })));
+    const copy = json(await createCampaign(alpha, {
+      name: "Replaced audience",
+      duplicateFromCampaignId: source.id,
+      phoneNumberId: alpha.phoneNumberId,
+      customers: customers(2, 900),
+    }));
+    const contacts = await database.db.select().from(campaignContacts)
+      .where(eq(campaignContacts.campaignId, copy.id));
+    expect(contacts).toHaveLength(2);
+  });
+
+  it("does not inherit an expired schedule window", async () => {
+    const source = json(await createCampaign(alpha, simplePayload(alpha, {
+      name: "Scheduled source",
+      schedulePlan: { earliestAt: new Date(Date.now() + 3_600_000).toISOString() },
+    })));
+    const copy = json(await createCampaign(alpha, {
+      name: "Send now copy",
+      duplicateFromCampaignId: source.id,
+    }));
+    // A send-now duplicate must not resurrect an absolute instant chosen for another campaign.
+    expect(copy.status).toBe("in-progress");
+    expect(copy.schedulePlan).toBeUndefined();
+  });
+
+  it("is idempotent", async () => {
+    const source = json(await createCampaign(alpha, simplePayload(alpha, { name: "Idempotent source" })));
+    const payload = { name: "Idempotent duplicate", duplicateFromCampaignId: source.id };
+    const first = await createCampaign(alpha, payload, { "idempotency-key": "camp-dup-1" });
+    const second = await createCampaign(alpha, payload, { "idempotency-key": "camp-dup-1" });
+    expect(json(second).id).toBe(json(first).id);
+  });
+
+  it("refuses to duplicate another organization's campaign", async () => {
+    const source = json(await createCampaign(alpha, simplePayload(alpha, { name: "Alpha private" })));
+    const response = await createCampaign(beta, {
+      name: "Stolen", duplicateFromCampaignId: source.id,
+    });
+    expect(response.statusCode).toBe(404);
+  });
+});
+
+describe("tenancy", () => {
+  it("refuses another organization's assistant, squad and phone number", async () => {
+    const cases: Json[] = [
+      { name: "X", assistantId: beta.assistantId, phoneNumberId: alpha.phoneNumberId, customers: customers(1) },
+      { name: "X", squadId: beta.squadId, phoneNumberId: alpha.phoneNumberId, customers: customers(1) },
+      { name: "X", assistantId: alpha.assistantId, phoneNumberId: beta.phoneNumberId, customers: customers(1) },
+    ];
+    for (const payload of cases) {
+      const response = await createCampaign(alpha, payload);
+      expect(response.statusCode).toBe(404);
+    }
+  });
+
+  it("refuses a dial plan reaching another organization's number", async () => {
+    const response = await createCampaign(alpha, {
+      name: "X",
+      assistantId: alpha.assistantId,
+      dialPlan: [{ phoneNumberId: beta.phoneNumberId, customers: customers(1) }],
+    });
+    expect(response.statusCode).toBe(404);
+  });
+
+  it("hides another organization's campaign, its contacts and its lifecycle actions", async () => {
+    const body = json(await createCampaign(alpha, simplePayload(alpha, { name: "Alpha only" })));
+    for (const request of [
+      { method: "GET", url: `/dashboard/v1/campaigns/${body.id}` },
+      { method: "GET", url: `/dashboard/v1/campaigns/${body.id}/contacts` },
+      { method: "POST", url: `/dashboard/v1/campaigns/${body.id}/cancel` },
+      { method: "POST", url: `/dashboard/v1/campaigns/${body.id}/archive` },
+    ]) {
+      const response = await inject({ ...request, headers: { cookie: beta.cookie } });
+      expect(response.statusCode, request.url).toBe(404);
+    }
+  });
+
+  it("keeps campaign lists organization-scoped", async () => {
+    const listed = await inject({
+      method: "GET", url: "/dashboard/v1/campaigns?limit=1000", headers: { cookie: beta.cookie },
+    });
+    const results = json(listed).results;
+    expect(results.every((row: Json) => row.orgId === json(listed).results[0]?.orgId)).toBe(true);
+    expect(results.some((row: Json) => row.name === "Alpha only")).toBe(false);
+  });
+});

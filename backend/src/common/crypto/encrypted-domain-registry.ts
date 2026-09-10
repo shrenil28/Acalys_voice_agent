@@ -5,6 +5,7 @@ import { toolVersionHeaderAad } from "../../modules/tools/tool-version-integrity
 import { toolDraftHeaderAad, toolHeaderAad } from "../../modules/tools/tool.service.js";
 import { organizationSigningSecretAad } from "../../modules/webhooks/webhook-signing.js";
 import { livekitSipBindingSecretAad } from "../../modules/telephony/livekit-sip-binding-aad.js";
+import { campaignServerHeaderAad } from "../../modules/campaigns/campaign-secret-aad.js";
 
 /**
  * Every place this system stores an encrypted value.
@@ -74,6 +75,25 @@ export const ENCRYPTED_DOMAINS: readonly EncryptedDomain[] = [
     // Bound to the number rather than the header row: a rename is a delete plus an insert,
     // and binding to the name would make one indistinguishable from a replayed ciphertext.
     aad: (row) => phoneNumberServerHeaderAad(text(row, "org_id"), text(row, "phone_number_id")),
+    nullable: false,
+  },
+  {
+    name: "campaign_server_headers",
+    table: "campaign_server_headers",
+    ciphertextColumn: "value_ciphertext",
+    ivColumn: "value_iv",
+    tagColumn: "value_tag",
+    keyVersionColumn: "value_key_version",
+    identityColumns: ["id"],
+    aadColumns: ["org_id"],
+    // Bound to the campaign, not the header row, for the same reason phone-number headers
+    // are: a rename is a delete plus an insert, and binding to the name would make one
+    // indistinguishable from a replayed ciphertext.
+    //
+    // Registered here rather than left out because a campaign server header is exactly the
+    // kind of long-lived secret rotation exists for: a campaign can hold one for hours while
+    // the organization rotates its master key underneath it.
+    aad: (row) => campaignServerHeaderAad(text(row, "org_id"), text(row, "campaign_id")),
     nullable: false,
   },
   {

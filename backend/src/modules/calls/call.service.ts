@@ -727,7 +727,15 @@ export class CallService {
     if (allowed.length > 0 && !allowed.includes(assistantId)) throw Errors.notFound(hiddenResource);
   }
 
-  private async assertPhoneNumberTx(tx: any, orgId: string, phoneNumberId: string): Promise<void> {
+  /**
+   * Whether this organization's number may place an outbound call right now.
+   *
+   * Public because Campaigns ask the same question twice -- once at create time about every
+   * number a campaign references, and again at dispatch about the one number a contact is
+   * about to use. A second copy of the eligibility rule would be a second thing to update
+   * when what makes a number dialable changes.
+   */
+  async assertPhoneNumberTx(tx: any, orgId: string, phoneNumberId: string): Promise<void> {
     const [row] = await tx.select({ id: phoneNumbers.id, registrationStatus: phoneNumbers.registrationStatus }).from(phoneNumbers).where(and(
       eq(phoneNumbers.id, phoneNumberId),
       eq(phoneNumbers.orgId, orgId),
@@ -739,7 +747,15 @@ export class CallService {
     }
   }
 
-  private async readSubscriptionLimitsTx(tx: any, orgId: string): Promise<SubscriptionLimits> {
+  /**
+   * The organization's concurrency allocation, creating the default row if it is missing.
+   *
+   * Public because a Campaign's `maxConcurrency` is clamped against the same limit at create
+   * time. Campaign capacity and organization capacity stay separate limits -- a campaign slot
+   * reserves nothing here -- but a campaign allowed to promise more than the organization can
+   * ever run would be advertising a number it cannot honour.
+   */
+  async readSubscriptionLimitsTx(tx: any, orgId: string): Promise<SubscriptionLimits> {
     await tx.insert(organizationConcurrencyLimits).values({ orgId, concurrencyLimit: 10 }).onConflictDoNothing();
     const [allocation] = await tx.select({
       concurrencyLimit: organizationConcurrencyLimits.concurrencyLimit,
