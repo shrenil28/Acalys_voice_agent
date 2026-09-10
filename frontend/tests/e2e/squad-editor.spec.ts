@@ -52,13 +52,24 @@ async function createAssistant(page: Page, name: string): Promise<string> {
 }
 
 /** What the server actually holds, read back independently of anything the editor is showing. */
+/**
+ * The Squads the SERVER holds, as the browser can see them.
+ *
+ * Returns `[]` rather than whatever a non-OK response carried. Callers poll this waiting for a
+ * Squad to appear, and a body that is not a list -- an error object while the session is still
+ * settling, say -- would otherwise throw INSIDE `expect.poll`, which aborts the poll instead of
+ * retrying it. Failing that way reports a TypeError about `.map` rather than the thing the test
+ * was actually waiting for. An endpoint that never recovers still fails, on the poll's timeout,
+ * saying which Squad it never saw.
+ */
 async function storedSquads(page: Page) {
   return page.evaluate(async () => {
     const response = await fetch("/api/acalys/squads?limit=100", {
       credentials: "include",
       cache: "no-store",
     });
-    return (await response.json()) as {
+    const body: unknown = await response.json().catch(() => null);
+    return (Array.isArray(body) ? body : []) as {
       id: string;
       name: string;
       entryMemberName: string;

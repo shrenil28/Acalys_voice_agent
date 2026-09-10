@@ -232,6 +232,11 @@ describe("the progression an operator watches, one poll at a time", () => {
     /* --- poll 3: the second call ends with a DIFFERENT reason ---------- */
 
     await advanceCall(secondCallId, "ringing", "test.ringing");
+    // A machine answered, and that is recorded as an OBSERVATION rather than left to be read
+    // back out of the ended reason. The two numbers below are separate because the evidence is.
+    await callService.recordAnswerDetection(orgId, secondCallId, {
+      kind: "machine", source: "carrier-amd", confidence: 0.95, observedAt: new Date(),
+    });
     await endCall(secondCallId, "voicemail");
     await tick();
 

@@ -70,6 +70,7 @@ Reserved for Campaigns: **0078–0082**. Nothing else on any branch may take the
 | `0080_campaign_lifecycle.sql` | `campaign_state_transitions`, `campaign_server_message_deliveries` |
 | `0081_campaign_indexes.sql` | The eligibility/claim/aggregate indexes, added separately so their plans can be reasoned about on their own |
 | `0082_campaign_call_rollup.sql` | The covering index behind `sortBy=duration` / `sortBy=cost`, replacing 0081's dialed index |
+| `0083_call_answer_classification.sql` | `calls.answer_kind` and its provenance, plus the trigger that makes the first observation final. A Call-domain migration, driven by a Campaign need — see §12a |
 
 **0082 is now used**, by the thing that actually needed it. The contact→Call uniqueness and the
 reconciliation access path both belonged in 0078 and 0079, where the constraints they enforce
@@ -527,6 +528,56 @@ of the rollup becomes index-only and the Calls side a primary-key probe; the pre
 leading column are identical, so keeping both would have meant maintaining two indexes over the
 same rows for the same queries.
 
+### §12a. Who answered, and why it stopped being a substring search
+
+`callMetrics.connected` and `callMetrics.voicemail` were separated like this:
+
+```sql
+count(*) FILTER (WHERE started_at IS NOT NULL
+                   AND coalesce(ended_reason, '') NOT ILIKE '%voicemail%')
+```
+
+An ended reason is **prose**. The platform renames them freely because they are descriptions,
+not identifiers — and a rename would silently move numbers on a customer's campaign dashboard
+with no test failing anywhere. It also cannot represent the case that matters most: a machine
+that answers and hangs up with a perfectly ordinary ended reason.
+
+Migration **0083** makes the classification evidence in its own right, on the Call:
+
+| Column | Meaning |
+| --- | --- |
+| `answer_kind` | `human` \| `machine` \| `unknown` |
+| `answer_detection_source` | what observed it — `carrier-amd`, `sip-signal`, `runtime-detector` |
+| `answer_detection_confidence` | `0..1` where the source reports one; absent is not zero |
+| `answer_detection_at` | when it was **observed**, not when it was stored |
+
+`unknown` and NULL are deliberately different claims: *something looked and could not tell*
+versus *nothing looked*. Collapsing them loses exactly the distinction that decides whether a
+pick-up should have been counted.
+
+**The first observation wins, permanently**, enforced by trigger rather than only in the
+service. Carrier callbacks are replayed, arrive out of order and sometimes contradict each
+other; if a later message could rewrite the classification then arrival order would decide what
+happened on the call. A contradicting signal is a fact about the signal — it is logged and
+discarded. A replayed one returns `{ recorded: false }` rather than raising, because a duplicate
+callback is normal traffic and a webhook handler that fails on its own retry is worse than one
+that shrugs.
+
+What the counters now mean:
+
+* `connected` — answered, and **not observed to be a machine**. A call nobody ran detection on
+  still counts, because "answered" is authoritative on its own; refusing it would report zero
+  pick-ups on every deployment without AMD.
+* `voicemail` — only ever a **positive machine observation**. Zero where no detector runs,
+  rather than a guess.
+
+**The producer is what is missing, not the consumer.** No carrier AMD is wired to
+`CallService.recordAnswerDetection` in this deployment, because carrier acceptance is the same
+externally blocked dependency that paused Phase 3B.5. The evidence model, its invariants, the
+conflict and replay behaviour and the metrics that read it are all real and tested; a carrier
+signal or runtime detector becomes a **caller**, not a redesign. That is the honest shape of
+this gap, and it is why the row below says what it says.
+
 ### §15b. What the red Playwright job actually was
 
 The canonical `playwright-e2e` job was failing on the campaign suite. It was **not** a Campaign
@@ -646,6 +697,8 @@ work has caused a telephone to ring**, and nothing below should be read as claim
 | BACKOFF PLAN EXECUTION | **PASS** | `type`, `maxRetries`, `excludedStatusCodes` drive delivery. §10a |
 | PAYLOAD ENCRYPTION (`encryptedPaths`) | **PASS** | Shared AEAD primitive with the runtime Tool path; encryption and signing share one credential resolution. §10a |
 | STATIC EGRESS | **PASS (deployment-gated)** | Pinned CONNECT tunnel; fails closed where unconfigured. §10a |
+| ANSWER CLASSIFICATION (evidence + consumer) | **PASS** | Authoritative `answer_kind` on the Call; first observation immutable by trigger; replay and contradiction proven; counters read evidence, never prose. §12a |
+| AUTOMATIC VOICEMAIL DETECTION (producer) | **EXTERNAL-RESOURCE BLOCKED** | No carrier AMD signal exists to call `recordAnswerDetection`; same dependency that paused Phase 3B.5. §12a |
 | DURATION / COST SORT | **PASS** | Real Call rollups, both directions, zero-Call campaigns retained, pagination stable; migration 0082. §10b |
 | FULL-STACK PLAYWRIGHT | **PASS** | Both campaign specs green against real browser + Next gateway + backend + PostgreSQL. §15b |
 | CONTACT → CALL DETAIL (UI) | **PASS** | A dialed contact opens the ordinary `CallDetailPanel` in place; campaigns still own no transcript or analysis view |

@@ -16,6 +16,7 @@ import {
   pgEnum,
   pgTable,
   primaryKey,
+  real,
   text,
   timestamp,
   unique,
@@ -47,6 +48,13 @@ export const sessionStateEnum = pgEnum("session_state", ["active", "revoked"]);
 export const outboxStateEnum = pgEnum("outbox_state", ["pending", "processing", "published", "failed"]);
 export const callTypeEnum = pgEnum("call_type", ["webCall", "outboundPhoneCall", "inboundPhoneCall"]);
 export const callStatusEnum = pgEnum("call_status", ["scheduled", "queued", "ringing", "in-progress", "forwarding", "ended"]);
+/**
+ * Who answered, as OBSERVED -- never re-derived from an ended reason at read time.
+ *
+ * NULL means no detection ran. `unknown` means it ran and could not decide. Those justify
+ * different product behaviour, so they stay distinguishable. Immutable once written.
+ */
+export const callAnswerKindEnum = pgEnum("call_answer_kind", ["human", "machine", "unknown"]);
 export const callDispatchJobStateEnum = pgEnum("call_dispatch_job_state", ["pending", "leased", "dispatched", "retry_wait", "completed", "dead_letter", "cancelled"]);
 export const callDispatchAttemptStateEnum = pgEnum("call_dispatch_attempt_state", ["leased", "dispatched", "retry_wait", "expired", "completed", "dead_letter", "cancelled"]);
 export const runtimeSessionStateEnum = pgEnum("runtime_session_state", ["provisioning", "ready", "active", "failed", "ended"]);
@@ -1129,6 +1137,10 @@ export const calls = pgTable(
     customerPhone: text("customer_phone"),
     durationMs: bigint("duration_ms", { mode: "number" }),
     endedReason: text("ended_reason"),
+    answerKind: callAnswerKindEnum("answer_kind"),
+    answerDetectionSource: text("answer_detection_source"),
+    answerDetectionConfidence: real("answer_detection_confidence"),
+    answerDetectionAt: timestamp("answer_detection_at", { withTimezone: true, mode: "date" }),
     startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }),
     endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),
     ...timestamps,

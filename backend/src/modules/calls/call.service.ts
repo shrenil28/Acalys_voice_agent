@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, Logger } from "@nestjs/common";
 import { ARRIVAL_TRUTH_VERSION } from "../runtime/arrivals/arrival-identity.js";
 import { and, asc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { databaseAuthorityNow } from "../../common/db/authority-time.js";
@@ -33,7 +33,7 @@ import { callExecutionIdempotencyKey } from "./call-dispatch-identity.js";
 import { assertCallTransition } from "./call-state-machine.js";
 import { serializeCall } from "./call.presenter.js";
 import type { CreateCallInput } from "./call.schemas.js";
-import type { CallEntity, CallStatus, SubscriptionLimits } from "./call.types.js";
+import type { CallAnswerKind, CallEntity, CallStatus, SubscriptionLimits } from "./call.types.js";
 import { emitPlatformEvent, emitPlatformEvents } from "../../common/events/outbox-emitter.js";
 
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60_000;
@@ -58,6 +58,8 @@ function actor(context: CreateContext) {
 
 @Injectable()
 export class CallService {
+  private readonly logger = new Logger(CallService.name);
+
   constructor(
     private readonly database: Database,
     private readonly assistantRuntime: AssistantRuntimeResolver,
@@ -372,6 +374,65 @@ export class CallService {
     resolvedAssistantVersionLabel?: string;
   }): Promise<CallEntity> {
     return this.database.db.transaction((tx) => this.transitionTx(tx, orgId, id, toStatus, options));
+  }
+
+  /**
+   * Record who answered a Call, as observed by something that actually observed it.
+   *
+   * The first observation wins and is never overwritten. Carrier callbacks get replayed,
+   * arrive out of order, and sometimes contradict each other; if a later message could rewrite
+   * the classification then arrival order would decide what happened to the call, which is the
+   * one thing it must never decide. A contradicting signal is a fact about the signal, so it is
+   * logged and discarded rather than allowed to move a customer's numbers after the fact.
+   *
+   * Returns what the Call now says, so a caller can tell "I recorded this" from "something else
+   * already had". Never throws on a losing race -- a duplicate callback is normal traffic, not
+   * an error, and a webhook handler that 500s on its own retry is worse than one that shrugs.
+   *
+   * NOTE ON PRODUCERS: the platform has no carrier AMD wired to this yet, so in this deployment
+   * nothing calls it outside tests. That is a missing PRODUCER, not a missing consumer -- the
+   * evidence model, its invariants and the metrics that read it are all real, and a carrier or
+   * runtime detector becomes a caller rather than a redesign. See the campaign ledger.
+   */
+  async recordAnswerDetection(orgId: string, id: string, observation: {
+    kind: CallAnswerKind;
+    /** What observed it: `carrier-amd`, `sip-signal`, `runtime-detector`. No whitespace. */
+    source: string;
+    /** 0..1 where the source reports one. Absent is not zero. */
+    confidence?: number;
+    /** When it was OBSERVED, not when it was stored. */
+    observedAt: Date;
+  }): Promise<{ recorded: boolean; kind: CallAnswerKind }> {
+    return this.database.db.transaction(async (tx) => {
+      const [row] = await tx.select().from(calls)
+        .where(and(eq(calls.orgId, orgId), eq(calls.id, id))).limit(1).for("update");
+      if (!row) throw Errors.notFound("call");
+
+      if (row.answerKind !== null) {
+        if (row.answerKind !== observation.kind) {
+          this.logger.warn({
+            event: "call_answer_detection_conflict",
+            component: "call_answer_detection",
+            orgId,
+            callId: id,
+            recordedKind: row.answerKind,
+            recordedSource: row.answerDetectionSource,
+            rejectedKind: observation.kind,
+            rejectedSource: observation.source,
+          });
+        }
+        return { recorded: false, kind: row.answerKind };
+      }
+
+      await tx.update(calls).set({
+        answerKind: observation.kind,
+        answerDetectionSource: observation.source,
+        answerDetectionConfidence: observation.confidence ?? null,
+        answerDetectionAt: observation.observedAt,
+      }).where(eq(calls.id, id));
+
+      return { recorded: true, kind: observation.kind };
+    });
   }
 
   async transitionTx(tx: any, orgId: string, id: string, toStatus: CallStatus, options: {

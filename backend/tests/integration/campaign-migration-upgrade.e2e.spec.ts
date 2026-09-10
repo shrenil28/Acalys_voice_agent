@@ -210,7 +210,7 @@ describe.sequential("campaign migrations upgrade an existing deployment", () => 
     // No duplicates and no gaps: a collision with another branch shows up here rather than as a
     // mysterious ordering bug in somebody's deployment.
     expect(new Set(numbers).size).toBe(numbers.length);
-    expect(numbers[numbers.length - 1]).toBe(82);
+    expect(numbers[numbers.length - 1]).toBe(83);
     for (let index = 1; index < numbers.length; index += 1) {
       expect(numbers[index]! - numbers[index - 1]!).toBe(1);
     }

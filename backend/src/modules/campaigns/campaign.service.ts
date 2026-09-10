@@ -1045,18 +1045,26 @@ export class CampaignService {
     if (campaignIds.length === 0) return result;
     for (const id of campaignIds) result.set(id, { dialed: 0, connected: 0, voicemail: 0 });
 
+    // Both counters read the Call's OBSERVED answer classification (migration 0083), never its
+    // ended reason. The ended reason is prose the platform renames freely; deriving analytics
+    // from a substring search over it meant a rename could silently move a customer's numbers.
+    //
+    // `connected` is an answered call that was not observed to be a machine. A call nobody ran
+    // detection on still counts, because "answered" is authoritative on its own and refusing to
+    // count it would report zero pick-ups on every deployment without AMD. What it will never
+    // do is count a call something positively identified as a machine.
+    //
+    // `voicemail` is only ever a positive machine observation. It stays at zero where no
+    // detector runs rather than guessing, which is the honest reading of "we did not look".
     const rows = await this.database.db.select({
       campaignId: campaignContacts.campaignId,
       dialed: sql<number>`count(*)::int`,
       connected: sql<number>`count(*) FILTER (
         WHERE ${calls.startedAt} IS NOT NULL
-          AND coalesce(${calls.endedReason}, '') NOT ILIKE '%voicemail%'
-          AND coalesce(${calls.endedReason}, '') NOT ILIKE '%machine%'
+          AND ${calls.answerKind} IS DISTINCT FROM 'machine'
       )::int`,
       voicemail: sql<number>`count(*) FILTER (
-        WHERE ${calls.startedAt} IS NOT NULL
-          AND (coalesce(${calls.endedReason}, '') ILIKE '%voicemail%'
-            OR coalesce(${calls.endedReason}, '') ILIKE '%machine%')
+        WHERE ${calls.answerKind} = 'machine'
       )::int`,
     }).from(campaignContacts)
       .innerJoin(calls, eq(calls.id, campaignContacts.callId))

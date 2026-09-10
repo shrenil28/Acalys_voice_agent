@@ -1,6 +1,15 @@
 import type { CallCustomer } from "./call.schemas.js";
 
 export type CallStatus = "scheduled" | "queued" | "ringing" | "in-progress" | "forwarding" | "ended";
+
+/**
+ * Who answered, as observed.
+ *
+ * Absence (no classification at all) and `unknown` are different claims: nothing looked, versus
+ * something looked and could not tell. Consumers that collapse them lose the distinction that
+ * decides whether a campaign should have counted a pick-up.
+ */
+export type CallAnswerKind = "human" | "machine" | "unknown";
 export type CallType = "webCall" | "outboundPhoneCall" | "inboundPhoneCall";
 
 export type SubscriptionLimits = {

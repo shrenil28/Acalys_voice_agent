@@ -641,10 +641,16 @@ describe("Call result reconciliation", () => {
     expect(after!.terminalAt).not.toBeNull();
   });
 
-  it("treats voicemail as a completed dialed call", async () => {
+  it("treats voicemail as a completed dialed call, and not as a pick-up", async () => {
     const campaign = await createCampaign(simple({ name: "Voicemail", customers: customers(1, 4100) }));
     await tick();
     const [contact] = await contactsOf(campaign.id);
+    // What makes this a voicemail is the OBSERVATION, not the word in the ended reason. The
+    // ended reason is prose the platform renames freely; a counter that read it would move a
+    // customer's numbers on a rename, so the classification is recorded as its own evidence.
+    await callService.recordAnswerDetection(orgId, contact!.callId!, {
+      kind: "machine", source: "carrier-amd", confidence: 0.97, observedAt: new Date(),
+    });
     await endCall(contact!.callId!, "voicemail");
     await tick();
 
@@ -659,6 +665,24 @@ describe("Call result reconciliation", () => {
     expect(summary.contactCounters.completed).toBe(1);
     expect(summary.callMetrics.dialed).toBe(1);
     expect(summary.callMetrics.connected).toBe(0);
+    expect(summary.callMetrics.voicemail).toBe(1);
+  });
+
+  it("does not call a campaign a voicemail because its ended reason says so", async () => {
+    // The regression this exists to prevent: an ended reason that merely READS like a machine
+    // answer, with nothing having observed one. Counting it would be the old substring search
+    // wearing a different name.
+    const campaign = await createCampaign(simple({ name: "Prose", customers: customers(1, 4200) }));
+    await tick();
+    const [contact] = await contactsOf(campaign.id);
+    await endCall(contact!.callId!, "voicemail");
+    await tick();
+
+    const summary = json(await inject({
+      method: "GET", url: `/dashboard/v1/campaigns/${campaign.id}?includeCounters=true`, headers: { cookie },
+    }));
+    expect(summary.callMetrics.voicemail).toBe(0);
+    expect(summary.callMetrics.connected).toBe(1);
   });
 
   it("fails a contact whose Call never reached the network", async () => {
@@ -1217,5 +1241,112 @@ describe("list sorting by call rollups", () => {
       paged.push(...json(one).results.map((row: Json) => row.name));
     }
     expect(paged).toEqual(everything);
+  });
+});
+
+/**
+ * Who answered decides what a campaign counts as a pick-up.
+ *
+ * The classification is OBSERVED evidence on the Call (migration 0083), never re-derived from
+ * the ended reason. These prove the counters read that evidence, that the first observation is
+ * the one that stands, and that a deployment with no detector still reports honest numbers
+ * rather than zero pick-ups.
+ */
+describe("human and machine answers", () => {
+  async function dialedCampaign(name: string) {
+    const campaign = await createCampaign(simple({ name, customers: customers(3) }));
+    await tick();
+    const dialed = (await contactsOf(campaign.id)).filter((contact) => contact.callId);
+    expect(dialed.length).toBe(3);
+    for (const contact of dialed) await endCall(contact.callId!, "customer-ended-call");
+    return { campaignId: campaign.id, callIds: dialed.map((contact) => contact.callId!) };
+  }
+
+  async function metrics(campaignId: string) {
+    const response = await inject({
+      method: "GET",
+      url: `/dashboard/v1/campaigns/${campaignId}?includeCounters=true`,
+      headers: { cookie },
+    });
+    expect(response.statusCode).toBe(200);
+    return json(response).callMetrics as { dialed: number; connected: number; voicemail: number };
+  }
+
+  it("counts a machine answer as voicemail and never as a pick-up", async () => {
+    const { campaignId, callIds } = await dialedCampaign("amd-machine");
+    await callService.recordAnswerDetection(orgId, callIds[0]!, {
+      kind: "machine", source: "carrier-amd", confidence: 0.92, observedAt: new Date(),
+    });
+
+    expect(await metrics(campaignId)).toEqual({ dialed: 3, connected: 2, voicemail: 1 });
+  });
+
+  it("counts an answered call with no detection as connected, not as voicemail", async () => {
+    // The honest reading of "nobody looked": the call was answered, and nothing observed a
+    // machine. A deployment without AMD must not report zero pick-ups on every campaign.
+    const { campaignId } = await dialedCampaign("amd-absent");
+    expect(await metrics(campaignId)).toEqual({ dialed: 3, connected: 3, voicemail: 0 });
+  });
+
+  it("counts an explicit human observation as a pick-up", async () => {
+    const { campaignId, callIds } = await dialedCampaign("amd-human");
+    await callService.recordAnswerDetection(orgId, callIds[0]!, {
+      kind: "human", source: "carrier-amd", observedAt: new Date(),
+    });
+    expect(await metrics(campaignId)).toEqual({ dialed: 3, connected: 3, voicemail: 0 });
+  });
+
+  it("treats 'detection ran and could not tell' as connected rather than as a machine", async () => {
+    const { campaignId, callIds } = await dialedCampaign("amd-unknown");
+    await callService.recordAnswerDetection(orgId, callIds[0]!, {
+      kind: "unknown", source: "runtime-detector", observedAt: new Date(),
+    });
+    expect(await metrics(campaignId)).toEqual({ dialed: 3, connected: 3, voicemail: 0 });
+  });
+
+  it("keeps the first observation when a callback is replayed or contradicted", async () => {
+    const { campaignId, callIds } = await dialedCampaign("amd-replay");
+    const callId = callIds[0]!;
+    const observedAt = new Date();
+
+    const first = await callService.recordAnswerDetection(orgId, callId, {
+      kind: "machine", source: "carrier-amd", observedAt,
+    });
+    expect(first).toEqual({ recorded: true, kind: "machine" });
+
+    // A replay of the same message is normal traffic, not an error.
+    const replay = await callService.recordAnswerDetection(orgId, callId, {
+      kind: "machine", source: "carrier-amd", observedAt,
+    });
+    expect(replay).toEqual({ recorded: false, kind: "machine" });
+
+    // A later message that disagrees is a fact about the message, not about the call.
+    const contradiction = await callService.recordAnswerDetection(orgId, callId, {
+      kind: "human", source: "sip-signal", observedAt: new Date(Date.now() + 5_000),
+    });
+    expect(contradiction).toEqual({ recorded: false, kind: "machine" });
+
+    // Arrival order did not decide what happened.
+    expect(await metrics(campaignId)).toEqual({ dialed: 3, connected: 2, voicemail: 1 });
+  });
+
+  it("refuses to rewrite a classification even from direct SQL", async () => {
+    const { callIds } = await dialedCampaign("amd-immutable");
+    const callId = callIds[0]!;
+    await callService.recordAnswerDetection(orgId, callId, {
+      kind: "machine", source: "carrier-amd", observedAt: new Date(),
+    });
+
+    // The service is not the only thing that can hold a connection to this table.
+    await expect(database.db.update(calls).set({ answerKind: "human" })
+      .where(eq(calls.id, callId))).rejects.toThrow();
+    const [unchanged] = await database.db.select().from(calls).where(eq(calls.id, callId));
+    expect(unchanged!.answerKind).toBe("machine");
+  });
+
+  it("refuses a classification without provenance", async () => {
+    const { callIds } = await dialedCampaign("amd-shape");
+    await expect(database.db.update(calls).set({ answerKind: "machine" })
+      .where(eq(calls.id, callIds[0]!))).rejects.toThrow();
   });
 });
