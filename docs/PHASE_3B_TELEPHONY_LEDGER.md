@@ -37,7 +37,7 @@ nothing on a live deployment until an operator sets it.
 
 | Gate | State |
 | --- | --- |
-| **Real provider acceptance (3B.5)** | **The next gate, and the one that matters.** Scope recorded below. |
+| **Real provider acceptance (3B.PA)** | **Deferred to the end of Phase 3B**, at the customer's direction, to be run once during final testing. Scope recorded below. See the risk note there. |
 | Worker-fleet provisioning | Inherited from 3A.1. It is what makes private-project isolation self-service rather than a support ticket. |
 | LiveKit provider-side key validation | Inherited from 3A.1. Still unverified; only serveability is checked. |
 | Collecting a binding for a project no organization uses | Bindings are keyed by server; an idle one costs a row and a reconciliation pass. |
@@ -46,12 +46,32 @@ nothing on a live deployment until an operator sets it.
 
 ---
 
-# PHASE 3B.5 — REAL PROVIDER TELEPHONY ACCEPTANCE
+# PHASE 3B.PA — REAL PROVIDER TELEPHONY ACCEPTANCE (DEFERRED)
 
-**Branch: `slice/3b5-real-provider-telephony-acceptance`, from `3ea9e311`.**
+**Not a numbered slice, and deliberately not `3B.5` -- that number is Outbound, below.** An
+earlier revision of this document used `3B.5` for both; the collision is recorded rather than
+quietly renamed, because two things sharing a slice number is exactly how a branch gets cut
+against the wrong scope.
 
-Narrow but deep. This slice adds no fake-provider telephony features; it proves the existing
-ones against real Twilio and real LiveKit, or finds out where they are wrong.
+**Deferred to the end of Phase 3B at the customer's direction**, to be run once during final
+testing rather than immediately after 3B.4.
+
+## The risk that deferral accepts
+
+Every telephony slice from here until this gate runs is built and proven against a FAKE
+provider. 3B.4's fake caught real design errors -- the trunk-per-number refutation, the
+duplicate-trunk conflict, the lost-response retry -- but it cannot catch what LiveKit and Twilio
+actually do on the wire.
+
+So each further slice adds unverified provider surface on top of unverified provider surface,
+and the first real call will be diagnosing several integrations at once instead of one. That is
+a real cost and it is being taken knowingly. The mitigation is to keep every provider
+interaction behind a port with a fake, exactly as `LiveKitSipAdminPort` and
+`CarrierNumberAdminPort` already are, so that when this gate finally runs the failures land in
+adapters rather than in domain logic.
+
+Narrow but deep when it runs. It adds no fake-provider telephony features; it proves the
+existing ones against real Twilio and real LiveKit, or finds out where they are wrong.
 
 The chain that has to work end to end:
 
