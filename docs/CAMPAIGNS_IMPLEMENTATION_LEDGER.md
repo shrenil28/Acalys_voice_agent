@@ -69,10 +69,13 @@ Reserved for Campaigns: **0078–0082**. Nothing else on any branch may take the
 | `0079_campaign_capacity_leases.sql` | `campaign_capacity_leases`, the slot counter, the exactly-once constraints |
 | `0080_campaign_lifecycle.sql` | `campaign_state_transitions`, `campaign_server_message_deliveries` |
 | `0081_campaign_indexes.sql` | The eligibility/claim/aggregate indexes, added separately so their plans can be reasoned about on their own |
+| `0082_campaign_call_rollup.sql` | The covering index behind `sortBy=duration` / `sortBy=cost`, replacing 0081's dialed index |
 
-**0082 was reserved and not used.** The contact→Call uniqueness and the reconciliation access
-path both turned out to belong in 0078 and 0079, where the constraints they enforce already
-live. The number stays free rather than being filled with a migration invented to justify it.
+**0082 is now used**, by the thing that actually needed it. The contact→Call uniqueness and the
+reconciliation access path both belonged in 0078 and 0079, where the constraints they enforce
+already live, so the number stayed free rather than being filled with a migration invented to
+justify it. Ordering the campaign list by duration and cost is a genuinely new access path, and
+`0082_campaign_call_rollup.sql` is the index it needs. See §10b.
 
 `0078` additionally adds `phone_numbers (org_id, id)` — the tenancy key every other referenced
 table already carried and phone numbers never needed until something referenced one. It is
@@ -485,13 +488,59 @@ queries per request, never N+1 per campaign.
 | `workflowId` targets | Acalys has no Workflow execution domain. Faking one to satisfy a field would be worse than refusing. | Refused at create with `CAMPAIGN_WORKFLOW_TARGET_UNAVAILABLE` |
 | `campaign.job.continued` emission | Emission semantics are not publicly defined. | Type accepted in a selection; never emitted |
 | `campaign.unarchived` emission | No documented V2 unarchive operation exists. | Type accepted in a selection; no endpoint invented |
-| `sortBy=duration` / `sortBy=cost` on the campaign list | Both are Call-level facts a campaign does not own. Ordering a campaign list by them means aggregating every campaign's calls to sort one page. | Accepted for contract compatibility; orders by `createdAt` |
-| `staticIpAddressesEnabled: true` | Acalys operates no fixed egress range. | Refused, reusing the existing platform-wide refusal |
-| `encryptedPaths` non-empty | Acalys has no payload encryption plan. | Refused, reusing the existing platform-wide refusal |
-| `server.credentialId` is stored, not yet applied | The reference is validated, tenancy-checked by composite FK and frozen with the campaign, but no outbound path applies a server-auth credential's material — that subsystem does not exist anywhere in this repo yet. Campaign requests authenticate with the organization's HMAC signature and the campaign's own encrypted headers. Same position `phone_numbers.server_credential_id` is already in. | Configuration truth ahead of a consumer |
+| `server.backoffPlan` was modelled but not executed | Delivery ran a fixed exponential schedule regardless of the configured plan. | **Closed.** `type`, `maxRetries` (1 initial + N retries) and `excludedStatusCodes` now drive delivery. See §10a |
 | Dashboard exposes single-phone-number mode only | Matches the current product surface. | `dialPlan` fully supported by the backend and public API |
 | CSV `name` column | The quickstart example shows `number,name` together; the field is documented as optional. | `number` required, `name` optional |
 | Real PSTN campaign execution | Carrier acceptance is externally blocked and deliberately out of scope. | Deferred — see §16 |
+
+### §10a. The four server fields that were configuration without a consumer
+
+Four fields were stored, validated, tenancy-checked and then ignored at delivery. Each now has
+a real consumer, and each was closed in the layer it belonged to rather than inside Campaigns.
+
+| Field | What it does now |
+| --- | --- |
+| `server.credentialId` | A Bearer, OAuth2 or HMAC credential is resolved **at delivery time** from current secret storage — never frozen onto the campaign — and applied to `campaign.predial` and Campaign serverMessages. OAuth tokens are cached by credential id **+ secret version**, so a rotation invalidates them rather than outliving it; acquisition is single-flight and the TTL is bounded. A credential that would overwrite a customer-authored `Authorization` header is refused, not silently preferred. |
+| `server.backoffPlan` | `type` selects fixed or exponential, `maxRetries` bounds attempts as **1 initial + N retries**, and `excludedStatusCodes` ends the retry loop. Acalys's safety ceiling stays internal rather than becoming a field in somebody else's public contract. |
+| `server.encryptedPaths` | The runtime Tool field-encryption envelope was **extracted into a shared primitive** and reused, so Campaigns encrypt with the same AEAD, the same path-as-AAD binding and the same fail-closed behaviour instead of a second scheme. Encryption and signing share one credential resolution, so a rotation cannot encrypt with one version and sign with the next. |
+| `staticIpAddressesEnabled` | Routes the request through a deployment-configured CONNECT proxy to a pinned, already-validated public address, with TLS still verifying the authored hostname via SNI. A deployment that has not configured static egress **fails closed** rather than returning `true` over arbitrary networking. |
+
+The credential consumer is deliberately platform-level, not Campaign-level: the Assistant
+runtime server and Phone Number server can adopt the same one rather than each growing its own
+notion of outbound authentication.
+
+### §10b. Ordering by duration and cost
+
+`sortBy=duration` and `sortBy=cost` were accepted and then ordered by `createdAt`. That is worse
+than refusing them — a client asking for its most expensive campaigns received its newest ones
+and had no way to notice.
+
+Both now roll up the campaign's Calls: duration in the milliseconds the Call already stores
+(itself a generated column, `ended_at - started_at`), cost in micros. They are correlated
+aggregates rather than a join-and-group, so a campaign with no Calls still sorts — as zero —
+instead of being multiplied away before `LIMIT`. `id` is the tiebreak in every ordering, so a
+page boundary can neither repeat nor skip a campaign.
+
+Migration **0082** replaces `campaign_contacts_dialed_idx` with
+`campaign_contacts_call_rollup_idx`, which carries `call_id` in an `INCLUDE`. The contacts side
+of the rollup becomes index-only and the Calls side a primary-key probe; the predicate and
+leading column are identical, so keeping both would have meant maintaining two indexes over the
+same rows for the same queries.
+
+### §15b. What the red Playwright job actually was
+
+The canonical `playwright-e2e` job was failing on the campaign suite. It was **not** a Campaign
+regression: all three failures were defects in the test, and the product was right each time.
+
+| Failure | Cause |
+| --- | --- |
+| `getByRole("button", { name: "Next" })` matched two elements | The audience pager's `Next audience page` control is a legitimate, correctly-labelled button. The selector was not exact. |
+| `getByLabel("Start")` matched two elements | `aria-label="Start immediately"` on the schedule-mode control is also correct. Same cause. |
+| `getByText(/3 contacts/)` found nothing | The campaign list reports call outcomes — Total Calls, Completed, Pick Up, Voicemail — and has never had an audience-size column. The assertion was written against a UI that does not exist, and had never actually run because the job failed earlier. |
+
+Replaced with exact selectors and an assertion that proves what the reload was there to prove:
+that the row was rehydrated from the server, carrying its live status, rather than from browser
+state. Both campaign specs now pass against the real stack.
 
 ### One limit that had to change
 
@@ -593,6 +642,14 @@ work has caused a telephone to ring**, and nothing below should be read as claim
 | LIFECYCLE / CANCEL / ARCHIVE | **PASS** | Cancellation linearization proven over 13 forced races; archive preserves all history |
 | WEBHOOKS | **PASS** | Transactional outbox; selection frozen and honoured; suppressed rows recorded; SSRF refusals asserted |
 | CRASH / RACE HARDENING | **PASS** | 16 adversarial tests; 21 database-level invariant refusals |
+| SERVER CREDENTIAL EXECUTION | **PASS** | Bearer/OAuth2/HMAC resolved at delivery and applied to pre-dial and serverMessages; rotation invalidates cached tokens; header collisions refused. §10a |
+| BACKOFF PLAN EXECUTION | **PASS** | `type`, `maxRetries`, `excludedStatusCodes` drive delivery. §10a |
+| PAYLOAD ENCRYPTION (`encryptedPaths`) | **PASS** | Shared AEAD primitive with the runtime Tool path; encryption and signing share one credential resolution. §10a |
+| STATIC EGRESS | **PASS (deployment-gated)** | Pinned CONNECT tunnel; fails closed where unconfigured. §10a |
+| DURATION / COST SORT | **PASS** | Real Call rollups, both directions, zero-Call campaigns retained, pagination stable; migration 0082. §10b |
+| FULL-STACK PLAYWRIGHT | **PASS** | Both campaign specs green against real browser + Next gateway + backend + PostgreSQL. §15b |
+| CONTACT → CALL DETAIL (UI) | **PASS** | A dialed contact opens the ordinary `CallDetailPanel` in place; campaigns still own no transcript or analysis view |
+| `workflowId` TARGET | **NOT IMPLEMENTED — refused at create** | No Workflow execution domain exists. §14 |
 | **REAL CAMPAIGN PSTN EXECUTION** | **DEFERRED — EXTERNAL-RESOURCE BLOCKED** | Carrier acceptance unchanged since Phase 3B.5 |
 
 ---
@@ -609,10 +666,9 @@ work has caused a telephone to ring**, and nothing below should be read as claim
 
 ## 19. Still open
 
-* **Playwright E2E is written but not executed here.** `frontend/tests/e2e/campaigns.spec.ts`
-  needs the full stack running (backend, Next gateway over TLS, PostgreSQL, campaign worker)
-  against `PLAYWRIGHT_BASE_URL`. It has not been run in this environment.
-* **`server.credentialId` is stored and not applied** — see §14. Applying a server-auth
-  credential to an outbound request is a subsystem this repo does not have yet, on any surface.
+* **Playwright E2E now runs green** against the real stack — real browser, real Next gateway
+  over TLS, real backend, real PostgreSQL. See §15b for what was actually wrong.
+* **`workflowId` targets remain refused.** Acalys still has no Workflow execution domain, and
+  a campaign that could never place a call is worse than one that says so at create.
 * **Legacy `/campaign` V1 routes are not implemented.** Current V2 is authoritative and was the
   whole scope; the compatibility gap is recorded here rather than half-built.
