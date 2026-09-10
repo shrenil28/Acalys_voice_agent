@@ -1,3 +1,82 @@
+# PHASE 3B.5 — FROZEN: PARTIALLY ACCEPTED / RESOURCE-BLOCKED
+
+Provider acceptance is **frozen** pending external resources. Do not resume without an explicit
+instruction that they are ready.
+
+```
+REAL LIVEKIT CONTROL PLANE             PASS
+REAL TRUNK/RULE PROVISIONING           PASS
+REAL PROVIDER READBACK                 PASS
+SECOND APPLY IDEMPOTENCY               PASS
+REAL DRIFT REPAIR                      PASS
+DB CONVERGENCE                         PASS
+SECRET-GENERATION CONVERGENCE          PASS
+
+LOCAL SIGNED CARRIER REPLAY            PASS
+ADMISSION BINDING FREEZE               PASS
+UUID ROOM                              PASS
+CALLSID IDEMPOTENCY                    PASS
+TWIML SIP GENERATION                   PASS
+
+REAL SIP MEDIA                         INCONCLUSIVE / DEFERRED
+REAL PSTN CARRIER PATH                 BLOCKED
+REAL TWILIO WEBHOOK                    BLOCKED — NO USABLE NUMBER
+REAL PSTN -> STT/LLM/TTS               DEFERRED
+```
+
+## What is genuinely proven
+
+Against the real LiveKit project `shrenil-i6loyiha`: Acalys created the inbound trunk and the
+trunk-scoped callee dispatch rule, every field read back correctly through the LiveKit API, a
+second apply produced no duplicates and no secret rotation, and a deliberate provider-side drift
+(`randomize` flipped to true) was detected and repaired -- the rule replaced, the trunk kept, no
+orphans. A transient network failure mid-run also proved the fail-closed path unplanned: the
+binding went `failed` rather than falsely `ready`, then recovered by ADOPTING the same objects.
+
+Long-lived objects, preserved and not to be recreated:
+
+| | |
+| --- | --- |
+| binding | `lksip_01m25de03w8zjtgrbwf3xkfkb0` |
+| trunk | `ST_NqyNn8gfNMiv` |
+| dispatch rule | `SDR_wWXzq3yfNGTW` |
+
+## The 404 is NOT an Acalys defect
+
+A direct softphone INVITE to `sip:<UUID>@shrenil-i6loyiha.sip.livekit.cloud;transport=tcp`
+returned `100 Processing` then `404 No trunk found`, before any digest challenge. Three findings
+settle its classification:
+
+- The same call **matches** under `livekit/protocol v1.51.0`: `MatchTrunk -> ST_NqyNn8gfNMiv`.
+- A malformed duplicate `;transport=tcp;transport=tcp` from the test harness was ruled out; a
+  clean single-parameter URI fails identically.
+- **A disposable control trunk with `numbers=["+15551234567"]` and a `direct` rule, dialled at
+  exactly that E.164 from the same source, also returns `404 No trunk found`.**
+
+That control is decisive: a textbook per-number trunk fails the same way, so this is not a
+destination-format restriction, not the wildcard pattern, and not the UUID. It points at LiveKit
+Cloud ingress/project routing or direct SIP-UA acceptance. **Do not redesign Phase 3B.4 on the
+strength of it.** A support reproduction is written up and ready to send.
+
+## What blocks resumption
+
+| Resource | State |
+| --- | --- |
+| Twilio phone number | Account owns none; Twilio now requires an upgrade to buy one |
+| LiveKit-managed number | Rental not completed |
+| Direct SIP media path | Inconclusive pending LiveKit's answer on the 404 |
+| Direct OpenAI provider | Not tested; a third-party OpenAI-compatible gateway stands in |
+
+Two constraints discovered during the run and worth keeping:
+
+- **`attachSipDispatch()` refuses arbitrary rooms**, so a PSTN acceptance call must be injected
+  into a room Acalys froze. That refusal is the correlation invariant that makes "this agent
+  belongs to this Call" true rather than assumed, and must not be weakened for test convenience.
+- **Neither `livekit-server-sdk` nor `lk` exposes a Phone Numbers API**, so assigning a rented
+  LiveKit number to a dispatch rule is a dashboard step.
+
+---
+
 # PHASE 3B.4 — ACCEPTED, CODE-COMPLETE, NOT YET PROVIDER-ACCEPTED
 
 **Canonical Phase 3B.4 code-level SIP baseline: `3ea9e3112e8359ba012c72e13ce36587b011df04`**
