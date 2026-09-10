@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { parseKeyring } from "../common/crypto/encryption-keyring.js";
+import { parseStaticEgressConfiguration } from "../common/security/static-egress.js";
 
 const EnvSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
@@ -159,12 +160,12 @@ const EnvSchema = z.object({
   RUNTIME_EXECUTION_HEARTBEAT_SECONDS: z.coerce.number().int().min(2).max(60).default(10),
   RUNTIME_PARTICIPANT_WAIT_SECONDS: z.coerce.number().int().min(15).max(900).default(120),
   RUNTIME_WORKER_START_TIMEOUT_SECONDS: z.coerce.number().int().min(15).max(900).default(60),
-  /**
-   * Deployment assertion, not an application shortcut. When true, the runtime worker's
-   * network namespace MUST already route outbound Tool traffic through Acalys-owned fixed
-   * egress. Tool admission refuses static-egress configurations while this is false.
-   */
+  /** @deprecated Kept only to reject assertion-only deployments during migration. */
   RUNTIME_STATIC_EGRESS_AVAILABLE: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  /** CONNECT proxy whose infrastructure route owns the advertised fixed public addresses. */
+  OUTBOUND_STATIC_EGRESS_PROXY_URL: z.string().trim().default(""),
+  /** Comma-separated public IP literals/CIDRs customers may allowlist. */
+  OUTBOUND_STATIC_EGRESS_PUBLIC_ADDRESSES: z.string().trim().default(""),
   DEEPGRAM_API_KEY: z.string().default(""),
   OPENAI_API_KEY: z.string().default(""),
   ACALYS_MANAGED_VOICE_MODEL: z.string().trim().min(1).max(160).default("aura-2-orion-en"),
@@ -247,6 +248,26 @@ const EnvSchema = z.object({
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(8).default(0),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
 }).superRefine((value, ctx) => {
+  let staticEgressConfigured = false;
+  try {
+    staticEgressConfigured = parseStaticEgressConfiguration({
+      proxyUrl: value.OUTBOUND_STATIC_EGRESS_PROXY_URL,
+      advertisedPublicAddresses: value.OUTBOUND_STATIC_EGRESS_PUBLIC_ADDRESSES,
+    }) !== null;
+  } catch (error) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["OUTBOUND_STATIC_EGRESS_PROXY_URL"],
+      message: (error as Error).message,
+    });
+  }
+  if (value.RUNTIME_STATIC_EGRESS_AVAILABLE && !staticEgressConfigured) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["RUNTIME_STATIC_EGRESS_AVAILABLE"],
+      message: "A boolean assertion cannot provide static egress. Configure the shared outbound proxy and advertised public addresses.",
+    });
+  }
   if (value.SESSION_IDLE_TTL_SECONDS > value.SESSION_TTL_SECONDS) {
     ctx.addIssue({
       code: "custom",

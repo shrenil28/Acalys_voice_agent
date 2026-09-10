@@ -37,7 +37,7 @@ const campaign = (overrides: Partial<CampaignSummary> = {}): CampaignSummary => 
   phoneNumberId: "pn_1",
   maxConcurrency: 10,
   contactCounters: { pending: 4, dispatched: 1, completed: 3, failed: 1, skipped: 1, predialFailed: 0 },
-  callMetrics: { dialed: 4, connected: 2 },
+  callMetrics: { dialed: 4, connected: 2, voicemail: 1 },
   createdAt: new Date(0).toISOString(),
   updatedAt: new Date(0).toISOString(),
   ...overrides,
@@ -59,10 +59,34 @@ describe("the campaigns list is server-backed", () => {
       expect.objectContaining({ includeCounters: true }),
       expect.anything(),
     );
-    // Audience is the sum of all six counters; remaining is pending plus dispatched.
-    expect(screen.getByText(/10 contacts/)).toBeTruthy();
-    expect(screen.getByText(/5 remaining/)).toBeTruthy();
-    expect(screen.getByText(/50% pick-up/)).toBeTruthy();
+    // The row carries its creation date; the audience breakdown lives on the detail page.
+    expect(screen.getByText(/Created on/)).toBeTruthy();
+  });
+
+  it("reports each outcome in its own column, from the row the API returned", async () => {
+    render(<CampaignsView />);
+    await waitFor(() => expect(screen.getByText("Q4 outreach")).toBeTruthy());
+
+    const cells = screen.getAllByRole("cell").map((cell) => cell.textContent);
+    // dialed 4 -> Total Calls, contacts completed 3, connected 2 answered by a human, and
+    // 1 of 4 dialed reaching a machine -> 25%. Voicemail is reported apart from pick-up, which
+    // is what keeps the pick-up number honest.
+    expect(cells).toEqual(expect.arrayContaining(["4", "3", "2", "25%"]));
+  });
+
+  it("shows an absent voicemail rate as a dash when nothing has been dialed yet", async () => {
+    mocks.listCampaigns.mockResolvedValue({
+      results: [campaign({
+        status: "scheduled",
+        contactCounters: { pending: 2, dispatched: 0, completed: 0, failed: 0, skipped: 0, predialFailed: 0 },
+        callMetrics: { dialed: 0, connected: 0, voicemail: 0 },
+      })],
+      metadata: { itemsPerPage: 100, totalItems: 1, currentPage: 1, totalPages: 1 },
+    });
+    render(<CampaignsView />);
+    await waitFor(() => expect(screen.getByText("Q4 outreach")).toBeTruthy());
+    // Not "0%" -- that would claim a machine-free campaign when in fact nobody has been called.
+    expect(screen.getAllByRole("cell").map((cell) => cell.textContent)).toContain("—");
   });
 
   it("never reads or writes the old localStorage key", async () => {
@@ -75,26 +99,64 @@ describe("the campaigns list is server-backed", () => {
     }
   });
 
-  it("cancels through the API rather than removing the row locally", async () => {
-    mocks.cancelCampaign.mockResolvedValue(campaign({ status: "cancelled" }));
+  it("sends the row to the campaign, where the actions live", async () => {
     render(<CampaignsView />);
     await waitFor(() => expect(screen.getByText("Q4 outreach")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "Cancel Q4 outreach" }));
-    await waitFor(() => expect(mocks.cancelCampaign).toHaveBeenCalledWith("camp_1"));
-    // Cancelled is a state, not a deletion. The campaign stays visible.
-    await waitFor(() => expect(screen.getByText("Cancelled")).toBeTruthy());
+    // No cancel/duplicate/archive controls compete with the row itself.
+    expect(screen.queryByRole("button", { name: /Cancel Q4 outreach/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Actions for Q4 outreach/ })).toBeNull();
+    expect(screen.getByRole("link", { name: "Open Q4 outreach" }).getAttribute("href"))
+      .toBe("/campaigns/camp_1");
   });
 
-  it("archives without removing history from the list until it is filtered out", async () => {
-    mocks.archiveCampaign.mockResolvedValue(campaign({ status: "archived" }));
+  it("keeps archived campaigns out of the working list but reachable", async () => {
+    mocks.listCampaigns.mockResolvedValue({
+      results: [campaign(), campaign({ id: "camp_old", name: "Last quarter", status: "archived" })],
+      metadata: { itemsPerPage: 100, totalItems: 2, currentPage: 1, totalPages: 1 },
+    });
     render(<CampaignsView />);
     await waitFor(() => expect(screen.getByText("Q4 outreach")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "Archive Q4 outreach" }));
-    await waitFor(() => expect(mocks.archiveCampaign).toHaveBeenCalledWith("camp_1"));
-    // Out of the active list, but reachable under Archived.
-    await waitFor(() => expect(screen.queryByText("Q4 outreach")).toBeNull());
+    // Archived is history, not deletion: hidden here, present behind the toggle.
+    expect(screen.queryByText("Last quarter")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /Archived/ }));
-    expect(screen.getByText("Q4 outreach")).toBeTruthy();
+    expect(screen.getByText("Last quarter")).toBeTruthy();
+    expect(screen.queryByText("Q4 outreach")).toBeNull();
+  });
+
+  it("sorts by any column, and flips direction when the same header is clicked again", async () => {
+    mocks.listCampaigns.mockResolvedValue({
+      results: [
+        campaign({ id: "camp_low", name: "Low volume", callMetrics: { dialed: 2, connected: 1, voicemail: 0 } }),
+        campaign({ id: "camp_high", name: "High volume", callMetrics: { dialed: 9, connected: 4, voicemail: 3 } }),
+      ],
+      metadata: { itemsPerPage: 100, totalItems: 2, currentPage: 1, totalPages: 1 },
+    });
+    render(<CampaignsView />);
+    await waitFor(() => expect(screen.getByText("Low volume")).toBeTruthy());
+
+    const names = () => screen.getAllByRole("row").slice(1).map((row) => row.textContent);
+
+    const totalCalls = screen.getByRole("button", { name: /Total Calls/ });
+    fireEvent.click(totalCalls);
+    expect(names()[0]).toContain("Low volume");
+
+    // The same header again reverses it rather than re-sorting ascending.
+    fireEvent.click(totalCalls);
+    expect(names()[0]).toContain("High volume");
+
+    // A different header starts that column ascending, not at the previous direction.
+    fireEvent.click(screen.getByRole("button", { name: /Campaign Name/ }));
+    expect(names()[0]).toContain("High volume");
+  });
+
+  it("marks the sorted column for assistive technology", async () => {
+    render(<CampaignsView />);
+    await waitFor(() => expect(screen.getByText("Q4 outreach")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /Voicemail/ }));
+    const header = screen.getByRole("columnheader", { name: /Voicemail/ });
+    expect(header.getAttribute("aria-sort")).toBe("ascending");
+    fireEvent.click(screen.getByRole("button", { name: /Voicemail/ }));
+    expect(header.getAttribute("aria-sort")).toBe("descending");
   });
 
   it("shows a failure instead of an empty list when the API is unreachable", async () => {
@@ -113,8 +175,8 @@ describe("metrics arithmetic", () => {
 
   it("reports no pick-up rate when nothing was dialed", () => {
     // Not 0%. A rate over zero calls is absent, and showing 0% would read as "nobody answered".
-    expect(pickupRate({ dialed: 0, connected: 0 })).toBeNull();
-    expect(pickupRate({ dialed: 4, connected: 1 })).toBe(0.25);
+    expect(pickupRate({ dialed: 0, connected: 0, voicemail: 0 })).toBeNull();
+    expect(pickupRate({ dialed: 4, connected: 1, voicemail: 0 })).toBe(0.25);
   });
 });
 
@@ -174,6 +236,17 @@ describe("building the create request", () => {
       assistantOverrides: { variableValues: { tier: "gold" } },
     });
     // A contact with no variables carries no overrides object at all.
+    expect(input.customers?.[1]).toEqual({ number: "+14155550101" });
+  });
+
+  it("keeps local-format CSV numbers dialable without weakening E.164 numbers", () => {
+    const input = buildCreateInput(withContacts({
+      contacts: [
+        { id: "1", number: "4155550100", name: "", variableValues: {} },
+        { id: "2", number: "+14155550101", name: "", variableValues: {} },
+      ],
+    }));
+    expect(input.customers?.[0]).toEqual({ number: "4155550100", numberE164CheckEnabled: false });
     expect(input.customers?.[1]).toEqual({ number: "+14155550101" });
   });
 

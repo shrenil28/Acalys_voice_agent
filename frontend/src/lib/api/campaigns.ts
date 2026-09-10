@@ -52,6 +52,8 @@ export type CampaignCallMetrics = {
   dialed: number;
   /** Calls a human answered. Voicemail is not counted, so this is a real pick-up number. */
   connected: number;
+  /** Calls a machine took. Reported separately precisely because `connected` refuses them. */
+  voicemail: number;
 };
 
 export type CampaignServerConfig = {

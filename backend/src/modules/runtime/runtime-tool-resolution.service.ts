@@ -4,6 +4,7 @@ import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { Database } from "../../common/db/database.js";
 import { callRuntimeResolutions, organizationCredentials, toolVersionHttpHeaders, toolVersions } from "../../common/db/schema.js";
 import { isPublicHttpsUrl, isSafeHttpFieldName, isSafeHttpFieldValue } from "../../common/security/outbound-http.js";
+import { parseStaticEgressConfiguration } from "../../common/security/static-egress.js";
 import { env } from "../../config/env.js";
 import { credentialAad } from "../credentials/credential.service.js";
 import { hasCapability, type CredentialKind } from "../credentials/credential-policy.js";
@@ -339,7 +340,12 @@ export class RuntimeToolResolutionService {
         });
         continue;
       }
-      if (fn.staticIps && !env().RUNTIME_STATIC_EGRESS_AVAILABLE) {
+      const config = env();
+      const staticEgress = parseStaticEgressConfiguration({
+        proxyUrl: config.OUTBOUND_STATIC_EGRESS_PROXY_URL,
+        advertisedPublicAddresses: config.OUTBOUND_STATIC_EGRESS_PUBLIC_ADDRESSES,
+      });
+      if (fn.staticIps && !staticEgress) {
         unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "static_egress_unavailable" });
         continue;
       }

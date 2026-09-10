@@ -563,7 +563,7 @@ describe("reads", () => {
     expect(json(counted).contactCounters).toEqual({
       pending: 7, dispatched: 0, completed: 0, failed: 0, skipped: 0, predialFailed: 0,
     });
-    expect(json(counted).callMetrics).toEqual({ dialed: 0, connected: 0 });
+    expect(json(counted).callMetrics).toEqual({ dialed: 0, connected: 0, voicemail: 0 });
   });
 
   it("lists with pagination metadata and status filtering", async () => {

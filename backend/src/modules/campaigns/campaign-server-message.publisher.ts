@@ -12,12 +12,23 @@ import {
 } from "../../common/db/schema.js";
 import { isSafeHttpFieldName, isSafeHttpFieldValue } from "../../common/security/outbound-http.js";
 import { newId } from "../../common/security/ids.js";
-import { WEBHOOK_SENDER, type WebhookSender } from "../webhooks/webhook-sender.js";
+import { WEBHOOK_SENDER, type WebhookDeliveryResult, type WebhookSender } from "../webhooks/webhook-sender.js";
 import { organizationSigningSecret } from "../webhooks/webhook-signing.js";
+import { ServerAuthError, ServerAuthService } from "../credentials/server-auth.service.js";
 import { campaignServerHeaderAad } from "./campaign-secret-aad.js";
-import { readStoredCampaignServer } from "./campaign-server.schemas.js";
+import { readStoredCampaignServer, type CampaignBackoffPlan } from "./campaign-server.schemas.js";
 
 const DELIVERY_LEASE_MS = 60_000;
+const MAX_BACKOFF_MS = 300_000;
+
+export function campaignBackoffDelayMs(plan: CampaignBackoffPlan, attempt: number): number {
+  const multiplier = plan.type === "exponential" ? 2 ** Math.max(0, attempt - 1) : 1;
+  return Math.min(MAX_BACKOFF_MS, plan.baseDelaySeconds * 1000 * multiplier);
+}
+
+function serverAuthIsRetryable(error: ServerAuthError): boolean {
+  return error.code === "oauth_token_unavailable";
+}
 
 /**
  * Delivery for path A: per-campaign serverMessages.
@@ -49,6 +60,7 @@ export class CampaignServerMessagePublisher {
     private readonly database: Database,
     private readonly encryption: EncryptionService,
     @Inject(WEBHOOK_SENDER) private readonly sender: WebhookSender,
+    private readonly serverAuth: ServerAuthService,
   ) {}
 
   async publishBatch(workerId: string, limit = 50): Promise<{ published: number; failed: number }> {
@@ -105,7 +117,7 @@ export class CampaignServerMessagePublisher {
 
     // The envelope. `id` is stable across every attempt, which is what makes at-least-once
     // delivery deduplicable by the receiver.
-    const body = JSON.stringify({
+    let body = JSON.stringify({
       id: message.id,
       type: message.messageType,
       campaignId: message.campaignId,
@@ -114,30 +126,60 @@ export class CampaignServerMessagePublisher {
       createdAt: message.createdAt.toISOString(),
     });
 
-    const secret = await organizationSigningSecret(this.database, this.encryption, campaign.orgId);
-    const timestamp = Math.floor(Date.now() / 1000).toString();
-    const signature = createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex");
-
     const headers: Record<string, string> = {
       "content-type": "application/json",
       "x-acalys-message-id": message.id,
-      "x-acalys-timestamp": timestamp,
-      "x-acalys-signature": `t=${timestamp},v1=${signature}`,
       "x-acalys-campaign-id": campaign.id,
     };
-    for (const [name, value] of await this.customHeaders(campaign)) {
-      // Acalys owns the headers above: a configured header must never replace the signature.
-      if (Object.hasOwn(headers, name.toLowerCase())) continue;
-      headers[name] = value;
+    try {
+      for (const [name, value] of await this.customHeaders(campaign)) {
+        // Acalys owns the headers above: a configured header must never replace the signature.
+        if (Object.keys(headers).some((owned) => owned.toLowerCase() === name.toLowerCase())) continue;
+        headers[name] = value;
+      }
+      const prepared = await this.serverAuth.prepare({
+        orgId: campaign.orgId,
+        credentialId: campaign.serverCredentialId,
+        body,
+        encryptedPaths: stored.encryptedPaths,
+        existingHeaders: headers,
+      });
+      body = prepared.body;
+      Object.assign(headers, prepared.headers);
+      const secret = await organizationSigningSecret(this.database, this.encryption, campaign.orgId);
+      const timestamp = Math.floor(Date.now() / 1000).toString();
+      const signature = createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex");
+      headers["x-acalys-timestamp"] = timestamp;
+      headers["x-acalys-signature"] = `t=${timestamp},v1=${signature}`;
+    } catch (error) {
+      const authError = error instanceof ServerAuthError
+        ? error
+        : new ServerAuthError("custom_header_unavailable");
+      const retryable = serverAuthIsRetryable(authError)
+        && stored.backoffPlan !== null
+        && message.attempts < message.maxAttempts;
+      await this.recordAttempt(message, retryable ? "failed" : "refused", null, authError.code, 0);
+      return this.finalize(
+        message,
+        retryable ? "failed" : "dead_letter",
+        null,
+        authError.code,
+        stored.backoffPlan,
+      );
     }
 
     const started = Date.now();
-    const result = await this.sender.send({
+    const result: WebhookDeliveryResult = await this.sender.send({
       url: stored.url,
       body,
       headers,
       timeoutMs: stored.timeoutSeconds * 1000,
-    });
+    }).catch((): WebhookDeliveryResult => ({
+      outcome: "failed" as const,
+      retryable: true,
+      reason: "transport error",
+      reasonCode: "transport_error" as const,
+    }));
     const durationMs = Date.now() - started;
 
     if (result.outcome === "delivered") {
@@ -145,9 +187,27 @@ export class CampaignServerMessagePublisher {
       return this.finalize(message, "delivered", result.statusCode, null);
     }
 
-    await this.recordAttempt(message, result.retryable ? "failed" : "refused", null, "delivery_failed", durationMs);
-    const exhausted = !result.retryable || message.attempts >= message.maxAttempts;
-    return this.finalize(message, exhausted ? "dead_letter" : "failed", null, "delivery_failed");
+    const securityRefusal = result.reasonCode === "unsafe_destination" || result.reasonCode === "redirect_refused";
+    const statusExcluded = result.statusCode !== undefined
+      && (stored.backoffPlan?.excludedStatusCodes.includes(result.statusCode) ?? false);
+    const retryable = !securityRefusal
+      && !statusExcluded
+      && stored.backoffPlan !== null
+      && message.attempts < message.maxAttempts;
+    const reasonCode = securityRefusal
+      ? result.reasonCode!
+      : statusExcluded
+        ? "http_status_excluded"
+        : (result.reasonCode ?? "delivery_failed");
+    const attemptOutcome = result.reasonCode === "timeout" ? "timeout" : retryable ? "failed" : "refused";
+    await this.recordAttempt(message, attemptOutcome, result.statusCode ?? null, reasonCode, durationMs);
+    return this.finalize(
+      message,
+      retryable ? "failed" : "dead_letter",
+      result.statusCode ?? null,
+      reasonCode,
+      stored.backoffPlan,
+    );
   }
 
   private async customHeaders(campaign: typeof campaigns.$inferSelect): Promise<Array<[string, string]>> {
@@ -166,14 +226,14 @@ export class CampaignServerMessagePublisher {
           keyVersion: row.valueKeyVersion,
         }, campaignServerHeaderAad(campaign.orgId, campaign.id));
       } catch {
-        // Dropped rather than fatal: a key-rotation problem should not turn every message for
-        // this campaign into a dead letter.
+        // Fail closed. Sending the request without a configured header can authenticate as a
+        // different principal or change the receiver's routing, so omission is not recovery.
         this.logger.warn({
           event: "campaign_server_header_undecryptable",
           component: "campaign_server_message_publisher",
           campaignId: campaign.id,
         });
-        continue;
+        throw new ServerAuthError("custom_header_unavailable");
       }
       // Re-validated after decryption. A stored value is only as trustworthy as the moment it
       // was written, and CR or NUL reaching a request line is header injection wherever it came
@@ -209,10 +269,11 @@ export class CampaignServerMessagePublisher {
     state: "delivered" | "failed" | "dead_letter",
     statusCode: number | null,
     errorCode: string | null,
+    backoffPlan: CampaignBackoffPlan | null = null,
   ): Promise<boolean> {
     await this.database.db.transaction(async (tx) => {
       const now = await databaseAuthorityNow(tx);
-      const backoffMs = Math.min(300_000, 1_000 * 2 ** Math.min(10, message.attempts));
+      const backoffMs = backoffPlan ? campaignBackoffDelayMs(backoffPlan, message.attempts) : 0;
       await tx.update(campaignServerMessages).set({
         state,
         workerId: null,

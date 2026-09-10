@@ -7,6 +7,7 @@ import {
   calls,
   campaignCapacityLeases,
   campaignContacts,
+  campaignServerMessageDeliveries,
   campaignServerMessages,
   campaigns,
   organizationConcurrencyLimits,
@@ -19,6 +20,8 @@ import { CampaignDispatchService } from "../../src/modules/campaigns/campaign-di
 import { CampaignLifecycleService } from "../../src/modules/campaigns/campaign-lifecycle.service.js";
 import { PREDIAL_CLIENT, type PredialOutcome } from "../../src/modules/campaigns/campaign-predial.client.js";
 import { CallService } from "../../src/modules/calls/call.service.js";
+import { OAUTH_TOKEN_CLIENT } from "../../src/modules/credentials/oauth-token.client.js";
+import { WEBHOOK_SENDER, type WebhookDeliveryResult } from "../../src/modules/webhooks/webhook-sender.js";
 import { CampaignService } from "../../src/modules/campaigns/campaign.service.js";
 import { CampaignWorkerConsumer } from "../../src/modules/campaigns/campaign-worker.consumer.js";
 import { createIntegrationAppWith, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
@@ -51,6 +54,23 @@ const predial = {
   async ask(input: { url: string; body: string; headers: Record<string, string> }) {
     this.calls.push(input);
     return this.outcome;
+  },
+};
+
+const webhook = {
+  outcome: { outcome: "delivered", statusCode: 204 } as WebhookDeliveryResult,
+  calls: [] as Array<{ url: string; body: string; headers: Record<string, string> }>,
+  async send(input: { url: string; body: string; headers: Record<string, string> }) {
+    this.calls.push(input);
+    return this.outcome;
+  },
+};
+
+const oauth = {
+  calls: [] as Array<{ clientId: string; clientSecret: string; scope: string }>,
+  async acquire(input: { clientId: string; clientSecret: string; scope: string }) {
+    this.calls.push(input);
+    return { accessToken: "campaign-access-token", tokenType: "Bearer", expiresInSeconds: 300 };
   },
 };
 
@@ -149,7 +169,11 @@ async function tickUntil(
 
 beforeAll(async () => {
   await recreateTestDatabase();
-  app = await createIntegrationAppWith([{ token: PREDIAL_CLIENT, value: predial }]);
+  app = await createIntegrationAppWith([
+    { token: PREDIAL_CLIENT, value: predial },
+    { token: WEBHOOK_SENDER, value: webhook },
+    { token: OAUTH_TOKEN_CLIENT, value: oauth },
+  ]);
   database = app.get(Database);
   campaignService = app.get(CampaignService);
   dispatchService = app.get(CampaignDispatchService);
@@ -186,6 +210,9 @@ beforeAll(async () => {
 beforeEach(() => {
   predial.outcome = { decision: "eligible" };
   predial.calls = [];
+  webhook.outcome = { outcome: "delivered", statusCode: 204 };
+  webhook.calls = [];
+  oauth.calls = [];
 });
 
 afterAll(async () => {
@@ -788,6 +815,169 @@ describe("cancellation linearizes with dispatch", () => {
 });
 
 describe("campaign serverMessages", () => {
+  it("encrypts selected pre-dial and server-message fields before authentication and delivery", async () => {
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/credentials", headers: { cookie },
+      payload: {
+        kind: "bearer", name: "Campaign encrypted payloads", token: "field-encryption-secret",
+        encryptionEnabled: true,
+      },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const credentialId = json(created).id;
+
+    const predialCampaign = await createCampaign(simple({
+      name: "Encrypted pre-dial",
+      server: {
+        url: "https://hooks.example.com/campaign", credentialId,
+        encryptedPaths: ["$.message.customer.number", "$.message.contact.number"],
+      },
+      predialPlan: { enabled: true },
+      customers: customers(1, 6870),
+    }));
+    await tick();
+    expect(predial.calls).toHaveLength(1);
+    const predialBody = JSON.parse(predial.calls[0]!.body);
+    expect(JSON.stringify(predialBody)).not.toContain(customers(1, 6870)[0]!.number);
+    expect(predialBody.message.customer.number.$acalysEncrypted).toMatchObject({
+      version: 1, algorithm: "A256GCM", keyId: credentialId, keyVersion: 1,
+    });
+    expect(predialBody.message.contact.number.$acalysEncrypted).toMatchObject({
+      version: 1, algorithm: "A256GCM", keyId: credentialId, keyVersion: 1,
+    });
+    expect((await contactsOf(predialCampaign.id))[0]!.status).toBe("contact.dispatched");
+
+    predial.calls = [];
+    webhook.calls = [];
+    const messageCampaign = await createCampaign(simple({
+      name: "Encrypted server message",
+      server: {
+        url: "https://hooks.example.com/campaign", credentialId,
+        encryptedPaths: ["$.payload.campaignId"],
+      },
+      serverMessages: ["campaign.started"],
+      customers: customers(1, 6880),
+    }));
+    await tick();
+    const delivered = webhook.calls.find((call) => JSON.parse(call.body).type === "campaign.started");
+    expect(delivered).toBeDefined();
+    const messageBody = JSON.parse(delivered!.body);
+    expect(messageBody.campaignId).toBe(messageCampaign.id);
+    expect(messageBody.payload.campaignId).not.toBe(messageCampaign.id);
+    expect(messageBody.payload.campaignId.$acalysEncrypted).toMatchObject({
+      version: 1, algorithm: "A256GCM", keyId: credentialId, keyVersion: 1,
+    });
+  });
+
+  it("refuses encrypted paths without an encryption-enabled server credential", async () => {
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/credentials", headers: { cookie },
+      payload: {
+        kind: "bearer", name: "Campaign plaintext credential", token: "plaintext-secret",
+        encryptionEnabled: false,
+      },
+    });
+    const response = await inject({
+      method: "POST", url: "/dashboard/v1/campaigns", headers: { cookie },
+      payload: simple({
+        name: "Invalid encryption",
+        server: {
+          url: "https://hooks.example.com/campaign", credentialId: json(created).id,
+          encryptedPaths: ["$.message.customer.number"],
+        },
+      }),
+    });
+    expect(response.statusCode, response.body).toBe(422);
+    expect(response.body).toContain("request encryption enabled");
+  });
+
+  it("applies the rotated server credential to both pre-dial and server messages", async () => {
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/credentials", headers: { cookie },
+      payload: { kind: "bearer", name: "Campaign bearer", token: "bearer-secret", encryptionEnabled: false },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const credentialId = json(created).id;
+
+    const campaign = await createCampaign(simple({
+      name: "Authenticated callbacks",
+      server: { url: "https://hooks.example.com/campaign", credentialId },
+      predialPlan: { enabled: true },
+      serverMessages: ["campaign.started", "contact.dispatched"],
+      customers: customers(1, 6900),
+    }));
+    const rotated = await inject({
+      method: "POST", url: `/dashboard/v1/credentials/${credentialId}/rotate`, headers: { cookie },
+      payload: { secret: "rotated-bearer-secret" },
+    });
+    expect(rotated.statusCode, rotated.body).toBe(200);
+    await tick();
+
+    expect(predial.calls).toHaveLength(1);
+    expect(predial.calls[0]!.headers.authorization).toBe("Bearer rotated-bearer-secret");
+    expect(webhook.calls.length).toBeGreaterThanOrEqual(1);
+    expect(webhook.calls.every((call) => call.headers.authorization === "Bearer rotated-bearer-secret")).toBe(true);
+    expect(JSON.stringify(await campaignRow(campaign.id))).not.toContain("bearer-secret");
+  });
+
+  it("enforces credential revocation before either outbound request is sent", async () => {
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/credentials", headers: { cookie },
+      payload: { kind: "bearer", name: "Revoked campaign bearer", token: "revoked-secret", encryptionEnabled: false },
+    });
+    const credentialId = json(created).id;
+    const campaign = await createCampaign(simple({
+      name: "Revoked callbacks",
+      server: { url: "https://hooks.example.com/campaign", credentialId },
+      predialPlan: { enabled: true },
+      serverMessages: ["campaign.started"],
+      customers: customers(1, 6925),
+    }));
+    const removed = await inject({
+      method: "DELETE", url: `/dashboard/v1/credentials/${credentialId}`, headers: { cookie },
+    });
+    expect(removed.statusCode, removed.body).toBe(204);
+    await tick();
+
+    expect(predial.calls).toHaveLength(0);
+    expect(webhook.calls).toHaveLength(0);
+    expect((await contactsOf(campaign.id))[0]!.status).toBe("contact.predial-failed");
+    const [message] = await database.db.select().from(campaignServerMessages)
+      .where(and(eq(campaignServerMessages.campaignId, campaign.id), eq(campaignServerMessages.messageType, "campaign.started")));
+    expect(message!.state).toBe("dead_letter");
+    expect(message!.lastErrorCode).toBe("credential_unavailable");
+  });
+
+  it("acquires and applies OAuth tokens without storing them on the Campaign", async () => {
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/credentials", headers: { cookie },
+      payload: {
+        kind: "oauth2", name: "Campaign OAuth", tokenUrl: "https://auth.example.com/token",
+        clientId: "campaign-client", clientSecret: "oauth-secret", scope: "campaign.write",
+        encryptionEnabled: false,
+      },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const credentialId = json(created).id;
+    const campaign = await createCampaign(simple({
+      name: "OAuth callback",
+      server: { url: "https://hooks.example.com/campaign", credentialId },
+      serverMessages: ["campaign.started"],
+      customers: customers(1, 6950),
+    }));
+    await tick();
+
+    expect(oauth.calls).toEqual([{
+      tokenUrl: "https://auth.example.com/token",
+      clientId: "campaign-client",
+      clientSecret: "oauth-secret",
+      scope: "campaign.write",
+      timeoutMs: 10_000,
+    }]);
+    expect(webhook.calls[0]!.headers.authorization).toBe("Bearer campaign-access-token");
+    expect(JSON.stringify(await campaignRow(campaign.id))).not.toContain("campaign-access-token");
+  });
+
   it("queues only the selected types and suppresses the rest", async () => {
     const campaign = await createCampaign(simple({
       name: "Selective",
@@ -806,6 +996,79 @@ describe("campaign serverMessages", () => {
     expect(dispatched!.state).not.toBe("suppressed");
     // Recorded rather than dropped, so "why did I not receive campaign.started" is answerable.
     expect(started!.state).toBe("suppressed");
+  });
+
+  it("honours zero retries and persists the HTTP failure evidence", async () => {
+    webhook.outcome = {
+      outcome: "failed", retryable: true, reason: "status", statusCode: 503, reasonCode: "http_status",
+    };
+    const campaign = await createCampaign(simple({
+      name: "No retries",
+      server: {
+        url: "https://hooks.example.com/campaign",
+        backoffPlan: { type: "fixed", maxRetries: 0, baseDelaySeconds: 2 },
+      },
+      serverMessages: ["campaign.started"],
+      customers: customers(1, 6970),
+    }));
+    await tick();
+    const [message] = await database.db.select().from(campaignServerMessages)
+      .where(and(eq(campaignServerMessages.campaignId, campaign.id), eq(campaignServerMessages.messageType, "campaign.started")));
+    expect(message).toMatchObject({ state: "dead_letter", attempts: 1, maxAttempts: 1, lastStatusCode: 503 });
+    const [attempt] = await database.db.select().from(campaignServerMessageDeliveries)
+      .where(eq(campaignServerMessageDeliveries.messageId, message!.id));
+    expect(attempt).toMatchObject({ attempt: 1, outcome: "refused", statusCode: 503, reasonCode: "http_status" });
+  });
+
+  it("uses fixed delay and keeps one stable message id through the configured retry", async () => {
+    webhook.outcome = {
+      outcome: "failed", retryable: false, reason: "status", statusCode: 429, reasonCode: "http_status",
+    };
+    const campaign = await createCampaign(simple({
+      name: "One fixed retry",
+      server: {
+        url: "https://hooks.example.com/campaign",
+        backoffPlan: { type: "fixed", maxRetries: 1, baseDelaySeconds: 3 },
+      },
+      serverMessages: ["campaign.started"],
+      customers: customers(1, 6975),
+    }));
+    await tick();
+    let [message] = await database.db.select().from(campaignServerMessages)
+      .where(and(eq(campaignServerMessages.campaignId, campaign.id), eq(campaignServerMessages.messageType, "campaign.started")));
+    const stableId = message!.id;
+    expect(message).toMatchObject({ state: "failed", attempts: 1, maxAttempts: 2, lastStatusCode: 429 });
+    expect(message!.nextAttemptAt.getTime() - message!.updatedAt.getTime()).toBe(3_000);
+
+    await database.db.update(campaignServerMessages).set({ nextAttemptAt: new Date(0) })
+      .where(eq(campaignServerMessages.id, stableId));
+    webhook.outcome = { outcome: "delivered", statusCode: 204 };
+    await tick();
+    [message] = await database.db.select().from(campaignServerMessages)
+      .where(eq(campaignServerMessages.id, stableId));
+    expect(message).toMatchObject({ id: stableId, state: "delivered", attempts: 2, maxAttempts: 2 });
+    const attempts = await database.db.select().from(campaignServerMessageDeliveries)
+      .where(eq(campaignServerMessageDeliveries.messageId, stableId));
+    expect(attempts.map((row) => row.attempt).sort()).toEqual([1, 2]);
+  });
+
+  it("never retries a configured excluded status", async () => {
+    webhook.outcome = {
+      outcome: "failed", retryable: true, reason: "status", statusCode: 400, reasonCode: "http_status",
+    };
+    const campaign = await createCampaign(simple({
+      name: "Excluded status",
+      server: {
+        url: "https://hooks.example.com/campaign",
+        backoffPlan: { maxRetries: 5, baseDelaySeconds: 1, excludedStatusCodes: [400, 401, 403, 404] },
+      },
+      serverMessages: ["campaign.started"],
+      customers: customers(1, 6980),
+    }));
+    await tick();
+    const [message] = await database.db.select().from(campaignServerMessages)
+      .where(and(eq(campaignServerMessages.campaignId, campaign.id), eq(campaignServerMessages.messageType, "campaign.started")));
+    expect(message).toMatchObject({ state: "dead_letter", attempts: 1, maxAttempts: 6, lastStatusCode: 400, lastErrorCode: "http_status_excluded" });
   });
 
   it("suppresses everything for a campaign with no destination", async () => {

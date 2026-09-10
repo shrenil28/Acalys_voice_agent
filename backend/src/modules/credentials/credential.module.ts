@@ -4,6 +4,8 @@ import { AuthModule } from "../auth/auth.module.js";
 import { CredentialController } from "./credential.controller.js";
 import { CredentialService } from "./credential.service.js";
 import { ProviderAccountResolverService } from "./provider-account-resolver.service.js";
+import { HttpOAuthTokenClient, OAUTH_TOKEN_CLIENT } from "./oauth-token.client.js";
+import { ServerAuthService } from "./server-auth.service.js";
 import {
   HttpProviderCredentialVerifier,
   OfflineProviderCredentialVerifier,
@@ -16,6 +18,8 @@ import {
   providers: [
     CredentialService,
     ProviderAccountResolverService,
+    ServerAuthService,
+    { provide: OAUTH_TOKEN_CLIENT, useClass: HttpOAuthTokenClient },
     {
       provide: PROVIDER_CREDENTIAL_VERIFIER,
       /**
@@ -30,6 +34,6 @@ import {
         : new HttpProviderCredentialVerifier()),
     },
   ],
-  exports: [CredentialService, ProviderAccountResolverService, PROVIDER_CREDENTIAL_VERIFIER],
+  exports: [CredentialService, ProviderAccountResolverService, ServerAuthService, PROVIDER_CREDENTIAL_VERIFIER],
 })
 export class CredentialModule {}

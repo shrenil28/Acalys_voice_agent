@@ -3,6 +3,7 @@ import { ApiKeyModule } from "../api-keys/api-key.module.js";
 import { AuthModule } from "../auth/auth.module.js";
 import { CallModule } from "../calls/call.module.js";
 import { WebhookModule } from "../webhooks/webhook.module.js";
+import { CredentialModule } from "../credentials/credential.module.js";
 import { CampaignCapacityService } from "./campaign-capacity.service.js";
 import { CampaignDispatchService } from "./campaign-dispatch.service.js";
 import { CampaignLifecycleService } from "./campaign-lifecycle.service.js";
@@ -25,7 +26,7 @@ import { CampaignService } from "./campaign.service.js";
  * campaigns exist, which is what keeps the dependency acyclic and the Call domain honest.
  */
 @Module({
-  imports: [CallModule, AuthModule, ApiKeyModule, WebhookModule],
+  imports: [CallModule, AuthModule, ApiKeyModule, WebhookModule, CredentialModule],
   controllers: [PublicCampaignController, DashboardCampaignController],
   providers: [
     CampaignService,

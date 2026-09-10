@@ -38,6 +38,10 @@ export type CampaignCallMetrics = {
   dialed: number;
   /** How many of those a HUMAN picked up. Voicemail does not count. */
   connected: number;
+  /** How many of those a machine took. Counted here precisely because `connected` refuses
+   * them: the calls still happened and still cost money, so they are reported rather than
+   * silently dropped between the two numbers. */
+  voicemail: number;
 };
 
 export type PublicCampaignServer = {

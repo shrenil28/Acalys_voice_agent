@@ -20,6 +20,8 @@ import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import type { Principal } from "../../common/http/request-context.js";
 import { newId } from "../../common/security/ids.js";
+import { parseStaticEgressConfiguration } from "../../common/security/static-egress.js";
+import { env } from "../../config/env.js";
 import { CallService } from "../calls/call.service.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
 import { campaignServerHeaderAad } from "./campaign-secret-aad.js";
@@ -720,15 +722,37 @@ export class CampaignService {
       encryptedPaths: wire.encryptedPaths ?? [],
       backoffPlan: wire.backoffPlan
         ? {
-            type: wire.backoffPlan.type ?? "exponential",
-            maxRetries: wire.backoffPlan.maxRetries ?? 5,
+            type: wire.backoffPlan.type ?? "fixed",
+            maxRetries: wire.backoffPlan.maxRetries ?? 0,
             baseDelaySeconds: wire.backoffPlan.baseDelaySeconds ?? 1,
-            maxDelaySeconds: wire.backoffPlan.maxDelaySeconds ?? 300,
+            excludedStatusCodes: wire.backoffPlan.excludedStatusCodes ?? [],
           }
         : null,
     });
 
-    if (config.credentialId) await this.assertServerCredentialUsableTx(tx, orgId, config.credentialId);
+    if (config.networkPolicy.staticEgressEnabled) {
+      const deployment = env();
+      const staticEgress = parseStaticEgressConfiguration({
+        proxyUrl: deployment.OUTBOUND_STATIC_EGRESS_PROXY_URL,
+        advertisedPublicAddresses: deployment.OUTBOUND_STATIC_EGRESS_PUBLIC_ADDRESSES,
+      });
+      if (!staticEgress) {
+        throw new ApiError(
+          503,
+          "STATIC_EGRESS_UNAVAILABLE",
+          "Static egress is not configured on this Acalys deployment.",
+        );
+      }
+    }
+
+    if (config.credentialId) {
+      await this.assertServerCredentialUsableTx(
+        tx,
+        orgId,
+        config.credentialId,
+        config.encryptedPaths.length > 0,
+      );
+    }
 
     return {
       stored: toStoredCampaignServer(config),
@@ -764,8 +788,18 @@ export class CampaignService {
     }));
   }
 
-  private async assertServerCredentialUsableTx(tx: any, orgId: string, credentialId: string): Promise<void> {
-    const [row] = await tx.select({ id: organizationCredentials.id })
+  private async assertServerCredentialUsableTx(
+    tx: any,
+    orgId: string,
+    credentialId: string,
+    encryptionRequired: boolean,
+  ): Promise<void> {
+    const [row] = await tx.select({
+      id: organizationCredentials.id,
+      family: organizationCredentials.family,
+      kind: organizationCredentials.kind,
+      encryptionEnabled: organizationCredentials.encryptionEnabled,
+    })
       .from(organizationCredentials)
       .where(and(
         eq(organizationCredentials.orgId, orgId),
@@ -773,6 +807,14 @@ export class CampaignService {
         isNull(organizationCredentials.deletedAt),
       )).limit(1).for("share");
     if (!row) throw Errors.notFound("credential");
+    if (row.family !== "server_auth" || !["oauth2", "hmac", "bearer"].includes(row.kind)) {
+      throw Errors.validation({ credentialId: "Credential cannot authenticate a customer server." });
+    }
+    if (encryptionRequired && !row.encryptionEnabled) {
+      throw Errors.validation({
+        encryptedPaths: "The selected credential does not have request encryption enabled.",
+      });
+    }
   }
 
   /* ---------------------------------------------------------------- */
@@ -842,7 +884,7 @@ export class CampaignService {
     const metrics = await this.callMetrics([row.id]);
     return presentCampaignSummary(row, {
       contactCounters: counters.get(row.id) ?? emptyContactCounters(),
-      callMetrics: metrics.get(row.id) ?? { dialed: 0, connected: 0 },
+      callMetrics: metrics.get(row.id) ?? { dialed: 0, connected: 0, voicemail: 0 },
     });
   }
 
@@ -889,7 +931,7 @@ export class CampaignService {
     return {
       results: rows.map((row) => presentCampaignSummary(row, {
         contactCounters: counters.get(row.id) ?? emptyContactCounters(),
-        callMetrics: metrics.get(row.id) ?? { dialed: 0, connected: 0 },
+        callMetrics: metrics.get(row.id) ?? { dialed: 0, connected: 0, voicemail: 0 },
       })),
       metadata: paginationMeta({ itemsPerPage: query.limit, totalItems: total, currentPage: query.page }),
     };
@@ -982,7 +1024,7 @@ export class CampaignService {
   async callMetrics(campaignIds: string[]): Promise<Map<string, CampaignCallMetrics>> {
     const result = new Map<string, CampaignCallMetrics>();
     if (campaignIds.length === 0) return result;
-    for (const id of campaignIds) result.set(id, { dialed: 0, connected: 0 });
+    for (const id of campaignIds) result.set(id, { dialed: 0, connected: 0, voicemail: 0 });
 
     const rows = await this.database.db.select({
       campaignId: campaignContacts.campaignId,
@@ -992,13 +1034,18 @@ export class CampaignService {
           AND coalesce(${calls.endedReason}, '') NOT ILIKE '%voicemail%'
           AND coalesce(${calls.endedReason}, '') NOT ILIKE '%machine%'
       )::int`,
+      voicemail: sql<number>`count(*) FILTER (
+        WHERE ${calls.startedAt} IS NOT NULL
+          AND (coalesce(${calls.endedReason}, '') ILIKE '%voicemail%'
+            OR coalesce(${calls.endedReason}, '') ILIKE '%machine%')
+      )::int`,
     }).from(campaignContacts)
       .innerJoin(calls, eq(calls.id, campaignContacts.callId))
       .where(inArray(campaignContacts.campaignId, campaignIds))
       .groupBy(campaignContacts.campaignId);
 
     for (const row of rows) {
-      result.set(row.campaignId, { dialed: row.dialed, connected: row.connected });
+      result.set(row.campaignId, { dialed: row.dialed, connected: row.connected, voicemail: row.voicemail });
     }
     return result;
   }
@@ -1209,6 +1256,8 @@ export class CampaignService {
       contactId,
       payload: { ...payload, timestamp: now.getTime() },
       state: deliverable ? ("pending" as const) : ("suppressed" as const),
+      // maxRetries counts retries after the first request; the outbox stores total attempts.
+      maxAttempts: 1 + (stored.backoffPlan?.maxRetries ?? 0),
       nextAttemptAt: now,
       createdAt: now,
       updatedAt: now,

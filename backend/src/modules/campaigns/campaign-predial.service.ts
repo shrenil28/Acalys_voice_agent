@@ -7,6 +7,7 @@ import { campaignServerHeaders, campaignContacts, campaigns } from "../../common
 import { isSafeHttpFieldName, isSafeHttpFieldValue } from "../../common/security/outbound-http.js";
 import { newId } from "../../common/security/ids.js";
 import { organizationSigningSecret } from "../webhooks/webhook-signing.js";
+import { ServerAuthError, ServerAuthService } from "../credentials/server-auth.service.js";
 import { campaignServerHeaderAad } from "./campaign-secret-aad.js";
 import { readStoredCampaignServer } from "./campaign-server.schemas.js";
 import {
@@ -60,6 +61,7 @@ export class CampaignPredialService {
     private readonly database: Database,
     private readonly encryption: EncryptionService,
     @Inject(PREDIAL_CLIENT) private readonly client: PredialClient,
+    private readonly serverAuth: ServerAuthService,
   ) {}
 
   /**
@@ -124,7 +126,18 @@ export class CampaignPredialService {
     if (stored.url === "") return { decision: "failed", code: "unsafe_destination" };
 
     const body = JSON.stringify(this.buildPayload(campaign, contact));
-    const headers = await this.buildHeaders(campaign, attemptId, body);
+    let request: { body: string; headers: Record<string, string> };
+    try {
+      request = await this.buildRequest(campaign, attemptId, body, stored.encryptedPaths);
+    } catch (error) {
+      return {
+        decision: "failed",
+        code: error instanceof ServerAuthError
+          && (error.code === "custom_header_unavailable" || error.code === "payload_encryption_failed")
+          ? error.code
+          : "credential_unavailable",
+      };
+    }
 
     // Guarded, because "never throws" has to be enforced here rather than assumed of the
     // client. A throw would propagate out of the dispatch loop and abort the whole worker tick,
@@ -135,8 +148,8 @@ export class CampaignPredialService {
     try {
       outcome = await this.client.ask({
         url: stored.url,
-        body,
-        headers,
+        body: request.body,
+        headers: request.headers,
         timeoutMs: stored.timeoutSeconds * 1000,
       });
     } catch {
@@ -221,18 +234,13 @@ export class CampaignPredialService {
    * The signature uses the ORGANIZATION's signing secret -- the same one platform webhooks are
    * signed with -- so a customer verifies every request Acalys makes to them the same way.
    */
-  private async buildHeaders(
+  private async buildRequest(
     campaign: CampaignRow,
     attemptId: string,
     body: string,
-  ): Promise<Record<string, string>> {
-    const secret = await organizationSigningSecret(this.database, this.encryption, campaign.orgId);
-    const timestamp = Math.floor(Date.now() / 1000).toString();
-    const signature = createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex");
-
+    encryptedPaths: readonly string[],
+  ): Promise<{ body: string; headers: Record<string, string> }> {
     const headers: Record<string, string> = {
-      "x-acalys-timestamp": timestamp,
-      "x-acalys-signature": `t=${timestamp},v1=${signature}`,
       "x-acalys-campaign-id": campaign.id,
       // The retry identity. A server that honours it sees one question however many times a
       // crashing worker has to ask it.
@@ -246,7 +254,7 @@ export class CampaignPredialService {
     for (const row of rows) {
       // Acalys owns the headers above. A configured header must never be able to replace the
       // signature or the retry identity, so ours win.
-      if (Object.hasOwn(headers, row.name.toLowerCase())) continue;
+      if (Object.keys(headers).some((owned) => owned.toLowerCase() === row.name.toLowerCase())) continue;
       let value: string;
       try {
         value = this.encryption.decrypt({
@@ -256,18 +264,38 @@ export class CampaignPredialService {
           keyVersion: row.valueKeyVersion,
         }, campaignServerHeaderAad(campaign.orgId, campaign.id));
       } catch {
-        // A header that cannot be decrypted is dropped, not fatal. Refusing the whole request
-        // would turn a key-rotation problem into a campaign that fails every contact closed.
+        // Omitting an authored header can change authentication or routing. Pre-dial must fail
+        // closed instead of sending a different request from the one the operator configured.
         this.logger.warn({
           event: "campaign_server_header_undecryptable",
           component: "campaign_predial",
           campaignId: campaign.id,
         });
-        continue;
+        throw new ServerAuthError("custom_header_unavailable");
       }
-      if (!isSafeHttpFieldName(row.name) || !isSafeHttpFieldValue(value)) continue;
+      if (!isSafeHttpFieldName(row.name) || !isSafeHttpFieldValue(value)) {
+        throw new ServerAuthError("custom_header_unavailable");
+      }
       headers[row.name] = value;
     }
-    return headers;
+    const prepared = await this.serverAuth.prepare({
+      orgId: campaign.orgId,
+      credentialId: campaign.serverCredentialId,
+      body,
+      encryptedPaths,
+      existingHeaders: headers,
+    });
+    const secret = await organizationSigningSecret(this.database, this.encryption, campaign.orgId);
+    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const signature = createHmac("sha256", secret).update(`${timestamp}.${prepared.body}`).digest("hex");
+    return {
+      body: prepared.body,
+      headers: {
+        ...headers,
+        ...prepared.headers,
+        "x-acalys-timestamp": timestamp,
+        "x-acalys-signature": `t=${timestamp},v1=${signature}`,
+      },
+    };
   }
 }

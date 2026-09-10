@@ -1,14 +1,13 @@
 import { z } from "zod";
+import { validateEncryptedJsonPaths } from "../../common/security/json-field-encryption.js";
 import {
   AUTH_HEADER_NAMES,
   DEFAULT_TIMEOUT_SECONDS,
   HttpHeaderSchema,
   MAX_HEADER_NAME_LENGTH,
   MAX_RUNTIME_SERVER_HEADERS,
-  PAYLOAD_ENCRYPTION_SUPPORTED,
   ServerTimeoutSchema,
   ServerUrlSchema,
-  StaticEgressSchema,
 } from "../assistants/runtime-server.schemas.js";
 
 /**
@@ -53,9 +52,9 @@ import {
  *    silently overriding it. Two competing auth sources where the raw one bypasses
  *    rotation, revocation and audit is not a feature.
  *
- * 3. `staticIpAddressesEnabled` and `encryptedPaths` are modelled and refused, because
- *    Acalys operates no fixed egress range and has no payload encryption plan. Storing
- *    them would return a configuration that implies a guarantee we are not providing.
+ * 3. Encrypted paths use the Acalys native, versioned AEAD envelope. The public Vapi surface
+ *    describes which paths are encrypted but does not publish a byte-compatible cryptographic
+ *    envelope, so Acalys does not pretend its ciphertext is provider-compatible.
  */
 
 export const MAX_CAMPAIGN_SERVER_HEADERS = MAX_RUNTIME_SERVER_HEADERS;
@@ -63,32 +62,33 @@ export const MAX_CAMPAIGN_SERVER_HEADERS = MAX_RUNTIME_SERVER_HEADERS;
 /**
  * The retry schedule for campaign serverMessage delivery.
  *
- * Named `backoffPlan` on the wire for compatibility. Carries `maxDelaySeconds`, which the
- * reference shape does not: an exponential schedule with no ceiling grows without bound, and
- * a campaign can emit twenty thousand messages.
+ * Named `backoffPlan` on the wire for compatibility. The public defaults are intentionally
+ * conservative: merely adding a Server does not cause retries, and selecting a plan without
+ * a type means fixed delay. Acalys keeps its safety ceiling internally instead of adding a
+ * field to somebody else's public contract.
  */
 const BackoffPlanObject = z.object({
-  type: z.enum(["fixed", "exponential"]).default("exponential"),
-  maxRetries: z.number().int().min(0).max(10).default(5),
+  type: z.enum(["fixed", "exponential"]).default("fixed"),
+  maxRetries: z.number().int().min(0).max(10).default(0),
   baseDelaySeconds: z.number().int().min(1).max(60).default(1),
-  maxDelaySeconds: z.number().int().min(1).max(600).default(300),
+  excludedStatusCodes: z.array(z.number().int().min(100).max(599)).max(100).default([]),
 }).strict();
 
 const BackoffPlanSchema = BackoffPlanObject.superRefine((plan, ctx) => {
-  if (plan.maxDelaySeconds < plan.baseDelaySeconds) {
-    ctx.addIssue({
-      code: "custom",
-      path: ["maxDelaySeconds"],
-      message: "maxDelaySeconds must be greater than or equal to baseDelaySeconds.",
-    });
+  const seen = new Set<number>();
+  for (const [index, status] of plan.excludedStatusCodes.entries()) {
+    if (seen.has(status)) {
+      ctx.addIssue({ code: "custom", path: ["excludedStatusCodes", index], message: "Duplicate status code." });
+    }
+    seen.add(status);
   }
 });
 
-const NetworkPolicySchema = z.object({ staticEgressEnabled: StaticEgressSchema }).strict();
+const NetworkPolicySchema = z.object({ staticEgressEnabled: z.boolean() }).strict();
 
 const EncryptedPathsSchema = z.array(z.string().trim().min(1).max(256)).max(50)
-  .refine((paths) => paths.length === 0 || PAYLOAD_ENCRYPTION_SUPPORTED, {
-    message: "Request-body encryption is not available yet. Acalys has no payload encryption plan, so these paths would be stored without being applied.",
+  .refine(validateEncryptedJsonPaths, {
+    message: "Encrypted paths must be unique, non-overlapping dotted paths without prototype segments.",
   });
 
 const CampaignServerObject = z.object({
@@ -141,6 +141,16 @@ export const CampaignServerSchema = CampaignServerObject.superRefine((config, ct
     if (config.backoffPlan !== null) {
       ctx.addIssue({ code: "custom", path: ["backoffPlan"], message: "Set a Server URL before configuring a backoff plan." });
     }
+    if (config.encryptedPaths.length > 0) {
+      ctx.addIssue({ code: "custom", path: ["encryptedPaths"], message: "Set a Server URL before configuring encrypted paths." });
+    }
+  }
+  if (config.encryptedPaths.length > 0 && config.credentialId === null) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["encryptedPaths"],
+      message: "Encrypted paths require a server credential with request encryption enabled.",
+    });
   }
 });
 
@@ -199,7 +209,7 @@ export function readStoredCampaignServer(raw: unknown): CampaignServerStored {
   const timeout = typeof value.timeoutSeconds === "number" && Number.isInteger(value.timeoutSeconds)
     ? value.timeoutSeconds
     : DEFAULT_TIMEOUT_SECONDS;
-  const backoff = value.backoffPlan;
+  const backoff = BackoffPlanSchema.safeParse(value.backoffPlan);
   return {
     url: typeof value.url === "string" ? value.url : "",
     timeoutSeconds: timeout,
@@ -211,7 +221,7 @@ export function readStoredCampaignServer(raw: unknown): CampaignServerStored {
       ? value.encryptedPaths.filter((path): path is string => typeof path === "string")
       : [],
     networkPolicy: { staticEgressEnabled: value.networkPolicy?.staticEgressEnabled === true },
-    backoffPlan: backoff && typeof backoff === "object" ? backoff : null,
+    backoffPlan: backoff.success ? backoff.data : null,
   };
 }
 

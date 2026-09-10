@@ -9,8 +9,8 @@ export class HttpWebhookSender implements WebhookSender {
     let resolved;
     try {
       resolved = await resolvePublicHttpsAddresses(input.url);
-    } catch (error) {
-      return { outcome: "failed", retryable: false, reason: `unsafe destination: ${(error as Error).message}` };
+    } catch {
+      return { outcome: "failed", retryable: false, reason: "unsafe destination", reasonCode: "unsafe_destination" };
     }
     const url = new URL(input.url);
     const pinned = resolved.records[0]!;
@@ -18,6 +18,7 @@ export class HttpWebhookSender implements WebhookSender {
     return new Promise((resolve) => {
       const body = Buffer.from(input.body, "utf8");
       let settled = false;
+      let timedOut = false;
       let deadline: NodeJS.Timeout | undefined;
       const finish = (result: WebhookDeliveryResult) => {
         if (settled) return;
@@ -42,21 +43,28 @@ export class HttpWebhookSender implements WebhookSender {
         if (status >= 200 && status < 300) {
           finish({ outcome: "delivered", statusCode: status });
         } else if (status >= 300 && status < 400) {
-          finish({ outcome: "failed", retryable: false, reason: `redirect response ${status} is not followed` });
+          finish({ outcome: "failed", retryable: false, reason: "redirect response is not followed", statusCode: status, reasonCode: "redirect_refused" });
         } else if (status >= 500 || status === 429) {
-          finish({ outcome: "failed", retryable: true, reason: `endpoint responded ${status}` });
+          finish({ outcome: "failed", retryable: true, reason: "endpoint returned non-success status", statusCode: status, reasonCode: "http_status" });
         } else {
-          finish({ outcome: "failed", retryable: false, reason: `endpoint responded ${status}` });
+          finish({ outcome: "failed", retryable: false, reason: "endpoint returned non-success status", statusCode: status, reasonCode: "http_status" });
         }
       });
       // Node's request timeout is an inactivity timeout, not a hard wall-clock deadline. A peer
       // can otherwise keep a connection alive long enough to outlive the ownership lease.
-      deadline = setTimeout(() => req.destroy(new Error("webhook delivery deadline exceeded")), input.timeoutMs);
-      req.on("timeout", () => req.destroy(new Error("webhook delivery timed out")));
-      req.on("error", (error) => finish({
+      deadline = setTimeout(() => {
+        timedOut = true;
+        req.destroy(new Error("webhook delivery deadline exceeded"));
+      }, input.timeoutMs);
+      req.on("timeout", () => {
+        timedOut = true;
+        req.destroy(new Error("webhook delivery timed out"));
+      });
+      req.on("error", () => finish({
         outcome: "failed",
         retryable: true,
-        reason: `transport error (${error.name || "Error"})`,
+        reason: timedOut ? "delivery timed out" : "transport error",
+        reasonCode: timedOut ? "timeout" : "transport_error",
       }));
       req.write(body);
       req.end();

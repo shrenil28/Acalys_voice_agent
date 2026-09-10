@@ -14,7 +14,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { AlertTriangle, ChevronDown, ChevronLeft, Download, Info, Trash2, Upload, X } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronLeft, ChevronRight, Download, Info, Trash2, Upload, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Toggle } from "../assistants/panel-primitives";
 import { CreatableSelect } from "@/components/dashboard/CreatableSelect";
@@ -137,7 +137,12 @@ export function CampaignWizard() {
       <div className="hide-scrollbar grow overflow-y-auto px-4 py-8">
         <Stepper current={step} />
 
-        <div className="mx-auto mt-8 w-full max-w-[500px]">
+        <div
+          className={cn(
+            "mx-auto mt-8 w-full",
+            step === 1 ? "max-w-[1160px]" : "max-w-[500px]",
+          )}
+        >
           {step === 0 ? (
             <>
               <Labeled label="Campaign name" htmlFor="campaign-name">
@@ -341,6 +346,11 @@ export function buildCreateInput(draft: CampaignDraft): CreateCampaignInput {
     const overrides = hasVariables ? { variableValues: contact.variableValues } : undefined;
     return {
       number: contact.number,
+      // A local-format number remains intentionally local after CSV formatting is removed.
+      // The backend's public contract has an explicit switch for this case; omitting it would
+      // re-enable E.164 validation and reject a row the preview just told the operator was
+      // valid. Numbers beginning with `+` keep the safer default validation.
+      ...(contact.number.startsWith("+") ? {} : { numberE164CheckEnabled: false }),
       ...(contact.name ? { name: contact.name } : {}),
       ...(overrides ? (isSquad ? { squadOverrides: overrides } : { assistantOverrides: overrides }) : {}),
     };
@@ -582,9 +592,9 @@ function GatedToggle({
 /**
  * Step 2: the audience.
  *
- * CSV upload with a preview, or manual entry. The preview shows number and name; extra columns
- * are counted rather than rendered, because a table with forty variable columns is unreadable
- * and the operator only needs to know they survived.
+ * CSV upload with a complete, paginated audience table on the right, or manual entry. Pagination
+ * keeps a ten-thousand-contact campaign responsive while every imported row and dynamic column
+ * remains inspectable before launch.
  */
 function ContactsStep({
   draft,
@@ -597,6 +607,7 @@ function ContactsStep({
   const [errors, setErrors] = useState<ParsedCsvError[]>([]);
   const [fileName, setFileName] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [audiencePage, setAudiencePage] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const [manualNumber, setManualNumber] = useState("");
@@ -604,6 +615,7 @@ function ContactsStep({
 
   const ingest = useCallback(async (file: File) => {
     setFileName(file.name);
+    setAudiencePage(0);
     if (file.size > MAX_CAMPAIGN_CSV_BYTES) {
       setErrors([{ message: `That file is ${(file.size / 1024 / 1024).toFixed(1)} MB. The limit is 5 MB.` }]);
       onChange("contacts", []);
@@ -627,6 +639,12 @@ function ContactsStep({
     setManualName("");
   };
 
+  const removeContact = (contactId: string) => {
+    const contacts = draft.contacts.filter((contact) => contact.id !== contactId);
+    onChange("contacts", contacts);
+    setAudiencePage((page) => Math.min(page, Math.max(0, Math.ceil(contacts.length / 100) - 1)));
+  };
+
   const downloadTemplate = () => {
     const blob = new Blob([CSV_TEMPLATE], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -638,7 +656,8 @@ function ContactsStep({
   };
 
   return (
-    <>
+    <div className={cn("grid gap-6", draft.contacts.length > 0 && "lg:grid-cols-[minmax(320px,420px)_minmax(0,1fr)]")}>
+      <div className="min-w-0">
       <div className="flex gap-0">
         {(["csv", "manual"] as const).map((option) => (
           <button
@@ -781,62 +800,147 @@ function ContactsStep({
         </div>
       )}
 
-      {draft.contacts.length > 0 ? (
-        <>
-          <div className="mt-5 flex items-center justify-between">
-            <span className="text-sm font-medium text-white">
-              {draft.contacts.length.toLocaleString()} contact
-              {draft.contacts.length === 1 ? "" : "s"}
-            </span>
-            <button
-              type="button"
-              onClick={() => { onChange("contacts", []); onChange("variableHeaders", []); setErrors([]); setFileName(null); }}
-              className="cursor-pointer text-xs text-white/45 transition-colors hover:text-rose-300"
-            >
-              Clear all
-            </button>
-          </div>
-          <ul className="mt-2 space-y-2">
-            {/* The preview is capped: rendering ten thousand rows would lock the tab. */}
-            {draft.contacts.slice(0, 50).map((contact) => (
-              <li
-                key={contact.id}
-                className="flex items-center gap-3 rounded-md border border-zinc-800 bg-neutral-900 px-3 py-2"
-              >
-                <span className="min-w-0 flex-1 truncate font-mono text-sm text-white/85">
-                  {contact.number}
-                </span>
-                {contact.name ? (
-                  <span className="min-w-0 max-w-[40%] truncate text-sm text-white/50">{contact.name}</span>
-                ) : null}
-                {Object.keys(contact.variableValues).length > 0 ? (
-                  <span className="shrink-0 rounded-full bg-white/[0.07] px-2 py-0.5 text-xs text-white/50">
-                    {Object.keys(contact.variableValues).length} var
-                  </span>
-                ) : null}
-                <button
-                  type="button"
-                  aria-label={`Remove ${contact.number}`}
-                  onClick={() => onChange("contacts", draft.contacts.filter((c) => c.id !== contact.id))}
-                  className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-white/40 transition-colors hover:bg-rose-500/10 hover:text-rose-300"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </li>
-            ))}
-          </ul>
-          {draft.contacts.length > 50 ? (
-            <p className="mt-3 text-center text-xs text-white/40">
-              Showing the first 50 of {draft.contacts.length.toLocaleString()}.
-            </p>
-          ) : null}
-        </>
-      ) : (
+        {draft.contacts.length === 0 ? (
         <p className="mt-5 rounded-lg border border-dashed border-zinc-800 py-8 text-center text-sm text-white/40">
           No contacts added yet
         </p>
-      )}
-    </>
+        ) : null}
+      </div>
+
+      {draft.contacts.length > 0 ? (
+        <AudienceTable
+          contacts={draft.contacts}
+          variableHeaders={draft.variableHeaders}
+          page={audiencePage}
+          onPageChange={setAudiencePage}
+          onRemove={removeContact}
+          onClear={() => {
+            onChange("contacts", []);
+            onChange("variableHeaders", []);
+            setErrors([]);
+            setFileName(null);
+            setAudiencePage(0);
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+const AUDIENCE_PAGE_SIZE = 100;
+
+function AudienceTable({
+  contacts,
+  variableHeaders,
+  page,
+  onPageChange,
+  onRemove,
+  onClear,
+}: {
+  contacts: CampaignDraft["contacts"];
+  variableHeaders: string[];
+  page: number;
+  onPageChange: (page: number) => void;
+  onRemove: (contactId: string) => void;
+  onClear: () => void;
+}) {
+  const pageCount = Math.ceil(contacts.length / AUDIENCE_PAGE_SIZE);
+  const safePage = Math.min(page, pageCount - 1);
+  const first = safePage * AUDIENCE_PAGE_SIZE;
+  const visible = contacts.slice(first, first + AUDIENCE_PAGE_SIZE);
+
+  return (
+    <aside
+      aria-label="Complete contact list"
+      className="min-w-0 overflow-hidden rounded-lg border border-zinc-800 bg-neutral-900"
+    >
+      <div className="flex items-center justify-between gap-4 border-b border-zinc-800 px-4 py-3">
+        <div className="min-w-0">
+          <h2 className="text-sm font-medium text-white">Audience</h2>
+          <p className="mt-0.5 text-xs text-white/45">
+            {contacts.length.toLocaleString()} contact{contacts.length === 1 ? "" : "s"} · complete imported list
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onClear}
+          className="shrink-0 cursor-pointer text-xs text-white/45 transition-colors hover:text-rose-300"
+        >
+          Clear all
+        </button>
+      </div>
+
+      <div className="max-h-[520px] overflow-auto">
+        <table className="w-full min-w-max border-collapse text-left text-xs">
+          <thead className="sticky top-0 z-10 bg-zinc-900 text-white/45">
+            <tr>
+              <th scope="col" className="border-b border-zinc-800 px-3 py-2.5 font-medium">#</th>
+              <th scope="col" className="border-b border-zinc-800 px-3 py-2.5 font-medium">Number</th>
+              <th scope="col" className="border-b border-zinc-800 px-3 py-2.5 font-medium">Name</th>
+              {variableHeaders.map((header) => (
+                <th key={header} scope="col" className="border-b border-zinc-800 px-3 py-2.5 font-mono font-medium">
+                  {header}
+                </th>
+              ))}
+              <th scope="col" className="border-b border-zinc-800 px-3 py-2.5 font-medium">
+                <span className="sr-only">Actions</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {visible.map((contact, index) => (
+              <tr key={contact.id} className="border-b border-zinc-800/70 last:border-0 hover:bg-white/[0.025]">
+                <td className="px-3 py-2.5 tabular-nums text-white/30">{first + index + 1}</td>
+                <td className="px-3 py-2.5 font-mono text-white/85">{contact.number}</td>
+                <td className="max-w-48 truncate px-3 py-2.5 text-white/55">{contact.name || "—"}</td>
+                {variableHeaders.map((header) => (
+                  <td key={header} className="max-w-48 truncate px-3 py-2.5 text-white/55">
+                    {contact.variableValues[header] || "—"}
+                  </td>
+                ))}
+                <td className="px-2 py-1.5">
+                  <button
+                    type="button"
+                    aria-label={`Remove ${contact.number}`}
+                    onClick={() => onRemove(contact.id)}
+                    className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-white/35 transition-colors hover:bg-rose-500/10 hover:text-rose-300"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <div className="flex items-center justify-between gap-3 border-t border-zinc-800 px-4 py-3 text-xs text-white/45">
+        <span className="tabular-nums">
+          {first + 1}–{Math.min(first + AUDIENCE_PAGE_SIZE, contacts.length)} of {contacts.length.toLocaleString()}
+        </span>
+        <div className="flex items-center gap-2">
+          <span className="tabular-nums">Page {safePage + 1} of {pageCount}</span>
+          <button
+            type="button"
+            aria-label="Previous audience page"
+            disabled={safePage === 0}
+            onClick={() => onPageChange(safePage - 1)}
+            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border border-zinc-800 text-white/60 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-30"
+          >
+            <ChevronLeft className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label="Next audience page"
+            disabled={safePage === pageCount - 1}
+            onClick={() => onPageChange(safePage + 1)}
+            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border border-zinc-800 text-white/60 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-30"
+          >
+            <ChevronRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+    </aside>
   );
 }
 

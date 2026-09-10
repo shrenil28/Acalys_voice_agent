@@ -97,9 +97,9 @@ export const ServerUrlSchema = z.union([
 
 export const ServerTimeoutSchema = z.number().int().min(MIN_TIMEOUT_SECONDS).max(MAX_TIMEOUT_SECONDS);
 
-/** Modelled, and refused while Acalys operates no fixed egress range. */
+/** Modelled, and refused while this runtime-server surface has no outbound consumer. */
 export const StaticEgressSchema = z.boolean().refine((enabled) => !enabled || STATIC_EGRESS_SUPPORTED, {
-  message: "Static egress addresses are not available yet. Acalys does not operate a fixed egress range, so enabling this would promise a guarantee it cannot keep.",
+  message: "Static egress cannot be enabled until this server surface has an outbound runtime consumer.",
 });
 
 /**

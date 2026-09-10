@@ -115,7 +115,7 @@ test("a campaign authored in the browser is durable, personalized, and cancellab
   await page.getByRole("option").first().click();
   await page.getByRole("button", { name: "Select assistant" }).click();
   await page.getByRole("option", { name: "Campaign assistant" }).click();
-  await page.getByRole("button", { name: "Next" }).click();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
 
   /* --- contacts, from a real CSV ----------------------------------- */
 
@@ -130,13 +130,18 @@ test("a campaign authored in the browser is durable, personalized, and cancellab
     name: "contacts.csv", mimeType: "text/csv", buffer: Buffer.from(csv, "utf8"),
   });
 
-  // The preview reports what will actually be created, including the variable column.
+  // Uploading opens the complete audience list on the right, including dynamic columns.
   await expect(page.getByText("3 valid")).toBeVisible();
-  await expect(page.getByText("renewal_date")).toBeVisible();
+  const audience = page.getByRole("complementary", { name: "Complete contact list" });
+  await expect(audience).toBeVisible();
+  await expect(audience.getByRole("columnheader", { name: "renewal_date" })).toBeVisible();
+  await expect(audience.getByText("Ada Lovelace")).toBeVisible();
+  await expect(audience.getByText("Grace Hopper")).toBeVisible();
+  await expect(audience.getByText("Alan Turing")).toBeVisible();
   // Spreadsheet formatting is normalized rather than refused.
-  await expect(page.getByText("4155550102")).toBeVisible();
+  await expect(audience.getByText("4155550102")).toBeVisible();
 
-  await page.getByRole("button", { name: "Next" }).click();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
 
   /* --- schedule and launch ----------------------------------------- */
 
@@ -180,7 +185,10 @@ test("a campaign authored in the browser is durable, personalized, and cancellab
 
   await page.reload();
   await expect(page.getByText("Renewal outreach")).toBeVisible({ timeout: 20_000 });
-  await expect(page.getByText(/3 contacts/)).toBeVisible();
+  // The list reports call outcomes, not audience size, so what proves this row was rehydrated
+  // from the server rather than the browser store is the live status arriving with it.
+  await expect(page.getByRole("row", { name: /Renewal outreach/ }).first().getByText("In progress"))
+    .toBeVisible();
 
   /* --- the detail view --------------------------------------------- */
 
@@ -248,7 +256,7 @@ test("the wizard refuses an audience it cannot read, and a schedule it cannot ho
   await page.getByRole("option").first().click();
   await page.getByRole("button", { name: "Select assistant" }).click();
   await page.getByRole("option", { name: "Validation assistant" }).click();
-  await page.getByRole("button", { name: "Next" }).click();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
 
   // A file with no `number` column is refused with the reason, not silently accepted.
   await page.getByLabel("Upload contacts CSV").setInputFiles({
@@ -257,7 +265,7 @@ test("the wizard refuses an audience it cannot read, and a schedule it cannot ho
   });
   await expect(page.getByText(/needs a "number" column/)).toBeVisible();
   // And with no valid rows there is nothing to advance to.
-  await expect(page.getByRole("button", { name: "Next" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Next", exact: true })).toBeDisabled();
 
   await page.getByLabel("Upload contacts CSV").setInputFiles({
     name: "mixed.csv", mimeType: "text/csv",
@@ -268,13 +276,13 @@ test("the wizard refuses an audience it cannot read, and a schedule it cannot ho
   await expect(page.getByText(/2 rows could not be read/)).toBeVisible();
   await expect(page.getByText(/Row 2 has no phone number/)).toBeVisible();
 
-  await page.getByRole("button", { name: "Next" }).click();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
 
   // A schedule in the past is refused before anything is sent.
   await page.getByRole("button", { name: "Start immediately" }).click();
   await page.getByRole("option", { name: "Schedule for later" }).click();
   const past = new Date(Date.now() - 86_400_000).toISOString().slice(0, 16);
-  await page.getByLabel("Start").fill(past);
+  await page.getByRole("textbox", { name: "Start", exact: true }).fill(past);
   await expect(page.getByText("The start time must be in the future.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Launch campaign" })).toBeDisabled();
 

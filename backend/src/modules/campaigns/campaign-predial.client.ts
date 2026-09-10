@@ -1,6 +1,9 @@
 import { request as httpsRequest } from "node:https";
 import { Injectable } from "@nestjs/common";
 import { resolvePublicHttpsAddresses } from "../../common/security/outbound-http.js";
+import { StaticEgressHttpsAgent } from "../../common/security/static-egress.js";
+import { parseStaticEgressConfiguration } from "../../common/security/static-egress.js";
+import { env } from "../../config/env.js";
 
 /**
  * The blocking pre-dial eligibility request.
@@ -46,6 +49,9 @@ export type PredialFailureCode =
   | "http_error"
   | "invalid_content_type"
   | "body_too_large"
+  | "credential_unavailable"
+  | "custom_header_unavailable"
+  | "payload_encryption_failed"
   | "malformed_body"
   | "missing_eligible"
   | "non_boolean_eligible";
@@ -55,6 +61,7 @@ export type PredialRequest = {
   body: string;
   headers: Record<string, string>;
   timeoutMs: number;
+  networkRoute?: "default" | "static-egress";
 };
 
 export interface PredialClient {

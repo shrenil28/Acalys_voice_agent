@@ -314,10 +314,10 @@ const campaignServer = {
     backoffPlan: {
       type: "object", additionalProperties: false,
       properties: {
-        type: { type: "string", enum: ["fixed", "exponential"], default: "exponential" },
-        maxRetries: { type: "integer", minimum: 0, maximum: 10, default: 5 },
+        type: { type: "string", enum: ["fixed", "exponential"], default: "fixed" },
+        maxRetries: { type: "integer", minimum: 0, maximum: 10, default: 0 },
         baseDelaySeconds: { type: "integer", minimum: 1, maximum: 60, default: 1 },
-        maxDelaySeconds: { type: "integer", minimum: 1, maximum: 600, default: 300, description: "An Acalys addition. An exponential schedule with no ceiling grows without bound, and a campaign can emit twenty thousand messages." },
+        excludedStatusCodes: { type: "array", maxItems: 100, uniqueItems: true, items: { type: "integer", minimum: 100, maximum: 599 }, description: "HTTP status codes that do not trigger a retry. Other non-2xx statuses consume the configured retry budget." },
       },
     },
   },
@@ -385,10 +385,11 @@ export const CAMPAIGN_SCHEMAS: Record<string, any> = {
   CampaignCallMetrics: {
     type: "object",
     additionalProperties: false,
-    required: ["dialed", "connected"],
+    required: ["dialed", "connected", "voicemail"],
     properties: {
       dialed: { type: "integer", minimum: 0, description: "Contacts a Call was actually placed for. Skipped and pre-dial-failed contacts are never counted: no Call existed, so there was nothing to answer." },
       connected: { type: "integer", minimum: 0, description: "Dialed Calls a HUMAN answered. Voicemail is a completed dialed call and does NOT count as connected. Divide by dialed for the pick-up rate." },
+      voicemail: { type: "integer", minimum: 0, description: "Dialed Calls a machine answered. Reported separately because `connected` excludes them: the call still happened and still cost money. `connected + voicemail` is answered-by-anything, and never exceeds `dialed`." },
     },
   },
   CreateCampaignRequest: {

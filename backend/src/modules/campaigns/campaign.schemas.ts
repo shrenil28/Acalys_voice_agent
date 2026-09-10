@@ -234,7 +234,7 @@ export const CampaignServerWireSchema = z.object({
     type: z.enum(["fixed", "exponential"]).optional(),
     maxRetries: z.number().int().min(0).max(10).optional(),
     baseDelaySeconds: z.number().int().min(1).max(60).optional(),
-    maxDelaySeconds: z.number().int().min(1).max(600).optional(),
+    excludedStatusCodes: z.array(z.number().int().min(100).max(599)).max(100).optional(),
   }).strict().optional(),
 }).strict();
 

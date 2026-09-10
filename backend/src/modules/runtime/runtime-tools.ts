@@ -1,4 +1,5 @@
-import { createCipheriv, createHash, createHmac, hkdfSync, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { encryptJsonPaths } from "../../common/security/json-field-encryption.js";
 import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import type { RuntimeToolCall, RuntimeToolDefinition } from "./runtime-adapters.js";
 import type { RuntimeHttpToolClient } from "./runtime-http-tool-client.js";
@@ -424,50 +425,14 @@ function encryptConfiguredPaths(
   tool: ResolvedRuntimeTool,
 ): Record<string, unknown> | typeof INVALID_VALUE {
   if (tool.encryptedPaths.length === 0) return input;
-  if (!tool.credential?.encryptionEnabled) return INVALID_VALUE;
-
-  const output = structuredClone(input);
-  const key = Buffer.from(hkdfSync(
-    "sha256",
-    Buffer.from(tool.credential.secret, "utf8"),
-    Buffer.from("acalys-runtime-tool-field", "utf8"),
-    Buffer.from("v1", "utf8"),
-    32,
-  ));
-  for (const configuredPath of tool.encryptedPaths) {
-    const path = normalizePath(configuredPath);
-    const current = readPath(output, path);
-    // Fail closed when the configured path is absent. Admission can prove only the declared
-    // top-level field for the deliberately shallow parameter schema; it cannot distinguish a
-    // nested typo such as `card.numbr` from the intended `card.number`. Silently skipping the
-    // typo would send the real field in plaintext while the Tool still claims encryption is
-    // enabled. Optional encrypted inputs therefore make the whole invocation fail when they
-    // are omitted, which is safer than an apparently successful unencrypted request.
-    if (current === MISSING) return INVALID_VALUE;
-    let plaintext: string;
-    try {
-      const serialized = JSON.stringify(current);
-      if (serialized === undefined) return INVALID_VALUE;
-      plaintext = serialized;
-    } catch {
-      return INVALID_VALUE;
-    }
-    const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", key, iv);
-    cipher.setAAD(Buffer.from(path.join("."), "utf8"));
-    const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
-    if (!writePath(output, path, {
-      $acalysEncrypted: {
-        version: 1,
-        algorithm: "A256GCM",
-        keyId: tool.credential.id,
-        iv: iv.toString("base64url"),
-        ciphertext: ciphertext.toString("base64url"),
-        tag: cipher.getAuthTag().toString("base64url"),
-      },
-    })) return INVALID_VALUE;
+  if (!tool.credential) return INVALID_VALUE;
+  try {
+    return encryptJsonPaths(input, tool.encryptedPaths, tool.credential);
+  } catch {
+    // Missing/oversized paths and disabled encryption all fail the invocation closed. The
+    // model sees a bounded Tool error; no selected field is silently sent as plaintext.
+    return INVALID_VALUE;
   }
-  return output;
 }
 
 async function applyAuthentication(
