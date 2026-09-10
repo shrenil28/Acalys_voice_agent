@@ -905,15 +905,34 @@ export class CampaignService {
     const [{ total = 0 } = { total: 0 }] = await this.database.db
       .select({ total: sql<number>`count(*)::int` }).from(campaigns).where(where);
 
-    // `duration` and `cost` are Call-level facts a campaign does not own. Sorting a campaign
-    // list by them would mean aggregating every campaign's calls to order a page, so both
-    // fall back to createdAt -- the sort is accepted for contract compatibility and is
-    // honest about what it can order by. Recorded as a parity gap in the ledger.
-    const column = campaigns.createdAt;
+    // `duration` and `cost` are Call-level facts, so ordering by them means rolling up each
+    // candidate campaign's Calls. Both are correlated aggregates rather than a join-and-group,
+    // because a campaign with no Calls must still sort (as zero) instead of dropping off the
+    // page -- an outer join would do that too, but it would also multiply the row set before
+    // LIMIT. `campaign_contacts_call_rollup_idx` (migration 0082) keeps the contacts side
+    // index-only and the Calls side a primary-key probe.
+    //
+    // Duration is summed in milliseconds and cost in micros, the units the Call already stores,
+    // so no rounding happens before the comparison. A campaign that has dialed nothing sums to
+    // zero rather than NULL, which is what puts it at the bottom of a DESC page rather than
+    // wherever the database happens to sort NULLs.
+    const rollup = (column: typeof calls.durationMs | typeof calls.costMicros) => sql`(
+      SELECT coalesce(sum(${column}), 0)
+      FROM ${campaignContacts}
+      INNER JOIN ${calls} ON ${calls.id} = ${campaignContacts.callId}
+      WHERE ${campaignContacts.campaignId} = ${campaigns.id}
+    )`;
+    const sortExpression = query.sortBy === "duration"
+      ? rollup(calls.durationMs)
+      : query.sortBy === "cost"
+        ? rollup(calls.costMicros)
+        : campaigns.createdAt;
     const direction = query.sortOrder === "ASC" ? asc : desc;
     const rows = await this.database.db.select().from(campaigns)
       .where(where)
-      .orderBy(direction(column), direction(campaigns.id))
+      // `id` is the tiebreak in every ordering, so a page boundary cannot repeat or skip a
+      // campaign when many of them share a duration, a cost, or a creation instant.
+      .orderBy(direction(sortExpression), direction(campaigns.id))
       .limit(query.limit)
       .offset((query.page - 1) * query.limit);
 

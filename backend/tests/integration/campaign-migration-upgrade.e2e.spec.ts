@@ -12,7 +12,7 @@ import postgres from "postgres";
  * situation, and it is the situation that actually happens.
  *
  * So this builds a database at migration 0077 -- the head before Campaigns -- seeds the row
- * shapes a live deployment would already hold, and then applies 0078 through 0081. The seeded
+ * shapes a live deployment would already hold, and then applies 0078 through 0082. The seeded
  * data is re-checked afterwards, because "the migration succeeded" and "the existing data
  * survived intact" are different claims.
  *
@@ -104,12 +104,12 @@ describe.sequential("campaign migrations upgrade an existing deployment", () => 
     expect(calls!.count).toBe(1);
   });
 
-  it("applies 0078 through 0081 against that populated database", async () => {
+  it("applies 0078 through 0082 against that populated database", async () => {
     const campaignMigrations = (await migrationNames()).filter((name) => {
       const number = Number(name.slice(0, 4));
-      return number >= 78 && number <= 81;
+      return number >= 78 && number <= 82;
     });
-    expect(campaignMigrations.length).toBe(4);
+    expect(campaignMigrations.length).toBe(5);
 
     for (const name of campaignMigrations) {
       await sql.unsafe(await readFile(path.join(MIGRATIONS, name), "utf8"));
@@ -129,6 +129,21 @@ describe.sequential("campaign migrations upgrade an existing deployment", () => 
       "campaign_state_transitions",
       "campaigns",
     ]);
+  });
+
+  it("swaps the dialed index for the rollup index the duration/cost sort needs", async () => {
+    // 0082 drops an index 0081 created and puts a covering one in its place. Applying it to a
+    // populated database is the only place the DROP can meet rows, and a rollup index that
+    // silently failed to appear would turn the sort into a sequential scan rather than an error.
+    const indexes = await sql<{ relname: string }[]>`
+      SELECT i.relname FROM pg_index x
+      JOIN pg_class c ON c.oid = x.indrelid
+      JOIN pg_class i ON i.oid = x.indexrelid
+      WHERE c.relname = 'campaign_contacts' AND i.relname LIKE '%dialed%' OR i.relname LIKE '%rollup%'
+    `;
+    const names = indexes.map((row) => row.relname);
+    expect(names).toContain("campaign_contacts_call_rollup_idx");
+    expect(names).not.toContain("campaign_contacts_dialed_idx");
   });
 
   it("adds the phone-number tenancy key existing rows had to satisfy", async () => {
@@ -195,7 +210,7 @@ describe.sequential("campaign migrations upgrade an existing deployment", () => 
     // No duplicates and no gaps: a collision with another branch shows up here rather than as a
     // mysterious ordering bug in somebody's deployment.
     expect(new Set(numbers).size).toBe(numbers.length);
-    expect(numbers[numbers.length - 1]).toBe(81);
+    expect(numbers[numbers.length - 1]).toBe(82);
     for (let index = 1; index < numbers.length; index += 1) {
       expect(numbers[index]! - numbers[index - 1]!).toBe(1);
     }

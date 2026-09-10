@@ -3,18 +3,21 @@
 /**
  * One campaign: what it is, how far through it is, and what happened to each contact.
  *
- * The contact table links to the EXISTING Call detail view rather than rebuilding transcript,
- * recording or analysis panels here. A campaign's Call is an ordinary Call, so the place that
- * already knows how to show one is the right place to show it.
+ * The contact table opens the EXISTING Call detail panel rather than rebuilding transcript,
+ * recording or analysis views here. A campaign's Call is an ordinary Call, so the component
+ * that already knows how to show one -- with its transcript, logs, analysis, structured
+ * outputs, messages, cost and latency tabs -- is the one that shows it, in place, without
+ * leaving the campaign.
  */
 
-import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AlertTriangle, Archive, ChevronLeft, Copy, PhoneOutgoing, XCircle } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { FilterSelect } from "@/components/dashboard/FilterSelect";
 import { formatLogTime } from "../logs/log-cells";
+import { CallDetailPanel } from "../logs/CallDetailPanel";
+import { getDashboardCall, type DashboardCall } from "@/lib/api/calls";
 import { StatusPill } from "./CampaignsView";
 import { useCampaign, useCampaigns } from "@/features/campaigns/use-campaigns";
 import { messageOf } from "@/lib/api/client";
@@ -43,6 +46,55 @@ export function CampaignDetailView({ campaignId }: { campaignId: string }) {
   const [contactsError, setContactsError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [openCallId, setOpenCallId] = useState<string | null>(null);
+  const [callDetail, setCallDetail] = useState<DashboardCall | null>(null);
+  const [callError, setCallError] = useState<string | null>(null);
+
+  /** The dialed contacts, in table order: what Prev/Next in the Call panel step through. */
+  const dialed = useMemo(() => contacts.filter((contact) => contact.callId), [contacts]);
+  const openIndex = useMemo(
+    () => dialed.findIndex((contact) => contact.callId === openCallId),
+    [dialed, openCallId],
+  );
+
+  /**
+   * Load the open Call, re-polling while it is still live.
+   *
+   * Same contract the Logs panel uses: a Call that has not ended yet is still accumulating
+   * transcript and cost, so the panel would otherwise show a frozen half of a conversation.
+   */
+  useEffect(() => {
+    if (!openCallId) {
+      setCallDetail(null);
+      setCallError(null);
+      return;
+    }
+    let disposed = false;
+    let timer: number | undefined;
+    let controller: AbortController | undefined;
+
+    const poll = async () => {
+      controller?.abort();
+      controller = new AbortController();
+      try {
+        const next = await getDashboardCall(openCallId, controller.signal);
+        if (disposed) return;
+        setCallDetail(next);
+        setCallError(null);
+        if (next.status !== "ended") timer = window.setTimeout(poll, 3000);
+      } catch (cause) {
+        if (disposed || controller.signal.aborted) return;
+        setCallError(messageOf(cause));
+      }
+    };
+    void poll();
+
+    return () => {
+      disposed = true;
+      controller?.abort();
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [openCallId]);
 
   const loadContacts = useCallback(async () => {
     try {
@@ -255,20 +307,37 @@ export function CampaignDetailView({ campaignId }: { campaignId: string }) {
                     <tbody>
                       {contacts.map((contact) => (
                         <tr key={contact.id} className="border-b border-zinc-800/40 last:border-0">
-                          <td className="px-3 py-2 font-mono text-xs text-white/85">{contact.number}</td>
+                          <td className="px-3 py-2 font-mono text-xs text-white/85">
+                            {contact.callId ? (
+                              // The number is the handle an operator actually recognises, so it
+                              // is what opens the call. Contacts that were never dialed have
+                              // nothing to open and stay plain text.
+                              <button
+                                type="button"
+                                onClick={() => setOpenCallId(contact.callId!)}
+                                aria-label={`Open the call to ${contact.number}`}
+                                className="cursor-pointer text-teal-400 transition-colors hover:text-teal-300 hover:underline"
+                              >
+                                {contact.number}
+                              </button>
+                            ) : (
+                              contact.number
+                            )}
+                          </td>
                           <td className="px-3 py-2 text-white/60">{contact.name ?? "—"}</td>
                           <td className="px-3 py-2">
                             <ContactStatusPill status={contact.status} />
                           </td>
                           <td className="px-3 py-2">
                             {contact.callId ? (
-                              // Opens the EXISTING Call detail. A campaign never rebuilds it.
-                              <Link
-                                href={`/logs?call=${encodeURIComponent(contact.callId)}`}
-                                className="font-mono text-xs text-teal-400 transition-colors hover:text-teal-300 hover:underline"
+                              // Opens the EXISTING Call detail panel. A campaign never rebuilds it.
+                              <button
+                                type="button"
+                                onClick={() => setOpenCallId(contact.callId!)}
+                                className="cursor-pointer font-mono text-xs text-teal-400 transition-colors hover:text-teal-300 hover:underline"
                               >
                                 {contact.callId}
-                              </Link>
+                              </button>
                             ) : (
                               <span className="text-xs text-white/30">No call placed</span>
                             )}
@@ -311,6 +380,29 @@ export function CampaignDetailView({ campaignId }: { campaignId: string }) {
           </div>
         </div>
       )}
+
+      {callDetail ? (
+        <CallDetailPanel
+          key={callDetail.id}
+          call={callDetail}
+          onClose={() => setOpenCallId(null)}
+          onPrev={openIndex > 0 ? () => setOpenCallId(dialed[openIndex - 1]!.callId!) : undefined}
+          onNext={openIndex >= 0 && openIndex < dialed.length - 1
+            ? () => setOpenCallId(dialed[openIndex + 1]!.callId!)
+            : undefined}
+        />
+      ) : openCallId && callError ? (
+        <div className="fixed bottom-6 right-6 z-[100] max-w-sm rounded-md border border-rose-900/50 bg-[#202025] px-4 py-3 text-sm text-rose-200 shadow-2xl">
+          <p>{callError}</p>
+          <button
+            type="button"
+            onClick={() => setOpenCallId(null)}
+            className="mt-2 cursor-pointer text-xs text-white/60 hover:text-white"
+          >
+            Close
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

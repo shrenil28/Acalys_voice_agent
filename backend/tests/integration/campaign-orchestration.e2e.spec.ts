@@ -1105,3 +1105,117 @@ describe("multi-worker safety", () => {
     expect(held!.total).toBe(8);
   });
 });
+
+/**
+ * `sortBy=duration` and `sortBy=cost` order campaigns by facts that live on their Calls.
+ *
+ * Both were previously accepted and then quietly ordered by createdAt, so these campaigns are
+ * created in an order that matches neither rollup: a fallback to creation order is visibly
+ * wrong rather than accidentally right.
+ *
+ * The Calls are real ones, dispatched by the worker and ended through the Call domain's own
+ * transition. Only `cost_micros` and the start instant are adjusted afterwards, because a
+ * deterministic test cannot otherwise make one call cost more or last longer than another.
+ */
+describe("list sorting by call rollups", () => {
+  /** campaign name -> its id, so assertions read in names rather than ids. */
+  const created = new Map<string, string>();
+
+  /**
+   * Dispatch a campaign's contacts, end each Call, and give the campaign the stated totals.
+   *
+   * The duration is applied by moving `started_at` back from `ended_at`: `duration_ms` is a
+   * generated column (migration 0013), so it can only be expressed through the timestamps.
+   */
+  async function runCampaign(name: string, totalDurationMs: number, totalCostMicros: number) {
+    const campaign = await createCampaign(simple({ name, customers: customers(2) }));
+    created.set(name, campaign.id);
+    await tick();
+    const contacts = await contactsOf(campaign.id);
+    const dialed = contacts.filter((contact) => contact.callId !== null);
+    expect(dialed.length).toBeGreaterThan(0);
+
+    const perCallDurationMs = Math.round(totalDurationMs / dialed.length);
+    const perCallCostMicros = Math.round(totalCostMicros / dialed.length);
+    for (const contact of dialed) {
+      // As `endCall`, but leaving `started_at` unset: the Call domain allows it to be written
+      // exactly once, while the Call is active or ended, and never changed after. Ending first
+      // and then writing the answer instant relative to `ended_at` is the only order that both
+      // respects that rule and produces a chosen duration.
+      await database.db.transaction(async (tx) => {
+        await tx.update(callDispatchJobs).set({ state: "cancelled" })
+          .where(eq(callDispatchJobs.callId, contact.callId!));
+        await callService.transitionTx(tx, orgId, contact.callId!, "ended", {
+          actorType: "system",
+          reason: "test.call_terminal",
+          endedReason: "customer-ended-call",
+        });
+      });
+      const [ended] = await database.db.select().from(calls).where(eq(calls.id, contact.callId!));
+      await database.db.update(calls).set({
+        startedAt: new Date(ended!.endedAt!.getTime() - perCallDurationMs),
+        costMicros: perCallCostMicros,
+      }).where(eq(calls.id, contact.callId!));
+    }
+    return campaign.id;
+  }
+
+  async function names(sortBy: string, sortOrder: string): Promise<string[]> {
+    const listed = await inject({
+      method: "GET",
+      url: `/dashboard/v1/campaigns?limit=100&sortBy=${sortBy}&sortOrder=${sortOrder}`,
+      headers: { cookie },
+    });
+    expect(listed.statusCode).toBe(200);
+    return json(listed).results
+      .map((row: Json) => row.name)
+      .filter((name: string) => created.has(name));
+  }
+
+  beforeAll(async () => {
+    // cheap-long: a long conversation that cost almost nothing.
+    await runCampaign("cheap-long", 90_000, 2_000);
+    // dear-short: over in seconds, and expensive.
+    await runCampaign("dear-short", 2_000, 900_000);
+    // silent: created, never dialed, so both rollups are zero rather than NULL.
+    const quiet = await createCampaign(simple({ name: "silent", customers: customers(1) }));
+    created.set("silent", quiet.id);
+  }, 120_000);
+
+  it("orders by summed call duration in both directions", async () => {
+    expect(await names("duration", "DESC")).toEqual(["cheap-long", "dear-short", "silent"]);
+    expect(await names("duration", "ASC")).toEqual(["silent", "dear-short", "cheap-long"]);
+  });
+
+  it("orders by summed call cost, which is a different order from duration", async () => {
+    expect(await names("cost", "DESC")).toEqual(["dear-short", "cheap-long", "silent"]);
+    expect(await names("cost", "ASC")).toEqual(["silent", "cheap-long", "dear-short"]);
+  });
+
+  it("keeps a campaign that dialed nothing in the list rather than dropping it", async () => {
+    for (const sortBy of ["duration", "cost"]) {
+      expect(await names(sortBy, "DESC")).toContain("silent");
+      expect(await names(sortBy, "ASC")).toContain("silent");
+    }
+  });
+
+  it("paginates a rollup sort without repeating or skipping a campaign", async () => {
+    const listed = await inject({
+      method: "GET",
+      url: "/dashboard/v1/campaigns?limit=100&sortBy=cost&sortOrder=DESC",
+      headers: { cookie },
+    });
+    const everything = json(listed).results.map((row: Json) => row.name);
+
+    const paged: string[] = [];
+    for (let page = 1; page <= everything.length; page += 1) {
+      const one = await inject({
+        method: "GET",
+        url: `/dashboard/v1/campaigns?limit=1&page=${page}&sortBy=cost&sortOrder=DESC`,
+        headers: { cookie },
+      });
+      paged.push(...json(one).results.map((row: Json) => row.name));
+    }
+    expect(paged).toEqual(everything);
+  });
+});

@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { parseContactsCsv, normalizeNumber } from "@/features/campaigns/campaign-csv";
 import { buildCreateInput, scheduleProblem } from "@/features/campaigns/CampaignWizard";
 import { CampaignsView } from "@/features/campaigns/CampaignsView";
+import { CampaignDetailView } from "@/features/campaigns/CampaignDetailView";
+import type { DashboardCall } from "@/lib/api/calls";
 import {
   audienceSize,
   pickupRate,
@@ -12,6 +14,7 @@ import {
 import { emptyCampaignDraft, zonedLocalToIso, type CampaignDraft } from "@/types/acalys-campaign";
 
 const mocks = vi.hoisted(() => ({
+  getDashboardCall: vi.fn(),
   listCampaigns: vi.fn(),
   getCampaign: vi.fn(),
   createCampaign: vi.fn(),
@@ -20,6 +23,17 @@ const mocks = vi.hoisted(() => ({
   duplicateCampaign: vi.fn(),
   listCampaignContacts: vi.fn(),
 }));
+
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ replace: vi.fn(), push: vi.fn(), refresh: vi.fn() }),
+  usePathname: () => "/campaigns/camp_1",
+  useSearchParams: () => new URLSearchParams(),
+}));
+
+vi.mock("@/lib/api/calls", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/api/calls")>();
+  return { ...actual, getDashboardCall: mocks.getDashboardCall };
+});
 
 vi.mock("@/lib/api/campaigns", async (importOriginal) => {
   // The pure helpers are the real ones; only the network functions are doubled. A test that
@@ -347,5 +361,86 @@ describe("schedule validation", () => {
 
   it("accepts a well-formed window", () => {
     expect(scheduleProblem(scheduled({ startAt: local(3_600_000), endAt: local(7_200_000) }))).toBeNull();
+  });
+});
+
+
+/**
+ * A campaign's Call is an ordinary Call, so the campaign shows it with the ordinary Call panel.
+ *
+ * What these protect is the seam, not the panel: that a dialed contact opens the real
+ * `CallDetailPanel` in place, that an undialed one has nothing to open, and that the campaign
+ * never grew a second transcript or analysis view of its own.
+ */
+describe("a dialed contact opens the ordinary Call detail", () => {
+  const contact = (overrides: Record<string, unknown> = {}) => ({
+    id: "cont_1",
+    campaignId: "camp_1",
+    position: 0,
+    number: "+14155550100",
+    name: "Ada Lovelace",
+    status: "contact.completed",
+    callId: "call_1",
+    dispatchedAt: new Date(0).toISOString(),
+    ...overrides,
+  });
+
+  beforeEach(() => {
+    mocks.getCampaign.mockResolvedValue(campaign());
+    mocks.listCampaignContacts.mockResolvedValue({
+      results: [contact(), contact({ id: "cont_2", number: "+14155550101", name: "Grace Hopper", callId: "call_2" })],
+      metadata: { itemsPerPage: 50, totalItems: 2, currentPage: 1, totalPages: 1 },
+    });
+    mocks.getDashboardCall.mockResolvedValue({
+      id: "call_1",
+      orgId: "org_1",
+      type: "outboundPhoneCall",
+      status: "ended",
+      assistantId: "asst_1",
+      assistantOverrides: {},
+      customer: { number: "+14155550100", numberE164CheckEnabled: true, name: "Ada Lovelace" },
+      cost: 0,
+      duration: 42,
+      endedReason: "customer-ended-call",
+      startedAt: new Date(0).toISOString(),
+      endedAt: new Date(42_000).toISOString(),
+      createdAt: new Date(0).toISOString(),
+      updatedAt: new Date(0).toISOString(),
+      assistantName: "Campaign assistant",
+      assistantDeleted: false,
+      squadName: null,
+      squadDeleted: false,
+      phoneNumber: "+14155551000",
+      phoneNumberName: "Outbound",
+      phoneNumberDeleted: false,
+    } satisfies DashboardCall);
+  });
+
+  it("opens the Call panel in place when the contact's number is clicked", async () => {
+    render(<CampaignDetailView campaignId="camp_1" />);
+    const number = await screen.findByRole("button", { name: "Open the call to +14155550100" });
+
+    fireEvent.click(number);
+
+    // The real Call panel was asked for the real Call, and rendered without leaving the campaign.
+    await waitFor(() => expect(mocks.getDashboardCall).toHaveBeenCalledWith("call_1", expect.anything()));
+    // Its own tabs, not a campaign-local imitation of them.
+    await waitFor(() => expect(screen.getByText("Transcripts")).toBeTruthy());
+    for (const tab of ["Logs", "Analysis", "Structured Outputs", "Messages", "Call Cost"]) {
+      expect(screen.getByText(tab), tab).toBeTruthy();
+    }
+  });
+
+  it("gives a contact that was never dialed nothing to open", async () => {
+    mocks.listCampaignContacts.mockResolvedValue({
+      results: [contact({ status: "contact.pending", callId: null, dispatchedAt: null })],
+      metadata: { itemsPerPage: 50, totalItems: 1, currentPage: 1, totalPages: 1 },
+    });
+
+    render(<CampaignDetailView campaignId="camp_1" />);
+    await waitFor(() => expect(screen.getByText("No call placed")).toBeTruthy());
+
+    expect(screen.queryByRole("button", { name: /Open the call to/ })).toBeNull();
+    expect(mocks.getDashboardCall).not.toHaveBeenCalled();
   });
 });
