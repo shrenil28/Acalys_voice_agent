@@ -1,20 +1,24 @@
 "use client";
 
-import { useServerCredentials } from "@/features/settings/use-credentials";
-
 /**
- * The New Campaign wizard. Presentation remains independent from the campaign
- * persistence/runtime layer so backend integration does not reshape the UI.
+ * The New Campaign wizard.
+ *
+ * Visually unchanged: the same stepper, the same card and input treatments, the same webhook
+ * panel, the same footer. What changed is that every picker now reads real organization state
+ * and Launch creates a durable Campaign through the API instead of writing to localStorage.
+ *
+ * The Contacts step is the substantial addition. Pasting numbers was never audience authoring
+ * -- it could not carry a name, could not carry the dynamic columns a personalized call needs,
+ * and gave no way to see what was about to be launched.
  */
 
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { ChevronDown, ChevronLeft, Info, Trash2, Upload } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronLeft, Download, Info, Trash2, Upload, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Toggle } from "../assistants/panel-primitives";
 import { CreatableSelect } from "@/components/dashboard/CreatableSelect";
 import { FilterSelect } from "@/components/dashboard/FilterSelect";
-import { METRICS_ASSISTANTS } from "../metrics/metrics-data";
 import {
   AuthorizationBlock,
   HeadersBlock,
@@ -26,10 +30,26 @@ import {
 import { usePhoneNumbers } from "@/features/phone-numbers/use-phone-numbers";
 import { useSquads } from "@/features/squads/use-squads";
 import { useSettings } from "@/features/settings/use-settings";
+import { useServerCredentials } from "@/features/settings/use-credentials";
 import { useCampaigns } from "@/features/campaigns/use-campaigns";
+import { listAssistants } from "@/lib/api/assistants";
+import { messageOf } from "@/lib/api/client";
+import type { CreateCampaignCustomer, CreateCampaignInput } from "@/lib/api/campaigns";
 import {
+  CSV_TEMPLATE,
+  MAX_CAMPAIGN_CONTACTS,
+  MAX_CAMPAIGN_CSV_BYTES,
+  normalizeNumber,
+  parseContactsCsv,
+  type ParsedCsvError,
+} from "@/features/campaigns/campaign-csv";
+import {
+  MAX_SCHEDULE_DAYS_AHEAD,
+  contactsFromCsv,
   detailsComplete,
   emptyCampaignDraft,
+  timezoneOptions,
+  zonedLocalToIso,
   type CampaignDraft,
   type CampaignWebhook,
 } from "@/types/acalys-campaign";
@@ -45,11 +65,24 @@ export function CampaignWizard() {
   const serverCredentials = useServerCredentials();
   // Real credentials from the encrypted server-side store; the browser settings store
   // deliberately no longer holds any.
-  const { createCampaign } = useCampaigns();
+  const { createCampaign } = useCampaigns({ pollMs: 0 });
 
   const orgLimit = settings.org.concurrencyLimit;
   const [step, setStep] = useState(0);
   const [draft, setDraft] = useState<CampaignDraft>(() => emptyCampaignDraft(orgLimit));
+  const [launching, setLaunching] = useState(false);
+  const [launchError, setLaunchError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
+
+  /**
+   * Generated once per wizard, not per click.
+   *
+   * This is what makes Launch safe to press twice. A key minted per request would be different
+   * on the retry and would create a second campaign -- which is ten thousand more phone calls.
+   */
+  const [idempotencyKey] = useState(() => `campnew_${crypto.randomUUID()}`);
+
+  const assistants = useRealAssistants();
 
   const set = <K extends keyof CampaignDraft>(key: K, value: CampaignDraft[K]) =>
     setDraft((prev) => ({ ...prev, [key]: value }));
@@ -62,18 +95,30 @@ export function CampaignWizard() {
     [numbers],
   );
   const assistantOptions = useMemo(
-    () => METRICS_ASSISTANTS.map((a) => ({ id: a.id, label: a.name })),
-    [],
+    () => assistants.map((a) => ({ id: a.id, label: a.name })),
+    [assistants],
   );
   const squadOptions = useMemo(() => squads.map((s) => ({ id: s.id, label: s.name })), [squads]);
 
+  const scheduleIssue = useMemo(() => scheduleProblem(draft), [draft]);
   const canAdvance =
-    step === 0 ? detailsComplete(draft) : step === 1 ? draft.contacts.length > 0 : true;
+    step === 0 ? detailsComplete(draft)
+      : step === 1 ? draft.contacts.length > 0
+        : scheduleIssue === null;
 
-  const finish = () => {
-    createCampaign(draft);
-    router.push("/campaigns");
-  };
+  const launch = useCallback(async () => {
+    setLaunching(true);
+    setLaunchError(null);
+    try {
+      await createCampaign(buildCreateInput(draft), idempotencyKey);
+      router.push("/campaigns");
+    } catch (error) {
+      setLaunchError(messageOf(error));
+      setConfirming(false);
+    } finally {
+      setLaunching(false);
+    }
+  }, [createCampaign, draft, idempotencyKey, router]);
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-neutral-900 font-sans text-white">
@@ -207,7 +252,7 @@ export function CampaignWizard() {
                 />
                 <p className="mt-2 text-xs leading-5 text-white/45">
                   Maximum number of calls placed at the same time for this campaign. The upper bound
-                  is your organization&apos;s concurrency limit.
+                  is your organization&apos;s concurrency limit, and the server checks it again.
                 </p>
               </div>
 
@@ -220,7 +265,16 @@ export function CampaignWizard() {
           ) : null}
 
           {step === 1 ? <ContactsStep draft={draft} onChange={set} /> : null}
-          {step === 2 ? <ScheduleStep draft={draft} onChange={set} /> : null}
+          {step === 2 ? (
+            <ScheduleStep draft={draft} onChange={set} issue={scheduleIssue} />
+          ) : null}
+
+          {launchError ? (
+            <p className="mt-5 flex items-start gap-2 rounded-md bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              {launchError}
+            </p>
+          ) : null}
         </div>
       </div>
 
@@ -234,15 +288,127 @@ export function CampaignWizard() {
         </button>
         <button
           type="button"
-          disabled={!canAdvance}
-          onClick={() => (step === STEPS.length - 1 ? finish() : setStep((s) => s + 1))}
+          disabled={!canAdvance || launching}
+          onClick={() => (step === STEPS.length - 1 ? setConfirming(true) : setStep((s) => s + 1))}
           className="h-9 cursor-pointer rounded-md bg-teal-600 px-5 text-sm font-medium text-white transition-colors hover:bg-teal-500 disabled:cursor-not-allowed disabled:opacity-40"
         >
-          {step === STEPS.length - 1 ? "Create campaign" : "Next"}
+          {step === STEPS.length - 1 ? (launching ? "Launching…" : "Launch campaign") : "Next"}
         </button>
       </div>
+
+      {confirming ? (
+        <LaunchConfirmation
+          draft={draft}
+          launching={launching}
+          onCancel={() => setConfirming(false)}
+          onConfirm={launch}
+        />
+      ) : null}
     </div>
   );
+}
+
+/**
+ * The organization's real Assistants, for the caller picker.
+ *
+ * A small dedicated read rather than the Assistants editor store: the wizard needs a list of
+ * ids and names, and pulling in the editor's folders, drafts and dirty tracking to get one
+ * would couple this screen to state it never touches.
+ */
+function useRealAssistants() {
+  const [assistants, setAssistants] = useState<{ id: string; name: string }[]>([]);
+  useEffect(() => {
+    const controller = new AbortController();
+    listAssistants(controller.signal)
+      .then((rows) => setAssistants(rows.map((row) => ({ id: row.id, name: row.name }))))
+      .catch(() => { /* The picker simply shows nothing; the page is still usable. */ });
+    return () => controller.abort();
+  }, []);
+  return assistants;
+}
+
+/**
+ * Turn the wizard's working state into the create request.
+ *
+ * The CSV's extra columns become each contact's own `assistantOverrides.variableValues` (or
+ * `squadOverrides` for a squad campaign), which is exactly where the platform's existing
+ * variable system reads them from. There is no campaign-specific templating anywhere.
+ */
+export function buildCreateInput(draft: CampaignDraft): CreateCampaignInput {
+  const isSquad = draft.caller === "squad";
+  const customers: CreateCampaignCustomer[] = draft.contacts.map((contact) => {
+    const hasVariables = Object.keys(contact.variableValues).length > 0;
+    const overrides = hasVariables ? { variableValues: contact.variableValues } : undefined;
+    return {
+      number: contact.number,
+      ...(contact.name ? { name: contact.name } : {}),
+      ...(overrides ? (isSquad ? { squadOverrides: overrides } : { assistantOverrides: overrides }) : {}),
+    };
+  });
+
+  const scheduled = draft.scheduleMode === "later";
+  const earliestAt = scheduled ? zonedLocalToIso(draft.startAt, draft.timezone) : null;
+  const latestAt = scheduled ? zonedLocalToIso(draft.endAt, draft.timezone) : null;
+
+  const webhook = draft.webhook;
+  const hasServer = webhook.serverUrl.trim() !== "";
+  // The shared header editor calls the field `key`; the API calls it a header name. Mapped
+  // here rather than renaming the editor, which several other settings screens also use.
+  const headers = Object.fromEntries(
+    webhook.headers.filter((header) => header.key.trim() !== "").map((header) => [header.key, header.value]),
+  );
+
+  return {
+    name: draft.name.trim(),
+    ...(isSquad ? { squadId: draft.callerId } : { assistantId: draft.callerId }),
+    phoneNumberId: draft.phoneNumberId,
+    customers,
+    maxConcurrency: draft.maxConcurrency,
+    ...(earliestAt ? { schedulePlan: { earliestAt, ...(latestAt ? { latestAt } : {}) } } : {}),
+    ...(hasServer
+      ? {
+          server: {
+            url: webhook.serverUrl.trim(),
+            timeoutSeconds: webhook.timeout,
+            ...(webhook.credentialId !== "none" ? { credentialId: webhook.credentialId } : {}),
+            staticIpAddressesEnabled: webhook.staticIps,
+            ...(Object.keys(headers).length ? { headers } : {}),
+          },
+          // Presence is the opt-in, so the plan is sent only when the toggle is on.
+          ...(webhook.preDialWebhook ? { predialPlan: { enabled: true } } : {}),
+          ...(webhook.serverMessages
+            ? {
+                serverMessages: [
+                  "campaign.started", "campaign.cancelled", "campaign.ended", "campaign.archived",
+                  "contact.dispatched", "contact.completed", "contact.failed",
+                  "contact.skipped", "contact.predial-failed",
+                ] as CreateCampaignInput["serverMessages"],
+              }
+            : {}),
+        }
+      : {}),
+  };
+}
+
+/** What is wrong with the schedule, in a sentence, or null when nothing is. */
+export function scheduleProblem(draft: CampaignDraft): string | null {
+  if (draft.scheduleMode !== "later") return null;
+  if (!draft.startAt) return "Choose when the campaign should start.";
+
+  const start = zonedLocalToIso(draft.startAt, draft.timezone);
+  if (!start) return "That start time could not be read.";
+  const startMs = new Date(start).getTime();
+  if (startMs <= Date.now()) return "The start time must be in the future.";
+
+  const horizon = Date.now() + MAX_SCHEDULE_DAYS_AHEAD * 24 * 60 * 60 * 1000;
+  if (startMs > horizon) return `Campaigns can be scheduled up to ${MAX_SCHEDULE_DAYS_AHEAD} days ahead.`;
+
+  if (draft.endAt) {
+    const end = zonedLocalToIso(draft.endAt, draft.timezone);
+    if (!end) return "That end time could not be read.";
+    if (new Date(end).getTime() <= startMs) return "The end of the calling window must be after its start.";
+  }
+  return null;
 }
 
 function Stepper({ current }: { current: number }) {
@@ -357,7 +523,7 @@ function WebhookPanel({
 
           <GatedToggle
             title="Pre-dial webhook"
-            description="Called before each contact is dialed to check whether the contact is eligible. Contacts are skipped when the webhook marks them ineligible or can't be reached."
+            description="Called before each contact is dialed to check whether the contact is eligible. Contacts are skipped when the webhook marks them ineligible, and are recorded as pre-dial failed when it can't be reached — no call is ever placed on an unclear answer."
             warning="Add a server URL in order to enable a pre-dial webhook."
             disabled={noServerUrl}
             on={webhook.preDialWebhook}
@@ -414,8 +580,11 @@ function GatedToggle({
 }
 
 /**
- * Step 2 was not in the capture. It collects the contact list the campaign
- * dials — pasted numbers here, since there's no upload endpoint behind it.
+ * Step 2: the audience.
+ *
+ * CSV upload with a preview, or manual entry. The preview shows number and name; extra columns
+ * are counted rather than rendered, because a table with forty variable columns is unreadable
+ * and the operator only needs to know they survived.
  */
 function ContactsStep({
   draft,
@@ -424,69 +593,244 @@ function ContactsStep({
   draft: CampaignDraft;
   onChange: <K extends keyof CampaignDraft>(key: K, value: CampaignDraft[K]) => void;
 }) {
-  const [bulk, setBulk] = useState("");
+  const [mode, setMode] = useState<"csv" | "manual">("csv");
+  const [errors, setErrors] = useState<ParsedCsvError[]>([]);
+  const [fileName, setFileName] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
 
-  const addAll = () => {
-    const parsed = bulk
-      .split(/[\n,]/)
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map((number) => ({ id: crypto.randomUUID(), number, name: "" }));
-    if (parsed.length === 0) return;
-    onChange("contacts", [...draft.contacts, ...parsed]);
-    setBulk("");
+  const [manualNumber, setManualNumber] = useState("");
+  const [manualName, setManualName] = useState("");
+
+  const ingest = useCallback(async (file: File) => {
+    setFileName(file.name);
+    if (file.size > MAX_CAMPAIGN_CSV_BYTES) {
+      setErrors([{ message: `That file is ${(file.size / 1024 / 1024).toFixed(1)} MB. The limit is 5 MB.` }]);
+      onChange("contacts", []);
+      onChange("variableHeaders", []);
+      return;
+    }
+    const parsed = parseContactsCsv(await file.text());
+    setErrors(parsed.errors);
+    onChange("contacts", contactsFromCsv(parsed.rows));
+    onChange("variableHeaders", parsed.variableHeaders);
+  }, [onChange]);
+
+  const addManual = () => {
+    const number = normalizeNumber(manualNumber);
+    if (number === "") return;
+    onChange("contacts", [
+      ...draft.contacts,
+      { id: crypto.randomUUID(), number, name: manualName.trim(), variableValues: {} },
+    ]);
+    setManualNumber("");
+    setManualName("");
+  };
+
+  const downloadTemplate = () => {
+    const blob = new Blob([CSV_TEMPLATE], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "acalys-campaign-contacts.csv";
+    anchor.click();
+    URL.revokeObjectURL(url);
   };
 
   return (
     <>
-      <Labeled label="Contacts" htmlFor="campaign-contacts">
-        <textarea
-          id="campaign-contacts"
-          value={bulk}
-          onChange={(e) => setBulk(e.target.value)}
-          rows={5}
-          placeholder={"+14155551234\n+14155555678"}
-          className="w-full resize-y rounded-md border border-zinc-800 bg-neutral-900 px-3 py-2 text-sm text-white outline-none transition-colors placeholder:text-zinc-500 hover:border-zinc-700 focus:border-teal-500/60"
-        />
-      </Labeled>
-      <p className="mt-2 text-xs text-white/45">
-        One number per line, or comma separated. These are the contacts the campaign will dial.
-      </p>
-      <button
-        type="button"
-        onClick={addAll}
-        className="mt-3 flex h-9 cursor-pointer items-center gap-2 rounded-md border border-zinc-800 bg-neutral-900 px-3.5 text-sm text-white transition-colors hover:bg-zinc-800"
-      >
-        <Upload className="h-4 w-4" />
-        Add contacts
-      </button>
+      <div className="flex gap-0">
+        {(["csv", "manual"] as const).map((option) => (
+          <button
+            key={option}
+            type="button"
+            aria-pressed={mode === option}
+            onClick={() => setMode(option)}
+            className={cn(
+              "h-9 flex-1 cursor-pointer text-sm transition-colors first:rounded-l-md last:rounded-r-md",
+              mode === option
+                ? "bg-teal-600/25 text-teal-200"
+                : "bg-neutral-900 text-white/70 hover:bg-zinc-800",
+            )}
+          >
+            {option === "csv" ? "CSV Upload" : "Manual Add"}
+          </button>
+        ))}
+      </div>
+
+      {mode === "csv" ? (
+        <>
+          <div
+            onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragging(false);
+              const file = e.dataTransfer.files?.[0];
+              if (file) void ingest(file);
+            }}
+            className={cn(
+              "mt-5 flex flex-col items-center rounded-lg border border-dashed px-6 py-8 text-center transition-colors",
+              dragging ? "border-teal-500/60 bg-teal-500/5" : "border-zinc-800",
+            )}
+          >
+            <span className="flex h-11 w-11 items-center justify-center rounded-lg bg-zinc-800/70">
+              <Upload className="h-5 w-5 text-white/45" />
+            </span>
+            <p className="mt-4 text-sm text-white/80">Drop a CSV here, or</p>
+            <button
+              type="button"
+              onClick={() => inputRef.current?.click()}
+              className="mt-3 h-9 cursor-pointer rounded-md border border-zinc-800 bg-neutral-900 px-3.5 text-sm text-white transition-colors hover:bg-zinc-800"
+            >
+              Choose a file
+            </button>
+            <input
+              ref={inputRef}
+              type="file"
+              accept=".csv,text/csv"
+              aria-label="Upload contacts CSV"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void ingest(file);
+                e.target.value = "";
+              }}
+            />
+            <p className="mt-4 text-xs leading-5 text-white/45">
+              A <span className="font-mono text-white/70">number</span> column is required.{" "}
+              <span className="font-mono text-white/70">name</span> is optional, and every other
+              column becomes a dynamic variable for that contact. Up to{" "}
+              {MAX_CAMPAIGN_CONTACTS.toLocaleString()} rows, 5 MB.
+            </p>
+            <button
+              type="button"
+              onClick={downloadTemplate}
+              className="mt-3 flex cursor-pointer items-center gap-1.5 text-xs text-teal-400 transition-colors hover:text-teal-300 hover:underline"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Download template
+            </button>
+          </div>
+
+          {fileName ? (
+            <p className="mt-3 flex items-center gap-2 text-xs text-white/50">
+              <span className="truncate font-mono">{fileName}</span>
+              {draft.contacts.length > 0 ? (
+                <span className="shrink-0 rounded-full bg-teal-500/10 px-2 py-0.5 text-teal-300">
+                  {draft.contacts.length.toLocaleString()} valid
+                </span>
+              ) : null}
+            </p>
+          ) : null}
+
+          {errors.length > 0 ? (
+            <div className="mt-3 rounded-md bg-rose-500/10 px-3 py-2.5">
+              <p className="flex items-center gap-1.5 text-xs font-medium text-rose-300">
+                <AlertTriangle className="h-3.5 w-3.5" />
+                {errors.length} row{errors.length === 1 ? "" : "s"} could not be read
+              </p>
+              <ul className="mt-2 space-y-1">
+                {/* Bounded: a broken file can produce ten thousand of these. */}
+                {errors.slice(0, 8).map((error, index) => (
+                  <li key={index} className="text-xs leading-5 text-rose-300/80">{error.message}</li>
+                ))}
+                {errors.length > 8 ? (
+                  <li className="text-xs text-rose-300/60">…and {errors.length - 8} more.</li>
+                ) : null}
+              </ul>
+            </div>
+          ) : null}
+
+          {draft.variableHeaders.length > 0 ? (
+            <p className="mt-3 text-xs leading-5 text-white/45">
+              Dynamic variables:{" "}
+              {draft.variableHeaders.map((header) => (
+                <span key={header} className="mr-1.5 rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-white/70">
+                  {header}
+                </span>
+              ))}
+            </p>
+          ) : null}
+        </>
+      ) : (
+        <div className="mt-5 flex gap-2">
+          <input
+            value={manualNumber}
+            onChange={(e) => setManualNumber(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") addManual(); }}
+            placeholder="+14155551234"
+            aria-label="Contact phone number"
+            className={cn(WEBHOOK_INPUT, "flex-1")}
+          />
+          <input
+            value={manualName}
+            onChange={(e) => setManualName(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") addManual(); }}
+            placeholder="Name (optional)"
+            aria-label="Contact name"
+            className={cn(WEBHOOK_INPUT, "flex-1")}
+          />
+          <button
+            type="button"
+            onClick={addManual}
+            className="h-9 shrink-0 cursor-pointer rounded-md border border-zinc-800 bg-neutral-900 px-3.5 text-sm text-white transition-colors hover:bg-zinc-800"
+          >
+            Add
+          </button>
+        </div>
+      )}
 
       {draft.contacts.length > 0 ? (
-        <ul className="mt-5 space-y-2">
-          {draft.contacts.map((contact) => (
-            <li
-              key={contact.id}
-              className="flex items-center gap-3 rounded-md border border-zinc-800 bg-neutral-900 px-3 py-2"
+        <>
+          <div className="mt-5 flex items-center justify-between">
+            <span className="text-sm font-medium text-white">
+              {draft.contacts.length.toLocaleString()} contact
+              {draft.contacts.length === 1 ? "" : "s"}
+            </span>
+            <button
+              type="button"
+              onClick={() => { onChange("contacts", []); onChange("variableHeaders", []); setErrors([]); setFileName(null); }}
+              className="cursor-pointer text-xs text-white/45 transition-colors hover:text-rose-300"
             >
-              <span className="min-w-0 flex-1 truncate font-mono text-sm text-white/85">
-                {contact.number}
-              </span>
-              <button
-                type="button"
-                aria-label={`Remove ${contact.number}`}
-                onClick={() =>
-                  onChange(
-                    "contacts",
-                    draft.contacts.filter((c) => c.id !== contact.id),
-                  )
-                }
-                className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-white/40 transition-colors hover:bg-rose-500/10 hover:text-rose-300"
+              Clear all
+            </button>
+          </div>
+          <ul className="mt-2 space-y-2">
+            {/* The preview is capped: rendering ten thousand rows would lock the tab. */}
+            {draft.contacts.slice(0, 50).map((contact) => (
+              <li
+                key={contact.id}
+                className="flex items-center gap-3 rounded-md border border-zinc-800 bg-neutral-900 px-3 py-2"
               >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </li>
-          ))}
-        </ul>
+                <span className="min-w-0 flex-1 truncate font-mono text-sm text-white/85">
+                  {contact.number}
+                </span>
+                {contact.name ? (
+                  <span className="min-w-0 max-w-[40%] truncate text-sm text-white/50">{contact.name}</span>
+                ) : null}
+                {Object.keys(contact.variableValues).length > 0 ? (
+                  <span className="shrink-0 rounded-full bg-white/[0.07] px-2 py-0.5 text-xs text-white/50">
+                    {Object.keys(contact.variableValues).length} var
+                  </span>
+                ) : null}
+                <button
+                  type="button"
+                  aria-label={`Remove ${contact.number}`}
+                  onClick={() => onChange("contacts", draft.contacts.filter((c) => c.id !== contact.id))}
+                  className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-white/40 transition-colors hover:bg-rose-500/10 hover:text-rose-300"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </li>
+            ))}
+          </ul>
+          {draft.contacts.length > 50 ? (
+            <p className="mt-3 text-center text-xs text-white/40">
+              Showing the first 50 of {draft.contacts.length.toLocaleString()}.
+            </p>
+          ) : null}
+        </>
       ) : (
         <p className="mt-5 rounded-lg border border-dashed border-zinc-800 py-8 text-center text-sm text-white/40">
           No contacts added yet
@@ -496,14 +840,18 @@ function ContactsStep({
   );
 }
 
-/** Step 3 was not in the capture — start now, or pick a time. */
+/** Step 3: start now, or pick a window in a named timezone. */
 function ScheduleStep({
   draft,
   onChange,
+  issue,
 }: {
   draft: CampaignDraft;
   onChange: <K extends keyof CampaignDraft>(key: K, value: CampaignDraft[K]) => void;
+  issue: string | null;
 }) {
+  const zones = useMemo(() => timezoneOptions(draft.timezone), [draft.timezone]);
+
   return (
     <>
       <Labeled label="When should this campaign run?">
@@ -521,28 +869,144 @@ function ScheduleStep({
       </Labeled>
 
       {draft.scheduleMode === "later" ? (
-        <div className="mt-5">
-          <label htmlFor="campaign-when" className="mb-2 block text-sm font-medium text-white">
-            Start time
-          </label>
-          <input
-            id="campaign-when"
-            type="datetime-local"
-            value={draft.scheduledFor}
-            onChange={(e) => onChange("scheduledFor", e.target.value)}
-            className={WEBHOOK_INPUT}
-          />
-        </div>
+        <>
+          <div className="mt-5">
+            <span className="mb-2 block text-sm font-medium text-white">Timezone</span>
+            <FilterSelect
+              value={draft.timezone}
+              options={zones}
+              placeholder="Timezone"
+              clearable={false}
+              triggerClassName="h-10"
+              onChange={(v) => v && onChange("timezone", v)}
+            />
+            <p className="mt-2 text-xs leading-5 text-white/45">
+              The calling window is interpreted in this timezone. Acalys stores the exact instants
+              and decides eligibility from its own clock.
+            </p>
+          </div>
+
+          <div className="mt-5 grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="campaign-start" className="mb-2 block text-sm font-medium text-white">
+                Start
+              </label>
+              <input
+                id="campaign-start"
+                type="datetime-local"
+                // 15-minute increments: a calling window is a business decision, not a stopwatch.
+                step={900}
+                value={draft.startAt}
+                onChange={(e) => onChange("startAt", e.target.value)}
+                className={WEBHOOK_INPUT}
+              />
+            </div>
+            <div>
+              <label htmlFor="campaign-end" className="mb-2 block text-sm font-medium text-white">
+                End (optional)
+              </label>
+              <input
+                id="campaign-end"
+                type="datetime-local"
+                step={900}
+                min={draft.startAt || undefined}
+                value={draft.endAt}
+                onChange={(e) => onChange("endAt", e.target.value)}
+                className={WEBHOOK_INPUT}
+              />
+            </div>
+          </div>
+
+          {issue ? (
+            <p className="mt-3 rounded-md bg-amber-500/10 px-3 py-2 text-xs text-amber-300/90">{issue}</p>
+          ) : null}
+        </>
       ) : null}
 
       <div className="mt-6 rounded-lg border border-zinc-800 bg-white/[0.02] p-4 text-sm">
         <p className="font-medium text-white">Ready to launch</p>
         <p className="mt-1 text-white/50">
-          {draft.contacts.length} contact{draft.contacts.length === 1 ? "" : "s"} ·{" "}
+          {draft.contacts.length.toLocaleString()} contact{draft.contacts.length === 1 ? "" : "s"} ·{" "}
           {draft.maxConcurrency} concurrent call
           {draft.maxConcurrency === 1 ? "" : "s"}
         </p>
       </div>
     </>
+  );
+}
+
+/**
+ * The last thing between an operator and ten thousand phone calls.
+ *
+ * A campaign cannot be edited, paused or partially undone -- cancelling stops contacts that
+ * have not been dialed and nothing more. That is worth one deliberate confirmation, and the
+ * confirmation states the two numbers that matter rather than asking "are you sure?".
+ */
+function LaunchConfirmation({
+  draft,
+  launching,
+  onCancel,
+  onConfirm,
+}: {
+  draft: CampaignDraft;
+  launching: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const scheduled = draft.scheduleMode === "later";
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Confirm campaign launch"
+        className="w-full max-w-[420px] rounded-lg border border-zinc-800 bg-neutral-900 p-5"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <h2 className="text-base font-semibold text-white">
+            {scheduled ? "Schedule this campaign?" : "Launch this campaign?"}
+          </h2>
+          <button
+            type="button"
+            aria-label="Close"
+            onClick={onCancel}
+            className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-white/40 transition-colors hover:bg-zinc-800 hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <p className="mt-3 text-sm leading-6 text-white/60">
+          Acalys will call{" "}
+          <span className="font-medium text-white">
+            {draft.contacts.length.toLocaleString()} contact{draft.contacts.length === 1 ? "" : "s"}
+          </span>
+          , up to {draft.maxConcurrency} at a time
+          {scheduled ? ", starting at the time you chose" : ", starting now"}.
+        </p>
+        <p className="mt-2 text-sm leading-6 text-white/45">
+          A campaign can&apos;t be edited after it&apos;s created. You can cancel it, which stops
+          contacts that haven&apos;t been dialed yet — calls already in progress finish normally.
+        </p>
+
+        <div className="mt-5 flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="h-9 cursor-pointer rounded-md border border-zinc-800 px-4 text-sm text-white/85 transition-colors hover:bg-zinc-800"
+          >
+            Back
+          </button>
+          <button
+            type="button"
+            disabled={launching}
+            onClick={onConfirm}
+            className="h-9 cursor-pointer rounded-md bg-teal-600 px-5 text-sm font-medium text-white transition-colors hover:bg-teal-500 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {launching ? "Launching…" : scheduled ? "Schedule campaign" : "Launch campaign"}
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }

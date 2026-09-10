@@ -1,0 +1,844 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import type { NestFastifyApplication } from "@nestjs/platform-fastify";
+import { and, eq, sql } from "drizzle-orm";
+import { Database } from "../../src/common/db/database.js";
+import {
+  callDispatchJobs,
+  calls,
+  campaignCapacityLeases,
+  campaignContacts,
+  campaignServerMessages,
+  campaigns,
+  organizationConcurrencyLimits,
+  outboxEvents,
+  phoneNumbers,
+} from "../../src/common/db/schema.js";
+import { newId } from "../../src/common/security/ids.js";
+import { CampaignCapacityService } from "../../src/modules/campaigns/campaign-capacity.service.js";
+import { CampaignDispatchService } from "../../src/modules/campaigns/campaign-dispatch.service.js";
+import { CampaignLifecycleService } from "../../src/modules/campaigns/campaign-lifecycle.service.js";
+import { PREDIAL_CLIENT, type PredialOutcome } from "../../src/modules/campaigns/campaign-predial.client.js";
+import { CallService } from "../../src/modules/calls/call.service.js";
+import { CampaignService } from "../../src/modules/campaigns/campaign.service.js";
+import { CampaignWorkerConsumer } from "../../src/modules/campaigns/campaign-worker.consumer.js";
+import { createIntegrationAppWith, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
+
+/**
+ * Campaign 2 and 3: the scheduler, DB-authoritative concurrency, pre-dial, and the
+ * exactly-once Contact -> Call seam.
+ *
+ * Nothing here is proven by sleeping. Concurrency is proven by running real workers against
+ * real PostgreSQL and counting what committed; races are forced by interleaving transactions
+ * and letting the database order them.
+ */
+
+type Json = Record<string, any>;
+const json = <T = Json>(response: { body: string }): T => JSON.parse(response.body) as T;
+
+let app: NestFastifyApplication;
+let database: Database;
+let campaignService: CampaignService;
+let dispatchService: CampaignDispatchService;
+let lifecycle: CampaignLifecycleService;
+let capacity: CampaignCapacityService;
+let worker: CampaignWorkerConsumer;
+let callService: CallService;
+
+/** A pre-dial client under the test's control. The network is not the thing being tested. */
+const predial = {
+  outcome: { decision: "eligible" } as PredialOutcome,
+  calls: [] as Array<{ url: string; body: string; headers: Record<string, string> }>,
+  async ask(input: { url: string; body: string; headers: Record<string, string> }) {
+    this.calls.push(input);
+    return this.outcome;
+  },
+};
+
+let cookie: string;
+let orgId: string;
+let assistantId: string;
+let phoneNumberId: string;
+
+function inject(options: any) {
+  return app.getHttpAdapter().getInstance().inject(options);
+}
+
+const customers = (count: number, offset = 0) =>
+  Array.from({ length: count }, (_, index) => ({
+    number: `+1415555${String(offset + index).padStart(4, "0")}`,
+    name: `Person ${offset + index}`,
+  }));
+
+async function createCampaign(payload: Json) {
+  const response = await inject({
+    method: "POST", url: "/dashboard/v1/campaigns", headers: { cookie }, payload,
+  });
+  expect(response.statusCode, response.body).toBe(201);
+  return json(response);
+}
+
+const simple = (overrides: Json = {}) => ({
+  name: "Orchestration",
+  assistantId,
+  phoneNumberId,
+  customers: customers(3),
+  ...overrides,
+});
+
+/** Drive one worker tick deterministically. */
+const tick = (workerId = "test-worker-1") => worker.runOnce(workerId);
+
+async function contactsOf(campaignId: string) {
+  return database.db.select().from(campaignContacts)
+    .where(eq(campaignContacts.campaignId, campaignId))
+    .orderBy(campaignContacts.position);
+}
+
+async function campaignRow(campaignId: string) {
+  const [row] = await database.db.select().from(campaigns).where(eq(campaigns.id, campaignId));
+  return row!;
+}
+
+/**
+ * End a Call through the Call domain's OWN transition, so reconciliation sees real terminal
+ * truth.
+ *
+ * Not a hand-written UPDATE. The Call domain enforces that a Call's status matches its
+ * append-only transition history and that its dispatch job stays consistent, and a test that
+ * wrote around those would be reconciling against a state the platform can never actually
+ * produce.
+ */
+async function endCall(callId: string, endedReason: string) {
+  await database.db.transaction(async (tx) => {
+    await tx.update(callDispatchJobs).set({ state: "cancelled" }).where(eq(callDispatchJobs.callId, callId));
+    await callService.transitionTx(tx, orgId, callId, "ended", {
+      actorType: "system",
+      reason: "test.call_terminal",
+      endedReason,
+    });
+    // `startedAt` is what makes a Call count as answered, so a no-answer leaves it null.
+    if (endedReason !== "customer-did-not-answer") {
+      await tx.update(calls).set({ startedAt: new Date() }).where(eq(calls.id, callId));
+    }
+  });
+}
+
+/**
+ * Tick until a condition holds, or give up.
+ *
+ * Used only where the thing under test is genuinely time-based -- a scheduled campaign's start
+ * instant. `schedule_earliest_at` is immutable by database trigger (which is the product
+ * requirement), so the clock cannot be moved and the campaign is created with a start a second
+ * or so away instead. This converges rather than sleeping a fixed amount, so it is neither
+ * flaky nor slower than it needs to be.
+ *
+ * Concurrency and race guarantees elsewhere in this file are never proven this way.
+ */
+async function tickUntil(
+  predicate: () => Promise<boolean>,
+  options: { timeoutMs?: number; workerId?: string } = {},
+): Promise<boolean> {
+  const deadline = Date.now() + (options.timeoutMs ?? 10_000);
+  while (Date.now() < deadline) {
+    await tick(options.workerId);
+    if (await predicate()) return true;
+    await new Promise<void>((resolve) => { setTimeout(resolve, 100); });
+  }
+  return false;
+}
+
+beforeAll(async () => {
+  await recreateTestDatabase();
+  app = await createIntegrationAppWith([{ token: PREDIAL_CLIENT, value: predial }]);
+  database = app.get(Database);
+  campaignService = app.get(CampaignService);
+  dispatchService = app.get(CampaignDispatchService);
+  lifecycle = app.get(CampaignLifecycleService);
+  capacity = app.get(CampaignCapacityService);
+  worker = app.get(CampaignWorkerConsumer);
+  callService = app.get(CallService);
+
+  const signup = await inject({
+    method: "POST", url: "/dashboard/v1/auth/signup",
+    payload: { email: "orch@example.com", password: "correct-horse-battery-staple", organizationName: "Orch" },
+  });
+  cookie = sessionCookie(signup.headers["set-cookie"]);
+  orgId = json(signup).organization.id;
+
+  const created = await inject({
+    method: "POST", url: "/dashboard/v1/assistants", headers: { cookie }, payload: { name: "Orchestration assistant" },
+  });
+  assistantId = json(created).id;
+  const published = await inject({
+    method: "POST", url: `/dashboard/v1/assistants/${assistantId}/publish`,
+    headers: { cookie, "if-match": created.headers.etag as string }, payload: {},
+  });
+  expect(published.statusCode).toBe(200);
+
+  // Inserted directly for a `legacy` registration -- a dialable number. Carrier provisioning
+  // is the externally-blocked work this slice does not reopen.
+  phoneNumberId = newId("phoneNumber");
+  await database.db.insert(phoneNumbers).values({
+    id: phoneNumberId, orgId, provider: "twilio", number: "+14155551000", name: "Orchestration number",
+  });
+}, 120_000);
+
+beforeEach(() => {
+  predial.outcome = { decision: "eligible" };
+  predial.calls = [];
+});
+
+afterAll(async () => {
+  await app?.close();
+});
+
+describe("the exactly-once Contact -> Call seam", () => {
+  it("creates exactly one ordinary Call per eligible contact", async () => {
+    const campaign = await createCampaign(simple({ customers: customers(3, 100) }));
+    await tick();
+
+    const contacts = await contactsOf(campaign.id);
+    expect(contacts.every((contact) => contact.status === "contact.dispatched")).toBe(true);
+    expect(contacts.every((contact) => contact.callId !== null)).toBe(true);
+    // One Call each, and no two contacts sharing one.
+    expect(new Set(contacts.map((contact) => contact.callId)).size).toBe(3);
+
+    for (const contact of contacts) {
+      const [call] = await database.db.select().from(calls).where(eq(calls.id, contact.callId!));
+      expect(call).toBeDefined();
+      // An ORDINARY Call: same type, same target, and it owns a dispatch job like any other.
+      expect(call!.type).toBe("outboundPhoneCall");
+      expect(call!.assistantId).toBe(assistantId);
+      expect(call!.status).toBe("queued");
+      const [job] = await database.db.select().from(callDispatchJobs).where(eq(callDispatchJobs.callId, call!.id));
+      expect(job).toBeDefined();
+    }
+  });
+
+  it("does not eagerly create Calls at launch", async () => {
+    const campaign = await createCampaign(simple({ customers: customers(5, 200) }));
+    // Created, not dispatched. Ten thousand contacts must not become ten thousand Calls the
+    // moment somebody presses Launch.
+    const contacts = await contactsOf(campaign.id);
+    expect(contacts.every((contact) => contact.status === "contact.pending")).toBe(true);
+    expect(contacts.every((contact) => contact.callId === null)).toBe(true);
+  });
+
+  it("carries campaign and contact variables into the Call the runtime will read", async () => {
+    const campaign = await createCampaign({
+      name: "Variables",
+      assistantId,
+      phoneNumberId,
+      assistantOverrides: { variableValues: { brand: "Acalys", tier: "standard" } },
+      customers: [{
+        number: "+14155550300",
+        name: "Ada",
+        assistantOverrides: { variableValues: { tier: "gold", orderId: "A-7" } },
+      }],
+    });
+    await tick();
+
+    const [contact] = await contactsOf(campaign.id);
+    const [call] = await database.db.select().from(calls).where(eq(calls.id, contact!.callId!));
+    const values = (call!.assistantOverrides as Json).variableValues;
+    // Contact wins over campaign, campaign fills the rest, and the name is available as {{name}}.
+    expect(values).toEqual({ brand: "Acalys", tier: "gold", orderId: "A-7", name: "Ada" });
+  });
+
+  it("is idempotent under repeated ticks", async () => {
+    const campaign = await createCampaign(simple({ customers: customers(2, 400) }));
+    await tick();
+    const first = await contactsOf(campaign.id);
+    await tick();
+    await tick();
+    const again = await contactsOf(campaign.id);
+    expect(again.map((c) => c.callId)).toEqual(first.map((c) => c.callId));
+    const [totals] = await database.db.select({ total: sql<number>`count(*)::int` })
+      .from(calls).where(eq(calls.orgId, orgId));
+    expect(totals!.total).toBeGreaterThan(0);
+  });
+
+  it("refuses to link one Call to two contacts, at the database level", async () => {
+    const campaign = await createCampaign(simple({ customers: customers(2, 500) }));
+    await tick();
+    const contacts = await contactsOf(campaign.id);
+    await expect(
+      database.db.update(campaignContacts).set({ callId: contacts[0]!.callId })
+        .where(eq(campaignContacts.id, contacts[1]!.id)),
+    ).rejects.toThrow();
+  });
+});
+
+describe("campaign concurrency", () => {
+  it("never exceeds maxConcurrency, and frees the slot when the Call ends", async () => {
+    const campaign = await createCampaign(simple({ customers: customers(5, 600), maxConcurrency: 2 }));
+
+    await tick();
+    let contacts = await contactsOf(campaign.id);
+    expect(contacts.filter((c) => c.status === "contact.dispatched")).toHaveLength(2);
+    expect(await dispatchService.activeSlots(campaign.id)).toBe(2);
+    expect((await campaignRow(campaign.id)).activeSlotCount).toBe(2);
+
+    // More ticks change nothing while the slots are held.
+    await tick();
+    await tick();
+    contacts = await contactsOf(campaign.id);
+    expect(contacts.filter((c) => c.status === "contact.dispatched")).toHaveLength(2);
+
+    // End one call; exactly one more contact may go.
+    const dispatched = contacts.filter((c) => c.callId);
+    await endCall(dispatched[0]!.callId!, "customer-ended-call");
+    await tick();
+
+    contacts = await contactsOf(campaign.id);
+    expect(contacts.filter((c) => c.status === "contact.completed")).toHaveLength(1);
+    expect(contacts.filter((c) => c.status === "contact.dispatched")).toHaveLength(2);
+    expect(await dispatchService.activeSlots(campaign.id)).toBe(2);
+  });
+
+  it("gives one remaining slot to exactly one of two workers running concurrently", async () => {
+    const campaign = await createCampaign(simple({ customers: customers(6, 700), maxConcurrency: 1 }));
+
+    // Two real workers, started together. Whichever loses serializes on the campaign row lock
+    // and finds no slot; it must not also dispatch.
+    await Promise.all([tick("worker-a"), tick("worker-b")]);
+
+    const contacts = await contactsOf(campaign.id);
+    expect(contacts.filter((c) => c.callId !== null)).toHaveLength(1);
+    expect(await dispatchService.activeSlots(campaign.id)).toBe(1);
+    expect((await campaignRow(campaign.id)).activeSlotCount).toBe(1);
+  });
+
+  it("keeps two campaigns' limits independent while sharing an organization", async () => {
+    const a = await createCampaign(simple({ name: "A", customers: customers(4, 800), maxConcurrency: 1 }));
+    const b = await createCampaign(simple({ name: "B", customers: customers(4, 900), maxConcurrency: 3 }));
+    await tick();
+    expect(await dispatchService.activeSlots(a.id)).toBe(1);
+    expect(await dispatchService.activeSlots(b.id)).toBe(3);
+  });
+
+  it("holds a campaign slot from Call creation, not from Call dispatch", async () => {
+    // The slot is what stops a campaign creating ten thousand queued Calls at once. A Call
+    // sitting queued behind ORGANIZATION capacity is still occupying its campaign slot.
+    const campaign = await createCampaign(simple({ customers: customers(3, 1000), maxConcurrency: 2 }));
+    await tick();
+    const contacts = await contactsOf(campaign.id);
+    const queued = contacts.filter((c) => c.callId);
+    expect(queued).toHaveLength(2);
+    for (const contact of queued) {
+      const [call] = await database.db.select().from(calls).where(eq(calls.id, contact.callId!));
+      expect(call!.status).toBe("queued");
+    }
+    expect(await dispatchService.activeSlots(campaign.id)).toBe(2);
+  });
+
+  it("reclaims a slot whose holder died before the Call existed", async () => {
+    const campaign = await createCampaign(simple({ customers: customers(2, 1100), maxConcurrency: 1 }));
+    const contacts = await contactsOf(campaign.id);
+
+    // A crashed worker: an unbound lease with an expiry already in the past.
+    await database.db.transaction(async (tx) => {
+      await tx.insert(campaignCapacityLeases).values({
+        id: newId("campaignCapacityLease"),
+        orgId,
+        campaignId: campaign.id,
+        contactId: contacts[0]!.id,
+        workerId: "dead-worker",
+        expiresAt: new Date(Date.now() - 60_000),
+      });
+      await tx.update(campaigns).set({ activeSlotCount: 1 }).where(eq(campaigns.id, campaign.id));
+    });
+    expect(await dispatchService.activeSlots(campaign.id)).toBe(1);
+
+    await tick();
+
+    // Reclaimed, and the contact -- which never left pending -- got dialed.
+    const after = await contactsOf(campaign.id);
+    expect(after.filter((c) => c.callId !== null)).toHaveLength(1);
+    expect((await campaignRow(campaign.id)).activeSlotCount).toBe(1);
+  });
+
+  it("never reclaims a BOUND lease, however old", async () => {
+    const campaign = await createCampaign(simple({ customers: customers(1, 1200), maxConcurrency: 1 }));
+    await tick();
+    // A bound lease has no expiry at all, so a two-hour call cannot have its slot taken by a
+    // timer. The database's own CHECK makes that structural rather than a matter of the WHERE
+    // clause being right.
+    const [lease] = await database.db.select().from(campaignCapacityLeases)
+      .where(eq(campaignCapacityLeases.campaignId, campaign.id));
+    expect(lease!.callId).not.toBeNull();
+    expect(lease!.expiresAt).toBeNull();
+
+    const { recovered } = await capacity.recoverExpired();
+    expect(recovered).toBe(0);
+    expect(await dispatchService.activeSlots(campaign.id)).toBe(1);
+  });
+
+  it("clamps a campaign to the organization limit at create time", async () => {
+    await database.db.update(organizationConcurrencyLimits)
+      .set({ concurrencyLimit: 3 }).where(eq(organizationConcurrencyLimits.orgId, orgId));
+    const response = await inject({
+      method: "POST", url: "/dashboard/v1/campaigns", headers: { cookie },
+      payload: simple({ maxConcurrency: 4 }),
+    });
+    expect(response.statusCode).toBe(422);
+    expect(json(response).error.code).toBe("CAMPAIGN_CONCURRENCY_ABOVE_ORGANIZATION_LIMIT");
+    await database.db.update(organizationConcurrencyLimits)
+      .set({ concurrencyLimit: 10 }).where(eq(organizationConcurrencyLimits.orgId, orgId));
+  });
+});
+
+describe("pre-dial", () => {
+  const withServer = (overrides: Json = {}) => simple({
+    server: { url: "https://hooks.example.com/campaign" },
+    predialPlan: { enabled: true },
+    customers: customers(2, 2000),
+    ...overrides,
+  });
+
+  it("dials when the server says eligible", async () => {
+    predial.outcome = { decision: "eligible" };
+    const campaign = await createCampaign(withServer());
+    await tick();
+    const contacts = await contactsOf(campaign.id);
+    expect(contacts.every((c) => c.status === "contact.dispatched")).toBe(true);
+    expect(predial.calls).toHaveLength(2);
+  });
+
+  it("skips with NO Call when the server says ineligible", async () => {
+    predial.outcome = { decision: "ineligible" };
+    const campaign = await createCampaign(withServer({ customers: customers(2, 2100) }));
+    await tick();
+    const contacts = await contactsOf(campaign.id);
+    expect(contacts.every((c) => c.status === "contact.skipped")).toBe(true);
+    // The whole point: a skipped contact never produced a Call, and the database forbids it
+    // from carrying one.
+    expect(contacts.every((c) => c.callId === null)).toBe(true);
+    expect(contacts.every((c) => c.predialDecision === "ineligible")).toBe(true);
+  });
+
+  it("fails closed on every ambiguous answer, and places no Call", async () => {
+    for (const [index, code] of ([
+      "http_error", "malformed_body", "missing_eligible", "non_boolean_eligible",
+      "invalid_content_type", "redirect", "body_too_large", "unsafe_destination",
+    ] as const).entries()) {
+      predial.outcome = { decision: "failed", code };
+      const campaign = await createCampaign(withServer({
+        name: `Predial ${code}`,
+        customers: customers(1, 2200 + index * 10),
+      }));
+      await tick();
+      const [contact] = await contactsOf(campaign.id);
+      expect(contact!.status, code).toBe("contact.predial-failed");
+      expect(contact!.callId, code).toBeNull();
+      expect(contact!.predialFailureCode, code).toBe(code);
+    }
+  });
+
+  it("retries a transport failure with the SAME attempt identity, then fails closed", async () => {
+    predial.outcome = { decision: "failed", code: "timeout" };
+    const campaign = await createCampaign(withServer({
+      name: "Predial retry", customers: customers(1, 2400),
+    }));
+
+    await tick();
+    let [contact] = await contactsOf(campaign.id);
+    const attemptId = contact!.predialAttemptId;
+    expect(attemptId).not.toBeNull();
+    expect(contact!.status).toBe("contact.pending");
+
+    await tick();
+    await tick();
+
+    [contact] = await contactsOf(campaign.id);
+    // The budget is spent, and the contact fails closed rather than being asked forever.
+    expect(contact!.status).toBe("contact.predial-failed");
+    expect(contact!.callId).toBeNull();
+    // Every attempt carried the ORIGINAL identity, so a server that honours it saw one
+    // question rather than three.
+    expect(contact!.predialAttemptId).toBe(attemptId);
+    const sent = predial.calls.map((call) => call.headers["x-acalys-idempotency-key"]);
+    expect(new Set(sent).size).toBe(1);
+    expect(sent[0]).toBe(attemptId);
+  });
+
+  it("does not ask at all when the campaign never opted in", async () => {
+    const campaign = await createCampaign(simple({ customers: customers(1, 2500) }));
+    await tick();
+    expect(predial.calls).toHaveLength(0);
+    const [contact] = await contactsOf(campaign.id);
+    expect(contact!.status).toBe("contact.dispatched");
+  });
+
+  it("keeps the plan but asks nobody when predialPlan is disabled", async () => {
+    const campaign = await createCampaign(withServer({
+      name: "Predial disabled", predialPlan: { enabled: false }, customers: customers(1, 2600),
+    }));
+    await tick();
+    expect(predial.calls).toHaveLength(0);
+    const [contact] = await contactsOf(campaign.id);
+    expect(contact!.status).toBe("contact.dispatched");
+  });
+
+  it("sends campaign context and no Call, because no Call exists yet", async () => {
+    predial.outcome = { decision: "eligible" };
+    const campaign = await createCampaign(withServer({
+      name: "Predial payload", customers: [{ number: "+14155552700", name: "Ada" }],
+    }));
+    await tick();
+
+    const body = JSON.parse(predial.calls[0]!.body);
+    expect(body.message.type).toBe("campaign.predial");
+    expect(body.message.campaignId).toBe(campaign.id);
+    expect(body.message.contact.number).toBe("+14155552700");
+    expect(body.message.phoneNumber.id).toBe(phoneNumberId);
+    // Deliberately absent. Fabricating a Call to fill the envelope would hand a customer a
+    // Call id for a call that may never be placed.
+    expect(body.message.call).toBeUndefined();
+    expect(body.message.artifact).toBeUndefined();
+    expect(predial.calls[0]!.headers["x-acalys-signature"]).toMatch(/^t=\d+,v1=[0-9a-f]{64}$/);
+  });
+
+  it("releases the slot on every pre-dial outcome", async () => {
+    predial.outcome = { decision: "ineligible" };
+    const campaign = await createCampaign(withServer({
+      name: "Predial slots", customers: customers(3, 2800), maxConcurrency: 1,
+    }));
+    await tick();
+    await tick();
+    await tick();
+    const contacts = await contactsOf(campaign.id);
+    expect(contacts.every((c) => c.status === "contact.skipped")).toBe(true);
+    // No leaked slot: a campaign that skipped everything holds nothing.
+    expect(await dispatchService.activeSlots(campaign.id)).toBe(0);
+  });
+});
+
+describe("scheduling", () => {
+  it("does not dispatch before earliestAt, and does at it", async () => {
+    // A real near-future instant. `schedule_earliest_at` is immutable by trigger -- that is the
+    // product requirement -- so the clock cannot be wound forward, and this waits for it.
+    const earliestAt = new Date(Date.now() + 1_500);
+    const campaign = await createCampaign(simple({
+      name: "Scheduled", customers: customers(2, 3000),
+      schedulePlan: { earliestAt: earliestAt.toISOString() },
+    }));
+
+    await tick();
+    expect((await campaignRow(campaign.id)).status).toBe("scheduled");
+    expect((await contactsOf(campaign.id)).every((c) => c.callId === null)).toBe(true);
+
+    const started = await tickUntil(async () => (await campaignRow(campaign.id)).status === "in-progress");
+    expect(started).toBe(true);
+
+    const row = await campaignRow(campaign.id);
+    expect(row.startedAt).not.toBeNull();
+    // The activation instant comes from the DATABASE clock, and it is at or after the schedule.
+    expect(row.startedAt!.getTime()).toBeGreaterThanOrEqual(earliestAt.getTime() - 1_000);
+    // The deadline is derived once at activation and stored.
+    expect(row.dispatchDeadlineAt!.getTime()).toBe(row.startedAt!.getTime() + 3_600_000);
+
+    await tickUntil(async () => (await contactsOf(campaign.id)).every((c) => c.callId !== null));
+    expect((await contactsOf(campaign.id)).every((c) => c.callId !== null)).toBe(true);
+  }, 30_000);
+
+  it("brings the deadline forward to latestAt when that is sooner", async () => {
+    const earliestAt = new Date(Date.now() + 1_500);
+    const latestAt = new Date(earliestAt.getTime() + 120_000);
+    const campaign = await createCampaign(simple({
+      name: "Bounded window", customers: customers(1, 3100),
+      schedulePlan: { earliestAt: earliestAt.toISOString(), latestAt: latestAt.toISOString() },
+    }));
+
+    expect(await tickUntil(async () => (await campaignRow(campaign.id)).status === "in-progress")).toBe(true);
+
+    const row = await campaignRow(campaign.id);
+    // latestAt is far closer than the one-hour capacity horizon, so it wins.
+    expect(row.dispatchDeadlineAt!.getTime()).toBe(latestAt.getTime());
+  }, 30_000);
+
+  it("never starts a campaign whose whole window already passed", async () => {
+    // A zero-width window: latestAt equals earliestAt, which the contract allows. By the time
+    // the campaign is due, its window has necessarily closed -- so this takes the
+    // expired-before-start path deterministically rather than depending on the worker being
+    // slower than some chosen gap.
+    const instant = new Date(Date.now() + 1_200).toISOString();
+    const campaign = await createCampaign(simple({
+      name: "Window closed", customers: customers(2, 3150),
+      schedulePlan: { earliestAt: instant, latestAt: instant },
+    }));
+
+    // It would start and immediately expire, emitting a start nobody could act on. It ends
+    // instead, and its contacts terminalize so the counters still add up.
+    expect(await tickUntil(async () => (await campaignRow(campaign.id)).status === "ended")).toBe(true);
+    const contacts = await contactsOf(campaign.id);
+    expect(contacts.every((c) => c.status === "contact.failed")).toBe(true);
+    expect(contacts.every((c) => c.callId === null)).toBe(true);
+    expect(contacts.every((c) => c.endedReason === "campaign.window-expired")).toBe(true);
+  }, 30_000);
+
+  it("stops dialing past the deadline and terminalizes what is left", async () => {
+    const campaign = await createCampaign(simple({
+      name: "Expiring", customers: customers(4, 3200), maxConcurrency: 1,
+    }));
+    await tick();
+    expect((await contactsOf(campaign.id)).filter((c) => c.callId !== null)).toHaveLength(1);
+
+    // The window closes.
+    await database.db.update(campaigns)
+      .set({ dispatchDeadlineAt: new Date(Date.now() - 1000) })
+      .where(eq(campaigns.id, campaign.id));
+    await tick();
+
+    const contacts = await contactsOf(campaign.id);
+    // The three that never got a Call are failed with a reason that says why; the one already
+    // dispatched is untouched, because its Call is live.
+    expect(contacts.filter((c) => c.status === "contact.failed")).toHaveLength(3);
+    expect(contacts.filter((c) => c.status === "contact.failed")
+      .every((c) => c.endedReason === "campaign.window-expired")).toBe(true);
+    expect(contacts.filter((c) => c.status === "contact.dispatched")).toHaveLength(1);
+  });
+});
+
+describe("Call result reconciliation", () => {
+  it("completes a contact whose Call was actually placed", async () => {
+    const campaign = await createCampaign(simple({ name: "Reconcile ok", customers: customers(1, 4000) }));
+    await tick();
+    const [contact] = await contactsOf(campaign.id);
+    await endCall(contact!.callId!, "customer-ended-call");
+    await tick();
+
+    const [after] = await contactsOf(campaign.id);
+    expect(after!.status).toBe("contact.completed");
+    expect(after!.endedReason).toBe("customer-ended-call");
+    expect(after!.terminalAt).not.toBeNull();
+  });
+
+  it("treats voicemail as a completed dialed call", async () => {
+    const campaign = await createCampaign(simple({ name: "Voicemail", customers: customers(1, 4100) }));
+    await tick();
+    const [contact] = await contactsOf(campaign.id);
+    await endCall(contact!.callId!, "voicemail");
+    await tick();
+
+    // A voicemail WAS a call that reached the network. It is completed here, and separately
+    // does not count as `connected` in callMetrics.
+    const [after] = await contactsOf(campaign.id);
+    expect(after!.status).toBe("contact.completed");
+
+    const summary = json(await inject({
+      method: "GET", url: `/dashboard/v1/campaigns/${campaign.id}?includeCounters=true`, headers: { cookie },
+    }));
+    expect(summary.contactCounters.completed).toBe(1);
+    expect(summary.callMetrics.dialed).toBe(1);
+    expect(summary.callMetrics.connected).toBe(0);
+  });
+
+  it("fails a contact whose Call never reached the network", async () => {
+    const campaign = await createCampaign(simple({ name: "Dead letter", customers: customers(1, 4200) }));
+    await tick();
+    const [contact] = await contactsOf(campaign.id);
+    await endCall(contact!.callId!, "dispatch-dead-lettered");
+    await tick();
+
+    const [after] = await contactsOf(campaign.id);
+    expect(after!.status).toBe("contact.failed");
+  });
+
+  it("releases the slot exactly once, however many times it reconciles", async () => {
+    const campaign = await createCampaign(simple({ name: "Release once", customers: customers(1, 4300) }));
+    await tick();
+    const [contact] = await contactsOf(campaign.id);
+    await endCall(contact!.callId!, "customer-ended-call");
+
+    await tick();
+    await tick();
+    await tick();
+
+    expect(await dispatchService.activeSlots(campaign.id)).toBe(0);
+    expect((await campaignRow(campaign.id)).activeSlotCount).toBe(0);
+    const leases = await database.db.select().from(campaignCapacityLeases)
+      .where(eq(campaignCapacityLeases.campaignId, campaign.id));
+    expect(leases).toHaveLength(1);
+    expect(leases[0]!.releaseReason).toBe("call_terminal");
+  });
+
+  it("maps every terminal reason without guessing from exceptions", () => {
+    for (const reason of ["customer-ended-call", "assistant-ended-call", "voicemail", "customer-did-not-answer", "customer-busy"]) {
+      expect(lifecycle.contactOutcomeFor(reason), reason).toBe("contact.completed");
+    }
+    for (const reason of ["dispatch-dead-lettered", "transport-refused", "provider-unavailable", "credential-revoked", "admission-error"]) {
+      expect(lifecycle.contactOutcomeFor(reason), reason).toBe("contact.failed");
+    }
+  });
+});
+
+describe("finalization", () => {
+  it("ends a campaign only once every contact AND every slot is settled", async () => {
+    const campaign = await createCampaign(simple({ name: "Finalize", customers: customers(2, 5000) }));
+    await tick();
+    const contacts = await contactsOf(campaign.id);
+
+    await endCall(contacts[0]!.callId!, "customer-ended-call");
+    await tick();
+    // One call still live: not finished, however empty the pending queue looks.
+    expect((await campaignRow(campaign.id)).status).toBe("in-progress");
+
+    await endCall(contacts[1]!.callId!, "customer-ended-call");
+    await tick();
+
+    const row = await campaignRow(campaign.id);
+    expect(row.status).toBe("ended");
+    expect(row.endedReason).toBe("campaign.ended.success");
+    expect(row.endedAt).not.toBeNull();
+    expect(await lifecycle.outstandingContactCount(campaign.id)).toBe(0);
+  });
+
+  it("finishes a campaign whose contacts all terminalized without a Call", async () => {
+    predial.outcome = { decision: "ineligible" };
+    const campaign = await createCampaign(simple({
+      name: "All skipped",
+      server: { url: "https://hooks.example.com/campaign" },
+      predialPlan: { enabled: true },
+      customers: customers(2, 5100),
+    }));
+    await tick();
+    expect((await campaignRow(campaign.id)).status).toBe("ended");
+  });
+
+  it("emits the lifecycle events in the same commit as the transitions", async () => {
+    const campaign = await createCampaign(simple({ name: "Events", customers: customers(1, 5200) }));
+    await tick();
+    const [contact] = await contactsOf(campaign.id);
+    await endCall(contact!.callId!, "customer-ended-call");
+    await tick();
+
+    const events = await database.db.select().from(outboxEvents)
+      .where(eq(outboxEvents.orgId, orgId));
+    const types = new Set(events.map((event) => event.eventType));
+    expect(types.has("campaign.created")).toBe(true);
+    expect(types.has("campaign.started")).toBe(true);
+    expect(types.has("campaign.contact.dispatched")).toBe(true);
+    expect(types.has("campaign.contact.completed")).toBe(true);
+    expect(types.has("campaign.ended")).toBe(true);
+  });
+});
+
+describe("cancellation linearizes with dispatch", () => {
+  it("produces no Call for a contact when cancel wins", async () => {
+    const campaign = await createCampaign(simple({ name: "Cancel first", customers: customers(3, 6000) }));
+    await campaignService.cancel(orgId, campaign.id, {
+      principal: { orgId, authType: "session", actorId: "user", role: "owner" } as never,
+    });
+    await tick();
+
+    const contacts = await contactsOf(campaign.id);
+    // Nothing crossed the boundary, so nothing can produce a Call afterwards.
+    expect(contacts.every((c) => c.callId === null)).toBe(true);
+    expect(contacts.every((c) => c.status === "contact.pending")).toBe(true);
+    expect(await dispatchService.activeSlots(campaign.id)).toBe(0);
+  });
+
+  it("lets Calls already placed continue when cancel arrives after them", async () => {
+    const campaign = await createCampaign(simple({ name: "Cancel after", customers: customers(2, 6100) }));
+    await tick();
+    const before = await contactsOf(campaign.id);
+    expect(before.every((c) => c.callId !== null)).toBe(true);
+
+    await campaignService.cancel(orgId, campaign.id, {
+      principal: { orgId, authType: "session", actorId: "user", role: "owner" } as never,
+    });
+
+    // Cancelling is a statement about future dialing, not an instruction to hang up on people
+    // who are mid-conversation.
+    for (const contact of before) {
+      const [call] = await database.db.select().from(calls).where(eq(calls.id, contact.callId!));
+      expect(call!.status).toBe("queued");
+    }
+    expect((await campaignRow(campaign.id)).status).toBe("cancelled");
+  });
+
+  it("resolves a cancel racing a dispatch to exactly one of two valid outcomes", async () => {
+    // Both orderings are legitimate; what must never happen is a third outcome -- a Call with
+    // no contact link, or a contact claiming dispatched with no Call.
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const campaign = await createCampaign(simple({
+        name: `Race ${attempt}`, customers: customers(1, 6200 + attempt * 10),
+      }));
+      await Promise.all([
+        tick(`race-worker-${attempt}`),
+        campaignService.cancel(orgId, campaign.id, {
+          principal: { orgId, authType: "session", actorId: "user", role: "owner" } as never,
+        }),
+      ]);
+
+      const [contact] = await contactsOf(campaign.id);
+      if (contact!.callId === null) {
+        // Cancel won.
+        expect(contact!.status).toBe("contact.pending");
+      } else {
+        // The Call commit won: exactly one Call, properly linked, and it is a real row.
+        expect(contact!.status).toBe("contact.dispatched");
+        const [call] = await database.db.select().from(calls).where(eq(calls.id, contact!.callId!));
+        expect(call).toBeDefined();
+      }
+      expect((await campaignRow(campaign.id)).status).toBe("cancelled");
+    }
+  });
+});
+
+describe("campaign serverMessages", () => {
+  it("queues only the selected types and suppresses the rest", async () => {
+    const campaign = await createCampaign(simple({
+      name: "Selective",
+      server: { url: "https://hooks.example.com/campaign" },
+      serverMessages: ["contact.dispatched"],
+      customers: customers(1, 7000),
+    }));
+    await tick();
+
+    const messages = await database.db.select().from(campaignServerMessages)
+      .where(eq(campaignServerMessages.campaignId, campaign.id));
+    const dispatched = messages.find((m) => m.messageType === "contact.dispatched");
+    const started = messages.find((m) => m.messageType === "campaign.started");
+    // Its exact state depends on whether the (unreachable) test destination answered; what
+    // matters is that it was queued for delivery rather than suppressed.
+    expect(dispatched!.state).not.toBe("suppressed");
+    // Recorded rather than dropped, so "why did I not receive campaign.started" is answerable.
+    expect(started!.state).toBe("suppressed");
+  });
+
+  it("suppresses everything for a campaign with no destination", async () => {
+    const campaign = await createCampaign(simple({ name: "No server", customers: customers(1, 7100) }));
+    await tick();
+    const messages = await database.db.select().from(campaignServerMessages)
+      .where(eq(campaignServerMessages.campaignId, campaign.id));
+    expect(messages.every((m) => m.state === "suppressed")).toBe(true);
+  });
+});
+
+describe("multi-worker safety", () => {
+  it("dispatches each contact exactly once with four workers racing", async () => {
+    const campaign = await createCampaign(simple({
+      name: "Four workers", customers: customers(8, 8000), maxConcurrency: 8,
+    }));
+
+    await Promise.all([tick("w1"), tick("w2"), tick("w3"), tick("w4")]);
+
+    const contacts = await contactsOf(campaign.id);
+    const dispatched = contacts.filter((c) => c.callId !== null);
+    expect(dispatched).toHaveLength(8);
+    // Eight contacts, eight distinct Calls, no duplicates.
+    expect(new Set(dispatched.map((c) => c.callId)).size).toBe(8);
+    expect(await dispatchService.activeSlots(campaign.id)).toBe(8);
+    expect((await campaignRow(campaign.id)).activeSlotCount).toBe(8);
+
+    const [held] = await database.db.select({ total: sql<number>`count(*)::int` })
+      .from(campaignCapacityLeases)
+      .where(and(
+        eq(campaignCapacityLeases.campaignId, campaign.id),
+        sql`${campaignCapacityLeases.releasedAt} IS NULL`,
+      ));
+    expect(held!.total).toBe(8);
+  });
+});

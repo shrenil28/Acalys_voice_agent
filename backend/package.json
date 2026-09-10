@@ -17,6 +17,8 @@
     "files:worker:start": "node dist/bin/files-worker.js",
     "telephony:worker": "tsx --env-file=.env src/bin/telephony-worker.ts",
     "telephony:worker:start": "node dist/bin/telephony-worker.js",
+    "campaign:worker": "tsx --env-file=.env src/bin/campaign-worker.ts",
+    "campaign:worker:start": "node dist/bin/campaign-worker.js",
     "lint": "eslint src tests scripts --max-warnings=0",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",

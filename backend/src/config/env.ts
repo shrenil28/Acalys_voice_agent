@@ -111,6 +111,19 @@ const EnvSchema = z.object({
   LIVEKIT_SIP_ALLOWED_ADDRESSES: z.string().trim().default(""),
   /** How often the telephony worker takes a tick. */
   TELEPHONY_WORKER_POLL_INTERVAL_MS: z.coerce.number().int().min(250).max(60_000).default(2_000),
+
+  /**
+   * How often the Campaign worker ticks.
+   *
+   * Two seconds rather than something tighter because every tick is bounded work over indexed,
+   * partial-index-backed queries: campaigns with slots free, contacts still pending. Polling
+   * faster would not dial sooner -- the limit is campaign and organization concurrency, not
+   * how often we look.
+   */
+  CAMPAIGN_WORKER_POLL_INTERVAL_MS: z.coerce.number().int().min(250).max(60_000).default(2_000),
+  /** Campaigns one tick will dispatch for, so a hundred live campaigns cannot starve the tail. */
+  CAMPAIGN_WORKER_MAX_CAMPAIGNS_PER_TICK: z.coerce.number().int().min(1).max(500).default(25),
+  CAMPAIGN_WORKER_MAX_MESSAGES_PER_TICK: z.coerce.number().int().min(1).max(500).default(50),
   /** How stale a SIP binding's last observation may get before it is checked again. */
   TELEPHONY_SIP_RECONCILE_INTERVAL_MS: z.coerce.number().int().min(30_000).max(3_600_000).default(300_000),
   /**

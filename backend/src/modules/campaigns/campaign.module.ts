@@ -2,6 +2,14 @@ import { Module } from "@nestjs/common";
 import { ApiKeyModule } from "../api-keys/api-key.module.js";
 import { AuthModule } from "../auth/auth.module.js";
 import { CallModule } from "../calls/call.module.js";
+import { WebhookModule } from "../webhooks/webhook.module.js";
+import { CampaignCapacityService } from "./campaign-capacity.service.js";
+import { CampaignDispatchService } from "./campaign-dispatch.service.js";
+import { CampaignLifecycleService } from "./campaign-lifecycle.service.js";
+import { HttpPredialClient, PREDIAL_CLIENT } from "./campaign-predial.client.js";
+import { CampaignPredialService } from "./campaign-predial.service.js";
+import { CampaignServerMessagePublisher } from "./campaign-server-message.publisher.js";
+import { CampaignWorkerConsumer } from "./campaign-worker.consumer.js";
 import { DashboardCampaignController, PublicCampaignController } from "./campaign.controller.js";
 import { CampaignService } from "./campaign.service.js";
 
@@ -17,9 +25,26 @@ import { CampaignService } from "./campaign.service.js";
  * campaigns exist, which is what keeps the dependency acyclic and the Call domain honest.
  */
 @Module({
-  imports: [CallModule, AuthModule, ApiKeyModule],
+  imports: [CallModule, AuthModule, ApiKeyModule, WebhookModule],
   controllers: [PublicCampaignController, DashboardCampaignController],
-  providers: [CampaignService],
-  exports: [CampaignService],
+  providers: [
+    CampaignService,
+    CampaignCapacityService,
+    CampaignLifecycleService,
+    CampaignPredialService,
+    CampaignDispatchService,
+    CampaignServerMessagePublisher,
+    CampaignWorkerConsumer,
+    { provide: PREDIAL_CLIENT, useClass: HttpPredialClient },
+  ],
+  exports: [
+    CampaignService,
+    CampaignCapacityService,
+    CampaignLifecycleService,
+    CampaignDispatchService,
+    CampaignPredialService,
+    CampaignServerMessagePublisher,
+    CampaignWorkerConsumer,
+  ],
 })
 export class CampaignModule {}

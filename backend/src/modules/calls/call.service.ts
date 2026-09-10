@@ -134,6 +134,64 @@ export class CallService {
           if (!reserved.length) throw new IdempotencyRaceError();
         }
 
+        const admitted = await this.admitTx(tx, orgId, input, context, now, batchId);
+        const created = admitted.rows;
+        const response = admitted.entities;
+        const result: CallEntity | CallEntity[] = response.length === 1 ? response[0]! : response;
+        if (idempotencyKey) {
+          await tx.update(idempotencyKeys).set({
+            resourceId: created.length === 1 ? created[0]!.id : batchId,
+            responseStatus: 201,
+            responseBody: result,
+          }).where(and(
+            eq(idempotencyKeys.orgId, orgId),
+            eq(idempotencyKeys.route, idempotencyRoute),
+            eq(idempotencyKeys.key, idempotencyKey),
+          ));
+        }
+        return result;
+      });
+    } catch (error) {
+      if (error instanceof IdempotencyRaceError && idempotencyKey) {
+        const replay = await this.readIdempotencyReplay(orgId, idempotencyRoute, idempotencyKey, hash, true);
+        if (replay) return replay;
+      }
+      throw error;
+    }
+  }
+
+
+  /**
+   * Admit one or more Calls inside the CALLER'S transaction.
+   *
+   * This is the whole of what it means to create a Call: target resolution, runtime version
+   * resolution, the frozen Squad universe, provider account selection, the Call rows, their
+   * dispatch jobs, their first state transition, their platform events and their audit rows.
+   *
+   * Extracted rather than reimplemented so that Campaigns can create a Call without going
+   * anywhere near HTTP. A campaign worker posting to its own `POST /call` would be two
+   * transactions pretending to be one -- there would be a window in which a Call exists and
+   * the contact that caused it does not know, and no amount of retrying closes it. Calling
+   * this inside the same transaction that marks the contact dispatched closes it structurally.
+   *
+   * It is also what keeps a campaign's Call ORDINARY. There is no campaign-shaped Call path to
+   * drift from this one, because there is only this one.
+   *
+   * The caller owns the transaction, the authority clock and any idempotency; this owns the
+   * admission. It does not read or write `idempotency_keys` -- a campaign's exactly-once
+   * guarantee comes from the contact's own state and the unique `call_id`, not from a key.
+   */
+  async admitTx(
+    tx: any,
+    orgId: string,
+    input: CreateCallInput,
+    context: CreateContext,
+    now: Date,
+    batchId: string | null = null,
+  ): Promise<{ rows: CallRow[]; entities: CallEntity[] }> {
+    this.assertSupportedTarget(input);
+    const isWeb = input.transport?.type === "web";
+    const customers = isWeb ? [undefined] : (input.customers ?? [input.customer!]);
         if (!isWeb) await this.assertPhoneNumberTx(tx, orgId, input.phoneNumberId!);
         const target = await this.resolveTargetTx(tx, orgId, input, context.principal);
         const assistantId = target.assistantId;
@@ -280,35 +338,20 @@ export class CallService {
           createdAt: now,
         })));
 
-        const subscriptionLimits = await this.readSubscriptionLimitsTx(tx, orgId);
-        const insertedById = new Map(insertedRows.map((row) => [row.id, row]));
-        const created: CallRow[] = plans.map(({ callId }) => {
-          const row = insertedById.get(callId);
-          if (!row) throw new Error(`Call insert result is missing ${callId}.`);
-          return row;
-        });
-        const response = created.map((row) => serializeCall(row, subscriptionLimits, { squadId: row.squadId }));
-        const result: CallEntity | CallEntity[] = response.length === 1 ? response[0]! : response;
-        if (idempotencyKey) {
-          await tx.update(idempotencyKeys).set({
-            resourceId: created.length === 1 ? created[0]!.id : batchId,
-            responseStatus: 201,
-            responseBody: result,
-          }).where(and(
-            eq(idempotencyKeys.orgId, orgId),
-            eq(idempotencyKeys.route, idempotencyRoute),
-            eq(idempotencyKeys.key, idempotencyKey),
-          ));
-        }
-        return result;
-      });
-    } catch (error) {
-      if (error instanceof IdempotencyRaceError && idempotencyKey) {
-        const replay = await this.readIdempotencyReplay(orgId, idempotencyRoute, idempotencyKey, hash, true);
-        if (replay) return replay;
-      }
-      throw error;
-    }
+    const subscriptionLimits = await this.readSubscriptionLimitsTx(tx, orgId);
+    // Annotated because the transaction handle is untyped here: this primitive is called from
+    // the Calls domain and from the Campaign worker, and typing the handle would couple it to
+    // one caller's transaction type.
+    const insertedById = new Map((insertedRows as CallRow[]).map((row) => [row.id, row]));
+    const rows: CallRow[] = plans.map(({ callId }) => {
+      const row = insertedById.get(callId);
+      if (!row) throw new Error(`Call insert result is missing ${callId}.`);
+      return row;
+    });
+    return {
+      rows,
+      entities: rows.map((row) => serializeCall(row, subscriptionLimits, { squadId: row.squadId })),
+    };
   }
 
   async get(orgId: string, id: string, principal?: Principal): Promise<CallEntity> {
