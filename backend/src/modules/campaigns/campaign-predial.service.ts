@@ -126,12 +126,22 @@ export class CampaignPredialService {
     const body = JSON.stringify(this.buildPayload(campaign, contact));
     const headers = await this.buildHeaders(campaign, attemptId, body);
 
-    const outcome = await this.client.ask({
-      url: stored.url,
-      body,
-      headers,
-      timeoutMs: stored.timeoutSeconds * 1000,
-    });
+    // Guarded, because "never throws" has to be enforced here rather than assumed of the
+    // client. A throw would propagate out of the dispatch loop and abort the whole worker tick,
+    // taking every OTHER campaign down with one campaign's unreachable server -- and it would
+    // do it while a capacity slot was held. An exception is an ambiguous answer like any other,
+    // and ambiguous answers do not place calls.
+    let outcome: PredialOutcome;
+    try {
+      outcome = await this.client.ask({
+        url: stored.url,
+        body,
+        headers,
+        timeoutMs: stored.timeoutSeconds * 1000,
+      });
+    } catch {
+      outcome = { decision: "failed", code: "transport_error" };
+    }
 
     // Ids, a decision and a classified code. Never the destination, the name, the variables or
     // anything the server sent back.

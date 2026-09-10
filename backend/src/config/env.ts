@@ -124,6 +124,15 @@ const EnvSchema = z.object({
   /** Campaigns one tick will dispatch for, so a hundred live campaigns cannot starve the tail. */
   CAMPAIGN_WORKER_MAX_CAMPAIGNS_PER_TICK: z.coerce.number().int().min(1).max(500).default(25),
   CAMPAIGN_WORKER_MAX_MESSAGES_PER_TICK: z.coerce.number().int().min(1).max(500).default(50),
+  /**
+   * The request body ceiling for Campaign create, which is the only route allowed past the
+   * global 1 MiB limit.
+   *
+   * 16 MiB by default: enough for the contracted 10,000 contacts each carrying a name and a
+   * realistic set of dynamic variables, and far below the File upload ceiling. See
+   * `campaign-create-body.ts` for why the global limit is not raised instead.
+   */
+  CAMPAIGN_MAX_CREATE_BODY_BYTES: z.coerce.number().int().min(1_048_576).max(67_108_864).default(16_777_216),
   /** How stale a SIP binding's last observation may get before it is checked again. */
   TELEPHONY_SIP_RECONCILE_INTERVAL_MS: z.coerce.number().int().min(30_000).max(3_600_000).default(300_000),
   /**

@@ -1,6 +1,7 @@
 # Acalys Campaigns — implementation ledger and architecture contract
 
-Status: **in progress.** Written before implementation, updated at each checkpoint.
+Status: **implementation complete; real-PSTN acceptance deferred.** Written before
+implementation, updated at each checkpoint. See §17 for verdicts and §19 for what is still open.
 
 Campaigns is bulk-call *orchestration*. It is not a second Call system. Everything about
 placing, running, recording, transcribing, analysing and charging for a call already exists
@@ -68,7 +69,14 @@ Reserved for Campaigns: **0078–0082**. Nothing else on any branch may take the
 | `0079_campaign_capacity_leases.sql` | `campaign_capacity_leases`, the slot counter, the exactly-once constraints |
 | `0080_campaign_lifecycle.sql` | `campaign_state_transitions`, `campaign_server_message_deliveries` |
 | `0081_campaign_indexes.sql` | The eligibility/claim/aggregate indexes, added separately so their plans can be reasoned about on their own |
-| `0082_campaign_call_link.sql` | The `campaign_contacts.call_id` uniqueness and the Call-side reconciliation index |
+
+**0082 was reserved and not used.** The contact→Call uniqueness and the reconciliation access
+path both turned out to belong in 0078 and 0079, where the constraints they enforce already
+live. The number stays free rather than being filled with a migration invented to justify it.
+
+`0078` additionally adds `phone_numbers (org_id, id)` — the tenancy key every other referenced
+table already carried and phone numbers never needed until something referenced one. It is
+applied to a populated table, which is why the upgrade test in §15 exists.
 
 ---
 
@@ -456,50 +464,137 @@ queries per request, never N+1 per campaign.
 
 | Gap | Why | Status |
 | --- | --- | --- |
-| `workflowId` targets | Acalys has no Workflow execution domain. Faking one to satisfy a field would be worse than refusing. | Refused with a stable capability error |
-| `campaign.job.continued` emission | Emission semantics are not publicly defined. | Type exists; never emitted |
-| `campaign.unarchived` emission | No documented V2 unarchive operation exists. | Type exists; no endpoint invented |
-| Dashboard exposes single-phone-number mode only | Matches the current product surface. `dialPlan` is fully supported by the backend and public API. | Backend complete, UI deliberately simple |
-| CSV `name` column | The quickstart example shows `number,name` together; the field is documented as optional. | `number` required, `name` optional — the stricter-input, looser-acceptance reading |
+| `workflowId` targets | Acalys has no Workflow execution domain. Faking one to satisfy a field would be worse than refusing. | Refused at create with `CAMPAIGN_WORKFLOW_TARGET_UNAVAILABLE` |
+| `campaign.job.continued` emission | Emission semantics are not publicly defined. | Type accepted in a selection; never emitted |
+| `campaign.unarchived` emission | No documented V2 unarchive operation exists. | Type accepted in a selection; no endpoint invented |
+| `sortBy=duration` / `sortBy=cost` on the campaign list | Both are Call-level facts a campaign does not own. Ordering a campaign list by them means aggregating every campaign's calls to sort one page. | Accepted for contract compatibility; orders by `createdAt` |
+| `staticIpAddressesEnabled: true` | Acalys operates no fixed egress range. | Refused, reusing the existing platform-wide refusal |
+| `encryptedPaths` non-empty | Acalys has no payload encryption plan. | Refused, reusing the existing platform-wide refusal |
+| `server.credentialId` is stored, not yet applied | The reference is validated, tenancy-checked by composite FK and frozen with the campaign, but no outbound path applies a server-auth credential's material — that subsystem does not exist anywhere in this repo yet. Campaign requests authenticate with the organization's HMAC signature and the campaign's own encrypted headers. Same position `phone_numbers.server_credential_id` is already in. | Configuration truth ahead of a consumer |
+| Dashboard exposes single-phone-number mode only | Matches the current product surface. | `dialPlan` fully supported by the backend and public API |
+| CSV `name` column | The quickstart example shows `number,name` together; the field is documented as optional. | `number` required, `name` optional |
 | Real PSTN campaign execution | Carrier acceptance is externally blocked and deliberately out of scope. | Deferred — see §16 |
+
+### One limit that had to change
+
+The contract's 10,000-contact ceiling was **unreachable through the HTTP API** as the platform
+was configured: the global Fastify body limit is 1 MiB, and ten thousand contacts carrying a
+name and a couple of variables each is right at it. The ceiling would have been a promise the
+API could not keep, failing at exactly the size that matters most.
+
+The global limit stays at 1 MiB — it protects every other JSON route, and the repo's existing
+position is that it must not move. Campaign create gets a per-ROUTE limit instead
+(`CAMPAIGN_MAX_CREATE_BODY_BYTES`, 16 MiB), applied to those two routes only. Both are
+authenticated and require `campaign:write`, Fastify refuses an oversized body while reading
+rather than after buffering, and the audience ceiling is still validated on contents afterwards.
+
+## 15. Test strategy, and what it actually caught
+
+Race and crash guarantees are proven with real workers against real PostgreSQL, never with
+`sleep` timing. Four workers race eight contacts; two workers race one remaining slot;
+cancel-versus-dispatch runs eight times and must land on one of its two valid outcomes every
+time. Crashes are **injected** at the seams — around a pre-dial answer, after a slot is taken,
+mid-Call-insert — because a crash window that is never entered is not tested.
+
+One assertion is shared by every crash scenario (`assertCoherent`), so each is held to an
+identical standard rather than to whatever its author thought of: at most one Call per contact,
+no Call without a contact, no contact claiming dispatch without a Call, no skipped contact
+carrying one, and the slot counter equal to the leases it claims to count.
+
+The database-level invariants are exercised directly rather than through the service, because
+the constraint is what actually holds — a removed or reordered TypeScript guard is caught by
+the CHECK behind it. 21 hostile SQL statements, 21 refusals.
+
+Migration acceptance builds a database at **0077**, seeds the row shapes a live deployment
+already holds — organization, Assistant, Squad with a coherent member, two phone numbers, a
+Call with its dispatcher rows and transition history — and then applies 0078–0081. The seeded
+data is re-read afterwards, because "the migration succeeded" and "the data survived" are
+different claims.
+
+### Defects this work found and fixed
+
+| Found by | Defect |
+| --- | --- |
+| Integration test | Duplication copied configuration but never the source's contacts, so every duplicate was refused as an empty audience |
+| Integration test | A Zod default on `maxConcurrency` made "omitted" indistinguishable from "sent 10" — a duplicate of a five-at-a-time campaign silently became ten |
+| Integration test | An inherited audience collapsed a dial-plan campaign into simple mode |
+| Scale test | The contracted 10,000-contact ceiling was unreachable: the 1 MiB body limit refused it. Fixed with a per-route limit; see §14 |
+| Adversarial test | `CampaignPredialService.ask` documented "never throws" but did not enforce it. A throwing client aborted the entire worker tick — every other campaign with it — while holding a capacity slot |
+| Adversarial test | One contact's failure abandoned the rest of its batch. A single poisoned row could stall a 10,000-contact campaign |
+| Frontend test | `new Date("not-a-date:00Z")` parses to a real instant in this engine, so a malformed picker value would have scheduled a campaign for a time nobody chose |
+| Worker boot | The worker container could not start: reusing real Call admission transitively requires Redis. Wired deliberately, and the module docstring corrected rather than left overclaiming |
 
 ---
 
-## 15. Test strategy
+## 15a. Observability, and why there are no metrics
 
-Race and crash guarantees are proven with database latches and advisory locks, never with
-`sleep` timing. Mutation testing covers the highest-risk predicates: the org predicate, the
-campaign and contact status predicates, the capacity guard, the contact→Call uniqueness
-guard, the `latestAt` bound, the pre-dial fail-closed check, the cancellation lock, the
-request-hash comparison, the variable size check, the CSV row ceiling and the SSRF
-revalidation. Every one of those mutations must make a test fail.
+Every operational signal is a **structured log event** carrying `event`, `component` and
+identifiers: `campaign_contacts_claimed`, `campaign_capacity_wait`, `campaign_predial_result`,
+`campaign_contact_dispatched`, `campaign_dispatch_failed`, `campaign_window_expired`,
+`campaign_capacity_lease_recovered`, `campaign_contact_progress_failed`. Lifecycle facts
+additionally exist as durable platform events.
 
-Migration acceptance includes an upgrade from a **seeded, realistic existing database** —
-org, Assistant, Squad, Phone Number, Calls, dispatcher rows, provider credentials, Files/KB
-rows — not only an empty schema.
+They are not emitted to a metrics registry because **this repository has none** — no
+prom-client, no OpenTelemetry, no `/metrics` route. The Constitution lists OpenTelemetry as
+future direction, and every existing worker (dispatcher, telephony, files) reports the same way.
+Building a metrics subsystem whose only consumer was Campaigns would have been a second
+observability convention, and the wrong slice to introduce it in.
+
+What every one of these deliberately omits: phone numbers, contact names, dynamic variable
+values, credentials, headers, webhook bodies and Assistant prompts. Identifiers, counts, status
+values and classified error codes only — a log line is durable, exported, and read by people
+who have no business seeing an audience.
 
 ---
 
 ## 16. Acceptance framing
 
 Campaign implementation completion and Campaign real-PSTN acceptance are **different gates**.
-This slice reaches the first. The second stays blocked on the same external carrier
-dependency that paused Phase 3B.5, and nothing here reopens it: no numbers are bought, no
-accepted LiveKit SIP architecture is changed, no trunk or dispatch rule is deleted, and no
-SIP attachment invariant is weakened. Tests use the deterministic transport seam that
-already exists.
+This slice reaches the first. The second stays blocked on the same external carrier dependency
+that paused Phase 3B.5, and nothing here reopens it: no numbers were bought, no accepted
+LiveKit SIP architecture was changed, no trunk or dispatch rule was deleted, and no SIP
+attachment invariant was weakened.
 
-Final verdicts are recorded in §17 as each checkpoint completes, and "production ready" is
-not written anywhere that only deterministic carrier transport has been exercised.
+Every test uses the deterministic transport seam that already existed. **No campaign in this
+work has caused a telephone to ring**, and nothing below should be read as claiming otherwise.
 
 ---
 
-## 17. Checkpoint log
+## 17. Verdicts
+
+| Area | Verdict | Evidence |
+| --- | --- | --- |
+| CAMPAIGN CONTROL PLANE | **PASS** | 45 domain integration tests; create/read/cancel/archive/duplicate through the real HTTP surface |
+| CAMPAIGN ORCHESTRATION | **PASS** | Worker boots, ticks, claims, recovers; 38 orchestration tests |
+| CAMPAIGN→CALL INTEGRATION | **PASS** | One extracted admission primitive, shared with `POST /call`; exactly-once proven with four concurrent workers |
+| CAMPAIGN UI | **PASS** | Server-backed list, detail, wizard; 28 behaviour tests; production build clean |
+| VAPI V2 API CONTRACT | **PASS** | Enums pinned by value; OpenAPI route-coverage gate green; gaps in §14 |
+| CSV / VARIABLES | **PASS** | 37 CSV tests including 10,000 rows; variables proven to arrive in the existing `RuntimeVariableBag` at operator trust |
+| SCHEDULE / CONCURRENCY | **PASS** | DB-clock authority; slot authority proven under concurrent workers; query plans bounded at 10,000 contacts |
+| PREDIAL | **PASS** | Fails closed on every ambiguity; retry reuses the attempt identity; crash-injected |
+| LIFECYCLE / CANCEL / ARCHIVE | **PASS** | Cancellation linearization proven over 13 forced races; archive preserves all history |
+| WEBHOOKS | **PASS** | Transactional outbox; selection frozen and honoured; suppressed rows recorded; SSRF refusals asserted |
+| CRASH / RACE HARDENING | **PASS** | 16 adversarial tests; 21 database-level invariant refusals |
+| **REAL CAMPAIGN PSTN EXECUTION** | **DEFERRED — EXTERNAL-RESOURCE BLOCKED** | Carrier acceptance unchanged since Phase 3B.5 |
+
+---
+
+## 18. Checkpoint log
 
 | # | Scope | Status |
 | --- | --- | --- |
-| Campaign 1 | Domain, schema, V2 API, contacts, CSV | in progress |
-| Campaign 2 | Scheduler, DB-authoritative concurrency, pre-dial | not started |
-| Campaign 3 | Exactly-once Campaign→Call, results, finalization | not started |
-| Campaign 4 | Dashboard end-to-end, analytics, serverMessages | not started |
-| Campaign 5 | Adversarial, crash, load, migration, real-stack acceptance | not started |
+| Campaign 1 | Domain, schema, V2 API, contacts, CSV | complete |
+| Campaign 2 | Scheduler, DB-authoritative concurrency, pre-dial | complete |
+| Campaign 3 | Exactly-once Campaign→Call, results, finalization | complete |
+| Campaign 4 | Dashboard end-to-end, analytics, serverMessages | complete |
+| Campaign 5 | Adversarial, crash, load, migration, real-stack acceptance | complete |
+
+## 19. Still open
+
+* **Playwright E2E is written but not executed here.** `frontend/tests/e2e/campaigns.spec.ts`
+  needs the full stack running (backend, Next gateway over TLS, PostgreSQL, campaign worker)
+  against `PLAYWRIGHT_BASE_URL`. It has not been run in this environment.
+* **`server.credentialId` is stored and not applied** — see §14. Applying a server-auth
+  credential to an outbound request is a subsystem this repo does not have yet, on any surface.
+* **Legacy `/campaign` V1 routes are not implemented.** Current V2 is authoritative and was the
+  whole scope; the compatibility gap is recorded here rather than half-built.

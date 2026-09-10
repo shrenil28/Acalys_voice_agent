@@ -102,6 +102,10 @@ export class CampaignWorkerConsumer implements OnModuleDestroy {
     const config = env();
 
     const { recovered } = await this.capacity.recoverExpired({ limit: 100 });
+    // Deliveries whose worker died mid-request. Without this a message left in `delivering`
+    // would never be picked up again -- the claim query only looks at pending and failed --
+    // and the customer would silently stop receiving that campaign's messages.
+    const { recovered: recoveredDeliveries } = await this.publisher.recoverStalledDeliveries();
     const { activated } = await this.lifecycle.activateDueCampaigns();
     const { reconciled } = await this.lifecycle.reconcileTerminalCalls();
     const { expired } = await this.lifecycle.expireDispatchWindows();
@@ -120,6 +124,9 @@ export class CampaignWorkerConsumer implements OnModuleDestroy {
     // Last, so every message published reports a state that is already committed.
     const { published } = await this.publisher.publishBatch(workerId, config.CAMPAIGN_WORKER_MAX_MESSAGES_PER_TICK);
 
-    return { recovered, activated, reconciled, expired, dispatched, finalized, published };
+    return {
+      recovered: recovered + recoveredDeliveries,
+      activated, reconciled, expired, dispatched, finalized, published,
+    };
   }
 }

@@ -7,6 +7,7 @@ import postgres from "postgres";
 import { AppModule } from "../../src/app.module.js";
 import { ApiExceptionFilter } from "../../src/common/errors/api-exception.filter.js";
 import { runMigrations } from "../../src/bin/migrate.js";
+import { configureCampaignCreateBodyLimit } from "../../src/modules/campaigns/campaign-create-body.js";
 import { configureFileUploadBodyParser } from "../../src/modules/files/file-upload-body.js";
 
 export async function recreateTestDatabase(): Promise<void> {
@@ -32,6 +33,7 @@ export async function createIntegrationApp(): Promise<NestFastifyApplication> {
   // Registered exactly as production does, from the same helper: an upload limit that
   // differed between the tests and the server would make the tests prove nothing.
   configureFileUploadBodyParser(app.getHttpAdapter().getInstance() as never);
+  configureCampaignCreateBodyLimit(app.getHttpAdapter().getInstance() as never);
   await app.register(cookie as any);
   app.useGlobalFilters(new ApiExceptionFilter());
   await app.init();
@@ -68,6 +70,7 @@ export async function createIntegrationAppWith(
   const adapter = new FastifyAdapter({ logger: false, bodyLimit: 1024 * 1024 });
   const app = moduleRef.createNestApplication<NestFastifyApplication>(adapter, { logger: false });
   configureFileUploadBodyParser(app.getHttpAdapter().getInstance() as never);
+  configureCampaignCreateBodyLimit(app.getHttpAdapter().getInstance() as never);
   await app.register(cookie as any);
   app.useGlobalFilters(new ApiExceptionFilter());
   await app.init();

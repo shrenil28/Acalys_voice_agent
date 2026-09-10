@@ -7,6 +7,7 @@ import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import type { Principal } from "../../common/http/request-context.js";
 import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js";
 import { CallService } from "../calls/call.service.js";
+import type { CreateCallInput } from "../calls/call.schemas.js";
 import { CampaignCapacityService, type CampaignSlot } from "./campaign-capacity.service.js";
 import { CampaignPredialService, MAX_PREDIAL_ATTEMPTS } from "./campaign-predial.service.js";
 import { buildCallInputOverrides } from "./campaign-variables.js";
@@ -84,7 +85,31 @@ export class CampaignDispatchService {
     const result = { claimed: claims.length, dispatched: 0, skipped: 0, predialFailed: 0, failed: 0 };
 
     for (const claim of claims) {
-      const outcome = await this.progressClaim(claim, workerId);
+      // One contact's failure must not abandon the rest of the batch, nor the campaigns after
+      // this one in the tick. A campaign is up to ten thousand contacts; a single poisoned row
+      // taking the other 9,999 down with it -- while holding their slots -- would turn a small
+      // problem into a stalled campaign.
+      let outcome: Awaited<ReturnType<CampaignDispatchService["progressClaim"]>>;
+      try {
+        outcome = await this.progressClaim(claim, workerId);
+      } catch (error) {
+        this.logger.error({
+          event: "campaign_contact_progress_failed",
+          component: "campaign_dispatch",
+          campaignId,
+          contactId: claim.contact.id,
+          errorName: error instanceof Error ? error.name : typeof error,
+          errorMessage: sanitizeDiagnosticMessage(
+            error instanceof Error ? error.message : error,
+            { fallback: "contact progress failed", limit: 300 },
+          ),
+        });
+        // The slot is returned rather than held until its lease expires: the contact stays
+        // pending and a later tick retries it, which is the same outcome by a faster route.
+        await this.releaseSlot(claim.campaign, claim.slot, "dispatch_failed").catch(() => undefined);
+        result.failed += 1;
+        continue;
+      }
       if (outcome === "dispatched") result.dispatched += 1;
       else if (outcome === "skipped") result.skipped += 1;
       else if (outcome === "predial_failed") result.predialFailed += 1;
@@ -140,6 +165,26 @@ export class CampaignDispatchService {
         if (!contact) continue;
         claims.push({ campaign, contact, slot });
       }
+      if (claims.length > 0) {
+        this.logger.log({
+          event: "campaign_contacts_claimed",
+          component: "campaign_dispatch",
+          campaignId,
+          claimed: claims.length,
+          workerId,
+        });
+      } else if (contacts.length > 0) {
+        // Contacts were available and none could be taken: the campaign is at its limit. Worth
+        // a signal, because "nothing is dialing" and "everything is dialing" look identical
+        // from the outside otherwise.
+        this.logger.log({
+          event: "campaign_capacity_wait",
+          component: "campaign_dispatch",
+          campaignId,
+          heldSlots: held,
+          maxConcurrency: campaign.maxConcurrency,
+        });
+      }
       return claims;
     });
   }
@@ -147,7 +192,7 @@ export class CampaignDispatchService {
   /**
    * Ask, then dial. Every exit releases the slot exactly once.
    */
-  private async progressClaim(
+  async progressClaim(
     claim: { campaign: CampaignRow; contact: CampaignContactRow; slot: CampaignSlot },
     workerId: string,
   ): Promise<"dispatched" | "skipped" | "predial_failed" | "failed" | "deferred"> {
@@ -262,8 +307,17 @@ export class CampaignDispatchService {
               ...(current.email ? { email: current.email } : {}),
               ...(current.externalId ? { externalId: current.externalId } : {}),
             },
-            // Campaign-level overrides deep-merged with this contact's, then handed over as an
-            // ordinary Call input. The existing variable system does the rest.
+            /**
+             * Campaign-level overrides deep-merged with this contact's, then handed over as an
+             * ordinary Call input. The existing variable system does the rest.
+             *
+             * The cast is narrow and deliberate: both sides came out of jsonb columns that
+             * `assertSafeJsonObject` validated on the way in and that are immutable afterwards,
+             * so they really are JSON -- the merge helper is simply generic over
+             * `Record<string, unknown>` because it does not depend on the Call domain's types.
+             * Everything else in this object is checked properly, which is the point of not
+             * casting the whole argument.
+             */
             assistantOverrides: buildCallInputOverrides({
               targetKind: live.targetKind,
               campaignAssistantOverrides: live.assistantOverrides ?? {},
@@ -271,8 +325,8 @@ export class CampaignDispatchService {
               contactAssistantOverrides: current.assistantOverrides ?? {},
               contactSquadOverrides: current.squadOverrides ?? {},
               contactName: current.name,
-            }) as never,
-          } as never,
+            }) as CreateCallInput["assistantOverrides"],
+          },
           { principal: this.workerPrincipal(live.orgId), requestId: undefined },
           now,
         );
