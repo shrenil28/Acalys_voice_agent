@@ -392,6 +392,24 @@ and `campaign.started`; contact → dispatched and `contact.dispatched`; contact
 `contact.skipped`. No state/event split-brain. Delivery is at-least-once with stable event
 identity; state mutation stays exactly-once.
 
+### An empty `serverMessages` selection
+
+The public material does not characterize `serverMessages: []` versus omitting the field, so
+Acalys makes the distinction explicit rather than collapsing it:
+
+```text
+serverMessages omitted   ->  serverMessagesSelected = false
+                             nothing delivered; the field is ABSENT from a read
+serverMessages: []       ->  serverMessagesSelected = true
+                             nothing delivered; the field reads back as []
+```
+
+Both deliver nothing, which is the only sane reading of an empty selection. They differ in
+what a read reports, because "I chose none" and "I did not choose" are different statements
+and a campaign is immutable — the operator cannot revisit the question later, so the record of
+which one they made is worth keeping. A non-empty selection still requires a server URL; an
+empty one does not, because it promises nothing.
+
 ### `campaign.unarchived` and `campaign.job.continued`
 
 Both are in the current official enum, so both exist in our compatibility enum and event
