@@ -202,7 +202,8 @@ export class LiveKitSipBindingService {
       let observation = await admin.observe(bindingId);
       let mismatches = sipObservationMismatches(spec, observation, bindingId);
 
-      if (mismatches.length === 0 && row.status === "ready" && row.observedRevision === revision) {
+      if (mismatches.length === 0 && row.status === "ready" && row.observedRevision === revision
+        && row.remoteSecretGeneration === row.secretGeneration) {
         // Converged, and it was already recorded as converged. Nothing to write but the fact
         // that it was checked.
         await this.recordObserved(row.id);
@@ -214,6 +215,9 @@ export class LiveKitSipBindingService {
       if (!observation.trunk) {
         const trunkId = await this.createTrunk(admin, spec, password, bindingId);
         await this.recordRemote(row.id, { remoteInboundTrunkId: trunkId });
+        // The create applied this secret, so that IS the write evidence. Recording it here
+        // rather than issuing a redundant update keeps first provisioning to one round trip.
+        await this.recordRemoteSecretGeneration(row.id, row.secretGeneration);
         observation = await admin.observe(bindingId);
       }
       if (!observation.trunk) {
@@ -221,6 +225,16 @@ export class LiveKitSipBindingService {
         // it, so this is a failure the reconciler retries rather than a state to settle in.
         return this.recordFailure(row.id, "sip_trunk_not_observable");
       }
+
+      /**
+       * Make the provider hold the credential this binding says it should, BEFORE anything
+       * declares the binding answerable.
+       *
+       * LiveKit does not return an inbound trunk's password, so this is the only evidence
+       * available that a rotated secret actually landed. Applying it before the dispatch rule
+       * and the readback means a pass that fails here cannot go on to record `ready`.
+       */
+      await this.applySecret(admin, row, spec, observation.trunk.id, password);
 
       if (!observation.dispatchRule) {
         const ruleId = await this.createRule(admin, spec, observation.trunk.id, bindingId);
@@ -250,6 +264,22 @@ export class LiveKitSipBindingService {
     }
   }
 
+  /**
+   * Write evidence that the provider accepted exactly this generation.
+   *
+   * Guarded on the generation still being the one that was applied, so a rotation that started
+   * while this pass was in flight cannot be credited with a secret it never sent.
+   */
+  private async recordRemoteSecretGeneration(bindingId: string, generation: number): Promise<void> {
+    await this.database.db.update(livekitSipBindings).set({
+      remoteSecretGeneration: generation,
+      updatedAt: sql`clock_timestamp()`,
+    }).where(and(
+      eq(livekitSipBindings.id, bindingId),
+      eq(livekitSipBindings.secretGeneration, generation),
+    ));
+  }
+
   /** Record that a converged binding was checked, without touching what it says. */
   private async recordObserved(bindingId: string): Promise<void> {
     await this.database.db.update(livekitSipBindings).set({
@@ -258,15 +288,20 @@ export class LiveKitSipBindingService {
   }
 
   /**
-   * The binding a call may be answered with, read locally.
+   * The binding a NEW call may be admitted against.
    *
-   * Everything the readiness check needs is proven here: the row is ready, both remote ids
-   * exist (the database refuses `ready` without them), the project is still one this
-   * deployment serves and still resolves to the SAME account the binding names, and the SIP
-   * credential still decrypts. Any one of those failing is a `null`, never a fallback -- an
-   * organization whose project moved must not have its calls carried by the previous one.
+   * Deliberately a different question from `usableForFrozenCall` below, and the two must never
+   * be answered by one method. This one asks "where should the next call go", so it consults
+   * the organization's CURRENT project and refuses a binding that has been retired. The other
+   * asks "can the call that already chose this binding still be carried", where the current
+   * project is irrelevant and retirement is not a reason to refuse.
+   *
+   * Everything it needs is proven locally: the row is ready -- which the database refuses
+   * without both remote ids, a matching observation, and a credential LiveKit has accepted --
+   * the project still resolves to the SAME account the binding names and is still served, and
+   * the SIP credential still decrypts. Any one failing is `null`, never a fallback.
    */
-  async readyBindingFor(orgId: string): Promise<ReadySipBinding | null> {
+  async eligibleBindingForNewCall(orgId: string): Promise<ReadySipBinding | null> {
     let project;
     try {
       project = await this.projects.forOrganization(orgId);
@@ -299,15 +334,39 @@ export class LiveKitSipBindingService {
   }
 
   /**
-   * The exact binding a call already froze, resolved by id.
+   * The exact binding a call already froze -- if it can still carry one.
    *
-   * Never by the organization's current project. A call that was admitted against one binding
-   * keeps it for its whole life, so a customer who changes their LiveKit project between two
-   * webhook deliveries does not move a ringing call onto a trunk it never dialled.
+   * Never resolved through the organization's current project. A call admitted against one
+   * binding keeps it for its whole life, so a customer who changes their LiveKit project
+   * between two webhook deliveries does not move a ringing call onto a trunk it never dialled.
+   *
+   * ## Health is checked, and retirement is not
+   *
+   * Retirement means "no NEW call may choose this"; it says nothing about whether the calls
+   * that already did can still be carried, so it is not a reason to refuse here.
+   *
+   * Health is. An earlier version returned any binding whose remote ids were still recorded,
+   * which meant a call could be answered into a trunk observed to be broken -- and, because
+   * the controller's readiness gate had passed against whatever project the organization had
+   * moved to since, nothing upstream would have noticed. `status = 'ready'` is the database's
+   * own statement that both remote objects match what was wanted and that LiveKit has accepted
+   * the current credential. Anything else fails closed, with no fallback to another project.
    */
-  async frozenBinding(bindingId: string): Promise<ReadySipBinding | null> {
+  async usableForFrozenCall(bindingId: string): Promise<ReadySipBinding | null> {
     const row = await this.readBinding(bindingId);
-    if (!row || !row.remoteInboundTrunkId || !row.remoteDispatchRuleId) return null;
+    if (!row || row.status !== "ready") return null;
+    if (!row.remoteInboundTrunkId || !row.remoteDispatchRuleId) return null;
+    // The account must still resolve, and to the same project the binding names. A revoked or
+    // unserved credential is a binding that cannot carry a call, however healthy the row looks.
+    try {
+      await this.projects.forFrozenProject(row.orgId ?? "", {
+        serverUrl: row.projectServerUrl,
+        source: row.projectSource,
+        credentialId: row.projectCredentialId,
+      });
+    } catch {
+      return null;
+    }
     let password: string;
     try {
       password = this.decryptPassword(row);
@@ -349,6 +408,86 @@ export class LiveKitSipBindingService {
    * credential has become unusable is stood down so the project can be provisioned again by a
    * credential that works.
    */
+
+  /**
+   * Rotate this binding's SIP credential, once nothing can still present the old one.
+   *
+   * ## Why rotation has to be fenced
+   *
+   * One wildcard trunk means one credential, and an answering document already emitted carries
+   * it. Changing what LiveKit expects while a call may still send or replay its INVITE would
+   * invalidate a credential the carrier is about to use, and the caller would simply never
+   * connect -- with nothing on either side reporting a failure.
+   *
+   * `active` is drained too. A SIP dialog can be re-challenged on an in-dialog request, and
+   * there is no provider evidence here that LiveKit never does; until there is, the
+   * conservative answer is the production-safe one.
+   *
+   * ## The new secret is persisted BEFORE it is applied
+   *
+   * `secret_generation` advances locally and `remote_secret_generation` does not, which makes
+   * the binding unanswerable until the provider accepts it -- the database refuses `ready`
+   * while they differ. A lost or ambiguous `UpdateSIPInboundTrunk` response therefore retries
+   * the SAME secret rather than generating another, because the one to apply is already
+   * durable. Generating a second would leave LiveKit holding a secret nothing recorded.
+   */
+  async rotateSecret(bindingId: string): Promise<
+    | { readonly kind: "rotating"; readonly generation: number }
+    | { readonly kind: "deferred"; readonly unsettledCalls: number }
+    | { readonly kind: "absent" }
+  > {
+    const row = await this.readBinding(bindingId);
+    if (!row) return { kind: "absent" };
+
+    const [pending] = await this.database.db.execute(sql`
+      SELECT count(*)::int AS unsettled
+        FROM inbound_call_admissions
+       WHERE sip_binding_id = ${bindingId}
+         AND state IN ('admitted', 'answer_requested', 'answered', 'provisioning', 'active')
+    `) as unknown as Array<{ unsettled: number }>;
+    const unsettledCalls = pending?.unsettled ?? 0;
+    if (unsettledCalls > 0) return { kind: "deferred", unsettledCalls };
+
+    const generation = row.secretGeneration + 1;
+    const sealed = this.encryption.encrypt(randomToken(32), livekitSipBindingSecretAad(bindingId));
+    await this.database.db.update(livekitSipBindings).set({
+      sipPasswordCiphertext: sealed.ciphertext,
+      sipPasswordIv: sealed.iv,
+      sipPasswordTag: sealed.tag,
+      sipPasswordKeyVersion: sealed.keyVersion,
+      secretGeneration: generation,
+      // Stood down for NEW calls until the provider has accepted the credential. The database
+      // would refuse `ready` anyway; saying so here means no window where it looks answerable.
+      status: "provisioning",
+      observedRevision: null,
+      updatedAt: sql`clock_timestamp()`,
+    }).where(and(
+      eq(livekitSipBindings.id, bindingId),
+      // Scoped to the generation just read, so two rotations cannot both advance it.
+      eq(livekitSipBindings.secretGeneration, row.secretGeneration),
+    ));
+    return { kind: "rotating", generation };
+  }
+
+  /**
+   * Make LiveKit hold the credential this binding says it should.
+   *
+   * Applies the secret that is ALREADY persisted, so a retry after an ambiguous response sends
+   * the same value again -- an idempotent write, where generating a fresh one would not be.
+   * `remote_secret_generation` moves only after the call returns successfully, and moves before
+   * anything else is written, so a crash immediately afterwards does not cause a regeneration.
+   */
+  private async applySecret(
+    admin: LiveKitSipAdminPort,
+    row: SipBindingRow,
+    spec: LiveKitSipDesiredSpec,
+    trunkId: string,
+    password: string,
+  ): Promise<void> {
+    if (row.remoteSecretGeneration === row.secretGeneration) return;
+    await admin.updateInboundTrunk(trunkId, spec, password);
+    await this.recordRemoteSecretGeneration(row.id, row.secretGeneration);
+  }
 
   private async createTrunk(
     admin: LiveKitSipAdminPort,
@@ -462,10 +601,17 @@ export class LiveKitSipBindingService {
     }
   }
 
+  /**
+   * Stand a binding down for NEW calls, without touching what it says about its health.
+   *
+   * Retirement answers "may a new call choose this"; `status` answers "does it still work".
+   * Overwriting the second while setting the first destroyed the only record of whether the
+   * binding could still carry the calls that had already frozen it -- and those calls are the
+   * entire reason retirement is not a delete.
+   */
   private async retire(bindingId: string): Promise<void> {
     await this.database.db.update(livekitSipBindings).set({
       retiredAt: sql`clock_timestamp()`,
-      status: "delete_pending",
       updatedAt: sql`clock_timestamp()`,
     }).where(eq(livekitSipBindings.id, bindingId));
   }

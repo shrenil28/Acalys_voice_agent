@@ -242,6 +242,15 @@ describe.sequential("livekit sip provisioning", () => {
     return row;
   };
 
+  /** The deployment project's binding, which every admission fixture here freezes. */
+  const platformBindingId = async (): Promise<string> => {
+    const [row] = await sql<Array<{ id: string }>>`
+      SELECT id FROM livekit_sip_bindings
+       WHERE project_source = 'platform' AND retired_at IS NULL
+    `;
+    return row!.id;
+  };
+
   const liveBindingForOrg = async (orgId: string) => {
     const [row] = await sql<Array<Record<string, any>>>`
       SELECT * FROM livekit_sip_bindings WHERE org_id = ${orgId} AND retired_at IS NULL
@@ -490,7 +499,7 @@ describe.sequential("livekit sip provisioning", () => {
       await provisioning.provisionNumber(orgId, numberId);
 
       // The organization's NEW calls resolve the new project's binding.
-      const current = await bindings.readyBindingFor(orgId);
+      const current = await bindings.eligibleBindingForNewCall(orgId);
       expect(current!.id).not.toBe(original!.id);
       expect(current!.projectServerUrl).toBe("wss://shared.livekit.cloud");
 
@@ -508,7 +517,7 @@ describe.sequential("livekit sip provisioning", () => {
 
       // A call that froze it still resolves it by id, with its own credential and its own
       // project -- never the organization's new one.
-      const frozen = await bindings.frozenBinding(original!.id);
+      const frozen = await bindings.usableForFrozenCall(original!.id);
       expect(frozen!.projectServerUrl).toBe("wss://acme.livekit.cloud");
       expect(frozen!.sipUsername).toBe(original!.sip_username);
     });
@@ -547,9 +556,16 @@ describe.sequential("livekit sip provisioning", () => {
       expect(platform.trunks.size).toBe(platformTrunksBefore);
       expect(platform.createdTrunks).toBe(platformCreatesBefore);
 
-      // And a call that froze it still resolves ITS project, never the deployment's.
-      const frozen = await bindings.frozenBinding(binding!.id);
-      expect(frozen!.projectServerUrl).toBe("wss://revoked.livekit.cloud");
+      /**
+       * And a call that froze it is now refused outright, rather than carried anywhere.
+       *
+       * This is the fail-closed half of the same rule. The binding's administering credential
+       * is gone, so it cannot carry a call -- and the one thing that must never happen is
+       * answering through whatever project the organization has moved to since. `null` is the
+       * only correct answer; a fallback would put a caller in a room signed by a key with no
+       * authority over it, and the visible symptom would be silence rather than an error.
+       */
+      expect(await bindings.usableForFrozenCall(binding!.id)).toBeNull();
 
       /**
        * New calls for this organization do move to the deployment's project, and that is
@@ -557,7 +573,7 @@ describe.sequential("livekit sip provisioning", () => {
        * used the deployment's project, for web Calls as much as for phone ones. What must
        * never happen is the FROZEN binding above resolving there, and it does not.
        */
-      const current = await bindings.readyBindingFor(orgId);
+      const current = await bindings.eligibleBindingForNewCall(orgId);
       expect(current!.projectSource).toBe("platform");
       expect(current!.id).not.toBe(binding!.id);
     });
@@ -618,7 +634,7 @@ describe.sequential("livekit sip provisioning", () => {
       expect(seen.length).toBeGreaterThan(0);
       expect(seen.every((status) => status === "ready")).toBe(true);
       // And a caller could have been answered at any point during it.
-      expect(await bindings.readyBindingFor(platformOrgId)).not.toBeNull();
+      expect(await bindings.eligibleBindingForNewCall(platformOrgId)).not.toBeNull();
     });
 
     it("records a binding as degraded, never ready, when it cannot be repaired", async () => {
@@ -653,7 +669,7 @@ describe.sequential("livekit sip provisioning", () => {
         expect(after!.observed_revision).toBeNull();
         expect(after!.failure_message).toContain("rule_trunk_scope");
         // And nothing can read it as ready.
-        expect(await bindings.readyBindingFor(platformOrgId)).toBeNull();
+        expect(await bindings.eligibleBindingForNewCall(platformOrgId)).toBeNull();
       } finally {
         adminFactory.forBinding = original;
       }
@@ -870,12 +886,12 @@ describe.sequential("livekit sip provisioning", () => {
       // one nothing could act on.
       await sql`
         INSERT INTO inbound_call_admissions (
-          id, provider, provider_call_id, state, org_id, phone_number_id, call_id,
+          id, provider, provider_call_id, state, org_id, phone_number_id, call_id, sip_binding_id,
           admitted_at, answer_requested_at
         )
         VALUES (
           'inadm_stuck', 'twilio', 'CAstuck', 'answer_requested',
-          ${platformOrgId}, ${platformNumberId}, 'call_stuck_fixture',
+          ${platformOrgId}, ${platformNumberId}, 'call_stuck_fixture', ${await platformBindingId()},
           clock_timestamp() - interval '2 hours', clock_timestamp() - interval '2 hours'
         )
       `;

@@ -44,6 +44,8 @@ export type InboundIngressOutcome =
       readonly admissionId: string;
       readonly callId: string;
       readonly orgId: string;
+      /** What this call was admitted against. Never re-resolved. */
+      readonly sipBindingId: string;
       /** True when this outcome replays a decision an earlier delivery committed. */
       readonly replayed: boolean;
     }
@@ -77,6 +79,14 @@ export class InboundIngressService {
      * caller is not a record of an inbound call.
      */
     caller: string;
+    /**
+     * The media binding this call is being ADMITTED against.
+     *
+     * Resolved by the caller before the claim, and frozen here with everything else the
+     * admission decides. Ignored on a replay: a delivery that finds an existing admission uses
+     * what that admission froze, never what the organization's project resolves to now.
+     */
+    sipBindingId: string;
   }): Promise<InboundIngressOutcome> {
     const claimed = await this.claim(input.provider, input.providerCallId);
     if (claimed.kind === "replay") return this.replay(claimed.row);
@@ -166,13 +176,26 @@ export class InboundIngressService {
         orgId: decision.orgId,
         phoneNumberId: decision.phoneNumberId,
         callId,
+        /**
+         * Frozen in the SAME transaction that commits `admitted`.
+         *
+         * This is the fix for a crash window that carried calls through the wrong project: the
+         * binding used to be committed one transaction later, when the answer was produced, so
+         * a process that died in between left the carrier's retry resolving whatever project
+         * the organization had moved to since. Which trunk carries a call is part of the
+         * admission decision, exactly like the Assistant version frozen beside it.
+         */
+        sipBindingId: input.sipBindingId,
         admittedAt: sql`clock_timestamp()`,
         admissionDurationMs: Math.round(durationMs),
         updatedAt: sql`clock_timestamp()`,
       }).where(eq(inboundCallAdmissions.id, claimed.id));
     });
 
-    return { kind: "answer", admissionId: claimed.id, callId, orgId: decision.orgId, replayed: false };
+    return {
+      kind: "answer", admissionId: claimed.id, callId, orgId: decision.orgId,
+      sipBindingId: input.sipBindingId, replayed: false,
+    };
   }
 
   /**
@@ -209,10 +232,15 @@ export class InboundIngressService {
       // worth freezing for it.
       if (!call?.assistantVersionId) return null;
 
+      // A call with no frozen binding was never admitted against a media path, so there is
+      // nothing to answer it with. The database refuses such a row past `admitting` anyway.
+      if (!admission.sipBindingId) return null;
+
       const target = await this.transport.freezeTx(tx, {
         orgId: admission.orgId,
         callId: admission.callId,
         assistantVersionId: call.assistantVersionId,
+        sipBindingId: admission.sipBindingId,
       });
       if (!target) return null;
 
@@ -226,6 +254,27 @@ export class InboundIngressService {
       ));
       return target;
     });
+  }
+
+  /**
+   * What, if anything, is already recorded for this ringing phone.
+   *
+   * Read by the carrier ingress before it decides whether to consult CURRENT project
+   * readiness. A delivery for a call that has already been admitted must be answered from what
+   * that admission froze -- refusing it because the organization's new project is not ready yet
+   * would strand a call that was admitted perfectly well against the old one.
+   */
+  async existingAdmission(provider: string, providerCallId: string): Promise<
+    { readonly state: string; readonly sipBindingId: string | null } | null
+  > {
+    const [row] = await this.database.db.select({
+      state: inboundCallAdmissions.state,
+      sipBindingId: inboundCallAdmissions.sipBindingId,
+    }).from(inboundCallAdmissions).where(and(
+      eq(inboundCallAdmissions.provider, provider),
+      eq(inboundCallAdmissions.providerCallId, providerCallId),
+    )).limit(1);
+    return row ?? null;
   }
 
   /**
@@ -307,6 +356,8 @@ export class InboundIngressService {
           admissionId: row.id,
           callId: row.callId!,
           orgId: row.orgId!,
+          // What the FIRST delivery froze. A replay never reconsiders it.
+          sipBindingId: row.sipBindingId!,
           replayed: true,
         };
     }

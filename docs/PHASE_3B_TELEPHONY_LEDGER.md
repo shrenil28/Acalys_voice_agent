@@ -1,3 +1,89 @@
+# PHASE 3B.4 P0 — TWO CRASH WINDOWS CLOSED
+
+Found in review of PR #36, before merge. Both ended the same way: a call carried by
+configuration it was never admitted against, with nothing on either side reporting a failure.
+
+## P0-1 — the binding was frozen one transaction too late
+
+The room and its binding were committed when the ANSWER was produced. A process that died
+between admitting the call and answering it left an `admitted` row with no runtime session, and
+the carrier's retry then resolved the organization's CURRENT project:
+
+```
+readiness passes on P1  ->  Call admitted  ->  CRASH
+  ->  organization moves to P2  ->  carrier retries
+  ->  no session exists  ->  the P1-era Call is carried through P2
+```
+
+The existing project-change test could not catch it, because its first webhook already froze a
+session before the project changed. The new test reproduces the window literally: it calls
+`handle()` and deliberately does not call `prepareAnswer()`.
+
+**`sip_binding_id` now commits in the same transaction as `admitted`** (migration `0077`), is
+refused as NULL for any state past `admitting`, and is immutable once written. The room token is
+still minted at answer time -- it is per-call and derived from nothing -- but WHICH project and
+trunk carry the call is part of the admission decision, exactly like the Assistant version and
+the provider accounts frozen beside it.
+
+The controller now distinguishes the two cases explicitly, because they are answered from
+different truths:
+
+| | consults |
+| --- | --- |
+| a call not yet admitted | the organization's CURRENT project |
+| a retry of an admitted call | the binding its admission FROZE |
+
+Asking current readiness for a retry would strand a call that was admitted perfectly well
+against a project the organization has since left.
+
+## P0-2 — a rotated SIP secret had two truths and recorded one
+
+`secret_generation` said what Acalys wants LiveKit to hold. Nothing said what LiveKit actually
+holds, and LiveKit does not return an inbound trunk's password, so no readback can establish it.
+A binding therefore became answerable with generation N+1 the instant the local ciphertext
+changed, while the trunk still expected N -- every answering document emitted in that window
+carried a credential the provider would reject.
+
+The previous rotation test wrote the ciphertext directly and asserted the replay returned it.
+That proved the opposite of production safety, and it has been deleted.
+
+**`remote_secret_generation` is explicit write evidence.** It advances only after
+`UpdateSIPInboundTrunk` has successfully applied that exact secret. Readiness requires
+`remote_secret_generation = secret_generation`, enforced by the same CHECK that already refuses
+`ready` without matching observations -- so "no call receives generation N+1 while LiveKit still
+expects N" is structural rather than remembered.
+
+The new secret is persisted BEFORE it is applied, which is what makes a lost response safe: the
+retry sends the SAME secret rather than generating another, because the one to apply is already
+durable. Generating a second would leave LiveKit holding a secret nothing recorded.
+
+Rotation is fenced. One wildcard trunk means one credential, and an answering document already
+emitted carries it, so rotation is deferred while this binding has any call in `admitted`,
+`answer_requested`, `answered`, `provisioning` or `active`. **`active` is drained too**: a SIP
+dialog can be re-challenged on an in-dialog request, and there is no provider evidence here that
+LiveKit never does. Until there is, the conservative answer is the production-safe one.
+
+## Frozen-binding usability is a different question from eligibility
+
+`frozenBinding()` returned any binding whose remote ids were still recorded. That let a call be
+answered into a trunk observed to be broken -- and because the controller's readiness gate had
+passed against whatever project the organization had moved to since, nothing upstream noticed.
+
+Now split, and named for the question each answers:
+
+| | requires |
+| --- | --- |
+| `eligibleBindingForNewCall(orgId)` | the organization's current project, health, and `retired_at IS NULL` |
+| `usableForFrozenCall(bindingId)` | health alone -- the account still resolves, the credential decrypts, and `status = 'ready'` |
+
+Retirement is no longer conflated with health. It answers "may a NEW call choose this", so it no
+longer overwrites `status` -- doing so destroyed the only record of whether the binding could
+still carry the calls that had already frozen it, which is the entire reason retirement is not a
+delete. A call whose frozen project is broken is deferred with 503, never answered through the
+organization's newer healthy one.
+
+---
+
 # PHASE 3B.4B — THE SIP CALL TRANSPORT
 
 **In progress on `slice/3b4-livekit-sip-transport`, on top of 3B.4A.**

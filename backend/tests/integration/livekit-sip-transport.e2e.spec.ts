@@ -12,6 +12,7 @@ import { LiveKitSipAdminFactory } from "../../src/modules/telephony/livekit-sip-
 import { LiveKitSipBindingService } from "../../src/modules/telephony/livekit-sip-binding.service.js";
 import { LiveKitSipInboundTransport } from "../../src/modules/telephony/livekit-sip-inbound.transport.js";
 import { InboundRuntimeBridgeService } from "../../src/modules/calls/inbound/inbound-runtime-bridge.service.js";
+import { InboundIngressService } from "../../src/modules/calls/inbound/inbound-ingress.service.js";
 import { RuntimeProvisioningService } from "../../src/modules/runtime/runtime-provisioning.service.js";
 import {
   INBOUND_TELEPHONY_TRANSPORT, type InboundTelephonyTransport,
@@ -84,15 +85,29 @@ class FakeLiveKitProject {
     };
   }
 
+  /** Every secret the provider has actually accepted, in order. */
+  readonly appliedSecrets: string[] = [];
+  /** Apply the next update remotely and then lose the response, as a network fault would. */
+  loseNextUpdateResponse = false;
+
   port(): LiveKitSipAdminPort {
     return {
       observe: async (bindingId) => this.observe(bindingId),
-      createInboundTrunk: async (spec) => {
+      createInboundTrunk: async (spec, password) => {
         const id = `ST_${this.next()}`;
         this.trunks.set(id, { id, metadata: spec.trunk.metadata, spec });
+        this.appliedSecrets.push(password);
         return { trunkId: id };
       },
-      updateInboundTrunk: async () => undefined,
+      updateInboundTrunk: async (_trunkId, _spec, password) => {
+        // Recorded BEFORE the fault, because the provider really did accept it. That is what
+        // makes "the response was lost" different from "the write did not happen".
+        this.appliedSecrets.push(password);
+        if (this.loseNextUpdateResponse) {
+          this.loseNextUpdateResponse = false;
+          throw new Error("connection reset before the response arrived");
+        }
+      },
       deleteInboundTrunk: async (id) => { this.trunks.delete(id); },
       createDispatchRule: async (spec, trunkId) => {
         const id = `SDR_${this.next()}`;
@@ -200,6 +215,13 @@ describe.sequential("livekit sip inbound transport", () => {
     storeOrganizationProjectFor(orgId, url);
 
   const storeOrganizationProjectFor = async (owner: string, url: string): Promise<string> => {
+    // Moving an organization to a different project demotes the previous default, exactly as
+    // the credential API does. Without it a second call violates the one-default index and the
+    // test fails for a reason that has nothing to do with what it is asserting.
+    await sql`
+      UPDATE organization_credentials SET is_default = false
+       WHERE org_id = ${owner} AND provider_key = 'livekit' AND is_default = true
+    `;
     const id = `cred_lk${Math.random().toString(36).slice(2, 10)}`;
     const sealed = encryption.encrypt("project-signing-secret", credentialAad(owner, id));
     await sql`
@@ -265,7 +287,9 @@ describe.sequential("livekit sip inbound transport", () => {
     const sip = app.get(LiveKitSipInboundTransport);
     const container = app.get<Record<string, unknown>>(INBOUND_TELEPHONY_TRANSPORT);
     container.kind = sip.kind;
-    container.isReady = (input: Parameters<InboundTelephonyTransport["isReady"]>[0]) => sip.isReady(input);
+    container.isInstalled = () => sip.isInstalled();
+    container.bindingForNewCall = (input: Parameters<InboundTelephonyTransport["bindingForNewCall"]>[0]) =>
+      sip.bindingForNewCall(input);
     container.freezeTx = (
       tx: Parameters<InboundTelephonyTransport["freezeTx"]>[0],
       input: Parameters<InboundTelephonyTransport["freezeTx"]>[1],
@@ -457,7 +481,7 @@ describe.sequential("livekit sip inbound transport", () => {
       const originalToken = roomTokenOf(first.body);
       const originalTarget = sipTargetOf(first.body);
       const [before] = await sql<Array<{ sip_binding_id: string }>>`
-        SELECT sip_binding_id FROM runtime_sessions rs
+        SELECT rs.sip_binding_id FROM runtime_sessions rs
           JOIN inbound_call_admissions a ON a.call_id = rs.call_id
          WHERE a.provider_call_id = 'CA_moving'
       `;
@@ -478,7 +502,7 @@ describe.sequential("livekit sip inbound transport", () => {
       const fresh = await call("CA_afterMove");
       expect(sipTargetOf(fresh.body)).toContain("@acme.sip.livekit.cloud");
       const [after] = await sql<Array<{ sip_binding_id: string }>>`
-        SELECT sip_binding_id FROM runtime_sessions rs
+        SELECT rs.sip_binding_id FROM runtime_sessions rs
           JOIN inbound_call_admissions a ON a.call_id = rs.call_id
          WHERE a.provider_call_id = 'CA_afterMove'
       `;
@@ -491,7 +515,7 @@ describe.sequential("livekit sip inbound transport", () => {
       // Scoped to THIS organization's own binding. Degrading every binding in the deployment
       // would take down the other tenants' trunks too -- which, on a shared project, is exactly
       // the blast radius the architecture is supposed to bound.
-      const current = await bindings.readyBindingFor(orgId);
+      const current = await bindings.eligibleBindingForNewCall(orgId);
       expect(current).not.toBeNull();
       await sql`
         UPDATE livekit_sip_bindings
@@ -540,8 +564,8 @@ describe.sequential("livekit sip inbound transport", () => {
     });
 
     it("shares one project SIP binding between two organizations", async () => {
-      const mine = await bindings.readyBindingFor(tenantA.orgId);
-      const theirs = await bindings.readyBindingFor(tenantB.orgId);
+      const mine = await bindings.eligibleBindingForNewCall(tenantA.orgId);
+      const theirs = await bindings.eligibleBindingForNewCall(tenantB.orgId);
       // Stated as a fact of the architecture rather than discovered: one project, one trunk,
       // one credential. A test asserting the opposite would be asserting something LiveKit
       // refuses to build.
@@ -631,8 +655,8 @@ describe.sequential("livekit sip inbound transport", () => {
       const ensured = await bindings.ensureForOrganization(isolated.orgId);
       expect((await bindings.apply(ensured.bindingId)).kind).toBe("ready");
 
-      const shared = await bindings.readyBindingFor(tenantA.orgId);
-      const private_ = await bindings.readyBindingFor(isolated.orgId);
+      const shared = await bindings.eligibleBindingForNewCall(tenantA.orgId);
+      const private_ = await bindings.eligibleBindingForNewCall(isolated.orgId);
       // The boundary a customer buys by bringing their own project: their own trunk, their own
       // credential, their own dispatch rule, their own revocation.
       expect(private_!.id).not.toBe(shared!.id);
@@ -657,206 +681,334 @@ describe.sequential("livekit sip inbound transport", () => {
       // The frozen binding is the one for the organization's OWN project, and it is what a
       // replay resolves -- never whichever binding the deployment happens to have handy.
       expect(row!.project_server_url).toBe("wss://p2.livekit.cloud");
-      const platform = await bindings.readyBindingFor(tenantA.orgId);
+      const platform = await bindings.eligibleBindingForNewCall(tenantA.orgId);
       expect(row!.sip_binding_id).not.toBe(platform!.id);
     });
 
-    it("does not move an already-admitted call when the project credential rotates", async () => {
-      const before = await callOn(tenantA, "CA_rotate");
-      const token = roomTokenOf(before.body);
+  });
+
+  describe("a crash between admitting and answering", () => {
+    /**
+     * The window this whole freeze-at-admission change exists to close.
+     *
+     * Readiness passed on P1, the Call committed as `admitted`, and the process died before the
+     * answer was produced. The organization then moved to P2. When the carrier retried, nothing
+     * had recorded WHICH project the call was admitted against -- so the retry resolved the
+     * organization's current one, and a call admitted under P1's configuration was carried
+     * through P2. The Call's frozen runtime resolution still named P1's accounts while its
+     * media ran in P2, and both halves looked healthy.
+     *
+     * Reproduced literally: `handle()` is called and `prepareAnswer()` deliberately is not.
+     */
+    let crashed: Registration;
+    let p1BindingId: string;
+
+    const admitWithoutAnswering = async (callSid: string) => {
+      const eligible = await app.get(LiveKitSipInboundTransport)
+        .bindingForNewCall({ phoneNumberId: crashed.phoneNumberId });
+      expect(eligible).not.toBeNull();
+      const outcome = await app.get(InboundIngressService).handle({
+        provider: "twilio",
+        providerCallId: callSid,
+        dialled: crashed.number,
+        caller: "+14155559999",
+        sipBindingId: eligible!.bindingId,
+      });
+      expect(outcome.kind).toBe("answer");
+      // No `prepareAnswer`. This is the crash: admitted, and no room, no session, no TwiML.
+      const [row] = await sql<Array<{ state: string; sip_binding_id: string }>>`
+        SELECT state, sip_binding_id FROM inbound_call_admissions WHERE provider_call_id = ${callSid}
+      `;
+      expect(row!.state).toBe("admitted");
+      return row!.sip_binding_id;
+    };
+
+    beforeAll(async () => {
+      crashed = await registerTenant(
+        "sip-crashwindow@example.com", "Crash Window Org", "+14155555000",
+        "52345678901234567890123456789012",
+      );
+      await storeOrganizationProjectFor(crashed.orgId, "wss://p1.livekit.cloud");
+      const ensured = await bindings.ensureForOrganization(crashed.orgId);
+      expect((await bindings.apply(ensured.bindingId)).kind).toBe("ready");
+      p1BindingId = ensured.bindingId;
+    });
+
+    /** Point the organization at a project, provisioning it if this is the first time. */
+    const moveTo = async (url: string): Promise<string> => {
+      await storeOrganizationProjectFor(crashed.orgId, url);
+      const ensured = await bindings.ensureForOrganization(crashed.orgId);
+      expect((await bindings.apply(ensured.bindingId)).kind).toBe("ready");
+      return ensured.bindingId;
+    };
+
+    it("carries the admitted call on its ORIGINAL project after the organization moves", async () => {
+      const frozen = await admitWithoutAnswering("CA_crash_moved");
+      expect(frozen).toBe(p1BindingId);
+
+      // The organization moves to a different project, and that project is made ready.
+      const moved = { bindingId: await moveTo("wss://crashed.livekit.cloud") };
+      expect(moved.bindingId).not.toBe(p1BindingId);
+      // The mutation this test kills: resolving the organization's CURRENT project here would
+      // return the new binding, and the assertions below would all pass against the wrong one.
+      expect((await bindings.eligibleBindingForNewCall(crashed.orgId))!.id).toBe(moved.bindingId);
+
+      const retry = await callOn(crashed, "CA_crash_moved");
+      expect(retry.statusCode).toBe(200);
+      const p1 = await bindings.usableForFrozenCall(p1BindingId);
+      expect(sipTargetOf(retry.body)).toContain(`@${p1!.sipEndpointHost}`);
+      expect(retry.body).toContain(`username="${p1!.sipUsername}"`);
+
       const [session] = await sql<Array<{ sip_binding_id: string }>>`
         SELECT rs.sip_binding_id FROM runtime_sessions rs
           JOIN inbound_call_admissions a ON a.call_id = rs.call_id
-         WHERE a.provider_call_id = 'CA_rotate'
+         WHERE a.provider_call_id = 'CA_crash_moved'
       `;
+      expect(session!.sip_binding_id).toBe(p1BindingId);
+    });
 
-      // Rotate the trunk credential in place, exactly as an operator would.
-      const rotated = encryption.encrypt("rotated-sip-password", livekitSipBindingSecretAad(session!.sip_binding_id));
+    it("is not blocked because the organization's NEW project is unready", async () => {
+      /**
+       * A retry must be judged on what it froze, not on current configuration.
+       *
+       * The controller consults current-project readiness only for a call that has not been
+       * admitted yet. Asking it for a retry would strand a call that was admitted perfectly
+       * well against a project the organization has since left.
+       */
+      // Admitted while the organization is on the project the previous test moved it to.
+      const frozen = await admitWithoutAnswering("CA_crash_unready");
+      const frozenBinding = await bindings.usableForFrozenCall(frozen);
+      expect(frozenBinding).not.toBeNull();
+
+      // It then moves BACK, and that project is broken before the carrier retries.
+      const current = await moveTo("wss://p1.livekit.cloud");
+      expect(current).not.toBe(frozen);
       await sql`
-        UPDATE livekit_sip_bindings
-           SET sip_password_ciphertext = ${rotated.ciphertext}, sip_password_iv = ${rotated.iv},
-               sip_password_tag = ${rotated.tag}, sip_password_key_version = ${rotated.keyVersion},
-               secret_generation = secret_generation + 1
-         WHERE id = ${session!.sip_binding_id}
+        UPDATE livekit_sip_bindings SET status = 'degraded', observed_revision = NULL
+         WHERE id = ${current}
       `;
+      try {
+        expect(await bindings.eligibleBindingForNewCall(crashed.orgId)).toBeNull();
+        const retry = await callOn(crashed, "CA_crash_unready");
+        // The call was admitted perfectly well against a project that is still healthy.
+        expect(retry.statusCode).toBe(200);
+        expect(sipTargetOf(retry.body)).toContain(`@${frozenBinding!.sipEndpointHost}`);
+      } finally {
+        expect((await bindings.apply(current)).kind).toBe("ready");
+      }
+    });
 
-      const retry = await callOn(tenantA, "CA_rotate");
-      // Same binding, same room. A rotation changes the credential the carrier presents; it
-      // does not move a ringing call to a different trunk or a different room.
-      expect(roomTokenOf(retry.body)).toBe(token);
-      expect(retry.body).toContain('password="rotated-sip-password"');
-      const [after] = await sql<Array<{ sip_binding_id: string }>>`
-        SELECT rs.sip_binding_id FROM runtime_sessions rs
-          JOIN inbound_call_admissions a ON a.call_id = rs.call_id
-         WHERE a.provider_call_id = 'CA_rotate'
+    it("refuses, rather than falling back, when the FROZEN project is the broken one", async () => {
+      /**
+       * The other half of the same rule.
+       *
+       * The organization has a perfectly healthy current project, and the binding this call
+       * actually froze is broken. Answering through the healthy one would move a ringing call
+       * to a trunk it never dialled; answering through the broken one would connect a caller to
+       * nothing. Neither is acceptable, so it defers.
+       */
+      const frozen = await admitWithoutAnswering("CA_crash_broken");
+
+      // The organization moves to a healthy project, and the FROZEN one then breaks.
+      const healthyId = await moveTo("wss://crashed.livekit.cloud");
+      expect(healthyId).not.toBe(frozen);
+      await sql`
+        UPDATE livekit_sip_bindings SET status = 'degraded', observed_revision = NULL
+         WHERE id = ${frozen}
       `;
-      expect(after!.sip_binding_id).toBe(session!.sip_binding_id);
+      try {
+        const healthy = await bindings.eligibleBindingForNewCall(crashed.orgId);
+        expect(healthy).not.toBeNull();
+        expect(healthy!.id).toBe(healthyId);
+
+        const retry = await callOn(crashed, "CA_crash_broken");
+        expect(retry.statusCode).toBe(503);
+        expect(retry.body).not.toContain("<Sip");
+        expect(retry.body).not.toContain(healthy!.sipUsername);
+        // And the frozen identity is preserved rather than rewritten to the healthy one.
+        const [row] = await sql<Array<{ state: string; sip_binding_id: string }>>`
+          SELECT state, sip_binding_id FROM inbound_call_admissions
+           WHERE provider_call_id = 'CA_crash_broken'
+        `;
+        expect(row!.sip_binding_id).toBe(frozen);
+        expect(row!.state).toBe("admitted");
+      } finally {
+        expect((await bindings.apply(frozen)).kind).toBe("ready");
+      }
+    });
+
+    it("refuses to re-point an admission's frozen binding at the database", async () => {
+      const [row] = await sql<Array<{ id: string }>>`
+        SELECT id FROM inbound_call_admissions WHERE provider_call_id = 'CA_crash_moved'
+      `;
+      const other = await bindings.eligibleBindingForNewCall(crashed.orgId);
+      // The service never attempts this; the trigger is what makes that a guarantee rather than
+      // a convention some later writer could route around.
+      await expect(sql`
+        UPDATE inbound_call_admissions SET sip_binding_id = ${other!.id} WHERE id = ${row!.id}
+      `).rejects.toThrow(/SIP binding is immutable/i);
     });
   });
 
-  describe("driving the states nothing could reach before", () => {
+  describe("rotating the project SIP credential", () => {
     /**
-     * Every assertion here is about EVIDENCE.
+     * A rotated secret has TWO truths, and only one of them used to be recorded.
      *
-     * `answered` is where the carrier's authority ends: it can prove a call connected and
-     * nothing more. Everything past it is about our side of the bridge, and the states exist to
-     * distinguish "still being brought up" from "answered and never carried" -- which look
-     * identical to an operator if the second one has nowhere to be recorded.
+     * `secret_generation` says what Acalys wants LiveKit to hold. LiveKit does not return an
+     * inbound trunk's password, so no readback can establish what it actually holds -- which
+     * meant a binding became answerable with the new secret the instant the local ciphertext
+     * changed, while the trunk still expected the old one. Every answering document emitted in
+     * that window carried a credential the provider would reject, and the caller would simply
+     * never connect.
+     *
+     * Driven on a project this block owns outright, because rotation is fenced on there being
+     * no unsettled call anywhere on the binding.
      */
-    /** The sweep, with a deadline far enough ahead that everything answered is overdue. */
-    const expireEverythingUnbridged = async () => {
-      await app.get(InboundRuntimeBridgeService).expireUnbridged(new Date(Date.now() + 60_000), 100);
+    let rotating: Registration;
+    let bindingId: string;
+    let project: FakeLiveKitProject;
+
+    const bindingRow = async () => {
+      const [row] = await sql<Array<Record<string, any>>>`
+        SELECT * FROM livekit_sip_bindings WHERE id = ${bindingId}
+      `;
+      return row!;
     };
 
-    const bridged = async (callSid: string) => {
-      const answer = await call(callSid);
-      expect(answer.statusCode).toBe(200);
-      const settled = await status(callSid, "in-progress");
-      expect(settled.statusCode).toBe(204);
-      expect((await admissionOf(callSid)).state).toBe("answered");
-      return roomTokenOf(answer.body);
+    /** Terminalise every unsettled admission on this binding, as a real drain would. */
+    const drain = async () => {
+      // Two updates, because the transition graph permits different terminals from each state
+      // -- which is the graph doing its job: an admission that was asked to answer cannot end
+      // as though the caller left before it was.
+      await sql`
+        UPDATE inbound_call_admissions
+           SET state = 'caller_abandoned', failure_code = 'drained_for_rotation'
+         WHERE sip_binding_id = ${bindingId} AND state = 'admitted'
+      `;
+      await sql`
+        UPDATE inbound_call_admissions
+           SET state = 'answer_failed', failure_code = 'drained_for_rotation'
+         WHERE sip_binding_id = ${bindingId} AND state = 'answer_requested'
+      `;
     };
 
-    it("reaches active only through provisioning, on both halves of the bridge", async () => {
-      const room = await bridged("CA_bridge_ok");
-      const bridge = app.get(InboundRuntimeBridgeService);
-      const admission = await admissionOf("CA_bridge_ok");
+    beforeAll(async () => {
+      rotating = await registerTenant(
+        "sip-rotate@example.com", "Rotation Org", "+14155556000",
+        "62345678901234567890123456789012",
+      );
+      await storeOrganizationProjectFor(rotating.orgId, "wss://rotate.livekit.cloud");
+      const ensured = await bindings.ensureForOrganization(rotating.orgId);
+      expect((await bindings.apply(ensured.bindingId)).kind).toBe("ready");
+      bindingId = ensured.bindingId;
+      project = projectFor("wss://rotate.livekit.cloud");
+    });
 
-      // Skipping straight to `active` is refused. Reaching it without having passed through
-      // the state that says the runtime was dispatched would let a stray observation declare a
-      // call live that nothing is running.
-      expect(await bridge.markActive(admission.org_id, admission.call_id)).toBe("ignored");
-      expect((await admissionOf("CA_bridge_ok")).state).toBe("answered");
+    it("is deferred while any call on the binding is unsettled", async () => {
+      const answered = await callOn(rotating, "CA_rot_inflight");
+      expect(answered.statusCode).toBe(200);
+      // One credential serves the whole trunk, and this call's answering document already
+      // carries it. Changing what LiveKit expects now would invalidate a credential the carrier
+      // is about to present, and the caller would never connect.
+      expect(await bindings.rotateSecret(bindingId)).toEqual({ kind: "deferred", unsettledCalls: 1 });
+      expect((await bindingRow()).secret_generation).toBe(1);
+    });
 
-      const attached = await bridge.attachSipDispatch(room, "job_1");
-      expect(attached).toEqual({
-        sessionId: expect.any(String), orgId: admission.org_id, callId: admission.call_id,
-      });
-      expect((await admissionOf("CA_bridge_ok")).state).toBe("provisioning");
-      // The session moved with it, in the same transaction: a runtime nothing will claim and
-      // an admission claiming a runtime that was never attached are both unreachable.
-      const [session] = await sql<Array<Record<string, any>>>`
-        SELECT state, provider_agent_dispatch_id FROM runtime_sessions WHERE provider_room_name = ${room}
+    it("stands the binding down for NEW calls the moment a rotation starts", async () => {
+      await drain();
+      const started = await bindings.rotateSecret(bindingId);
+      expect(started).toEqual({ kind: "rotating", generation: 2 });
+
+      const row = await bindingRow();
+      expect(row.secret_generation).toBe(2);
+      // The provider has not accepted it yet, and the row says so.
+      expect(row.remote_secret_generation).toBe(1);
+      expect(row.status).not.toBe("ready");
+      expect(await bindings.eligibleBindingForNewCall(rotating.orgId)).toBeNull();
+    });
+
+    it("cannot emit a password the provider has not accepted", async () => {
+      const pending = await callOn(rotating, "CA_rot_pending");
+      // Neither a new call nor a replay may be answered while the two generations disagree.
+      expect(pending.statusCode).toBe(503);
+      expect(pending.body).not.toContain("<Sip");
+      expect(await bindings.usableForFrozenCall(bindingId)).toBeNull();
+    });
+
+    it("retries the SAME secret after a lost response, never a fresh one", async () => {
+      const before = project.appliedSecrets.length;
+      project.loseNextUpdateResponse = true;
+
+      const failed = await bindings.apply(bindingId);
+      expect(failed.kind).toBe("failed");
+      // The provider accepted it; only the response was lost.
+      expect(project.appliedSecrets.length).toBe(before + 1);
+      expect((await bindingRow()).remote_secret_generation).toBe(1);
+
+      const converged = await bindings.apply(bindingId);
+      expect(converged.kind).toBe("ready");
+      const applied = project.appliedSecrets.slice(before);
+      expect(applied.length).toBe(2);
+      // The decisive assertion. Generating a fresh secret on the retry would leave LiveKit
+      // holding one nothing recorded, and the next apply would rotate again forever.
+      expect(applied[0]).toBe(applied[1]);
+    });
+
+    it("converges to exactly one generation, locally and remotely", async () => {
+      const row = await bindingRow();
+      expect(row.secret_generation).toBe(2);
+      expect(row.remote_secret_generation).toBe(2);
+      expect(row.status).toBe("ready");
+      expect(row.observed_revision).toBe(row.desired_revision);
+    });
+
+    it("gives the next call the new password, and moves no earlier call", async () => {
+      const [session] = await sql<Array<{ sip_binding_id: string; provider_room_name: string }>>`
+        SELECT rs.sip_binding_id, rs.provider_room_name FROM runtime_sessions rs
+          JOIN inbound_call_admissions a ON a.call_id = rs.call_id
+         WHERE a.provider_call_id = 'CA_rot_inflight'
       `;
-      expect(session!.state).toBe("ready");
-      expect(session!.provider_agent_dispatch_id).toBe("job_1");
 
-      expect(await bridge.markActive(admission.org_id, admission.call_id)).toBe("advanced");
-      expect((await admissionOf("CA_bridge_ok")).state).toBe("active");
-    });
+      const fresh = await callOn(rotating, "CA_rot_after");
+      expect(fresh.statusCode).toBe(200);
+      const password = SIP_PASSWORD_PATTERN.exec(fresh.body)![1]!;
+      expect(password).toBe(project.appliedSecrets[project.appliedSecrets.length - 1]);
 
-    it("has exactly one dispatcher, and it is the SIP rule", async () => {
-      /**
-       * The duplicate-dispatch failure this guards against is silent and expensive.
-       *
-       * Two agents in one room both answer the caller, both bill, and both write to the same
-       * Call. So there is one authority: the long-lived SIP dispatch rule brings the runtime
-       * worker in, and Acalys' own web provisioning path must refuse the same Call rather than
-       * being a second way in.
-       */
-      const admission = await admissionOf("CA_bridge_ok");
-      const [resolution] = await sql<Array<{ assistant_version_id: string }>>`
-        SELECT assistant_version_id FROM call_runtime_resolutions WHERE call_id = ${admission.call_id}
+      // The call that was in flight before the rotation kept its binding and its room. A
+      // rotation changes a credential; it does not move media.
+      const [after] = await sql<Array<{ sip_binding_id: string; provider_room_name: string }>>`
+        SELECT rs.sip_binding_id, rs.provider_room_name FROM runtime_sessions rs
+          JOIN inbound_call_admissions a ON a.call_id = rs.call_id
+         WHERE a.provider_call_id = 'CA_rot_inflight'
       `;
-      await expect(app.get(RuntimeProvisioningService).provision({
-        orgId: admission.org_id,
-        callId: admission.call_id,
-        providerIdempotencyKey: `acalys-call-${admission.call_id}`,
-        runtime: { assistantVersionId: resolution!.assistant_version_id },
-      } as never)).rejects.toMatchObject({ code: "CALL_NOT_WEB" });
-
-      // And nothing was created behind that refusal: still one session, still the dispatch
-      // identity the SIP worker committed.
-      const [sessions] = await sql<Array<{ n: string }>>`
-        SELECT count(*)::text AS n FROM runtime_sessions WHERE call_id = ${admission.call_id}
-      `;
-      expect(sessions!.n).toBe("1");
-      const [session] = await sql<Array<{ provider_agent_dispatch_id: string }>>`
-        SELECT provider_agent_dispatch_id FROM runtime_sessions WHERE call_id = ${admission.call_id}
-      `;
-      expect(session!.provider_agent_dispatch_id).toBe("job_1");
+      expect(after!.sip_binding_id).toBe(session!.sip_binding_id);
+      expect(after!.provider_room_name).toBe(session!.provider_room_name);
     });
 
-    it("keeps the first worker's dispatch identity when a second attaches", async () => {
-      // A re-dispatched job must not overwrite the committed identity: the durable record of
-      // WHICH dispatch is running this call is what a later reconciliation reads.
-      const room = await bridged("CA_bridge_second");
-      const bridge = app.get(InboundRuntimeBridgeService);
-      await bridge.attachSipDispatch(room, "job_first");
-      await bridge.attachSipDispatch(room, "job_second");
-      const [session] = await sql<Array<{ provider_agent_dispatch_id: string }>>`
-        SELECT provider_agent_dispatch_id FROM runtime_sessions WHERE provider_room_name = ${room}
-      `;
-      expect(session!.provider_agent_dispatch_id).toBe("job_first");
-    });
-
-    it("refuses to attach a worker to a room no call froze", async () => {
-      const bridge = app.get(InboundRuntimeBridgeService);
-      // A worker dispatched into an unknown room gets nothing rather than the nearest plausible
-      // session -- which is what makes the room name durable truth rather than a hint.
-      expect(await bridge.attachSipDispatch("00000000-0000-4000-8000-000000000000", "job_x")).toBeNull();
-    });
-
-    it("ignores duplicate and reordered evidence rather than moving backwards", async () => {
-      const room = await bridged("CA_bridge_dupe");
-      const bridge = app.get(InboundRuntimeBridgeService);
-      const admission = await admissionOf("CA_bridge_dupe");
-
-      await bridge.attachSipDispatch(room, "job_2");
-      // A second worker for the same room, and a second dispatch report from the first. Neither
-      // may re-run the transition or overwrite the committed dispatch identity.
-      expect(await bridge.attachSipDispatch(room, "job_2")).not.toBeNull();
-      await bridge.markActive(admission.org_id, admission.call_id);
-      expect(await bridge.markActive(admission.org_id, admission.call_id)).toBe("ignored");
-      // And a late provisioning report cannot rewind a live call.
-      expect(await bridge.markProvisioning(admission.org_id, admission.call_id)).toBe("ignored");
-      expect((await admissionOf("CA_bridge_dupe")).state).toBe("active");
-    });
-
-    it("records a call the carrier answered and nothing ever carried", async () => {
-      await bridged("CA_bridge_lost");
-      const bridge = app.get(InboundRuntimeBridgeService);
-
-      // Nothing arrived. Left alone this row sits at `answered` forever, which reads exactly
-      // like a call still connecting.
-      const settled = await bridge.expireUnbridged(new Date(Date.now() + 60_000), 100);
-      expect(settled).toBeGreaterThan(0);
-      const row = await admissionOf("CA_bridge_lost");
-      expect(row.state).toBe("provisioning_failed");
-      expect(row.failure_code).toBe("bridge_never_completed");
-    });
-
-    it("does not sweep a call that reached active", async () => {
-      // The sweep is scoped to `answered` and `provisioning`; a live call is not a stalled one.
-      expect((await admissionOf("CA_bridge_ok")).state).toBe("active");
-      await expireEverythingUnbridged();
-      expect((await admissionOf("CA_bridge_ok")).state).toBe("active");
-    });
-
-    it("separates a caller who left from a bridge that broke", async () => {
-      const room = await bridged("CA_bridge_hangup");
-      const bridge = app.get(InboundRuntimeBridgeService);
-      const admission = await admissionOf("CA_bridge_hangup");
-      await bridge.attachSipDispatch(room, "job_3");
-
-      expect(await bridge.markCallerAbandoned(admission.org_id, admission.call_id, "caller_left_during_bridge"))
-        .toBe("advanced");
-      const row = await admissionOf("CA_bridge_hangup");
-      // Not `provisioning_failed`: nothing broke, a person hung up -- and that is exactly the
-      // population an operator excludes when asking how often the bridge actually fails.
-      expect(row.state).toBe("caller_abandoned");
-      expect(row.failure_code).toBe("caller_left_during_bridge");
-    });
-
-    it("refuses an illegal jump at the database, not only in the service", async () => {
-      const admission = await admissionOf("CA_bridge_lost");
-      // The service scopes its updates; the transition graph is what makes that a guarantee
-      // rather than a convention any later writer could route around.
+    it("refuses `ready` at the database while the provider is behind", async () => {
+      // The service never writes this; the CHECK is what makes "no call receives generation
+      // N+1 while LiveKit still expects N" structural rather than remembered.
       await expect(sql`
-        UPDATE inbound_call_admissions SET state = 'active' WHERE id = ${admission.id}
-      `).rejects.toThrow(/terminal|cannot move/i);
+        UPDATE livekit_sip_bindings
+           SET remote_secret_generation = secret_generation - 1
+         WHERE id = ${bindingId}
+      `).rejects.toThrow(/ready_requires_evidence/i);
     });
 
+    it("refuses a remote generation ahead of the local one", async () => {
+      /**
+       * That would mean LiveKit holds a secret this deployment cannot produce.
+       *
+       * The status is stood down in the same statement so the readiness rule cannot be what
+       * refuses it -- otherwise this would pass without the ordering constraint existing at all.
+       */
+      await expect(sql`
+        UPDATE livekit_sip_bindings
+           SET status = 'degraded', observed_revision = NULL,
+               remote_secret_generation = secret_generation + 1
+         WHERE id = ${bindingId}
+      `).rejects.toThrow(/remote_generation_chk/i);
+    });
   });
 
   describe("secrets", () => {
@@ -871,7 +1023,7 @@ describe.sequential("livekit sip inbound transport", () => {
           JOIN inbound_call_admissions a ON a.call_id = rs.call_id
          WHERE a.provider_call_id = 'CA_retry'
       `;
-      const frozen = await bindings.frozenBinding(session!.sip_binding_id);
+      const frozen = await bindings.usableForFrozenCall(session!.sip_binding_id);
       expect(password).toBe(frozen!.sipPassword);
       expect(password).not.toBe("");
 

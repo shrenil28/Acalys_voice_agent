@@ -72,16 +72,43 @@ export class CarrierWebhookController {
     /**
      * Can this deployment carry a call at all?
      *
-     * Asked BEFORE admission, and answered without touching the database. There is no valid
-     * admission decision to take when Acalys cannot serve the call: writing a `refused` row
-     * would blame the customer's configuration, and `busy` would blame their capacity, when in
-     * fact the media transport is not installed. Nothing is created -- no admission, no Call,
-     * no `answer_requested` -- and the carrier applies its retry policy.
+     * Asked BEFORE admission and without touching the database. There is no valid admission
+     * decision to take when Acalys cannot serve the call: writing a `refused` row would blame
+     * the customer's configuration, and `busy` would blame their capacity, when in fact the
+     * media transport is not installed. Nothing is created -- no admission, no Call, no
+     * `answer_requested` -- and the carrier applies its retry policy.
      *
      * Deliberately AFTER the signature check. Asked earlier, this endpoint would let an
      * unauthenticated caller probe what a deployment can do.
      */
-    if (!await this.transport.isReady({ phoneNumberId })) return this.unavailable(reply);
+    if (!this.transport.isInstalled()) return this.unavailable(reply);
+
+    /**
+     * A NEW call and a RETRY are answered from different truths, and this is where they part.
+     *
+     * A new call may consult the organization's CURRENT project: nothing has been decided yet,
+     * so current configuration is the right configuration. A retry may not. Its call was
+     * admitted against a binding that is already frozen, and re-asking whether the
+     * organization's project is ready would strand a call that was admitted perfectly well
+     * against the previous one -- or, worse, carry it through a project it never chose.
+     *
+     * One indexed read on the carrier's own identity, which is the same key the claim uses.
+     */
+    let sipBindingId: string;
+    try {
+      const existing = await this.ingress.existingAdmission("twilio", authenticated.providerCallId);
+      if (existing && existing.state !== "admitting" && existing.sipBindingId) {
+        sipBindingId = existing.sipBindingId;
+      } else {
+        const eligible = await this.transport.bindingForNewCall({ phoneNumberId });
+        // Nothing has been written, so this is a deferral rather than a decision: the carrier
+        // retries, and a later delivery admits the call once a media path exists.
+        if (!eligible) return this.unavailable(reply);
+        sipBindingId = eligible.bindingId;
+      }
+    } catch {
+      return this.unavailable(reply);
+    }
 
     let outcome;
     try {
@@ -90,6 +117,9 @@ export class CarrierWebhookController {
         providerCallId: authenticated.providerCallId,
         dialled: authenticated.dialled,
         caller: authenticated.caller,
+        // Frozen with the admission on a new call, and ignored entirely on a replay -- which
+        // answers from what the first delivery committed.
+        sipBindingId,
       });
     } catch {
       // Acalys could not decide. That is NOT a refusal -- refusing would tell the customer

@@ -78,7 +78,10 @@ process.env.LIVEKIT_ADDITIONAL_SERVED_PROJECT_URLS =
     // A project no other suite provisions into, so a test can revoke the credential that
     // administers its SIP binding without disturbing another test's binding. SIP bindings are
     // keyed by SERVER, so two suites sharing a URL share one binding.
-    + ",wss://revoked.livekit.cloud";
+    + ",wss://revoked.livekit.cloud"
+    // Two more projects a single suite can own outright. Bindings are keyed by SERVER, so a
+    // test that rotates a credential or fails a project needs one no other test depends on.
+    + ",wss://rotate.livekit.cloud,wss://crashed.livekit.cloud";
 
 /**
  * The public URL a carrier signs against.

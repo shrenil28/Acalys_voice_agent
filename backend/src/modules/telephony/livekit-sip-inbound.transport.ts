@@ -46,14 +46,19 @@ export class LiveKitSipInboundTransport implements InboundTelephonyTransport {
    * thing in that moment, not the caller. So the gate is the media path: can we route this
    * call once we answer it.
    */
-  async isReady(input: { phoneNumberId: string }): Promise<boolean> {
+  isInstalled(): boolean {
+    return true;
+  }
+
+  async bindingForNewCall(input: { phoneNumberId: string }): Promise<{ bindingId: string } | null> {
     const [row] = await this.database.db.select({ orgId: phoneNumbers.orgId })
       .from(phoneNumbers).where(and(
         eq(phoneNumbers.id, input.phoneNumberId),
         isNull(phoneNumbers.deletedAt),
       )).limit(1);
-    if (!row) return false;
-    return (await this.bindings.readyBindingFor(row.orgId)) !== null;
+    if (!row) return null;
+    const binding = await this.bindings.eligibleBindingForNewCall(row.orgId);
+    return binding ? { bindingId: binding.id } : null;
   }
 
   /**
@@ -80,8 +85,12 @@ export class LiveKitSipInboundTransport implements InboundTelephonyTransport {
     if (existing) {
       // Answer the retry with what was already committed. Resolved by the binding's OWN id, so
       // a project change cannot move a call that is already ringing.
-      if (!existing.sipBindingId) return null;
-      const frozen = await this.bindings.frozenBinding(existing.sipBindingId);
+      //
+      // The session's binding and the admission's must agree. They are written in different
+      // transactions, and a disagreement would mean one of them was re-pointed -- so it is
+      // treated as unanswerable rather than resolved in favour of either.
+      if (!existing.sipBindingId || existing.sipBindingId !== input.sipBindingId) return null;
+      const frozen = await this.bindings.usableForFrozenCall(existing.sipBindingId);
       if (!frozen) return null;
       return {
         kind: "sip",
@@ -93,7 +102,15 @@ export class LiveKitSipInboundTransport implements InboundTelephonyTransport {
       };
     }
 
-    const binding = await this.bindings.readyBindingFor(input.orgId);
+    /**
+     * The binding the ADMISSION froze -- never the organization's current project.
+     *
+     * This is the whole point of freezing it a transaction earlier. `usableForFrozenCall` also
+     * refuses a binding observed to be broken, so a call whose original project has since
+     * failed is deferred rather than quietly answered through whichever project the
+     * organization moved to.
+     */
+    const binding = await this.bindings.usableForFrozenCall(input.sipBindingId);
     if (!binding) return null;
 
     /**

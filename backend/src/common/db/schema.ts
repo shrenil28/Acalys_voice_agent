@@ -1359,6 +1359,15 @@ export const livekitSipBindings = pgTable(
     sipPasswordKeyVersion: integer("sip_password_key_version").notNull(),
     /** Advances on rotation only, so the revision below can cover the credential without it. */
     secretGeneration: integer("secret_generation").notNull().default(1),
+    /**
+     * The generation LiveKit has been OBSERVED to accept.
+     *
+     * LiveKit does not return an inbound trunk's password, so no readback can establish which
+     * secret it holds. This is explicit write evidence: it advances only after a successful
+     * `UpdateSIPInboundTrunk` applying exactly that secret. Readiness requires the two to be
+     * equal, so a call can never be answered with a credential the trunk would reject.
+     */
+    remoteSecretGeneration: integer("remote_secret_generation").notNull().default(0),
 
     remoteInboundTrunkId: text("remote_inbound_trunk_id"),
     remoteDispatchRuleId: text("remote_dispatch_rule_id"),
@@ -2228,6 +2237,14 @@ export const inboundCallAdmissions = pgTable(
     refusalMessage: text("refusal_message"),
     failureCode: text("failure_code"),
     failureMessage: text("failure_message"),
+    /**
+     * The LiveKit SIP binding this call was ADMITTED against, frozen with the admission.
+     *
+     * Not resolved again later. A process that died between admitting a call and answering it
+     * used to leave the retry resolving the organization's CURRENT project, carrying a call
+     * admitted under one project's configuration through another's.
+     */
+    sipBindingId: text("sip_binding_id"),
     admissionDurationMs: integer("admission_duration_ms"),
     receivedAt: timestamp("received_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
     admittedAt: timestamp("admitted_at", { withTimezone: true, mode: "date" }),

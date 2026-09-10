@@ -80,6 +80,14 @@ export type InboundMediaFreezeInput = {
   readonly orgId: string;
   readonly callId: string;
   readonly assistantVersionId: string;
+  /**
+   * The binding the ADMISSION froze, not one resolved now.
+   *
+   * Passing it in is what closes the crash window: a process that died between admitting a
+   * call and answering it used to leave the retry resolving the organization's current
+   * project, carrying a call admitted under one project's configuration through another's.
+   */
+  readonly sipBindingId: string;
 };
 
 export interface InboundTelephonyTransport {
@@ -87,16 +95,27 @@ export interface InboundTelephonyTransport {
   readonly kind: string;
 
   /**
-   * Whether an inbound call on this registration can actually be carried right now.
+   * Whether this deployment has a media transport at all.
+   *
+   * Deployment-level and free: no database, no provider. Asked first so a deployment that was
+   * never configured for telephony refuses before anything is read or written -- and asked
+   * AFTER the carrier signature verifies, so an unauthenticated caller cannot use the endpoint
+   * to learn what this deployment can do.
+   */
+  isInstalled(): boolean;
+
+  /**
+   * The binding a NEW call on this registration may be admitted against.
    *
    * Answered from LOCAL state only -- a caller is waiting, and asking LiveKit whether a trunk
    * exists would put a provider round trip on the ringing path. The reconciler's job is to
    * make the local answer true; this answer's job is to be instant.
    *
-   * Checked AFTER the carrier signature verifies, so an unauthenticated caller cannot use the
-   * endpoint to learn what this deployment can do.
+   * Asked ONLY for a call that has not been admitted yet. A retry of an admitted call is
+   * carried by what its admission froze, so consulting the organization's current project for
+   * one would strand a call that was admitted perfectly well against the previous project.
    */
-  isReady(input: { phoneNumberId: string }): Promise<boolean>;
+  bindingForNewCall(input: { phoneNumberId: string }): Promise<{ bindingId: string } | null>;
 
   /**
    * Commit the room this call will be carried in, or report that it cannot be.
@@ -136,8 +155,12 @@ export class InboundTelephonyUnavailableError extends Error {
 export class UnavailableInboundTelephonyTransport implements InboundTelephonyTransport {
   readonly kind = "disabled";
 
-  async isReady(): Promise<boolean> {
+  isInstalled(): boolean {
     return false;
+  }
+
+  async bindingForNewCall(): Promise<{ bindingId: string } | null> {
+    return null;
   }
 
   async freezeTx(): Promise<FrozenSipMediaTarget | null> {
