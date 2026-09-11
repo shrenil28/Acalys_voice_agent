@@ -187,6 +187,38 @@ export function presentCampaignContact(row: CampaignContactRow): PublicCampaignC
   };
 }
 
+/**
+ * The dashboard's view of a contact: the public shape plus the variables that made it.
+ *
+ * `variableValues` is deliberately NOT in the public projection. It exists here for one
+ * reason: duplicating a campaign in the wizard has to rebuild the audience the operator
+ * actually uploaded, and an audience stripped of its per-contact variables is a different
+ * audience. Sending `{{name}}` and `{{appointment_date}}` to nobody is exactly the silent
+ * wrong-output this whole slice is built to avoid.
+ *
+ * It is the target's side only. An assistant campaign's contacts carry `assistantOverrides`
+ * and a squad campaign's carry `squadOverrides`; returning both would invite a caller to
+ * merge the wrong one back in.
+ */
+export type DashboardCampaignContact = PublicCampaignContact & {
+  variableValues?: Record<string, unknown>;
+};
+
+export function presentDashboardCampaignContact(
+  row: CampaignContactRow,
+  targetKind: "assistant" | "squad",
+): DashboardCampaignContact {
+  const overrides = targetKind === "squad" ? row.squadOverrides : row.assistantOverrides;
+  const values = (overrides as { variableValues?: unknown } | null)?.variableValues;
+  const usable = values && typeof values === "object" && !Array.isArray(values)
+    ? values as Record<string, unknown>
+    : undefined;
+  return {
+    ...presentCampaignContact(row),
+    ...(usable && Object.keys(usable).length > 0 ? { variableValues: usable } : {}),
+  };
+}
+
 export function paginationMeta(input: {
   itemsPerPage: number;
   totalItems: number;

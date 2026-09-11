@@ -97,6 +97,15 @@ export type CampaignContact = {
   callId?: string;
   dispatchedAt?: string;
   endedReason?: string;
+  /**
+   * The contact's own variables, on the dashboard surface only.
+   *
+   * Present so duplicating a campaign can rebuild the audience the operator actually
+   * uploaded. An audience that lost its `{{appointment_date}}` is a different audience, and
+   * the failure would be silent -- the calls still go out, just saying the wrong thing. The
+   * public V2 contact shape deliberately does not carry this.
+   */
+  variableValues?: Record<string, string>;
 };
 
 export type PaginationMeta = {

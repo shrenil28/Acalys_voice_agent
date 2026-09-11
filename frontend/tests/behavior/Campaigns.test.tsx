@@ -24,8 +24,10 @@ const mocks = vi.hoisted(() => ({
   listCampaignContacts: vi.fn(),
 }));
 
+const routerPush = vi.hoisted(() => vi.fn());
+
 vi.mock("next/navigation", () => ({
-  useRouter: () => ({ replace: vi.fn(), push: vi.fn(), refresh: vi.fn() }),
+  useRouter: () => ({ replace: vi.fn(), push: routerPush, refresh: vi.fn() }),
   usePathname: () => "/campaigns/camp_1",
   useSearchParams: () => new URLSearchParams(),
 }));
@@ -386,6 +388,7 @@ describe("a dialed contact opens the ordinary Call detail", () => {
   });
 
   beforeEach(() => {
+    routerPush.mockClear();
     mocks.getCampaign.mockResolvedValue(campaign());
     mocks.listCampaignContacts.mockResolvedValue({
       results: [contact(), contact({ id: "cont_2", number: "+14155550101", name: "Grace Hopper", callId: "call_2" })],
@@ -442,5 +445,19 @@ describe("a dialed contact opens the ordinary Call detail", () => {
 
     expect(screen.queryByRole("button", { name: /Open the call to/ })).toBeNull();
     expect(mocks.getDashboardCall).not.toHaveBeenCalled();
+  });
+
+  it("opens the wizard on Duplicate instead of launching a campaign", async () => {
+    render(<CampaignDetailView campaignId="camp_1" />);
+    await waitFor(() => expect(screen.getByText("Q4 outreach")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: /duplicate/i }));
+
+    // The copy is a NEW campaign the operator has not reviewed yet, so Duplicate hands the
+    // source to the wizard rather than creating anything. One click must never become ten
+    // thousand live phone calls against settings nobody has looked at.
+    expect(routerPush).toHaveBeenCalledWith("/campaigns/new?duplicateFrom=camp_1");
+    expect(mocks.createCampaign).not.toHaveBeenCalled();
+    expect(mocks.duplicateCampaign).not.toHaveBeenCalled();
   });
 });

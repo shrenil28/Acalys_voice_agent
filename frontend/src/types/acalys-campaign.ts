@@ -92,6 +92,81 @@ export function emptyCampaignDraft(maxConcurrency: number): CampaignDraft {
   };
 }
 
+/**
+ * Rebuild a wizard draft from a campaign the operator asked to duplicate.
+ *
+ * A duplicate is a NEW campaign that happens to start from an old one's settings, so this
+ * fills the form and stops. Nothing is created until Launch is pressed, which is the point:
+ * the usual reason to copy a campaign is to change something in it, and that is exactly when
+ * a one-click launch would be worst.
+ *
+ * Three things are deliberately NOT carried over:
+ *
+ *   the schedule   An absolute instant chosen for last week's campaign has passed. Inheriting
+ *                  it would either be refused as a past window or produce a campaign whose
+ *                  dispatch deadline expired before it began, so the copy starts at "now" and
+ *                  the operator re-picks a window if they want one.
+ *   outcomes       Statuses, call ids, dispatch times and ended reasons belong to the calls
+ *                  that already happened. The copy has made none.
+ *   header VALUES  They are write-only and a read never echoes one. The NAMES come back so
+ *                  the operator can see what was configured and retype the secrets they still
+ *                  want -- silently carrying blanks would produce a webhook that authenticates
+ *                  with nothing and fails at the worst moment.
+ */
+export function draftFromCampaign(
+  source: {
+    name: string;
+    assistantId?: string;
+    squadId?: string;
+    phoneNumberId?: string;
+    maxConcurrency?: number;
+    server?: { url?: string; timeoutSeconds?: number; credentialId?: string; staticIpAddressesEnabled?: boolean; headers?: Record<string, string> };
+    serverMessages?: string[];
+    predialPlan?: { enabled?: boolean };
+  },
+  contacts: Array<{ number: string; name?: string; variableValues?: Record<string, string> }>,
+  fallbackConcurrency: number,
+): CampaignDraft {
+  const base = emptyCampaignDraft(fallbackConcurrency);
+  const squad = Boolean(source.squadId);
+  const rebuilt = contacts.map((contact) => ({
+    // A fresh browser-local id. The source contact's id belongs to a row that already exists
+    // and already has an outcome; reusing it would let the two be confused for one another.
+    id: crypto.randomUUID(),
+    number: contact.number,
+    name: contact.name ?? "",
+    variableValues: { ...(contact.variableValues ?? {}) },
+  }));
+
+  // Every column any contact carries, so the review step can say what will be sent even when
+  // only some rows populate a given variable.
+  const headers = [...new Set(rebuilt.flatMap((contact) => Object.keys(contact.variableValues)))];
+
+  return {
+    ...base,
+    name: `${source.name} (copy)`,
+    phoneNumberId: source.phoneNumberId ?? "",
+    caller: squad ? "squad" : "assistant",
+    callerId: (squad ? source.squadId : source.assistantId) ?? "",
+    maxConcurrency: source.maxConcurrency ?? fallbackConcurrency,
+    webhook: {
+      serverUrl: source.server?.url ?? "",
+      timeout: source.server?.timeoutSeconds ?? base.webhook.timeout,
+      credentialId: source.server?.credentialId ?? "none",
+      // Names only. The value is blank because a read never echoes one, and the editor shows
+      // the name so the operator knows which secret to retype.
+      headers: Object.keys(source.server?.headers ?? {}).map((key) => ({
+        id: crypto.randomUUID(), key, value: "",
+      })),
+      staticIps: source.server?.staticIpAddressesEnabled ?? false,
+      preDialWebhook: source.predialPlan?.enabled === true,
+      serverMessages: (source.serverMessages?.length ?? 0) > 0,
+    },
+    contacts: rebuilt,
+    variableHeaders: headers,
+  };
+}
+
 /** Step 1 needs a name, a number, and someone to place the calls. */
 export function detailsComplete(draft: CampaignDraft): boolean {
   return draft.name.trim() !== "" && draft.phoneNumberId !== "" && draft.callerId !== "";

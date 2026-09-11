@@ -53,6 +53,7 @@ import {
   presentCampaign,
   presentCampaignContact,
   presentCampaignSummary,
+  presentDashboardCampaignContact,
   type CampaignCallMetrics,
   type CampaignContactCounters,
   type PublicCampaign,
@@ -1073,8 +1074,23 @@ export class CampaignService {
     return { rows, total };
   }
 
-  async listContacts(orgId: string, campaignId: string, query: CampaignContactsQuery) {
-    const [campaign] = await this.database.db.select({ id: campaigns.id }).from(campaigns)
+  /**
+   * One page of a campaign's audience.
+   *
+   * `includeVariables` is the dashboard's only extra, and it exists for duplication: rebuilding
+   * a campaign in the wizard has to restore the variables the operator uploaded, because an
+   * audience stripped of them is a different audience. The public projection never carries
+   * them, so this stays a dashboard capability rather than becoming public contract by
+   * accident.
+   */
+  async listContacts(
+    orgId: string,
+    campaignId: string,
+    query: CampaignContactsQuery,
+    options: { includeVariables?: boolean } = {},
+  ) {
+    const [campaign] = await this.database.db
+      .select({ id: campaigns.id, targetKind: campaigns.targetKind }).from(campaigns)
       .where(and(eq(campaigns.orgId, orgId), eq(campaigns.id, campaignId))).limit(1);
     if (!campaign) throw Errors.notFound("campaign");
 
@@ -1104,7 +1120,9 @@ export class CampaignService {
       .offset((query.page - 1) * query.limit);
 
     return {
-      results: rows.map(presentCampaignContact),
+      results: options.includeVariables
+        ? rows.map((row) => presentDashboardCampaignContact(row, campaign.targetKind))
+        : rows.map(presentCampaignContact),
       metadata: paginationMeta({ itemsPerPage: query.limit, totalItems: total, currentPage: query.page }),
     };
   }

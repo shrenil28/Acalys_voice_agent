@@ -37,7 +37,7 @@ const PAGE_SIZE = 50;
 export function CampaignDetailView({ campaignId }: { campaignId: string }) {
   const router = useRouter();
   const { campaign, hydrated, error, refresh } = useCampaign(campaignId);
-  const { cancelCampaign, archiveCampaign, duplicateCampaign } = useCampaigns({ pollMs: 0 });
+  const { cancelCampaign, archiveCampaign } = useCampaigns({ pollMs: 0 });
 
   const [statusFilter, setStatusFilter] = useState<CampaignContactStatus | null>(null);
   const [page, setPage] = useState(1);
@@ -177,10 +177,18 @@ export function CampaignDetailView({ campaignId }: { campaignId: string }) {
           <button
             type="button"
             disabled={busy}
-            onClick={() => run(async () => {
-              const copy = await duplicateCampaign(campaignId, `${campaign?.name ?? "Campaign"} (copy)`);
-              router.push(`/campaigns/${copy.id}`);
-            })}
+            /**
+             * Duplicate OPENS the wizard; it does not launch anything.
+             *
+             * Creating the copy here would have meant one click turning into ten thousand live
+             * phone calls against configuration the operator has not looked at yet -- and a
+             * duplicate is precisely when they most want to look, because the usual reason to
+             * copy a campaign is to change something in it.
+             *
+             * So this hands the source to the wizard, which loads its settings and its real
+             * audience and waits at the Launch button like any other new campaign.
+             */
+            onClick={() => router.push(`/campaigns/new?duplicateFrom=${encodeURIComponent(campaignId)}`)}
             className="flex h-8 items-center gap-1.5 rounded-md border border-zinc-800/50 bg-neutral-900 px-2.5 text-sm font-medium text-white/80 transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Copy className="h-3.5 w-3.5" />

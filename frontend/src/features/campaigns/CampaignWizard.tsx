@@ -13,7 +13,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { AlertTriangle, ChevronDown, ChevronLeft, ChevronRight, Download, Info, Trash2, Upload, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Toggle } from "../assistants/panel-primitives";
@@ -33,6 +33,7 @@ import { useSettings } from "@/features/settings/use-settings";
 import { useServerCredentials } from "@/features/settings/use-credentials";
 import { useCampaigns } from "@/features/campaigns/use-campaigns";
 import { listAssistants } from "@/lib/api/assistants";
+import { getCampaign, listCampaignContacts } from "@/lib/api/campaigns";
 import { messageOf } from "@/lib/api/client";
 import type { CreateCampaignCustomer, CreateCampaignInput } from "@/lib/api/campaigns";
 import {
@@ -47,6 +48,7 @@ import {
   MAX_SCHEDULE_DAYS_AHEAD,
   contactsFromCsv,
   detailsComplete,
+  draftFromCampaign,
   emptyCampaignDraft,
   timezoneOptions,
   zonedLocalToIso,
@@ -68,8 +70,12 @@ export function CampaignWizard() {
   const { createCampaign } = useCampaigns({ pollMs: 0 });
 
   const orgLimit = settings.org.concurrencyLimit;
+  const searchParams = useSearchParams();
+  const duplicateFrom = searchParams.get("duplicateFrom");
   const [step, setStep] = useState(0);
   const [draft, setDraft] = useState<CampaignDraft>(() => emptyCampaignDraft(orgLimit));
+  const [hydrating, setHydrating] = useState(Boolean(duplicateFrom));
+  const [hydrateError, setHydrateError] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
@@ -106,6 +112,46 @@ export function CampaignWizard() {
       : step === 1 ? draft.contacts.length > 0
         : scheduleIssue === null;
 
+  /**
+   * Load the campaign being duplicated, and fill the form with it.
+   *
+   * The audience is fetched in full rather than one page, because the copy has to BE the
+   * source's audience -- a duplicate that silently kept the first fifty contacts of a
+   * four-thousand-contact campaign is the kind of wrong that nobody notices until the calls
+   * that should have gone out did not.
+   */
+  useEffect(() => {
+    if (!duplicateFrom) return;
+    let cancelled = false;
+    const controller = new AbortController();
+
+    void (async () => {
+      try {
+        const source = await getCampaign(duplicateFrom, {}, controller.signal);
+        const collected: Awaited<ReturnType<typeof listCampaignContacts>>["results"] = [];
+        const pageSize = 1000;
+        for (let page = 1; ; page += 1) {
+          const batch = await listCampaignContacts(
+            duplicateFrom,
+            { page, limit: pageSize, sortBy: "position" },
+            controller.signal,
+          );
+          collected.push(...batch.results);
+          if (batch.results.length < pageSize || collected.length >= batch.metadata.totalItems) break;
+          if (collected.length >= MAX_CAMPAIGN_CONTACTS) break;
+        }
+        if (cancelled) return;
+        setDraft(draftFromCampaign(source, collected, orgLimit));
+      } catch (error) {
+        if (!cancelled) setHydrateError(messageOf(error));
+      } finally {
+        if (!cancelled) setHydrating(false);
+      }
+    })();
+
+    return () => { cancelled = true; controller.abort(); };
+  }, [duplicateFrom, orgLimit]);
+
   const launch = useCallback(async () => {
     setLaunching(true);
     setLaunchError(null);
@@ -131,10 +177,29 @@ export function CampaignWizard() {
         >
           <ChevronLeft className="h-4 w-4" />
         </button>
-        <h1 className="font-semibold">New campaign</h1>
+        <h1 className="font-semibold">{duplicateFrom ? "Duplicate campaign" : "New campaign"}</h1>
+        {duplicateFrom && !hydrating && !hydrateError ? (
+          <span className="rounded-full border border-teal-500/30 bg-teal-500/10 px-2.5 py-0.5 text-xs text-teal-200">
+            Copied settings &middot; nothing is launched until you press Launch
+          </span>
+        ) : null}
       </div>
 
       <div className="hide-scrollbar grow overflow-y-auto px-4 py-8">
+        {hydrating ? (
+          <p className="mx-auto max-w-[500px] rounded-lg border border-zinc-800 bg-white/[0.02] px-4 py-3 text-sm text-white/60">
+            Loading the campaign you are copying&hellip;
+          </p>
+        ) : null}
+        {hydrateError ? (
+          <div className="mx-auto mb-6 max-w-[500px] rounded-lg border border-rose-900/50 bg-rose-500/5 px-4 py-3 text-sm text-rose-200">
+            <p className="font-medium">That campaign could not be loaded.</p>
+            <p className="mt-1 text-rose-200/70">{hydrateError}</p>
+            <p className="mt-2 text-xs text-rose-200/60">
+              You can still build this campaign from scratch below.
+            </p>
+          </div>
+        ) : null}
         <Stepper current={step} />
 
         <div

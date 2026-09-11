@@ -247,6 +247,10 @@ export class DashboardCampaignController {
       principal.orgId,
       parseWith(CampaignIdSchema, id),
       parseWith(CampaignContactsQuerySchema, query),
+      // The dashboard alone gets per-contact variables, because the wizard has to rebuild a
+      // real audience when duplicating. The public route above deliberately does not pass
+      // this, so the V2 contact shape stays exactly what it advertises.
+      { includeVariables: true },
     );
   }
 

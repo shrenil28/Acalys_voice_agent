@@ -472,6 +472,92 @@ describe("server configuration", () => {
   });
 });
 
+describe("contact variables, for duplication", () => {
+  const withVariables = (org: Org) => ({
+    name: "Personalized for copy",
+    assistantId: org.assistantId,
+    phoneNumberId: org.phoneNumberId,
+    customers: [
+      { number: "+14155557001", name: "Ada", assistantOverrides: { variableValues: { appointment_date: "2026-10-01" } } },
+      { number: "+14155557002", name: "Grace" },
+    ],
+  });
+
+  it("returns each contact's variables on the dashboard surface", async () => {
+    // Duplication rebuilds the audience from this response. Without the variables the copy
+    // would dial the same people saying something different, and nothing would report an error.
+    const body = json(await createCampaign(alpha, withVariables(alpha)));
+    const response = await inject({
+      method: "GET",
+      url: `/dashboard/v1/campaigns/${body.id}/contacts`,
+      headers: { cookie: alpha.cookie },
+    });
+    const results = json(response).results;
+    expect(results[0].variableValues).toEqual({ appointment_date: "2026-10-01" });
+    // A contact that carries none omits the key rather than reporting an empty object.
+    expect(results[1].variableValues).toBeUndefined();
+  });
+
+  it("keeps them OFF the public V2 contact shape", async () => {
+    // The public contract does not advertise this field, so it must not appear there just
+    // because the dashboard needed it.
+    const body = json(await createCampaign(alpha, withVariables(alpha)));
+    const key = await inject({
+      method: "POST", url: "/dashboard/v1/api-keys", headers: { cookie: alpha.cookie },
+      payload: { name: `campaign-public-${Date.now()}`, scopes: ["campaign:read"] },
+    });
+    expect(key.statusCode).toBe(201);
+    const response = await inject({
+      method: "GET",
+      url: `/v2/campaign/${body.id}/contacts`,
+      headers: { authorization: `Bearer ${json(key).token}` },
+    });
+    expect(response.statusCode).toBe(200);
+    const results = json(response).results;
+    expect(results).toHaveLength(2);
+    expect(results[0].variableValues).toBeUndefined();
+  });
+});
+
+describe("identity", () => {
+  it("gives two campaigns with the same name different ids", async () => {
+    // A campaign name is a label the operator chose, not a key. Two teams running "Q4
+    // outreach", or the same team running it twice, are different campaigns with different
+    // audiences and different outcomes -- so nothing anywhere keys on the name, and the
+    // database carries no uniqueness on it.
+    const payload = simplePayload(alpha, { name: "Identical name" });
+    const first = json(await createCampaign(alpha, payload));
+    const second = json(await createCampaign(alpha, payload));
+
+    expect(first.name).toBe("Identical name");
+    expect(second.name).toBe("Identical name");
+    expect(second.id).not.toBe(first.id);
+
+    const rows = await database.db.select().from(campaigns).where(eq(campaigns.name, "Identical name"));
+    expect(rows).toHaveLength(2);
+    expect(new Set(rows.map((row) => row.id)).size).toBe(2);
+    // Separate audiences too -- neither campaign's contacts belong to the other.
+    for (const row of rows) {
+      const contacts = await database.db.select().from(campaignContacts)
+        .where(eq(campaignContacts.campaignId, row.id));
+      expect(contacts).toHaveLength(3);
+    }
+  });
+
+  it("still replays rather than duplicating when the same key repeats that name", async () => {
+    // The distinction that matters: identical names are two campaigns, but an identical
+    // REQUEST is one. Only the Idempotency-Key decides that, never the name.
+    const payload = simplePayload(alpha, { name: "Identical name keyed" });
+    const first = await createCampaign(alpha, payload, { "idempotency-key": "same-name-key" });
+    const second = await createCampaign(alpha, payload, { "idempotency-key": "same-name-key" });
+    expect(json(second).id).toBe(json(first).id);
+
+    const rows = await database.db.select().from(campaigns)
+      .where(eq(campaigns.name, "Identical name keyed"));
+    expect(rows).toHaveLength(1);
+  });
+});
+
 describe("idempotency", () => {
   it("replays the same campaign for the same key and payload", async () => {
     const payload = simplePayload(alpha, { name: "Idempotent" });
