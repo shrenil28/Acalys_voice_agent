@@ -33,7 +33,8 @@ export type EventDomain =
   | "squads"
   | "phone_numbers"
   | "files"
-  | "campaigns";
+  | "campaigns"
+  | "structured_outputs";
 
 export type EventVisibility = "customer" | "internal";
 
@@ -747,6 +748,47 @@ export const PLATFORM_EVENTS = [
     aggregateType: "campaign_contact",
     label: "Campaign contact pre-dial failed",
     description: "A pre-dial decision was unavailable or ambiguous, so the contact was failed closed. No Call was created.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+
+  // --- Structured Outputs -------------------------------------------------------------
+  /**
+   * Definition lifecycle, registered for audit, recovery and internal consumers.
+   *
+   * Deliberately NOT customer-deliverable. Customers observe structured outputs through the
+   * Call artifact, which is where the reference platform surfaces them too; a webhook fired
+   * because somebody renamed a definition would be noise on a subscription that exists to
+   * carry call outcomes. The payloads carry identifiers and counts only -- never a schema, a
+   * prompt, or anything extracted.
+   */
+  {
+    type: "structured_output.created",
+    domain: "structured_outputs",
+    aggregateType: "structured_output",
+    label: "Structured Output created",
+    description: "A structured-output definition was created.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
+    type: "structured_output.updated",
+    domain: "structured_outputs",
+    aggregateType: "structured_output",
+    label: "Structured Output updated",
+    description: "A structured-output definition changed. A change to the executable definition also mints a new immutable revision.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
+    type: "structured_output.deleted",
+    domain: "structured_outputs",
+    aggregateType: "structured_output",
+    label: "Structured Output deleted",
+    description: "A structured-output definition was deleted. Historical Call results and their frozen revisions survive.",
     routingScope: "organization",
     visibility: "internal",
     webhookDeliverable: false,

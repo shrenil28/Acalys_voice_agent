@@ -50,6 +50,10 @@ const PREFIX = {
   campaignServerMessage: "campsm",
   campaignServerMessageDelivery: "campsd",
   campaignPredialAttempt: "camppd",
+  structuredOutput: "so",
+  structuredOutputRevision: "sorev",
+  structuredOutputRun: "sorun",
+  structuredOutputRunAttempt: "soatt",
 } as const;
 
 export type IdKind = keyof typeof PREFIX;

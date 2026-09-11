@@ -4,6 +4,7 @@ import type { OpenAPIObject } from "@nestjs/swagger";
 import { TOOL_PATHS, TOOL_SCHEMAS } from "./tool.openapi.js";
 import { CALL_PATHS, CALL_SCHEMAS } from "./call.openapi.js";
 import { CAMPAIGN_PATHS, CAMPAIGN_SCHEMAS } from "./campaign.openapi.js";
+import { STRUCTURED_OUTPUT_PATHS, STRUCTURED_OUTPUT_SCHEMAS } from "./structured-output.openapi.js";
 import { SQUAD_PATHS, SQUAD_SCHEMAS } from "./squad.openapi.js";
 
 const errorResponse = (description: string) => ({
@@ -345,6 +346,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     ...TOOL_PATHS,
     ...CALL_PATHS,
     ...CAMPAIGN_PATHS,
+    ...STRUCTURED_OUTPUT_PATHS,
     ...SQUAD_PATHS,
     ...PHONE_NUMBER_PATHS,
     ...FILES_KB_PATHS,
@@ -559,6 +561,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       ...TOOL_SCHEMAS,
       ...CALL_SCHEMAS,
       ...CAMPAIGN_SCHEMAS,
+      ...STRUCTURED_OUTPUT_SCHEMAS,
       ...SQUAD_SCHEMAS,
       ...PHONE_NUMBER_SCHEMAS,
       ...FILES_KB_SCHEMAS,

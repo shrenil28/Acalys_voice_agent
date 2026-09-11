@@ -514,6 +514,16 @@ export const assistants = pgTable(
      * stops a credential being deleted while an Assistant still authenticates with it.
      */
     runtimeServerCredentialId: text("runtime_server_credential_id"),
+    /**
+     * INLINE structured-output definitions on this Assistant's artifact plan.
+     *
+     * Assistant configuration, never account-level saved resources: `artifactPlan.structuredOutputs`
+     * carries complete definitions, and promoting them into `structured_outputs` would create
+     * resources the customer never asked for. Saved references live in
+     * `assistant_structured_output_bindings` instead.
+     */
+    artifactPlanStructuredOutputs: jsonb("artifact_plan_structured_outputs")
+      .$type<Record<string, unknown>[]>().notNull().default([]),
     publishedVersionId: text("published_version_id"),
     publishedAt: timestamp("published_at", { withTimezone: true, mode: "date" }),
     deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
@@ -733,6 +743,11 @@ export const assistantDrafts = pgTable(
     runtimeServerCredentialId: text("runtime_server_credential_id"),
     serverUrlSecretMode: text("server_url_secret_mode").$type<"inherit" | "replace" | "clear">().notNull().default("inherit"),
     toolBindingsInitialized: boolean("tool_bindings_initialized").notNull().default(false),
+    /** Inline artifact-plan definitions pending in this draft. See the Assistant column. */
+    artifactPlanStructuredOutputs: jsonb("artifact_plan_structured_outputs")
+      .$type<Record<string, unknown>[]>().notNull().default([]),
+    /** Until the user first edits the selection, the draft inherits the shared bindings. */
+    structuredOutputBindingsInitialized: boolean("structured_output_bindings_initialized").notNull().default(false),
     ...timestamps,
   },
   (table) => [
@@ -2699,5 +2714,126 @@ export const campaignServerMessageDeliveries = pgTable(
   (table) => [
     uniqueIndex("campaign_server_message_deliveries_attempt_uidx").on(table.messageId, table.attempt),
     index("campaign_server_message_deliveries_org_created_idx").on(table.orgId, table.createdAt, table.id),
+  ],
+);
+
+/* ------------------------------------------------------------------------------------- */
+/* Structured Outputs                                                                     */
+/* ------------------------------------------------------------------------------------- */
+
+/**
+ * One condition gating whether a structured output runs at all.
+ *
+ * Discriminated by `type`, matching the reference platform's wire shape exactly. Every
+ * condition must pass (AND semantics), and a failure means SKIPPED -- never failed.
+ */
+export type StructuredOutputConditionStored =
+  | { type: "minMessages"; count: number }
+  | { type: "minCallDuration"; seconds: number }
+  | { type: "endedReason"; operator: "oneOf" | "notOneOf"; values: string[] };
+
+/**
+ * One structured-output definition: the current, editable state a customer sees.
+ *
+ * What a Call actually EXECUTES is never this row -- it is the immutable revision below that
+ * the Call pinned at admission. This row is what the CRUD API reads and writes, and what the
+ * next revision is minted from.
+ */
+export const structuredOutputs = pgTable(
+  "structured_outputs",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    deletedByUserId: text("deleted_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    name: text("name").notNull(),
+    description: text("description").notNull().default(""),
+    type: text("type").$type<"ai" | "regex">().notNull().default("ai"),
+    schema: jsonb("schema").$type<Record<string, unknown>>().notNull(),
+    /** RE2 source. Null for an AI output, and required for a regex one; the database enforces both. */
+    regex: text("regex"),
+    /** Null means the Acalys managed default extraction model resolves at execution time. */
+    model: jsonb("model").$type<Record<string, unknown> | null>(),
+    compliancePlan: jsonb("compliance_plan").$type<{ forceStoreOnHipaaEnabled?: boolean }>().notNull().default({}),
+    /** Omitted, `[]` and `null` all converge here on `[]`: no user-defined gate. */
+    conditions: jsonb("conditions").$type<StructuredOutputConditionStored[]>().notNull().default([]),
+    currentRevisionId: text("current_revision_id"),
+    revision: integer("revision").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+  },
+  (table) => [
+    uniqueIndex("structured_outputs_org_id_uidx").on(table.orgId, table.id),
+    index("structured_outputs_org_created_idx").on(table.orgId, table.createdAt, table.id).where(sql`${table.deletedAt} IS NULL`),
+    index("structured_outputs_org_updated_idx").on(table.orgId, table.updatedAt, table.id).where(sql`${table.deletedAt} IS NULL`),
+    index("structured_outputs_org_name_idx").on(table.orgId, table.name).where(sql`${table.deletedAt} IS NULL`),
+  ],
+);
+
+/**
+ * An immutable executable definition.
+ *
+ * `structuredOutputId` is null for an INLINE definition -- one published inside an Assistant
+ * version's artifact plan, or supplied transiently to a run -- which has immutable identity
+ * without ever becoming a saved account-level resource.
+ */
+export const structuredOutputRevisions = pgTable(
+  "structured_output_revisions",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    structuredOutputId: text("structured_output_id").references(() => structuredOutputs.id, { onDelete: "cascade" }),
+    definition: jsonb("definition").$type<Record<string, unknown>>().notNull(),
+    definitionHash: text("definition_hash").notNull(),
+    /** Frozen so a result can name its output after a rename or a delete. */
+    name: text("name").notNull(),
+    type: text("type").$type<"ai" | "regex">().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("structured_output_revisions_org_id_uidx").on(table.orgId, table.id),
+    uniqueIndex("structured_output_revisions_saved_hash_uidx")
+      .on(table.structuredOutputId, table.definitionHash)
+      .where(sql`${table.structuredOutputId} IS NOT NULL`),
+    uniqueIndex("structured_output_revisions_inline_hash_uidx")
+      .on(table.orgId, table.definitionHash)
+      .where(sql`${table.structuredOutputId} IS NULL`),
+  ],
+);
+
+/** Which Structured Outputs the shared/live Assistant runs. `structuredOutput.assistantIds` reads these. */
+export const assistantStructuredOutputBindings = pgTable(
+  "assistant_structured_output_bindings",
+  {
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "cascade" }),
+    structuredOutputId: text("structured_output_id").notNull().references(() => structuredOutputs.id, { onDelete: "restrict" }),
+    position: integer("position").notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.assistantId, table.structuredOutputId], name: "assistant_structured_output_bindings_pk" }),
+    uniqueIndex("assistant_structured_output_bindings_position_uidx").on(table.assistantId, table.position),
+    index("assistant_structured_output_bindings_org_output_idx").on(table.orgId, table.structuredOutputId, table.assistantId),
+  ],
+);
+
+/** The same selection, pending in one user's draft until publish. */
+export const assistantDraftStructuredOutputBindings = pgTable(
+  "assistant_draft_structured_output_bindings",
+  {
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "cascade" }),
+    draftId: text("draft_id").notNull().references(() => assistantDrafts.id, { onDelete: "cascade" }),
+    structuredOutputId: text("structured_output_id").notNull().references(() => structuredOutputs.id, { onDelete: "restrict" }),
+    position: integer("position").notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.draftId, table.structuredOutputId], name: "assistant_draft_structured_output_bindings_pk" }),
+    uniqueIndex("assistant_draft_structured_output_bindings_position_uidx").on(table.draftId, table.position),
+    index("assistant_draft_structured_output_bindings_org_output_idx")
+      .on(table.orgId, table.structuredOutputId, table.assistantId, table.draftId),
   ],
 );

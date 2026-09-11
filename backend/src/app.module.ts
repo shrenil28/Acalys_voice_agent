@@ -21,6 +21,7 @@ import { WebhookModule } from "./modules/webhooks/webhook.module.js";
 import { RuntimeVariableCatalogModule } from "./modules/runtime/runtime-variable-catalog.module.js";
 import { FileModule } from "./modules/files/file.module.js";
 import { KnowledgeBaseModule } from "./modules/knowledge-bases/knowledge-base.module.js";
+import { StructuredOutputModule } from "./modules/structured-outputs/structured-output.module.js";
 
 @Module({
   imports: [
@@ -46,6 +47,7 @@ import { KnowledgeBaseModule } from "./modules/knowledge-bases/knowledge-base.mo
     RuntimeVariableCatalogModule,
     KnowledgeBaseModule,
     FileModule,
+    StructuredOutputModule,
   ],
 })
 export class AppModule {}
