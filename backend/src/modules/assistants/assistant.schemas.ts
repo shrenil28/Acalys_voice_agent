@@ -124,6 +124,18 @@ export const AdvancedConfigSchema = z.object({
    * (`liveAdvancedFromSnapshot`), so its content hash never changes retroactively.
    */
   fullMessageHistoryEnabled: z.boolean().default(false),
+  /**
+   * What the Assistant leaves on a mailbox when its voicemail Tool runs in `assistant` mode.
+   *
+   * Empty means "no message authored", which is why that Tool mode is refused at admission
+   * until one exists: a Tool that speaks nothing is worse than one that says it cannot run.
+   * Rendered strictly at speaking time, so a campaign contact's variables reach it -- and so a
+   * hole in it is reported rather than recited onto a recording.
+   *
+   * Defaulted here, on the LIVE schema only, for the same reason `fullMessageHistoryEnabled`
+   * is: a stored draft written before this field existed is legitimately unset.
+   */
+  voicemailMessage: z.string().max(1_000).default(""),
   serverUrlSecret: z.string().max(8_192),
 }).strict();
 

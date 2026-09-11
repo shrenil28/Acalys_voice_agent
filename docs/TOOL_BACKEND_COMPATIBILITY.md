@@ -79,8 +79,9 @@ a structural change and is not double-reported as a value change.
 | `function` | yes | exact admitted Tool version | executes through pinned HTTP adapter |
 | `apiRequest` | yes | exact admitted Tool version | executes through pinned HTTP adapter |
 | `handoff` | yes | exact admitted Tool version | admission-refused pending Squad runtime |
-| `voicemail` (`custom`, `skip`) | yes | exact admitted Tool version | executes: speaks the strictly-rendered script (or nothing, for `skip`), then ends the Call as `voicemail` and records a `machine` answer when none was observed first |
-| `voicemail` (`assistant` mode, or `beepDetection: true`) | yes | exact admitted Tool version | admission-refused: `voicemail_assistant_message_unavailable` (Assistants do not persist `voicemailMessage`) / `voicemail_beep_detection_unavailable` (no carrier beep signal) |
+| `voicemail` (`custom`, `assistant`, `skip`) | yes | exact admitted Tool version | executes: speaks the strictly-rendered message -- the Tool's script, or the admitted Assistant version's `voicemailMessage` in `assistant` mode -- or nothing for `skip`, then ends the Call as `voicemail` and records a `machine` answer when none was observed first |
+| `voicemail` (`assistant` mode with no message authored) | yes | exact admitted Tool version | admission-refused `voicemail_assistant_message_empty`: the Assistant has no message, and reaching a mailbox to record silence is worse than not dialling |
+| `voicemail` (`beepDetection: true`) | yes | exact admitted Tool version | admission-refused `voicemail_beep_detection_unavailable` (no carrier beep signal) |
 | `transferCall`, `dtmf`, `sms`, `sipRequest` | yes | exact admitted Tool version | admission-refused pending telephony transport |
 | `query` | yes | exact admitted Tool version | admission-refused pending Files/Knowledge Base runtime |
 | `mcp` and provider integrations | yes | exact admitted Tool version | admission-refused pending typed provider adapters |

@@ -90,26 +90,19 @@ function ModeCard({
   checked,
   onSelect,
 }: {
-  mode: { value: VoicemailMode; label: string; hint: string; unavailable?: string };
+  mode: { value: VoicemailMode; label: string; hint: string };
   checked: boolean;
   onSelect: () => void;
 }) {
-  // An unavailable mode can't be newly chosen, but a Tool already saved with it stays visibly
-  // selected -- quietly switching somebody's saved setting would be worse than explaining it.
-  const locked = mode.unavailable !== undefined && !checked;
   return (
     <button
       type="button"
       role="radio"
       aria-checked={checked}
-      aria-disabled={locked || undefined}
-      disabled={locked}
       onClick={onSelect}
       className={cn(
-        "flex w-full items-start gap-3 rounded-lg border px-4 py-3 text-left transition-colors",
-        locked ? "cursor-not-allowed opacity-50" : "cursor-pointer",
-        checked ? "border-zinc-700 bg-zinc-800/60" : "border-zinc-800",
-        !checked && !locked && "hover:bg-zinc-800/30",
+        "flex w-full cursor-pointer items-start gap-3 rounded-lg border px-4 py-3 text-left transition-colors",
+        checked ? "border-zinc-700 bg-zinc-800/60" : "border-zinc-800 hover:bg-zinc-800/30",
       )}
     >
       <span
@@ -123,11 +116,6 @@ function ModeCard({
       <span>
         <span className="block text-sm font-medium text-white">{mode.label}</span>
         <span className="mt-0.5 block text-xs text-white/40">{mode.hint}</span>
-        {mode.unavailable ? (
-          <span className={cn("mt-1 block text-xs", checked ? "text-amber-400" : "text-white/40")}>
-            {mode.unavailable}
-          </span>
-        ) : null}
       </span>
     </button>
   );

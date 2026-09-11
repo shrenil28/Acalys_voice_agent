@@ -1063,7 +1063,10 @@ export function AssistantAdvancedTab({ assistantId, advanced, onUpdateAdvanced }
   // Messaging
   const [clientMessages, setClientMessages] = useState<string[]>(DEFAULT_CLIENT_MESSAGES);
   const [serverMessages, setServerMessages] = useState<string[]>(DEFAULT_SERVER_MESSAGES);
-  const [voicemailMessage, setVoicemailMessage] = useState("");
+  // Server state, not component state: this used to be a `useState` that was never saved and
+  // was gone on reload, while the runtime had nothing to speak.
+  const voicemailMessage = advanced.voicemailMessage;
+  const setVoicemailMessage = (value: string) => onUpdateAdvanced({ voicemailMessage: value });
   const [endCallMessage, setEndCallMessage] = useState("");
   const [endCallPhrases, setEndCallPhrases] = useState("goodbye,talk to you soon");
   const [idleMessages, setIdleMessages] = useState<string[]>([]);
@@ -1824,6 +1827,7 @@ export function AssistantAdvancedTab({ assistantId, advanced, onUpdateAdvanced }
               value={voicemailMessage}
               onChange={(e) => setVoicemailMessage(e.target.value)}
               rows={2}
+              maxLength={1000}
               aria-label="Voicemail Message"
               className="w-full resize-y rounded-lg border border-zinc-800 bg-black/40 px-3 py-2.5 text-sm leading-5 text-white outline-none placeholder:text-white/40 focus-visible:border-teal-500"
             />

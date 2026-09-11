@@ -29,14 +29,16 @@ async function renderOpen(value: AcalysTool, onChange = vi.fn()) {
 }
 
 describe("voicemail Tool settings", () => {
-  it("does not let a new Tool choose the Assistant-message mode", async () => {
+  it("offers the Assistant-message mode, and says what it depends on", async () => {
     const onChange = await renderOpen(tool());
 
     const option = screen.getByRole("radio", { name: /Use assistant voicemail message/ });
-    expect((option as HTMLButtonElement).disabled).toBe(true);
-    expect(option.textContent).toMatch(/calls using this tool are refused/i);
+    expect((option as HTMLButtonElement).disabled).toBe(false);
+    // The dependency is real and worth stating: the message lives on the assistant.
+    expect(option.textContent).toMatch(/Advanced tab/i);
+    expect(option.textContent).toMatch(/refused if that assistant has none/i);
     await userEvent.click(option);
-    expect(onChange).not.toHaveBeenCalled();
+    expect(onChange).toHaveBeenCalledWith({ voicemail: expect.objectContaining({ mode: "assistant" }) });
   });
 
   it("still lets the runnable modes be chosen", async () => {
@@ -46,14 +48,12 @@ describe("voicemail Tool settings", () => {
     expect(onChange).toHaveBeenCalledWith({ voicemail: expect.objectContaining({ mode: "skip" }) });
   });
 
-  it("keeps a saved Assistant-message Tool visibly selected, and explains, rather than rewriting it", async () => {
+  it("shows a saved Assistant-message Tool as selected, without rewriting it", async () => {
     const onChange = await renderOpen(tool({ mode: "assistant" }));
 
     const option = screen.getByRole("radio", { name: /Use assistant voicemail message/ });
     expect(option.getAttribute("aria-checked")).toBe("true");
-    expect((option as HTMLButtonElement).disabled).toBe(false);
     expect(onChange).not.toHaveBeenCalled();
-    // And there is a way out.
     await userEvent.click(screen.getByRole("radio", { name: /Use custom script/ }));
     expect(onChange).toHaveBeenCalledWith({ voicemail: expect.objectContaining({ mode: "custom" }) });
   });

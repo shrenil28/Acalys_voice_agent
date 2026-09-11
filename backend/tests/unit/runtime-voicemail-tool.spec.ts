@@ -20,14 +20,17 @@ import { RuntimeVariableBag } from "../../src/modules/runtime/runtime-variable-b
 const frame: RuntimeAudioFrame = { data: new Uint8Array([1]), sampleRateHz: 24_000, channels: 1 };
 const unusedClient = { send: async () => ({ outcome: "error" as const, reason: "not_configured" as const }) };
 
-function snapshot(): AssistantVersionSnapshot {
+function snapshot(voicemailMessage = ""): AssistantVersionSnapshot {
   return {
     schemaVersion: 2, name: "Published", reusableTools: [], tools: [], files: [],
     transcriber: { provider: "deepgram", model: "nova", language: "en-US" },
     model: { provider: "openai", model: "model", temperature: 0, systemPrompt: "prompt", firstMessage: "hello", firstMessageMode: "user-speaks-first" },
     voice: { provider: "openai", voiceId: "voice", name: "Voice" },
     analysis: { structuredDataSchema: "", summaryPrompt: "", successEvaluationPrompt: "", successEvaluationRubric: "Checklist" },
-    advanced: { silenceTimeoutSeconds: 30, maxDurationSeconds: 300, backgroundSound: "off", recordingEnabled: false, privacyMode: false },
+    advanced: {
+      silenceTimeoutSeconds: 30, maxDurationSeconds: 300, backgroundSound: "off",
+      recordingEnabled: false, privacyMode: false, voicemailMessage,
+    },
   };
 }
 
@@ -53,9 +56,19 @@ describe("voicemail Tool admission", () => {
     expect(voicemailRefusal({ mode: "skip", script: "", beepDetection: false })).toBeNull();
   });
 
-  it("refuses the assistant-message mode, whose source setting Acalys does not persist", () => {
-    expect(voicemailRefusal({ mode: "assistant", script: "", beepDetection: false }))
-      .toBe("voicemail_assistant_message_unavailable");
+  it("leaves assistant mode to the snapshot, which is the only thing that knows its message", () => {
+    // Resolution sees Tools, not Assistants, so it cannot judge this mode. It says so by
+    // resolving it, and the admission check below is what refuses an unauthored message.
+    expect(voicemailRefusal({ mode: "assistant", script: "", beepDetection: false })).toBeNull();
+  });
+
+  it("refuses an assistant-mode Tool when the Assistant has authored no message", () => {
+    const mode = mailbox({ mode: "assistant", script: "" });
+    expect(runtimeToolSetIssues(snapshot(""), [], [mode])).toContain("voicemail_assistant_message_empty");
+    expect(runtimeToolSetIssues(snapshot("   "), [], [mode])).toContain("voicemail_assistant_message_empty");
+    expect(runtimeToolSetIssues(snapshot("We missed you."), [], [mode])).toEqual([]);
+    // A custom-script Tool is unaffected by the Assistant having no message.
+    expect(runtimeToolSetIssues(snapshot(""), [], [mailbox()])).toEqual([]);
   });
 
   it("refuses beep detection rather than speaking over the greeting it was meant to wait out", () => {
@@ -126,6 +139,17 @@ describe("voicemail Tool execution", () => {
     const outcome = await tools.execute(call("leave_voicemail"));
     expect(outcome).toMatchObject({ isError: true });
     expect(outcome.voicemail).toBeUndefined();
+  });
+
+  it("speaks the Assistant's own message in assistant mode, from the admitted snapshot", async () => {
+    const tools = buildRuntimeToolSet(snapshot("Hi {{name}}, this is Acme. We will try again tomorrow."), {
+      tools: [], voicemail: [mailbox({ mode: "assistant", script: "" })], client: unusedClient,
+      variableBag: bagWith({ name: "Ada" }),
+    });
+    await expect(tools.execute(call("leave_voicemail"))).resolves.toMatchObject({
+      endsCall: true,
+      voicemail: { message: "Hi Ada, this is Acme. We will try again tomorrow." },
+    });
   });
 
   it("skip ends the call and leaves nothing", async () => {

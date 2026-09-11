@@ -602,20 +602,29 @@ describe.sequential("runtime tool resolution", () => {
   });
 
   it("refuses a voicemail Tool whose mode this runtime would have to fake", async () => {
-    const fromAssistant = await publishedTool("vm_assistant_mode", "voicemail", undefined, undefined, {}, {
-      voicemail: { mode: "assistant", script: "", beepDetection: false },
-    });
     const withBeep = await publishedTool("vm_beep", "voicemail", undefined, undefined, {}, {
       voicemail: { mode: "custom", script: "Hi.", beepDetection: true },
     });
-    const callId = await callUsing([fromAssistant.id, withBeep.id], "Unrunnable Voicemail Assistant");
+    const callId = await callUsing([withBeep.id], "Unrunnable Voicemail Assistant");
 
     const resolved = await resolver.resolve(orgId, callId);
     expect(resolved.voicemail).toEqual([]);
-    expect(resolved.unresolvable).toEqual(expect.arrayContaining([
-      expect.objectContaining({ toolId: fromAssistant.id, reason: "voicemail_assistant_message_unavailable" }),
+    expect(resolved.unresolvable).toEqual([
       expect.objectContaining({ toolId: withBeep.id, reason: "voicemail_beep_detection_unavailable" }),
-    ]));
+    ]);
+  });
+
+  it("resolves an assistant-mode Tool, whose message only the Assistant snapshot knows", async () => {
+    // Resolution sees Tools, not Assistants. Judging this mode here would mean guessing; the
+    // Tool set refuses it at admission when the Assistant has authored no message.
+    const fromAssistant = await publishedTool("vm_assistant_mode", "voicemail", undefined, undefined, {}, {
+      voicemail: { mode: "assistant", script: "", beepDetection: false },
+    });
+    const callId = await callUsing([fromAssistant.id], "Assistant Voicemail Assistant");
+
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.unresolvable).toEqual([]);
+    expect(resolved.voicemail).toEqual([expect.objectContaining({ toolId: fromAssistant.id, mode: "assistant", script: "" })]);
   });
 
   it("refuses rather than substituting when the admitted version is gone", async () => {

@@ -122,6 +122,13 @@ export function runtimeToolSetIssues(
     if (names.has(name)) issues.push("duplicate_inline_tool_name");
     names.add(name);
   }
+  // An `assistant`-mode voicemail Tool speaks the Assistant's own message. With none authored
+  // it would speak nothing at all, so it is refused HERE -- the first place that can see both
+  // the Tool and the snapshot -- and the Call never starts, rather than reaching a mailbox
+  // and leaving silence on it.
+  if (voicemail.some((tool) => tool.mode === "assistant") && !snapshot.advanced.voicemailMessage?.trim()) {
+    issues.push("voicemail_assistant_message_empty");
+  }
   for (const tool of [...reusable, ...voicemail]) {
     if (!TOOL_NAME_PATTERN.test(tool.name)) {
       issues.push("invalid_reusable_tool_name");
@@ -209,7 +216,7 @@ export function buildRuntimeToolSet(
         return executeHttpTool(remote, call, http.client, variableBag, oauthTokens, http.context);
       }
       const mailbox = voicemailByName.get(call.name);
-      if (mailbox) return executeVoicemailTool(mailbox, variableBag);
+      if (mailbox) return executeVoicemailTool(mailbox, variableBag, snapshot.advanced.voicemailMessage ?? "");
       const tool = byName.get(call.name);
       // A model can emit a name that was never advertised. That is a model error, not a
       // runtime failure: it is reported back so the model can correct itself, and it must
@@ -242,11 +249,18 @@ function describe(type: string): string {
  * customer's mailbox is worse than none. The model is told instead, and the call stays up so
  * it can recover -- typically with endCall.
  */
-function executeVoicemailTool(tool: ResolvedVoicemailTool, variables: RuntimeVariableBag): RuntimeToolOutcome {
+function executeVoicemailTool(
+  tool: ResolvedVoicemailTool,
+  variables: RuntimeVariableBag,
+  assistantMessage: string,
+): RuntimeToolOutcome {
   if (tool.mode === "skip") {
     return { output: "Voicemail reached. Ending the call without leaving a message.", endsCall: true, voicemail: { message: null } };
   }
-  const rendered = renderTemplateStrict(tool.script, variables.snapshot());
+  // `assistant` mode speaks the Assistant's own message, from the snapshot this Call was
+  // admitted with -- never whatever the Assistant says today.
+  const source = tool.mode === "assistant" ? assistantMessage : tool.script;
+  const rendered = renderTemplateStrict(source, variables.snapshot());
   if (!rendered.ok) {
     return {
       output: rendered.reason === "unresolved_variables"

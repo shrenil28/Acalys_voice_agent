@@ -876,7 +876,7 @@ describe("target executability", () => {
 
   it("refuses an immediate campaign whose Assistant binds a Tool this runtime cannot run", async () => {
     const tool = await publishedVoicemailTool(alpha.cookie, "vm_from_assistant", {
-      mode: "assistant", script: "", beepDetection: false,
+      mode: "custom", script: "Hi.", beepDetection: true,
     });
     const assistantId = await assistantBoundTo(alpha.cookie, "Unrunnable campaign assistant", [tool]);
 
@@ -885,7 +885,7 @@ describe("target executability", () => {
     expect(json(response)).toMatchObject({
       error: {
         code: "RUNTIME_PIPELINE_UNSUPPORTED",
-        details: { unresolvable: [expect.objectContaining({ toolId: tool, reason: "voicemail_assistant_message_unavailable" })] },
+        details: { unresolvable: [expect.objectContaining({ toolId: tool, reason: "voicemail_beep_detection_unavailable" })] },
       },
     });
     // Nothing half-created: no campaign row, and so no contacts waiting to fail.
@@ -918,11 +918,65 @@ describe("target executability", () => {
     expect(json(response).status).toBe("in-progress");
   });
 
+  it("refuses an immediate campaign whose Assistant would leave an empty voicemail", async () => {
+    // The Tool is runnable; the Assistant behind it has authored no message. Ten thousand
+    // contacts reaching a mailbox and hearing silence is the failure being prevented.
+    const tool = await publishedVoicemailTool(alpha.cookie, "vm_needs_message", {
+      mode: "assistant", script: "", beepDetection: false,
+    });
+    const assistantId = await assistantBoundTo(alpha.cookie, "No voicemail message", [tool]);
+
+    const response = await createCampaign(alpha, simplePayload(alpha, { name: "Silent", assistantId }));
+    expect(response.statusCode).toBe(409);
+    expect(json(response).error.details.nameIssues).toContain("voicemail_assistant_message_empty");
+    expect(await campaignCount(alpha.orgId, "Silent")).toBe(0);
+  });
+
+  it("accepts the assistant-message mode once the Assistant actually has one", async () => {
+    // End to end: the message is saved on the Assistant, published into its version, and the
+    // runtime finds it there -- which is the whole reason this mode was refused before.
+    const tool = await publishedVoicemailTool(alpha.cookie, "vm_has_message", {
+      mode: "assistant", script: "", beepDetection: false,
+    });
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/assistants", headers: { cookie: alpha.cookie },
+      payload: { name: "Has a voicemail message" },
+    });
+    const assistantId = json(created).id as string;
+    const saved = await inject({
+      method: "PATCH", url: `/dashboard/v1/assistants/${assistantId}/advanced`,
+      headers: { cookie: alpha.cookie, "if-match": created.headers.etag as string },
+      payload: { voicemailMessage: "Sorry we missed you, {{name}}." },
+    });
+    expect(saved.statusCode, saved.body).toBe(200);
+    // It survives a read, which the old component-state control never did.
+    const reread = await inject({ method: "GET", url: `/dashboard/v1/assistants/${assistantId}`, headers: { cookie: alpha.cookie } });
+    expect(json(reread).advanced.voicemailMessage).toBe("Sorry we missed you, {{name}}.");
+
+    const bindings = await inject({
+      method: "GET", url: `/dashboard/v1/assistants/${assistantId}/tool-bindings`, headers: { cookie: alpha.cookie },
+    });
+    await inject({
+      method: "PUT", url: `/dashboard/v1/assistants/${assistantId}/tool-bindings`,
+      headers: { cookie: alpha.cookie, "if-match": bindings.headers.etag as string },
+      payload: { bindings: [{ toolId: tool, versionMode: "latest", toolVersionId: null }] },
+    });
+    const current = await inject({ method: "GET", url: `/dashboard/v1/assistants/${assistantId}`, headers: { cookie: alpha.cookie } });
+    const published = await inject({
+      method: "POST", url: `/dashboard/v1/assistants/${assistantId}/publish`,
+      headers: { cookie: alpha.cookie, "if-match": current.headers.etag as string }, payload: {},
+    });
+    expect(published.statusCode).toBe(200);
+
+    const response = await createCampaign(alpha, simplePayload(alpha, { name: "Speaks for itself", assistantId }));
+    expect(response.statusCode, response.body).toBe(201);
+  });
+
   it("does not judge a scheduled campaign by the version that happens to be current today", async () => {
     // Exactly as a scheduled Call is not judged: the contacts resolve their Assistant when they
     // dispatch, and the operator may publish the version that will actually run before then.
     const tool = await publishedVoicemailTool(alpha.cookie, "vm_fix_later", {
-      mode: "assistant", script: "", beepDetection: false,
+      mode: "custom", script: "Hi.", beepDetection: true,
     });
     const assistantId = await assistantBoundTo(alpha.cookie, "Fixed before launch", [tool]);
     const earliestAt = new Date(Date.now() + 3 * 3_600_000).toISOString();

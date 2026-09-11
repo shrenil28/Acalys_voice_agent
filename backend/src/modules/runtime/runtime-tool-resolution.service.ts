@@ -75,9 +75,13 @@ export type ResolvedVoicemailTool = {
   versionId: string;
   name: string;
   description: string;
-  /** `custom` speaks `script`; `skip` ends the call without leaving a message. */
-  mode: "custom" | "skip";
-  /** Liquid, rendered against the call's variable bag at the moment it is spoken. */
+  /**
+   * `custom` speaks `script`; `assistant` speaks the Assistant's own `voicemailMessage`, which
+   * only the admitted snapshot knows; `skip` ends the call without leaving a message.
+   */
+  mode: "custom" | "assistant" | "skip";
+  /** Liquid, rendered against the call's variable bag at the moment it is spoken. Empty for
+   * `assistant`, whose text comes from the snapshot, and for `skip`. */
   script: string;
 };
 
@@ -206,7 +210,7 @@ export class RuntimeToolResolutionService {
           versionId: row.id,
           name: snapshot.name,
           description: snapshot.description,
-          mode: snapshot.document.voicemail.mode as "custom" | "skip",
+          mode: snapshot.document.voicemail.mode as ResolvedVoicemailTool["mode"],
           script: snapshot.document.voicemail.script,
         });
         continue;
@@ -650,15 +654,13 @@ function coerceSchemaEnum(type: string, values: string[]): unknown[] | typeof IN
  * voicemail itself -- a recording that cannot be taken back.
  */
 export function voicemailRefusal(config: { mode: string; script: string; beepDetection: boolean }): string | null {
-  // "Use assistant voicemail message" reads the Assistant's `voicemailMessage`, which Acalys
-  // does not yet persist: the Advanced tab holds it in component state only, and the runtime
-  // merge policy marks it deferred. Running this mode would speak nothing, or something else.
-  if (config.mode === "assistant") return "voicemail_assistant_message_unavailable";
+  // `assistant` mode is judged where its text lives -- on the admitted Assistant snapshot, which
+  // this resolution cannot see. `runtimeToolSetIssues` refuses it when no message is authored.
   // Waiting for the beep needs a carrier signal this deployment does not receive. Speaking
   // without it clips the start of the message into the greeting -- the exact failure the
   // customer enabled beep detection to avoid -- so it is refused rather than quietly ignored.
   if (config.beepDetection) return "voicemail_beep_detection_unavailable";
-  if (config.mode === "skip") return null;
+  if (config.mode === "skip" || config.mode === "assistant") return null;
   if (config.mode !== "custom") return "voicemail_mode_unsupported";
   if (config.script.trim() === "") return "voicemail_script_empty";
   if (!validateTemplate(config.script).valid) return "voicemail_script_invalid";

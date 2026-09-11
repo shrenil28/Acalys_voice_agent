@@ -728,7 +728,7 @@ about it: `Campaign → normal Call → Assistant runtime → voicemail Tool`.
 | --- | --- |
 | `custom` | Renders the script **strictly** against the Call's own `RuntimeVariableBag` — the same one prompts use, so a contact's CSV columns reach it with no second template system — speaks it, and ends the Call as `runtime_voicemail`. |
 | `skip` | Ends the Call as `runtime_voicemail` without speaking. |
-| `assistant` | **Refused at admission** (`voicemail_assistant_message_unavailable`). It reads the Assistant's `voicemailMessage`, which Acalys does not persist — the Advanced tab holds it in component state and the runtime merge policy marks it deferred. |
+| `assistant` | Speaks the **admitted Assistant version's** `voicemailMessage`, strictly rendered like any other message. Refused at admission (`voicemail_assistant_message_empty`) when the Assistant has authored none: reaching a mailbox to record silence is worse than not dialling. Judged in the Tool SET rather than in Tool resolution — resolution sees Tools, and only the snapshot knows the message. |
 | `beepDetection: true` | **Refused at admission** (`voicemail_beep_detection_unavailable`). Waiting for the beep needs a carrier signal this deployment does not receive; speaking without it clips the message into the greeting, which is the failure the customer enabled it to avoid. |
 
 The decisions that matter, because a voicemail cannot be taken back:
@@ -935,7 +935,7 @@ work has caused a telephone to ring**, and nothing below should be read as claim
 | CONTACT OUTCOME CLASSIFICATION | **PASS** | Reads the Call's own transition history and `started_at`, never ended-reason wording. §12b |
 | ANSWER CLASSIFICATION (evidence + consumer) | **PASS** | Authoritative `answer_kind` on the Call; first observation immutable by trigger; replay and contradiction proven; counters read evidence, never prose. §12a |
 | AUTOMATIC VOICEMAIL DETECTION (carrier/provider producer) | **EXTERNAL-RESOURCE BLOCKED** | No carrier AMD signal exists to call `recordAnswerDetection`; same dependency that paused Phase 3B.5. §12a |
-| VOICEMAIL TOOL | **PASS** | `custom` and `skip` execute in the runtime; strict rendering; one message per turn; barge-in held; records `machine` evidence in the terminal transaction. `assistant` mode and beep detection refused at admission, and the Tool editor says so. §12c |
+| VOICEMAIL TOOL | **PASS** | `custom`, `assistant` and `skip` execute in the runtime; strict rendering; one message per turn; barge-in held; records `machine` evidence in the terminal transaction. beep detection and an unauthored assistant message refused at admission, and the Tool editor says so. §12c |
 | VOICEMAIL EXCLUSION (via Tool evidence) | **PASS** | A voicemail-Tool Call is `machine` on the Call, so `connected` excludes it and `voicemail` counts it with no carrier. §12c |
 | CALL SCREENING | **PASS** | Per current docs: smart endpointing, silence timeout and prompt — ordinary Assistant configuration the runtime executes. No Campaign-specific engine. §12c |
 | WORKER OPERATIONS | **PASS** | Drain on stop (no new claims; unstarted claims handed back; bounded grace); `/livez` and `/readyz` verified against a paused database; boot failures exit non-zero. §15c |
@@ -967,9 +967,11 @@ work has caused a telephone to ring**, and nothing below should be read as claim
   over TLS, real backend, real PostgreSQL. See §15b for what was actually wrong.
 * **`workflowId` targets remain refused**, now on evidence that Workflow is no longer a current
   Vapi Campaign target (§4) rather than only because Acalys lacks the domain.
-* **Assistant `voicemailMessage` is not persisted.** It is a UI-only field in the Assistant
-  Advanced tab today, which is why the voicemail Tool's `assistant` mode is refused. Persisting it
-  is an Assistant-domain change, outside Campaigns; the refusal is the honest interim.
+* **Other Assistant Advanced-tab controls remain UI-only.** `voicemailMessage` is now real
+  (§12c), but End Call Message, End Call Phrases, the Voicemail Detection provider picker,
+  keypad input and the HIPAA/ZDR toggles in that tab are still component state that nothing
+  saves. None is a Campaign dependency, so none was changed here; they are recorded because they
+  are dead controls of exactly the kind this work exists to remove.
 * **Reusable Tools apply to a Squad's entry member only.** On handoff the runtime rebuilds the
   arriving member's Tools from its inline snapshot. That is existing behaviour for HTTP Tools and
   the voicemail Tool follows it; it is recorded here because a Squad campaign whose second member

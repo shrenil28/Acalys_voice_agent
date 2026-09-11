@@ -80,6 +80,13 @@ export type AdvancedConfig = {
    */
   loggingEnabled: boolean;
   privacyMode: boolean;
+  /**
+   * What this Assistant leaves on a mailbox when a voicemail Tool runs in "assistant" mode.
+   *
+   * Empty means none authored, and such a Tool is refused when the Call is admitted rather
+   * than left to reach a mailbox and record silence.
+   */
+  voicemailMessage: string;
   serverUrl: string;
   serverUrlSecret: string;
 };
