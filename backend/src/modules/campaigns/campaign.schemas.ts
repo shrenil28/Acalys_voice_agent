@@ -410,10 +410,22 @@ const OptionalDateTime = z.string().datetime({ offset: true }).optional();
  * paid for them unconditionally would make every campaign page cost proportional to every
  * audience it can see.
  */
+/**
+ * A boolean query parameter, spelled the only two ways it may be.
+ *
+ * `z.coerce.boolean()` is `Boolean(value)`, and every non-empty string is truthy -- so
+ * `?includeCounters=false` used to switch counters ON. An option accepted and then honoured
+ * backwards is worse than one refused, so anything but `true` / `false` is a validation error.
+ */
+const QueryBoolean = z.preprocess(
+  (value) => (value === "true" ? true : value === "false" ? false : value),
+  z.boolean(),
+);
+
 export const CampaignListQuerySchema = z.object({
   id: z.string().trim().min(1).max(100).optional(),
   status: CampaignStatusSchema.optional(),
-  includeCounters: z.coerce.boolean().default(false),
+  includeCounters: QueryBoolean.default(false),
   page: z.coerce.number().int().min(1).max(100_000).default(1),
   limit: z.coerce.number().int().min(1).max(1000).default(100),
   sortOrder: z.enum(["ASC", "DESC"]).default("DESC"),
@@ -430,8 +442,11 @@ export const CampaignListQuerySchema = z.object({
 
 export type CampaignListQuery = z.infer<typeof CampaignListQuerySchema>;
 
+/** The legacy `/campaign` list: V2's query without `includeCounters`, which it never had. */
+export const LegacyCampaignListQuerySchema = CampaignListQuerySchema.omit({ includeCounters: true }).strict();
+
 export const CampaignGetQuerySchema = z.object({
-  includeCounters: z.coerce.boolean().default(false),
+  includeCounters: QueryBoolean.default(false),
 }).strict();
 
 /**

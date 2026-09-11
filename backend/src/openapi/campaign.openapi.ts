@@ -8,13 +8,25 @@ const errorResponse = (description: string) => ({
 
 const rateLimitResponse = errorResponse("Shared API rate limit exceeded. Retry after the server-provided interval.");
 
+/** The full `Campaign`: create, cancel and archive on V2, and every legacy `/campaign` route. */
 const campaignResponse = (description = "Campaign") => ({
+  description,
+  content: { "application/json": { schema: { $ref: "#/components/schemas/Campaign" } } },
+});
+
+/** `CampaignSummary`: the V2 reads. */
+const campaignSummaryResponse = (description = "Campaign") => ({
   description,
   content: { "application/json": { schema: { $ref: "#/components/schemas/CampaignSummary" } } },
 });
 
 const campaignListResponse = {
   description: "Campaigns for the authenticated organization.",
+  content: { "application/json": { schema: { $ref: "#/components/schemas/CampaignSummaryPaginatedResponse" } } },
+};
+
+const legacyCampaignListResponse = {
+  description: "Campaigns for the authenticated organization, each in the full Campaign shape.",
   content: { "application/json": { schema: { $ref: "#/components/schemas/CampaignPaginatedResponse" } } },
 };
 
@@ -56,7 +68,7 @@ const listParameters = [
     required: false,
     schema: { type: "string", enum: ["createdAt", "duration", "cost"], default: "createdAt" },
     description:
-      "duration and cost are accepted for contract compatibility and currently order by createdAt: both are Call-level facts a campaign does not own, and ordering a campaign list by them would mean aggregating every campaign's calls to sort one page.",
+      "duration and cost order by the sum of the campaign's Calls' duration and cost. A campaign that has placed no Calls sorts as zero, and id breaks ties so a page boundary never repeats or skips one.",
   },
   ...["createdAtGt", "createdAtLt", "createdAtGe", "createdAtLe",
     "updatedAtGt", "updatedAtLt", "updatedAtGe", "updatedAtLe"].map((name) => ({
@@ -72,7 +84,7 @@ const createResponses = {
   "401": errorResponse("API key missing or invalid"),
   "403": errorResponse("campaign:write scope missing"),
   "404": errorResponse("Assistant, Squad, Phone Number or source Campaign not found in caller organization"),
-  "409": errorResponse("Idempotency-Key reused with a different payload, or a referenced Phone Number cannot place calls"),
+  "409": errorResponse("Idempotency-Key reused with a different payload, a referenced Phone Number cannot place calls, or the target cannot run (RUNTIME_PIPELINE_UNSUPPORTED)"),
   "422": errorResponse("Invalid Campaign, unsupported Workflow target, or maxConcurrency above the organization limit"),
   "429": rateLimitResponse,
 };
@@ -96,7 +108,7 @@ export const CAMPAIGN_PATHS: Record<string, any> = {
       tags: ["Campaigns"],
       summary: "Create an immutable outbound Campaign and its complete audience",
       description:
-        "The Campaign, every contact and the execution intent are committed in ONE transaction: there is no draft and no partially-created campaign. Configuration is fixed afterwards -- caller, audience, phone-number mode, schedule, concurrency, overrides, server configuration and predialPlan cannot be edited, and the database enforces that as well as the API. To change anything, duplicate into a new Campaign.\n\nA Campaign creates ordinary Acalys Calls, exactly one per eligible contact, through the same admission path POST /call uses. It does not eagerly create a Call per contact at launch.\n\nSupply an Idempotency-Key. This request can become ten thousand phone calls, and the audience participates in the request hash, so a retry of the same payload replays the same Campaign while a changed audience is refused as a conflict.\n\nExactly one of assistantId, squadId or workflowId. workflowId is refused with CAMPAIGN_WORKFLOW_TARGET_UNAVAILABLE: Acalys has no Workflow execution domain, and accepting one would create a campaign that could never dial.\n\nphoneNumberId (with customers) and dialPlan are mutually exclusive. The 10,000-contact ceiling is counted across the whole campaign, not per dial-plan entry.",
+        "The Campaign, every contact and the execution intent are committed in ONE transaction: there is no draft and no partially-created campaign. Configuration is fixed afterwards -- caller, audience, phone-number mode, schedule, concurrency, overrides, server configuration and predialPlan cannot be edited, and the database enforces that as well as the API. To change anything, duplicate into a new Campaign.\n\nA Campaign creates ordinary Acalys Calls, exactly one per eligible contact, through the same admission path POST /call uses. It does not eagerly create a Call per contact at launch.\n\nSupply an Idempotency-Key. This request can become ten thousand phone calls, and the audience participates in the request hash, so a retry of the same payload replays the same Campaign while a changed audience is refused as a conflict.\n\nExactly one of assistantId, squadId or workflowId. workflowId is refused with CAMPAIGN_WORKFLOW_TARGET_UNAVAILABLE: Workflows are no longer a current Campaign target (their API was withdrawn), and accepting one would create a campaign that could never dial.\n\nA campaign that starts immediately is refused with RUNTIME_PIPELINE_UNSUPPORTED when its Assistant (or a Squad's entry member) cannot run -- the same judgment Call admission makes, asked once instead of once per contact. A scheduled campaign is judged when its contacts dispatch.\n\nThe response is the full Campaign, including its audience.\n\nphoneNumberId (with customers) and dialPlan are mutually exclusive. The 10,000-contact ceiling is counted across the whole campaign, not per dial-plan entry.",
       security: apiKeySecurity,
       parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }],
       requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/CreateCampaignRequest" } } } },
@@ -110,7 +122,7 @@ export const CAMPAIGN_PATHS: Record<string, any> = {
       security: apiKeySecurity,
       parameters: [{ $ref: "#/components/parameters/ResourceId" }, includeCountersParameter],
       responses: {
-        "200": campaignResponse(),
+        "200": campaignSummaryResponse(),
         "401": errorResponse("API key missing or invalid"),
         "403": errorResponse("campaign:read scope missing"),
         "404": errorResponse("Campaign not found in caller organization"),
@@ -476,12 +488,21 @@ export const CAMPAIGN_SCHEMAS: Record<string, any> = {
       endedReason: { type: "string", description: "A projection of the Call's ended reason, or a campaign-side reason for a contact that never had a Call. The Call remains authoritative for its own outcome." },
     },
   },
-  CampaignPaginatedResponse: {
+  CampaignSummaryPaginatedResponse: {
     type: "object",
     additionalProperties: false,
     required: ["results", "metadata"],
     properties: {
       results: { type: "array", items: { $ref: "#/components/schemas/CampaignSummary" } },
+      metadata: { $ref: "#/components/schemas/CampaignPaginationMeta" },
+    },
+  },
+  CampaignPaginatedResponse: {
+    type: "object",
+    additionalProperties: false,
+    required: ["results", "metadata"],
+    properties: {
+      results: { type: "array", items: { $ref: "#/components/schemas/Campaign" } },
       metadata: { $ref: "#/components/schemas/CampaignPaginationMeta" },
     },
   },
@@ -495,4 +516,117 @@ export const CAMPAIGN_SCHEMAS: Record<string, any> = {
     },
   },
   CampaignPaginationMeta: paginationMeta,
+};
+
+/**
+ * The full `Campaign`, derived from `CampaignSummary` so the fields they share cannot drift:
+ * the summary's properties minus `contactCounters` / `callMetrics`, plus the audience, the
+ * `calls` map and the five Call counters.
+ */
+const summaryProperties = Object.fromEntries(
+  Object.entries(CAMPAIGN_SCHEMAS.CampaignSummary.properties as Record<string, unknown>)
+    .filter(([name]) => name !== "contactCounters" && name !== "callMetrics"),
+);
+
+CAMPAIGN_SCHEMAS.Campaign = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "status", "name", "id", "orgId", "createdAt", "updatedAt", "calls",
+    "callsCounterScheduled", "callsCounterQueued", "callsCounterInProgress",
+    "callsCounterEndedVoicemail", "callsCounterEnded",
+  ],
+  properties: {
+    ...summaryProperties,
+    customers: {
+      type: "array",
+      items: { $ref: "#/components/schemas/CampaignCustomer" },
+      description: "The audience, in order, for a single-number campaign. Absent in dialPlan mode. numberE164CheckEnabled is not echoed: it instructed validation at create and is not stored.",
+    },
+    dialPlan: {
+      type: "array",
+      items: { $ref: "#/components/schemas/DialPlanEntry" },
+      description: "The audience grouped by the number that dials it, for a multi-number campaign. Two adjacent entries naming the same number are returned as one.",
+    },
+    calls: {
+      type: "object",
+      additionalProperties: { type: "object", additionalProperties: false, properties: {} },
+      description: "Keyed by the id of every Call this campaign has placed. The values are empty: the contract leaves them undefined, and a contact's outcome is served by GET /v2/campaign/{id}/contacts.",
+    },
+    callsCounterScheduled: { type: "integer", minimum: 0 },
+    callsCounterQueued: { type: "integer", minimum: 0 },
+    callsCounterInProgress: { type: "integer", minimum: 0, description: "Calls ringing, in progress or forwarding." },
+    callsCounterEndedVoicemail: {
+      type: "integer",
+      minimum: 0,
+      description: "Ended Calls a machine answered, from the Call's observed answer classification rather than the wording of its ended reason.",
+    },
+    callsCounterEnded: { type: "integer", minimum: 0 },
+  },
+};
+
+const legacyNote =
+  "Legacy route, still published by the current contract. It is a compatibility edge over the same Campaign domain as /v2/campaign -- not a second implementation -- and presents the full Campaign shape.";
+
+const audienceBudgetResponse = errorResponse(
+  "CAMPAIGN_RESPONSE_AUDIENCE_TOO_LARGE: the page's combined audience exceeds what one full-shape response may carry. Request fewer campaigns, or use GET /v2/campaign.",
+);
+
+CAMPAIGN_PATHS["/campaign"] = {
+  get: {
+    tags: ["Campaigns"],
+    summary: "List Campaigns (legacy, full shape)",
+    description: `${legacyNote} Shares its filters, ordering and pagination with GET /v2/campaign. Because every result carries its audience, a page is refused rather than truncated when the combined audience is too large.`,
+    security: apiKeySecurity,
+    parameters: listParameters.filter((parameter) => parameter !== includeCountersParameter),
+    responses: {
+      "200": legacyCampaignListResponse,
+      "401": errorResponse("API key missing or invalid"),
+      "403": errorResponse("campaign:read scope missing"),
+      "422": audienceBudgetResponse,
+      "429": rateLimitResponse,
+    },
+  },
+  post: {
+    tags: ["Campaigns"],
+    summary: "Create a Campaign (legacy)",
+    description: `${legacyNote} Identical to POST /v2/campaign, with its own Idempotency-Key namespace.`,
+    security: apiKeySecurity,
+    parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }],
+    requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/CreateCampaignRequest" } } } },
+    responses: {
+      ...createResponses,
+      "201": {
+        ...campaignResponse("Campaign and its complete audience were committed in one transaction."),
+        headers: { Location: { description: "Canonical legacy URL of the created Campaign.", schema: { type: "string" } } },
+      },
+    },
+  },
+};
+
+CAMPAIGN_PATHS["/campaign/{id}"] = {
+  get: {
+    tags: ["Campaigns"],
+    summary: "Get a Campaign (legacy, full shape)",
+    description: legacyNote,
+    security: apiKeySecurity,
+    parameters: [{ $ref: "#/components/parameters/ResourceId" }],
+    responses: {
+      "200": campaignResponse(),
+      "401": errorResponse("API key missing or invalid"),
+      "403": errorResponse("campaign:read scope missing"),
+      "404": errorResponse("Campaign not found in caller organization"),
+      "429": rateLimitResponse,
+    },
+  },
+  patch: {
+    ...CAMPAIGN_PATHS["/v2/campaign/{id}"].patch,
+    summary: "Cancel a Campaign (legacy, status-only)",
+    description: `${legacyNote} The legacy DTO is the same UpdateCampaignDto V2 takes, and means the same thing: configuration is locked at creation in both, so this cancels and refuses every configuration field.`,
+  },
+  delete: {
+    ...CAMPAIGN_PATHS["/v2/campaign/{id}"].delete,
+    summary: "Archive a Campaign (legacy, soft)",
+    description: `${legacyNote} Archiving deletes nothing.`,
+  },
 };

@@ -11,7 +11,7 @@ import { HttpPredialClient, PREDIAL_CLIENT } from "./campaign-predial.client.js"
 import { CampaignPredialService } from "./campaign-predial.service.js";
 import { CampaignServerMessagePublisher } from "./campaign-server-message.publisher.js";
 import { CampaignWorkerConsumer } from "./campaign-worker.consumer.js";
-import { DashboardCampaignController, PublicCampaignController } from "./campaign.controller.js";
+import { DashboardCampaignController, LegacyCampaignController, PublicCampaignController } from "./campaign.controller.js";
 import { CampaignService } from "./campaign.service.js";
 
 /**
@@ -27,7 +27,7 @@ import { CampaignService } from "./campaign.service.js";
  */
 @Module({
   imports: [CallModule, AuthModule, ApiKeyModule, WebhookModule, CredentialModule],
-  controllers: [PublicCampaignController, DashboardCampaignController],
+  controllers: [PublicCampaignController, LegacyCampaignController, DashboardCampaignController],
   providers: [
     CampaignService,
     CampaignCapacityService,

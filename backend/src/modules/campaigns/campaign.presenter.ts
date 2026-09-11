@@ -222,3 +222,116 @@ export function remainingContacts(counters: CampaignContactCounters): number {
 function hasKeys(value: Record<string, unknown> | null | undefined): value is Record<string, unknown> {
   return Boolean(value) && Object.keys(value!).length > 0;
 }
+
+/* ------------------------------------------------------------------ */
+/* The full `Campaign` shape                                           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * One audience entry, as the caller supplied it.
+ *
+ * `numberE164CheckEnabled` is not echoed: it was an instruction to the validator at create, not
+ * a property of the contact, and nothing stores it. Everything that IS stored round-trips.
+ */
+export type PublicCampaignCustomer = {
+  number?: string;
+  sipUri?: string;
+  extension?: string;
+  name?: string;
+  email?: string;
+  externalId?: string;
+  assistantOverrides?: Record<string, unknown>;
+  squadOverrides?: Record<string, unknown>;
+};
+
+/**
+ * The five Call counters the full shape carries, over the Calls this campaign placed.
+ *
+ * Acalys's Call statuses are exactly the ones these name. `callsCounterEndedVoicemail` is
+ * documented as "ended reason is 'voicemail'"; it is counted from the Call's observed answer
+ * classification instead, the same evidence `callMetrics.voicemail` reads, because a count
+ * derived from ended-reason wording moves whenever the wording does.
+ */
+export type CampaignCallCounters = {
+  callsCounterScheduled: number;
+  callsCounterQueued: number;
+  callsCounterInProgress: number;
+  callsCounterEndedVoicemail: number;
+  callsCounterEnded: number;
+};
+
+/**
+ * The full `Campaign` the generated contract returns from create, cancel, archive, and from
+ * every legacy `/campaign` route -- as opposed to `CampaignSummary`, which V2 reads return.
+ *
+ * It differs from the summary in exactly the generated types' ways: the audience itself
+ * (`customers`, or `dialPlan` for a multi-number campaign), a `calls` map, and five Call
+ * counters in place of `contactCounters` / `callMetrics`.
+ */
+export type PublicCampaign = Omit<PublicCampaignSummary, "contactCounters" | "callMetrics"> & {
+  customers?: PublicCampaignCustomer[];
+  dialPlan?: Array<{ phoneNumberId: string; customers: PublicCampaignCustomer[] }>;
+  /**
+   * Keyed by the id of every Call the campaign has placed.
+   *
+   * The contract types the VALUES as `unknown` and documents them only as "campaign call
+   * details" -- no field of them is defined anywhere public. So the keys, which are meaningful,
+   * are served, and the values are empty rather than filled with fields invented to look
+   * complete. A caller wanting a contact's outcome has `/v2/campaign/:id/contacts`.
+   */
+  calls: Record<string, Record<string, never>>;
+} & CampaignCallCounters;
+
+export function emptyCallCounters(): CampaignCallCounters {
+  return {
+    callsCounterScheduled: 0,
+    callsCounterQueued: 0,
+    callsCounterInProgress: 0,
+    callsCounterEndedVoicemail: 0,
+    callsCounterEnded: 0,
+  };
+}
+
+function presentCustomer(row: CampaignContactRow): PublicCampaignCustomer {
+  return {
+    ...(row.number ? { number: row.number } : {}),
+    ...(row.sipUri ? { sipUri: row.sipUri } : {}),
+    ...(row.extension ? { extension: row.extension } : {}),
+    ...(row.name ? { name: row.name } : {}),
+    ...(row.email ? { email: row.email } : {}),
+    ...(row.externalId ? { externalId: row.externalId } : {}),
+    ...(hasKeys(row.assistantOverrides) ? { assistantOverrides: row.assistantOverrides } : {}),
+    ...(hasKeys(row.squadOverrides) ? { squadOverrides: row.squadOverrides } : {}),
+  };
+}
+
+/**
+ * @param contacts This campaign's contacts, in audience (`position`) order.
+ */
+export function presentCampaign(
+  row: CampaignRow,
+  contacts: readonly CampaignContactRow[],
+  counters: CampaignCallCounters,
+): PublicCampaign {
+  const summary = presentCampaignSummary(row);
+  const calls: Record<string, Record<string, never>> = {};
+  for (const contact of contacts) if (contact.callId) calls[contact.callId] = {};
+
+  let audience: Pick<PublicCampaign, "customers" | "dialPlan">;
+  if (row.phoneNumberMode === "dial_plan") {
+    // Stored flat, one number per contact; re-grouped here into consecutive runs in audience
+    // order, which reproduces the submitted entries. Two ADJACENT entries naming the same number
+    // come back as one -- the same contacts, dialled from the same number, in the same order.
+    const dialPlan: NonNullable<PublicCampaign["dialPlan"]> = [];
+    for (const contact of contacts) {
+      const current = dialPlan.at(-1);
+      if (current && current.phoneNumberId === contact.phoneNumberId) current.customers.push(presentCustomer(contact));
+      else dialPlan.push({ phoneNumberId: contact.phoneNumberId, customers: [presentCustomer(contact)] });
+    }
+    audience = { dialPlan };
+  } else {
+    audience = { customers: contacts.map(presentCustomer) };
+  }
+
+  return { ...summary, ...audience, calls, ...counters };
+}

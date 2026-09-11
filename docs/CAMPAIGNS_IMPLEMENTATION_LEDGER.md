@@ -111,6 +111,64 @@ Two presenters, one domain. The dashboard presenter is allowed to expose things 
 one must not (internal timezone, per-contact call projections); the public presenter is
 allowed to expose things the dashboard does not need. Neither may become the other.
 
+### Two response shapes, and which route returns which
+
+The generated contract has two campaign shapes, and they are not interchangeable:
+
+| Shape | Returned by | Carries |
+| --- | --- | --- |
+| `CampaignSummary` | `GET /v2/campaign`, `GET /v2/campaign/:id` | configuration, plus `contactCounters` / `callMetrics` when `includeCounters=true` |
+| `Campaign` | `POST`, `PATCH`, `DELETE /v2/campaign[/:id]`, and **every** legacy `/campaign` route | configuration, the audience itself (`customers`, or `dialPlan`), a `calls` map, and five Call counters |
+
+Until 2026-09-11 Acalys returned the summary from V2's mutations too — a wire-shape divergence
+nobody had written down, and one no test could catch because the campaign suites drove the
+dashboard routes. `presentCampaign` now builds the full shape in two queries however large the
+page, sharing `CampaignSummary`'s field logic so the two cannot drift.
+
+What the full shape does with its underspecified parts:
+
+* **`calls`** is typed `Record<string, unknown>` and documented only as "campaign call details";
+  no field of its values is defined anywhere public. So the keys — every Call id the campaign
+  placed — are served, and the values are `{}` rather than fields invented to look complete.
+* **The five counters** map onto Acalys's Call statuses, which are exactly Vapi's:
+  `scheduled`, `queued`, in-progress = `ringing`|`in-progress`|`forwarding`, `ended`.
+  `callsCounterEndedVoicemail` is documented as "ended reason is 'voicemail'"; it is counted from
+  `answer_kind = 'machine'` on ended Calls, the same evidence `callMetrics.voicemail` reads.
+* **`customers`** round-trips everything stored. `numberE164CheckEnabled` is not echoed: it
+  instructed validation and is not a property of the contact.
+* **`dialPlan`** is re-grouped from consecutive runs of `phone_number_id` in audience order;
+  two adjacent entries naming the same number come back as one, with identical meaning.
+
+**An audience budget, not truncation.** Only the full shape serves audiences, so only it can
+be enormous — a legacy list page of one hundred maximum-size campaigns is a million contacts.
+`FULL_CAMPAIGN_AUDIENCE_BUDGET` (five maximum-size campaigns, 50,000) caps one response; past it
+the page is refused with `422 CAMPAIGN_RESPONSE_AUDIENCE_TOO_LARGE`, naming the count and how to
+ask for less. Returning a truncated audience would hand a caller a campaign that looks complete
+and is not. A single campaign can never trip it.
+
+**Create's idempotency record stays the summary.** The full body is presented by id after the
+commit, so the replay store never holds a ten-thousand-contact body, and a replay returns the
+same campaign as it stands now.
+
+**`?includeCounters=false` meant true.** The query parameter was `z.coerce.boolean()`, which is
+`Boolean(value)` — and `"false"` is a non-empty string. It is now exactly `true` / `false`, and
+anything else is a 422.
+
+### Legacy `/campaign`
+
+The current SDK still publishes `GET/POST /campaign` and `GET/PATCH/DELETE /campaign/:id`, so
+they are served — as a compatibility **edge**, not a second Campaign. `LegacyCampaignController`
+translates onto the same `CampaignService` the V2 controller calls and presents the full shape.
+
+* List shares `listPage` with V2, so the two cannot filter, sort or paginate differently. It
+  has V2's query minus `includeCounters`, which it never had; sending it is refused.
+* Legacy PATCH takes the same `UpdateCampaignDto` V2 takes. Configuration is locked at creation
+  in both, so it cancels and refuses every configuration field. Canonical V2 lifecycle is not
+  loosened to fit the older route.
+* Create has its own idempotency namespace (`POST /campaign`): one key on both routes is two
+  requests, not one.
+* No `/campaign/:id/contacts` exists in the legacy contract, so none is invented.
+
 ### Enums — exact spellings, frozen
 
 ```text
@@ -841,6 +899,8 @@ work has caused a telephone to ring**, and nothing below should be read as claim
 | VOICEMAIL TOOL | **PASS** | `custom` and `skip` execute in the runtime; strict rendering; one message per turn; barge-in held; records `machine` evidence in the terminal transaction. `assistant` mode and beep detection refused at admission, and the Tool editor says so. §12c |
 | VOICEMAIL EXCLUSION (via Tool evidence) | **PASS** | A voicemail-Tool Call is `machine` on the Call, so `connected` excludes it and `voicemail` counts it with no carrier. §12c |
 | CALL SCREENING | **PASS** | Per current docs: smart endpointing, silence timeout and prompt — ordinary Assistant configuration the runtime executes. No Campaign-specific engine. §12c |
+| V2 RESPONSE SHAPES | **PASS** | Mutations return the full `Campaign`, reads `CampaignSummary`, per the generated contract; driven with a real API key. §3 |
+| LEGACY `/campaign` | **PASS** | Five routes over the same domain; shared list query; same immutability; own idempotency namespace; audience budget refuses rather than truncates. §3 |
 | TARGET EXECUTABILITY AT CREATE | **PASS** | Immediate campaigns refused with admission's own `RUNTIME_PIPELINE_UNSUPPORTED`; scheduled ones judged at dispatch, as scheduled Calls are. §12c |
 | DURATION / COST SORT | **PASS** | Real Call rollups, both directions, zero-Call campaigns retained, pagination stable; migration 0082. §10b |
 | FULL-STACK PLAYWRIGHT | **PASS** | Both campaign specs green against real browser + Next gateway + backend + PostgreSQL. §15b |
@@ -873,5 +933,4 @@ work has caused a telephone to ring**, and nothing below should be read as claim
   arriving member's Tools from its inline snapshot. That is existing behaviour for HTTP Tools and
   the voicemail Tool follows it; it is recorded here because a Squad campaign whose second member
   should leave the voicemail would not.
-* **Legacy `/campaign` V1 routes are not implemented.** Current V2 is authoritative and was the
-  whole scope; the compatibility gap is recorded here rather than half-built.
+* **Legacy `/campaign` is served** as a translation edge over the canonical domain (§3).

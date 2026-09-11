@@ -47,12 +47,15 @@ import {
   type CreateCampaignInput,
 } from "./campaign.schemas.js";
 import {
+  emptyCallCounters,
   emptyContactCounters,
   paginationMeta,
+  presentCampaign,
   presentCampaignContact,
   presentCampaignSummary,
   type CampaignCallMetrics,
   type CampaignContactCounters,
+  type PublicCampaign,
   type PublicCampaignSummary,
 } from "./campaign.presenter.js";
 
@@ -73,6 +76,15 @@ class IdempotencyRaceError extends Error {}
 
 type CreateContext = { principal: Principal; requestId?: string };
 type CampaignRow = typeof campaigns.$inferSelect;
+type CampaignContactRow = typeof campaignContacts.$inferSelect;
+
+/**
+ * The most contacts one full-shape response may carry: five maximum-size campaigns.
+ *
+ * Only the full `Campaign` shape serves audiences, so only it needs a ceiling. Past it a page is
+ * refused, never truncated -- see `presentFull`.
+ */
+export const FULL_CAMPAIGN_AUDIENCE_BUDGET = 5 * MAX_CAMPAIGN_CONTACTS;
 
 /**
  * One ingested contact, after the two phone-number modes have been flattened.
@@ -905,6 +917,113 @@ export class CampaignService {
   }
 
   async list(orgId: string, query: CampaignListQuery) {
+    const { rows, total } = await this.listPage(orgId, query);
+
+    if (!query.includeCounters) {
+      return {
+        results: rows.map((row) => presentCampaignSummary(row)),
+        metadata: paginationMeta({ itemsPerPage: query.limit, totalItems: total, currentPage: query.page }),
+      };
+    }
+
+    // Batched across the whole page: two aggregate queries per request, not two per campaign.
+    const ids = rows.map((row) => row.id);
+    const counters = await this.contactCounters(ids);
+    const metrics = await this.callMetrics(ids);
+    return {
+      results: rows.map((row) => presentCampaignSummary(row, {
+        contactCounters: counters.get(row.id) ?? emptyContactCounters(),
+        callMetrics: metrics.get(row.id) ?? { dialed: 0, connected: 0, voicemail: 0 },
+      })),
+      metadata: paginationMeta({ itemsPerPage: query.limit, totalItems: total, currentPage: query.page }),
+    };
+  }
+
+  /**
+   * The legacy `/campaign` list: the same page, each campaign in the full `Campaign` shape.
+   *
+   * Shares `listPage` with the V2 list, so the two cannot filter, sort or paginate differently.
+   */
+  async listFull(orgId: string, query: Omit<CampaignListQuery, "includeCounters">) {
+    const { rows, total } = await this.listPage(orgId, query);
+    return {
+      results: await this.presentFull(orgId, rows),
+      metadata: paginationMeta({ itemsPerPage: query.limit, totalItems: total, currentPage: query.page }),
+    };
+  }
+
+  /** One campaign in the full `Campaign` shape. */
+  async getFull(orgId: string, id: string): Promise<PublicCampaign> {
+    const [row] = await this.database.db.select().from(campaigns)
+      .where(and(eq(campaigns.orgId, orgId), eq(campaigns.id, id))).limit(1);
+    if (!row) throw Errors.notFound("campaign");
+    const [full] = await this.presentFull(orgId, [row]);
+    return full!;
+  }
+
+  /**
+   * Full-shape presentation for a page of campaigns, in two queries however large the page.
+   *
+   * The full shape carries every campaign's AUDIENCE, so a page of one hundred ten-thousand
+   * contact campaigns is a million customers in one response. Rather than truncate -- which
+   * would hand a caller a campaign that looks complete and is not -- a page whose total audience
+   * exceeds the budget is refused with a reason that says how to ask for less.
+   */
+  private async presentFull(orgId: string, rows: readonly CampaignRow[]): Promise<PublicCampaign[]> {
+    if (rows.length === 0) return [];
+    const ids = rows.map((row) => row.id);
+
+    const [{ audience = 0 } = { audience: 0 }] = await this.database.db
+      .select({ audience: sql<number>`count(*)::int` }).from(campaignContacts)
+      .where(and(eq(campaignContacts.orgId, orgId), inArray(campaignContacts.campaignId, ids)));
+    if (audience > FULL_CAMPAIGN_AUDIENCE_BUDGET) {
+      throw new ApiError(
+        422,
+        "CAMPAIGN_RESPONSE_AUDIENCE_TOO_LARGE",
+        `This page would return ${audience} contacts, more than the ${FULL_CAMPAIGN_AUDIENCE_BUDGET} one response may carry. `
+          + "Request fewer campaigns with `limit`, or use GET /v2/campaign, which reports counters instead of audiences.",
+        { audience, budget: FULL_CAMPAIGN_AUDIENCE_BUDGET },
+      );
+    }
+
+    const contactRows = await this.database.db.select().from(campaignContacts)
+      .where(and(eq(campaignContacts.orgId, orgId), inArray(campaignContacts.campaignId, ids)))
+      .orderBy(asc(campaignContacts.campaignId), asc(campaignContacts.position));
+    const contactsByCampaign = new Map<string, CampaignContactRow[]>();
+    for (const contact of contactRows) {
+      const list = contactsByCampaign.get(contact.campaignId);
+      if (list) list.push(contact);
+      else contactsByCampaign.set(contact.campaignId, [contact]);
+    }
+
+    const counterRows = await this.database.db.select({
+      campaignId: campaignContacts.campaignId,
+      scheduled: sql<number>`count(*) FILTER (WHERE ${calls.status} = 'scheduled')::int`,
+      queued: sql<number>`count(*) FILTER (WHERE ${calls.status} = 'queued')::int`,
+      inProgress: sql<number>`count(*) FILTER (WHERE ${calls.status} IN ('ringing', 'in-progress', 'forwarding'))::int`,
+      ended: sql<number>`count(*) FILTER (WHERE ${calls.status} = 'ended')::int`,
+      endedVoicemail: sql<number>`count(*) FILTER (WHERE ${calls.status} = 'ended' AND ${calls.answerKind} = 'machine')::int`,
+    }).from(campaignContacts)
+      .innerJoin(calls, eq(calls.id, campaignContacts.callId))
+      .where(and(eq(campaignContacts.orgId, orgId), inArray(campaignContacts.campaignId, ids)))
+      .groupBy(campaignContacts.campaignId);
+    const countersByCampaign = new Map(counterRows.map((row) => [row.campaignId, {
+      callsCounterScheduled: row.scheduled,
+      callsCounterQueued: row.queued,
+      callsCounterInProgress: row.inProgress,
+      callsCounterEndedVoicemail: row.endedVoicemail,
+      callsCounterEnded: row.ended,
+    }]));
+
+    return rows.map((row) => presentCampaign(
+      row,
+      contactsByCampaign.get(row.id) ?? [],
+      countersByCampaign.get(row.id) ?? emptyCallCounters(),
+    ));
+  }
+
+  /** The filtered, ordered page both list shapes present. */
+  private async listPage(orgId: string, query: Omit<CampaignListQuery, "includeCounters">) {
     const conditions: SQL<unknown>[] = [eq(campaigns.orgId, orgId)];
     if (query.id) conditions.push(eq(campaigns.id, query.id));
     if (query.status) conditions.push(eq(campaigns.status, query.status));
@@ -951,25 +1070,7 @@ export class CampaignService {
       .orderBy(direction(sortExpression), direction(campaigns.id))
       .limit(query.limit)
       .offset((query.page - 1) * query.limit);
-
-    if (!query.includeCounters) {
-      return {
-        results: rows.map((row) => presentCampaignSummary(row)),
-        metadata: paginationMeta({ itemsPerPage: query.limit, totalItems: total, currentPage: query.page }),
-      };
-    }
-
-    // Batched across the whole page: two aggregate queries per request, not two per campaign.
-    const ids = rows.map((row) => row.id);
-    const counters = await this.contactCounters(ids);
-    const metrics = await this.callMetrics(ids);
-    return {
-      results: rows.map((row) => presentCampaignSummary(row, {
-        contactCounters: counters.get(row.id) ?? emptyContactCounters(),
-        callMetrics: metrics.get(row.id) ?? { dialed: 0, connected: 0, voicemail: 0 },
-      })),
-      metadata: paginationMeta({ itemsPerPage: query.limit, totalItems: total, currentPage: query.page }),
-    };
+    return { rows, total };
   }
 
   async listContacts(orgId: string, campaignId: string, query: CampaignContactsQuery) {
