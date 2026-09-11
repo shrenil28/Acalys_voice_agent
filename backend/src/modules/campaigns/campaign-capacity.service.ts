@@ -57,7 +57,9 @@ export type SlotReleaseReason =
   | "campaign_cancelled"
   | "window_expired"
   | "lease_expired"
-  | "contact_not_eligible";
+  | "contact_not_eligible"
+  /** Claimed by a worker that began shutting down before it started on the contact. */
+  | "worker_shutdown";
 
 @Injectable()
 export class CampaignCapacityService {

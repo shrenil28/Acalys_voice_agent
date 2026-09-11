@@ -126,6 +126,21 @@ const EnvSchema = z.object({
   CAMPAIGN_WORKER_MAX_CAMPAIGNS_PER_TICK: z.coerce.number().int().min(1).max(500).default(25),
   CAMPAIGN_WORKER_MAX_MESSAGES_PER_TICK: z.coerce.number().int().min(1).max(500).default(50),
   /**
+   * How long a stopping worker waits for its tick in progress before exiting anyway.
+   *
+   * 25 seconds sits inside the common 30-second orchestrator termination grace, so the drain
+   * finishes before a SIGKILL would. Correctness never depends on it: an unfinished claim is a
+   * lease another worker recovers.
+   */
+  CAMPAIGN_WORKER_SHUTDOWN_GRACE_MS: z.coerce.number().int().min(0).max(120_000).default(25_000),
+  /**
+   * The Campaign worker's probe port: `/livez` and `/readyz`. 0, the default, serves nothing --
+   * a worker takes no traffic, so it opens no socket unless an operator asks for probes.
+   */
+  CAMPAIGN_WORKER_HEALTH_PORT: z.coerce.number().int().min(0).max(65_535).default(0),
+  /** Where the probe port binds. An orchestrator probes the pod address, not loopback. */
+  CAMPAIGN_WORKER_HEALTH_HOST: z.string().min(1).default("0.0.0.0"),
+  /**
    * The request body ceiling for Campaign create, which is the only route allowed past the
    * global 1 MiB limit.
    *

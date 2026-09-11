@@ -44,6 +44,15 @@ export class CampaignWorkerConsumer implements OnModuleDestroy {
   private readonly logger = new Logger(CampaignWorkerConsumer.name);
   private timer: NodeJS.Timeout | null = null;
   private stopped = true;
+  /**
+   * Set only by `stop`. Distinct from `stopped`, which is also true before `start` -- a test
+   * driving `runOnce` directly has never started the loop, and must not read as shutting down.
+   */
+  private stopRequested = false;
+  /** The tick in progress, if any. `stop` waits on it rather than closing the pool under it. */
+  private inFlight: Promise<unknown> | null = null;
+  /** Operational health, read by the worker's probes. Never persisted, never exported raw. */
+  private health = { lastTickStartedAt: 0, lastTickSucceededAt: 0, consecutiveFailures: 0 };
 
   constructor(
     private readonly capacity: CampaignCapacityService,
@@ -52,19 +61,44 @@ export class CampaignWorkerConsumer implements OnModuleDestroy {
     private readonly publisher: CampaignServerMessagePublisher,
   ) {}
 
-  onModuleDestroy(): void {
-    this.stop();
+  async onModuleDestroy(): Promise<void> {
+    await this.stop();
   }
 
   start(workerId: string): void {
     this.stopped = false;
+    this.stopRequested = false;
     this.scheduleNext(workerId, 0);
   }
 
-  stop(): void {
+  /**
+   * Stops taking work, then waits for the tick in progress -- at most `graceMs`.
+   *
+   * No new phase and no new contact starts once this is called (see `runOnce`); claimed contacts
+   * that had not started are handed back immediately. What is already running is allowed to
+   * finish, so the pool is not closed underneath a transaction. If the grace runs out the
+   * process exits anyway, and correctness does not depend on having waited: every claim is a
+   * lease another worker recovers.
+   */
+  async stop(graceMs = env().CAMPAIGN_WORKER_SHUTDOWN_GRACE_MS): Promise<{ drained: boolean }> {
     this.stopped = true;
+    this.stopRequested = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    const running = this.inFlight;
+    if (!running) return { drained: true };
+    let timeout: NodeJS.Timeout | undefined;
+    const drained = await Promise.race([
+      running.then(() => true, () => true),
+      new Promise<boolean>((resolve) => { timeout = setTimeout(() => resolve(false), graceMs); }),
+    ]);
+    if (timeout) clearTimeout(timeout);
+    return { drained };
+  }
+
+  /** Whether the tick loop is doing its job, for the worker's liveness and readiness probes. */
+  healthSnapshot(): { stopped: boolean; lastTickStartedAt: number; lastTickSucceededAt: number; consecutiveFailures: number } {
+    return { stopped: this.stopped, ...this.health };
   }
 
   private scheduleNext(workerId: string, delayMs: number): void {
@@ -72,8 +106,15 @@ export class CampaignWorkerConsumer implements OnModuleDestroy {
     // Self-scheduling, so a slow pre-dial round trip cannot make two ticks overlap on one
     // instance. Deliberately not unref'd: this timer is what keeps the worker process alive.
     this.timer = setTimeout(() => {
-      this.runOnce(workerId)
-        .catch((error) => this.logger.error({
+      this.health.lastTickStartedAt = Date.now();
+      const tick = this.runOnce(workerId)
+        .then(() => {
+          this.health.lastTickSucceededAt = Date.now();
+          this.health.consecutiveFailures = 0;
+        })
+        .catch((error) => {
+          this.health.consecutiveFailures += 1;
+          this.logger.error({
           event: "campaign_worker_tick_failed",
           component: "campaign_worker",
           errorName: error instanceof Error ? error.name : typeof error,
@@ -81,8 +122,13 @@ export class CampaignWorkerConsumer implements OnModuleDestroy {
             error instanceof Error ? error.message : error,
             { fallback: "worker tick failed", limit: 300 },
           ),
-        }))
-        .finally(() => this.scheduleNext(workerId, env().CAMPAIGN_WORKER_POLL_INTERVAL_MS));
+          });
+        })
+        .finally(() => {
+          this.inFlight = null;
+          this.scheduleNext(workerId, env().CAMPAIGN_WORKER_POLL_INTERVAL_MS);
+        });
+      this.inFlight = tick;
     }, delayMs);
   }
 
@@ -111,9 +157,14 @@ export class CampaignWorkerConsumer implements OnModuleDestroy {
     const { expired } = await this.lifecycle.expireDispatchWindows();
 
     let dispatched = 0;
-    const runnable = await this.lifecycle.runnableCampaignIds(config.CAMPAIGN_WORKER_MAX_CAMPAIGNS_PER_TICK);
+    // Shutdown is checked before dispatch and before each campaign, and inside dispatch before
+    // each contact. The phases above it only settle state that already exists; dispatch is the
+    // one that takes new work, so it is the one that must stop taking it.
+    const stopping = () => this.stopRequested;
+    const runnable = stopping() ? [] : await this.lifecycle.runnableCampaignIds(config.CAMPAIGN_WORKER_MAX_CAMPAIGNS_PER_TICK);
     for (const campaignId of runnable) {
-      const result = await this.dispatch.dispatchCampaign(campaignId, workerId);
+      if (stopping()) break;
+      const result = await this.dispatch.dispatchCampaign(campaignId, workerId, { shouldStop: stopping });
       dispatched += result.dispatched;
     }
 

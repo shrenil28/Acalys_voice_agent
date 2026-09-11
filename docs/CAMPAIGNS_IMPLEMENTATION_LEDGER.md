@@ -860,6 +860,45 @@ who have no business seeing an audience.
 
 ---
 
+### §15c. Operating the worker
+
+**Stopping.** The worker used to clear its timer and close the database pool underneath
+whatever tick was running. That was crash-safe — every claim is a lease — but not graceful: the
+tick kept claiming contacts for later campaigns against a closing pool, and every deploy read as
+a crash. Now `stop()`:
+
+1. stops starting new work: dispatch, and each campaign and each contact within it, checks a
+   stop flag before it begins (the settling phases before dispatch only move existing state);
+2. **hands back** contacts it had claimed but not started — their slots are released
+   (`worker_shutdown`) and the contacts stay pending, so a successor takes them immediately
+   instead of waiting out a lease;
+3. lets the contact in hand finish, so a pre-dial server that was already asked has its answer
+   recorded rather than being asked again;
+4. waits for all of that at most `CAMPAIGN_WORKER_SHUTDOWN_GRACE_MS` (25 s, inside a typical
+   30 s orchestrator grace), then closes the probe port and the pool, in that order.
+
+A second signal exits at once. A boot failure exits non-zero with a sanitized reason.
+
+**Probes.** `CAMPAIGN_WORKER_HEALTH_PORT` (default 0 = no socket) serves:
+
+* `/livez` — the process answers. Deliberately nothing more: a tick of blocking pre-dial calls
+  can legitimately run long, and a liveness probe keyed on tick duration would restart a
+  healthy worker mid-work.
+* `/readyz` — a bounded `SELECT 1` answers, fewer than three ticks have failed in a row, and
+  shutdown has not begun. Verified against a real outage: with PostgreSQL paused it answers
+  503 while `/livez` stays 200, and it recovers on its own.
+
+Bodies are a status word only; an error from a dependency is a connection string, and the probe
+port is reachable from the pod network. The helper (`common/health/worker-health-server.ts`) is
+platform code — any worker can adopt it — but only the Campaign worker does so far.
+
+**Running several.** Every unit of work is claimed in SQL, so replicas need no coordination and
+no leader. Give each its own probe port per pod; nothing else differs between one and many.
+
+**Metrics.** Still structured logs and durable events (§15a). Whether the platform standardises
+on Prometheus scraping or OpenTelemetry export is a platform decision with its own dependency
+and network surface, and it is not taken inside the Campaign slice.
+
 ## 16. Acceptance framing
 
 Campaign implementation completion and Campaign real-PSTN acceptance are **different gates**.
@@ -899,6 +938,8 @@ work has caused a telephone to ring**, and nothing below should be read as claim
 | VOICEMAIL TOOL | **PASS** | `custom` and `skip` execute in the runtime; strict rendering; one message per turn; barge-in held; records `machine` evidence in the terminal transaction. `assistant` mode and beep detection refused at admission, and the Tool editor says so. §12c |
 | VOICEMAIL EXCLUSION (via Tool evidence) | **PASS** | A voicemail-Tool Call is `machine` on the Call, so `connected` excludes it and `voicemail` counts it with no carrier. §12c |
 | CALL SCREENING | **PASS** | Per current docs: smart endpointing, silence timeout and prompt — ordinary Assistant configuration the runtime executes. No Campaign-specific engine. §12c |
+| WORKER OPERATIONS | **PASS** | Drain on stop (no new claims; unstarted claims handed back; bounded grace); `/livez` and `/readyz` verified against a paused database; boot failures exit non-zero. §15c |
+| METRICS / TELEMETRY EXPORT | **FAIL** | No metrics subsystem exists on any branch. Structured logs and durable events only; the platform convention is an open decision. §15c |
 | V2 RESPONSE SHAPES | **PASS** | Mutations return the full `Campaign`, reads `CampaignSummary`, per the generated contract; driven with a real API key. §3 |
 | LEGACY `/campaign` | **PASS** | Five routes over the same domain; shared list query; same immutability; own idempotency namespace; audience budget refuses rather than truncates. §3 |
 | TARGET EXECUTABILITY AT CREATE | **PASS** | Immediate campaigns refused with admission's own `RUNTIME_PIPELINE_UNSUPPORTED`; scheduled ones judged at dispatch, as scheduled Calls are. §12c |

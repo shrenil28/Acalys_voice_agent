@@ -24,6 +24,7 @@ import { OAUTH_TOKEN_CLIENT } from "../../src/modules/credentials/oauth-token.cl
 import { WEBHOOK_SENDER, type WebhookDeliveryResult } from "../../src/modules/webhooks/webhook-sender.js";
 import { CampaignService } from "../../src/modules/campaigns/campaign.service.js";
 import { CampaignWorkerConsumer } from "../../src/modules/campaigns/campaign-worker.consumer.js";
+import { CampaignServerMessagePublisher } from "../../src/modules/campaigns/campaign-server-message.publisher.js";
 import { createIntegrationAppWith, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
 
 /**
@@ -1453,3 +1454,117 @@ describe("scheduler fairness", () => {
     expect(secondTick).toEqual([other.id]);
   });
 });
+
+/*
+ * Stopping a worker. It used to clear its timer and close the pool underneath whatever tick was
+ * running -- crash-safe, because every claim is a lease, but not graceful: the tick went on
+ * claiming contacts for later campaigns against a closing pool, and every deploy looked like a
+ * crash in the logs.
+ */
+describe("graceful shutdown", () => {
+  /** Its own consumer, built from the app's real services, so stopping it stops only this. */
+  const isolatedWorker = () => new CampaignWorkerConsumer(
+    capacity, lifecycle, dispatchService, app.get(CampaignServerMessagePublisher),
+  );
+
+  /** A pre-dial answer this test hands out when it chooses to. */
+  function gatedPredial() {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const original = predial.ask;
+    predial.calls = [];
+    predial.ask = async function (input) {
+      this.calls.push(input);
+      await gate;
+      return { decision: "eligible" };
+    };
+    return { release, restore: () => { predial.ask = original; } };
+  }
+
+  const leasesOf = (campaignId: string) => database.db.select().from(campaignCapacityLeases)
+    .where(eq(campaignCapacityLeases.campaignId, campaignId));
+
+  it("finishes the contact in hand, hands back the ones it had not started, and claims nothing new", async () => {
+    const campaign = await createCampaign(simple({
+      name: "Drain", maxConcurrency: 3, customers: customers(3, 9100),
+      server: { url: "https://hooks.example.com/drain" }, predialPlan: { enabled: true },
+    }));
+    const gated = gatedPredial();
+    const drainer = isolatedWorker();
+    try {
+      drainer.start("drain-worker");
+      // The first contact is now blocked on its pre-dial answer; the other two are claimed
+      // in the same batch and waiting their turn.
+      await waitUntil(async () => predial.calls.some((call) => call.body.includes(campaign.id)));
+
+      const stopping = drainer.stop(10_000);
+      // It waits for the tick rather than returning at once -- that is the whole difference.
+      expect(await Promise.race([stopping.then(() => "stopped"), sleep(200).then(() => "waiting")])).toBe("waiting");
+
+      gated.release();
+      await expect(stopping).resolves.toEqual({ drained: true });
+    } finally {
+      gated.restore();
+    }
+
+    const contacts = await contactsOf(campaign.id);
+    // The contact in hand finished: its pre-dial server was asked, so its answer counts.
+    expect(contacts[0]).toMatchObject({ status: "contact.dispatched" });
+    expect(contacts[0]!.callId).not.toBeNull();
+    // Nothing new was started once stopping began.
+    expect(predial.calls.filter((call) => call.body.includes(campaign.id))).toHaveLength(1);
+    // The two it had claimed and not started are back, and their slots are free NOW.
+    expect(contacts.slice(1).map((contact) => [contact.status, contact.callId])).toEqual([
+      ["contact.pending", null], ["contact.pending", null],
+    ]);
+    const returned = (await leasesOf(campaign.id)).filter((lease) => lease.releaseReason === "worker_shutdown");
+    expect(returned).toHaveLength(2);
+    const row = await campaignRow(campaign.id);
+    expect(row.activeSlotCount).toBe(await capacity.observedSlotCount(campaign.id));
+
+    // And another worker takes them at once -- no lease to wait out.
+    predial.outcome = { decision: "eligible" };
+    await tick("successor-worker");
+    const after = await contactsOf(campaign.id);
+    expect(after.every((contact) => contact.status === "contact.dispatched")).toBe(true);
+    expect(new Set(after.map((contact) => contact.callId)).size).toBe(3);
+  });
+
+  it("does not wait past its grace for a tick that will not finish", async () => {
+    const campaign = await createCampaign(simple({
+      name: "Stuck drain", customers: customers(1, 9200),
+      server: { url: "https://hooks.example.com/stuck" }, predialPlan: { enabled: true },
+    }));
+    const gated = gatedPredial();
+    const drainer = isolatedWorker();
+    try {
+      drainer.start("stuck-worker");
+      await waitUntil(async () => predial.calls.some((call) => call.body.includes(campaign.id)));
+      const started = Date.now();
+      await expect(drainer.stop(100)).resolves.toEqual({ drained: false });
+      expect(Date.now() - started).toBeLessThan(2_000);
+      // Readiness drops the moment stopping begins, whatever the tick is doing.
+      expect(drainer.healthSnapshot().stopped).toBe(true);
+    } finally {
+      gated.release();
+      gated.restore();
+    }
+    // The abandoned tick still converges: the contact completes, nothing is left half-done.
+    await waitUntil(async () => (await contactsOf(campaign.id))[0]!.status === "contact.dispatched");
+    const row = await campaignRow(campaign.id);
+    expect(row.activeSlotCount).toBe(await capacity.observedSlotCount(campaign.id));
+  });
+});
+
+function sleep(ms: number) {
+  return new Promise<void>((resolve) => { setTimeout(resolve, ms); });
+}
+
+async function waitUntil(predicate: () => Promise<boolean>, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await sleep(25);
+  }
+  throw new Error("condition not reached");
+}

@@ -74,17 +74,37 @@ export class CampaignDispatchService {
    * Returns counts rather than rows, because the caller is a worker tick and the only thing it
    * does with the answer is decide whether to come back sooner.
    */
-  async dispatchCampaign(campaignId: string, workerId: string): Promise<{
+  async dispatchCampaign(
+    campaignId: string,
+    workerId: string,
+    options: {
+      /**
+       * Asked before each contact. Once it answers true, no contact that has not started is
+       * started: each one's slot is RETURNED, so another worker can take the contact at once
+       * instead of waiting out the lease. A contact already in progress finishes -- a pre-dial
+       * server that has been asked gets its answer recorded, rather than asked again later.
+       */
+      shouldStop?: () => boolean;
+    } = {},
+  ): Promise<{
     claimed: number;
     dispatched: number;
     skipped: number;
     predialFailed: number;
     failed: number;
+    returned: number;
   }> {
     const claims = await this.claimBatch(campaignId, workerId);
-    const result = { claimed: claims.length, dispatched: 0, skipped: 0, predialFailed: 0, failed: 0 };
+    const result = { claimed: claims.length, dispatched: 0, skipped: 0, predialFailed: 0, failed: 0, returned: 0 };
 
-    for (const claim of claims) {
+    for (const [index, claim] of claims.entries()) {
+      if (options.shouldStop?.()) {
+        for (const unstarted of claims.slice(index)) {
+          await this.releaseSlot(unstarted.campaign, unstarted.slot, "worker_shutdown").catch(() => undefined);
+          result.returned += 1;
+        }
+        break;
+      }
       // One contact's failure must not abandon the rest of the batch, nor the campaigns after
       // this one in the tick. A campaign is up to ten thousand contacts; a single poisoned row
       // taking the other 9,999 down with it -- while holding their slots -- would turn a small
@@ -465,7 +485,11 @@ export class CampaignDispatchService {
     });
   }
 
-  private async releaseSlot(campaign: CampaignRow, slot: CampaignSlot, reason: "predial_failed" | "dispatch_failed"): Promise<void> {
+  private async releaseSlot(
+    campaign: CampaignRow,
+    slot: CampaignSlot,
+    reason: "predial_failed" | "dispatch_failed" | "worker_shutdown",
+  ): Promise<void> {
     await this.database.db.transaction(async (tx) => {
       await tx.select({ id: campaigns.id }).from(campaigns)
         .where(eq(campaigns.id, campaign.id)).limit(1).for("update");
