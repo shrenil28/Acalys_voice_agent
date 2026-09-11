@@ -858,6 +858,194 @@ describe("duplication", () => {
   });
 });
 
+/**
+ * A source with every server-dependent setting switched on, so that anything a copy wrongly
+ * inherits shows up. Campaign-level overrides and a non-default concurrency ride along for
+ * the same reason.
+ */
+const fullyConfiguredSource = (org: Org, name: string) => simplePayload(org, {
+  name,
+  maxConcurrency: 3,
+  assistantOverrides: { variableValues: { brand: "Source only" } },
+  server: {
+    url: "https://hooks.example.com/source",
+    timeoutSeconds: 25,
+    headers: { "X-Source-Token": "source-secret" },
+  },
+  serverMessages: ["campaign.started", "contact.completed"],
+  predialPlan: { enabled: true },
+});
+
+async function publicCampaignKey(org: Org) {
+  const key = await inject({
+    method: "POST", url: "/dashboard/v1/api-keys", headers: { cookie: org.cookie },
+    payload: { name: `campaign-v2-${Date.now()}-${Math.random()}`, scopes: ["campaign:read", "campaign:write"] },
+  });
+  expect(key.statusCode).toBe(201);
+  return { authorization: `Bearer ${json(key).token}` };
+}
+
+describe("public duplicateFromCampaignId semantics", () => {
+  it("still fills every omitted setting in from the source", async () => {
+    // Pinned so the dashboard's lineage-only field below cannot drift into the public one.
+    // A V2 caller asking for "the same campaign, with a new name" gets the same webhook,
+    // pre-dial check, event feed, overrides and concurrency -- that is what the field means.
+    const source = json(await createCampaign(alpha, fullyConfiguredSource(alpha, "V2 inherit source")));
+    const response = await inject({
+      method: "POST", url: "/v2/campaign", headers: await publicCampaignKey(alpha),
+      payload: { name: "V2 inherit copy", duplicateFromCampaignId: source.id },
+    });
+    expect(response.statusCode, response.body).toBe(201);
+    const copy = json(response);
+
+    expect(copy.server.url).toBe("https://hooks.example.com/source");
+    expect(copy.server.headers).toEqual({ "X-Source-Token": "" });
+    expect(copy.serverMessages).toEqual(["campaign.started", "contact.completed"]);
+    expect(copy.predialPlan).toEqual({ enabled: true });
+    expect(copy.assistantOverrides).toEqual({ variableValues: { brand: "Source only" } });
+    expect(copy.maxConcurrency).toBe(3);
+
+    const [row] = await database.db.select().from(campaigns).where(eq(campaigns.id, copy.id));
+    expect(row!.duplicatedFromCampaignId).toBe(source.id);
+  });
+
+  /**
+   * KNOWN DEFECT, recorded rather than fixed here.
+   *
+   * `storedServerToWire` documents that a duplicate's header values are "filled from the
+   * source's stored ciphertext". Nothing does that: the names come across with empty values
+   * and `writeServerHeadersTx` drops every empty value. The copy therefore ADVERTISES the
+   * header (its name is in `server.headers`) and never SENDS it -- a webhook that loses its
+   * credential with no error anywhere.
+   *
+   * `it.fails` keeps this visible: it passes while the defect exists and turns red the moment
+   * someone fixes it, at which point it should become a plain `it`.
+   */
+  it.fails("carries the source's header VALUES, as storedServerToWire promises", async () => {
+    const source = json(await createCampaign(alpha, fullyConfiguredSource(alpha, "V2 header source")));
+    const copy = json(await inject({
+      method: "POST", url: "/v2/campaign", headers: await publicCampaignKey(alpha),
+      payload: { name: "V2 header copy", duplicateFromCampaignId: source.id },
+    }));
+    const headers = await database.db.select().from(campaignServerHeaders)
+      .where(eq(campaignServerHeaders.campaignId, copy.id));
+    expect(headers.map((header) => header.name)).toEqual(["X-Source-Token"]);
+  });
+
+  it("does not accept the dashboard's lineage-only field", async () => {
+    // The public create schema is strict. A V2 caller cannot opt into dashboard behaviour.
+    const source = json(await createCampaign(alpha, simplePayload(alpha, { name: "V2 lineage source" })));
+    const before = await database.db.select({ id: campaigns.id }).from(campaigns);
+    const response = await inject({
+      method: "POST", url: "/v2/campaign", headers: await publicCampaignKey(alpha),
+      payload: { ...simplePayload(alpha, { name: "V2 lineage attempt" }), duplicatedFromCampaignId: source.id },
+    });
+    expect(response.statusCode).toBe(422);
+    const after = await database.db.select({ id: campaigns.id }).from(campaigns);
+    expect(after).toHaveLength(before.length);
+  });
+});
+
+describe("dashboard duplication lineage", () => {
+  it("records where a campaign came from and copies nothing else", async () => {
+    // The wizard's request: a complete campaign, with the webhook, pre-dial and event feed all
+    // switched OFF -- which the wizard expresses by leaving them out. Under copy semantics
+    // every one of those absences would inherit the source's setting straight back.
+    const source = json(await createCampaign(alpha, fullyConfiguredSource(alpha, "Wizard source")));
+    const response = await createCampaign(alpha, {
+      ...simplePayload(alpha, { name: "Wizard source (copy)", customers: customers(2, 1200) }),
+      duplicatedFromCampaignId: source.id,
+    });
+    expect(response.statusCode, response.body).toBe(201);
+    const copy = json(response);
+
+    // Nothing resurrected from the source.
+    expect(copy.server?.url ?? "").toBe("");
+    expect(copy.serverMessages ?? []).toEqual([]);
+    expect(copy.predialPlan).toBeUndefined();
+    expect(copy.assistantOverrides).toBeUndefined();
+    expect(copy.maxConcurrency).toBe(10);
+
+    const [row] = await database.db.select().from(campaigns).where(eq(campaigns.id, copy.id));
+    expect(row!.duplicatedFromCampaignId).toBe(source.id);
+    expect(row!.serverCredentialId).toBeNull();
+    expect(row!.serverMessagesSelected).toBe(false);
+    expect(row!.predialConfigured).toBe(false);
+    expect(row!.predialEnabled).toBe(false);
+    const headers = await database.db.select().from(campaignServerHeaders)
+      .where(eq(campaignServerHeaders.campaignId, copy.id));
+    expect(headers).toHaveLength(0);
+
+    // The audience is the one the request carried, not the source's.
+    const contacts = await database.db.select().from(campaignContacts)
+      .where(eq(campaignContacts.campaignId, copy.id));
+    expect(contacts).toHaveLength(2);
+  });
+
+  it("keeps the webhook it was given without reviving pre-dial or the event feed", async () => {
+    // The likeliest real edit: keep the webhook, switch pre-dial and server messages off.
+    const source = json(await createCampaign(alpha, fullyConfiguredSource(alpha, "Keep webhook source")));
+    const copy = json(await createCampaign(alpha, {
+      ...simplePayload(alpha, { name: "Keep webhook copy" }),
+      server: { url: "https://hooks.example.com/copy" },
+      duplicatedFromCampaignId: source.id,
+    }));
+
+    expect(copy.server.url).toBe("https://hooks.example.com/copy");
+    // The source's header is not carried: the request named the whole server, without it.
+    expect(copy.server.headers ?? {}).toEqual({});
+    expect(copy.serverMessages ?? []).toEqual([]);
+    expect(copy.predialPlan).toBeUndefined();
+
+    const [row] = await database.db.select().from(campaigns).where(eq(campaigns.id, copy.id));
+    expect(row!.predialEnabled).toBe(false);
+    expect(row!.serverMessagesSelected).toBe(false);
+    expect(row!.duplicatedFromCampaignId).toBe(source.id);
+  });
+
+  it("refuses lineage to another organization's campaign, and creates nothing", async () => {
+    const source = json(await createCampaign(alpha, simplePayload(alpha, { name: "Alpha lineage private" })));
+    const before = await database.db.select({ id: campaigns.id }).from(campaigns);
+    const response = await createCampaign(beta, {
+      ...simplePayload(beta, { name: "Borrowed lineage" }),
+      duplicatedFromCampaignId: source.id,
+    });
+    expect(response.statusCode).toBe(404);
+    const after = await database.db.select({ id: campaigns.id }).from(campaigns);
+    expect(after).toHaveLength(before.length);
+  });
+
+  it("refuses a request that asks for both copy and lineage semantics", async () => {
+    const source = json(await createCampaign(alpha, simplePayload(alpha, { name: "Both fields source" })));
+    const response = await createCampaign(alpha, {
+      ...simplePayload(alpha, { name: "Both fields" }),
+      duplicateFromCampaignId: source.id,
+      duplicatedFromCampaignId: source.id,
+    });
+    expect(response.statusCode).toBe(422);
+    expect(response.body).toContain("duplicatedFromCampaignId");
+  });
+
+  it("treats lineage as part of the request for idempotency", async () => {
+    // Same key, same campaign body, different lineage: two different requests. Replaying one
+    // as the other would hand back a campaign recording the wrong ancestry.
+    const source = json(await createCampaign(alpha, simplePayload(alpha, { name: "Lineage key source" })));
+    const body = simplePayload(alpha, { name: "Lineage keyed" });
+    const first = await createCampaign(alpha, body, { "idempotency-key": "lineage-key-1" });
+    expect(first.statusCode).toBe(201);
+    const second = await createCampaign(
+      alpha, { ...body, duplicatedFromCampaignId: source.id }, { "idempotency-key": "lineage-key-1" },
+    );
+    expect(second.statusCode).toBe(409);
+
+    // And a plain retry of the lineage request replays rather than duplicating.
+    const withLineage = { ...simplePayload(alpha, { name: "Lineage replay" }), duplicatedFromCampaignId: source.id };
+    const a = await createCampaign(alpha, withLineage, { "idempotency-key": "lineage-key-2" });
+    const b = await createCampaign(alpha, withLineage, { "idempotency-key": "lineage-key-2" });
+    expect(json(b).id).toBe(json(a).id);
+  });
+});
+
 describe("tenancy", () => {
   it("refuses another organization's assistant, squad and phone number", async () => {
     const cases: Json[] = [

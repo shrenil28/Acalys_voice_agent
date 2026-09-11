@@ -52,6 +52,11 @@ export type CampaignDraft = {
   /** `datetime-local` values, interpreted in `timezone` when the campaign is created. */
   startAt: string;
   endAt: string;
+  /**
+   * The campaign this one is a copy of, when the wizard was opened from Duplicate. Sent as
+   * lineage only; the draft itself still describes the whole campaign.
+   */
+  duplicatedFromCampaignId?: string;
 };
 
 export function emptyWebhook(): CampaignWebhook {
@@ -109,12 +114,13 @@ export function emptyCampaignDraft(maxConcurrency: number): CampaignDraft {
  *   outcomes       Statuses, call ids, dispatch times and ended reasons belong to the calls
  *                  that already happened. The copy has made none.
  *   header VALUES  They are write-only and a read never echoes one. The NAMES come back so
- *                  the operator can see what was configured and retype the secrets they still
- *                  want -- silently carrying blanks would produce a webhook that authenticates
- *                  with nothing and fails at the worst moment.
+ *                  the operator can see what was configured, and the wizard will not launch
+ *                  until each is given a value or removed -- the API drops an empty header,
+ *                  so launching anyway would ship a webhook quietly missing its credential.
  */
 export function draftFromCampaign(
   source: {
+    id: string;
     name: string;
     assistantId?: string;
     squadId?: string;
@@ -164,6 +170,7 @@ export function draftFromCampaign(
     },
     contacts: rebuilt,
     variableHeaders: headers,
+    duplicatedFromCampaignId: source.id,
   };
 }
 

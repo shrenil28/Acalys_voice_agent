@@ -107,10 +107,14 @@ export function CampaignWizard() {
   const squadOptions = useMemo(() => squads.map((s) => ({ id: s.id, label: s.name })), [squads]);
 
   const scheduleIssue = useMemo(() => scheduleProblem(draft), [draft]);
+  const webhookIssue = useMemo(() => webhookProblem(draft), [draft]);
+  // The webhook is checked again at Launch, not only on its own step: Back and Next are the
+  // only way to it today, but a launch that shipped a header without its value would fail
+  // silently, and the extra check costs nothing.
   const canAdvance =
-    step === 0 ? detailsComplete(draft)
+    step === 0 ? detailsComplete(draft) && webhookIssue === null
       : step === 1 ? draft.contacts.length > 0
-        : scheduleIssue === null;
+        : scheduleIssue === null && webhookIssue === null;
 
   /**
    * Load the campaign being duplicated, and fill the form with it.
@@ -330,6 +334,7 @@ export function CampaignWizard() {
                 webhook={draft.webhook}
                 credentials={serverCredentials.credentials}
                 onChange={setWebhook}
+                issue={webhookIssue}
               />
             </>
           ) : null}
@@ -462,7 +467,25 @@ export function buildCreateInput(draft: CampaignDraft): CreateCampaignInput {
             : {}),
         }
       : {}),
+    // Lineage only. The request above is already the whole campaign, and the dashboard
+    // route copies nothing from this id -- so what the operator switched off stays off.
+    ...(draft.duplicatedFromCampaignId ? { duplicatedFromCampaignId: draft.duplicatedFromCampaignId } : {}),
   };
+}
+
+/**
+ * A header with a name and no value, or null when every header is complete.
+ *
+ * The API drops a header whose value is empty rather than storing it, so launching with one
+ * would produce a webhook that silently lacks the header -- usually its authentication.
+ * This comes up on every duplicate, because header values are write-only and come back
+ * blank: the operator has to retype each secret or remove the header, and the wizard says
+ * so instead of launching without it.
+ */
+export function webhookProblem(draft: CampaignDraft): string | null {
+  if (draft.webhook.serverUrl.trim() === "") return null;
+  const blank = draft.webhook.headers.find((header) => header.key.trim() !== "" && header.value === "");
+  return blank ? `Enter a value for the ${blank.key.trim()} header, or remove it.` : null;
 }
 
 /** What is wrong with the schedule, in a sentence, or null when nothing is. */
@@ -545,13 +568,17 @@ function WebhookPanel({
   webhook,
   credentials,
   onChange,
+  issue,
 }: {
   webhook: CampaignWebhook;
   /** Non-secret picker options only. */
   credentials: { id: string; name: string }[];
   onChange: <K extends keyof CampaignWebhook>(key: K, value: CampaignWebhook[K]) => void;
+  /** Something that blocks Next. Held open while present: a collapsed panel would hide it. */
+  issue: string | null;
 }) {
-  const [open, setOpen] = useState(false);
+  const [userOpen, setOpen] = useState(false);
+  const open = userOpen || issue !== null;
   const noServerUrl = webhook.serverUrl.trim() === "";
 
   return (
@@ -587,6 +614,11 @@ function WebhookPanel({
           />
 
           <HeadersBlock headers={webhook.headers} onChange={(h) => onChange("headers", h)} />
+          {issue ? (
+            <p role="alert" className="mt-3 rounded-md bg-amber-500/10 px-3 py-2 text-xs text-amber-300/90">
+              {issue}
+            </p>
+          ) : null}
 
           <StaticIpRow
             on={webhook.staticIps}

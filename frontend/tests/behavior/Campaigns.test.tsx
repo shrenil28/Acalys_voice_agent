@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { parseContactsCsv, normalizeNumber } from "@/features/campaigns/campaign-csv";
-import { buildCreateInput, scheduleProblem } from "@/features/campaigns/CampaignWizard";
+import { buildCreateInput, scheduleProblem, webhookProblem } from "@/features/campaigns/CampaignWizard";
 import { CampaignsView } from "@/features/campaigns/CampaignsView";
 import { CampaignDetailView } from "@/features/campaigns/CampaignDetailView";
 import type { DashboardCall } from "@/lib/api/calls";
@@ -11,7 +11,7 @@ import {
   remainingCalls,
   type CampaignSummary,
 } from "@/lib/api/campaigns";
-import { emptyCampaignDraft, zonedLocalToIso, type CampaignDraft } from "@/types/acalys-campaign";
+import { draftFromCampaign, emptyCampaignDraft, zonedLocalToIso, type CampaignDraft } from "@/types/acalys-campaign";
 
 const mocks = vi.hoisted(() => ({
   getDashboardCall: vi.fn(),
@@ -308,6 +308,99 @@ describe("building the create request", () => {
       webhook: { ...emptyCampaignDraft(10).webhook, serverUrl: "https://hooks.example.com/c", preDialWebhook: true },
     });
     expect(buildCreateInput(enabled).predialPlan).toEqual({ enabled: true });
+  });
+});
+
+describe("duplicating through the wizard", () => {
+  const source = {
+    id: "camp_src",
+    name: "Renewal outreach",
+    assistantId: "asst_1",
+    phoneNumberId: "pn_1",
+    maxConcurrency: 3,
+    server: {
+      url: "https://hooks.example.com/source",
+      timeoutSeconds: 25,
+      // Header values are write-only and come back blank.
+      headers: { "X-Source-Token": "" },
+    },
+    serverMessages: ["campaign.started" as const],
+    predialPlan: { enabled: true },
+  };
+  const audience = [
+    { number: "+14155550100", name: "Ada", variableValues: { renewal_date: "2026-10-01" } },
+    { number: "+14155550101" },
+  ];
+
+  it("loads the source's settings and audience into a draft that records where it came from", () => {
+    const draft = draftFromCampaign(source, audience, 10);
+    expect(draft.name).toBe("Renewal outreach (copy)");
+    expect(draft.duplicatedFromCampaignId).toBe("camp_src");
+    expect(draft.maxConcurrency).toBe(3);
+    expect(draft.webhook.serverUrl).toBe("https://hooks.example.com/source");
+    expect(draft.webhook.preDialWebhook).toBe(true);
+    expect(draft.webhook.serverMessages).toBe(true);
+    expect(draft.webhook.headers.map((header) => [header.key, header.value])).toEqual([["X-Source-Token", ""]]);
+    expect(draft.contacts.map((contact) => contact.variableValues)).toEqual([{ renewal_date: "2026-10-01" }, {}]);
+    expect(draft.variableHeaders).toEqual(["renewal_date"]);
+    // Always a fresh send-now campaign: last week's window has passed.
+    expect(draft.scheduleMode).toBe("now");
+  });
+
+  it("sends lineage, never the copy-semantics field", () => {
+    const input = buildCreateInput(draftFromCampaign(source, audience, 10));
+    expect(input.duplicatedFromCampaignId).toBe("camp_src");
+    // `duplicateFromCampaignId` would fill every omitted field in from the source.
+    expect(input.duplicateFromCampaignId).toBeUndefined();
+  });
+
+  it("sends nothing server-related once the operator removes the webhook", () => {
+    const draft = draftFromCampaign(source, audience, 10);
+    const cleared = { ...draft, webhook: { ...draft.webhook, serverUrl: "" } };
+    const input = buildCreateInput(cleared);
+    // Absent really means absent here, because the lineage field copies nothing.
+    expect(input.server).toBeUndefined();
+    expect(input.predialPlan).toBeUndefined();
+    expect(input.serverMessages).toBeUndefined();
+    expect(input.duplicatedFromCampaignId).toBe("camp_src");
+  });
+
+  it("drops pre-dial and the event feed when those toggles go off, keeping the webhook", () => {
+    const draft = draftFromCampaign(source, audience, 10);
+    const edited = {
+      ...draft,
+      webhook: {
+        ...draft.webhook,
+        headers: [],
+        preDialWebhook: false,
+        serverMessages: false,
+      },
+    };
+    const input = buildCreateInput(edited);
+    expect(input.server?.url).toBe("https://hooks.example.com/source");
+    expect(input.predialPlan).toBeUndefined();
+    expect(input.serverMessages).toBeUndefined();
+  });
+});
+
+describe("webhook header validation", () => {
+  const withWebhook = (headers: { id: string; key: string; value: string }[], serverUrl = "https://hooks.example.com/c") => ({
+    ...emptyCampaignDraft(10),
+    webhook: { ...emptyCampaignDraft(10).webhook, serverUrl, headers },
+  });
+
+  it("refuses a header that has a name and no value", () => {
+    // The API drops an empty-valued header, so launching would ship the webhook without it.
+    expect(webhookProblem(withWebhook([{ id: "h1", key: "X-Source-Token", value: "" }])))
+      .toBe("Enter a value for the X-Source-Token header, or remove it.");
+  });
+
+  it("accepts complete headers, blank rows, and a campaign with no webhook at all", () => {
+    expect(webhookProblem(withWebhook([{ id: "h1", key: "X-Source-Token", value: "secret" }]))).toBeNull();
+    // An untouched empty row is not a header yet, and buildCreateInput already skips it.
+    expect(webhookProblem(withWebhook([{ id: "h1", key: "", value: "" }]))).toBeNull();
+    // Headers without a URL are never sent, so there is nothing to protect.
+    expect(webhookProblem(withWebhook([{ id: "h1", key: "X-Source-Token", value: "" }], ""))).toBeNull();
   });
 });
 

@@ -159,13 +159,22 @@ export class CampaignService {
     context: CreateContext,
     rawIdempotencyKey?: string,
     idempotencyRoute = "POST /v2/campaign",
+    /**
+     * Dashboard-only: the campaign this one was copied from, recorded as lineage and nothing
+     * more. Unlike `input.duplicateFromCampaignId` it copies no configuration -- see
+     * `campaign-dashboard.schemas.ts` for why the wizard needs the difference.
+     */
+    options: { lineageFromCampaignId?: string } = {},
   ): Promise<PublicCampaignSummary> {
     this.assertSupportedTarget(input);
     const idempotencyKey = rawIdempotencyKey ? this.parseIdempotencyKey(rawIdempotencyKey) : undefined;
     // The audience participates in the hash because it participates in the request: two
     // campaigns with the same name and different contact lists are different campaigns, and
-    // replaying one as the other would silently call the wrong people.
-    const hash = requestHash(input);
+    // replaying one as the other would silently call the wrong people. Lineage participates
+    // too, but only when present, so every request without it hashes exactly as before.
+    const hash = requestHash(options.lineageFromCampaignId
+      ? { ...input, duplicatedFromCampaignId: options.lineageFromCampaignId }
+      : input);
     if (idempotencyKey) {
       const replay = await this.readIdempotencyReplay(orgId, idempotencyRoute, idempotencyKey, hash);
       if (replay) return replay;
@@ -195,6 +204,12 @@ export class CampaignService {
         }
 
         const resolved = await this.resolveCreateInputTx(tx, orgId, input, context.principal);
+        if (options.lineageFromCampaignId) {
+          // Tenant-scoped existence check: lineage may only name a campaign this organization
+          // owns. Nothing is read from the row beyond the fact that it is there.
+          const lineage = await this.loadDuplicationSourceTx(tx, orgId, options.lineageFromCampaignId);
+          resolved.duplicatedFromCampaignId = lineage.row.id;
+        }
         return await this.insertCampaignTx(tx, orgId, resolved, context, now, idempotencyKey, idempotencyRoute);
       });
     } catch (error) {

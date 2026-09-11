@@ -1,7 +1,8 @@
 # Acalys Campaigns — implementation ledger and architecture contract
 
-Status: **implementation complete; real-PSTN acceptance deferred.** Written before
-implementation, updated at each checkpoint. See §17 for verdicts and §19 for what is still open.
+Status: **not complete.** One open Campaigns defect (§19: a V2 duplicate advertises webhook
+headers it never sends); real-PSTN acceptance deferred. Written before implementation, updated
+at each checkpoint. See §17 for verdicts and §19 for what is still open.
 
 Campaigns is bulk-call *orchestration*. It is not a second Call system. Everything about
 placing, running, recording, transcribing, analysing and charging for a call already exists
@@ -210,14 +211,28 @@ edge**, never inside the state machine — the domain has one cancellation verb.
 
 Exactly one of `assistantId` / `squadId` / `workflowId`.
 
-**Workflow is not a current Vapi Campaign target** (re-checked 2026-09-11):
+**Workflow is not a current Vapi Campaign target** (re-audited 2026-09-11 against the
+published SDK, not only the docs):
 
-* The current overview says campaigns call "with an assistant or squad". It does not mention
-  Workflows at all.
-* The generated SDK **removed the entire Workflow resource** — create, list, get, update,
-  delete — in Release 0.10.1 (`171edc9`, 2025-09-08). There is no public way to create or manage
-  a Workflow a campaign could point at. `workflowId` survives only as a field on the Campaign
-  DTOs, next to types for a resource the API no longer serves.
+* **Workflows are retired.** The official Workflows overview: "Workflows will be retired on
+  August 18, 2026. From August 19, 2026 onward, existing workflows will no longer run." It
+  directs builders to Assistants or Squads. As of this audit that date has passed.
+* The current Campaigns overview says campaigns call "with an assistant or squad".
+* The generated SDK **removed the Workflow resource client** — create, list, get, update,
+  delete — in Release 0.10.1 (`171edc9`, 2025-09-08).
+* **But the field is still in the latest SDK.** `@vapi-ai/server-sdk@2.0.1` (published
+  2026-09-10) still types `workflowId` on `CreateCampaignDto`, `UpdateCampaignDto` and the full
+  `Campaign` (not `CampaignSummary`), and — wider than Campaigns — on `Call`,
+  `CreateOutboundCallDto` (with inline `workflow` and `workflowOverrides`), `CreateWebCallDto`
+  and the phone-number create/import DTOs, alongside 66 `Workflow*` types. None of it carries a
+  deprecation marker. These are generated types lagging the platform: they describe a target
+  that no longer runs anywhere.
+
+The discrepancy is therefore between the SDK's types and the platform's behaviour, and it is
+resolved in favour of behaviour: a client built from those types can still SEND `workflowId`,
+so the field stays in the schema and is answered with a specific capability error rather than
+a generic unknown-field rejection. Acalys has no Workflows and will not build them — building a
+retired product to satisfy a vestigial field is the opposite of what this slice is for.
 
 So building a Workflow execution domain to satisfy that field would be building a legacy product
 to match a vestigial one. It is not built. The field keeps its explicit refusal, which is the
@@ -566,7 +581,7 @@ queries per request, never N+1 per campaign.
 
 | Gap | Why | Status |
 | --- | --- | --- |
-| `workflowId` targets | **Not a current Vapi feature** — the Workflow API was removed from the SDK in 2025-09 and current docs name only Assistant and Squad callers. §4 | Refused at create with `CAMPAIGN_WORKFLOW_TARGET_UNAVAILABLE` |
+| `workflowId` targets | **Retired upstream** on 2026-08-18; existing workflows no longer run. The field survives only in generated SDK types (2.0.1). Acalys has no Workflows. §4 | **Resolved.** Refused at create with `CAMPAIGN_WORKFLOW_TARGET_UNAVAILABLE` |
 | `campaign.job.continued` emission | Emission semantics are not publicly defined. | Type accepted in a selection; never emitted |
 | `campaign.unarchived` emission | No documented V2 unarchive operation exists. | Type accepted in a selection; no endpoint invented |
 | `server.backoffPlan` was modelled but not executed | Delivery ran a fixed exponential schedule regardless of the configured plan. | **Closed.** `type`, `maxRetries` (1 initial + N retries) and `excludedStatusCodes` now drive delivery. See §10a |
@@ -983,8 +998,26 @@ work has caused a telephone to ring**, and nothing below should be read as claim
 
 * **Playwright E2E now runs green** against the real stack — real browser, real Next gateway
   over TLS, real backend, real PostgreSQL. See §15b for what was actually wrong.
-* **`workflowId` targets remain refused**, now on evidence that Workflow is no longer a current
-  Vapi Campaign target (§4) rather than only because Acalys lacks the domain.
+* **`workflowId` — resolved (§4).** Refused, on evidence that Workflows were retired upstream
+  on 2026-08-18 and the field lingers only in generated SDK types. Outside Campaigns there is
+  one inconsistency left: `POST /call` and the phone-number routes do not know the field, so an
+  SDK client sending `workflowId` there gets a generic unknown-field 422 instead of a named
+  capability code. Harmless — nothing runs either way — but not yet uniform.
+* **OPEN DEFECT: a V2 duplicate advertises webhook headers it never sends.** With
+  `duplicateFromCampaignId` and no `server`, the copy inherits the source's header NAMES with
+  empty values, and `writeServerHeadersTx` drops every empty value. The copy's `server.headers`
+  lists the header; no value is stored, so delivery omits it — usually the credential.
+  `storedServerToWire` documents that values are re-filled from the source ciphertext; nothing
+  does that. Pinned as an `it.fails` in `campaign-domain.e2e.spec.ts`. Left unfixed here on
+  purpose: the fix changes public duplicate behaviour and needs its own decision.
+* **Dashboard duplication records lineage without copying configuration.** The wizard sends a
+  complete campaign plus the dashboard-only `duplicatedFromCampaignId`
+  (`campaign-dashboard.schemas.ts`). The public `duplicateFromCampaignId` still fills omitted
+  fields from the source, unchanged; under those semantics a webhook, pre-dial check or event
+  feed the operator switched off in the wizard would have inherited straight back. The public
+  schema is strict, so V2 callers cannot send the dashboard field. The wizard also refuses to
+  launch while a webhook header has a name and no value — every duplicate meets that case,
+  since header values are write-only.
 * **Other Assistant Advanced-tab controls remain UI-only.** `voicemailMessage` is now real
   (§12c), but End Call Message, End Call Phrases, the Voicemail Detection provider picker,
   keypad input and the HIPAA/ZDR toggles in that tab are still component state that nothing

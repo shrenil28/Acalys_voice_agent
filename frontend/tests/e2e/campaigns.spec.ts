@@ -200,19 +200,79 @@ test("a campaign authored in the browser is durable, personalized, and cancellab
   // No Call has been placed, and the table says so rather than inventing one.
   await expect(page.getByText("No call placed").first()).toBeVisible();
 
-  /* --- duplicate is independent ------------------------------------ */
+  /* --- duplicate opens a pre-filled wizard, and launches nothing ---- */
 
   await page.getByRole("button", { name: "Duplicate" }).click();
-  await page.waitForURL((url) => /\/campaigns\/camp_/.test(url.pathname) && !url.pathname.endsWith(campaignId));
+  await page.waitForURL((url) =>
+    url.pathname === "/campaigns/new" && url.searchParams.get("duplicateFrom") === campaignId);
+  await expect(page.getByRole("heading", { name: "Duplicate campaign" })).toBeVisible();
+  await expect(page.getByLabel("Campaign name")).toHaveValue("Renewal outreach (copy)", { timeout: 20_000 });
+  // One click must not become live phone calls: nothing exists until Launch.
+  expect(query(`
+    SELECT count(*) FROM campaigns WHERE org_id = '${orgId}' AND name = 'Renewal outreach (copy)'`)).toBe("0");
+  // Caller and number came across, so the details step is already complete.
+  await expect(page.getByRole("button", { name: "Next", exact: true })).toBeEnabled();
+
+  /* --- a header with no value blocks the copy ---------------------- */
+
+  // Header values are write-only, so a duplicate always meets this case. The API drops an
+  // empty-valued header, which would ship the webhook without its credential -- so the wizard
+  // refuses to go on rather than launching without it.
+  await page.getByRole("button", { name: "Webhook settings (optional)" }).click();
+  await page.getByLabel("Server URL").fill("https://hooks.example.com/renewal-copy");
+  await page.getByRole("button", { name: "Add Header" }).click();
+  await page.getByLabel("Header key").fill("X-Renewal-Token");
+  await expect(page.getByRole("alert").filter({ hasText: "Enter a value for the X-Renewal-Token header" }))
+    .toBeVisible();
+  await expect(page.getByRole("button", { name: "Next", exact: true })).toBeDisabled();
+  await page.getByLabel("Header value").fill("renewal-secret");
+  await expect(page.getByRole("button", { name: "Next", exact: true })).toBeEnabled();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
+
+  /* --- the source's real audience, variables included -------------- */
+
+  const copiedAudience = page.getByRole("complementary", { name: "Complete contact list" });
+  await expect(copiedAudience).toBeVisible();
+  await expect(copiedAudience.getByRole("columnheader", { name: "renewal_date" })).toBeVisible();
+  await expect(copiedAudience.getByText("Ada Lovelace")).toBeVisible();
+  await expect(copiedAudience.getByText("Alan Turing")).toBeVisible();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
+
+  await expect(page.getByText("Ready to launch")).toBeVisible();
+  await expect(page.getByText("3 contacts")).toBeVisible();
+  await page.getByRole("button", { name: "Launch campaign" }).click();
+  const copyDialog = page.getByRole("dialog", { name: "Confirm campaign launch" });
+  await copyDialog.getByRole("button", { name: "Launch campaign" }).click();
+  await page.waitForURL((url) => url.pathname === "/campaigns");
+
+  /* --- the copy is independent, and remembers where it came from --- */
+
   const copyId = query(`
     SELECT id FROM campaigns WHERE org_id = '${orgId}' AND name = 'Renewal outreach (copy)'`);
+  expect(copyId).toMatch(/^camp_/);
   expect(copyId).not.toBe(campaignId);
-  // Same audience, entirely new contact rows, none of the source's outcomes.
-  expect(query(`SELECT count(*) FROM campaign_contacts WHERE campaign_id = '${copyId}'`)).toBe("3");
+  // Recorded through the dashboard's lineage-only field, which copies no configuration.
+  expect(query(`SELECT duplicated_from_campaign_id FROM campaigns WHERE id = '${copyId}'`)).toBe(campaignId);
+  // Same audience in the same order, entirely new contact rows, none of the source's outcomes.
+  expect(query(`
+    SELECT string_agg(number, ',' ORDER BY position) FROM campaign_contacts
+    WHERE campaign_id = '${copyId}'`)).toBe("+14155550100,+14155550101,4155550102");
   expect(query(`
     SELECT count(*) FROM campaign_contacts
     WHERE campaign_id = '${copyId}' AND (call_id IS NOT NULL OR status <> 'contact.pending')`)).toBe("0");
-  expect(query(`SELECT duplicated_from_campaign_id FROM campaigns WHERE id = '${copyId}'`)).toBe(campaignId);
+  expect(query(`
+    SELECT count(*) FROM campaign_contacts c JOIN campaign_contacts s
+      ON s.campaign_id = '${campaignId}' AND s.id = c.id
+    WHERE c.campaign_id = '${copyId}'`)).toBe("0");
+  // The personalization survived the round trip through the wizard.
+  const copiedOverrides = query(`
+    SELECT assistant_overrides::text FROM campaign_contacts
+    WHERE campaign_id = '${copyId}' AND position = 0`);
+  expect(copiedOverrides).toContain("renewal_date");
+  expect(copiedOverrides).toContain("2026-10-01");
+  // The header was stored with its value -- encrypted, and never on the campaign row.
+  expect(query(`SELECT count(*) FROM campaign_server_headers WHERE campaign_id = '${copyId}'`)).toBe("1");
+  expect(query(`SELECT server::text FROM campaigns WHERE id = '${copyId}'`)).not.toContain("renewal-secret");
 
   /* --- cancel stops undialed contacts ------------------------------ */
 

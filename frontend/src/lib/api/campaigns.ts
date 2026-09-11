@@ -141,6 +141,12 @@ export type CreateCampaignInput = {
   serverMessages?: CampaignServerMessage[];
   predialPlan?: { enabled?: boolean };
   duplicateFromCampaignId?: string;
+  /**
+   * Dashboard-only lineage: which campaign the wizard copied this one from. Copies nothing --
+   * the request is the whole campaign, so a setting switched off stays off. Distinct from
+   * `duplicateFromCampaignId`, which fills omitted fields in from the source.
+   */
+  duplicatedFromCampaignId?: string;
 };
 
 export async function listCampaigns(

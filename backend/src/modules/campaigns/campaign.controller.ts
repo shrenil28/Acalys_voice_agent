@@ -8,6 +8,7 @@ import { parseWith } from "../../common/validation/zod.js";
 import { ApiKeyAuthGuard } from "../api-keys/api-key-auth.guard.js";
 import { SessionAuthGuard } from "../auth/session-auth.guard.js";
 import { CampaignService } from "./campaign.service.js";
+import { parseDashboardCreateCampaign } from "./campaign-dashboard.schemas.js";
 import {
   CampaignContactsQuerySchema,
   CampaignGetQuerySchema,
@@ -223,12 +224,14 @@ export class DashboardCampaignController {
     @CurrentRequestId() requestId: string,
     @Res({ passthrough: true }) reply: FastifyReply,
   ) {
+    const { input, duplicatedFromCampaignId } = parseDashboardCreateCampaign(body);
     const result = await this.campaigns.create(
       principal.orgId,
-      parseWith(CreateCampaignSchema, body),
+      input,
       { principal, requestId },
       idempotencyKey,
       "POST /dashboard/v1/campaigns",
+      duplicatedFromCampaignId ? { lineageFromCampaignId: duplicatedFromCampaignId } : {},
     );
     reply.header("location", `/dashboard/v1/campaigns/${result.id}`);
     return result;
