@@ -910,18 +910,12 @@ describe("public duplicateFromCampaignId semantics", () => {
   });
 
   /**
-   * KNOWN DEFECT, recorded rather than fixed here.
-   *
-   * `storedServerToWire` documents that a duplicate's header values are "filled from the
-   * source's stored ciphertext". Nothing does that: the names come across with empty values
-   * and `writeServerHeadersTx` drops every empty value. The copy therefore ADVERTISES the
-   * header (its name is in `server.headers`) and never SENDS it -- a webhook that loses its
-   * credential with no error anywhere.
-   *
-   * `it.fails` keeps this visible: it passes while the defect exists and turns red the moment
-   * someone fixes it, at which point it should become a plain `it`.
+   * Was a defect: the copy advertised the header and never stored its value, so its webhook
+   * went out without it. Delivery, ciphertext separation and overrides are proven in
+   * `campaign-duplicate-headers.e2e.spec.ts`; this pins the storage fact beside the rest of
+   * the public duplication contract.
    */
-  it.fails("carries the source's header VALUES, as storedServerToWire promises", async () => {
+  it("carries the source's header VALUES, re-encrypted for the copy", async () => {
     const source = json(await createCampaign(alpha, fullyConfiguredSource(alpha, "V2 header source")));
     const copy = json(await inject({
       method: "POST", url: "/v2/campaign", headers: await publicCampaignKey(alpha),

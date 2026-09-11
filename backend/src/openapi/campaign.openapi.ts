@@ -432,7 +432,7 @@ export const CAMPAIGN_SCHEMAS: Record<string, any> = {
       predialPlan: { $ref: "#/components/schemas/CampaignPredialPlan" },
       duplicateFromCampaignId: {
         type: "string", maxLength: 100,
-        description: "Copy configuration from an existing Campaign. Supplied fields override copied ones, and supplied customers/dialPlan REPLACE the source's audience rather than merging with it. The copy gets a new id, new contact ids and a fresh lifecycle: no Call links, outcomes, dispatch timestamps or pre-dial results are carried over. The source's schedule window is not inherited, because an absolute instant chosen for another campaign has almost certainly passed.",
+        description: "Copy configuration from an existing Campaign. Supplied fields override copied ones, and supplied customers/dialPlan REPLACE the source's audience rather than merging with it. The copy gets a new id, new contact ids and a fresh lifecycle: no Call links, outcomes, dispatch timestamps or pre-dial results are carried over. The source's schedule window is not inherited, because an absolute instant chosen for another campaign has almost certainly passed. When server is omitted the copy inherits the source's server including its webhook header VALUES, which are re-encrypted for the copy and, as everywhere, never returned; a supplied server replaces the source's entirely. A source header that cannot be decrypted refuses the duplicate with CAMPAIGN_DUPLICATE_SERVER_HEADER_UNAVAILABLE.",
       },
     },
   },

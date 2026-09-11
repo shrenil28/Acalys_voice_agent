@@ -1,8 +1,8 @@
 # Acalys Campaigns — implementation ledger and architecture contract
 
-Status: **not complete.** One open Campaigns defect (§19: a V2 duplicate advertises webhook
-headers it never sends); real-PSTN acceptance deferred. Written before implementation, updated
-at each checkpoint. See §17 for verdicts and §19 for what is still open.
+Status: **implementation complete; real-PSTN acceptance deferred.** The V2 duplicate header
+defect is closed (§19). Written before implementation, updated at each checkpoint. See §17 for
+verdicts and §19 for what is still open.
 
 Campaigns is bulk-call *orchestration*. It is not a second Call system. Everything about
 placing, running, recording, transcribing, analysing and charging for a call already exists
@@ -1003,13 +1003,22 @@ work has caused a telephone to ring**, and nothing below should be read as claim
   one inconsistency left: `POST /call` and the phone-number routes do not know the field, so an
   SDK client sending `workflowId` there gets a generic unknown-field 422 instead of a named
   capability code. Harmless — nothing runs either way — but not yet uniform.
-* **OPEN DEFECT: a V2 duplicate advertises webhook headers it never sends.** With
-  `duplicateFromCampaignId` and no `server`, the copy inherits the source's header NAMES with
-  empty values, and `writeServerHeadersTx` drops every empty value. The copy's `server.headers`
-  lists the header; no value is stored, so delivery omits it — usually the credential.
-  `storedServerToWire` documents that values are re-filled from the source ciphertext; nothing
-  does that. Pinned as an `it.fails` in `campaign-domain.e2e.spec.ts`. Left unfixed here on
-  purpose: the fix changes public duplicate behaviour and needs its own decision.
+* **Closed: a V2 duplicate advertised webhook headers it never sent.** With
+  `duplicateFromCampaignId` and no `server`, the copy inherited the source's header NAMES with
+  empty values, and `writeServerHeadersTx` dropped every empty value — so the copy listed the
+  header and delivered without it, usually its credential. Now `withInheritedServerHeadersTx`
+  reads the source's header rows inside the create transaction, decrypts them under the
+  SOURCE's AAD, and hands the plaintext to the ordinary write path, which re-validates it and
+  encrypts under the COPY's AAD. Ciphertext is never copied: the AAD binds it to the campaign
+  id, so a moved row would fail authentication. The header set is rebuilt from stored rows,
+  so a name the source never had a value for is not advertised. An undecryptable source value
+  refuses the duplicate with `409 CAMPAIGN_DUPLICATE_SERVER_HEADER_UNAVAILABLE` rather than
+  creating a copy without it. A supplied `server` is the whole server and inherits nothing.
+  Values are never presented, logged, audited or hashed. Proven in
+  `campaign-duplicate-headers.e2e.spec.ts` at the outbound seam (pre-dial and server messages),
+  including ciphertext separation, credential and header overrides, idempotent replay, and a
+  scan of every table for plaintext; six of its tests fail against the pre-fix service.
+  Dashboard `duplicatedFromCampaignId` is unchanged: lineage only, values re-entered.
 * **Dashboard duplication records lineage without copying configuration.** The wizard sends a
   complete campaign plus the dashboard-only `duplicatedFromCampaignId`
   (`campaign-dashboard.schemas.ts`). The public `duplicateFromCampaignId` still fills omitted

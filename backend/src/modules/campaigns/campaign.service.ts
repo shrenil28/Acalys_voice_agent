@@ -263,7 +263,16 @@ export class CampaignService {
       ? await this.loadDuplicationSourceTx(tx, orgId, input.duplicateFromCampaignId)
       : null;
 
-    const effective = source ? this.mergeDuplicateInput(input, source.row) : input;
+    const merged = source ? this.mergeDuplicateInput(input, source.row) : input;
+    // A duplicate that inherits the source's server has to inherit what that server SENDS, not
+    // only what it is called. `mergeDuplicateInput` can only see the campaign row, which holds
+    // header names; the values live encrypted in their own table, bound to the SOURCE campaign
+    // id. They are read here, inside the create transaction, and handed to the ordinary write
+    // path, which re-validates and re-encrypts them for the new campaign. A caller that
+    // supplies `server` gets exactly what it supplied: inheritance is all or nothing.
+    const effective = source && input.server === undefined && merged.server !== undefined
+      ? { ...merged, server: await this.withInheritedServerHeadersTx(tx, orgId, source.row.id, merged.server) }
+      : merged;
     this.assertSupportedTarget(effective as CreateCampaignInput);
 
     /* --- target --------------------------------------------------- */
@@ -714,12 +723,62 @@ export class CampaignService {
   }
 
   /**
+   * The source campaign's webhook headers, decrypted, in place of the names-only map
+   * `storedServerToWire` produced.
+   *
+   * The ciphertext cannot simply be copied: its AAD is `campaignServerHeaderAad(org, campaign)`,
+   * so a row moved to another campaign id would fail authentication at delivery -- which is the
+   * correct behaviour for a ciphertext that has been moved, and exactly why this goes through
+   * plaintext instead. The plaintext exists only in this object, only for the length of the
+   * transaction; it is never presented, logged, audited, or part of the idempotency hash.
+   *
+   * The header set is rebuilt from the rows that exist, not from the row's `headerNames`. A
+   * name with no stored value is a header the source never sent (an empty value is dropped at
+   * write), and the copy should send what the source sent -- not advertise one more header it
+   * will not deliver.
+   *
+   * A value that cannot be decrypted refuses the duplicate. Creating the copy without it would
+   * be the silent credential loss this exists to prevent.
+   */
+  private async withInheritedServerHeadersTx(
+    tx: any,
+    orgId: string,
+    sourceId: string,
+    server: CampaignServerWire,
+  ): Promise<CampaignServerWire> {
+    const rows = await tx.select().from(campaignServerHeaders)
+      .where(and(eq(campaignServerHeaders.orgId, orgId), eq(campaignServerHeaders.campaignId, sourceId)))
+      .orderBy(asc(campaignServerHeaders.position));
+
+    const headers: Record<string, string> = {};
+    for (const row of rows) {
+      try {
+        headers[row.name] = this.encryption.decrypt({
+          ciphertext: row.valueCiphertext,
+          iv: row.valueIv,
+          tag: row.valueTag,
+          keyVersion: row.valueKeyVersion,
+        }, campaignServerHeaderAad(orgId, sourceId));
+      } catch {
+        throw new ApiError(
+          409,
+          "CAMPAIGN_DUPLICATE_SERVER_HEADER_UNAVAILABLE",
+          "A webhook header on the source campaign could not be read, so its server configuration cannot be copied. Supply server explicitly on the duplicate.",
+          { duplicateFromCampaignId: sourceId, header: row.name },
+        );
+      }
+    }
+
+    const { headers: _namesOnly, ...rest } = server;
+    return Object.keys(headers).length ? { ...rest, headers } : rest;
+  }
+
+  /**
    * Re-present stored server configuration as create input.
    *
-   * Header VALUES cannot come back -- they are encrypted and never echoed -- so a duplicated
-   * campaign inherits its header NAMES with empty values and the header-resolution path fills
-   * them from the source's stored ciphertext. This is the same write-only behaviour the rest
-   * of the platform's server configuration has.
+   * Header VALUES are not on the row -- they are encrypted in their own table and never
+   * echoed -- so this yields header NAMES with empty values, and `withInheritedServerHeadersTx`
+   * replaces them with the source's decrypted values before the copy is written.
    */
   private storedServerToWire(stored: CampaignServerStored, credentialId: string | null): CampaignServerWire | undefined {
     if (stored.url === "") return undefined;
