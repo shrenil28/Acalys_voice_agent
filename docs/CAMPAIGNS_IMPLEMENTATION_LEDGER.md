@@ -824,6 +824,23 @@ Call with its dispatcher rows and transition history — and then applies 0078�
 data is re-read afterwards, because "the migration succeeded" and "the data survived" are
 different claims.
 
+### Scale, in both directions
+
+`campaign-scale` proves one **ten-thousand-contact campaign** behaves: create, claim, plan.
+
+`campaign-history-scale` proves the other dimension, which is the one that degrades quietly —
+a deployment that has been *running for months*. It seeds 200,000 finished contacts, a hundred
+retired campaigns, and every released lease and delivered message they produced, into the same
+tables the worker reads every two seconds, beside a handful of rows that are actually live.
+Each of its nine cases `EXPLAIN`s the predicate the service really runs and asserts the plan
+reads the live rows rather than the archive: finding runnable campaigns, claiming contacts,
+recovering leases, reconciling terminal Calls, finalizing, claiming and recovering server
+messages, and serving a list page in a fixed number of queries.
+
+That is what the partial indexes are for, and this is what fails when one is quietly dropped
+from a `WHERE` clause — here, rather than six months into production. The volume is a constant;
+the assertions are plan shapes and counts, so raising it does not move them.
+
 ### Defects this work found and fixed
 
 | Found by | Defect |
@@ -836,6 +853,7 @@ different claims.
 | Adversarial test | One contact's failure abandoned the rest of its batch. A single poisoned row could stall a 10,000-contact campaign |
 | Frontend test | `new Date("not-a-date:00Z")` parses to a real instant in this engine, so a malformed picker value would have scheduled a campaign for a time nobody chose |
 | Worker boot | The worker container could not start: reusing real Call admission transitively requires Redis. Wired deliberately, and the module docstring corrected rather than left overclaiming |
+| History-scale fixture | Two seeded archive shapes no real deployment could hold — terminal contacts without `terminal_at`, and `contact.*` server messages without a `contact_id`. The database refused both. Fixed by seeding what the writer actually writes, not by loosening the constraint to admit the fixture: an archive that cannot occur is not one worth planning against |
 
 ---
 
