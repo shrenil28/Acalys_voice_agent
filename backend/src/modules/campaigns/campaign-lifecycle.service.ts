@@ -259,10 +259,26 @@ export class CampaignLifecycleService {
     callReachedNetwork: boolean;
   }): Promise<boolean> {
     return this.database.db.transaction(async (tx) => {
-      const [campaign] = await tx.select().from(campaigns)
-        .where(eq(campaigns.id, row.campaignId)).limit(1).for("update");
+      /**
+       * Contact first, then campaign -- the same order `CampaignDispatchService.admit` takes.
+       *
+       * Both rows are locked before any decision either way, so the order makes no semantic
+       * difference. It makes a deadlock difference: two paths that take the same pair in
+       * opposite orders can form an ABBA cycle, and this is the only path that held the
+       * campaign while reaching for a contact.
+       *
+       * As the code stands the cycle is unreachable -- reconciliation only ever selects a
+       * contact that is already `contact.dispatched` behind a bound lease, and dispatch only
+       * ever locks one that is still `contact.pending`, so the two can never want the same
+       * row. That is a real argument, but it rests on an invariant nothing states out loud,
+       * and the first path that reconciles anything about a pending contact would turn it
+       * into an intermittent 40P01 under exactly the load that matters. Matching the order
+       * costs nothing and removes the class.
+       */
       const [contact] = await tx.select().from(campaignContacts)
         .where(eq(campaignContacts.id, row.contactId)).limit(1).for("update");
+      const [campaign] = await tx.select().from(campaigns)
+        .where(eq(campaigns.id, row.campaignId)).limit(1).for("update");
       if (!campaign || !contact) return false;
 
       const now = await databaseAuthorityNow(tx);
