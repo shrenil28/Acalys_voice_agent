@@ -6,6 +6,7 @@ import {
   parseTemplatePath,
   readTemplatePath,
   renderTemplate,
+  renderTemplateStrict,
 } from "../../src/modules/runtime/runtime-template.js";
 import * as templateModule from "../../src/modules/runtime/runtime-template.js";
 
@@ -154,8 +155,28 @@ describe("renderTemplate", () => {
     const surface = Object.keys(templateModule).sort();
     expect(surface).toEqual([
       "parseTemplatePath", "readTemplatePath", "referencedTemplateVariables",
-      "renderTemplate", "validateTemplate",
+      "renderTemplate", "renderTemplateStrict", "validateTemplate",
     ]);
+  });
+
+  /**
+   * Reconsidered, as the test above demands. `renderTemplateStrict` (the voicemail Tool's
+   * renderer) takes a template STRING, never a path, and renders on the same engine whose FS
+   * adapter refuses every read. It must fail closed on a partial exactly as the lenient one does
+   * -- and because it reports errors rather than echoing the template, it must never return
+   * anything a partial could have produced.
+   */
+  it("gives the strict renderer no route to a file either", () => {
+    const templates = [
+      "{% include .env %}", "{% render package.json %}", "{% layout package.json %}",
+      "{%- include ../backend/.env -%}", "{% include /etc/hostname %}", "{% include /proc/self/environ %}",
+      "Hi {{name}}. {% include .env %}",
+    ];
+    for (const template of templates) {
+      expect(renderTemplateStrict(template, variables), template).toEqual({ ok: false, reason: "invalid_template" });
+    }
+    // Non-vacuity: the strict renderer still renders.
+    expect(renderTemplateStrict("Hello {{name}}", variables)).toEqual({ ok: true, text: "Hello Ada" });
   });
 
   it("still renders ordinary variables and conditionals", () => {

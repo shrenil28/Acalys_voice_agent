@@ -2,11 +2,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import { and, eq, sql } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
-import { auditEvents, runtimeSessions } from "../../src/common/db/schema.js";
+import { auditEvents, calls, runtimeSessions } from "../../src/common/db/schema.js";
 import type { Principal } from "../../src/common/http/request-context.js";
 import type { TransportDispatchInput } from "../../src/modules/calls/call-transport-provider.js";
 import { CallService } from "../../src/modules/calls/call.service.js";
-import { RuntimeExecutionService } from "../../src/modules/runtime/runtime-execution.service.js";
+import { RuntimeExecutionService, VOICEMAIL_TOOL_DETECTION_SOURCE } from "../../src/modules/runtime/runtime-execution.service.js";
 import { ProviderUsageService } from "../../src/modules/usage/provider-usage.service.js";
 import { RuntimeToolResolutionService } from "../../src/modules/runtime/runtime-tool-resolution.service.js";
 import { RuntimeProvisioningService } from "../../src/modules/runtime/runtime-provisioning.service.js";
@@ -201,6 +201,52 @@ describe.sequential("durable web runtime authority", () => {
     const readback = await app.getHttpAdapter().getInstance().inject({ method: "GET", url: `/dashboard/v1/calls/${call.id}`, headers: { cookie } });
     expect(readback.statusCode).toBe(200);
     expect(json<any>(readback).artifact).toEqual({ variableValues: { customerName: "Jane", bookingSummary: "Jane requested Tuesday" } });
+  });
+
+  /**
+   * The voicemail Tool is evidence, not just a way of hanging up. It is what lets a campaign's
+   * `voicemail` counter move -- and keeps `connected` from counting a mailbox -- in a deployment
+   * with no carrier AMD at all.
+   */
+  it("a session that ends by leaving a voicemail records a machine answer on the Call", async () => {
+    const call = await webCall(app, cookie, assistantId);
+    const rooms = new FakeRoomAdapter();
+    const session = await new RuntimeProvisioningService(db, rooms, toolResolution).provision(dispatchInput(call, orgId));
+    const executions = new RuntimeExecutionService(db, new ProviderUsageService(db));
+    const claim = await executions.claim(session.id, "runtime-worker-vm", "livekit-job-vm");
+    await executions.finish({
+      sessionId: session.id, attempt: claim.attempt, workerId: "runtime-worker-vm", jobId: "livekit-job-vm", leaseToken: claim.leaseToken,
+    }, { reason: "voicemail" });
+
+    expect(await new RuntimeProvisioningService(db, rooms, toolResolution).status(`acalys-call-${call.id}`, session.id))
+      .toEqual({ status: "completed", endedReason: "runtime_voicemail" });
+    const [row] = await db.db.select().from(calls).where(eq(calls.id, call.id));
+    expect(row).toMatchObject({
+      answerKind: "machine",
+      answerDetectionSource: VOICEMAIL_TOOL_DETECTION_SOURCE,
+      answerDetectionConfidence: null,
+    });
+    expect(row!.answerDetectionAt).toBeInstanceOf(Date);
+  });
+
+  it("never overwrites an answer something observed first", async () => {
+    const call = await webCall(app, cookie, assistantId);
+    const rooms = new FakeRoomAdapter();
+    const session = await new RuntimeProvisioningService(db, rooms, toolResolution).provision(dispatchInput(call, orgId));
+    // A carrier said a human picked up. A model later deciding it heard a mailbox does not get
+    // to rewrite that -- and the immutability trigger would refuse the attempt anyway, which
+    // would fail the whole terminal write. The conditional update must not even try.
+    await app.get(CallService).recordAnswerDetection(orgId, call.id, {
+      kind: "human", source: "carrier-amd", confidence: 0.93, observedAt: new Date("2030-01-01T00:00:05.000Z"),
+    });
+    const executions = new RuntimeExecutionService(db, new ProviderUsageService(db));
+    const claim = await executions.claim(session.id, "runtime-worker-vm2", "livekit-job-vm2");
+    await expect(executions.finish({
+      sessionId: session.id, attempt: claim.attempt, workerId: "runtime-worker-vm2", jobId: "livekit-job-vm2", leaseToken: claim.leaseToken,
+    }, { reason: "voicemail" })).resolves.toMatchObject({ state: "ended", alreadyTerminal: false });
+
+    const [row] = await db.db.select().from(calls).where(eq(calls.id, call.id));
+    expect(row).toMatchObject({ answerKind: "human", answerDetectionSource: "carrier-amd" });
   });
 
   it("recovers only an actually expired execution lease with a new fenced generation", async () => {

@@ -3,8 +3,8 @@ import { encryptJsonPaths } from "../../common/security/json-field-encryption.js
 import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import type { RuntimeToolCall, RuntimeToolDefinition } from "./runtime-adapters.js";
 import type { RuntimeHttpToolClient } from "./runtime-http-tool-client.js";
-import type { ResolvedRuntimeTool } from "./runtime-tool-resolution.service.js";
-import { renderTemplate, readTemplatePath } from "./runtime-template.js";
+import type { ResolvedRuntimeTool, ResolvedVoicemailTool } from "./runtime-tool-resolution.service.js";
+import { renderTemplate, renderTemplateStrict, readTemplatePath } from "./runtime-template.js";
 import { RuntimeVariableBag } from "./runtime-variable-bag.js";
 
 /**
@@ -29,6 +29,11 @@ export type RuntimeToolOutcome = {
   isError?: boolean;
   /** The tool's purpose is to end the conversation. */
   endsCall?: boolean;
+  /**
+   * The call reached a machine and a voicemail Tool ran. `message` is spoken by the session
+   * before it ends the call; null ends it without leaving one (`skip`). Implies `endsCall`.
+   */
+  voicemail?: { message: string | null };
 };
 
 export type RuntimeToolSet = {
@@ -107,6 +112,7 @@ function modelName(tool: AssistantVersionSnapshot["tools"][number]): string {
 export function runtimeToolSetIssues(
   snapshot: AssistantVersionSnapshot,
   reusable: readonly ResolvedRuntimeTool[] = [],
+  voicemail: readonly ResolvedVoicemailTool[] = [],
 ): string[] {
   const issues: string[] = [];
   const names = new Set<string>();
@@ -116,7 +122,7 @@ export function runtimeToolSetIssues(
     if (names.has(name)) issues.push("duplicate_inline_tool_name");
     names.add(name);
   }
-  for (const tool of reusable) {
+  for (const tool of [...reusable, ...voicemail]) {
     if (!TOOL_NAME_PATTERN.test(tool.name)) {
       issues.push("invalid_reusable_tool_name");
       continue;
@@ -138,12 +144,14 @@ export function buildRuntimeToolSet(
   snapshot: AssistantVersionSnapshot,
   http?: {
     tools: readonly ResolvedRuntimeTool[];
+    /** Published voicemail Tools. Absent where the caller resolved no reusable Tools. */
+    voicemail?: readonly ResolvedVoicemailTool[];
     client: RuntimeHttpToolClient;
     context?: { callId: string; sessionId: string };
     variableBag?: RuntimeVariableBag;
   },
 ): RuntimeToolSet {
-  if (runtimeToolSetIssues(snapshot, http?.tools).length > 0) {
+  if (runtimeToolSetIssues(snapshot, http?.tools, http?.voicemail).length > 0) {
     throw new Error("The admitted runtime Tool set has invalid or ambiguous model names.");
   }
   const byName = new Map<string, AssistantVersionSnapshot["tools"][number]>();
@@ -182,6 +190,15 @@ export function buildRuntimeToolSet(
       parameters: resolved.parameters,
     });
   }
+  const voicemailByName = new Map<string, ResolvedVoicemailTool>();
+  for (const resolved of http?.voicemail ?? []) {
+    voicemailByName.set(resolved.name, resolved);
+    definitions.push({
+      name: resolved.name,
+      description: resolved.description.trim() || describe("voicemail"),
+      parameters: NO_ARGUMENTS,
+    });
+  }
 
   return {
     definitions,
@@ -191,6 +208,8 @@ export function buildRuntimeToolSet(
       if (remote && http) {
         return executeHttpTool(remote, call, http.client, variableBag, oauthTokens, http.context);
       }
+      const mailbox = voicemailByName.get(call.name);
+      if (mailbox) return executeVoicemailTool(mailbox, variableBag);
       const tool = byName.get(call.name);
       // A model can emit a name that was never advertised. That is a model error, not a
       // runtime failure: it is reported back so the model can correct itself, and it must
@@ -209,9 +228,38 @@ export function buildRuntimeToolSet(
 }
 
 function describe(type: string): string {
-  return type === "endCall"
-    ? "End the call once the conversation is complete."
-    : `Perform the ${type} action.`;
+  if (type === "endCall") return "End the call once the conversation is complete.";
+  if (type === "voicemail") return "Leave a voicemail message when you determine the call reached voicemail.";
+  return `Perform the ${type} action.`;
+}
+
+/**
+ * Leaves the configured message and ends the call.
+ *
+ * The script is rendered strictly against the SAME call-scoped bag prompts use, so a campaign
+ * contact's variables reach it with no second template system. A script that cannot render in
+ * full is NOT spoken: a voicemail cannot be taken back, and "Hi, this is {{company}}" on a
+ * customer's mailbox is worse than none. The model is told instead, and the call stays up so
+ * it can recover -- typically with endCall.
+ */
+function executeVoicemailTool(tool: ResolvedVoicemailTool, variables: RuntimeVariableBag): RuntimeToolOutcome {
+  if (tool.mode === "skip") {
+    return { output: "Voicemail reached. Ending the call without leaving a message.", endsCall: true, voicemail: { message: null } };
+  }
+  const rendered = renderTemplateStrict(tool.script, variables.snapshot());
+  if (!rendered.ok) {
+    return {
+      output: rendered.reason === "unresolved_variables"
+        ? "The voicemail message references values that are not set for this call, so it was not left."
+        : "The voicemail message could not be prepared, so it was not left.",
+      isError: true,
+    };
+  }
+  const message = rendered.text.trim();
+  if (message === "") {
+    return { output: "The voicemail message rendered empty, so it was not left.", isError: true };
+  }
+  return { output: "Voicemail message left. The call is ending.", endsCall: true, voicemail: { message } };
 }
 
 /**

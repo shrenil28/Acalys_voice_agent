@@ -29,9 +29,17 @@ Campaign
 | `VapiAI/server-sdk-typescript` @ `c72b9ab9123b5295946c314d3716ae8b9f2378f7` | The authoritative wire shapes: every enum value, every query parameter, every DTO field. Cloned and read directly rather than transcribed from prose. |
 | `docs.vapi.ai/outbound-campaigns/overview` | 10,000-contact ceiling, seven-day dashboard scheduling horizon, "caller, contacts and schedule are locked at creation". |
 | `docs.vapi.ai/outbound-campaigns/quickstart` | CSV authoring flow, additional columns becoming per-contact variables, `assistantOverrides.variableValues` mapping. |
+| `docs.vapi.ai/outbound-campaigns/voicemail-and-call-screening` | The two voicemail mechanisms (a model-invoked voicemail Tool, and provider detection), and call screening as ordinary Assistant configuration. §12c |
+| `VapiAI/server-sdk-typescript` @ `dfa08b87a134e80306796d17d5aa55d1f434e516` (2026-09-10) | Re-read for drift. See below. |
 
-The SDK HEAD at the time of writing was **exactly** the commit named in the task brief, so
-there is no drift to reconcile and no newer behaviour to prefer.
+The SDK HEAD at the time of the first writing was exactly the commit named in the task brief.
+
+**Re-checked 2026-09-11 against `dfa08b8`.** Across every Campaign type the only change is the
+`maxConcurrency` description, which now reads "Maximum of 500, and may not exceed your
+organization's concurrency limit". Both halves were already enforced — the 1–500 bound by
+`campaigns_max_concurrency_chk` and by the schema, the organization limit by
+`CAMPAIGN_CONCURRENCY_ABOVE_ORGANIZATION_LIMIT` at create — so the drift needed no change.
+The same read settled Workflow targets; see §4.
 
 ### What "parity" means here, and what it does not
 
@@ -143,6 +151,19 @@ edge**, never inside the state machine — the domain has one cancellation verb.
 ## 4. Target resolution, and the Workflow gap
 
 Exactly one of `assistantId` / `squadId` / `workflowId`.
+
+**Workflow is not a current Vapi Campaign target** (re-checked 2026-09-11):
+
+* The current overview says campaigns call "with an assistant or squad". It does not mention
+  Workflows at all.
+* The generated SDK **removed the entire Workflow resource** — create, list, get, update,
+  delete — in Release 0.10.1 (`171edc9`, 2025-09-08). There is no public way to create or manage
+  a Workflow a campaign could point at. `workflowId` survives only as a field on the Campaign
+  DTOs, next to types for a resource the API no longer serves.
+
+So building a Workflow execution domain to satisfy that field would be building a legacy product
+to match a vestigial one. It is not built. The field keeps its explicit refusal, which is the
+brief's own rule for this case: never advertise a target that cannot execute.
 
 Acalys has **no Workflow execution domain**. There is no workflow table, no workflow runtime
 resolver, and no way for a Call to execute one. Therefore:
@@ -487,7 +508,7 @@ queries per request, never N+1 per campaign.
 
 | Gap | Why | Status |
 | --- | --- | --- |
-| `workflowId` targets | Acalys has no Workflow execution domain. Faking one to satisfy a field would be worse than refusing. | Refused at create with `CAMPAIGN_WORKFLOW_TARGET_UNAVAILABLE` |
+| `workflowId` targets | **Not a current Vapi feature** — the Workflow API was removed from the SDK in 2025-09 and current docs name only Assistant and Squad callers. §4 | Refused at create with `CAMPAIGN_WORKFLOW_TARGET_UNAVAILABLE` |
 | `campaign.job.continued` emission | Emission semantics are not publicly defined. | Type accepted in a selection; never emitted |
 | `campaign.unarchived` emission | No documented V2 unarchive operation exists. | Type accepted in a selection; no endpoint invented |
 | `server.backoffPlan` was modelled but not executed | Delivery ran a fixed exponential schedule regardless of the configured plan. | **Closed.** `type`, `maxRetries` (1 initial + N retries) and `excludedStatusCodes` now drive delivery. See §10a |
@@ -636,6 +657,64 @@ conflict and replay behaviour and the metrics that read it are all real and test
 signal or runtime detector becomes a **caller**, not a redesign. That is the honest shape of
 this gap, and it is why the row below says what it says.
 
+### §12c. The voicemail Tool, and a campaign that could never run
+
+Vapi documents two voicemail mechanisms. **Provider detection** needs a carrier signal and stays
+blocked (§12a). **The voicemail Tool** needs nothing external — the model hears a greeting and
+calls it — and until this round Acalys refused it at admission as `unsupported_api_type`.
+
+It now executes, in the runtime, as a Tool of an ordinary Call. The Campaign worker knows nothing
+about it: `Campaign → normal Call → Assistant runtime → voicemail Tool`.
+
+| Mode | Behaviour |
+| --- | --- |
+| `custom` | Renders the script **strictly** against the Call's own `RuntimeVariableBag` — the same one prompts use, so a contact's CSV columns reach it with no second template system — speaks it, and ends the Call as `runtime_voicemail`. |
+| `skip` | Ends the Call as `runtime_voicemail` without speaking. |
+| `assistant` | **Refused at admission** (`voicemail_assistant_message_unavailable`). It reads the Assistant's `voicemailMessage`, which Acalys does not persist — the Advanced tab holds it in component state and the runtime merge policy marks it deferred. |
+| `beepDetection: true` | **Refused at admission** (`voicemail_beep_detection_unavailable`). Waiting for the beep needs a carrier signal this deployment does not receive; speaking without it clips the message into the greeting, which is the failure the customer enabled it to avoid. |
+
+The decisions that matter, because a voicemail cannot be taken back:
+
+* **A script that cannot render in full is not spoken.** The ordinary renderer keeps `{{name}}`
+  literally and keeps raw text on a parse error — right for a prompt the model reads, wrong for a
+  recording on somebody's phone. `renderTemplateStrict` reports instead; the model gets a Tool
+  error and the Call stays up so it can recover.
+* **The model's own words are not spoken onto the mailbox**, only the configured message, which
+  IS recorded in the transcript because it is what the Call actually said.
+* **One message per turn.** A model that calls the Tool twice leaves one, and the second result
+  says so rather than claiming a message that was never spoken.
+* **Barge-in is off while the message is left.** A greeting tail or a transcribed beep is not a
+  person taking their turn; yielding to it would clip the message or abandon it half-spoken on a
+  line nobody ends. If a barge-in aborted the turn just before, a fresh response is used so the
+  message is not silently skipped.
+* **It is evidence.** The terminal write records `answer_kind = machine`,
+  source `assistant-voicemail-tool`, in the same transaction that ends the session — only when
+  nothing observed the answer first. So a campaign's `voicemail` counter moves, and `connected`
+  stops counting that mailbox, **in a deployment with no carrier AMD at all**.
+
+**Call screening** in Vapi's documentation is not a feature of its own: it is smart endpointing,
+a 45–60 second silence timeout, and a system prompt telling the Assistant not to mistake a
+screener for voicemail. All three are ordinary Assistant configuration the Acalys runtime already
+executes (`advanced.silenceTimeoutSeconds` arms the session's silence deadline; the prompt is the
+prompt). There is nothing Campaign-specific to build, and building one would be a second
+conversation engine.
+
+**A campaign that could never run is now refused at create.** Before this, an immediate campaign
+whose Assistant bound an unrunnable Tool was accepted, and then every contact was admitted as a
+Call only to be refused at provisioning — across up to ten thousand contacts. `POST /v2/campaign`
+now asks Call admission's own question first: `CallService.assertTargetExecutableTx` resolves the
+version admission would select right now (for a Squad, its entry member), runs the same pipeline
+check and the same Tool resolution provisioning runs, and throws the **same**
+`409 RUNTIME_PIPELINE_UNSUPPORTED` with the same secret-free reasons. One function, reused, so the
+early answer cannot disagree with the late one.
+
+A **scheduled** campaign is deliberately not judged this way, exactly as a scheduled Call is not:
+contacts resolve the Assistant when they dispatch, and the version that runs may not be published
+yet. If an unrunnable version is published after create, each contact is refused at provisioning
+— which happens before any room, dispatch or carrier resource exists, so it is a classified
+failure that costs nothing. Any future outbound SIP transport must preserve that ordering:
+**provision (and judge Tools) before dialling**.
+
 ### §15b. What the red Playwright job actually was
 
 The canonical `playwright-e2e` job was failing on the campaign suite. It was **not** a Campaign
@@ -758,11 +837,15 @@ work has caused a telephone to ring**, and nothing below should be read as claim
 | SCHEDULER FAIRNESS | **PASS** | Round-robin rotation stamped before the work; bound limits how many are served, not which. §7a |
 | CONTACT OUTCOME CLASSIFICATION | **PASS** | Reads the Call's own transition history and `started_at`, never ended-reason wording. §12b |
 | ANSWER CLASSIFICATION (evidence + consumer) | **PASS** | Authoritative `answer_kind` on the Call; first observation immutable by trigger; replay and contradiction proven; counters read evidence, never prose. §12a |
-| AUTOMATIC VOICEMAIL DETECTION (producer) | **EXTERNAL-RESOURCE BLOCKED** | No carrier AMD signal exists to call `recordAnswerDetection`; same dependency that paused Phase 3B.5. §12a |
+| AUTOMATIC VOICEMAIL DETECTION (carrier/provider producer) | **EXTERNAL-RESOURCE BLOCKED** | No carrier AMD signal exists to call `recordAnswerDetection`; same dependency that paused Phase 3B.5. §12a |
+| VOICEMAIL TOOL | **PASS** | `custom` and `skip` execute in the runtime; strict rendering; one message per turn; barge-in held; records `machine` evidence in the terminal transaction. `assistant` mode and beep detection refused at admission, and the Tool editor says so. §12c |
+| VOICEMAIL EXCLUSION (via Tool evidence) | **PASS** | A voicemail-Tool Call is `machine` on the Call, so `connected` excludes it and `voicemail` counts it with no carrier. §12c |
+| CALL SCREENING | **PASS** | Per current docs: smart endpointing, silence timeout and prompt — ordinary Assistant configuration the runtime executes. No Campaign-specific engine. §12c |
+| TARGET EXECUTABILITY AT CREATE | **PASS** | Immediate campaigns refused with admission's own `RUNTIME_PIPELINE_UNSUPPORTED`; scheduled ones judged at dispatch, as scheduled Calls are. §12c |
 | DURATION / COST SORT | **PASS** | Real Call rollups, both directions, zero-Call campaigns retained, pagination stable; migration 0082. §10b |
 | FULL-STACK PLAYWRIGHT | **PASS** | Both campaign specs green against real browser + Next gateway + backend + PostgreSQL. §15b |
 | CONTACT → CALL DETAIL (UI) | **PASS** | A dialed contact opens the ordinary `CallDetailPanel` in place; campaigns still own no transcript or analysis view |
-| `workflowId` TARGET | **NOT IMPLEMENTED — refused at create** | No Workflow execution domain exists. §14 |
+| `workflowId` TARGET | **NOT CURRENT VAPI FEATURE** | Workflow API removed from the SDK 2025-09; current docs name Assistant and Squad only. Explicitly refused at create. §4 |
 | **REAL CAMPAIGN PSTN EXECUTION** | **DEFERRED — EXTERNAL-RESOURCE BLOCKED** | Carrier acceptance unchanged since Phase 3B.5 |
 
 ---
@@ -781,7 +864,14 @@ work has caused a telephone to ring**, and nothing below should be read as claim
 
 * **Playwright E2E now runs green** against the real stack — real browser, real Next gateway
   over TLS, real backend, real PostgreSQL. See §15b for what was actually wrong.
-* **`workflowId` targets remain refused.** Acalys still has no Workflow execution domain, and
-  a campaign that could never place a call is worse than one that says so at create.
+* **`workflowId` targets remain refused**, now on evidence that Workflow is no longer a current
+  Vapi Campaign target (§4) rather than only because Acalys lacks the domain.
+* **Assistant `voicemailMessage` is not persisted.** It is a UI-only field in the Assistant
+  Advanced tab today, which is why the voicemail Tool's `assistant` mode is refused. Persisting it
+  is an Assistant-domain change, outside Campaigns; the refusal is the honest interim.
+* **Reusable Tools apply to a Squad's entry member only.** On handoff the runtime rebuilds the
+  arriving member's Tools from its inline snapshot. That is existing behaviour for HTTP Tools and
+  the voicemail Tool follows it; it is recorded here because a Squad campaign whose second member
+  should leave the voicemail would not.
 * **Legacy `/campaign` V1 routes are not implemented.** Current V2 is authoritative and was the
   whole scope; the compatibility gap is recorded here rather than half-built.

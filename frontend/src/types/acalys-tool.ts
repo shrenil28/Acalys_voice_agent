@@ -79,11 +79,14 @@ export type VoicemailConfig = {
   beepDetection: boolean;
 };
 
-export const VOICEMAIL_MODES: { value: VoicemailMode; label: string; hint: string }[] = [
+export const VOICEMAIL_MODES: { value: VoicemailMode; label: string; hint: string; unavailable?: string }[] = [
   {
     value: "assistant",
     label: "Use assistant voicemail message",
     hint: "Falls back to the assistant's `voicemailMessage` setting.",
+    // The runtime refuses this mode at call admission: Acalys does not store an Assistant
+    // voicemail message yet, so there is nothing for it to speak.
+    unavailable: "Not available yet. Assistants don't store a voicemail message, so calls using this tool are refused before they start.",
   },
   {
     value: "custom",

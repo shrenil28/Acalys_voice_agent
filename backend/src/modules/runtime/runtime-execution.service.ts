@@ -1,5 +1,5 @@
 import { Injectable } from "@nestjs/common";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { runtimeSessionAdmissionKey, lockTextKeys } from "../../common/db/advisory-lock.js";
 import { databaseAuthorityNow } from "../../common/db/authority-time.js";
 import { Database } from "../../common/db/database.js";
@@ -32,6 +32,9 @@ export type RuntimeExecutionClaim = {
 };
 
 /** PostgreSQL-owned fencing lease for one media worker execution. */
+/** Provenance for a machine answer the Assistant's voicemail Tool established. */
+export const VOICEMAIL_TOOL_DETECTION_SOURCE = "assistant-voicemail-tool";
+
 @Injectable()
 export class RuntimeExecutionService {
   constructor(
@@ -232,6 +235,24 @@ export class RuntimeExecutionService {
       }).where(eq(runtimeSessions.id, session.id)).returning();
       if (!terminal) throw new Error("Runtime execution terminal update did not return a row.");
       await this.recordCallDuration(tx, session, now);
+      if (outcome.reason === "voicemail") {
+        // The Assistant's voicemail Tool is a documented way of recognising a machine: the model
+        // identified a mailbox from what it heard and left the configured message. That is
+        // evidence, so it lands on the Call's answer classification in the SAME transaction
+        // that ends it -- and only when nothing observed the answer first. A carrier AMD verdict
+        // already recorded outranks a model's judgment and is never overwritten; the column is
+        // immutable once set, and this write never asks to change it.
+        await tx.update(calls).set({
+          answerKind: "machine",
+          answerDetectionSource: VOICEMAIL_TOOL_DETECTION_SOURCE,
+          answerDetectionConfidence: null,
+          answerDetectionAt: now,
+        }).where(and(
+          eq(calls.orgId, session.orgId),
+          eq(calls.id, session.callId),
+          isNull(calls.answerKind),
+        ));
+      }
       await tx.update(calls).set({
         artifactVariableValues: outcome.variableValues ?? null,
         artifactVariableProvenance: outcome.variableProvenance ?? null,

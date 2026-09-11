@@ -27,6 +27,9 @@ import {
 } from "../credentials/provider-account-resolver.service.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
 import { normalizeTransientSquadForAdmission } from "../runtime/runtime-squad-resolution.service.js";
+import { assertExecutablePipeline } from "../runtime/runtime-pipeline-support.js";
+import { RuntimeToolResolutionService } from "../runtime/runtime-tool-resolution.service.js";
+import { runtimeToolSetIssues } from "../runtime/runtime-tools.js";
 import type { AssistantRuntimeConfiguration } from "../assistants/assistant-runtime.types.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
 import { callExecutionIdempotencyKey } from "./call-dispatch-identity.js";
@@ -65,7 +68,37 @@ export class CallService {
     private readonly assistantRuntime: AssistantRuntimeResolver,
     private readonly squadUniverse: CallSquadUniverseService,
     private readonly providerAccounts: ProviderAccountResolverService,
+    private readonly toolResolution: RuntimeToolResolutionService,
   ) {}
+
+  /**
+   * Would a Call admitted for this Assistant right now be able to run?
+   *
+   * The same two judgments provisioning makes before it creates any provider resource -- an
+   * executable pipeline, and every bound Tool resolvable -- against the version Call admission
+   * would select at this moment. For a caller that is about to create MANY Calls and would
+   * rather refuse once than have each one refused in turn. Throws the same error provisioning
+   * throws, so a customer sees one failure contract for one condition.
+   */
+  async assertTargetExecutableTx(tx: any, orgId: string, assistantId: string): Promise<void> {
+    const runtime = await this.assistantRuntime.resolveTx(tx, orgId, assistantId, { source: "outbound" });
+    assertExecutablePipeline(runtime.snapshot);
+    const tools = await this.toolResolution.resolveAdmitted(
+      orgId,
+      runtime.reusableTools.map((tool) => ({ toolId: tool.toolId, toolVersionId: tool.versionId })),
+    );
+    const nameIssues = runtimeToolSetIssues(runtime.snapshot, tools.executable, tools.voicemail);
+    if (tools.unresolvable.length > 0 || nameIssues.length > 0) {
+      throw new ApiError(
+        409,
+        "RUNTIME_PIPELINE_UNSUPPORTED",
+        "The Call references Tools that this runtime deployment cannot execute.",
+        // Tool ids and refusal codes. Never a URL, header or credential: reasons are minted
+        // from a closed vocabulary precisely so they can be shown to the customer.
+        { unresolvable: tools.unresolvable, nameIssues },
+      );
+    }
+  }
 
   /**
    * The providers an admitted Assistant version actually drives.

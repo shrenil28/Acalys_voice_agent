@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
 import { newId } from "../../src/common/security/ids.js";
 import {
@@ -814,5 +814,123 @@ describe("tenancy", () => {
     const results = json(listed).results;
     expect(results.every((row: Json) => row.orgId === json(listed).results[0]?.orgId)).toBe(true);
     expect(results.some((row: Json) => row.name === "Alpha only")).toBe(false);
+  });
+});
+
+/*
+ * A campaign that starts now must be able to run. Otherwise every contact is admitted as a
+ * Call only to be refused at provisioning, one at a time, across the whole audience -- the
+ * "thousands of doomed calls" failure. The judgment is Call admission's own, asked once.
+ */
+describe("target executability", () => {
+  async function publishedVoicemailTool(cookie: string, name: string, voicemail: Json) {
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/tools", headers: { cookie }, payload: { name, apiType: "voicemail" },
+    });
+    expect(created.statusCode).toBe(201);
+    const tool = json(created);
+    const configured = await inject({
+      method: "PATCH", url: `/dashboard/v1/tools/${tool.id}`,
+      headers: { cookie, "if-match": created.headers.etag as string }, payload: { voicemail },
+    });
+    expect(configured.statusCode).toBe(200);
+    const published = await inject({
+      method: "POST", url: `/dashboard/v1/tools/${tool.id}/publish`,
+      headers: { cookie, "if-match": configured.headers.etag as string }, payload: {},
+    });
+    expect(published.statusCode).toBe(200);
+    return tool.id as string;
+  }
+
+  async function assistantBoundTo(cookie: string, name: string, toolIds: string[]) {
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/assistants", headers: { cookie }, payload: { name },
+    });
+    expect(created.statusCode).toBe(201);
+    const assistant = json(created);
+    const bindings = await inject({
+      method: "GET", url: `/dashboard/v1/assistants/${assistant.id}/tool-bindings`, headers: { cookie },
+    });
+    const replaced = await inject({
+      method: "PUT", url: `/dashboard/v1/assistants/${assistant.id}/tool-bindings`,
+      headers: { cookie, "if-match": bindings.headers.etag as string },
+      payload: { bindings: toolIds.map((toolId) => ({ toolId, versionMode: "latest", toolVersionId: null })) },
+    });
+    expect(replaced.statusCode).toBe(200);
+    const current = await inject({
+      method: "GET", url: `/dashboard/v1/assistants/${assistant.id}`, headers: { cookie },
+    });
+    const published = await inject({
+      method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+      headers: { cookie, "if-match": current.headers.etag as string }, payload: {},
+    });
+    expect(published.statusCode).toBe(200);
+    return assistant.id as string;
+  }
+
+  const campaignCount = async (orgId: string, name: string) => {
+    const [row] = await database.db.execute(sql`
+      SELECT count(*)::int AS n FROM campaigns WHERE org_id = ${orgId} AND name = ${name}`) as unknown as Array<{ n: number }>;
+    return row!.n;
+  };
+
+  it("refuses an immediate campaign whose Assistant binds a Tool this runtime cannot run", async () => {
+    const tool = await publishedVoicemailTool(alpha.cookie, "vm_from_assistant", {
+      mode: "assistant", script: "", beepDetection: false,
+    });
+    const assistantId = await assistantBoundTo(alpha.cookie, "Unrunnable campaign assistant", [tool]);
+
+    const response = await createCampaign(alpha, simplePayload(alpha, { name: "Doomed", assistantId, customers: customers(500) }));
+    expect(response.statusCode).toBe(409);
+    expect(json(response)).toMatchObject({
+      error: {
+        code: "RUNTIME_PIPELINE_UNSUPPORTED",
+        details: { unresolvable: [expect.objectContaining({ toolId: tool, reason: "voicemail_assistant_message_unavailable" })] },
+      },
+    });
+    // Nothing half-created: no campaign row, and so no contacts waiting to fail.
+    expect(await campaignCount(alpha.orgId, "Doomed")).toBe(0);
+  });
+
+  it("refuses a Squad campaign whose entry member cannot run", async () => {
+    const tool = await publishedVoicemailTool(alpha.cookie, "vm_beep_entry", {
+      mode: "custom", script: "Hi.", beepDetection: true,
+    });
+    const entry = await assistantBoundTo(alpha.cookie, "Unrunnable squad entry", [tool]);
+    const squadId = await createSquad(alpha.cookie, "Unrunnable squad", entry);
+
+    const response = await createCampaign(alpha, {
+      name: "Doomed squad", squadId, phoneNumberId: alpha.phoneNumberId, customers: customers(3),
+    });
+    expect(response.statusCode).toBe(409);
+    expect(json(response).error.code).toBe("RUNTIME_PIPELINE_UNSUPPORTED");
+    expect(await campaignCount(alpha.orgId, "Doomed squad")).toBe(0);
+  });
+
+  it("accepts an immediate campaign whose Assistant leaves a real voicemail", async () => {
+    const tool = await publishedVoicemailTool(alpha.cookie, "vm_runnable", {
+      mode: "custom", script: "Hi {{name}}, this is Alpha.", beepDetection: false,
+    });
+    const assistantId = await assistantBoundTo(alpha.cookie, "Voicemail campaign assistant", [tool]);
+
+    const response = await createCampaign(alpha, simplePayload(alpha, { name: "Runnable", assistantId }));
+    expect(response.statusCode).toBe(201);
+    expect(json(response).status).toBe("in-progress");
+  });
+
+  it("does not judge a scheduled campaign by the version that happens to be current today", async () => {
+    // Exactly as a scheduled Call is not judged: the contacts resolve their Assistant when they
+    // dispatch, and the operator may publish the version that will actually run before then.
+    const tool = await publishedVoicemailTool(alpha.cookie, "vm_fix_later", {
+      mode: "assistant", script: "", beepDetection: false,
+    });
+    const assistantId = await assistantBoundTo(alpha.cookie, "Fixed before launch", [tool]);
+    const earliestAt = new Date(Date.now() + 3 * 3_600_000).toISOString();
+
+    const response = await createCampaign(alpha, simplePayload(alpha, {
+      name: "Scheduled, fixable", assistantId, schedulePlan: { earliestAt },
+    }));
+    expect(response.statusCode).toBe(201);
+    expect(json(response).status).toBe("scheduled");
   });
 });

@@ -247,7 +247,7 @@ async function execute(ctx: JobContext): Promise<void> {
       .resolve(claim.admission.orgId, claim.admission.callId);
     if (
       resolvedTools.unresolvable.length > 0
-      || runtimeToolSetIssues(claim.admission.snapshot, resolvedTools.executable).length > 0
+      || runtimeToolSetIssues(claim.admission.snapshot, resolvedTools.executable, resolvedTools.voicemail).length > 0
     ) {
       throw new Error("The admitted runtime Tool set is no longer executable.");
     }
@@ -274,6 +274,7 @@ async function execute(ctx: JobContext): Promise<void> {
     const voiceProvider = claim.admission.snapshot.voice.provider as ExecutableVoiceProvider;
     const toolSet = buildRuntimeToolSet(claim.admission.snapshot, {
       tools: resolvedTools.executable,
+      voicemail: resolvedTools.voicemail,
       client: new PinnedHttpToolClient(parseStaticEgressConfiguration({
         proxyUrl: config.OUTBOUND_STATIC_EGRESS_PROXY_URL,
         advertisedPublicAddresses: config.OUTBOUND_STATIC_EGRESS_PUBLIC_ADDRESSES,

@@ -89,7 +89,7 @@ export type AdmittedAssistantRuntime = {
 };
 
 export type RuntimeSessionEnd = {
-  reason: "participant_left" | "stopped" | "failed" | "max_duration" | "silence_timeout" | "assistant_ended";
+  reason: "participant_left" | "stopped" | "failed" | "max_duration" | "silence_timeout" | "assistant_ended" | "voicemail";
   error?: Error;
   /**
    * What actually refused, when a provider did.
@@ -303,6 +303,8 @@ export class RuntimeSession {
   private turnOrdinal = 0;
   /** Response counter, giving each spoken utterance a stable logical identity. */
   private responseOrdinal = 0;
+  /** Set once a voicemail Tool has decided this call reached a machine. Barge-in is off. */
+  private leavingVoicemail = false;
   /**
    * Commit order for this execution attempt.
    *
@@ -857,6 +859,8 @@ export class RuntimeSession {
       await this.commitMessage({ role: "assistant", content: text, toolCalls: response.toolCalls });
 
       let endsCall = false;
+      /** The first voicemail outcome this turn. A mailbox gets one message, however many calls. */
+      let voicemail: { message: string | null } | undefined;
       for (const call of response.toolCalls) {
         // A handoff is not an ordinary tool: it changes who the caller is talking to, so it is
         // decided and applied by the session rather than executed by the tool set.
@@ -902,13 +906,34 @@ export class RuntimeSession {
           },
         );
         if (controller.signal.aborted || this.state !== "running") return;
+        // A model that calls the voicemail Tool twice in one turn gets ONE message left. The
+        // second result says so, rather than claiming a message that was never spoken.
+        const duplicateVoicemail = outcome.voicemail !== undefined && voicemail !== undefined;
+        if (outcome.voicemail !== undefined && voicemail === undefined) voicemail = outcome.voicemail;
         await this.commitMessage({
           role: "tool",
           toolCallId: call.callId,
-          content: outcome.output,
+          content: duplicateVoicemail ? "A voicemail was already handled in this turn; nothing further was left." : outcome.output,
           ...(outcome.isError ? { isError: true } : {}),
         });
         endsCall = endsCall || outcome.endsCall === true;
+      }
+
+      if (voicemail !== undefined) {
+        // The model's own words are NOT spoken onto a mailbox: what the customer configured is
+        // the message, and free text alongside the call would be left on a recording nobody can
+        // retract. The configured message IS recorded, because it is what the call actually said.
+        this.leavingVoicemail = true;
+        // A greeting that barged in BEFORE the flag was set has already aborted this turn's
+        // controller; speaking on it would silently skip the message. A fresh one is used then.
+        if (voicemail.message !== null) {
+          await this.respond(voicemail.message, true, controller.signal.aborted ? undefined : controller);
+        }
+        // Deliberately NOT gated on the turn's abort signal: the tool already established a
+        // machine answered, so whatever interrupted, the only correct next step is to hang up.
+        if (this.state !== "running") return;
+        await this.finish("voicemail");
+        return;
       }
 
       // Whatever the model said alongside the calls is spoken now -- a farewell before an
@@ -1744,6 +1769,10 @@ export class RuntimeSession {
   }
 
   private async interrupt(): Promise<void> {
+    // A mailbox is recording. Its greeting or beep transcribing mid-message is not somebody
+    // taking their turn, and yielding to it would clip the one message this call exists to
+    // leave -- or abandon it half-spoken on a line nobody will ever end.
+    if (this.leavingVoicemail) return;
     const active = this.response;
     if (!active) return;
     active.abort();

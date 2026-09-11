@@ -242,6 +242,8 @@ export class CampaignService {
     const targetKind: "assistant" | "squad" = effective.squadId ? "squad" : "assistant";
     let assistantId: string | null = null;
     let squadId: string | null = null;
+    /** The Assistant a contact's Call would run first: the target, or a Squad's entry member. */
+    let entryAssistantId: string;
 
     if (targetKind === "assistant") {
       if (!effective.assistantId) {
@@ -252,9 +254,11 @@ export class CampaignService {
       this.assertAssistantAllowlist(principal, effective.assistantId, "assistant");
       await this.assertAssistantUsableTx(tx, orgId, effective.assistantId);
       assistantId = effective.assistantId;
+      entryAssistantId = effective.assistantId;
     } else {
       const squad = await this.assertSquadUsableTx(tx, orgId, effective.squadId!, principal);
       squadId = squad.id;
+      entryAssistantId = squad.entryAssistantId;
     }
 
     /* --- audience and phone numbers -------------------------------- */
@@ -304,6 +308,7 @@ export class CampaignService {
       targetKind,
       assistantId,
       squadId,
+      entryAssistantId,
       // An inherited audience keeps the source's mode. The contacts already carry their own
       // resolved numbers, so a duplicated dial-plan campaign stays a dial-plan campaign rather
       // than collapsing into simple mode with somebody else's number on the row.
@@ -412,6 +417,17 @@ export class CampaignService {
   ): Promise<PublicCampaignSummary> {
     if (!resolved.schedule.immediate && resolved.schedule.earliestAt! <= now) {
       throw Errors.validation({ schedulePlan: "schedulePlan.earliestAt must be in the future." });
+    }
+    // A campaign that starts NOW is refused here if its target cannot run -- an unexecutable
+    // Tool, a provider this deployment has no adapter for. Otherwise every contact would be
+    // admitted as a Call only to be refused at provisioning, one by one, across the whole
+    // audience. It is Call admission's own judgment, asked early, so the answer cannot differ.
+    //
+    // A SCHEDULED campaign is not judged here, exactly as a scheduled Call is not: contacts
+    // resolve the Assistant when they dispatch, and the operator may publish the version that
+    // will run between now and then. Refusing on tonight's draft would be refusing the wrong thing.
+    if (resolved.schedule.immediate) {
+      await this.callService.assertTargetExecutableTx(tx, orgId, resolved.entryAssistantId);
     }
 
     const campaignId = newId("campaign");
