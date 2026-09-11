@@ -67,8 +67,19 @@ export const RESULT_FORMATS: ResultFormat[] = [
 
 const ENDED_REASON_CONDITIONS = ["No condition", "Is one of", "Is not one of"];
 
-const MODEL_PROVIDERS = [
-  "Use default (GPT-4.1)",
+/**
+ * The extraction model a customer may choose.
+ *
+ * "Use default" is the Acalys managed extraction model, which is deployment configuration
+ * rather than a model name frozen into the UI: naming a specific model here would be a claim
+ * this page cannot keep, and the run record reports the model that actually executed.
+ *
+ * Providers this deployment cannot execute are still offered, and the server refuses them with
+ * a reason the drawer shows. That is deliberate — the alternative, silently substituting a
+ * provider the customer did not pick, is the one outcome that must never happen.
+ */
+export const MODEL_PROVIDERS = [
+  "Use default (Acalys managed)",
   "OpenAI",
   "Anthropic",
   "Anthropic Bedrock",
@@ -606,6 +617,16 @@ function ExtractionMethodCard({
   );
 }
 
+/**
+ * What a save attempt reported back.
+ *
+ * The drawer stays open on failure and shows the reason, because the alternative -- closing and
+ * discarding what the customer typed -- loses their work over a fixable validation error.
+ */
+export type StructuredOutputSaveResult =
+  | { ok: true }
+  | { ok: false; message: string; code?: string; needsSchemaOverride?: boolean };
+
 export function CreateStructuredOutputDrawer({
   assistants,
   currentAssistantId,
@@ -620,8 +641,17 @@ export function CreateStructuredOutputDrawer({
   /** Existing output to edit; omit to start from a blank draft. */
   initial?: StructuredOutputDraft;
   title?: string;
-  /** Called with the finished draft. Without it, Save just closes the drawer. */
-  onSave?: (draft: StructuredOutputDraft) => void;
+  /**
+   * Persist the finished draft. Without it, Save just closes the drawer.
+   *
+   * `schemaOverride` is passed through on a retry: changing the result format of an output that
+   * already has results changes the shape of every one of them, so the server refuses it until
+   * the customer confirms.
+   */
+  onSave?: (
+    draft: StructuredOutputDraft,
+    options: { schemaOverride?: boolean },
+  ) => void | Promise<StructuredOutputSaveResult | { ok: true; output?: unknown } | void>;
   onClose: () => void;
 }) {
   const [method, setMethod] = useState<"ai" | "regex">(initial?.method ?? "ai");
@@ -650,7 +680,56 @@ export function CreateStructuredOutputDrawer({
   const [complianceOpen, setComplianceOpen] = useState(false);
   const [hipaaStorage, setHipaaStorage] = useState(initial?.hipaaStorage ?? false);
 
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  /** Set when the server refused a result-format change until the customer confirms it. */
+  const [confirmFormatChange, setConfirmFormatChange] = useState(false);
+
   const selectedFormat = RESULT_FORMATS.find((f) => f.id === format) ?? RESULT_FORMATS[0];
+
+  const currentDraft = (): StructuredOutputDraft => ({
+    name: name.trim(),
+    description,
+    method,
+    format,
+    formatDescription,
+    regexPattern,
+    assistantIds: attachedAssistants,
+    minMessages,
+    minDuration,
+    endedCondition,
+    endedReasons,
+    modelProvider,
+    temperature,
+    maxTokens,
+    hipaaStorage,
+  });
+
+  /**
+   * Save, and only close when the platform actually accepted it.
+   *
+   * A drawer that closes on a failed write tells the customer their extraction is configured
+   * when it is not -- and the next call proves otherwise, silently, hours later.
+   */
+  const save = async (close: () => void, options: { schemaOverride?: boolean } = {}) => {
+    if (!onSave) {
+      close();
+      return;
+    }
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const result = await onSave(currentDraft(), options);
+      if (!result || result.ok) {
+        close();
+        return;
+      }
+      setSaveError(result.message);
+      setConfirmFormatChange(Boolean(result.needsSchemaOverride));
+    } finally {
+      setSaving(false);
+    }
+  };
 
   return (
     <PanelShell
@@ -661,6 +740,11 @@ export function CreateStructuredOutputDrawer({
       overlay
       footer={(close) => (
         <>
+          {saveError ? (
+            <p role="alert" className="mr-auto max-w-[420px] whitespace-pre-line text-xs leading-[18px] text-rose-300">
+              {saveError}
+            </p>
+          ) : null}
           <button
             type="button"
             onClick={close}
@@ -668,32 +752,23 @@ export function CreateStructuredOutputDrawer({
           >
             Cancel
           </button>
+          {confirmFormatChange ? (
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void save(close, { schemaOverride: true })}
+              className="cursor-pointer rounded-md bg-amber-600 px-5 py-2 text-sm font-medium text-white transition-colors hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Change result format anyway
+            </button>
+          ) : null}
           <button
             type="button"
-            disabled={!name.trim()}
-            onClick={() => {
-              onSave?.({
-                name: name.trim(),
-                description,
-                method,
-                format,
-                formatDescription,
-                regexPattern,
-                assistantIds: attachedAssistants,
-                minMessages,
-                minDuration,
-                endedCondition,
-                endedReasons,
-                modelProvider,
-                temperature,
-                maxTokens,
-                hipaaStorage,
-              });
-              close();
-            }}
+            disabled={!name.trim() || saving}
+            onClick={() => void save(close)}
             className="cursor-pointer rounded-md bg-teal-600 px-5 py-2 text-sm font-medium text-white transition-colors hover:bg-teal-500 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            Save
+            {saving ? "Saving…" : "Save"}
           </button>
         </>
       )}
@@ -746,6 +821,7 @@ export function CreateStructuredOutputDrawer({
             <FieldLabel>Name</FieldLabel>
             <input
               value={name}
+              maxLength={40}
               onChange={(e) => setName(e.target.value)}
               placeholder="e.g. booking_made"
               aria-label="Name"
@@ -906,7 +982,7 @@ export function CreateStructuredOutputDrawer({
           {method === "ai" ? (
           <Collapsible
             title="Model configuration"
-            description="Optional. Override the default GPT-4.1 extractor and tune generation."
+            description="Optional. Override the default Acalys extractor and tune generation."
             open={modelOpen}
             onToggle={() => setModelOpen((v) => !v)}
           >
@@ -914,7 +990,9 @@ export function CreateStructuredOutputDrawer({
               <div>
                 <FieldLabel>Model provider</FieldLabel>
                 <HelpText>
-                  Optional. Select a specific provider to override the default GPT-4.1 extractor.
+                  Optional. Select a specific provider to override the default Acalys extractor.
+                  Acalys picks that provider&apos;s default extraction model, and every call records the
+                  model that actually ran.
                 </HelpText>
                 <Dropdown
                   ariaLabel="Model provider"

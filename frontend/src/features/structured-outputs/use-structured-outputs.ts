@@ -1,89 +1,129 @@
 "use client";
 
 /**
- * Structured outputs store.
+ * Structured outputs, read from and written to the platform.
  *
- * They're created from two places — the assistant editor's Analysis tab and the
- * account-wide Structured Outputs page — and they survive reloads, so they live
- * in a localStorage-backed external store rather than component state, the same
- * shape as the tools and squads stores.
+ * This replaced a localStorage-backed external store. The store was the right shape for a
+ * prototype and the wrong shape for the product: an extraction definition is executed by a
+ * background worker after a call ends, so a definition that exists only in one browser is a
+ * definition that never runs. PostgreSQL is now the system of record, and this hook is a thin
+ * cache over it.
+ *
+ * The surface is deliberately unchanged -- `outputs`, `hydrated`, `createOutput`,
+ * `updateOutput`, `deleteOutput` -- so the page and the drawer did not have to be rewritten
+ * around a new data shape. What changed is that the mutations are async, can fail, and report
+ * why.
  */
 
-import { useCallback, useSyncExternalStore } from "react";
-import type { StructuredOutput, StructuredOutputDraft } from "@/types/acalys-structured-output";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createStructuredOutput,
+  deleteStructuredOutput,
+  listStructuredOutputs,
+  updateStructuredOutput,
+  draftToWrite,
+  type StructuredOutput,
+} from "@/lib/api/structured-outputs";
+import { AcalysApiError } from "@/lib/api/client";
+import type { StructuredOutputDraft } from "@/types/acalys-structured-output";
 
-const STORAGE_KEY = "acalys.structured-outputs.v1";
+export type StructuredOutputMutationResult =
+  | { ok: true; output: StructuredOutput }
+  | { ok: false; message: string; code?: string; needsSchemaOverride?: boolean };
 
-const EMPTY: StructuredOutput[] = [];
-let cache: StructuredOutput[] | null = null;
-const listeners = new Set<() => void>();
-
-function read(): StructuredOutput[] {
-  if (cache) return cache;
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    cache = raw ? (JSON.parse(raw) as StructuredOutput[]) : EMPTY;
-  } catch {
-    // A corrupt entry just means starting from an empty list.
-    cache = EMPTY;
+/** The server's message when it has one, because it names the field that is actually wrong. */
+function describe(error: unknown): { message: string; code?: string; needsSchemaOverride: boolean } {
+  if (error instanceof AcalysApiError) {
+    const details = error.details as Record<string, unknown> | undefined;
+    const fieldMessages = details && typeof details === "object" && !Array.isArray(details)
+      ? Object.entries(details)
+        .filter(([, value]) => typeof value === "string")
+        .map(([field, value]) => `${field}: ${value as string}`)
+      : [];
+    return {
+      message: fieldMessages.length > 0 ? fieldMessages.join("\n") : error.message,
+      code: error.code,
+      needsSchemaOverride: error.code === "STRUCTURED_OUTPUT_SCHEMA_TYPE_CHANGE_REFUSED",
+    };
   }
-  return cache;
+  return {
+    message: error instanceof Error ? error.message : "Something went wrong. Please try again.",
+    needsSchemaOverride: false,
+  };
 }
-
-function write(next: StructuredOutput[]) {
-  cache = next;
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // Storage can be full or blocked; the in-memory list still works.
-  }
-  for (const listener of listeners) listener();
-}
-
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
-
-/** The server has no storage, so it renders the empty list. */
-function serverSnapshot(): StructuredOutput[] {
-  return EMPTY;
-}
-
-const noopSubscribe = () => () => {};
 
 export function useStructuredOutputs() {
-  const outputs = useSyncExternalStore(subscribe, read, serverSnapshot);
-  /** False until the client has read storage, so the empty state can't flash. */
-  const hydrated = useSyncExternalStore(
-    noopSubscribe,
-    () => true,
-    () => false,
-  );
+  const [outputs, setOutputs] = useState<StructuredOutput[]>([]);
+  const [hydrated, setHydrated] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  // Survives unmount during an in-flight request, so a late response cannot set state on a
+  // component that has gone away.
+  const mounted = useRef(true);
 
-  const createOutput = useCallback((draft: StructuredOutputDraft) => {
-    const now = new Date().toISOString();
-    const output: StructuredOutput = {
-      ...draft,
-      id: crypto.randomUUID(),
-      createdAt: now,
-      updatedAt: now,
+  const refresh = useCallback(async () => {
+    try {
+      const page = await listStructuredOutputs();
+      if (!mounted.current) return;
+      setOutputs(page.results);
+      setLoadError(null);
+    } catch (error) {
+      if (!mounted.current) return;
+      // An aborted request is a navigation, not a failure worth showing.
+      if ((error as Error)?.name === "AbortError") return;
+      setLoadError(describe(error).message);
+    } finally {
+      if (mounted.current) setHydrated(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    mounted.current = true;
+    void refresh();
+    return () => {
+      mounted.current = false;
     };
-    write([output, ...read()]);
-    return output;
+  }, [refresh]);
+
+  const createOutput = useCallback(async (draft: StructuredOutputDraft): Promise<StructuredOutputMutationResult> => {
+    try {
+      const created = await createStructuredOutput(draftToWrite(draft));
+      setOutputs((current) => [created, ...current.filter((output) => output.id !== created.id)]);
+      return { ok: true, output: created };
+    } catch (error) {
+      return { ok: false, ...describe(error) };
+    }
   }, []);
 
-  const updateOutput = useCallback((id: string, draft: StructuredOutputDraft) => {
-    write(
-      read().map((output) =>
-        output.id === id ? { ...output, ...draft, updatedAt: new Date().toISOString() } : output,
-      ),
-    );
+  const updateOutput = useCallback(async (
+    id: string,
+    draft: StructuredOutputDraft,
+    options: { schemaOverride?: boolean } = {},
+  ): Promise<StructuredOutputMutationResult> => {
+    try {
+      const updated = await updateStructuredOutput(id, draftToWrite(draft), options);
+      setOutputs((current) => current.map((output) => (output.id === id ? updated : output)));
+      return { ok: true, output: updated };
+    } catch (error) {
+      return { ok: false, ...describe(error) };
+    }
   }, []);
 
-  const deleteOutput = useCallback((id: string) => {
-    write(read().filter((output) => output.id !== id));
-  }, []);
+  const deleteOutput = useCallback(async (id: string): Promise<StructuredOutputMutationResult | null> => {
+    // Removed optimistically: the row disappearing immediately is what the operator expects,
+    // and a failure puts it back rather than leaving the list lying about what exists.
+    const previous = outputs;
+    setOutputs((current) => current.filter((output) => output.id !== id));
+    try {
+      await deleteStructuredOutput(id);
+      return null;
+    } catch (error) {
+      setOutputs(previous);
+      return { ok: false, ...describe(error) };
+    }
+  }, [outputs]);
 
-  return { outputs, hydrated, createOutput, updateOutput, deleteOutput };
+  return useMemo(
+    () => ({ outputs, hydrated, loadError, refresh, createOutput, updateOutput, deleteOutput }),
+    [outputs, hydrated, loadError, refresh, createOutput, updateOutput, deleteOutput],
+  );
 }

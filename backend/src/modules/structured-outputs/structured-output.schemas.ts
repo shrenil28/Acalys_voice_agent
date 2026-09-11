@@ -96,7 +96,20 @@ export const ExtractionMessageSchema = z.object({
 
 export const ExtractionModelSchema = z.object({
   provider: z.enum(EXTRACTION_MODEL_PROVIDERS),
-  model: z.string().trim().min(1).max(100),
+  /**
+   * OPTIONAL, which is a deliberate superset of the reference platform's required field.
+   *
+   * A client that names a model gets exactly that model. A client that names only a provider
+   * -- which is what the Acalys dashboard's own provider selector expresses -- gets that
+   * provider's configured default extraction model, resolved at execution time and RECORDED on
+   * the run, so the API never reports a model that did not run. The alternative was to have
+   * the dashboard invent a model identifier on the customer's behalf, which would be a lie
+   * with a version number in it.
+   *
+   * Every client written against the reference SDK always sends this, so accepting its absence
+   * breaks nothing. Recorded as divergence A6 in the ledger.
+   */
+  model: z.string().trim().min(1).max(100).optional(),
   temperature: z.number().min(0).max(2).optional(),
   maxTokens: z.number().int().min(50).max(10_000).optional(),
   messages: z.array(ExtractionMessageSchema).max(STRUCTURED_OUTPUT_LIMITS.maxModelMessages).optional(),

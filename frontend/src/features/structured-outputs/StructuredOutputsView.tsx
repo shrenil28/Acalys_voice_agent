@@ -3,13 +3,17 @@
 /**
  * The account-wide Structured Outputs page.
  *
- * The create/edit form is the assistant editor's drawer, reused as-is — same
- * extraction methods, same Schema / Advanced settings / Test tabs — so the two
- * entry points can't drift apart. This page adds the list around it: the empty
- * state, the table of saved outputs, and edit/delete.
+ * The create/edit form is the assistant editor's drawer, reused as-is — same extraction
+ * methods, same Schema / Advanced settings / Test tabs — so the two entry points can't drift
+ * apart. This page adds the list around it: the empty state, the table of saved outputs, and
+ * edit/delete.
+ *
+ * The rows now come from the platform rather than from browser storage, so a definition
+ * created here is one a background worker will actually run after a call ends. The columns,
+ * the drawer and the empty state are unchanged; only where the data lives is different.
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Flag, Plus, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -19,10 +23,11 @@ import {
   RESULT_FORMATS,
 } from "../assistants/tabs/AssistantAnalysisTab";
 import { LogsDataTable, type LogColumn } from "../logs/LogsDataTable";
-import { METRICS_ASSISTANTS } from "../metrics/metrics-data";
 import { formatLogTime } from "../logs/log-cells";
 import { useStructuredOutputs } from "@/features/structured-outputs/use-structured-outputs";
-import type { StructuredOutput } from "@/types/acalys-structured-output";
+import { listAssistants } from "@/lib/api/assistants";
+import { structuredOutputToDraft, type StructuredOutput } from "@/lib/api/structured-outputs";
+import { MODEL_PROVIDERS } from "../assistants/tabs/AssistantAnalysisTab";
 
 function ResultFormatCell({ format }: { format: string }) {
   const entry = RESULT_FORMATS.find((f) => f.id === format) ?? RESULT_FORMATS[0];
@@ -34,7 +39,7 @@ function ResultFormatCell({ format }: { format: string }) {
   );
 }
 
-function MethodCell({ method }: { method: StructuredOutput["method"] }) {
+function MethodCell({ method }: { method: StructuredOutput["type"] }) {
   return (
     <span
       className={cn(
@@ -47,17 +52,35 @@ function MethodCell({ method }: { method: StructuredOutput["method"] }) {
   );
 }
 
-/** Assistant names for the ids an output is attached to. */
-function attachedNames(ids: string[]): string {
-  if (ids.length === 0) return "Not attached";
-  const names = ids.map((id) => METRICS_ASSISTANTS.find((a) => a.id === id)?.name ?? "Unknown");
-  return names.join(", ");
-}
-
 export function StructuredOutputsView() {
-  const { outputs, hydrated, createOutput, updateOutput, deleteOutput } = useStructuredOutputs();
+  const { outputs, hydrated, loadError, createOutput, updateOutput, deleteOutput } = useStructuredOutputs();
   /** `"new"` opens a blank drawer; an id opens that output for editing. */
   const [drawer, setDrawer] = useState<"new" | string | null>(null);
+  const [assistants, setAssistants] = useState<{ id: string; name: string }[]>([]);
+  const [rowError, setRowError] = useState<string | null>(null);
+
+  /**
+   * The real assistants this organization has, for the drawer's attachment picker.
+   *
+   * Attaching an output to an assistant is what makes it run, so the picker has to offer
+   * assistants that actually exist — an id from a fixture would be refused by the server.
+   */
+  useEffect(() => {
+    const controller = new AbortController();
+    listAssistants(controller.signal)
+      .then((rows) => setAssistants(rows.map((row) => ({ id: row.id, name: row.name }))))
+      .catch(() => {
+        // A failed assistant list leaves the picker empty rather than breaking the page: the
+        // rest of the drawer still works, and attachment can be added later.
+      });
+    return () => controller.abort();
+  }, []);
+
+  /** Assistant names for the ids an output is attached to. */
+  const attachedNames = (ids: string[]): string => {
+    if (ids.length === 0) return "Not attached";
+    return ids.map((id) => assistants.find((a) => a.id === id)?.name ?? "Unknown").join(", ");
+  };
 
   const editing = typeof drawer === "string" && drawer !== "new"
     ? (outputs.find((output) => output.id === drawer) ?? null)
@@ -87,14 +110,31 @@ export function StructuredOutputsView() {
         </span>
       ),
     },
-    { key: "Method", width: 130, render: (row) => <MethodCell method={row.method} /> },
-    { key: "Result Format", width: 190, render: (row) => <ResultFormatCell format={row.format} /> },
+    { key: "Method", width: 130, render: (row) => <MethodCell method={row.type} /> },
+    {
+      key: "Result Format",
+      width: 190,
+      render: (row) => <ResultFormatCell format={typeof row.schema.type === "string" ? row.schema.type : "string"} />,
+    },
     {
       key: "Assistants",
       width: 200,
       render: (row) => (
-        <span className="block truncate text-sm text-white/70" title={attachedNames(row.assistantIds)}>
-          {attachedNames(row.assistantIds)}
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="block truncate text-sm text-white/70" title={attachedNames(row.assistantIds)}>
+            {attachedNames(row.assistantIds)}
+          </span>
+          {/* An attachment made here lands in this user's own assistant draft, and only takes
+              effect for calls once that assistant is published. Saying so beats showing an
+              attachment that no call would honour yet. */}
+          {row.hasUnpublishedAssistantChanges ? (
+            <span
+              title="This attachment is in your unpublished assistant draft. Publish the assistant to apply it to calls."
+              className="shrink-0 rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-300"
+            >
+              Unpublished
+            </span>
+          ) : null}
         </span>
       ),
     },
@@ -115,7 +155,11 @@ export function StructuredOutputsView() {
         <button
           type="button"
           aria-label={`Delete ${row.name}`}
-          onClick={() => deleteOutput(row.id)}
+          onClick={async () => {
+            setRowError(null);
+            const failure = await deleteOutput(row.id);
+            if (failure && !failure.ok) setRowError(failure.message);
+          }}
           className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-white/40 transition-colors hover:bg-rose-500/10 hover:text-rose-300"
         >
           <Trash2 className="h-3.5 w-3.5" />
@@ -155,7 +199,13 @@ export function StructuredOutputsView() {
         </div>
       </div>
 
-      {/* Nothing renders until storage is read, so the empty state can't flash. */}
+      {loadError || rowError ? (
+        <p role="alert" className="shrink-0 border-b border-rose-500/20 bg-rose-500/10 px-4 py-2 text-sm text-rose-200">
+          {loadError ?? rowError}
+        </p>
+      ) : null}
+
+      {/* Nothing renders until the first load settles, so the empty state can't flash. */}
       {!hydrated ? (
         <div className="flex-1" />
       ) : outputs.length === 0 ? (
@@ -190,10 +240,12 @@ export function StructuredOutputsView() {
 
       {drawer ? (
         <CreateStructuredOutputDrawer
-          assistants={METRICS_ASSISTANTS}
-          initial={editing ?? undefined}
+          assistants={assistants}
+          initial={editing ? structuredOutputToDraft(editing, MODEL_PROVIDERS) : undefined}
           title={editing ? "Edit Structured Output" : "Create Structured Output"}
-          onSave={(draft) => (editing ? updateOutput(editing.id, draft) : createOutput(draft))}
+          onSave={(draft, options) => (editing
+            ? updateOutput(editing.id, draft, options)
+            : createOutput(draft))}
           onClose={() => setDrawer(null)}
         />
       ) : null}
