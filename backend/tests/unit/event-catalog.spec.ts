@@ -9,6 +9,7 @@ import {
   platformEvent,
   webhookDeliverableEvents,
 } from "../../src/common/events/event-catalog.js";
+import { CAMPAIGN_SERVER_MESSAGES } from "../../src/modules/campaigns/campaign.schemas.js";
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, "../../src");
 
@@ -42,11 +43,29 @@ describe("platform event catalog", () => {
       }
     }
 
+    /**
+     * Campaign serverMessages are a separate outbound contract, exactly as runtime messages
+     * are. They are delivered to a PER-CAMPAIGN destination through `campaign_server_messages`
+     * and are never written to `outbox_events`, so requiring them in the PLATFORM catalog
+     * would assert the opposite of the separation this guard exists to protect.
+     *
+     * Excluded by membership of the campaign contract's own enum rather than by filename, so
+     * the guard stays correct when another file legitimately mentions one. `campaign.predial`
+     * is named separately because it is deliberately NOT in that enum: it is a synchronous
+     * decision RPC, not a notification, and listing it would let a customer subscribe to a
+     * blocking gate.
+     *
+     * Note that the campaign LIFECYCLE facts (campaign.started, campaign.ended, ...) are
+     * registered platform events under the same names, so they would pass this guard anyway.
+     */
+    const campaignWireTypes = new Set<string>([...CAMPAIGN_SERVER_MESSAGES, "campaign.predial"]);
+
     const unregistered = [...emitted]
       // The `runtime.` namespace belongs to the runtime message catalog. Excluding it by
       // namespace rather than only by filename keeps this guard correct once other files
       // legitimately reference runtime message types.
       .filter((type) => !type.startsWith("runtime."))
+      .filter((type) => !campaignWireTypes.has(type))
       .filter((type) => !isPlatformEventType(type));
     expect(unregistered, "emitted event types missing from the catalog").toEqual([]);
   });

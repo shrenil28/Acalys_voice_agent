@@ -32,7 +32,8 @@ export type EventDomain =
   | "calls"
   | "squads"
   | "phone_numbers"
-  | "files";
+  | "files"
+  | "campaigns";
 
 export type EventVisibility = "customer" | "internal";
 
@@ -622,6 +623,130 @@ export const PLATFORM_EVENTS = [
     aggregateType: "call",
     label: "Dispatch cancelled",
     description: "Internal dispatcher cancellation mechanics.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+
+  // --- Campaigns ---------------------------------------------------------------------
+  /**
+   * Every campaign lifecycle fact is registered, and NONE of them is webhookDeliverable.
+   *
+   * That is not an oversight and it is not a downgrade. Campaigns carry their own customer
+   * delivery contract: a per-campaign `serverMessages` selection, sent to a per-campaign
+   * destination, both FROZEN onto the campaign at launch. This catalog's delivery path
+   * resolves its destination and its audience from CURRENT organization configuration, which
+   * is the opposite policy -- a campaign's destination must keep meaning what it meant when
+   * the operator agreed to it, however the org's defaults move afterwards.
+   *
+   * Delivering the same fact down both paths would leave a subscriber double-counting it and
+   * guessing which one is authoritative. That is exactly the reasoning recorded above for
+   * knowledge-base changes, applied to a case where the two paths would also disagree about
+   * where to send.
+   *
+   * So these exist here for what this catalog is actually for -- completeness, compile-time
+   * safety, observability, audit, recovery and internal consumers -- and customer delivery
+   * happens in `campaign_server_messages`.
+   *
+   * Routing is `organization`: a campaign is an organization-level resource that may target a
+   * Squad, so it has no single authoritative Assistant identity to route by.
+   */
+  {
+    type: "campaign.created",
+    domain: "campaigns",
+    aggregateType: "campaign",
+    label: "Campaign created",
+    description: "A Campaign and its complete audience were created in one transaction.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
+    type: "campaign.started",
+    domain: "campaigns",
+    aggregateType: "campaign",
+    label: "Campaign started",
+    description: "A Campaign became in-progress and its contacts became eligible to dial.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
+    type: "campaign.ended",
+    domain: "campaigns",
+    aggregateType: "campaign",
+    label: "Campaign ended",
+    description: "Every contact reached a terminal status and no Campaign-owned Call is still outstanding.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
+    type: "campaign.cancelled",
+    domain: "campaigns",
+    aggregateType: "campaign",
+    label: "Campaign cancelled",
+    description: "A Campaign was cancelled. Contacts that had not crossed the Call-creation boundary will never produce one; Calls already placed continue.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
+    type: "campaign.archived",
+    domain: "campaigns",
+    aggregateType: "campaign",
+    label: "Campaign archived",
+    description: "A Campaign was soft-archived. History, contacts, Call links and metrics source data are preserved.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
+    type: "campaign.contact.dispatched",
+    domain: "campaigns",
+    aggregateType: "campaign_contact",
+    label: "Campaign contact dispatched",
+    description: "A Campaign Contact produced exactly one ordinary Call. Emitted in the same commit as the Call insert and the contact's call_id.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
+    type: "campaign.contact.completed",
+    domain: "campaigns",
+    aggregateType: "campaign_contact",
+    label: "Campaign contact completed",
+    description: "A Campaign Contact's Call reached a terminal state having actually been placed.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
+    type: "campaign.contact.failed",
+    domain: "campaigns",
+    aggregateType: "campaign_contact",
+    label: "Campaign contact failed",
+    description: "A Campaign Contact could not be dialed, or its Call never reached the network.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
+    type: "campaign.contact.skipped",
+    domain: "campaigns",
+    aggregateType: "campaign_contact",
+    label: "Campaign contact skipped",
+    description: "A pre-dial decision declined this contact. No Call was created.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
+    type: "campaign.contact.predial_failed",
+    domain: "campaigns",
+    aggregateType: "campaign_contact",
+    label: "Campaign contact pre-dial failed",
+    description: "A pre-dial decision was unavailable or ambiguous, so the contact was failed closed. No Call was created.",
     routingScope: "organization",
     visibility: "internal",
     webhookDeliverable: false,

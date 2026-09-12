@@ -61,12 +61,24 @@ export function VoicemailSections({
             <p className="mt-1 text-xs text-white/40">
               Enables Twilio/Jambonz hardware-level beep detection.
             </p>
+            {tool.voicemail.beepDetection ? (
+              <p role="alert" className="mt-2 text-xs text-amber-400">
+                Beep detection needs a carrier signal this deployment doesn&apos;t receive, so calls
+                using this tool are refused before they start. Turn it off to use this tool.
+              </p>
+            ) : null}
           </div>
-          <Toggle
-            on={tool.voicemail.beepDetection}
-            onChange={(v) => set({ beepDetection: v })}
-            label="Enable beep detection"
-          />
+          {/* Only offered as a way OFF: a switch that can be turned on but never honoured
+              would be a control that looks like it works and does nothing. */}
+          {tool.voicemail.beepDetection ? (
+            <Toggle
+              on
+              onChange={() => set({ beepDetection: false })}
+              label="Enable beep detection"
+            />
+          ) : (
+            <span className="shrink-0 text-xs text-white/40">Not available yet</span>
+          )}
         </div>
       </ToolCard>
     </>

@@ -128,6 +128,34 @@ export function renderTemplate(template: string, variables: Record<string, unkno
   }
 }
 
+/**
+ * Renders Liquid for text a caller will HEAR, where degrading is worse than refusing.
+ *
+ * `renderTemplate` keeps raw text on an authoring error and leaves `{{missing}}` in place,
+ * which is the right trade for a prompt the model reads. It is the wrong one for a message left
+ * on somebody's voicemail: that recording cannot be taken back, and "Hi, this is {{company}}"
+ * is worse than no message. So this reports what went wrong and lets the caller decide.
+ */
+export function renderTemplateStrict(
+  template: string,
+  variables: Record<string, unknown>,
+): { ok: true; text: string } | { ok: false; reason: "invalid_template" | "unresolved_variables" } {
+  if (template.length > MAX_TEMPLATE_LENGTH) return { ok: false, reason: "invalid_template" };
+  const prepared = preserveMissingOutputs(template, variables);
+  if (prepared.restore.size > 0) return { ok: false, reason: "unresolved_variables" };
+  try {
+    const rendered = String(engine.parseAndRenderSync(prepared.template, variables, {
+      ownPropertyOnly: true,
+      templateLimit: 10_000,
+      renderLimit: 50,
+      memoryLimit: 2_000_000,
+    }));
+    return { ok: true, text: rendered.slice(0, MAX_RENDERED_LENGTH) };
+  } catch {
+    return { ok: false, reason: "invalid_template" };
+  }
+}
+
 export function validateTemplate(template: string): { valid: true } | { valid: false; message: string } {
   if (template.length > MAX_TEMPLATE_LENGTH) return { valid: false, message: "Template exceeds 64000 characters." };
   try {

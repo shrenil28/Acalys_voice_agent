@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import type { RuntimeServerConfigStored } from "../../modules/assistants/runtime-server.schemas.js";
 import { DEFAULT_PHONE_NUMBER_SERVER, type PhoneNumberServerStored } from "../../modules/phone-numbers/phone-number-server.schemas.js";
+import { DEFAULT_CAMPAIGN_SERVER, type CampaignServerStored } from "../../modules/campaigns/campaign-server.schemas.js";
 import {
   bigint,
   boolean,
@@ -15,6 +16,7 @@ import {
   pgEnum,
   pgTable,
   primaryKey,
+  real,
   text,
   timestamp,
   unique,
@@ -46,6 +48,13 @@ export const sessionStateEnum = pgEnum("session_state", ["active", "revoked"]);
 export const outboxStateEnum = pgEnum("outbox_state", ["pending", "processing", "published", "failed"]);
 export const callTypeEnum = pgEnum("call_type", ["webCall", "outboundPhoneCall", "inboundPhoneCall"]);
 export const callStatusEnum = pgEnum("call_status", ["scheduled", "queued", "ringing", "in-progress", "forwarding", "ended"]);
+/**
+ * Who answered, as OBSERVED -- never re-derived from an ended reason at read time.
+ *
+ * NULL means no detection ran. `unknown` means it ran and could not decide. Those justify
+ * different product behaviour, so they stay distinguishable. Immutable once written.
+ */
+export const callAnswerKindEnum = pgEnum("call_answer_kind", ["human", "machine", "unknown"]);
 export const callDispatchJobStateEnum = pgEnum("call_dispatch_job_state", ["pending", "leased", "dispatched", "retry_wait", "completed", "dead_letter", "cancelled"]);
 export const callDispatchAttemptStateEnum = pgEnum("call_dispatch_attempt_state", ["leased", "dispatched", "retry_wait", "expired", "completed", "dead_letter", "cancelled"]);
 export const runtimeSessionStateEnum = pgEnum("runtime_session_state", ["provisioning", "ready", "active", "failed", "ended"]);
@@ -1128,6 +1137,10 @@ export const calls = pgTable(
     customerPhone: text("customer_phone"),
     durationMs: bigint("duration_ms", { mode: "number" }),
     endedReason: text("ended_reason"),
+    answerKind: callAnswerKindEnum("answer_kind"),
+    answerDetectionSource: text("answer_detection_source"),
+    answerDetectionConfidence: real("answer_detection_confidence"),
+    answerDetectionAt: timestamp("answer_detection_at", { withTimezone: true, mode: "date" }),
     startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }),
     endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),
     ...timestamps,
@@ -2255,5 +2268,436 @@ export const inboundCallAdmissions = pgTable(
   (table) => [
     uniqueIndex("inbound_call_admissions_carrier_identity_idx")
       .on(table.provider, table.providerCallId),
+  ],
+);
+
+/* ------------------------------------------------------------------ */
+/* Campaigns                                                          */
+/*                                                                    */
+/* Bulk-call orchestration. Owns which contacts become Calls and when; */
+/* owns nothing about how a Call executes. Everything after "this      */
+/* contact is eligible" is the Call domain above, unchanged.          */
+/* See migrations 0078-0081.                                          */
+/* ------------------------------------------------------------------ */
+
+export const campaignStatusEnum = pgEnum("campaign_status", [
+  "scheduled", "in-progress", "ended", "cancelled", "archived",
+]);
+
+export const campaignEndedReasonEnum = pgEnum("campaign_ended_reason", [
+  "campaign.scheduled.ended-by-user",
+  "campaign.in-progress.ended-by-user",
+  "campaign.ended.success",
+]);
+
+/**
+ * Declaration order is the documented lifecycle order, and PostgreSQL orders an enum by
+ * declaration. `ORDER BY status` is therefore already "pending, dispatched, completed,
+ * failed, skipped, predial-failed" -- the public contacts API's `sortBy=status` needs no CASE
+ * expression and no parallel rank column that could drift away from the enum it describes.
+ */
+export const campaignContactStatusEnum = pgEnum("campaign_contact_status", [
+  "contact.pending",
+  "contact.dispatched",
+  "contact.completed",
+  "contact.failed",
+  "contact.skipped",
+  "contact.predial-failed",
+]);
+
+/**
+ * `workflow` is deliberately absent. Acalys has no Workflow execution domain, and a column
+ * able to hold a value nothing can run would turn a clear create-time refusal into a row
+ * that fails much later for a worse reason.
+ */
+export const campaignTargetKindEnum = pgEnum("campaign_target_kind", ["assistant", "squad"]);
+
+export const campaignPhoneNumberModeEnum = pgEnum("campaign_phone_number_mode", ["single", "dial_plan"]);
+
+/**
+ * Kept separate from contact status because it is evidence about an external system that has
+ * to outlive the contact moving on: "skipped" alone cannot say whether the server declined
+ * the contact or never answered at all.
+ */
+export const campaignPredialDecisionEnum = pgEnum("campaign_predial_decision", [
+  "eligible", "ineligible", "failed",
+]);
+
+export const campaignServerMessageStateEnum = pgEnum("campaign_server_message_state", [
+  "pending", "delivering", "delivered", "failed", "dead_letter", "suppressed",
+]);
+
+export const campaigns = pgTable(
+  "campaigns",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+
+    /**
+     * Target IDENTITY only, never a copy of the Assistant or Squad document. Reproducing what
+     * a Call actually executed is the Call's job, and it already does it properly through
+     * runtime resolution and the frozen Squad universe. A snapshot here would be a second,
+     * weaker answer to a question that already has a good one.
+     */
+    targetKind: campaignTargetKindEnum("target_kind").notNull(),
+    assistantId: text("assistant_id"),
+    squadId: text("squad_id"),
+
+    phoneNumberMode: campaignPhoneNumberModeEnum("phone_number_mode").notNull(),
+    /** Set only in simple mode. In dial-plan mode the numbers live on the contacts. */
+    phoneNumberId: text("phone_number_id"),
+
+    scheduleEarliestAt: timestamp("schedule_earliest_at", { withTimezone: true, mode: "date" }),
+    scheduleLatestAt: timestamp("schedule_latest_at", { withTimezone: true, mode: "date" }),
+    /**
+     * Presentation truth, not execution truth. Kept so the dashboard can redisplay and
+     * duplicate the window in the zone the operator chose, which an absolute instant cannot
+     * recover. Never read by an eligibility decision.
+     */
+    scheduleTimezone: text("schedule_timezone"),
+
+    maxConcurrency: integer("max_concurrency").notNull().default(10),
+
+    assistantOverrides: jsonb("assistant_overrides").$type<Record<string, unknown>>().notNull().default({}),
+    squadOverrides: jsonb("squad_overrides").$type<Record<string, unknown>>().notNull().default({}),
+
+    server: jsonb("server").$type<CampaignServerStored>().notNull().default(DEFAULT_CAMPAIGN_SERVER),
+    /** A real column, so a composite FK proves same-org ownership and RESTRICT refuses to
+     * delete a credential a campaign still authenticates with. */
+    serverCredentialId: text("server_credential_id"),
+
+    serverMessages: text("server_messages").array().$type<string[]>().notNull().default([]),
+    /** An empty array cannot distinguish "not provided" from "explicitly none", and those are
+     * different intentions. */
+    serverMessagesSelected: boolean("server_messages_selected").notNull().default(false),
+
+    predialConfigured: boolean("predial_configured").notNull().default(false),
+    predialEnabled: boolean("predial_enabled").notNull().default(false),
+
+    status: campaignStatusEnum("status").notNull(),
+    endedReason: campaignEndedReasonEnum("ended_reason"),
+
+    /**
+     * min(started_at + capacity horizon, schedule_latest_at), computed once at activation.
+     * Persisted rather than recomputed so eligibility is one indexed comparison against the
+     * database clock instead of an expression over three nullable columns on every claim.
+     */
+    dispatchDeadlineAt: timestamp("dispatch_deadline_at", { withTimezone: true, mode: "date" }),
+
+    /**
+     * Round-robin key: when the worker last TOOK this campaign for a tick.
+     *
+     * Stamped before the work, so a campaign that errors or makes no progress still yields its
+     * turn. NULL sorts first, so a newly started campaign is served ahead of the rotation
+     * rather than behind all of it. Says when the campaign was last CONSIDERED -- deliberately
+     * not when it last dispatched, and not a lease.
+     */
+    lastServicedAt: timestamp("last_serviced_at", { withTimezone: true, mode: "date" }),
+
+    startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }),
+    endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),
+    cancelledAt: timestamp("cancelled_at", { withTimezone: true, mode: "date" }),
+    archivedAt: timestamp("archived_at", { withTimezone: true, mode: "date" }),
+
+    /**
+     * Counter half of the campaign slot authority; `campaignCapacityLeases` is the row half.
+     * Mutated only under a row lock on this row, which is what serializes two workers racing
+     * for the last slot.
+     */
+    activeSlotCount: integer("active_slot_count").notNull().default(0),
+
+    duplicatedFromCampaignId: text("duplicated_from_campaign_id"),
+
+    createdByActorType: text("created_by_actor_type").notNull(),
+    createdByActorId: text("created_by_actor_id"),
+
+    ...timestamps,
+  },
+  (table) => [
+    unique("campaigns_org_id_uk").on(table.orgId, table.id),
+    // Tenancy is structural: a composite key cannot be pointed at another organization's
+    // Assistant, Squad, phone number or credential.
+    foreignKey({
+      columns: [table.orgId, table.assistantId],
+      foreignColumns: [assistants.orgId, assistants.id],
+      name: "campaigns_assistant_org_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    foreignKey({
+      columns: [table.orgId, table.squadId],
+      foreignColumns: [squads.orgId, squads.id],
+      name: "campaigns_squad_org_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    foreignKey({
+      columns: [table.orgId, table.phoneNumberId],
+      foreignColumns: [phoneNumbers.orgId, phoneNumbers.id],
+      name: "campaigns_phone_number_org_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    foreignKey({
+      columns: [table.orgId, table.serverCredentialId],
+      foreignColumns: [organizationCredentials.orgId, organizationCredentials.id],
+      name: "campaigns_server_credential_fk",
+    }).onDelete("restrict"),
+    index("campaigns_org_created_idx").on(table.orgId, table.createdAt, table.id),
+    index("campaigns_org_status_created_idx").on(table.orgId, table.status, table.createdAt, table.id),
+    index("campaigns_org_updated_idx").on(table.orgId, table.updatedAt, table.id),
+  ],
+);
+
+export const campaignServerHeaders = pgTable(
+  "campaign_server_headers",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    campaignId: text("campaign_id").notNull(),
+    position: integer("position").notNull(),
+    name: text("name").notNull(),
+    valueCiphertext: text("value_ciphertext").notNull(),
+    valueIv: text("value_iv").notNull(),
+    valueTag: text("value_tag").notNull(),
+    valueKeyVersion: integer("value_key_version").notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.orgId, table.campaignId],
+      foreignColumns: [campaigns.orgId, campaigns.id],
+      name: "campaign_server_headers_campaign_org_fk",
+    }).onDelete("cascade"),
+    index("campaign_server_headers_campaign_position_idx").on(table.campaignId, table.position),
+  ],
+);
+
+export const campaignContacts = pgTable(
+  "campaign_contacts",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    campaignId: text("campaign_id").notNull(),
+
+    /**
+     * Immutable audience order, and therefore dial order. Assigned at ingestion and never
+     * recomputed: it is the only stable way to refer to "the 4,312th row of the upload" once
+     * statuses start changing.
+     */
+    position: integer("position").notNull(),
+
+    /** Resolved at ingestion from either the campaign's single number or this contact's
+     * dial-plan entry, so the dispatch path reads one column and never re-derives the mode. */
+    phoneNumberId: text("phone_number_id").notNull(),
+
+    number: text("number").notNull(),
+    sipUri: text("sip_uri"),
+    extension: text("extension"),
+    numberE164CheckEnabled: boolean("number_e164_check_enabled").notNull().default(true),
+
+    name: text("name"),
+    email: text("email"),
+    externalId: text("external_id"),
+
+    /**
+     * Deep-merged over the campaign-level overrides at dispatch and handed to ordinary Call
+     * admission. This is where the CSV's dynamic columns end up; there is no Campaign
+     * templating engine and no second variable system.
+     */
+    assistantOverrides: jsonb("assistant_overrides").$type<Record<string, unknown>>().notNull().default({}),
+    squadOverrides: jsonb("squad_overrides").$type<Record<string, unknown>>().notNull().default({}),
+
+    status: campaignContactStatusEnum("status").notNull().default("contact.pending"),
+
+    /**
+     * At most one Call, ever. Still NULL for a contact that reached a terminal status without
+     * a Call existing -- the normal outcome for a skip or a pre-dial failure, not an anomaly.
+     */
+    callId: text("call_id"),
+
+    /**
+     * Pre-dial evidence, persisted rather than logged because it decides retry behaviour after
+     * a crash: an attempt id that survives lets a retry be the SAME request rather than a
+     * second one.
+     */
+    predialAttemptId: text("predial_attempt_id"),
+    predialAttemptCount: integer("predial_attempt_count").notNull().default(0),
+    predialRequestedAt: timestamp("predial_requested_at", { withTimezone: true, mode: "date" }),
+    predialDecision: campaignPredialDecisionEnum("predial_decision"),
+    predialFailureCode: text("predial_failure_code"),
+    predialDecidedAt: timestamp("predial_decided_at", { withTimezone: true, mode: "date" }),
+
+    dispatchedAt: timestamp("dispatched_at", { withTimezone: true, mode: "date" }),
+    terminalAt: timestamp("terminal_at", { withTimezone: true, mode: "date" }),
+    /** A projection of the Call's ended reason, or a campaign-side reason for a contact that
+     * never had a Call. The Call remains authoritative for its own outcome. */
+    endedReason: text("ended_reason"),
+
+    ...timestamps,
+  },
+  (table) => [
+    unique("campaign_contacts_org_id_uk").on(table.orgId, table.id),
+    foreignKey({
+      columns: [table.orgId, table.campaignId],
+      foreignColumns: [campaigns.orgId, campaigns.id],
+      name: "campaign_contacts_campaign_org_fk",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [table.orgId, table.phoneNumberId],
+      foreignColumns: [phoneNumbers.orgId, phoneNumbers.id],
+      name: "campaign_contacts_phone_number_org_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    foreignKey({
+      columns: [table.orgId, table.callId],
+      foreignColumns: [calls.orgId, calls.id],
+      name: "campaign_contacts_call_org_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    // Two identical destinations may legitimately appear twice in one audience, so position
+    // -- not number -- is what makes a contact unique.
+    unique("campaign_contacts_campaign_position_uk").on(table.campaignId, table.position),
+    // The exactly-once cardinality from the Call's side: one Call can never back two campaign
+    // contacts, so a Call cannot be double-counted into two campaigns' metrics.
+    unique("campaign_contacts_call_uk").on(table.callId),
+    index("campaign_contacts_campaign_status_position_idx").on(table.campaignId, table.status, table.position),
+    index("campaign_contacts_counter_idx").on(table.campaignId, table.status),
+  ],
+);
+
+/**
+ * One row per held campaign slot, and also the contact claim token.
+ *
+ * A contact being worked on is a contact with an unbound active lease, so ownership has
+ * exactly one mechanism rather than two that can disagree -- and the public contact status
+ * stays inside its six documented values instead of growing an internal `claimed`.
+ *
+ * Two lives, one CHECK saying which (see migration 0079):
+ *   unbound  call_id NULL, expires_at set   -- held across the blocking pre-dial request
+ *   bound    call_id set, expires_at NULL   -- the Call exists and is authoritative
+ */
+export const campaignCapacityLeases = pgTable(
+  "campaign_capacity_leases",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    campaignId: text("campaign_id").notNull(),
+    contactId: text("contact_id").notNull(),
+    callId: text("call_id"),
+    /** Diagnostics only. The partial unique index on the contact is what actually prevents a
+     * second holder. */
+    workerId: text("worker_id").notNull(),
+    acquiredAt: timestamp("acquired_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    /** Set only while unbound. NULL once bound, because a live Call must never have its slot
+     * reclaimed by a timer that cannot tell a stuck call from a long one. */
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }),
+    boundAt: timestamp("bound_at", { withTimezone: true, mode: "date" }),
+    releasedAt: timestamp("released_at", { withTimezone: true, mode: "date" }),
+    releaseReason: text("release_reason"),
+    ...timestamps,
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.orgId, table.campaignId],
+      foreignColumns: [campaigns.orgId, campaigns.id],
+      name: "campaign_capacity_leases_campaign_org_fk",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [table.orgId, table.contactId],
+      foreignColumns: [campaignContacts.orgId, campaignContacts.id],
+      name: "campaign_capacity_leases_contact_org_fk",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [table.orgId, table.callId],
+      foreignColumns: [calls.orgId, calls.id],
+      name: "campaign_capacity_leases_call_org_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+  ],
+);
+
+export const campaignStateTransitions = pgTable(
+  "campaign_state_transitions",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    campaignId: text("campaign_id").notNull(),
+    sequence: integer("sequence").notNull(),
+    fromStatus: campaignStatusEnum("from_status"),
+    toStatus: campaignStatusEnum("to_status").notNull(),
+    reason: text("reason"),
+    actorType: text("actor_type").notNull(),
+    actorId: text("actor_id"),
+    /** Identifiers, counts and enums only. Durable, read by support, and exported -- never
+     * contact numbers, names or variable values. */
+    metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.orgId, table.campaignId],
+      foreignColumns: [campaigns.orgId, campaigns.id],
+      name: "campaign_state_transitions_campaign_org_fk",
+    }).onDelete("cascade"),
+    uniqueIndex("campaign_state_transitions_campaign_sequence_uidx").on(table.campaignId, table.sequence),
+    index("campaign_state_transitions_org_campaign_idx").on(table.orgId, table.campaignId, table.sequence),
+  ],
+);
+
+/**
+ * The transactional outbox for per-campaign serverMessages.
+ *
+ * Separate from `outboxEvents` because its destination and selection were frozen onto one
+ * campaign at launch, while the org publisher resolves both from CURRENT configuration.
+ * Routing this through that publisher would mean teaching it a second, contradictory
+ * destination policy. The hardened sender, the SSRF re-resolution and the credential store
+ * are shared; only routing is not.
+ */
+export const campaignServerMessages = pgTable(
+  "campaign_server_messages",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    campaignId: text("campaign_id").notNull(),
+    messageType: text("message_type").notNull(),
+    contactId: text("contact_id"),
+    payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+    state: campaignServerMessageStateEnum("state").notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(6),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    workerId: text("worker_id"),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, mode: "date" }),
+    lastStatusCode: integer("last_status_code"),
+    /** A classified code, never raw server text: a customer's error body can contain
+     * anything, including their own secrets. */
+    lastErrorCode: text("last_error_code"),
+    deliveredAt: timestamp("delivered_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.orgId, table.campaignId],
+      foreignColumns: [campaigns.orgId, campaigns.id],
+      name: "campaign_server_messages_campaign_org_fk",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [table.orgId, table.contactId],
+      foreignColumns: [campaignContacts.orgId, campaignContacts.id],
+      name: "campaign_server_messages_contact_org_fk",
+    }).onDelete("cascade"),
+    index("campaign_server_messages_campaign_idx").on(table.campaignId, table.createdAt, table.id),
+  ],
+);
+
+export const campaignServerMessageDeliveries = pgTable(
+  "campaign_server_message_deliveries",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    messageId: text("message_id").notNull().references(() => campaignServerMessages.id, { onDelete: "cascade" }),
+    attempt: integer("attempt").notNull(),
+    outcome: text("outcome").$type<"succeeded" | "failed" | "refused" | "timeout">().notNull(),
+    statusCode: integer("status_code"),
+    reasonCode: text("reason_code"),
+    durationMs: integer("duration_ms"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("campaign_server_message_deliveries_attempt_uidx").on(table.messageId, table.attempt),
+    index("campaign_server_message_deliveries_org_created_idx").on(table.orgId, table.createdAt, table.id),
   ],
 );

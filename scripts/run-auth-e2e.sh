@@ -36,6 +36,20 @@ export AUTH_LOGIN_THROTTLE_KEY_SECRET
 # synthetic harness raises that route-specific cap. The normal 300/minute global edge limiter is
 # left untouched and still runs with its production default throughout the E2E suite.
 export AUTH_SIGNUP_RATE_LIMIT_MAX="${AUTH_SIGNUP_RATE_LIMIT_MAX:-100}"
+# The same argument, for the same reason, one limiter up. Fifty-odd browser specs drive a real
+# Chromium through a real gateway from ONE loopback address in about two minutes, which is well
+# past 300 requests/minute -- production's per-IP edge ceiling. It used to fit, and the suite was
+# kept deliberately close to that ceiling; it stopped fitting once the Campaign specs began
+# running to completion instead of failing early, and the symptom was a 429 surfacing in whatever
+# unrelated spec happened to run next.
+#
+# Squeezing every future test to fit a ceiling this suite does not test is the wrong trade: it
+# couples unrelated specs to each other and hides real failures behind rate-limit noise. The edge
+# limiter's production behaviour is proven where it belongs, by
+# backend/tests/integration/edge-rate-limit.e2e.spec.ts and tests/unit/rate-limit.spec.ts, and
+# nothing in the browser suite asserts it. Production keeps its 300/minute default; only this
+# synthetic harness raises it.
+export EDGE_RATE_LIMIT_MAX="${EDGE_RATE_LIMIT_MAX:-20000}"
 export SESSION_COOKIE_NAME="${SESSION_COOKIE_NAME:-__Host-acalys_session}"
 # The expiry suites age a session by a fixed interval and then assert it is rejected, so they
 # only mean anything against short session lifetimes. Without these the backend defaults apply

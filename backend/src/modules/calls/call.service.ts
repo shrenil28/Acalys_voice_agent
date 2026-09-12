@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, Logger } from "@nestjs/common";
 import { ARRIVAL_TRUTH_VERSION } from "../runtime/arrivals/arrival-identity.js";
 import { and, asc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { databaseAuthorityNow } from "../../common/db/authority-time.js";
@@ -27,13 +27,16 @@ import {
 } from "../credentials/provider-account-resolver.service.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
 import { normalizeTransientSquadForAdmission } from "../runtime/runtime-squad-resolution.service.js";
+import { assertExecutablePipeline } from "../runtime/runtime-pipeline-support.js";
+import { RuntimeToolResolutionService } from "../runtime/runtime-tool-resolution.service.js";
+import { runtimeToolSetIssues } from "../runtime/runtime-tools.js";
 import type { AssistantRuntimeConfiguration } from "../assistants/assistant-runtime.types.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
 import { callExecutionIdempotencyKey } from "./call-dispatch-identity.js";
 import { assertCallTransition } from "./call-state-machine.js";
 import { serializeCall } from "./call.presenter.js";
 import type { CreateCallInput } from "./call.schemas.js";
-import type { CallEntity, CallStatus, SubscriptionLimits } from "./call.types.js";
+import type { CallAnswerKind, CallEntity, CallStatus, SubscriptionLimits } from "./call.types.js";
 import { emitPlatformEvent, emitPlatformEvents } from "../../common/events/outbox-emitter.js";
 
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60_000;
@@ -58,12 +61,44 @@ function actor(context: CreateContext) {
 
 @Injectable()
 export class CallService {
+  private readonly logger = new Logger(CallService.name);
+
   constructor(
     private readonly database: Database,
     private readonly assistantRuntime: AssistantRuntimeResolver,
     private readonly squadUniverse: CallSquadUniverseService,
     private readonly providerAccounts: ProviderAccountResolverService,
+    private readonly toolResolution: RuntimeToolResolutionService,
   ) {}
+
+  /**
+   * Would a Call admitted for this Assistant right now be able to run?
+   *
+   * The same two judgments provisioning makes before it creates any provider resource -- an
+   * executable pipeline, and every bound Tool resolvable -- against the version Call admission
+   * would select at this moment. For a caller that is about to create MANY Calls and would
+   * rather refuse once than have each one refused in turn. Throws the same error provisioning
+   * throws, so a customer sees one failure contract for one condition.
+   */
+  async assertTargetExecutableTx(tx: any, orgId: string, assistantId: string): Promise<void> {
+    const runtime = await this.assistantRuntime.resolveTx(tx, orgId, assistantId, { source: "outbound" });
+    assertExecutablePipeline(runtime.snapshot);
+    const tools = await this.toolResolution.resolveAdmitted(
+      orgId,
+      runtime.reusableTools.map((tool) => ({ toolId: tool.toolId, toolVersionId: tool.versionId })),
+    );
+    const nameIssues = runtimeToolSetIssues(runtime.snapshot, tools.executable, tools.voicemail);
+    if (tools.unresolvable.length > 0 || nameIssues.length > 0) {
+      throw new ApiError(
+        409,
+        "RUNTIME_PIPELINE_UNSUPPORTED",
+        "The Call references Tools that this runtime deployment cannot execute.",
+        // Tool ids and refusal codes. Never a URL, header or credential: reasons are minted
+        // from a closed vocabulary precisely so they can be shown to the customer.
+        { unresolvable: tools.unresolvable, nameIssues },
+      );
+    }
+  }
 
   /**
    * The providers an admitted Assistant version actually drives.
@@ -134,160 +169,9 @@ export class CallService {
           if (!reserved.length) throw new IdempotencyRaceError();
         }
 
-        if (!isWeb) await this.assertPhoneNumberTx(tx, orgId, input.phoneNumberId!);
-        const target = await this.resolveTargetTx(tx, orgId, input, context.principal);
-        const assistantId = target.assistantId;
-
-        let runtime: AssistantRuntimeConfiguration | undefined;
-        if (input.schedulePlan) {
-          await this.assistantRuntime.assertSchedulableTx(tx, orgId, assistantId, input.assistantVersion);
-        } else {
-          runtime = await this.assistantRuntime.resolveTx(tx, orgId, assistantId, {
-            source: isWeb ? "web" : "outbound",
-            ...(input.assistantVersion ? { assistantVersion: input.assistantVersion } : {}),
-          });
-        }
-
-        // A Squad Call freezes its WHOLE graph, not just the member that answers first. Read
-        // in the same transaction as the target, so a Squad edited concurrently produces one
-        // serial result rather than a Call admitted against half of each version.
-        const squadGraph = target.squadId && runtime
-          ? await this.resolveSquadGraphTx(tx, orgId, target.squadId, isWeb ? "web" : "outbound")
-          : null;
-
-        const initialStatus: CallStatus = input.schedulePlan ? "scheduled" : "queued";
-        const actorIdentity = actor(context);
-        const plans = customers.map((customer) => ({ callId: newId("call"), customer }));
-        const insertedRows = await tx.insert(calls).values(plans.map(({ callId, customer }) => ({
-          id: callId,
-          orgId,
-          batchId,
-          createdByActorType: actorIdentity.actorType,
-          createdByActorId: actorIdentity.actorId,
-          type: isWeb ? "webCall" as const : "outboundPhoneCall" as const,
-          status: initialStatus,
-          assistantId,
-          targetKind: target.targetKind,
-          squadId: target.squadId ?? null,
-          assistantVersionRequested: input.assistantVersion ?? null,
-          resolvedAssistantVersionId: runtime?.assistantVersionId ?? null,
-          resolvedAssistantVersionLabel: runtime?.assistantVersion ?? null,
-          phoneNumberId: isWeb ? null : input.phoneNumberId!,
-          customer: customer ?? null,
-          assistantOverrides: input.assistantOverrides,
-          scheduleEarliestAt: input.schedulePlan ? new Date(input.schedulePlan.earliestAt) : null,
-          scheduleLatestAt: input.schedulePlan?.latestAt ? new Date(input.schedulePlan.latestAt) : null,
-          createdAt: now,
-          updatedAt: now,
-        }))).returning();
-        if (insertedRows.length !== plans.length) {
-          throw new Error("Call batch insert returned an unexpected row count.");
-        }
-
-        if (runtime) {
-          // Resolved once for the batch: every Call in it shares one organization and one
-          // admitted Assistant version, so they share one account selection. Resolving per Call
-          // would open a window in which two Calls created by the same request froze different
-          // accounts because a default changed between them.
-          const providerAccounts = await this.resolveProviderAccountsTx(tx, orgId, runtime);
-          await tx.insert(callRuntimeResolutions).values(
-            plans.map(({ callId }) => this.runtimeResolutionValues(callId, runtime!, now, squadGraph, providerAccounts)),
-          );
-          /**
-           * Round C.4: freeze the whole reachable Squad universe, not only the admitted Squad.
-           *
-           * Inside this same transaction, so a Call has either its entire static universe or
-           * none of it -- there is no state in which some Squads are frozen and the rest would
-           * fall back to live control-plane storage.
-           */
-          if (squadGraph) {
-            for (const { callId } of plans) {
-              await this.squadUniverse.freezeTx(tx, {
-                orgId,
-                callId,
-                admittedSquadId: squadGraph.squadId,
-                loadSquad: (squadId) => this.resolveSquadGraphTx(tx, orgId, squadId, isWeb ? "web" : "outbound"),
-                resolveTransient: (definition) => normalizeTransientSquadForAdmission(
-                  definition,
-                  (assistantId) => this.assistantRuntime.resolve(
-                    orgId, assistantId, { source: isWeb ? "web" : "outbound" },
-                  ),
-                ),
-              });
-            }
-          }
-        }
-        await tx.insert(callDispatchJobs).values(plans.map(({ callId }) => ({
-          id: newId("callDispatchJob"),
-          orgId,
-          callId,
-          state: "pending" as const,
-          nextEligibleAt: input.schedulePlan ? new Date(input.schedulePlan.earliestAt) : now,
-          attemptCount: 0,
-          maxAttempts: DEFAULT_MAX_DISPATCH_ATTEMPTS,
-          activeAttemptId: null,
-          providerIdempotencyKey: callExecutionIdempotencyKey(callId),
-          createdAt: now,
-          updatedAt: now,
-        })));
-        await tx.insert(callStateTransitions).values(plans.map(({ callId }) => ({
-          id: newId("callTransition"),
-          orgId,
-          callId,
-          sequence: 1,
-          fromStatus: null,
-          toStatus: initialStatus,
-          reason: input.schedulePlan ? "call.scheduled" : "call.created",
-          actorType: actorIdentity.actorType,
-          actorId: actorIdentity.actorId,
-          metadata: {},
-          createdAt: now,
-        })));
-        await emitPlatformEvents(tx, plans.map(({ callId }) => ({
-          orgId,
-          type: input.schedulePlan ? ("call.scheduled" as const) : ("call.queued" as const),
-          aggregateId: callId,
-          // A Call runs a specific Assistant, so that Assistant owns the routing decision.
-          // Taken from the resolved target, never from the payload.
-          routingAssistantId: assistantId,
-          payload: {
-            callId,
-            targetKind: target.targetKind,
-            assistantId,
-            ...(target.squadId ? { squadId: target.squadId } : {}),
-            status: initialStatus,
-          },
-          createdAt: now,
-        })));
-        await tx.insert(auditEvents).values(plans.map(({ callId }) => ({
-          id: newId("audit"),
-          orgId,
-          actorType: actorIdentity.actorType,
-          actorId: actorIdentity.actorId,
-          action: "call.created",
-          resourceType: "call",
-          resourceId: callId,
-          requestId: context.requestId,
-          metadata: {
-            type: isWeb ? "webCall" : "outboundPhoneCall",
-            targetKind: target.targetKind,
-            assistantId,
-            ...(target.squadId ? { squadId: target.squadId } : {}),
-            ...(input.assistantVersion ? { assistantVersion: input.assistantVersion } : {}),
-            scheduled: Boolean(input.schedulePlan),
-            batch: customers.length > 1,
-          },
-          createdAt: now,
-        })));
-
-        const subscriptionLimits = await this.readSubscriptionLimitsTx(tx, orgId);
-        const insertedById = new Map(insertedRows.map((row) => [row.id, row]));
-        const created: CallRow[] = plans.map(({ callId }) => {
-          const row = insertedById.get(callId);
-          if (!row) throw new Error(`Call insert result is missing ${callId}.`);
-          return row;
-        });
-        const response = created.map((row) => serializeCall(row, subscriptionLimits, { squadId: row.squadId }));
+        const admitted = await this.admitTx(tx, orgId, input, context, now, batchId);
+        const created = admitted.rows;
+        const response = admitted.entities;
         const result: CallEntity | CallEntity[] = response.length === 1 ? response[0]! : response;
         if (idempotencyKey) {
           await tx.update(idempotencyKeys).set({
@@ -311,6 +195,199 @@ export class CallService {
     }
   }
 
+  /**
+   * Admit one or more Calls inside the CALLER'S transaction.
+   *
+   * This is the whole of what it means to create a Call: target resolution, runtime version
+   * resolution, the frozen Squad universe, provider account selection, the Call rows, their
+   * dispatch jobs, their first state transition, their platform events and their audit rows.
+   *
+   * Extracted rather than reimplemented so that Campaigns can create a Call without going
+   * anywhere near HTTP. A campaign worker posting to its own `POST /call` would be two
+   * transactions pretending to be one -- there would be a window in which a Call exists and
+   * the contact that caused it does not know, and no amount of retrying closes it. Calling
+   * this inside the same transaction that marks the contact dispatched closes it structurally.
+   *
+   * It is also what keeps a campaign's Call ORDINARY. There is no campaign-shaped Call path to
+   * drift from this one, because there is only this one.
+   *
+   * The caller owns the transaction, the authority clock and any idempotency; this owns the
+   * admission. It does not read or write `idempotency_keys` -- a campaign's exactly-once
+   * guarantee comes from the contact's own state and the unique `call_id`, not from a key.
+   */
+  async admitTx(
+    tx: any,
+    orgId: string,
+    input: CreateCallInput,
+    context: CreateContext,
+    now: Date,
+    batchId: string | null = null,
+  ): Promise<{ rows: CallRow[]; entities: CallEntity[] }> {
+    this.assertSupportedTarget(input);
+    const isWeb = input.transport?.type === "web";
+    const customers = isWeb ? [undefined] : (input.customers ?? [input.customer!]);
+    if (!isWeb) await this.assertPhoneNumberTx(tx, orgId, input.phoneNumberId!);
+    const target = await this.resolveTargetTx(tx, orgId, input, context.principal);
+    const assistantId = target.assistantId;
+
+    let runtime: AssistantRuntimeConfiguration | undefined;
+    if (input.schedulePlan) {
+      await this.assistantRuntime.assertSchedulableTx(tx, orgId, assistantId, input.assistantVersion);
+    } else {
+      runtime = await this.assistantRuntime.resolveTx(tx, orgId, assistantId, {
+        source: isWeb ? "web" : "outbound",
+        ...(input.assistantVersion ? { assistantVersion: input.assistantVersion } : {}),
+      });
+    }
+
+    // A Squad Call freezes its WHOLE graph, not just the member that answers first. Read
+    // in the same transaction as the target, so a Squad edited concurrently produces one
+    // serial result rather than a Call admitted against half of each version.
+    const squadGraph = target.squadId && runtime
+      ? await this.resolveSquadGraphTx(tx, orgId, target.squadId, isWeb ? "web" : "outbound")
+      : null;
+
+    const initialStatus: CallStatus = input.schedulePlan ? "scheduled" : "queued";
+    const actorIdentity = actor(context);
+    const plans = customers.map((customer) => ({ callId: newId("call"), customer }));
+    const insertedRows = await tx.insert(calls).values(plans.map(({ callId, customer }) => ({
+      id: callId,
+      orgId,
+      batchId,
+      createdByActorType: actorIdentity.actorType,
+      createdByActorId: actorIdentity.actorId,
+      type: isWeb ? "webCall" as const : "outboundPhoneCall" as const,
+      status: initialStatus,
+      assistantId,
+      targetKind: target.targetKind,
+      squadId: target.squadId ?? null,
+      assistantVersionRequested: input.assistantVersion ?? null,
+      resolvedAssistantVersionId: runtime?.assistantVersionId ?? null,
+      resolvedAssistantVersionLabel: runtime?.assistantVersion ?? null,
+      phoneNumberId: isWeb ? null : input.phoneNumberId!,
+      customer: customer ?? null,
+      assistantOverrides: input.assistantOverrides,
+      scheduleEarliestAt: input.schedulePlan ? new Date(input.schedulePlan.earliestAt) : null,
+      scheduleLatestAt: input.schedulePlan?.latestAt ? new Date(input.schedulePlan.latestAt) : null,
+      createdAt: now,
+      updatedAt: now,
+    }))).returning();
+    if (insertedRows.length !== plans.length) {
+      throw new Error("Call batch insert returned an unexpected row count.");
+    }
+
+    if (runtime) {
+      // Resolved once for the batch: every Call in it shares one organization and one
+      // admitted Assistant version, so they share one account selection. Resolving per Call
+      // would open a window in which two Calls created by the same request froze different
+      // accounts because a default changed between them.
+      const providerAccounts = await this.resolveProviderAccountsTx(tx, orgId, runtime);
+      await tx.insert(callRuntimeResolutions).values(
+        plans.map(({ callId }) => this.runtimeResolutionValues(callId, runtime!, now, squadGraph, providerAccounts)),
+      );
+      /**
+       * Round C.4: freeze the whole reachable Squad universe, not only the admitted Squad.
+       *
+       * Inside this same transaction, so a Call has either its entire static universe or
+       * none of it -- there is no state in which some Squads are frozen and the rest would
+       * fall back to live control-plane storage.
+       */
+      if (squadGraph) {
+        for (const { callId } of plans) {
+          await this.squadUniverse.freezeTx(tx, {
+            orgId,
+            callId,
+            admittedSquadId: squadGraph.squadId,
+            loadSquad: (squadId) => this.resolveSquadGraphTx(tx, orgId, squadId, isWeb ? "web" : "outbound"),
+            resolveTransient: (definition) => normalizeTransientSquadForAdmission(
+              definition,
+              (assistantId) => this.assistantRuntime.resolve(
+                orgId, assistantId, { source: isWeb ? "web" : "outbound" },
+              ),
+            ),
+          });
+        }
+      }
+    }
+    await tx.insert(callDispatchJobs).values(plans.map(({ callId }) => ({
+      id: newId("callDispatchJob"),
+      orgId,
+      callId,
+      state: "pending" as const,
+      nextEligibleAt: input.schedulePlan ? new Date(input.schedulePlan.earliestAt) : now,
+      attemptCount: 0,
+      maxAttempts: DEFAULT_MAX_DISPATCH_ATTEMPTS,
+      activeAttemptId: null,
+      providerIdempotencyKey: callExecutionIdempotencyKey(callId),
+      createdAt: now,
+      updatedAt: now,
+    })));
+    await tx.insert(callStateTransitions).values(plans.map(({ callId }) => ({
+      id: newId("callTransition"),
+      orgId,
+      callId,
+      sequence: 1,
+      fromStatus: null,
+      toStatus: initialStatus,
+      reason: input.schedulePlan ? "call.scheduled" : "call.created",
+      actorType: actorIdentity.actorType,
+      actorId: actorIdentity.actorId,
+      metadata: {},
+      createdAt: now,
+    })));
+    await emitPlatformEvents(tx, plans.map(({ callId }) => ({
+      orgId,
+      type: input.schedulePlan ? ("call.scheduled" as const) : ("call.queued" as const),
+      aggregateId: callId,
+      // A Call runs a specific Assistant, so that Assistant owns the routing decision.
+      // Taken from the resolved target, never from the payload.
+      routingAssistantId: assistantId,
+      payload: {
+        callId,
+        targetKind: target.targetKind,
+        assistantId,
+        ...(target.squadId ? { squadId: target.squadId } : {}),
+        status: initialStatus,
+      },
+      createdAt: now,
+    })));
+    await tx.insert(auditEvents).values(plans.map(({ callId }) => ({
+      id: newId("audit"),
+      orgId,
+      actorType: actorIdentity.actorType,
+      actorId: actorIdentity.actorId,
+      action: "call.created",
+      resourceType: "call",
+      resourceId: callId,
+      requestId: context.requestId,
+      metadata: {
+        type: isWeb ? "webCall" : "outboundPhoneCall",
+        targetKind: target.targetKind,
+        assistantId,
+        ...(target.squadId ? { squadId: target.squadId } : {}),
+        ...(input.assistantVersion ? { assistantVersion: input.assistantVersion } : {}),
+        scheduled: Boolean(input.schedulePlan),
+        batch: customers.length > 1,
+      },
+      createdAt: now,
+    })));
+
+    const subscriptionLimits = await this.readSubscriptionLimitsTx(tx, orgId);
+    // Annotated because the transaction handle is untyped here: this primitive is called from
+    // the Calls domain and from the Campaign worker, and typing the handle would couple it to
+    // one caller's transaction type.
+    const insertedById = new Map((insertedRows as CallRow[]).map((row) => [row.id, row]));
+    const rows: CallRow[] = plans.map(({ callId }) => {
+      const row = insertedById.get(callId);
+      if (!row) throw new Error(`Call insert result is missing ${callId}.`);
+      return row;
+    });
+    return {
+      rows,
+      entities: rows.map((row) => serializeCall(row, subscriptionLimits, { squadId: row.squadId })),
+    };
+  }
+
   async get(orgId: string, id: string, principal?: Principal): Promise<CallEntity> {
     const conditions: SQL<unknown>[] = [eq(calls.id, id), eq(calls.orgId, orgId)];
     if (principal?.authType === "apiKey" && principal.allowedAssistants?.length) {
@@ -330,6 +407,65 @@ export class CallService {
     resolvedAssistantVersionLabel?: string;
   }): Promise<CallEntity> {
     return this.database.db.transaction((tx) => this.transitionTx(tx, orgId, id, toStatus, options));
+  }
+
+  /**
+   * Record who answered a Call, as observed by something that actually observed it.
+   *
+   * The first observation wins and is never overwritten. Carrier callbacks get replayed,
+   * arrive out of order, and sometimes contradict each other; if a later message could rewrite
+   * the classification then arrival order would decide what happened to the call, which is the
+   * one thing it must never decide. A contradicting signal is a fact about the signal, so it is
+   * logged and discarded rather than allowed to move a customer's numbers after the fact.
+   *
+   * Returns what the Call now says, so a caller can tell "I recorded this" from "something else
+   * already had". Never throws on a losing race -- a duplicate callback is normal traffic, not
+   * an error, and a webhook handler that 500s on its own retry is worse than one that shrugs.
+   *
+   * NOTE ON PRODUCERS: the platform has no carrier AMD wired to this yet, so in this deployment
+   * nothing calls it outside tests. That is a missing PRODUCER, not a missing consumer -- the
+   * evidence model, its invariants and the metrics that read it are all real, and a carrier or
+   * runtime detector becomes a caller rather than a redesign. See the campaign ledger.
+   */
+  async recordAnswerDetection(orgId: string, id: string, observation: {
+    kind: CallAnswerKind;
+    /** What observed it: `carrier-amd`, `sip-signal`, `runtime-detector`. No whitespace. */
+    source: string;
+    /** 0..1 where the source reports one. Absent is not zero. */
+    confidence?: number;
+    /** When it was OBSERVED, not when it was stored. */
+    observedAt: Date;
+  }): Promise<{ recorded: boolean; kind: CallAnswerKind }> {
+    return this.database.db.transaction(async (tx) => {
+      const [row] = await tx.select().from(calls)
+        .where(and(eq(calls.orgId, orgId), eq(calls.id, id))).limit(1).for("update");
+      if (!row) throw Errors.notFound("call");
+
+      if (row.answerKind !== null) {
+        if (row.answerKind !== observation.kind) {
+          this.logger.warn({
+            event: "call_answer_detection_conflict",
+            component: "call_answer_detection",
+            orgId,
+            callId: id,
+            recordedKind: row.answerKind,
+            recordedSource: row.answerDetectionSource,
+            rejectedKind: observation.kind,
+            rejectedSource: observation.source,
+          });
+        }
+        return { recorded: false, kind: row.answerKind };
+      }
+
+      await tx.update(calls).set({
+        answerKind: observation.kind,
+        answerDetectionSource: observation.source,
+        answerDetectionConfidence: observation.confidence ?? null,
+        answerDetectionAt: observation.observedAt,
+      }).where(eq(calls.id, id));
+
+      return { recorded: true, kind: observation.kind };
+    });
   }
 
   async transitionTx(tx: any, orgId: string, id: string, toStatus: CallStatus, options: {
@@ -727,7 +863,15 @@ export class CallService {
     if (allowed.length > 0 && !allowed.includes(assistantId)) throw Errors.notFound(hiddenResource);
   }
 
-  private async assertPhoneNumberTx(tx: any, orgId: string, phoneNumberId: string): Promise<void> {
+  /**
+   * Whether this organization's number may place an outbound call right now.
+   *
+   * Public because Campaigns ask the same question twice -- once at create time about every
+   * number a campaign references, and again at dispatch about the one number a contact is
+   * about to use. A second copy of the eligibility rule would be a second thing to update
+   * when what makes a number dialable changes.
+   */
+  async assertPhoneNumberTx(tx: any, orgId: string, phoneNumberId: string): Promise<void> {
     const [row] = await tx.select({ id: phoneNumbers.id, registrationStatus: phoneNumbers.registrationStatus }).from(phoneNumbers).where(and(
       eq(phoneNumbers.id, phoneNumberId),
       eq(phoneNumbers.orgId, orgId),
@@ -739,7 +883,15 @@ export class CallService {
     }
   }
 
-  private async readSubscriptionLimitsTx(tx: any, orgId: string): Promise<SubscriptionLimits> {
+  /**
+   * The organization's concurrency allocation, creating the default row if it is missing.
+   *
+   * Public because a Campaign's `maxConcurrency` is clamped against the same limit at create
+   * time. Campaign capacity and organization capacity stay separate limits -- a campaign slot
+   * reserves nothing here -- but a campaign allowed to promise more than the organization can
+   * ever run would be advertising a number it cannot honour.
+   */
+  async readSubscriptionLimitsTx(tx: any, orgId: string): Promise<SubscriptionLimits> {
     await tx.insert(organizationConcurrencyLimits).values({ orgId, concurrencyLimit: 10 }).onConflictDoNothing();
     const [allocation] = await tx.select({
       concurrencyLimit: organizationConcurrencyLimits.concurrencyLimit,

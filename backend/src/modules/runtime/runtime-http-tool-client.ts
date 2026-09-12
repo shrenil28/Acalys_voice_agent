@@ -1,5 +1,6 @@
 import { request as httpsRequest } from "node:https";
 import { resolvePublicHttpsAddresses, isSafeHttpFieldName, isSafeHttpFieldValue } from "../../common/security/outbound-http.js";
+import { StaticEgressHttpsAgent, type StaticEgressConfiguration } from "../../common/security/static-egress.js";
 
 /**
  * How much of a tool response the runtime will read.
@@ -47,10 +48,10 @@ export interface RuntimeHttpToolClient {
  * should hear about and talk around, not something that drops a live call.
  */
 export class PinnedHttpToolClient implements RuntimeHttpToolClient {
-  constructor(private readonly staticEgressAvailable = false) {}
+  constructor(private readonly staticEgress: StaticEgressConfiguration | null = null) {}
 
   async send(input: RuntimeHttpToolRequest): Promise<RuntimeHttpToolResult> {
-    if (input.requireStaticEgress && !this.staticEgressAvailable) {
+    if (input.requireStaticEgress && !this.staticEgress) {
       return { outcome: "error", reason: "static egress is unavailable in this runtime deployment" };
     }
     let headerBytes = 0;
@@ -80,6 +81,14 @@ export class PinnedHttpToolClient implements RuntimeHttpToolClient {
     const pinned = resolved.records[0]!;
     const timeoutMs = Math.min(Math.max(input.timeoutMs, 1), MAX_TOOL_TIMEOUT_MS);
     const payload = input.body === undefined ? undefined : Buffer.from(input.body, "utf8");
+    const staticAgent = input.requireStaticEgress
+      ? new StaticEgressHttpsAgent(this.staticEgress!, {
+          hostname: resolved.hostname,
+          address: pinned.address,
+          family: pinned.family,
+          port: url.port ? Number(url.port) : 443,
+        }, timeoutMs)
+      : null;
 
     return new Promise<RuntimeHttpToolResult>((resolve) => {
       let settled = false;
@@ -88,6 +97,7 @@ export class PinnedHttpToolClient implements RuntimeHttpToolClient {
         if (settled) return;
         settled = true;
         if (deadline) clearTimeout(deadline);
+        staticAgent?.destroy();
         resolve(result);
       };
 
@@ -98,7 +108,15 @@ export class PinnedHttpToolClient implements RuntimeHttpToolClient {
         method: input.method,
         // Pin the connection to the address validated a moment ago. A fresh lookup here -- the
         // default -- could resolve somewhere else entirely between check and connect.
-        lookup: (_hostname, _options, callback) => { callback(null, pinned.address, pinned.family); },
+        ...(staticAgent
+          ? { agent: staticAgent }
+          : {
+              lookup: (
+                _hostname: string,
+                _options: unknown,
+                callback: (error: null, address: string, family: 4 | 6) => void,
+              ) => { callback(null, pinned.address, pinned.family); },
+            }),
         headers: {
           ...input.headers,
           ...(payload ? { "content-length": payload.length } : {}),

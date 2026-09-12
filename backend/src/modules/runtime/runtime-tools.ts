@@ -1,9 +1,10 @@
-import { createCipheriv, createHash, createHmac, hkdfSync, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { encryptJsonPaths } from "../../common/security/json-field-encryption.js";
 import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import type { RuntimeToolCall, RuntimeToolDefinition } from "./runtime-adapters.js";
 import type { RuntimeHttpToolClient } from "./runtime-http-tool-client.js";
-import type { ResolvedRuntimeTool } from "./runtime-tool-resolution.service.js";
-import { renderTemplate, readTemplatePath } from "./runtime-template.js";
+import type { ResolvedRuntimeTool, ResolvedVoicemailTool } from "./runtime-tool-resolution.service.js";
+import { renderTemplate, renderTemplateStrict, readTemplatePath } from "./runtime-template.js";
 import { RuntimeVariableBag } from "./runtime-variable-bag.js";
 
 /**
@@ -28,6 +29,11 @@ export type RuntimeToolOutcome = {
   isError?: boolean;
   /** The tool's purpose is to end the conversation. */
   endsCall?: boolean;
+  /**
+   * The call reached a machine and a voicemail Tool ran. `message` is spoken by the session
+   * before it ends the call; null ends it without leaving one (`skip`). Implies `endsCall`.
+   */
+  voicemail?: { message: string | null };
 };
 
 export type RuntimeToolSet = {
@@ -106,6 +112,7 @@ function modelName(tool: AssistantVersionSnapshot["tools"][number]): string {
 export function runtimeToolSetIssues(
   snapshot: AssistantVersionSnapshot,
   reusable: readonly ResolvedRuntimeTool[] = [],
+  voicemail: readonly ResolvedVoicemailTool[] = [],
 ): string[] {
   const issues: string[] = [];
   const names = new Set<string>();
@@ -115,7 +122,14 @@ export function runtimeToolSetIssues(
     if (names.has(name)) issues.push("duplicate_inline_tool_name");
     names.add(name);
   }
-  for (const tool of reusable) {
+  // An `assistant`-mode voicemail Tool speaks the Assistant's own message. With none authored
+  // it would speak nothing at all, so it is refused HERE -- the first place that can see both
+  // the Tool and the snapshot -- and the Call never starts, rather than reaching a mailbox
+  // and leaving silence on it.
+  if (voicemail.some((tool) => tool.mode === "assistant") && !snapshot.advanced.voicemailMessage?.trim()) {
+    issues.push("voicemail_assistant_message_empty");
+  }
+  for (const tool of [...reusable, ...voicemail]) {
     if (!TOOL_NAME_PATTERN.test(tool.name)) {
       issues.push("invalid_reusable_tool_name");
       continue;
@@ -137,12 +151,14 @@ export function buildRuntimeToolSet(
   snapshot: AssistantVersionSnapshot,
   http?: {
     tools: readonly ResolvedRuntimeTool[];
+    /** Published voicemail Tools. Absent where the caller resolved no reusable Tools. */
+    voicemail?: readonly ResolvedVoicemailTool[];
     client: RuntimeHttpToolClient;
     context?: { callId: string; sessionId: string };
     variableBag?: RuntimeVariableBag;
   },
 ): RuntimeToolSet {
-  if (runtimeToolSetIssues(snapshot, http?.tools).length > 0) {
+  if (runtimeToolSetIssues(snapshot, http?.tools, http?.voicemail).length > 0) {
     throw new Error("The admitted runtime Tool set has invalid or ambiguous model names.");
   }
   const byName = new Map<string, AssistantVersionSnapshot["tools"][number]>();
@@ -181,6 +197,15 @@ export function buildRuntimeToolSet(
       parameters: resolved.parameters,
     });
   }
+  const voicemailByName = new Map<string, ResolvedVoicemailTool>();
+  for (const resolved of http?.voicemail ?? []) {
+    voicemailByName.set(resolved.name, resolved);
+    definitions.push({
+      name: resolved.name,
+      description: resolved.description.trim() || describe("voicemail"),
+      parameters: NO_ARGUMENTS,
+    });
+  }
 
   return {
     definitions,
@@ -190,6 +215,8 @@ export function buildRuntimeToolSet(
       if (remote && http) {
         return executeHttpTool(remote, call, http.client, variableBag, oauthTokens, http.context);
       }
+      const mailbox = voicemailByName.get(call.name);
+      if (mailbox) return executeVoicemailTool(mailbox, variableBag, snapshot.advanced.voicemailMessage ?? "");
       const tool = byName.get(call.name);
       // A model can emit a name that was never advertised. That is a model error, not a
       // runtime failure: it is reported back so the model can correct itself, and it must
@@ -208,9 +235,45 @@ export function buildRuntimeToolSet(
 }
 
 function describe(type: string): string {
-  return type === "endCall"
-    ? "End the call once the conversation is complete."
-    : `Perform the ${type} action.`;
+  if (type === "endCall") return "End the call once the conversation is complete.";
+  if (type === "voicemail") return "Leave a voicemail message when you determine the call reached voicemail.";
+  return `Perform the ${type} action.`;
+}
+
+/**
+ * Leaves the configured message and ends the call.
+ *
+ * The script is rendered strictly against the SAME call-scoped bag prompts use, so a campaign
+ * contact's variables reach it with no second template system. A script that cannot render in
+ * full is NOT spoken: a voicemail cannot be taken back, and "Hi, this is {{company}}" on a
+ * customer's mailbox is worse than none. The model is told instead, and the call stays up so
+ * it can recover -- typically with endCall.
+ */
+function executeVoicemailTool(
+  tool: ResolvedVoicemailTool,
+  variables: RuntimeVariableBag,
+  assistantMessage: string,
+): RuntimeToolOutcome {
+  if (tool.mode === "skip") {
+    return { output: "Voicemail reached. Ending the call without leaving a message.", endsCall: true, voicemail: { message: null } };
+  }
+  // `assistant` mode speaks the Assistant's own message, from the snapshot this Call was
+  // admitted with -- never whatever the Assistant says today.
+  const source = tool.mode === "assistant" ? assistantMessage : tool.script;
+  const rendered = renderTemplateStrict(source, variables.snapshot());
+  if (!rendered.ok) {
+    return {
+      output: rendered.reason === "unresolved_variables"
+        ? "The voicemail message references values that are not set for this call, so it was not left."
+        : "The voicemail message could not be prepared, so it was not left.",
+      isError: true,
+    };
+  }
+  const message = rendered.text.trim();
+  if (message === "") {
+    return { output: "The voicemail message rendered empty, so it was not left.", isError: true };
+  }
+  return { output: "Voicemail message left. The call is ending.", endsCall: true, voicemail: { message } };
 }
 
 /**
@@ -424,50 +487,14 @@ function encryptConfiguredPaths(
   tool: ResolvedRuntimeTool,
 ): Record<string, unknown> | typeof INVALID_VALUE {
   if (tool.encryptedPaths.length === 0) return input;
-  if (!tool.credential?.encryptionEnabled) return INVALID_VALUE;
-
-  const output = structuredClone(input);
-  const key = Buffer.from(hkdfSync(
-    "sha256",
-    Buffer.from(tool.credential.secret, "utf8"),
-    Buffer.from("acalys-runtime-tool-field", "utf8"),
-    Buffer.from("v1", "utf8"),
-    32,
-  ));
-  for (const configuredPath of tool.encryptedPaths) {
-    const path = normalizePath(configuredPath);
-    const current = readPath(output, path);
-    // Fail closed when the configured path is absent. Admission can prove only the declared
-    // top-level field for the deliberately shallow parameter schema; it cannot distinguish a
-    // nested typo such as `card.numbr` from the intended `card.number`. Silently skipping the
-    // typo would send the real field in plaintext while the Tool still claims encryption is
-    // enabled. Optional encrypted inputs therefore make the whole invocation fail when they
-    // are omitted, which is safer than an apparently successful unencrypted request.
-    if (current === MISSING) return INVALID_VALUE;
-    let plaintext: string;
-    try {
-      const serialized = JSON.stringify(current);
-      if (serialized === undefined) return INVALID_VALUE;
-      plaintext = serialized;
-    } catch {
-      return INVALID_VALUE;
-    }
-    const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", key, iv);
-    cipher.setAAD(Buffer.from(path.join("."), "utf8"));
-    const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
-    if (!writePath(output, path, {
-      $acalysEncrypted: {
-        version: 1,
-        algorithm: "A256GCM",
-        keyId: tool.credential.id,
-        iv: iv.toString("base64url"),
-        ciphertext: ciphertext.toString("base64url"),
-        tag: cipher.getAuthTag().toString("base64url"),
-      },
-    })) return INVALID_VALUE;
+  if (!tool.credential) return INVALID_VALUE;
+  try {
+    return encryptJsonPaths(input, tool.encryptedPaths, tool.credential);
+  } catch {
+    // Missing/oversized paths and disabled encryption all fail the invocation closed. The
+    // model sees a bounded Tool error; no selected field is silently sent as plaintext.
+    return INVALID_VALUE;
   }
-  return output;
 }
 
 async function applyAuthentication(

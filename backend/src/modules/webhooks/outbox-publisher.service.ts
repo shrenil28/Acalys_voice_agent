@@ -8,7 +8,7 @@ import { assistants, organizations, outboxEvents, webhookDeliveries, webhookRepl
 import { newId } from "../../common/security/ids.js";
 import { sanitizeDiagnosticMessage } from "../../common/security/diagnostics.js";
 import { WEBHOOK_SENDER, type WebhookDeliveryResult, type WebhookSender } from "./webhook-sender.js";
-import { organizationSigningSecretAad } from "./webhook-signing.js";
+import { organizationSigningSecret, organizationSigningSecretAad } from "./webhook-signing.js";
 import { webhookUrlDescriptor } from "./webhook-url.js";
 import { resolveDestinationForEvent } from "./webhook-destination-resolver.js";
 import {
@@ -725,29 +725,12 @@ export class OutboxPublisherService implements OnModuleDestroy {
     );
   }
 
+  /**
+   * Delegates to the shared helper so the platform publisher and the campaign publisher can
+   * never generate two different signing secrets for one organization.
+   */
   private async getOrCreateSigningSecret(orgId: string): Promise<string> {
-    return this.database.db.transaction(async (tx) => {
-      const [org] = await tx.select().from(organizations).where(eq(organizations.id, orgId)).limit(1).for("update");
-      if (!org) throw new Error("organization not found");
-      if (org.webhookSigningSecretCiphertext && org.webhookSigningSecretIv && org.webhookSigningSecretTag && org.webhookSigningSecretKeyVersion) {
-        return this.encryption.decrypt({
-          ciphertext: org.webhookSigningSecretCiphertext,
-          iv: org.webhookSigningSecretIv,
-          tag: org.webhookSigningSecretTag,
-          keyVersion: org.webhookSigningSecretKeyVersion,
-        }, organizationSigningSecretAad(orgId));
-      }
-
-      const plaintext = randomBytes(32).toString("base64url");
-      const encrypted = this.encryption.encrypt(plaintext, organizationSigningSecretAad(orgId));
-      await tx.update(organizations).set({
-        webhookSigningSecretCiphertext: encrypted.ciphertext,
-        webhookSigningSecretIv: encrypted.iv,
-        webhookSigningSecretTag: encrypted.tag,
-        webhookSigningSecretKeyVersion: encrypted.keyVersion,
-      }).where(and(eq(organizations.id, orgId), isNull(organizations.webhookSigningSecretCiphertext)));
-      return plaintext;
-    });
+    return organizationSigningSecret(this.database, this.encryption, orgId);
   }
 
   private validateWorkerId(value: string): string {

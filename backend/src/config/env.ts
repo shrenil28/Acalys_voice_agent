@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { parseKeyring } from "../common/crypto/encryption-keyring.js";
+import { parseStaticEgressConfiguration } from "../common/security/static-egress.js";
 
 const EnvSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
@@ -111,6 +112,43 @@ const EnvSchema = z.object({
   LIVEKIT_SIP_ALLOWED_ADDRESSES: z.string().trim().default(""),
   /** How often the telephony worker takes a tick. */
   TELEPHONY_WORKER_POLL_INTERVAL_MS: z.coerce.number().int().min(250).max(60_000).default(2_000),
+
+  /**
+   * How often the Campaign worker ticks.
+   *
+   * Two seconds rather than something tighter because every tick is bounded work over indexed,
+   * partial-index-backed queries: campaigns with slots free, contacts still pending. Polling
+   * faster would not dial sooner -- the limit is campaign and organization concurrency, not
+   * how often we look.
+   */
+  CAMPAIGN_WORKER_POLL_INTERVAL_MS: z.coerce.number().int().min(250).max(60_000).default(2_000),
+  /** Campaigns one tick will dispatch for, so a hundred live campaigns cannot starve the tail. */
+  CAMPAIGN_WORKER_MAX_CAMPAIGNS_PER_TICK: z.coerce.number().int().min(1).max(500).default(25),
+  CAMPAIGN_WORKER_MAX_MESSAGES_PER_TICK: z.coerce.number().int().min(1).max(500).default(50),
+  /**
+   * How long a stopping worker waits for its tick in progress before exiting anyway.
+   *
+   * 25 seconds sits inside the common 30-second orchestrator termination grace, so the drain
+   * finishes before a SIGKILL would. Correctness never depends on it: an unfinished claim is a
+   * lease another worker recovers.
+   */
+  CAMPAIGN_WORKER_SHUTDOWN_GRACE_MS: z.coerce.number().int().min(0).max(120_000).default(25_000),
+  /**
+   * The Campaign worker's probe port: `/livez` and `/readyz`. 0, the default, serves nothing --
+   * a worker takes no traffic, so it opens no socket unless an operator asks for probes.
+   */
+  CAMPAIGN_WORKER_HEALTH_PORT: z.coerce.number().int().min(0).max(65_535).default(0),
+  /** Where the probe port binds. An orchestrator probes the pod address, not loopback. */
+  CAMPAIGN_WORKER_HEALTH_HOST: z.string().min(1).default("0.0.0.0"),
+  /**
+   * The request body ceiling for Campaign create, which is the only route allowed past the
+   * global 1 MiB limit.
+   *
+   * 16 MiB by default: enough for the contracted 10,000 contacts each carrying a name and a
+   * realistic set of dynamic variables, and far below the File upload ceiling. See
+   * `campaign-create-body.ts` for why the global limit is not raised instead.
+   */
+  CAMPAIGN_MAX_CREATE_BODY_BYTES: z.coerce.number().int().min(1_048_576).max(67_108_864).default(16_777_216),
   /** How stale a SIP binding's last observation may get before it is checked again. */
   TELEPHONY_SIP_RECONCILE_INTERVAL_MS: z.coerce.number().int().min(30_000).max(3_600_000).default(300_000),
   /**
@@ -137,12 +175,12 @@ const EnvSchema = z.object({
   RUNTIME_EXECUTION_HEARTBEAT_SECONDS: z.coerce.number().int().min(2).max(60).default(10),
   RUNTIME_PARTICIPANT_WAIT_SECONDS: z.coerce.number().int().min(15).max(900).default(120),
   RUNTIME_WORKER_START_TIMEOUT_SECONDS: z.coerce.number().int().min(15).max(900).default(60),
-  /**
-   * Deployment assertion, not an application shortcut. When true, the runtime worker's
-   * network namespace MUST already route outbound Tool traffic through Acalys-owned fixed
-   * egress. Tool admission refuses static-egress configurations while this is false.
-   */
+  /** @deprecated Kept only to reject assertion-only deployments during migration. */
   RUNTIME_STATIC_EGRESS_AVAILABLE: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  /** CONNECT proxy whose infrastructure route owns the advertised fixed public addresses. */
+  OUTBOUND_STATIC_EGRESS_PROXY_URL: z.string().trim().default(""),
+  /** Comma-separated public IP literals/CIDRs customers may allowlist. */
+  OUTBOUND_STATIC_EGRESS_PUBLIC_ADDRESSES: z.string().trim().default(""),
   DEEPGRAM_API_KEY: z.string().default(""),
   OPENAI_API_KEY: z.string().default(""),
   ACALYS_MANAGED_VOICE_MODEL: z.string().trim().min(1).max(160).default("aura-2-orion-en"),
@@ -225,6 +263,26 @@ const EnvSchema = z.object({
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(8).default(0),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
 }).superRefine((value, ctx) => {
+  let staticEgressConfigured = false;
+  try {
+    staticEgressConfigured = parseStaticEgressConfiguration({
+      proxyUrl: value.OUTBOUND_STATIC_EGRESS_PROXY_URL,
+      advertisedPublicAddresses: value.OUTBOUND_STATIC_EGRESS_PUBLIC_ADDRESSES,
+    }) !== null;
+  } catch (error) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["OUTBOUND_STATIC_EGRESS_PROXY_URL"],
+      message: (error as Error).message,
+    });
+  }
+  if (value.RUNTIME_STATIC_EGRESS_AVAILABLE && !staticEgressConfigured) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["RUNTIME_STATIC_EGRESS_AVAILABLE"],
+      message: "A boolean assertion cannot provide static egress. Configure the shared outbound proxy and advertised public addresses.",
+    });
+  }
   if (value.SESSION_IDLE_TTL_SECONDS > value.SESSION_TTL_SECONDS) {
     ctx.addIssue({
       code: "custom",

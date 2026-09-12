@@ -13,6 +13,8 @@ const ScopeSchema = z.enum([
   "tool:write",
   "call:read",
   "call:write",
+  "campaign:read",
+  "campaign:write",
 ]);
 
 const ApiKeyOriginSchema = z.string().trim().min(1).max(2048).superRefine((value, context) => {

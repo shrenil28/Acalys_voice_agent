@@ -115,6 +115,19 @@ export type ResolvedOAuthCredential = {
   scope: string;
 };
 
+/** Runtime-only projection for generic customer-server authentication. */
+export type ResolvedServerAuthCredential = {
+  id: string;
+  orgId: string;
+  kind: "oauth2" | "hmac" | "bearer";
+  secretVersion: number;
+  encryptionEnabled: boolean;
+  secret: string;
+  tokenUrl: string | null;
+  clientId: string | null;
+  scope: string;
+};
+
 @Injectable()
 export class CredentialService {
   constructor(
@@ -757,6 +770,43 @@ export class CredentialService {
       tokenUrl: row.tokenUrl,
       clientId: row.clientId,
       clientSecret,
+      scope: row.scope ?? "",
+    };
+  }
+
+  /**
+   * Resolve any credential that may authenticate an outbound request to the customer's server.
+   *
+   * This is deliberately runtime-only: callers receive plaintext only inside the backend
+   * process, and controllers never expose this method. Deleted credentials disappear from the
+   * result immediately, so revocation applies to the very next request; rotations advance the
+   * returned version so token caches cannot keep using the superseded secret.
+   */
+  async resolveServerAuthCredential(orgId: string, id: string): Promise<ResolvedServerAuthCredential> {
+    const [row] = await this.database.db.select().from(organizationCredentials)
+      .where(and(
+        eq(organizationCredentials.id, id),
+        eq(organizationCredentials.orgId, orgId),
+        eq(organizationCredentials.family, "server_auth"),
+        isNull(organizationCredentials.deletedAt),
+      ))
+      .limit(1);
+    if (!row) throw Errors.notFound("credential");
+    if (row.kind !== "oauth2" && row.kind !== "hmac" && row.kind !== "bearer") {
+      throw new ApiError(500, "CREDENTIAL_KIND_MISMATCH", "Credential cannot authenticate a customer server.");
+    }
+    if (row.kind === "oauth2" && (row.tokenUrl === null || row.clientId === null)) {
+      throw new ApiError(500, "CREDENTIAL_CONFIGURATION_INVALID", "OAuth2 credential configuration is incomplete.");
+    }
+    return {
+      id: row.id,
+      orgId: row.orgId,
+      kind: row.kind,
+      secretVersion: row.secretVersion,
+      encryptionEnabled: row.encryptionEnabled,
+      secret: this.decryptSecret(row),
+      tokenUrl: row.tokenUrl,
+      clientId: row.clientId,
       scope: row.scope ?? "",
     };
   }

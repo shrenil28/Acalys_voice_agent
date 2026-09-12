@@ -4,10 +4,12 @@ import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { Database } from "../../common/db/database.js";
 import { callRuntimeResolutions, organizationCredentials, toolVersionHttpHeaders, toolVersions } from "../../common/db/schema.js";
 import { isPublicHttpsUrl, isSafeHttpFieldName, isSafeHttpFieldValue } from "../../common/security/outbound-http.js";
+import { parseStaticEgressConfiguration } from "../../common/security/static-egress.js";
 import { env } from "../../config/env.js";
 import { credentialAad } from "../credentials/credential.service.js";
 import { hasCapability, type CredentialKind } from "../credentials/credential-policy.js";
 import { MAX_TOOL_REQUEST_BYTES } from "./runtime-http-tool-client.js";
+import { validateTemplate } from "./runtime-template.js";
 import {
   toolVersionEnvelopeHash,
   toolVersionHeaderAad,
@@ -60,8 +62,32 @@ export type UnresolvableRuntimeTool = {
   reason: string;
 };
 
+/**
+ * A published voicemail Tool this runtime can perform: speak a message, then end the call.
+ *
+ * Deliberately a sibling of the HTTP shape rather than a variant of it. Nothing about a
+ * voicemail -- no URL, no credential, no headers, no response mapping -- overlaps with an
+ * outbound request, and widening that type would make every HTTP path handle a case it cannot
+ * reach.
+ */
+export type ResolvedVoicemailTool = {
+  toolId: string;
+  versionId: string;
+  name: string;
+  description: string;
+  /**
+   * `custom` speaks `script`; `assistant` speaks the Assistant's own `voicemailMessage`, which
+   * only the admitted snapshot knows; `skip` ends the call without leaving a message.
+   */
+  mode: "custom" | "assistant" | "skip";
+  /** Liquid, rendered against the call's variable bag at the moment it is spoken. Empty for
+   * `assistant`, whose text comes from the snapshot, and for `skip`. */
+  script: string;
+};
+
 export type RuntimeToolResolution = {
   executable: ResolvedRuntimeTool[];
+  voicemail: ResolvedVoicemailTool[];
   unresolvable: UnresolvableRuntimeTool[];
 };
 
@@ -96,8 +122,21 @@ export class RuntimeToolResolutionService {
       .from(callRuntimeResolutions)
       .where(and(eq(callRuntimeResolutions.orgId, orgId), eq(callRuntimeResolutions.callId, callId)))
       .limit(1);
-    const admitted = resolution?.toolVersions ?? [];
-    if (admitted.length === 0) return { executable: [], unresolvable: [] };
+    return this.resolveAdmitted(orgId, resolution?.toolVersions ?? []);
+  }
+
+  /**
+   * Resolves Tool versions that have not been frozen onto a Call yet.
+   *
+   * The same judgment `resolve` makes, for a caller that needs it BEFORE a Call exists -- a
+   * Campaign refusing at create a target none of its contacts could ever run. One function, so
+   * "would this execute?" can never be answered differently up front than at admission.
+   */
+  async resolveAdmitted(
+    orgId: string,
+    admitted: ReadonlyArray<{ toolId: string; toolVersionId: string }>,
+  ): Promise<RuntimeToolResolution> {
+    if (admitted.length === 0) return { executable: [], voicemail: [], unresolvable: [] };
 
     const versionIds = admitted.map((entry) => entry.toolVersionId);
     const rows = await this.database.db.select().from(toolVersions).where(and(
@@ -130,6 +169,7 @@ export class RuntimeToolResolutionService {
     }
 
     const executable: ResolvedRuntimeTool[] = [];
+    const voicemail: ResolvedVoicemailTool[] = [];
     const unresolvable: UnresolvableRuntimeTool[] = [];
     const modelNames = new Set<string>();
 
@@ -158,6 +198,23 @@ export class RuntimeToolResolutionService {
         continue;
       }
       modelNames.add(snapshot.name);
+
+      if (snapshot.apiType === "voicemail") {
+        const refusal = voicemailRefusal(snapshot.document.voicemail);
+        if (refusal) {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: refusal });
+          continue;
+        }
+        voicemail.push({
+          toolId: entry.toolId,
+          versionId: row.id,
+          name: snapshot.name,
+          description: snapshot.description,
+          mode: snapshot.document.voicemail.mode as ResolvedVoicemailTool["mode"],
+          script: snapshot.document.voicemail.script,
+        });
+        continue;
+      }
 
       if (!HTTP_API_TYPES.has(snapshot.apiType)) {
         unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: `unsupported_api_type:${snapshot.apiType}` });
@@ -339,7 +396,12 @@ export class RuntimeToolResolutionService {
         });
         continue;
       }
-      if (fn.staticIps && !env().RUNTIME_STATIC_EGRESS_AVAILABLE) {
+      const config = env();
+      const staticEgress = parseStaticEgressConfiguration({
+        proxyUrl: config.OUTBOUND_STATIC_EGRESS_PROXY_URL,
+        advertisedPublicAddresses: config.OUTBOUND_STATIC_EGRESS_PUBLIC_ADDRESSES,
+      });
+      if (fn.staticIps && !staticEgress) {
         unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "static_egress_unavailable" });
         continue;
       }
@@ -402,7 +464,7 @@ export class RuntimeToolResolutionService {
       });
     }
 
-    return { executable, unresolvable };
+    return { executable, voicemail, unresolvable };
   }
 
   /** Resolves one credential to its typed runtime contract, or a secret-free refusal reason. */
@@ -582,4 +644,25 @@ function coerceSchemaEnum(type: string, values: string[]): unknown[] | typeof IN
     }
   }
   return output;
+}
+
+/**
+ * Why a published voicemail Tool cannot run here, or null when it can.
+ *
+ * Each refusal is a mode this runtime would otherwise have to fake. Refused at admission, where
+ * the cost is one Call that never starts with a reason naming the Tool, rather than on the
+ * voicemail itself -- a recording that cannot be taken back.
+ */
+export function voicemailRefusal(config: { mode: string; script: string; beepDetection: boolean }): string | null {
+  // `assistant` mode is judged where its text lives -- on the admitted Assistant snapshot, which
+  // this resolution cannot see. `runtimeToolSetIssues` refuses it when no message is authored.
+  // Waiting for the beep needs a carrier signal this deployment does not receive. Speaking
+  // without it clips the start of the message into the greeting -- the exact failure the
+  // customer enabled beep detection to avoid -- so it is refused rather than quietly ignored.
+  if (config.beepDetection) return "voicemail_beep_detection_unavailable";
+  if (config.mode === "skip" || config.mode === "assistant") return null;
+  if (config.mode !== "custom") return "voicemail_mode_unsupported";
+  if (config.script.trim() === "") return "voicemail_script_empty";
+  if (!validateTemplate(config.script).valid) return "voicemail_script_invalid";
+  return null;
 }

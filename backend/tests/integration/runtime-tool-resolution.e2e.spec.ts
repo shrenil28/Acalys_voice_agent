@@ -174,7 +174,7 @@ describe.sequential("runtime tool resolution", () => {
 
   it("returns nothing for a Call that admitted no Tools", async () => {
     const callId = await callUsing([], "No Tools Assistant");
-    expect(await resolver.resolve(orgId, callId)).toEqual({ executable: [], unresolvable: [] });
+    expect(await resolver.resolve(orgId, callId)).toEqual({ executable: [], voicemail: [], unresolvable: [] });
   });
 
   it("resolves the exact version the Call was admitted with", async () => {
@@ -566,7 +566,7 @@ describe.sequential("runtime tool resolution", () => {
 
     // The resolution row is org-scoped, so a foreign reader sees nothing at all rather than
     // another tenant's Tool configuration.
-    expect(await resolver.resolve(foreignOrgId, callId)).toEqual({ executable: [], unresolvable: [] });
+    expect(await resolver.resolve(foreignOrgId, callId)).toEqual({ executable: [], voicemail: [], unresolvable: [] });
   });
 
   it("refuses an api type this runtime cannot execute", async () => {
@@ -579,6 +579,52 @@ describe.sequential("runtime tool resolution", () => {
       toolId: tool.id,
       reason: "unsupported_api_type:query",
     });
+  });
+
+  it("resolves a published voicemail Tool into something the runtime performs", async () => {
+    const tool = await publishedTool("leave_voicemail", "voicemail", undefined, undefined, {}, {
+      voicemail: { mode: "custom", script: "Hi {{name}}, this is Acme.", beepDetection: false },
+    });
+    const callId = await callUsing([tool.id], "Voicemail Assistant");
+
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.unresolvable).toEqual([]);
+    expect(resolved.executable).toEqual([]);
+    expect(resolved.voicemail).toEqual([{
+      toolId: tool.id,
+      versionId: tool.versionId,
+      name: "leave_voicemail",
+      description: expect.any(String),
+      mode: "custom",
+      // Frozen with the admitted version, rendered only when spoken.
+      script: "Hi {{name}}, this is Acme.",
+    }]);
+  });
+
+  it("refuses a voicemail Tool whose mode this runtime would have to fake", async () => {
+    const withBeep = await publishedTool("vm_beep", "voicemail", undefined, undefined, {}, {
+      voicemail: { mode: "custom", script: "Hi.", beepDetection: true },
+    });
+    const callId = await callUsing([withBeep.id], "Unrunnable Voicemail Assistant");
+
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.voicemail).toEqual([]);
+    expect(resolved.unresolvable).toEqual([
+      expect.objectContaining({ toolId: withBeep.id, reason: "voicemail_beep_detection_unavailable" }),
+    ]);
+  });
+
+  it("resolves an assistant-mode Tool, whose message only the Assistant snapshot knows", async () => {
+    // Resolution sees Tools, not Assistants. Judging this mode here would mean guessing; the
+    // Tool set refuses it at admission when the Assistant has authored no message.
+    const fromAssistant = await publishedTool("vm_assistant_mode", "voicemail", undefined, undefined, {}, {
+      voicemail: { mode: "assistant", script: "", beepDetection: false },
+    });
+    const callId = await callUsing([fromAssistant.id], "Assistant Voicemail Assistant");
+
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.unresolvable).toEqual([]);
+    expect(resolved.voicemail).toEqual([expect.objectContaining({ toolId: fromAssistant.id, mode: "assistant", script: "" })]);
   });
 
   it("refuses rather than substituting when the admitted version is gone", async () => {
