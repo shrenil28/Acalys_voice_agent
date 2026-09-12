@@ -225,14 +225,38 @@ test("a structured output created in the UI extracts a real value onto a real ca
     .toBeGreaterThan(0);
 
   /**
+   * The API layer, between the database and the screen.
+   *
+   * Asserted separately because "the value is in PostgreSQL" and "the value reached the
+   * browser" are different claims with different owners, and a single failing UI locator cannot
+   * tell them apart.
+   */
+  const detail = await api(page, `/calls/${callId}`);
+  const outputs = (detail.body?.artifact?.structuredOutputs ?? {}) as Record<string, { name: string; result: unknown }>;
+  const entry = Object.values(outputs).find((candidate) => candidate.name === "booking_made");
+  expect(entry, `artifact.structuredOutputs did not carry booking_made: ${JSON.stringify(detail.body?.artifact)}`)
+    .toBeTruthy();
+  expect(entry!.result, `unexpected result shape: ${JSON.stringify(entry)}`).toBe(true);
+
+  /**
    * And the screen shows that same value, scoped to the card that owns it.
    *
    * Scoped rather than a bare page-wide `getByText("true")`: "true" is four letters that appear
    * in plenty of incidental places, so an unscoped match can pass for reasons unrelated to this
    * output -- which is exactly how a green test hides a broken one.
+   *
+   * On failure the panel's own markup is reported, because "could not find the text true" says
+   * nothing about WHY, and this assertion has already cost two CI runs that each only proved it
+   * was still red.
    */
   const card = page.locator("section").filter({ hasText: "booking_made" });
-  await expect(card.getByText("true", { exact: true })).toBeVisible({ timeout: 10_000 });
+  try {
+    await expect(card.getByText("true", { exact: true })).toBeVisible({ timeout: 10_000 });
+  } catch (error) {
+    const rendered = await page.locator("section").filter({ hasText: "booking_made" }).first()
+      .innerHTML().catch(() => "(no matching section in the DOM)");
+    throw new Error(`${(error as Error).message}\n\nRendered card markup:\n${rendered}`);
+  }
 
   // And it is durable, not component state.
   await page.reload();
