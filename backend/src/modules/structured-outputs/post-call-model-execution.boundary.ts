@@ -83,13 +83,24 @@ export const POST_CALL_MODEL_EXECUTION = Symbol("POST_CALL_MODEL_EXECUTION");
  *
  * When Anthropic or Google become executable, they are added HERE and nothing else changes.
  */
-const EXECUTABLE_PROVIDERS: Record<string, { defaultModel: string; baseUrl: string; platformAccount: "openai" }> = {
+const EXECUTABLE_PROVIDERS: Record<string, { defaultModel: string; platformAccount: "openai" }> = {
   openai: {
     defaultModel: "gpt-4.1-mini",
-    baseUrl: "https://api.openai.com/v1",
     platformAccount: "openai",
   },
 };
+
+/**
+ * Where an OpenAI-compatible request goes.
+ *
+ * Deployment configuration rather than a constant: the same code drives OpenAI, Azure OpenAI
+ * and any OpenAI-compatible gateway, and a deployment without a direct OpenAI account can still
+ * run real extractions. The run record always reports the model the provider said it ran, so
+ * pointing this elsewhere never makes the API claim something untrue.
+ */
+function baseUrlFor(provider: string): string {
+  return provider === "openai" ? env().OPENAI_BASE_URL.replace(/\/$/, "") : "";
+}
 
 /**
  * The Acalys managed default extraction model.
@@ -127,7 +138,7 @@ export class OpenAiCompatibleModelExecution implements PostCallModelExecutionBou
 
     let response: Response;
     try {
-      response = await fetch(`${entry.baseUrl}/chat/completions`, {
+      response = await fetch(`${baseUrlFor(request.provider)}/chat/completions`, {
         method: "POST",
         headers: {
           "content-type": "application/json",

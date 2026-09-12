@@ -183,6 +183,20 @@ const EnvSchema = z.object({
   OUTBOUND_STATIC_EGRESS_PUBLIC_ADDRESSES: z.string().trim().default(""),
   DEEPGRAM_API_KEY: z.string().default(""),
   OPENAI_API_KEY: z.string().default(""),
+  /**
+   * The OpenAI-COMPATIBLE endpoint extraction talks to.
+   *
+   * Defaults to OpenAI itself. An operator may point it at Azure OpenAI or another
+   * OpenAI-compatible gateway, which is also how a deployment without a direct OpenAI account
+   * runs real extractions.
+   *
+   * Validated as an https URL and nothing more. This is deliberately NOT held to the
+   * private-address rules that govern customer-supplied URLs: this value comes from the same
+   * operator who supplies DATABASE_URL, so it is already inside the trust boundary, and a
+   * self-hosted gateway on a private network is a legitimate deployment. No customer-supplied
+   * input reaches it -- if that ever changes, it needs an egress guard first.
+   */
+  OPENAI_BASE_URL: z.string().trim().default("https://api.openai.com/v1"),
   ACALYS_MANAGED_VOICE_MODEL: z.string().trim().min(1).max(160).default("aura-2-orion-en"),
   /* --- Files + Knowledge Bases ---------------------------------------------------- */
   /**
@@ -427,6 +441,22 @@ const EnvSchema = z.object({
       code: "custom",
       path: ["STRUCTURED_OUTPUT_MODEL_EXECUTION"],
       message: "The deterministic structured-output executor is a test double and cannot run in production. Configure a real model provider, or disable STRUCTURED_OUTPUT_ANALYSIS_ENABLED.",
+    });
+  }
+  // Parsed rather than prefix-matched: "https://" passes a regex test while being an unusable
+  // URL, and the failure would surface as a confusing fetch error at extraction time instead
+  // of at boot.
+  let openAiBaseUrl: URL | null = null;
+  try {
+    openAiBaseUrl = new URL(value.OPENAI_BASE_URL);
+  } catch {
+    openAiBaseUrl = null;
+  }
+  if (!openAiBaseUrl || openAiBaseUrl.protocol !== "https:" || !openAiBaseUrl.hostname) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["OPENAI_BASE_URL"],
+      message: "OPENAI_BASE_URL must be an absolute https URL.",
     });
   }
   if (value.STRUCTURED_OUTPUT_ANALYSIS_ENABLED
