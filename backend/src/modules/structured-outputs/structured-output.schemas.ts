@@ -200,7 +200,17 @@ const CreateBodySchema = z.object({
   description: DescriptionSchema.optional(),
   type: z.enum(["ai", "regex"]).default("ai"),
   regex: RegexSchema.optional(),
-  model: ExtractionModelSchema.optional(),
+  /**
+   * `null` and omitted both mean "the Acalys managed default extraction model".
+   *
+   * Nullable on create, not only on update. A client that reads a definition, changes a field
+   * and posts the whole object back is sending the shape it was given -- and a saved definition
+   * with no model reports `model: null`. Accepting that on update while refusing it on create
+   * made the same value legal or illegal depending on which verb carried it, which is not a
+   * rule anyone can hold in their head. The dashboard's "Use default (Acalys managed)" sends
+   * exactly this.
+   */
+  model: ExtractionModelSchema.nullable().optional(),
   compliancePlan: ComplianceOverrideSchema.optional(),
   /** `null` clears a saved gate; omitted and `[]` both mean "no user-defined gate". */
   conditions: ConditionsSchema.nullable().optional(),

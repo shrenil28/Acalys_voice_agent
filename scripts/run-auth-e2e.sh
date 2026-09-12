@@ -11,7 +11,10 @@ TLS_KEY="${ACALYS_E2E_TLS_KEY:-/tmp/acalys-e2e.key}"
 TLS_CERT="${ACALYS_E2E_TLS_CERT:-/tmp/acalys-e2e.crt}"
 # Ports are overridable so this harness can run alongside a developer's dev servers
 # instead of silently binding the same ports and testing the wrong stack.
+PROVIDER_STUB_LOG="${ACALYS_E2E_PROVIDER_STUB_LOG:-/tmp/acalys-e2e-provider-stub.log}"
+STRUCTURED_WORKER_LOG="${ACALYS_E2E_STRUCTURED_WORKER_LOG:-/tmp/acalys-e2e-structured-output-worker.log}"
 BACKEND_PORT="${ACALYS_E2E_BACKEND_PORT:-4100}"
+PROVIDER_STUB_PORT="${ACALYS_E2E_PROVIDER_PORT:-4400}"
 NEXT_PORT="${ACALYS_E2E_NEXT_PORT:-3000}"
 TLS_PORT="${ACALYS_E2E_TLS_PORT:-3443}"
 BACKEND_URL="${ACALYS_E2E_BACKEND_URL:-http://127.0.0.1:${BACKEND_PORT}}"
@@ -26,6 +29,24 @@ FRONTEND_URL="${PLAYWRIGHT_BASE_URL:-https://localhost:${TLS_PORT}}"
 SHARED_SECRET="$DASHBOARD_GATEWAY_SHARED_SECRET"
 
 export NODE_ENV=production
+# --- Structured Output post-call analysis -------------------------------------------------
+#
+# The backend runs its REAL production executor here, not the deterministic test double: the
+# environment refuses to boot with the double under NODE_ENV=production, precisely so a double
+# can never answer a customer's extraction, and that guard is not relaxed for a test.
+#
+# What is replaced is the NETWORK, and only the network. OPENAI_BASE_URL already exists because
+# the same adapter drives OpenAI, Azure OpenAI and any compatible gateway; pointing it at the
+# local stub swaps the remote provider for a hermetic one and leaves every other layer real.
+export STRUCTURED_OUTPUT_ANALYSIS_ENABLED=true
+export STRUCTURED_OUTPUT_MODEL_EXECUTION=openai
+# 127.0.0.1 rather than "localhost": the stub binds v4 only, and localhost resolves to ::1
+# first on some hosts, which would fail as a connection refused that looks like a stub crash.
+export OPENAI_BASE_URL="https://127.0.0.1:${PROVIDER_STUB_PORT}/v1"
+export OPENAI_API_KEY="${ACALYS_E2E_PROVIDER_KEY:-e2e-local-stub-key}"
+# Poll fast: the browser is waiting on a real worker, and a 2s production cadence turns every
+# assertion into a timeout race for no added fidelity.
+export STRUCTURED_OUTPUT_WORKER_POLL_INTERVAL_MS=500
 export HOST=127.0.0.1
 export PORT="$BACKEND_PORT"
 export DASHBOARD_ORIGIN="${DASHBOARD_ORIGIN:-$FRONTEND_URL}"
@@ -120,12 +141,16 @@ cleanup() {
   if [[ -f "$BACKEND_PID_FILE" ]]; then backend_pid="$(cat "$BACKEND_PID_FILE" 2>/dev/null || true)"; fi
   terminate_pid "$tls_pid" "TLS ingress" || status=1
   terminate_pid "$frontend_pid" "Next frontend" || status=1
+  terminate_pid "$structured_worker_pid" "Structured Output worker" || status=1
   terminate_pid "$files_worker_pid" "Files ingestion worker" || status=1
+  terminate_pid "$provider_stub_pid" "Hermetic model provider" || status=1
   terminate_pid "$backend_pid" "Nest backend" || status=1
   rm -f "$TLS_KEY" "$TLS_CERT"
   if [[ $status -ne 0 ]]; then
     echo "--- backend log ---" >&2; cat "$BACKEND_LOG" >&2 || true
     echo "--- files worker log ---" >&2; cat "$FILES_WORKER_LOG" >&2 || true
+    echo "--- structured output worker log ---" >&2; cat "$STRUCTURED_WORKER_LOG" >&2 || true
+    echo "--- provider stub log ---" >&2; cat "$PROVIDER_STUB_LOG" >&2 || true
     echo "--- frontend log ---" >&2; cat "$FRONTEND_LOG" >&2 || true
     echo "--- TLS ingress log ---" >&2; cat "$TLS_LOG" >&2 || true
   fi
@@ -149,6 +174,16 @@ openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
   -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' \
   -keyout "$TLS_KEY" -out "$TLS_CERT" >/dev/null 2>&1
 
+# Trusting that ONE certificate is what lets the provider adapter keep its production https
+# requirement, instead of the suite disabling TLS verification globally and thereby disabling it
+# for every other outbound call too. Exported here rather than earlier: the file must exist, or
+# every node process warns that it could not load it.
+export NODE_EXTRA_CA_CERTS="$TLS_CERT"
+
+# The hermetic provider, standing in for the external model gateway and nothing else.
+node "$ROOT/scripts/e2e-openai-stub.mjs" >>"$PROVIDER_STUB_LOG" 2>&1 &
+provider_stub_pid=$!
+
 (
   cd "$ROOT/backend"
   exec node dist/main.js
@@ -167,6 +202,16 @@ printf '%s' "$backend_pid" >"$BACKEND_PID_FILE"
 ) >>"$FILES_WORKER_LOG" 2>&1 &
 files_worker_pid=$!
 
+# Post-call analysis runs in its own process in production, the same way file ingestion does:
+# extraction calls an external provider on a lease, and a worker that dies must return its work
+# rather than take the API down with it. Running it here is what lets the browser suite observe
+# a structured output result that a separate process genuinely produced.
+(
+  cd "$ROOT/backend"
+  exec node dist/bin/structured-output-worker.js
+) >>"$STRUCTURED_WORKER_LOG" 2>&1 &
+structured_worker_pid=$!
+
 (
   cd "$ROOT/frontend"
   exec ./node_modules/.bin/next start -H 127.0.0.1 -p "$NEXT_PORT"
@@ -176,6 +221,7 @@ frontend_pid=$!
 ACALYS_TLS_KEY="$TLS_KEY" ACALYS_TLS_CERT="$TLS_CERT" ACALYS_TLS_PROXY_PORT="$TLS_PORT" ACALYS_TLS_UPSTREAM_PORT="$NEXT_PORT" node "$ROOT/scripts/https-proxy.mjs" >>"$TLS_LOG" 2>&1 &
 tls_pid=$!
 
+wait_http "https://127.0.0.1:${PROVIDER_STUB_PORT}/healthz" "Hermetic model provider"
 wait_http "$BACKEND_URL/livez" "Backend liveness"
 wait_http "$BACKEND_URL/readyz" "Backend readiness"
 wait_http "$FRONTEND_URL/login" "TLS/Next frontend"
