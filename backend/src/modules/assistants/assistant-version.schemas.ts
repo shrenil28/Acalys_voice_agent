@@ -88,28 +88,102 @@ export const AssistantVersionSnapshotV1Schema = AssistantVersionSnapshotBaseSche
   schemaVersion: z.literal(1),
 }).strict();
 
-export const AssistantVersionSnapshotV2Schema = AssistantVersionSnapshotBaseSchema.extend({
-  schemaVersion: z.literal(2),
-  reusableTools: z.array(AssistantReusableToolSnapshotSchema).max(100),
-}).strict().superRefine((value, ctx) => {
+function assertToolsAttachedOnce(
+  reusableTools: readonly { toolId: string }[],
+  ctx: z.RefinementCtx,
+): void {
   const seen = new Set<string>();
-  value.reusableTools.forEach((binding, index) => {
+  reusableTools.forEach((binding, index) => {
     if (seen.has(binding.toolId)) {
       ctx.addIssue({ code: "custom", path: ["reusableTools", index, "toolId"], message: "A Tool may be attached only once per Assistant version." });
     }
     seen.add(binding.toolId);
   });
+}
+
+export const AssistantVersionSnapshotV2Schema = AssistantVersionSnapshotBaseSchema.extend({
+  schemaVersion: z.literal(2),
+  reusableTools: z.array(AssistantReusableToolSnapshotSchema).max(100),
+}).strict().superRefine((value, ctx) => assertToolsAttachedOnce(value.reusableTools, ctx));
+
+/**
+ * The Assistant's structured-output plan, frozen at publish.
+ *
+ * Saved outputs are frozen as IDENTITIES, not as copies: a saved definition is a shared
+ * resource with its own revision history, and copying it here would mean an edit to it never
+ * reached a published Assistant. Which REVISION of it a given Call runs is pinned at Call
+ * admission instead, which is the same "Latest resolves at admission" rule reusable Tools use.
+ *
+ * Inline outputs are frozen as complete definitions, because there is nothing else to
+ * reference: they belong to this Assistant version and to nothing else.
+ */
+export const AssistantArtifactPlanSnapshotSchema = z.object({
+  structuredOutputIds: z.array(z.string().trim().min(1).max(100)).max(50),
+  structuredOutputs: z.array(z.record(z.string(), z.unknown())).max(50),
+}).strict();
+
+export type AssistantArtifactPlanSnapshot = z.infer<typeof AssistantArtifactPlanSnapshotSchema>;
+
+/**
+ * V3 adds the artifact plan, and adds it as a REQUIRED field rather than an optional one.
+ *
+ * Optional would have been cheaper -- no new schema version, no hash change -- and wrong. An
+ * absent optional plan is indistinguishable from an empty one, so publishing a draft that
+ * detached every structured output would have been read as "this version says nothing about
+ * structured outputs" and preserved the old attachment. Detaching would silently not work.
+ *
+ * The cost is that the first publish of an existing Assistant after this ships mints a version
+ * whose only change is that it now records the plan. That is an honest record of a real change
+ * in what the snapshot describes.
+ */
+export const AssistantVersionSnapshotV3Schema = AssistantVersionSnapshotBaseSchema.extend({
+  schemaVersion: z.literal(3),
+  reusableTools: z.array(AssistantReusableToolSnapshotSchema).max(100),
+  artifactPlan: AssistantArtifactPlanSnapshotSchema,
+}).strict().superRefine((value, ctx) => {
+  assertToolsAttachedOnce(value.reusableTools, ctx);
+  const seen = new Set<string>();
+  value.artifactPlan.structuredOutputIds.forEach((id, index) => {
+    if (seen.has(id)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["artifactPlan", "structuredOutputIds", index],
+        message: "A structured output may be attached only once per Assistant version.",
+      });
+    }
+    seen.add(id);
+  });
 });
 
 /**
- * V1 predates reusable first-class Tool bindings. Restoring a V1 snapshot therefore preserves
- * the Assistant's current reusable Tool selections instead of interpreting absence as "detach all".
- * V2 snapshots version those selections explicitly.
+ * V1 predates reusable first-class Tool bindings, and V2 predates artifact plans. Restoring
+ * either therefore PRESERVES the dimension it does not own rather than reading absence as
+ * "detach all" -- the same rule in both cases, for the same reason.
  */
 export const AssistantVersionSnapshotSchema = z.discriminatedUnion("schemaVersion", [
   AssistantVersionSnapshotV1Schema,
   AssistantVersionSnapshotV2Schema,
+  AssistantVersionSnapshotV3Schema,
 ]);
+
+/** Reusable Tool selections a snapshot owns, or null when it predates them (V1). */
+export function snapshotReusableTools(
+  snapshot: AssistantVersionSnapshot,
+): AssistantReusableToolSnapshot[] | null {
+  return snapshot.schemaVersion === 1 ? null : snapshot.reusableTools.map((tool) => ({ ...tool }));
+}
+
+/** The artifact plan a snapshot owns, or null when it predates them (V1, V2). */
+export function snapshotArtifactPlan(
+  snapshot: AssistantVersionSnapshot,
+): AssistantArtifactPlanSnapshot | null {
+  return snapshot.schemaVersion === 3
+    ? {
+      structuredOutputIds: [...snapshot.artifactPlan.structuredOutputIds],
+      structuredOutputs: snapshot.artifactPlan.structuredOutputs.map((definition) => ({ ...definition })),
+    }
+    : null;
+}
 
 export const CreateAssistantVersionSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),

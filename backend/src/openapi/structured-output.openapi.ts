@@ -68,6 +68,16 @@ const JSON_SCHEMA_DESCRIPTION = [
 ].join("\n");
 
 export const STRUCTURED_OUTPUT_SCHEMAS: Record<string, unknown> = {
+  ComplianceSettings: {
+    type: "object",
+    required: ["mode", "updatedAt", "description"],
+    properties: {
+      mode: { type: "string", enum: ["off", "hipaa"] },
+      updatedAt: { type: "string", format: "date-time", nullable: true },
+      description: { type: "string", description: "What this mode does, in the platform's own words." },
+    },
+  },
+
   StructuredOutputJsonSchema: {
     type: "object",
     description: JSON_SCHEMA_DESCRIPTION,
@@ -152,7 +162,7 @@ export const STRUCTURED_OUTPUT_SCHEMAS: Record<string, unknown> = {
 
   StructuredOutputModel: {
     type: "object",
-    required: ["provider", "model"],
+    required: ["provider"],
     description: [
       "The model that extracts this output. Omit it to use the Acalys managed default extraction model with default prompts.",
       "",
@@ -162,7 +172,12 @@ export const STRUCTURED_OUTPUT_SCHEMAS: Record<string, unknown> = {
     ].join("\n"),
     properties: {
       provider: { type: "string", enum: ["openai", "anthropic", "anthropic-bedrock", "google", "custom-llm"] },
-      model: { type: "string", maxLength: 100 },
+      model: {
+        type: "string",
+        maxLength: 100,
+        description:
+          "Optional, which is a deliberate superset of the reference platform's required field. Omit it to use this deployment's default extraction model for the chosen provider, resolved at execution time and recorded on the run -- so naming only a provider never causes Acalys to report a model that did not run.",
+      },
       temperature: { type: "number", minimum: 0, maximum: 2 },
       maxTokens: { type: "number", minimum: 50, maximum: 10000 },
       messages: {
@@ -314,6 +329,55 @@ export const STRUCTURED_OUTPUT_SCHEMAS: Record<string, unknown> = {
 };
 
 export const STRUCTURED_OUTPUT_PATHS: Record<string, any> = {
+  "/dashboard/v1/organization/compliance": {
+    get: {
+      tags: ["Organization Compliance"],
+      summary: "Get the organization's storage policy",
+      security: dashboardSecurity,
+      responses: {
+        "200": {
+          description: "The current compliance mode and what it means.",
+          content: { "application/json": { schema: { $ref: "#/components/schemas/ComplianceSettings" } } },
+        },
+        "401": errorResponse("Session missing or invalid"),
+        "403": errorResponse("org:read permission missing"),
+        "429": rateLimitResponse,
+      },
+    },
+    patch: {
+      tags: ["Organization Compliance"],
+      summary: "Set the organization's storage policy",
+      description: [
+        "Compliance mode controls STORAGE BEHAVIOUR and is not a compliance certification.",
+        "",
+        "With `hipaa`, a structured output's extracted value is computed and delivered but never persisted, unless that output sets `compliancePlan.forceStoreOnHipaaEnabled`. It applies to every assistant in the organization; there is no per-assistant setting. Every change is audited.",
+      ].join("\n"),
+      security: dashboardSecurity,
+      requestBody: {
+        required: true,
+        content: {
+          "application/json": {
+            schema: {
+              type: "object",
+              required: ["mode"],
+              properties: { mode: { type: "string", enum: ["off", "hipaa"] } },
+            },
+          },
+        },
+      },
+      responses: {
+        "200": {
+          description: "Updated",
+          content: { "application/json": { schema: { $ref: "#/components/schemas/ComplianceSettings" } } },
+        },
+        "401": errorResponse("Session missing or invalid"),
+        "403": errorResponse("org:write permission missing"),
+        "422": errorResponse("Unknown compliance mode"),
+        "429": rateLimitResponse,
+      },
+    },
+  },
+
   "/structured-output": {
     get: {
       tags: ["Structured Outputs"],

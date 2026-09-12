@@ -98,6 +98,15 @@ export const organizations = pgTable(
       .$type<string[]>()
       .notNull()
       .default([]),
+    /**
+     * The organization's storage policy. `hipaa` stops structured-output results being
+     * persisted unless the output itself opts in with `forceStoreOnHipaaEnabled`.
+     *
+     * Storage behaviour, never a certification: see migration 0086.
+     */
+    complianceMode: text("compliance_mode").$type<"off" | "hipaa">().notNull().default("off"),
+    complianceModeUpdatedAt: timestamp("compliance_mode_updated_at", { withTimezone: true, mode: "date" }),
+    complianceModeUpdatedByUserId: text("compliance_mode_updated_by_user_id"),
     deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
     ...timestamps,
   },

@@ -9,10 +9,12 @@ import {
   assistantDraftRuntimeServerHeaders,
   assistantDraftSecrets,
   assistantRuntimeServerHeaders,
+  assistantDraftStructuredOutputBindings,
   assistantDraftToolBindings,
   assistantDrafts,
   assistantFiles,
   assistantInlineTools,
+  assistantStructuredOutputBindings,
   assistantToolBindings,
   assistantSecrets,
   assistants,
@@ -27,18 +29,22 @@ import { constantTimeEqual } from "../../common/security/hashing.js";
 import { AssistantService } from "./assistant.service.js";
 import {
   AssistantVersionSnapshotSchema,
+  type AssistantArtifactPlanSnapshot,
   type AssistantReusableToolSnapshot,
   type AssistantVersionSnapshot,
   type CreateAssistantVersionInput,
   type PatchAssistantVersionInput,
   type PublishAssistantDraftInput,
   liveAdvancedFromSnapshot,
+  snapshotArtifactPlan,
+  snapshotReusableTools,
 } from "./assistant-version.schemas.js";
 import type { AssistantDraftDiff, AssistantVersionDetail, AssistantVersionDiff, AssistantVersionSummary } from "./assistant-version.types.js";
 import { comparableAssistantSnapshots, diffJson, userVisibleAssistantSnapshot } from "./assistant-version-diff.js";
 import { decodeAssistantPublishReview, encodeAssistantPublishReview } from "./assistant-publish-review.js";
 import type { AssistantWithRevision } from "./assistant.types.js";
 import { AssistantToolBindingService } from "./assistant-tool-binding.service.js";
+import { StructuredOutputBindingService } from "../structured-outputs/structured-output-binding.service.js";
 import { assistantDraftSecretAad, assistantSecretAad } from "./assistant-secret-aad.js";
 import {
   runtimeServerSnapshotToInput,
@@ -73,6 +79,8 @@ type EffectiveAssistantState = {
   toolIds: string[];
   files: AssistantVersionSnapshot["files"];
   reusableTools: AssistantReusableToolSnapshot[];
+  /** Saved structured-output attachments and inline definitions, effective for this caller. */
+  artifactPlan: AssistantArtifactPlanSnapshot;
   secretMode: "inherit" | "replace" | "clear";
 };
 
@@ -83,22 +91,39 @@ function actor(context: WriteContext): { actorType: string; actorId: string } {
   };
 }
 
-function baseSnapshotBytes(snapshot: AssistantVersionSnapshot): Record<string, unknown> {
-  const { schemaVersion: _schemaVersion, ...rest } = snapshot;
-  if ("reusableTools" in rest) {
-    const { reusableTools: _reusableTools, ...base } = rest;
-    return base;
-  }
+/**
+ * A snapshot reduced to the dimensions a given schema version actually owns.
+ *
+ * `schemaVersion` itself is always dropped: comparing a freshly built V3 against a published
+ * V2 must not report a difference merely because the schema grew a field the older version
+ * could not have carried.
+ */
+function comparableBytes(
+  snapshot: AssistantVersionSnapshot,
+  owns: { reusableTools: boolean; artifactPlan: boolean },
+): Record<string, unknown> {
+  const { schemaVersion: _schemaVersion, ...rest } = snapshot as Record<string, unknown> & {
+    schemaVersion: number;
+  };
+  if (!owns.reusableTools) delete rest.reusableTools;
+  if (!owns.artifactPlan) delete rest.artifactPlan;
   return rest;
 }
 
-/** Legacy V1 snapshots did not version reusable Tool selections, so equivalence intentionally
- * compares only the dimensions V1 actually owned. V2 comparisons include every versioned byte. */
+/**
+ * Whether materialized state already equals a selected snapshot.
+ *
+ * Equivalence is judged only over what the SELECTED snapshot owns. V1 did not version reusable
+ * Tool selections and V2 did not version the artifact plan, so holding either to a dimension it
+ * never described would report every old version as permanently divergent -- and publishing or
+ * restoring one would "repair" state it was never meant to speak for.
+ */
 function materializedMatchesSnapshot(materialized: AssistantVersionSnapshot, selected: AssistantVersionSnapshot): boolean {
-  if (selected.schemaVersion === 1) {
-    return canonicalJson(baseSnapshotBytes(materialized)) === canonicalJson(baseSnapshotBytes(selected));
-  }
-  return canonicalJson(materialized) === canonicalJson(selected);
+  const owns = {
+    reusableTools: selected.schemaVersion >= 2,
+    artifactPlan: selected.schemaVersion >= 3,
+  };
+  return canonicalJson(comparableBytes(materialized, owns)) === canonicalJson(comparableBytes(selected, owns));
 }
 
 function toSummary(row: VersionRow, currentPublishedVersionId: string | null): AssistantVersionSummary {
@@ -126,6 +151,7 @@ export class AssistantVersionService {
     private readonly encryption: EncryptionService,
     private readonly assistantsService: AssistantService,
     private readonly toolBindings: AssistantToolBindingService,
+    private readonly structuredOutputBindings: StructuredOutputBindingService,
   ) {}
 
   async list(orgId: string, assistantId: string): Promise<AssistantVersionSummary[]> {
@@ -936,16 +962,24 @@ export class AssistantVersionService {
       const snapshot = verifyAssistantVersionSnapshot(sourceVersion);
       const { snapshot: materializedSnapshot } = await this.buildEffectiveSnapshot(tx, orgId, assistant);
       const materializedMatchesSource = materializedMatchesSnapshot(materializedSnapshot, snapshot);
-      // V1 history did not own reusable Tool selections. When an old historical version becomes a
-      // brand-new current version, upgrade the new snapshot to V2 by preserving the Tool bindings
-      // that are materialized immediately before restore. This makes the new current version a
-      // complete description of live state without rewriting the immutable V1 source checkpoint.
-      const restoredSnapshot: AssistantVersionSnapshot = snapshot.schemaVersion === 2
+      /**
+       * A historical version becomes a brand-new CURRENT version, so it must be a complete
+       * description of live state -- and older schema versions are not complete.
+       *
+       * V1 did not own reusable Tool selections; V2 did not own the artifact plan. Each missing
+       * dimension is filled from what is materialized immediately before the restore, never
+       * from empty: reading historical silence as "detach everything" would delete attachments
+       * the customer made after that version was published, which is not what restoring an
+       * older configuration asks for. The immutable source checkpoint is never rewritten.
+       */
+      const restoredSnapshot: AssistantVersionSnapshot = snapshot.schemaVersion === 3
         ? snapshot
         : AssistantVersionSnapshotSchema.parse({
           ...snapshot,
-          schemaVersion: 2,
-          reusableTools: materializedSnapshot.schemaVersion === 2 ? materializedSnapshot.reusableTools : [],
+          schemaVersion: 3,
+          reusableTools: snapshotReusableTools(snapshot) ?? snapshotReusableTools(materializedSnapshot) ?? [],
+          artifactPlan: snapshotArtifactPlan(materializedSnapshot)
+            ?? { structuredOutputIds: [], structuredOutputs: [] },
         });
       const now = new Date();
 
@@ -1146,6 +1180,26 @@ export class AssistantVersionService {
         .where(and(eq(assistantToolBindings.orgId, orgId), eq(assistantToolBindings.assistantId, assistant.id)))
         .orderBy(asc(assistantToolBindings.position), asc(assistantToolBindings.toolId));
 
+    /**
+     * The structured-output plan, read from the same place the effective configuration comes
+     * from: the caller's draft when it has taken ownership of the selection, otherwise the
+     * shared live state. Identical in shape to how reusable Tool selections are read above,
+     * because it is the same kind of relationship.
+     */
+    const structuredOutputRows = draft?.structuredOutputBindingsInitialized
+      ? await tx.select().from(assistantDraftStructuredOutputBindings)
+        .where(and(
+          eq(assistantDraftStructuredOutputBindings.orgId, orgId),
+          eq(assistantDraftStructuredOutputBindings.draftId, draft.id),
+        ))
+        .orderBy(asc(assistantDraftStructuredOutputBindings.position), asc(assistantDraftStructuredOutputBindings.structuredOutputId))
+      : await tx.select().from(assistantStructuredOutputBindings)
+        .where(and(
+          eq(assistantStructuredOutputBindings.orgId, orgId),
+          eq(assistantStructuredOutputBindings.assistantId, assistant.id),
+        ))
+        .orderBy(asc(assistantStructuredOutputBindings.position), asc(assistantStructuredOutputBindings.structuredOutputId));
+
     const state: EffectiveAssistantState = {
       revision: draft?.revision ?? assistant.revision,
       draft,
@@ -1175,11 +1229,15 @@ export class AssistantVersionService {
         versionMode: binding.versionMode,
         toolVersionId: binding.toolVersionId,
       })),
+      artifactPlan: {
+        structuredOutputIds: structuredOutputRows.map((binding: any) => binding.structuredOutputId),
+        structuredOutputs: (draft?.artifactPlanStructuredOutputs ?? assistant.artifactPlanStructuredOutputs ?? []) as Record<string, unknown>[],
+      },
       secretMode: draft?.serverUrlSecretMode ?? "inherit",
     };
 
     const snapshot = AssistantVersionSnapshotSchema.parse({
-      schemaVersion: 2,
+      schemaVersion: 3,
       name: state.name,
       transcriber: state.transcriber,
       model: state.model,
@@ -1192,6 +1250,15 @@ export class AssistantVersionService {
       runtimeServer: toRuntimeServerSnapshot(state.runtimeServer, state.runtimeServerCredentialId),
       files: state.files,
       reusableTools: state.reusableTools,
+      /**
+       * Frozen explicitly, INCLUDING when it is empty.
+       *
+       * An empty plan is a statement -- "this version runs no structured outputs" -- and it is
+       * the statement a draft makes when somebody detaches the last one. Omitting it would make
+       * detaching indistinguishable from saying nothing, and publishing would preserve the old
+       * attachment instead of removing it.
+       */
+      artifactPlan: state.artifactPlan,
     });
     return { snapshot, state };
   }
@@ -1244,8 +1311,8 @@ export class AssistantVersionService {
     }
 
     // V1 snapshots predate reusable Tool version selection and therefore preserve the currently
-    // materialized bindings. V2 owns this dimension and replaces it atomically.
-    if (snapshot.schemaVersion === 2) {
+    // materialized bindings. V2 and later own this dimension and replace it atomically.
+    if (snapshot.schemaVersion !== 1) {
       await this.toolBindings.assertDependenciesTx(tx, orgId, snapshot.reusableTools);
       await tx.delete(assistantToolBindings).where(and(
         eq(assistantToolBindings.orgId, orgId),
@@ -1263,6 +1330,25 @@ export class AssistantVersionService {
           updatedAt: now,
         })));
       }
+    }
+
+    /**
+     * The structured-output plan.
+     *
+     * V3 owns it and replaces it atomically -- saved attachments as rows, inline definitions
+     * on the Assistant itself. Older snapshots never described it, so publishing or restoring
+     * one PRESERVES whatever is currently attached rather than silently detaching every
+     * structured output an organization configured after those versions were published.
+     */
+    if (snapshot.schemaVersion === 3) {
+      const plan = snapshot.artifactPlan;
+      await this.structuredOutputBindings.assertOutputsExistTx(tx, orgId, plan.structuredOutputIds, "artifactPlan.structuredOutputIds");
+      await this.structuredOutputBindings.replaceSharedSelectionTx(
+        tx, orgId, assistant.id, plan.structuredOutputIds, now,
+      );
+      await tx.update(assistants)
+        .set({ artifactPlanStructuredOutputs: plan.structuredOutputs, updatedAt: now })
+        .where(and(eq(assistants.orgId, orgId), eq(assistants.id, assistant.id)));
     }
   }
 

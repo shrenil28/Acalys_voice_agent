@@ -2,6 +2,7 @@ import { z } from "zod";
 import { isPublicHttpsUrl } from "../../common/security/outbound-http.js";
 import { RuntimeServerConfigPatchSchema } from "./runtime-server.schemas.js";
 import { patchPartial } from "../../common/validation/zod.js";
+import { ArtifactPlanPatchSchema } from "../structured-outputs/structured-output.schemas.js";
 
 export const TranscriberConfigSchema = z.object({
   provider: z.enum(["deepgram", "assembly-ai", "whisper", "gladia", "speechmatics"]),
@@ -175,6 +176,15 @@ export const CreateAssistantSchema = z.object({
    */
   runtimeServer: RuntimeServerConfigPatchSchema.optional(),
   files: z.array(FileBindingSchema).max(500).optional(),
+  /**
+   * Which structured outputs this Assistant extracts after each of its calls.
+   *
+   * Versioned Assistant behaviour: a dashboard edit lands in the caller's draft and takes
+   * effect on publish, while an API-key edit lands on shared live state like every other API
+   * write. `structuredOutputIds` references saved definitions; `structuredOutputs` carries
+   * inline ones belonging to this Assistant alone.
+   */
+  artifactPlan: ArtifactPlanPatchSchema.optional(),
 }).strict();
 
 /**
@@ -234,6 +244,15 @@ export const PatchAssistantSchema = z.object({
    */
   runtimeServer: RuntimeServerConfigPatchSchema.optional(),
   files: z.array(FileBindingSchema).max(500).optional(),
+  /**
+   * Which structured outputs this Assistant extracts after each of its calls.
+   *
+   * Versioned Assistant behaviour: a dashboard edit lands in the caller's draft and takes
+   * effect on publish, while an API-key edit lands on shared live state like every other API
+   * write. `structuredOutputIds` references saved definitions; `structuredOutputs` carries
+   * inline ones belonging to this Assistant alone.
+   */
+  artifactPlan: ArtifactPlanPatchSchema.optional(),
 }).strict().refine((value) => Object.keys(value).length > 0, { message: "At least one field must be provided." });
 
 export const AssistantListQuerySchema = z.object({

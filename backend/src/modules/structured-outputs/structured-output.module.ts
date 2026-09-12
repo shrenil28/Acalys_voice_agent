@@ -5,6 +5,8 @@ import {
   DashboardStructuredOutputController,
   PublicStructuredOutputController,
 } from "./structured-output.controller.js";
+import { CompliancePolicyController } from "./compliance-policy.controller.js";
+import { CompliancePolicyService } from "./compliance-policy.service.js";
 import { StructuredOutputBindingService } from "./structured-output-binding.service.js";
 import { StructuredOutputService } from "./structured-output.service.js";
 
@@ -17,8 +19,8 @@ import { StructuredOutputService } from "./structured-output.service.js";
  */
 @Module({
   imports: [AuthModule, ApiKeyModule],
-  controllers: [PublicStructuredOutputController, DashboardStructuredOutputController],
-  providers: [StructuredOutputService, StructuredOutputBindingService],
-  exports: [StructuredOutputService, StructuredOutputBindingService],
+  controllers: [PublicStructuredOutputController, DashboardStructuredOutputController, CompliancePolicyController],
+  providers: [StructuredOutputService, StructuredOutputBindingService, CompliancePolicyService],
+  exports: [StructuredOutputService, StructuredOutputBindingService, CompliancePolicyService],
 })
 export class StructuredOutputModule {}

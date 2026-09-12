@@ -159,6 +159,41 @@ function refuseWorkflowIds(value: unknown, path: string[] = ["workflowIds"]): ne
   );
 }
 
+/**
+ * An INLINE structured output, as it appears on an Assistant's artifact plan.
+ *
+ * The same definition a saved output has, minus the two fields that only make sense for a
+ * saved one: it cannot be attached to other assistants (it belongs to this one), and it has no
+ * workflow linkage. Everything else -- schema, regex, model, conditions, compliance -- means
+ * exactly what it means on a saved output, because it is executed by the same code.
+ */
+export const InlineStructuredOutputSchema = z.object({
+  name: NameSchema,
+  schema: z.record(z.string(), z.unknown()),
+  description: DescriptionSchema.optional(),
+  type: z.enum(["ai", "regex"]).default("ai"),
+  regex: RegexSchema.optional(),
+  model: ExtractionModelSchema.optional(),
+  compliancePlan: ComplianceOverrideSchema.optional(),
+  conditions: ConditionsSchema.nullable().optional(),
+}).strict();
+
+export type InlineStructuredOutputInput = z.infer<typeof InlineStructuredOutputSchema>;
+
+/** An inline definition, as the executable definition every other path also produces. */
+export function inlineToDefinition(input: InlineStructuredOutputInput): StructuredOutputDefinition {
+  return {
+    name: input.name,
+    description: input.description ?? "",
+    type: input.type,
+    schema: input.schema,
+    regex: input.regex ?? null,
+    model: input.model ?? null,
+    compliancePlan: input.compliancePlan ?? {},
+    conditions: input.conditions ?? [],
+  };
+}
+
 const CreateBodySchema = z.object({
   name: NameSchema,
   schema: z.record(z.string(), z.unknown()),
@@ -367,4 +402,51 @@ export type StructuredOutputListQuery = z.infer<typeof StructuredOutputListQuery
  */
 export function schemaOverrideRequested(raw: unknown): boolean {
   return raw === "true";
+}
+
+/* ------------------------------------------------------------------------------------- */
+/* Assistant artifact plan                                                                 */
+/* ------------------------------------------------------------------------------------- */
+
+/** An Assistant may run at most this many structured outputs, saved and inline together. */
+export const MAX_ARTIFACT_PLAN_OUTPUTS = 50;
+
+/**
+ * `assistant.artifactPlan`, the Assistant-side view of structured-output attachment.
+ *
+ * `structuredOutputIds` references saved definitions; `structuredOutputs` carries inline ones
+ * that belong to this Assistant alone. Both are versioned with the Assistant, so publishing is
+ * what makes a change take effect on calls -- and a Call that has already been admitted keeps
+ * running the plan it was admitted with.
+ */
+export const ArtifactPlanPatchSchema = z.object({
+  structuredOutputIds: z.array(z.string().trim().min(1).max(100)).max(MAX_ARTIFACT_PLAN_OUTPUTS).optional(),
+  structuredOutputs: z.array(InlineStructuredOutputSchema).max(MAX_ARTIFACT_PLAN_OUTPUTS).optional(),
+}).strict().refine((value) => Object.keys(value).length > 0, {
+  message: "artifactPlan must contain at least one field.",
+});
+
+export type ArtifactPlanPatchInput = z.infer<typeof ArtifactPlanPatchSchema>;
+
+/**
+ * Hold every inline definition to the same bar a saved one meets.
+ *
+ * An inline output is executed by the same worker, through the same executor, so an inline
+ * definition that the worker could not run must be refused at exactly the same place -- not
+ * discovered after a call, when the only evidence is a failed extraction.
+ */
+export function assertInlineArtifactPlanExecutable(outputs: readonly InlineStructuredOutputInput[]): void {
+  const names = new Set<string>();
+  outputs.forEach((output, index) => {
+    assertDefinitionExecutable(inlineToDefinition(output), `artifactPlan.structuredOutputs[${index}]`);
+    if (names.has(output.name)) {
+      // Results are keyed by name for inline outputs, so two with one name would overwrite
+      // each other on the Call artifact and only one would survive.
+      throw Errors.validation({
+        [`artifactPlan.structuredOutputs[${index}].name`]:
+          `Two inline structured outputs are both named '${output.name}'. Inline results are keyed by name, so each must be unique.`,
+      });
+    }
+    names.add(output.name);
+  });
 }
