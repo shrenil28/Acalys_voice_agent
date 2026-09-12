@@ -509,6 +509,41 @@ describe("failures", () => {
     // Never silently remapped onto the provider that IS executable.
     expect(run!.provider).toBe("anthropic");
   });
+
+  it("stops at an exhausted organization allowance without calling the provider", async () => {
+    /**
+     * The quota is checked BEFORE the request is built, so an organization that has spent its
+     * allowance cannot spend more of it on extraction. Proven by the absence of token usage:
+     * a run that reached the provider would have recorded some.
+     */
+    // A zero allowance, which the quota table documents as the way to stop an organization
+    // entirely. It needs no seeded consumption, so the test asserts the CHECK rather than the
+    // usage counter's own bookkeeping, which is proven in its own suite.
+    await database.db.execute(sql`
+      INSERT INTO organization_provider_quotas (org_id, provider_key, unit, window_kind, limit_quantity)
+      VALUES (${owner.orgId}, 'openai', 'tokens', 'month', 0)
+    `);
+
+    try {
+      const outputId = await createOutput(owner.cookie, { name: "over_budget", schema: { type: "boolean" } });
+      const assistantId = await publishedAssistant(owner.cookie, "Over budget", [outputId]);
+      const callId = await createCall(apiKey, assistantId);
+      await seedConversation(owner.orgId, callId, [{ role: "user", content: "yes" }]);
+      await endCall(owner.orgId, callId);
+      await drainWorker();
+
+      const [run] = await runsFor(callId);
+      expect(run!.state).toBe("failed");
+      expect(run!.failureCode).toBe("quota_exhausted");
+      expect(run!.promptTokens).toBeNull();
+      expect(run!.completionTokens).toBeNull();
+    } finally {
+      // Removed so the allowance does not leak into every test declared after this one.
+      await database.db.execute(sql`
+        DELETE FROM organization_provider_quotas WHERE org_id = ${owner.orgId} AND provider_key = 'openai'
+      `);
+    }
+  });
 });
 
 describe("compliance", () => {

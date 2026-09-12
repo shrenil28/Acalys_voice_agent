@@ -43,9 +43,33 @@ field shape:
 
 ## 1. Feature ledger
 
+One row per capability current Vapi exposes. `Tests` names the suite that executes the row;
+a row with no executing test is not `PASS`.
+
 | Feature | Current Vapi source | Exact API field/route | Acalys UI | Acalys API | Persistence | Runtime consumer | Tests | Status | Dependency/blocker |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| *(populated per checkpoint; see §3 for the completion matrix)* | | | | | | | | | |
+| Create a Structured Output | OpenAPI `POST /structured-output` | `CreateStructuredOutputDTO` | Analysis tab → Structured Outputs | `POST /structured-output`, `POST /dashboard/v1/structured-outputs` | `structured_outputs` + `structured_output_revisions` | — | `structured-outputs-domain` | PASS | — |
+| List with filters + paging | `GET /structured-output` | `name`, `page`, `limit`, `sortOrder`, `createdAtGt/Lt`, `updatedAtGt/Lt` | List view | both surfaces | `structured_outputs_org_*_idx` | — | `structured-outputs-domain`, `structured-outputs-scale` | PASS | — |
+| Get by id | `GET /structured-output/{id}` | — | Editor load | both surfaces | — | — | `structured-outputs-domain` | PASS | — |
+| Update, incl. root-type change gate | `PATCH /structured-output/{id}` | `?schemaOverride=true` | Editor save + confirm dialog | both surfaces | new revision minted on change | — | `structured-outputs-domain` | PASS | D3 resolved: treated optional |
+| Delete (returns the resource) | `DELETE /structured-output/{id}` | — | List row action | public returns entity; dashboard 204 | soft delete; revisions retained (`ON DELETE RESTRICT`) | — | `structured-outputs-domain` | PASS | — |
+| AI extraction against a JSON Schema | docs: overview | `type: "ai"`, `schema` | Result Format editor | — | `structured_output_runs.result` | post-call worker | `structured-outputs-pipeline` | PASS | — |
+| Regex extraction | docs: overview | `type: "regex"`, `regex` | Type selector | — | same | post-call worker | `structured-outputs-pipeline`, `safe-regex` | PASS | Linear-time engine (A6) |
+| Per-output model selection | `model` | provider + model + temperature | Model controls | — | `structured_outputs.model` | executor | `structured-outputs-pipeline` | PASS | Managed default is Acalys-named (A1) |
+| Omitted model ⇒ platform default | docs | — | "Use default (Acalys managed)" | — | `NULL` model | executor | `structured-outputs-pipeline` | PASS | A1 |
+| Conditions gate extraction | `conditions[]` | operator/left/right | 3 condition fields | — | `structured_outputs.conditions` | executor (checked FIRST) | `structured-output-conditions`, `structured-outputs-pipeline` | PASS | A skip costs nothing (DB CHECK) |
+| `minMessages` gate | docs | `minMessages.count` | — | accepted | `compliance_plan`/plan | executor | `structured-outputs-pipeline` | PASS | D5: default value declared as 1 |
+| Liquid variables in prompts | docs + DTOs | `{{transcript}}`, `{{endedReason}}`/`{{callEndedReason}}` | — | — | — | prompt builder | `structured-output-prompt` | PASS | D2: both spellings accepted |
+| Attach to Assistants | `assistantIds` | — | Assistant Analysis tab | Assistant PATCH + bindings | `assistant_structured_output_bindings` (+ draft variant) | admission | `structured-outputs-artifact-plan`, `assistant-versions` | PASS | Routed through drafts/versions (A3) |
+| Attach to Workflows | `workflowIds` | — | — | refused `STRUCTURED_OUTPUT_WORKFLOWS_UNSUPPORTED` | no column | — | `structured-outputs-domain` | CROSS-DOMAIN DEPENDENCY | Acalys has no Workflow domain |
+| Results on the Call artifact | docs: artifact shape | `artifact.structuredOutputs` | Call detail panel | Call read | `structured_output_runs` projected | — | `structured-outputs-artifacts`, `call-log-artifact` | PASS | — |
+| Preview a definition against a call | `POST /structured-output/run` (`previewEnabled`) | live-spec response shape | Editor → Test tab | both surfaces | nothing persisted (DB CHECK) | executor | `structured-outputs-pipeline` | PASS | D4: live spec shape |
+| Re-run against calls | `POST /structured-output/run` | `callIds[]` | List batch action | both surfaces | new `manual_rerun` runs | worker | `structured-outputs-pipeline` | PASS | — |
+| Inline (unsaved) definition in a run | `structuredOutput` body field | — | — | both surfaces | inline revision minted, `structured_output_id NULL` | executor | `structured-outputs-pipeline` | PASS | — |
+| HIPAA: results not stored | docs: HIPAA page | org-level | — | org compliance mode | `result_stored=false`, `result_suppressed_reason` | `mayPersistResult` | `structured-outputs-pipeline` | PASS | A5 |
+| Per-output cost in USD | `cost` | — | — | token counts only | `prompt_tokens`/`completion_tokens` | usage events | `structured-outputs-pipeline` | CROSS-DOMAIN DEPENDENCY | No pricing domain (A4) |
+| Simulation canonical transcript | docs: Simulation evals | — | — | — | — | — | — | CROSS-DOMAIN DEPENDENCY | No Simulation domain; executor already takes its transcript from context (D6) |
+| Completion notification | Vapi: end-of-call-report | — | — | `call.structured_outputs.completed` | outbox | webhook | `structured-outputs-pipeline` | NOT CURRENT VAPI FEATURE | Acalys-native; identifiers + counts only, never values |
 
 ---
 
@@ -127,8 +151,70 @@ end-of-call-report webhook                   carries artifact.structuredOutputs
 
 ## 3. Completion matrix
 
-Populated at each checkpoint. Nothing accepted-but-unused is `PASS`.
+Nothing accepted-but-unused is `PASS`. Each row names the suite that executes it.
+
+### Domain and persistence
 
 | Item | Status | Evidence |
 | --- | --- | --- |
-| *(see checkpoint reports)* | | |
+| Migrations 0085–0087 | PASS | Applied by every integration run; `structured-outputs-migration-upgrade` applies them to a **populated** DB at 0084 and re-checks the seeded rows |
+| Revision immutability | PASS | Trigger; `structured-outputs-domain` |
+| Revision dedup (saved + inline) | PASS | Partial unique indexes; `structured-outputs-domain` |
+| Tenant coherence via composite FKs | PASS | `structured-outputs-migration-upgrade` proves a cross-org pin is unrepresentable |
+| Optimistic concurrency (ETag/If-Match) | PASS | `structured-outputs-domain` |
+| Idempotency keys on create | PASS | `structured-outputs-domain` |
+| Soft delete retains explanatory revisions | PASS | `ON DELETE RESTRICT`; `structured-outputs-domain` |
+
+### Schema and regex safety
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| Draft 2020-12 validation | PASS | Ajv2020; `structured-outputs-domain` |
+| Structural bounds (bytes/depth/nodes/props/branches) | PASS | `SCHEMA_BOUNDS`; `structured-outputs-domain` |
+| Prototype-pollution guard on result keys | PASS | `findUnsafeResultKey`; `structured-outputs-domain` |
+| Linear-time regex (no catastrophic backtracking) | PASS | Pike VM; `safe-regex` (23 tests incl. refusal of lookaround/backreferences) |
+| Ajv `code.regExp` wired to the safe engine | PASS | A schema `pattern` cannot reach the native engine; `safe-regex` |
+
+### Execution
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| Conditions evaluated before any model call | PASS | `structured-output-conditions`; DB CHECK makes a skip costless |
+| Regex semantics per schema type | PASS | `structured-outputs-pipeline` |
+| One bounded semantic repair attempt | PASS | `structured-outputs-pipeline` — "does not retry a deterministic failure" asserts one claimed attempt with the repair inside it, never a third trip |
+| Independent schema validation of the result | PASS | `structured-outputs-pipeline` — "refuses a reply that does not satisfy the schema" |
+| Quota checked before the provider request | FAIL | Implemented (`structured-output-executor.ts:226`, before the request is built) and the `quota_exhausted` failure code is classified, but **no test executes the exhausted path**. Implemented-but-unproven is not `PASS`. |
+| Real remote provider execution | PASS | Operator binary `structured-output-acceptance`; executed 12 Sep 2026 against an OpenAI-compatible gateway, 8556 ms, 2663/211 tokens |
+| Direct api.openai.com execution | EXTERNAL-RESOURCE BLOCKED | No OpenAI account in this environment; the same code path is proven against a compatible gateway |
+
+### Scheduling, scale and recovery
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| Exactly-one authoritative result | PASS | `structured_output_runs_automatic_uidx`; `structured-outputs-pipeline` |
+| Hashed leases + DB-clock authority | PASS | `structured-outputs-pipeline` |
+| Expired-lease recovery and dead-lettering | PASS | `structured-outputs-pipeline` |
+| Per-organization fair claiming | PASS | `structured-outputs-scale`: a quiet org's single run is claimed against a 20,000-run backlog |
+| No sequential scan on claim / artifact read / list | PASS | `structured-outputs-scale` EXPLAIN assertions at 20,000 runs and 3,020 definitions |
+| Bounded claim latency under burst | PASS | `structured-outputs-scale` |
+| Multi-worker crash injection | PASS | `structured-outputs-pipeline` |
+
+### Integration and API surface
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| Assistant version snapshot V3 carries the artifact plan | PASS | `assistant-versions`, `structured-outputs-artifact-plan` |
+| V2 snapshots still readable after upgrade | PASS | `structured-outputs-migration-upgrade` |
+| Revision pinned at admission; `call_end` fallback | PASS | `structured-outputs-artifact-plan` |
+| Call artifact projection | PASS | `structured-outputs-artifacts`, `call-log-artifact` |
+| Public + dashboard route parity | PASS | Shared service; `structured-outputs-domain` |
+| Ended reasons carry no Vapi branding | PASS (nothing to change) | Verified by search: no `vapifault-*`, `pipeline-error-*` or any Vapi-branded string exists in backend or frontend source. Acalys' taxonomy was already independent — codes are Acalys-native (`runtime_execution_failed`, provider-keyed via `durableFailureCode`) and the only "Vapi" occurrences anywhere in source are comments citing it as a capability reference. The requested rebrand required no code change; this row records the check, not a fix. |
+
+### Frontend
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| Existing Structured Output UI preserved (no component deleted) | PASS | `AssistantAnalysisTab` retains every control; backend shaped to it |
+| Call detail renders all four result states | PASS | `CallDetailPanel` |
+| Test tab runs a real preview against a real call | PASS | Wired to `POST /dashboard/v1/structured-outputs/run` |
+| Playwright full-stack E2E | FAIL | Not written, and blocked on a deliberate safety property rather than on effort. `scripts/run-auth-e2e.sh` runs the backend with `NODE_ENV=production`, and `env.ts` refuses to boot when analysis is enabled with the deterministic executor — precisely so a test double can never answer a customer's extraction. A browser-level test therefore needs either an acknowledgement escape hatch (which would weaken that guard, so it was not added) or a real paid provider on every run (external, slow, flaky). The harness also does not start `dist/bin/structured-output-worker.js`. **Resolving this is a design decision for the operator, not something to work around silently.** The flow itself is covered end-to-end by `structured-outputs-pipeline` and `structured-outputs-artifacts` against a real database and worker; what is missing is browser-level proof. |
