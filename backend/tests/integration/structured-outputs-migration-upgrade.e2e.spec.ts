@@ -12,7 +12,7 @@ import postgres from "postgres";
  * it is the situation that actually happens.
  *
  * So this builds a database at 0084 -- the head before this phase -- seeds the row shapes a live
- * deployment already holds, and then applies 0085 through 0087. The seeded data is re-checked
+ * deployment already holds, and then applies 0085 through 0088. The seeded data is re-checked
  * afterwards, because "the migration succeeded" and "the existing data survived intact" are
  * different claims.
  *
@@ -33,6 +33,7 @@ const UPGRADE_DATABASE = "acalys_structured_output_upgrade";
 const ADMIN_URL = process.env.TEST_DATABASE_URL ?? "postgres://acalys:acalys@127.0.0.1:5432/acalys_test";
 
 const PRE_PHASE_HEAD = 84;
+const PHASE_HEAD = 88;
 
 function upgradeUrl(): string {
   const url = new URL(ADMIN_URL);
@@ -118,12 +119,12 @@ describe.sequential("structured output migrations upgrade an existing deployment
     expect(calls!.count).toBe(1);
   });
 
-  it("applies 0085 through 0087 against that populated database", async () => {
+  it("applies 0085 through 0088 against that populated database", async () => {
     const phaseMigrations = (await migrationNames()).filter((name) => {
       const number = Number(name.slice(0, 4));
-      return number > PRE_PHASE_HEAD && number <= 87;
+      return number > PRE_PHASE_HEAD && number <= PHASE_HEAD;
     });
-    expect(phaseMigrations.length).toBe(3);
+    expect(phaseMigrations.length).toBe(PHASE_HEAD - PRE_PHASE_HEAD);
 
     for (const name of phaseMigrations) {
       await sql.unsafe(await readFile(path.join(MIGRATIONS, name), "utf8"));

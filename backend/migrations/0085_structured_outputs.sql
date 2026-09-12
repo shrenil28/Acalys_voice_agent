@@ -89,14 +89,9 @@ CREATE TABLE structured_outputs (
 -- The composite target every cross-tenant foreign key below points at: a child row naming this
 -- output must name this organization too, or the reference does not resolve at all.
 CREATE UNIQUE INDEX structured_outputs_org_id_uidx ON structured_outputs(org_id, id);
--- The tiebreaker runs in the SAME direction as the sort key, which is what the list actually
--- asks for: `created_at DESC, id DESC` descending, and `created_at ASC, id ASC` ascending. An
--- index whose tiebreaker is fixed ASC serves NEITHER of those -- Postgres can read a composite
--- index forwards or backwards, but not with one column's direction flipped -- and the list
--- falls back to sorting the whole organization's definitions on every page.
-CREATE INDEX structured_outputs_org_created_idx ON structured_outputs(org_id, created_at DESC, id DESC)
+CREATE INDEX structured_outputs_org_created_idx ON structured_outputs(org_id, created_at DESC, id)
   WHERE deleted_at IS NULL;
-CREATE INDEX structured_outputs_org_updated_idx ON structured_outputs(org_id, updated_at DESC, id DESC)
+CREATE INDEX structured_outputs_org_updated_idx ON structured_outputs(org_id, updated_at DESC, id)
   WHERE deleted_at IS NULL;
 -- Vapi's list API filters by exact name, so this is the index that filter reads.
 CREATE INDEX structured_outputs_org_name_idx ON structured_outputs(org_id, name)
