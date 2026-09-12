@@ -159,6 +159,13 @@ async function openCallOutputs(page: Page, callId: string): Promise<void> {
 
 test.describe.configure({ mode: "serial" });
 
+/**
+ * Longer than the suite default: this test waits on a SEPARATE worker process to claim a lease,
+ * call a provider and commit, and the config-wide 45s leaves no headroom on a cold CI runner --
+ * where the failure would read as a product defect rather than as a machine being slow.
+ */
+test.setTimeout(120_000);
+
 test("a structured output created in the UI extracts a real value onto a real call", async ({ page }) => {
   const account = await signup(page, "so-e2e");
   const orgId = await orgIdFor(account.email);
@@ -201,16 +208,31 @@ test("a structured output created in the UI extracts a real value onto a real ca
     await expect(page.getByText("Extracted").first()).toBeVisible({ timeout: 5_000 });
   }).toPass({ timeout: 90_000, intervals: [2_000] });
 
-  // The extracted value itself: the conversation confirmed the booking, so this is `true`
-  // because a real executor read a real transcript -- not because anything defaulted.
-  await expect(page.getByText("true", { exact: true }).first()).toBeVisible({ timeout: 10_000 });
-
-  // What PostgreSQL holds, independently of what the API chose to render.
+  /**
+   * What PostgreSQL holds is asserted BEFORE anything about the screen.
+   *
+   * Ordered this way on purpose: the database is the authority, so when these two disagree the
+   * failure should name the layer that is wrong. Asserting the rendered text first reports
+   * "could not find the word true" whether the executor stored something else, the API dropped
+   * it, or the component rendered it differently -- three very different bugs behind one
+   * message.
+   */
   expect(query(`SELECT state FROM structured_output_runs WHERE call_id = '${callId}'`)).toBe("succeeded");
   expect(query(`SELECT result ->> 'value' FROM structured_output_runs WHERE call_id = '${callId}'`)).toBe("true");
   // A real provider request happened: the run records the model that answered and its usage.
+  expect(query(`SELECT provider FROM structured_output_runs WHERE call_id = '${callId}'`)).toBe("openai");
   expect(Number(query(`SELECT prompt_tokens FROM structured_output_runs WHERE call_id = '${callId}'`)))
     .toBeGreaterThan(0);
+
+  /**
+   * And the screen shows that same value, scoped to the card that owns it.
+   *
+   * Scoped rather than a bare page-wide `getByText("true")`: "true" is four letters that appear
+   * in plenty of incidental places, so an unscoped match can pass for reasons unrelated to this
+   * output -- which is exactly how a green test hides a broken one.
+   */
+  const card = page.locator("section").filter({ hasText: "booking_made" });
+  await expect(card.getByText("true", { exact: true })).toBeVisible({ timeout: 10_000 });
 
   // And it is durable, not component state.
   await page.reload();
