@@ -7,7 +7,9 @@ import {
 import { callExecutionIdempotencyKey } from "../../src/modules/calls/call-dispatch-identity.js";
 
 function serviceForPureBoundaryTests() {
-  return new CallDispatcherService({} as never, {} as never, {} as never, {} as never);
+  // Pure-boundary tests only: none of these dependencies is reachable from the methods under
+  // test, and passing real ones would make a unit test boot half the container.
+  return new CallDispatcherService({} as never, {} as never, {} as never, {} as never, {} as never);
 }
 
 describe("Phase 1B.2.1 dispatcher admission pure boundary", () => {

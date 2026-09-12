@@ -33,6 +33,14 @@ import {
   schemaOverrideRequested,
 } from "./structured-output.schemas.js";
 import { StructuredOutputService } from "./structured-output.service.js";
+import { StructuredOutputRunService } from "./structured-output-run.service.js";
+import {
+  StructuredOutputRunSchema,
+  previewUnavailable,
+  type StructuredOutputPreviewResponse,
+  type StructuredOutputRerunResponse,
+} from "./structured-output-run.schemas.js";
+import { inlineToDefinition } from "./structured-output.schemas.js";
 
 /**
  * The public Structured Output API.
@@ -42,11 +50,74 @@ import { StructuredOutputService } from "./structured-output.service.js";
  * the same domain service -- there is no second implementation of any rule, and the only
  * differences are ETags and the caller's own draft visibility.
  */
+
+/**
+ * `POST /structured-output/run`, for both API surfaces.
+ *
+ * Shared by the public and dashboard controllers so preview and rerun can never diverge
+ * between them -- the dashboard's Test tab and a customer's integration must be running the
+ * same extraction or the preview is worthless.
+ */
+async function runStructuredOutput(
+  runs: StructuredOutputRunService,
+  principal: Principal,
+  body: unknown,
+): Promise<StructuredOutputPreviewResponse | StructuredOutputRerunResponse> {
+  const input = parseWith(StructuredOutputRunSchema, body);
+
+  const definition = input.structuredOutputId
+    ? await runs.currentDefinition(principal.orgId, input.structuredOutputId)
+    : inlineToDefinition(input.structuredOutput!);
+  const planKey = input.structuredOutputId ?? `inline:${definition.name}`;
+
+  if (input.previewEnabled) {
+    const callId = input.callIds[0]!;
+    const outcome = await runs.previewOnce(principal.orgId, callId, definition);
+
+    if (outcome.kind === "skipped") {
+      return {
+        skipped: {
+          [planKey]: { name: definition.name, unmetCondition: outcome.unmetCondition },
+        },
+      };
+    }
+    if (outcome.kind === "failed") {
+      /**
+       * A failed preview is a 422 rather than a 200 with an error inside it.
+       *
+       * The customer is testing a definition; "this did not work, and here is the classified
+       * reason" is the answer they came for, and burying it in a success response is how a UI
+       * ends up rendering an empty result as if extraction had succeeded.
+       */
+      previewUnavailable("STRUCTURED_OUTPUT_PREVIEW_FAILED", outcome.failure.description, {
+        failureCode: outcome.failure.code,
+        ...(outcome.detail ? { detail: outcome.detail } : {}),
+      });
+    }
+    return { [planKey]: { name: definition.name, result: outcome.value ?? null } };
+  }
+
+  const scheduled = await runs.scheduleRerun({
+    orgId: principal.orgId,
+    callIds: input.callIds,
+    definition,
+    structuredOutputId: input.structuredOutputId ?? null,
+  });
+  return {
+    message: `Re-running ${definition.name} against ${scheduled.scheduledRunCount} call${scheduled.scheduledRunCount === 1 ? "" : "s"}. Results appear on each call's artifact as they complete.`,
+    rerunId: scheduled.rerunId,
+    scheduledRunCount: scheduled.scheduledRunCount,
+  };
+}
+
 @ApiTags("Structured Outputs")
 @Controller("structured-output")
 @UseGuards(ApiKeyAuthGuard, PermissionGuard)
 export class PublicStructuredOutputController {
-  constructor(private readonly structuredOutputs: StructuredOutputService) {}
+  constructor(
+    private readonly structuredOutputs: StructuredOutputService,
+    private readonly runs: StructuredOutputRunService,
+  ) {}
 
   @Get()
   @RequirePermissions("structured_output:read")
@@ -77,6 +148,18 @@ export class PublicStructuredOutputController {
     );
     reply.header("location", `/structured-output/${result.entity.id}`);
     return result.entity;
+  }
+
+  /**
+   * Declared before the `:id` routes so "run" is never read as a structured output id.
+   *
+   * Requires BOTH scopes: it reads calls and it writes extraction results onto them.
+   */
+  @Post("run")
+  @HttpCode(200)
+  @RequirePermissions("structured_output:write", "call:read")
+  async run(@Body() body: unknown, @CurrentPrincipal() principal: Principal) {
+    return runStructuredOutput(this.runs, principal, body);
   }
 
   @Get(":id")
@@ -130,7 +213,10 @@ export class PublicStructuredOutputController {
 @Controller("dashboard/v1/structured-outputs")
 @UseGuards(DashboardOriginGuard, SessionAuthGuard, PermissionGuard)
 export class DashboardStructuredOutputController {
-  constructor(private readonly structuredOutputs: StructuredOutputService) {}
+  constructor(
+    private readonly structuredOutputs: StructuredOutputService,
+    private readonly runs: StructuredOutputRunService,
+  ) {}
 
   @Get()
   @RequirePermissions("structured_output:read")
@@ -164,6 +250,14 @@ export class DashboardStructuredOutputController {
     reply.header("etag", revisionEtag(result.revision));
     reply.header("location", `/dashboard/v1/structured-outputs/${result.entity.id}`);
     return this.structuredOutputs.getDashboard(principal.orgId, result.entity.id, principal);
+  }
+
+  /** The editor's Test tab, and batch reruns from the list. See the public route. */
+  @Post("run")
+  @HttpCode(200)
+  @RequirePermissions("structured_output:write", "call:read")
+  async run(@Body() body: unknown, @CurrentPrincipal() principal: Principal) {
+    return runStructuredOutput(this.runs, principal, body);
   }
 
   @Get(":id")

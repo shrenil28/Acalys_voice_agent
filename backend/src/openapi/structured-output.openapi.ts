@@ -309,6 +309,57 @@ export const STRUCTURED_OUTPUT_SCHEMAS: Record<string, unknown> = {
     },
   },
 
+  StructuredOutputRunDto: {
+    type: "object",
+    required: ["callIds"],
+    properties: {
+      previewEnabled: {
+        type: "boolean",
+        default: false,
+        description: "True executes immediately, returns the result and does NOT update the call artifact.",
+      },
+      structuredOutputId: { type: "string", description: "A saved definition. Provide this or `structuredOutput`, never both." },
+      structuredOutput: { $ref: "#/components/schemas/InlineStructuredOutput" },
+      callIds: {
+        type: "array",
+        minItems: 1,
+        maxItems: 100,
+        items: { type: "string" },
+        description: "Exactly one when previewEnabled is true; up to 100 otherwise. Duplicates are refused rather than charged for twice.",
+      },
+    },
+  },
+  StructuredOutputPreviewResponse: {
+    type: "object",
+    description: "The extracted value keyed by structured output id, plus `skipped` for outputs their conditions gated.",
+    properties: {
+      skipped: {
+        type: "object",
+        additionalProperties: {
+          type: "object",
+          required: ["name", "unmetCondition"],
+          properties: {
+            name: { type: "string" },
+            unmetCondition: { $ref: "#/components/schemas/StructuredOutputCondition" },
+          },
+        },
+      },
+    },
+    additionalProperties: {
+      type: "object",
+      required: ["name", "result"],
+      properties: { name: { type: "string" }, result: {} },
+    },
+  },
+  StructuredOutputRerunResponse: {
+    type: "object",
+    required: ["message", "rerunId", "scheduledRunCount"],
+    properties: {
+      message: { type: "string" },
+      rerunId: { type: "string", description: "Correlates this batch in the caller's own logs." },
+      scheduledRunCount: { type: "number", description: "How many runs were scheduled." },
+    },
+  },
   StructuredOutputPaginatedResponse: {
     type: "object",
     required: ["results", "metadata"],
@@ -328,7 +379,67 @@ export const STRUCTURED_OUTPUT_SCHEMAS: Record<string, unknown> = {
   },
 };
 
+
+const runRequestSchema = { $ref: "#/components/schemas/StructuredOutputRunDto" };
+
+const runResponses = {
+  "200": {
+    description: [
+      "For a preview: the extracted value, keyed by structured output id (or `inline:<name>` for a transient definition), with a `skipped` map beside it when conditions gated the run.",
+      "For a re-run: an acknowledgement. The work is asynchronous -- a hundred calls is a hundred model requests, and holding the connection open across them would tie the caller's timeout to a provider's latency -- so results appear on each call's artifact as they complete.",
+    ].join("\n"),
+    content: {
+      "application/json": {
+        schema: {
+          oneOf: [
+            { title: "StructuredOutputPreviewResponse", $ref: "#/components/schemas/StructuredOutputPreviewResponse" },
+            { title: "StructuredOutputRerunResponse", $ref: "#/components/schemas/StructuredOutputRerunResponse" },
+          ],
+        },
+      },
+    },
+  },
+  "404": errorResponse("Structured output or call not found in caller organization"),
+  "422": errorResponse("Validation failed, the definition is not executable, or a preview could not extract (failureCode names which)"),
+  "429": rateLimitResponse,
+};
+
 export const STRUCTURED_OUTPUT_PATHS: Record<string, any> = {
+  "/structured-output/run": {
+    post: {
+      tags: ["Structured Outputs"],
+      summary: "Run Structured Output",
+      description: [
+        "Runs a saved or transient structured output against one or more calls.",
+        "",
+        "`previewEnabled: true` takes exactly one callId, executes immediately, returns the result and NEVER updates the call artifact. `previewEnabled: false` (the default) takes up to 100 callIds and schedules the work; each call's artifact entry for THAT output is replaced, and its other outputs are untouched.",
+        "",
+        "A re-run executes the CURRENT saved definition, not the revision the call originally ran -- that is the point of re-running after an edit. The original result stays in the run history.",
+      ].join("\n"),
+      security: apiKeySecurity,
+      requestBody: { required: true, content: { "application/json": { schema: runRequestSchema } } },
+      responses: {
+        ...runResponses,
+        "401": errorResponse("API key missing or invalid"),
+        "403": errorResponse("structured_output:write or call:read scope missing"),
+      },
+    },
+  },
+  "/dashboard/v1/structured-outputs/run": {
+    post: {
+      tags: ["Dashboard Structured Outputs"],
+      summary: "Run Structured Output (dashboard)",
+      description: "The editor's Test tab and batch re-runs. Same domain, same executor and same context as the public route -- a preview that ran anything else would not be a test.",
+      security: dashboardSecurity,
+      requestBody: { required: true, content: { "application/json": { schema: runRequestSchema } } },
+      responses: {
+        ...runResponses,
+        "401": errorResponse("Session missing or invalid"),
+        "403": errorResponse("structured_output:write or call:read permission missing"),
+      },
+    },
+  },
+
   "/dashboard/v1/organization/compliance": {
     get: {
       tags: ["Organization Compliance"],

@@ -2239,7 +2239,7 @@ export const providerUsageEvents = pgTable(
     accountKind: text("account_kind").$type<"organization" | "platform" | "none">().notNull(),
     /** Not a foreign key on purpose: the record outlives a revoked credential. */
     credentialId: text("credential_id"),
-    resourceKind: text("resource_kind").$type<"call" | "file_ingestion" | "kb_query">().notNull(),
+    resourceKind: text("resource_kind").$type<"call" | "file_ingestion" | "kb_query" | "structured_output_run">().notNull(),
     resourceId: text("resource_id").notNull(),
     occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -2844,5 +2844,117 @@ export const assistantDraftStructuredOutputBindings = pgTable(
     uniqueIndex("assistant_draft_structured_output_bindings_position_uidx").on(table.draftId, table.position),
     index("assistant_draft_structured_output_bindings_org_output_idx")
       .on(table.orgId, table.structuredOutputId, table.assistantId, table.draftId),
+  ],
+);
+
+/**
+ * One Call's scheduling record for post-call structured-output analysis.
+ *
+ * Written in the Call's terminal transaction, keyed by the Call, so duplicate terminal events
+ * schedule nothing twice. The worker expands it into runs.
+ */
+export const callStructuredOutputAnalyses = pgTable(
+  "call_structured_output_analyses",
+  {
+    callId: text("call_id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    state: text("state").$type<"pending" | "expanding" | "expanded" | "failed">().notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(5),
+    nextEligibleAt: timestamp("next_eligible_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    workerId: text("worker_id"),
+    leaseTokenHash: text("lease_token_hash"),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, mode: "date" }),
+    plannedRunCount: integer("planned_run_count"),
+    failureCode: text("failure_code"),
+    failureMessage: text("failure_message"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    completedAt: timestamp("completed_at", { withTimezone: true, mode: "date" }),
+  },
+  (table) => [
+    index("call_structured_output_analyses_claim_idx").on(table.nextEligibleAt, table.callId)
+      .where(sql`${table.state} = 'pending'`),
+    index("call_structured_output_analyses_lease_recovery_idx").on(table.leaseExpiresAt)
+      .where(sql`${table.state} = 'expanding'`),
+  ],
+);
+
+/**
+ * Which revision of a saved structured output one Call runs.
+ *
+ * Written at admission, immutable afterwards. This is what lets a Call that ended after an
+ * operator edited an output still be explained by the definition it actually ran.
+ */
+export const callStructuredOutputPins = pgTable(
+  "call_structured_output_pins",
+  {
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    structuredOutputId: text("structured_output_id").notNull(),
+    revisionId: text("revision_id").notNull(),
+    source: text("source").$type<"admission" | "call_end">().notNull().default("admission"),
+    pinnedAt: timestamp("pinned_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.callId, table.structuredOutputId], name: "call_structured_output_pins_pk" }),
+    index("call_structured_output_pins_org_call_idx").on(table.orgId, table.callId),
+  ],
+);
+
+/** One unit of extraction work, and its authoritative result. */
+export const structuredOutputRuns = pgTable(
+  "structured_output_runs",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    /** Null for an inline output, which is not a saved resource. */
+    structuredOutputId: text("structured_output_id"),
+    revisionId: text("revision_id").notNull(),
+    /** The Call artifact key: a saved output id, or `inline:<name>`. */
+    planKey: text("plan_key").notNull(),
+    origin: text("origin").$type<"automatic" | "manual_rerun" | "preview" | "simulation">().notNull(),
+    state: text("state").$type<"queued" | "running" | "succeeded" | "skipped" | "failed">().notNull().default("queued"),
+    attempts: integer("attempts").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(3),
+    nextEligibleAt: timestamp("next_eligible_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    workerId: text("worker_id"),
+    leaseTokenHash: text("lease_token_hash"),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, mode: "date" }),
+    outputName: text("output_name").notNull(),
+    outputType: text("output_type").$type<"ai" | "regex">().notNull(),
+    /**
+     * `{ value: <extracted> }`. SQL NULL means nothing is stored; `{"value": null}` means the
+     * extraction ran and established nothing. See migration 0087 for why it is wrapped.
+     */
+    result: jsonb("result").$type<{ value: unknown } | null>(),
+    resultStored: boolean("result_stored").notNull().default(false),
+    resultSuppressedReason: text("result_suppressed_reason").$type<"compliance_mode" | null>(),
+    skippedCondition: jsonb("skipped_condition").$type<StructuredOutputConditionStored | null>(),
+    failureCode: text("failure_code"),
+    failureMessage: text("failure_message"),
+    provider: text("provider"),
+    model: text("model"),
+    promptTokens: integer("prompt_tokens"),
+    completionTokens: integer("completion_tokens"),
+    cachedPromptTokens: integer("cached_prompt_tokens"),
+    contextTruncated: boolean("context_truncated").notNull().default(false),
+    startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }),
+    completedAt: timestamp("completed_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("structured_output_runs_automatic_uidx").on(table.callId, table.planKey)
+      .where(sql`${table.origin} = 'automatic'`),
+    index("structured_output_runs_claim_idx")
+      .on(table.orgId, table.nextEligibleAt, table.createdAt, table.id)
+      .where(sql`${table.state} = 'queued'`),
+    index("structured_output_runs_lease_recovery_idx").on(table.leaseExpiresAt)
+      .where(sql`${table.state} = 'running'`),
+    index("structured_output_runs_call_idx").on(table.orgId, table.callId, table.createdAt, table.id),
+    index("structured_output_runs_output_idx").on(table.orgId, table.structuredOutputId, table.createdAt)
+      .where(sql`${table.structuredOutputId} IS NOT NULL`),
   ],
 );

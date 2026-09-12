@@ -259,6 +259,44 @@ const EnvSchema = z.object({
   FILE_PRESIGNED_UPLOAD_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   FILE_PRESIGNED_UPLOAD_TTL_SECONDS: z.coerce.number().int().min(60).max(900).default(300),
   KNOWLEDGE_BASE_MAX_FILES: z.coerce.number().int().min(1).max(1_000).default(200),
+  /* --- Structured Outputs: post-call analysis ------------------------------------- */
+  /**
+   * Whether this deployment runs post-call structured-output analysis.
+   *
+   * Off by default, like file ingestion: a deployment with no worker running must not
+   * accumulate scheduled analyses that nothing will ever claim. Turning it on is an operator
+   * act with a worker behind it.
+   */
+  STRUCTURED_OUTPUT_ANALYSIS_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  /**
+   * Which model execution backs AI extraction.
+   *
+   * "deterministic" is a real, self-contained executor used by development and the test suite:
+   * it answers from the schema so the whole pipeline -- conditions, prompts, parsing,
+   * validation, persistence -- runs for real with only the network replaced. It is NOT a
+   * model, and production refuses to boot with it (see the check below), so it can never
+   * quietly become the thing that answers a customer's extraction.
+   */
+  STRUCTURED_OUTPUT_MODEL_EXECUTION: z.enum(["deterministic", "openai"]).default("deterministic"),
+  STRUCTURED_OUTPUT_WORKER_POLL_INTERVAL_MS: z.coerce.number().int().min(250).max(60_000).default(2_000),
+  /** Runs one tick may claim in total. Bounds concurrent provider requests per worker. */
+  STRUCTURED_OUTPUT_WORKER_MAX_RUNS_PER_TICK: z.coerce.number().int().min(1).max(200).default(10),
+  /**
+   * Runs one tick may claim for ONE organization.
+   *
+   * The fairness ceiling. Without it, an organization that ends a thousand calls at once fills
+   * every tick and every other organization's extractions wait behind it.
+   */
+  STRUCTURED_OUTPUT_WORKER_MAX_RUNS_PER_ORG_PER_TICK: z.coerce.number().int().min(1).max(100).default(3),
+  STRUCTURED_OUTPUT_WORKER_MAX_ANALYSES_PER_TICK: z.coerce.number().int().min(1).max(200).default(20),
+  STRUCTURED_OUTPUT_WORKER_LEASE_MS: z.coerce.number().int().min(5_000).max(600_000).default(120_000),
+  STRUCTURED_OUTPUT_WORKER_SHUTDOWN_GRACE_MS: z.coerce.number().int().min(0).max(120_000).default(25_000),
+  STRUCTURED_OUTPUT_WORKER_HEALTH_PORT: z.coerce.number().int().min(0).max(65_535).default(0),
+  STRUCTURED_OUTPUT_WORKER_HEALTH_HOST: z.string().min(1).default("0.0.0.0"),
+  /** Wall-clock ceiling on one provider request, shorter than the run lease that covers it. */
+  STRUCTURED_OUTPUT_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(300_000).default(60_000),
+  /** Bounds what a provider can make this worker read into memory. */
+  STRUCTURED_OUTPUT_MAX_RESPONSE_BYTES: z.coerce.number().int().min(1_024).max(16_777_216).default(1_048_576),
   OUTBOX_PUBLISHER_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(8).default(0),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
@@ -374,6 +412,30 @@ const EnvSchema = z.object({
       path: ["FILE_MALWARE_SCAN_PROVIDER"],
       message: "Production refuses to accept uploads without malware scanning. Configure a scanner, "
         + "or set FILE_MALWARE_SCAN_ACKNOWLEDGE_DISABLED=true to accept the risk explicitly.",
+    });
+  }
+  /**
+   * The deterministic executor is a test double. It must never answer a customer's extraction.
+   *
+   * Checked at boot rather than at execution: a deployment that discovered this on the first
+   * real call would already have written a fabricated result to a Call artifact.
+   */
+  if (value.NODE_ENV === "production"
+      && value.STRUCTURED_OUTPUT_ANALYSIS_ENABLED
+      && value.STRUCTURED_OUTPUT_MODEL_EXECUTION === "deterministic") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["STRUCTURED_OUTPUT_MODEL_EXECUTION"],
+      message: "The deterministic structured-output executor is a test double and cannot run in production. Configure a real model provider, or disable STRUCTURED_OUTPUT_ANALYSIS_ENABLED.",
+    });
+  }
+  if (value.STRUCTURED_OUTPUT_ANALYSIS_ENABLED
+      && value.STRUCTURED_OUTPUT_MODEL_EXECUTION === "openai"
+      && !value.OPENAI_API_KEY) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["OPENAI_API_KEY"],
+      message: "OPENAI_API_KEY is required when structured-output analysis executes against OpenAI. Organizations may still bring their own credential; this is the platform account behind those that do not.",
     });
   }
   if (value.NODE_ENV !== "production") return;

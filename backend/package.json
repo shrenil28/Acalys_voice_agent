@@ -19,6 +19,8 @@
     "telephony:worker:start": "node dist/bin/telephony-worker.js",
     "campaign:worker": "tsx --env-file=.env src/bin/campaign-worker.ts",
     "campaign:worker:start": "node dist/bin/campaign-worker.js",
+    "structured-output:worker": "tsx --env-file=.env src/bin/structured-output-worker.ts",
+    "structured-output:worker:start": "node dist/bin/structured-output-worker.js",
     "lint": "eslint src tests scripts --max-warnings=0",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",

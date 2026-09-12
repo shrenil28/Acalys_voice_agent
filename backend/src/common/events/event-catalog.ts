@@ -783,6 +783,26 @@ export const PLATFORM_EVENTS = [
     visibility: "internal",
     webhookDeliverable: false,
   },
+  /**
+   * The one customer-visible structured-output event.
+   *
+   * The reference platform delivers extracted VALUES inline in its end-of-call report. Acalys
+   * notifies that they are ready and leaves the values to be read from the Call, for a reason
+   * that is not stylistic: an outbox payload is durable and replayed, so putting extracted
+   * content in one would store it in a second place -- and a result the organization's
+   * compliance mode says must not be stored would be stored there anyway. Identifiers and
+   * counts carry the signal without carrying the conversation.
+   */
+  {
+    type: "call.structured_outputs.completed",
+    domain: "structured_outputs",
+    aggregateType: "call",
+    label: "Call structured outputs completed",
+    description: "Every structured output planned for a Call has finished. Read the Call to get the extracted values.",
+    routingScope: "assistant",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
   {
     type: "structured_output.deleted",
     domain: "structured_outputs",
