@@ -204,8 +204,18 @@ test("a structured output created in the UI extracts a real value onto a real ca
    */
   await expect(async () => {
     await openCallOutputs(page, callId);
-    await expect(page.getByText("booking_made").first()).toBeVisible({ timeout: 5_000 });
-    await expect(page.getByText("Extracted").first()).toBeVisible({ timeout: 5_000 });
+    /**
+     * Scoped to the card, and EXACT.
+     *
+     * The first version of this gate waited on a page-wide `getByText("Extracted")`, which
+     * matches case-insensitively on a substring by default -- so it matched the panel's own
+     * description, "These are the structured outputs extracted or skipped based on the
+     * conversation". That text is present the moment the tab opens, whatever the run is doing,
+     * so the gate waited for nothing and the test read the card while it still said
+     * "Processing". A fast local worker hid that; CI did not.
+     */
+    const pending = page.locator("section").filter({ hasText: "booking_made" });
+    await expect(pending.getByText("Extracted", { exact: true })).toBeVisible({ timeout: 5_000 });
   }).toPass({ timeout: 90_000, intervals: [2_000] });
 
   /**
@@ -261,6 +271,7 @@ test("a structured output created in the UI extracts a real value onto a real ca
   // And it is durable, not component state.
   await page.reload();
   await openCallOutputs(page, callId);
-  await expect(page.getByText("booking_made").first()).toBeVisible({ timeout: 20_000 });
-  await expect(page.getByText("Extracted").first()).toBeVisible({ timeout: 10_000 });
+  const reloaded = page.locator("section").filter({ hasText: "booking_made" });
+  await expect(reloaded.getByText("Extracted", { exact: true })).toBeVisible({ timeout: 20_000 });
+  await expect(reloaded.getByText("true", { exact: true })).toBeVisible({ timeout: 10_000 });
 });
