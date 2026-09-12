@@ -22,6 +22,21 @@ export type DashboardCall = {
     externalId?: string;
   };
   assistantOverrides: Record<string, unknown>;
+  /**
+   * What this call produced.
+   *
+   * The four structured-output maps are kept apart on purpose: succeeded, gated by conditions,
+   * failed, and still running are four different things, and a single map would force the UI to
+   * render a skipped output as a blank result.
+   */
+  artifact?: {
+    variableValues?: Record<string, unknown>;
+    structuredOutputs?: Record<string, { name: string; result: unknown }>;
+    skippedStructuredOutputs?: Record<string, { name: string; unmetCondition: unknown; reason: string }>;
+    failedStructuredOutputs?: Record<string, { name: string; failureCode: string; message: string }>;
+    pendingStructuredOutputs?: Record<string, { name: string; state: string }>;
+    structuredOutputsLastUpdatedAt?: string;
+  };
   schedulePlan?: { earliestAt: string; latestAt?: string };
   cost: number;
   duration: number | null;

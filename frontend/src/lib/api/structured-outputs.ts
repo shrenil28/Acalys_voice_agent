@@ -109,6 +109,40 @@ export function updateStructuredOutput(
   return api.patch<StructuredOutput>(`/structured-outputs/${id}${query}`, body);
 }
 
+/**
+ * Preview a definition against one historical call.
+ *
+ * Runs the real extractor over the real call, and updates nothing. The response is keyed by
+ * structured output id (or `inline:<name>` for an unsaved definition), with `skipped` beside it
+ * when conditions gated the run -- the reference platform's shape, kept as-is.
+ */
+export function previewStructuredOutput(body: {
+  callId: string;
+  structuredOutputId?: string;
+  structuredOutput?: StructuredOutputWrite;
+}): Promise<Record<string, unknown>> {
+  return api.post<Record<string, unknown>>("/structured-outputs/run", {
+    previewEnabled: true,
+    callIds: [body.callId],
+    ...(body.structuredOutputId ? { structuredOutputId: body.structuredOutputId } : {}),
+    ...(body.structuredOutput ? { structuredOutput: toTransientDefinition(body.structuredOutput) } : {}),
+  });
+}
+
+/**
+ * A drawer draft as a TRANSIENT definition.
+ *
+ * Attachment and a null model are meaningless for a definition that is never saved, and the
+ * API refuses fields it would have to ignore -- so they are dropped rather than sent.
+ */
+function toTransientDefinition(write: StructuredOutputWrite): Record<string, unknown> {
+  const transient: Record<string, unknown> = { ...write };
+  delete transient.assistantIds;
+  // A null model means "use the managed default", which is what omitting it already says.
+  if (!transient.model) delete transient.model;
+  return transient;
+}
+
 export function deleteStructuredOutput(id: string): Promise<void> {
   return api.delete(`/structured-outputs/${id}`);
 }

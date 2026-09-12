@@ -53,6 +53,7 @@ export function serializeCall(
 }
 
 export function serializeDashboardCall(row: CallRow, metadata: {
+  structuredOutputs?: CallStructuredOutputArtifact;
   assistantName: string;
   assistantDeletedAt: Date | null;
   squadId: string | null;
@@ -63,7 +64,10 @@ export function serializeDashboardCall(row: CallRow, metadata: {
   phoneNumberDeletedAt: Date | null;
 }): DashboardCallEntity {
   return {
-    ...serializeCall(row, undefined, { squadId: metadata.squadId }),
+    ...serializeCall(row, undefined, {
+      squadId: metadata.squadId,
+      ...(metadata.structuredOutputs ? { structuredOutputs: metadata.structuredOutputs } : {}),
+    }),
     assistantName: metadata.assistantName,
     assistantDeleted: metadata.assistantDeletedAt !== null,
     squadName: metadata.squadName,

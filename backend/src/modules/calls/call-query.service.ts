@@ -22,6 +22,7 @@ import { ApiError, Errors } from "../../common/errors/api-error.js";
 import type { Principal } from "../../common/http/request-context.js";
 import { requestHash } from "../idempotency/idempotency.js";
 import { serializeCall, serializeDashboardCall } from "./call.presenter.js";
+import { StructuredOutputArtifactService } from "../structured-outputs/structured-output-artifact.service.js";
 import type {
   DashboardCallFilterOptionsQuery,
   DashboardCallListQuery,
@@ -186,7 +187,10 @@ function cursorValue(
 
 @Injectable()
 export class CallQueryService {
-  constructor(@Inject(Database) private readonly database: Database) {}
+  constructor(
+    @Inject(Database) private readonly database: Database,
+    private readonly structuredOutputArtifacts: StructuredOutputArtifactService,
+  ) {}
 
   async listPublic(orgId: string, query: PublicCallListQuery, principal?: Principal): Promise<CallEntity[]> {
     if (query.limit === 0) return [];
@@ -227,7 +231,14 @@ export class CallQueryService {
       .leftJoin(phoneNumbers, and(eq(phoneNumbers.id, calls.phoneNumberId), eq(phoneNumbers.orgId, calls.orgId)))
       .where(and(eq(calls.orgId, orgId), eq(calls.id, id))).limit(1);
     if (!row) throw Errors.notFound("call");
+    /**
+     * The Call detail view is where an operator looks at a single call's extractions, so the
+     * projection is read here. The LIST path deliberately does not: a page of fifty calls would
+     * carry fifty result sets nobody is looking at, and the detail read is one query away.
+     */
+    const structuredOutputs = await this.structuredOutputArtifacts.projectForCall(orgId, row.call.id);
     return serializeDashboardCall(row.call, {
+      structuredOutputs,
       assistantName: row.assistantName,
       assistantDeletedAt: row.assistantDeletedAt,
       squadId: row.squadId,

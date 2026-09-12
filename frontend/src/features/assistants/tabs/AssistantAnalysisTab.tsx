@@ -1,10 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Flag, Plus, ChevronDown, ChevronUp, Check, Search, Sparkles, Regex, Play, Info, Wrench, MoreHorizontal } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { StructuredOutputDraft } from "@/types/acalys-structured-output";
 import { Collapsible, Dropdown, PanelShell, Toggle, useDismiss } from "../panel-primitives";
+import { listDashboardCalls, type DashboardCall } from "@/lib/api/calls";
+import { draftToWrite, previewStructuredOutput } from "@/lib/api/structured-outputs";
+import { AcalysApiError } from "@/lib/api/client";
 import { ALL_ENDED_REASONS } from "../ended-reasons";
 
 /* ------------------------------------------------------------------ */
@@ -680,6 +683,26 @@ export function CreateStructuredOutputDrawer({
   const [complianceOpen, setComplianceOpen] = useState(false);
   const [hipaaStorage, setHipaaStorage] = useState(initial?.hipaaStorage ?? false);
 
+  /**
+   * The Test tab.
+   *
+   * Calls are loaded when the drawer opens rather than on tab change, so the picker is already
+   * populated when somebody reaches it. A failure leaves the list empty -- the rest of the
+   * drawer still works, and a broken picker must not block saving a definition.
+   */
+  const [recentCalls, setRecentCalls] = useState<{ id: string; label: string }[]>([]);
+  const [previewCallId, setPreviewCallId] = useState("");
+  const [previewing, setPreviewing] = useState(false);
+  const [preview, setPreview] = useState<PreviewOutcome | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    listDashboardCalls({ limit: 20 }, controller.signal)
+      .then((page) => setRecentCalls(page.items.map(toPreviewOption)))
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
+
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   /** Set when the server refused a result-format change until the customer confirms it. */
@@ -704,6 +727,30 @@ export function CreateStructuredOutputDrawer({
     maxTokens,
     hipaaStorage,
   });
+
+  /**
+   * Preview this draft against the selected call.
+   *
+   * Sent as a TRANSIENT definition -- exactly what is on screen, saved or not -- so the preview
+   * answers "what would this configuration extract", which is the question being asked. A saved
+   * definition would answer a different one whenever the drawer has unsaved edits.
+   */
+  const runPreview = async () => {
+    if (!previewCallId) return;
+    setPreviewing(true);
+    setPreview(null);
+    try {
+      const response = await previewStructuredOutput({
+        callId: previewCallId,
+        structuredOutput: draftToWrite(currentDraft()),
+      });
+      setPreview(readPreview(response, currentDraft().name));
+    } catch (error) {
+      setPreview({ kind: "error", message: describePreviewError(error) });
+    } finally {
+      setPreviewing(false);
+    }
+  };
 
   /**
    * Save, and only close when the platform actually accepted it.
@@ -1073,28 +1120,53 @@ export function CreateStructuredOutputDrawer({
         <section className="rounded-xl border border-zinc-800/80 bg-zinc-900/30 p-4">
           <h3 className="text-sm font-semibold text-white">Test with Call</h3>
           <p className="mt-1 mb-4 text-xs text-white/50">
-            Select a recent call to preview the structured output extraction.
+            Select a recent call to preview the structured output extraction. The preview runs
+            the real extraction against that call and never changes it.
           </p>
           <div className="flex items-end gap-3">
             <div className="min-w-0 flex-1">
               <FieldLabel>Recent call</FieldLabel>
               <Dropdown
                 ariaLabel="Recent call"
-                placeholder="No recent calls found"
+                placeholder={recentCalls.length === 0 ? "No recent calls found" : "Select a call"}
                 emptyText="No recent calls found."
-                value=""
-                options={[]}
-                onChange={() => {}}
+                value={previewCallId}
+                options={recentCalls.map((call) => ({ value: call.id, label: call.label }))}
+                onChange={setPreviewCallId}
               />
             </div>
             <button
               type="button"
-              className="flex h-[38px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-zinc-700 bg-neutral-900 px-4 text-sm text-white transition-colors hover:bg-zinc-800"
+              disabled={!previewCallId || previewing}
+              onClick={() => void runPreview()}
+              className="flex h-[38px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-zinc-700 bg-neutral-900 px-4 text-sm text-white transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5 fill-white" />
-              Preview
+              {previewing ? "Running…" : "Preview"}
             </button>
           </div>
+
+          {preview ? (
+            <div
+              className={cn(
+                "mt-4 rounded-xl border p-3",
+                preview.kind === "result" ? "border-teal-700/40 bg-teal-500/5" : "",
+                preview.kind === "skipped" ? "border-amber-700/40 bg-amber-500/5" : "",
+                preview.kind === "error" ? "border-rose-700/40 bg-rose-500/5" : "",
+              )}
+            >
+              <div className="text-xs font-semibold uppercase tracking-wide text-white/70">
+                {preview.kind === "result" ? "Extracted" : preview.kind === "skipped" ? "Skipped" : "Could not extract"}
+              </div>
+              {preview.kind === "result" ? (
+                <pre className="mt-2 overflow-x-auto whitespace-pre-wrap rounded-md border border-zinc-800 bg-black px-3 py-2 font-mono text-xs text-white">
+                  {preview.value}
+                </pre>
+              ) : (
+                <p className="mt-1.5 whitespace-pre-line text-xs leading-[18px] text-white/70">{preview.message}</p>
+              )}
+            </div>
+          ) : null}
         </section>
       )}
     </PanelShell>
@@ -1205,4 +1277,58 @@ export function AssistantAnalysisTab({ onAddField }: { onAddField: () => void })
         </Card>
     </div>
   );
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Preview                                                             */
+/* ------------------------------------------------------------------ */
+
+type PreviewOutcome =
+  | { kind: "result"; value: string }
+  | { kind: "skipped"; message: string }
+  | { kind: "error"; message: string };
+
+/** A call, as the Test tab's picker labels it. */
+function toPreviewOption(call: DashboardCall): { id: string; label: string } {
+  const when = new Date(call.startedAt ?? call.createdAt).toLocaleString();
+  const who = call.assistantName || call.assistantId;
+  return { id: call.id, label: `${when} · ${who}${call.endedReason ? ` · ${call.endedReason}` : ""}` };
+}
+
+/**
+ * Read the preview response.
+ *
+ * The shape is the reference platform's: results keyed by output id at the top level, with
+ * `skipped` beside them. A skipped preview is reported AS skipped -- rendering it as an empty
+ * result is exactly the confusion the separate state exists to prevent.
+ */
+function readPreview(response: Record<string, unknown>, name: string): PreviewOutcome {
+  const skipped = response.skipped as Record<string, { name: string; unmetCondition?: unknown }> | undefined;
+  const firstSkip = skipped ? Object.values(skipped)[0] : undefined;
+  if (firstSkip) {
+    return {
+      kind: "skipped",
+      message: `This call did not meet the conditions for ${firstSkip.name || name}, so no extraction ran.`,
+    };
+  }
+  const entry = Object.entries(response).find(([key]) => key !== "skipped")?.[1] as
+    | { name?: string; result?: unknown }
+    | undefined;
+  if (!entry) return { kind: "error", message: "The preview returned no result." };
+  return { kind: "result", value: JSON.stringify(entry.result ?? null, null, 2) };
+}
+
+/** The server's reason, which names the field or the classified failure. */
+function describePreviewError(error: unknown): string {
+  if (error instanceof AcalysApiError) {
+    const details = error.details as Record<string, unknown> | undefined;
+    const fields = details && typeof details === "object" && !Array.isArray(details)
+      ? Object.entries(details)
+        .filter(([key, value]) => typeof value === "string" && key !== "failureCode")
+        .map(([key, value]) => `${key}: ${value as string}`)
+      : [];
+    return fields.length > 0 ? `${error.message}\n${fields.join("\n")}` : error.message;
+  }
+  return error instanceof Error ? error.message : "The preview could not be run.";
 }
