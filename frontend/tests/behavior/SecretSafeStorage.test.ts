@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   isSecretBearingKey,
+  persisted,
+  persistedArray,
+  persistedObject,
+  pickPersistable,
+  sanitizeForStorage,
   isSensitiveHeaderName,
   sanitizeStoredEntry,
   stripSecretBearing,
@@ -180,6 +185,28 @@ describe("notifier delivery headers", () => {
   });
 });
 
+describe("Assistant configuration", () => {
+  it("strips an Assistant's server URL secret", () => {
+    // `advanced.serverUrlSecret` is credential material by name. Nothing populates it today
+    // -- the editor sends secrets through a write-only endpoint -- but the field is persisted
+    // with the Assistant, so the store was one UI wiring away from leaking it silently.
+    const { value, removed } = stripSecretBearing([
+      {
+        id: "asst_1",
+        name: "Riley",
+        advanced: { serverUrl: "https://runtime.example.com/hooks", serverUrlSecret: "assistant-secret-leak" },
+      },
+    ]);
+
+    const serialized = JSON.stringify(value);
+    expect(serialized).not.toContain("assistant-secret-leak");
+    expect(removed).toContain("[0].advanced.serverUrlSecret");
+    // The destination is configuration, not a secret, and must survive.
+    expect(serialized).toContain("https://runtime.example.com/hooks");
+    expect(value).toMatchObject([{ id: "asst_1", name: "Riley" }]);
+  });
+});
+
 describe("false positives the header rule must not cause", () => {
   it("blanks the value when ANY name field is sensitive, not just the first one present", () => {
     // Taking the first string field meant a benign `key` shadowed a sensitive `header`, and
@@ -209,6 +236,18 @@ describe("false positives the header rule must not cause", () => {
     expect(removed).toEqual([]);
   });
 
+  it.each(["__proto__", "constructor", "prototype"])(
+    "cannot be defeated by adding %s to a header record",
+    (pollutingKey) => {
+      // The two guards used to disable each other: a polluting key made the record fail the
+      // header shape check BEFORE it was dropped, so the `name` spelling stopped counting and
+      // the token was preserved. Adding one was a way to defeat the header rule on purpose.
+      const raw = `[{"id":"h1","name":"Authorization","value":"Bearer shape-bypass-leak","${pollutingKey}":{"x":1}}]`;
+      const { value } = stripSecretBearing(JSON.parse(raw));
+      expect(JSON.stringify(value)).not.toContain("shape-bypass-leak");
+    },
+  );
+
   it("still blanks a bare header record that uses the name spelling", () => {
     const { value } = stripSecretBearing([{ id: "h1", name: "Authorization", value: "Bearer x" }]);
     expect(JSON.stringify(value)).not.toContain("Bearer x");
@@ -237,6 +276,47 @@ describe("policy semantics that must hold for the boundary to be trustworthy", (
       description: "rotates the api key nightly",
       label: "password reset flow",
     });
+  });
+
+  it("rewrites stored data that contains a polluting key, rather than leaving it in place", () => {
+    // The guard rebuilt a clean object but reported nothing removed, so `sanitizeStoredEntry`
+    // answered "keep" and every read path went on parsing the ORIGINAL string -- the
+    // polluting key surviving everything the guard exists to stop. Asserted through the
+    // storage action, not just the rebuild, because that is where the decision is made.
+    // A literal string, because `{ __proto__: ... }` in an object literal SETS the prototype
+    // rather than creating an own property, so JSON.stringify would emit nothing at all.
+    const raw = '{"__proto__":{"polluted":"yes"},"org":{"name":"Acme"}}';
+    const action = sanitizeStoredEntry(raw);
+    expect(action.kind).toBe("rewrite");
+    if (action.kind !== "rewrite") throw new Error("expected a rewrite");
+    expect(action.raw).not.toContain("polluted");
+    expect(JSON.parse(action.raw)).toEqual({ org: { name: "Acme" } });
+  });
+
+  it("reports a polluting key as dropped but not as a removed secret", () => {
+    // Honest diagnostics: it was dropped because it is unsafe to copy, not because it held
+    // credential material. Conflating the two would make the secret paths meaningless.
+    const { removed, droppedUnsafeKeys } = stripSecretBearing(
+      JSON.parse('{"__proto__":{"x":1},"a":{"clientSecret":"s"}}'),
+    );
+    expect(removed).toEqual(["a.clientSecret"]);
+    expect(droppedUnsafeKeys).toEqual(["__proto__"]);
+  });
+
+  it("never copies prototype-polluting keys out of untrusted storage", () => {
+    // Anything running on the origin can write this storage. Assigning a parsed `__proto__`
+    // onto a fresh object does not create an own property -- it replaces that object's
+    // prototype with whatever was supplied.
+    const parsed = JSON.parse(
+      '{"__proto__":{"polluted":"yes"},"constructor":{"bad":1},"org":{"name":"Acme"}}',
+    );
+    const { value } = stripSecretBearing(parsed) as { value: Record<string, unknown> };
+
+    expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+    expect((value as { polluted?: unknown }).polluted).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(value, "constructor")).toBe(false);
+    // Real configuration is untouched.
+    expect(value).toMatchObject({ org: { name: "Acme" } });
   });
 
   it("is idempotent", () => {
@@ -316,5 +396,75 @@ describe("deciding what to do with a stored entry", () => {
 
   it("removes an entry it cannot parse, since it cannot be inspected", () => {
     expect(sanitizeStoredEntry("{not json")).toEqual({ kind: "remove" });
+  });
+});
+
+describe("the allowlist, which is what ends the fail-open class", () => {
+  const shape = persistedObject({
+    org: persistedObject({
+      name: persisted,
+      headers: persistedArray(persistedObject({ id: persisted, key: persisted, value: persisted })),
+    }),
+  });
+
+  it("drops any field nobody declared, whatever it is called", () => {
+    // The denylist had to RECOGNISE a dangerous shape to stop it, so every shape it did not
+    // enumerate got through. Eight rounds found eight such shapes. Here an undeclared field
+    // is dropped because it is undeclared -- no recognition required, nothing to enumerate.
+    const { value, undeclared } = pickPersistable(
+      { org: { name: "Acme", surpriseCredential: "totally-new-shape" }, whatIsThis: { deep: 1 } },
+      shape,
+    );
+    expect(JSON.stringify(value)).not.toContain("totally-new-shape");
+    expect(undeclared).toEqual(expect.arrayContaining(["org.surpriseCredential", "whatIsThis"]));
+    expect(value).toEqual({ org: { name: "Acme" } });
+  });
+
+  it.each(["__proto__", "constructor", "prototype"])("drops %s without needing a rule for it", (key) => {
+    // Prototype pollution needed its own denylist rule and then its own interaction fix. Under
+    // an allowlist it is simply a field nobody declared.
+    const { value } = pickPersistable(JSON.parse(`{"org":{"name":"Acme"},"${key}":{"x":1}}`), shape);
+    expect(Object.getPrototypeOf(value as object)).toBe(Object.prototype);
+    expect(value).toEqual({ org: { name: "Acme" } });
+  });
+
+  it("does not report a declared optional field that simply has no value", () => {
+    // Notifier.name is optional and is created as undefined. Reporting it as UNDECLARED would
+    // be false, and a warning firing for every absent optional field is one nobody reads --
+    // which is how a genuine undeclared-field warning ends up ignored.
+    const optionalShape = persistedObject({ id: persisted, name: persisted });
+    const { value, undeclared } = pickPersistable({ id: "n1", name: undefined }, optionalShape);
+    expect(undeclared).toEqual([]);
+    expect(value).toEqual({ id: "n1" });
+  });
+
+  it("still reports a genuinely undeclared field alongside absent optional ones", () => {
+    const optionalShape = persistedObject({ id: persisted, name: persisted });
+    const { undeclared } = pickPersistable(
+      { id: "n1", name: undefined, smuggled: "surprise" },
+      optionalShape,
+    );
+    expect(undeclared).toEqual(["smuggled"]);
+  });
+
+  it("refuses an object arriving where a scalar was declared", () => {
+    // A shape nobody planned for, in a slot that was planned for. Persisting it is how
+    // unforeseen structures get in.
+    const { value, undeclared } = pickPersistable({ org: { name: { nested: "surprise" } } }, shape);
+    expect(undeclared).toContain("org.name");
+    expect(value).toEqual({ org: {} });
+  });
+
+  it("still scrubs credential material out of a shape that IS declared", () => {
+    // Both layers are needed. A header record is allowed to persist; the bearer token the
+    // user typed into it is not. The allowlist decides what may persist, the denylist scrubs
+    // what is left.
+    const { value, removed } = sanitizeForStorage(
+      { org: { name: "Acme", headers: [{ id: "h1", key: "Authorization", value: "Bearer leak" }] } },
+      shape,
+    );
+    expect(JSON.stringify(value)).not.toContain("Bearer leak");
+    expect(removed).toContain("org.headers[0].value");
+    expect(value).toMatchObject({ org: { headers: [{ key: "Authorization", value: "" }] } });
   });
 });
