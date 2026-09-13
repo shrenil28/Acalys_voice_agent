@@ -23,6 +23,7 @@ import {
   edgeRateLimitResponse,
 } from "./common/security/rate-limit.js";
 import { securityClientIp } from "./common/security/trusted-client-ip.js";
+import { trustProxyOption } from "./common/security/trusted-proxies.js";
 import { PHASE1_OPENAPI } from "./openapi/phase1-openapi.js";
 
 function requestId(headers: Record<string, string | string[] | undefined>): string {
@@ -35,10 +36,10 @@ function requestId(headers: Record<string, string | string[] | undefined>): stri
 async function bootstrap(): Promise<void> {
   const config = env();
   const adapter = new FastifyAdapter({
-    // Never use Fastify's blanket trustProxy=true in production. Trust only the explicitly
-    // configured number of nearest infrastructure hops so arbitrary X-Forwarded-For values
-    // supplied by direct clients cannot become the socket identity.
-    trustProxy: config.TRUST_PROXY_HOPS === 0 ? false : config.TRUST_PROXY_HOPS,
+    // Never use Fastify's blanket trustProxy=true. Only the named proxy addresses may set
+    // X-Forwarded-*, so the connecting socket itself is checked; a hop count cannot do that and
+    // fastify now ignores one (GHSA-3m5p-2c4r-xxw2).
+    trustProxy: trustProxyOption(config.TRUST_PROXY_ADDRESSES),
     bodyLimit: 1_048_576,
     requestIdHeader: false,
     genReqId: (raw: any) => requestId(raw.headers as Record<string, string | string[] | undefined>),

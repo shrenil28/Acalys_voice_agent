@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { parseKeyring } from "../common/crypto/encryption-keyring.js";
 import { parseStaticEgressConfiguration } from "../common/security/static-egress.js";
+import { parseTrustedProxies } from "../common/security/trusted-proxies.js";
 
 const EnvSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
@@ -312,9 +313,30 @@ const EnvSchema = z.object({
   /** Bounds what a provider can make this worker read into memory. */
   STRUCTURED_OUTPUT_MAX_RESPONSE_BYTES: z.coerce.number().int().min(1_024).max(16_777_216).default(1_048_576),
   OUTBOX_PUBLISHER_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  /**
+   * Retired. Fastify 5.12.1 disabled the numeric trustProxy form because a hop count never checks the
+   * connecting address (GHSA-3m5p-2c4r-xxw2). Still parsed so a deployment that sets it fails at boot
+   * with a pointer to TRUST_PROXY_ADDRESSES, rather than silently trusting nothing.
+   */
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(8).default(0),
+  /** Comma-separated IPs, CIDR ranges or loopback/linklocal/uniquelocal allowed to set X-Forwarded-*. */
+  TRUST_PROXY_ADDRESSES: z.string().trim().default(""),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
 }).superRefine((value, ctx) => {
+  if (value.TRUST_PROXY_HOPS > 0) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["TRUST_PROXY_HOPS"],
+      message: "TRUST_PROXY_HOPS is no longer supported: fastify ignores a numeric trustProxy because a hop count "
+        + "cannot tell a real proxy from a client spoofing X-Forwarded-For. Set TRUST_PROXY_ADDRESSES to the "
+        + "proxy IPs or CIDR ranges instead, and set TRUST_PROXY_HOPS=0.",
+    });
+  }
+  try {
+    parseTrustedProxies(value.TRUST_PROXY_ADDRESSES);
+  } catch (error) {
+    ctx.addIssue({ code: "custom", path: ["TRUST_PROXY_ADDRESSES"], message: (error as Error).message });
+  }
   let staticEgressConfigured = false;
   try {
     staticEgressConfigured = parseStaticEgressConfiguration({
