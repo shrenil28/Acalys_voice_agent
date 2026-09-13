@@ -9,8 +9,44 @@ services:
       - "5432:5432"
     volumes:
       - acalys_pg:/var/lib/postgresql
+      # Creates acalys_test and acalys_local on FIRST initialisation only, so a fresh clone has
+      # the databases the test suite and the dev server expect.
+      - ./docker/initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U acalys -d acalys"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # ---------------------------------------------------------------------------------------
+  # The pgvector database: TEST INFRASTRUCTURE, and deliberately separate from `postgres`.
+  #
+  # The main service above stays STOCK postgres on purpose. `VECTOR_INDEX=auto` probes for the
+  # `vector` extension and falls back to an exact (linear) index when it is absent, and that
+  # fallback is what most deployments actually run. Installing pgvector into the main image
+  # would make `auto` choose pgvector everywhere and silently stop exercising the fallback --
+  # so the split is not duplication, it is the only way both paths stay covered.
+  #
+  # It is behind the `test` profile, so `docker compose up -d` for ordinary development does
+  # NOT start it and nothing here reaches a production deployment. Start it with:
+  #
+  #   npm run test:infra:up      (or: docker compose --profile test up -d)
+  # ---------------------------------------------------------------------------------------
+  pgvector:
+    profiles: ["test"]
+    # Pinned to an exact pgvector release on the same PostgreSQL major as the main service, so
+    # a silent upstream bump cannot change what the extension test is testing.
+    image: pgvector/pgvector:0.8.1-pg18
+    environment:
+      POSTGRES_DB: acalys_pgvec_test
+      POSTGRES_USER: acalys
+      POSTGRES_PASSWORD: acalys
+    ports:
+      - "5544:5432"
+    # No named volume: this database is recreated by the suite on every run, and persisting it
+    # would only preserve state a test is about to destroy.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U acalys -d acalys_pgvec_test"]
       interval: 2s
       timeout: 3s
       retries: 30

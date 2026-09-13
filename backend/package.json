@@ -32,6 +32,8 @@
     "check": "npm run lint && npm run typecheck && npm run test && npm run build",
     "db:migrate:prod": "node dist/bin/migrate.js",
     "rotate:key": "tsx --env-file=.env src/bin/rotate-encryption-key.ts",
+    "test:infra:up": "docker compose --profile test up -d --wait",
+    "test:infra:down": "docker compose --profile test down",
     "structured-output:acceptance": "node --env-file=.env dist/bin/structured-output-acceptance.js"
   },
   "dependencies": {
