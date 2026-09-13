@@ -26,6 +26,49 @@ const DOCUMENTS = [
   "The espresso machine grinds beans finely and produces a rich crema on every extraction.",
 ];
 
+
+/**
+ * Fail with the missing dependency named, rather than with a raw driver error.
+ *
+ * This suite needs a SECOND database that ships the `vector` extension, and when it is not
+ * running the driver reports `ECONNREFUSED 127.0.0.1:5544` -- a port number that means nothing
+ * to someone who has just cloned the repository, on a suite whose name does not obviously
+ * imply a second container. Both failure modes are checked here so the message says what is
+ * missing and how to start it:
+ *
+ *   - the server is not reachable at all;
+ *   - the server is reachable but was built from an image without pgvector, which would
+ *     otherwise fail later and less clearly inside `ensureSchema()`.
+ */
+async function assertPgvectorReachable(): Promise<void> {
+  const probe = postgres(PGVECTOR_URL, { max: 1, prepare: false, connect_timeout: 5 });
+  try {
+    const rows = await probe`SELECT 1 AS present FROM pg_available_extensions WHERE name = 'vector'`;
+    if (rows.length === 0) {
+      throw new Error(
+        `The database at ${PGVECTOR_URL} is running but does not offer the \`vector\` extension.\n`
+        + "It must be a pgvector-capable image. `npm run test:infra:up` starts the pinned one.",
+      );
+    }
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    if (code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "ETIMEDOUT" || code === "CONNECT_TIMEOUT") {
+      throw new Error(
+        `The pgvector test database is not running at ${PGVECTOR_URL}.\n\n`
+        + "This suite needs a SECOND PostgreSQL that ships the `vector` extension. The main test\n"
+        + "database is deliberately stock postgres, so that the exact-index fallback -- what a\n"
+        + "deployment without pgvector actually runs -- keeps being exercised.\n\n"
+        + "Start it with:  npm run test:infra:up\n"
+        + "Stop it with:   npm run test:infra:down\n\n"
+        + `Override the connection with PGVECTOR_TEST_DATABASE_URL if it lives elsewhere. (${code})`,
+      );
+    }
+    throw error;
+  } finally {
+    await probe.end({ timeout: 2 });
+  }
+}
+
 describe.sequential("pgvector vector index", () => {
   let sql: ReturnType<typeof postgres>;
   let database: Database;
@@ -34,6 +77,8 @@ describe.sequential("pgvector vector index", () => {
   const fileIds: string[] = [];
 
   beforeAll(async () => {
+    await assertPgvectorReachable();
+
     // The reset needs its own single-connection client: postgres.js refuses an explicit
     // transaction on a pooled one, and the whole statement must be one transaction so a
     // run killed midway cannot leave the database with no `public` schema at all.

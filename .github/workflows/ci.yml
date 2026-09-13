@@ -92,7 +92,9 @@ jobs:
       # stock postgres and must stay that way -- the exact-index path has to keep being
       # exercised against a database without pgvector, which is what most deployments are.
       pgvector:
-        image: pgvector/pgvector:pg17
+        # Pinned to an exact release, and kept identical to backend/docker-compose.yml so a
+        # developer and CI are testing the same extension build.
+        image: pgvector/pgvector:0.8.1-pg18
         env:
           POSTGRES_DB: acalys_pgvec_test
           POSTGRES_USER: acalys
