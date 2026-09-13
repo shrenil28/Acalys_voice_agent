@@ -22,6 +22,7 @@ import {
   type AssistantTemplateId,
 } from "./assistant-templates";
 import {
+  excluded,
   persisted,
   persistedArray,
   persistedObject,
@@ -69,14 +70,26 @@ const PERSISTABLE_ASSISTANTS = persistedArray(
       speed: persisted,
       stability: persisted,
       similarityBoost: persisted,
+      fallbackPlan: persistedObject({
+        voices: persistedArray(
+          persistedObject({
+            provider: persisted,
+            voiceId: persisted,
+            name: persisted,
+            model: persisted,
+            speed: persisted,
+            stability: persisted,
+            similarityBoost: persisted,
+          }),
+        ),
+      }),
     }),
-    // `parameters` is deliberately NOT declared. It is an arbitrary JSON Schema owned by the Tool
-    // resource on the server; the editor reads tools through the bindings API, this cache is only
-    // read for tool counts, and no write path sends cached tools back. Declaring it would need an
-    // opaque shape, which is exactly the unforeseen-structure hole this allowlist exists to close.
     tools: persistedArray(
       persistedObject({
         id: persisted,
+        parameters: excluded(
+          "an arbitrary JSON Schema owned by the server-side Tool; the editor reads tools through the bindings API, this cache is only read for tool counts, and no write path sends cached tools back",
+        ),
         type: persisted,
         name: persisted,
         description: persisted,
@@ -97,13 +110,13 @@ const PERSISTABLE_ASSISTANTS = persistedArray(
       backgroundSound: persisted,
       silenceTimeoutSeconds: persisted,
       maxDurationSeconds: persisted,
-      serverUrl: persisted,
       // Added to the Assistant type on main after this allowlist was first written (voicemail,
       // transcript and logging primitives). Undeclared, they were silently dropped from the cache.
       voicemailMessage: persisted,
+      fullMessageHistoryEnabled: persisted,
       loggingEnabled: persisted,
       transcriptPlan: persistedObject({ enabled: persisted, assistantName: persisted, userName: persisted }),
-      // serverUrlSecret is deliberately NOT declared: credential material stays out of browser storage.
+      serverUrlSecret: excluded("credential material; it belongs in the encrypted server-side store, never in browser storage"),
     }),
     files: persistedArray(persistedObject({ id: persisted, name: persisted, size: persisted })),
   }),
@@ -195,8 +208,8 @@ Identity & Purpose You are Riley, an appointment scheduling voice assistant for 
       transcriptPlan: { enabled: true, assistantName: "", userName: "" },
       loggingEnabled: true,
       privacyMode: false,
+      fullMessageHistoryEnabled: false,
       voicemailMessage: "",
-      serverUrl: "https://api.wellnesspartners.com/acalys-webhook",
       serverUrlSecret: "",
     },
     platformWebhookUrl: "",
@@ -255,8 +268,8 @@ Identity & Purpose You are Riley, an appointment scheduling voice assistant for 
       transcriptPlan: { enabled: true, assistantName: "", userName: "" },
       loggingEnabled: true,
       privacyMode: false,
+      fullMessageHistoryEnabled: false,
       voicemailMessage: "",
-      serverUrl: "https://example.com/acalys-webhook/support",
       serverUrlSecret: "",
     },
     platformWebhookUrl: "",
@@ -304,8 +317,8 @@ Identity & Purpose You are Riley, an appointment scheduling voice assistant for 
       transcriptPlan: { enabled: true, assistantName: "", userName: "" },
       loggingEnabled: true,
       privacyMode: false,
+      fullMessageHistoryEnabled: false,
       voicemailMessage: "",
-      serverUrl: "",
       serverUrlSecret: "",
     },
     platformWebhookUrl: "",

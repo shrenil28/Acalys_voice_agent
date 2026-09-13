@@ -34,8 +34,8 @@ function advanced(overrides: Partial<AdvancedConfig> = {}): AdvancedConfig {
     transcriptPlan: { enabled: true, assistantName: "", userName: "" },
     loggingEnabled: true,
     privacyMode: false,
+    fullMessageHistoryEnabled: false,
     voicemailMessage: "",
-    serverUrl: "",
     serverUrlSecret: "",
     ...overrides,
   } as AdvancedConfig;

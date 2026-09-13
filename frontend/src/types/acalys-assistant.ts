@@ -30,6 +30,13 @@ export type VoiceConfig = {
   speed?: number;
   stability?: number;
   similarityBoost?: number;
+  /**
+   * Voices to try, in order, when the primary one fails (server-owned, optional, at most four).
+   *
+   * Absent from this type before, so the fail-closed persistence allowlist dropped a configured
+   * plan from the browser cache as an unknown field.
+   */
+  fallbackPlan?: { voices: Omit<VoiceConfig, "fallbackPlan">[] };
 };
 
 export type ToolType = "endCall" | "transferCall" | "dtmf" | "function" | "ghl" | "make";
@@ -81,13 +88,19 @@ export type AdvancedConfig = {
   loggingEnabled: boolean;
   privacyMode: boolean;
   /**
+   * Whether a Call records the full message history, owned and defaulted (false) by the server.
+   *
+   * It was missing here, so the fail-closed persistence allowlist treated the server's value as
+   * an unknown field and dropped it from the browser cache on every load.
+   */
+  fullMessageHistoryEnabled: boolean;
+  /**
    * What this Assistant leaves on a mailbox when a voicemail Tool runs in "assistant" mode.
    *
    * Empty means none authored, and such a Tool is refused when the Call is admitted rather
    * than left to reach a mailbox and record silence.
    */
   voicemailMessage: string;
-  serverUrl: string;
   serverUrlSecret: string;
 };
 
