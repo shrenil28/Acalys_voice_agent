@@ -261,7 +261,7 @@ describe.sequential("Assistant reusable Tool bindings", () => {
     });
     expect(v1DetailResponse.statusCode).toBe(200);
     expect(json<any>(v1DetailResponse).snapshot).toMatchObject({
-      schemaVersion: 2,
+      schemaVersion: 3,
       reusableTools: [{ toolId: tool.id, versionMode: "pinned", toolVersionId: v1Id }],
     });
 

@@ -29,6 +29,8 @@ import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolv
 import { normalizeTransientSquadForAdmission } from "../runtime/runtime-squad-resolution.service.js";
 import { assertExecutablePipeline } from "../runtime/runtime-pipeline-support.js";
 import { RuntimeToolResolutionService } from "../runtime/runtime-tool-resolution.service.js";
+import { StructuredOutputSchedulingService } from "../structured-outputs/structured-output-scheduling.service.js";
+import { StructuredOutputArtifactService } from "../structured-outputs/structured-output-artifact.service.js";
 import { runtimeToolSetIssues } from "../runtime/runtime-tools.js";
 import type { AssistantRuntimeConfiguration } from "../assistants/assistant-runtime.types.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
@@ -69,6 +71,8 @@ export class CallService {
     private readonly squadUniverse: CallSquadUniverseService,
     private readonly providerAccounts: ProviderAccountResolverService,
     private readonly toolResolution: RuntimeToolResolutionService,
+    private readonly structuredOutputScheduling: StructuredOutputSchedulingService,
+    private readonly structuredOutputArtifacts: StructuredOutputArtifactService,
   ) {}
 
   /**
@@ -286,6 +290,17 @@ export class CallService {
         plans.map(({ callId }) => this.runtimeResolutionValues(callId, runtime!, now, squadGraph, providerAccounts)),
       );
       /**
+       * Which REVISION of each structured output this Call runs, frozen with everything else it
+       * is admitted against. Without it, an output edited between admission and call end would
+       * explain a finished Call with configuration it never ran.
+       */
+      await this.structuredOutputScheduling.pinRevisionsForCallTx(
+        tx,
+        orgId,
+        plans.map(({ callId }) => callId),
+        [runtime!.assistantVersionId, ...(squadGraph?.members ?? []).map((member) => member.assistantVersionId)],
+      );
+      /**
        * Round C.4: freeze the whole reachable Squad universe, not only the admitted Squad.
        *
        * Inside this same transaction, so a Call has either its entire static universe or
@@ -395,7 +410,15 @@ export class CallService {
     }
     const [row] = await this.database.db.select().from(calls).where(and(...conditions)).limit(1);
     if (!row) throw Errors.notFound("call");
-    return serializeCall(row, undefined, { squadId: row.squadId });
+    /**
+     * The structured-output results, projected from the authoritative runs.
+     *
+     * Read here rather than stored on the Call: a second copy would be one more thing to keep
+     * in step, and the first rerun that updated one and not the other would leave a customer
+     * with two different answers to the same question.
+     */
+    const structuredOutputs = await this.structuredOutputArtifacts.projectForCall(orgId, row.id);
+    return serializeCall(row, undefined, { squadId: row.squadId, structuredOutputs });
   }
 
   async transition(orgId: string, id: string, toStatus: CallStatus, options: {
@@ -534,6 +557,19 @@ export class CallService {
       metadata: {},
       createdAt: now,
     });
+    /**
+     * Post-call analysis is scheduled HERE, in the transaction that makes the Call terminal.
+     *
+     * Same transaction, so a Call cannot reach `ended` without its analysis being scheduled and
+     * an analysis cannot exist for a Call that never ended. It writes one row and does no work:
+     * the Call's terminal state must commit promptly, and this must not be able to slow it down
+     * or fail it. `transitionTx` already returns early when the status is unchanged, and the
+     * insert is keyed by Call, so duplicate terminal events schedule nothing twice.
+     */
+    if (toStatus === "ended") {
+      await this.structuredOutputScheduling.scheduleForCallTx(tx, orgId, id);
+    }
+
     await emitPlatformEvent(tx, {
       orgId,
       type: "call.status.updated",

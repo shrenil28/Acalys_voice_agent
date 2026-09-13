@@ -98,6 +98,15 @@ export const organizations = pgTable(
       .$type<string[]>()
       .notNull()
       .default([]),
+    /**
+     * The organization's storage policy. `hipaa` stops structured-output results being
+     * persisted unless the output itself opts in with `forceStoreOnHipaaEnabled`.
+     *
+     * Storage behaviour, never a certification: see migration 0086.
+     */
+    complianceMode: text("compliance_mode").$type<"off" | "hipaa">().notNull().default("off"),
+    complianceModeUpdatedAt: timestamp("compliance_mode_updated_at", { withTimezone: true, mode: "date" }),
+    complianceModeUpdatedByUserId: text("compliance_mode_updated_by_user_id"),
     deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
     ...timestamps,
   },
@@ -514,6 +523,16 @@ export const assistants = pgTable(
      * stops a credential being deleted while an Assistant still authenticates with it.
      */
     runtimeServerCredentialId: text("runtime_server_credential_id"),
+    /**
+     * INLINE structured-output definitions on this Assistant's artifact plan.
+     *
+     * Assistant configuration, never account-level saved resources: `artifactPlan.structuredOutputs`
+     * carries complete definitions, and promoting them into `structured_outputs` would create
+     * resources the customer never asked for. Saved references live in
+     * `assistant_structured_output_bindings` instead.
+     */
+    artifactPlanStructuredOutputs: jsonb("artifact_plan_structured_outputs")
+      .$type<Record<string, unknown>[]>().notNull().default([]),
     publishedVersionId: text("published_version_id"),
     publishedAt: timestamp("published_at", { withTimezone: true, mode: "date" }),
     deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
@@ -733,6 +752,11 @@ export const assistantDrafts = pgTable(
     runtimeServerCredentialId: text("runtime_server_credential_id"),
     serverUrlSecretMode: text("server_url_secret_mode").$type<"inherit" | "replace" | "clear">().notNull().default("inherit"),
     toolBindingsInitialized: boolean("tool_bindings_initialized").notNull().default(false),
+    /** Inline artifact-plan definitions pending in this draft. See the Assistant column. */
+    artifactPlanStructuredOutputs: jsonb("artifact_plan_structured_outputs")
+      .$type<Record<string, unknown>[]>().notNull().default([]),
+    /** Until the user first edits the selection, the draft inherits the shared bindings. */
+    structuredOutputBindingsInitialized: boolean("structured_output_bindings_initialized").notNull().default(false),
     ...timestamps,
   },
   (table) => [
@@ -2215,7 +2239,7 @@ export const providerUsageEvents = pgTable(
     accountKind: text("account_kind").$type<"organization" | "platform" | "none">().notNull(),
     /** Not a foreign key on purpose: the record outlives a revoked credential. */
     credentialId: text("credential_id"),
-    resourceKind: text("resource_kind").$type<"call" | "file_ingestion" | "kb_query">().notNull(),
+    resourceKind: text("resource_kind").$type<"call" | "file_ingestion" | "kb_query" | "structured_output_run">().notNull(),
     resourceId: text("resource_id").notNull(),
     occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -2699,5 +2723,238 @@ export const campaignServerMessageDeliveries = pgTable(
   (table) => [
     uniqueIndex("campaign_server_message_deliveries_attempt_uidx").on(table.messageId, table.attempt),
     index("campaign_server_message_deliveries_org_created_idx").on(table.orgId, table.createdAt, table.id),
+  ],
+);
+
+/* ------------------------------------------------------------------------------------- */
+/* Structured Outputs                                                                     */
+/* ------------------------------------------------------------------------------------- */
+
+/**
+ * One condition gating whether a structured output runs at all.
+ *
+ * Discriminated by `type`, matching the reference platform's wire shape exactly. Every
+ * condition must pass (AND semantics), and a failure means SKIPPED -- never failed.
+ */
+export type StructuredOutputConditionStored =
+  | { type: "minMessages"; count: number }
+  | { type: "minCallDuration"; seconds: number }
+  | { type: "endedReason"; operator: "oneOf" | "notOneOf"; values: string[] };
+
+/**
+ * One structured-output definition: the current, editable state a customer sees.
+ *
+ * What a Call actually EXECUTES is never this row -- it is the immutable revision below that
+ * the Call pinned at admission. This row is what the CRUD API reads and writes, and what the
+ * next revision is minted from.
+ */
+export const structuredOutputs = pgTable(
+  "structured_outputs",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    deletedByUserId: text("deleted_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    name: text("name").notNull(),
+    description: text("description").notNull().default(""),
+    type: text("type").$type<"ai" | "regex">().notNull().default("ai"),
+    schema: jsonb("schema").$type<Record<string, unknown>>().notNull(),
+    /** RE2 source. Null for an AI output, and required for a regex one; the database enforces both. */
+    regex: text("regex"),
+    /** Null means the Acalys managed default extraction model resolves at execution time. */
+    model: jsonb("model").$type<Record<string, unknown> | null>(),
+    compliancePlan: jsonb("compliance_plan").$type<{ forceStoreOnHipaaEnabled?: boolean }>().notNull().default({}),
+    /** Omitted, `[]` and `null` all converge here on `[]`: no user-defined gate. */
+    conditions: jsonb("conditions").$type<StructuredOutputConditionStored[]>().notNull().default([]),
+    currentRevisionId: text("current_revision_id"),
+    revision: integer("revision").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+  },
+  (table) => [
+    uniqueIndex("structured_outputs_org_id_uidx").on(table.orgId, table.id),
+    index("structured_outputs_org_created_idx").on(table.orgId, table.createdAt, table.id).where(sql`${table.deletedAt} IS NULL`),
+    index("structured_outputs_org_updated_idx").on(table.orgId, table.updatedAt, table.id).where(sql`${table.deletedAt} IS NULL`),
+    index("structured_outputs_org_name_idx").on(table.orgId, table.name).where(sql`${table.deletedAt} IS NULL`),
+  ],
+);
+
+/**
+ * An immutable executable definition.
+ *
+ * `structuredOutputId` is null for an INLINE definition -- one published inside an Assistant
+ * version's artifact plan, or supplied transiently to a run -- which has immutable identity
+ * without ever becoming a saved account-level resource.
+ */
+export const structuredOutputRevisions = pgTable(
+  "structured_output_revisions",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    structuredOutputId: text("structured_output_id").references(() => structuredOutputs.id, { onDelete: "cascade" }),
+    definition: jsonb("definition").$type<Record<string, unknown>>().notNull(),
+    definitionHash: text("definition_hash").notNull(),
+    /** Frozen so a result can name its output after a rename or a delete. */
+    name: text("name").notNull(),
+    type: text("type").$type<"ai" | "regex">().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("structured_output_revisions_org_id_uidx").on(table.orgId, table.id),
+    uniqueIndex("structured_output_revisions_saved_hash_uidx")
+      .on(table.structuredOutputId, table.definitionHash)
+      .where(sql`${table.structuredOutputId} IS NOT NULL`),
+    uniqueIndex("structured_output_revisions_inline_hash_uidx")
+      .on(table.orgId, table.definitionHash)
+      .where(sql`${table.structuredOutputId} IS NULL`),
+  ],
+);
+
+/** Which Structured Outputs the shared/live Assistant runs. `structuredOutput.assistantIds` reads these. */
+export const assistantStructuredOutputBindings = pgTable(
+  "assistant_structured_output_bindings",
+  {
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "cascade" }),
+    structuredOutputId: text("structured_output_id").notNull().references(() => structuredOutputs.id, { onDelete: "restrict" }),
+    position: integer("position").notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.assistantId, table.structuredOutputId], name: "assistant_structured_output_bindings_pk" }),
+    uniqueIndex("assistant_structured_output_bindings_position_uidx").on(table.assistantId, table.position),
+    index("assistant_structured_output_bindings_org_output_idx").on(table.orgId, table.structuredOutputId, table.assistantId),
+  ],
+);
+
+/** The same selection, pending in one user's draft until publish. */
+export const assistantDraftStructuredOutputBindings = pgTable(
+  "assistant_draft_structured_output_bindings",
+  {
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    assistantId: text("assistant_id").notNull().references(() => assistants.id, { onDelete: "cascade" }),
+    draftId: text("draft_id").notNull().references(() => assistantDrafts.id, { onDelete: "cascade" }),
+    structuredOutputId: text("structured_output_id").notNull().references(() => structuredOutputs.id, { onDelete: "restrict" }),
+    position: integer("position").notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    primaryKey({ columns: [table.draftId, table.structuredOutputId], name: "assistant_draft_structured_output_bindings_pk" }),
+    uniqueIndex("assistant_draft_structured_output_bindings_position_uidx").on(table.draftId, table.position),
+    index("assistant_draft_structured_output_bindings_org_output_idx")
+      .on(table.orgId, table.structuredOutputId, table.assistantId, table.draftId),
+  ],
+);
+
+/**
+ * One Call's scheduling record for post-call structured-output analysis.
+ *
+ * Written in the Call's terminal transaction, keyed by the Call, so duplicate terminal events
+ * schedule nothing twice. The worker expands it into runs.
+ */
+export const callStructuredOutputAnalyses = pgTable(
+  "call_structured_output_analyses",
+  {
+    callId: text("call_id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    state: text("state").$type<"pending" | "expanding" | "expanded" | "failed">().notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(5),
+    nextEligibleAt: timestamp("next_eligible_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    workerId: text("worker_id"),
+    leaseTokenHash: text("lease_token_hash"),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, mode: "date" }),
+    plannedRunCount: integer("planned_run_count"),
+    failureCode: text("failure_code"),
+    failureMessage: text("failure_message"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    completedAt: timestamp("completed_at", { withTimezone: true, mode: "date" }),
+  },
+  (table) => [
+    index("call_structured_output_analyses_claim_idx").on(table.nextEligibleAt, table.callId)
+      .where(sql`${table.state} = 'pending'`),
+    index("call_structured_output_analyses_lease_recovery_idx").on(table.leaseExpiresAt)
+      .where(sql`${table.state} = 'expanding'`),
+  ],
+);
+
+/**
+ * Which revision of a saved structured output one Call runs.
+ *
+ * Written at admission, immutable afterwards. This is what lets a Call that ended after an
+ * operator edited an output still be explained by the definition it actually ran.
+ */
+export const callStructuredOutputPins = pgTable(
+  "call_structured_output_pins",
+  {
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    structuredOutputId: text("structured_output_id").notNull(),
+    revisionId: text("revision_id").notNull(),
+    source: text("source").$type<"admission" | "call_end">().notNull().default("admission"),
+    pinnedAt: timestamp("pinned_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.callId, table.structuredOutputId], name: "call_structured_output_pins_pk" }),
+    index("call_structured_output_pins_org_call_idx").on(table.orgId, table.callId),
+  ],
+);
+
+/** One unit of extraction work, and its authoritative result. */
+export const structuredOutputRuns = pgTable(
+  "structured_output_runs",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    /** Null for an inline output, which is not a saved resource. */
+    structuredOutputId: text("structured_output_id"),
+    revisionId: text("revision_id").notNull(),
+    /** The Call artifact key: a saved output id, or `inline:<name>`. */
+    planKey: text("plan_key").notNull(),
+    origin: text("origin").$type<"automatic" | "manual_rerun" | "preview" | "simulation">().notNull(),
+    state: text("state").$type<"queued" | "running" | "succeeded" | "skipped" | "failed">().notNull().default("queued"),
+    attempts: integer("attempts").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(3),
+    nextEligibleAt: timestamp("next_eligible_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    workerId: text("worker_id"),
+    leaseTokenHash: text("lease_token_hash"),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, mode: "date" }),
+    outputName: text("output_name").notNull(),
+    outputType: text("output_type").$type<"ai" | "regex">().notNull(),
+    /**
+     * `{ value: <extracted> }`. SQL NULL means nothing is stored; `{"value": null}` means the
+     * extraction ran and established nothing. See migration 0087 for why it is wrapped.
+     */
+    result: jsonb("result").$type<{ value: unknown } | null>(),
+    resultStored: boolean("result_stored").notNull().default(false),
+    resultSuppressedReason: text("result_suppressed_reason").$type<"compliance_mode" | null>(),
+    skippedCondition: jsonb("skipped_condition").$type<StructuredOutputConditionStored | null>(),
+    failureCode: text("failure_code"),
+    failureMessage: text("failure_message"),
+    provider: text("provider"),
+    model: text("model"),
+    promptTokens: integer("prompt_tokens"),
+    completionTokens: integer("completion_tokens"),
+    cachedPromptTokens: integer("cached_prompt_tokens"),
+    contextTruncated: boolean("context_truncated").notNull().default(false),
+    startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }),
+    completedAt: timestamp("completed_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("structured_output_runs_automatic_uidx").on(table.callId, table.planKey)
+      .where(sql`${table.origin} = 'automatic'`),
+    index("structured_output_runs_claim_idx")
+      .on(table.orgId, table.nextEligibleAt, table.createdAt, table.id)
+      .where(sql`${table.state} = 'queued'`),
+    index("structured_output_runs_lease_recovery_idx").on(table.leaseExpiresAt)
+      .where(sql`${table.state} = 'running'`),
+    index("structured_output_runs_call_idx").on(table.orgId, table.callId, table.createdAt, table.id),
+    index("structured_output_runs_output_idx").on(table.orgId, table.structuredOutputId, table.createdAt)
+      .where(sql`${table.structuredOutputId} IS NOT NULL`),
   ],
 );

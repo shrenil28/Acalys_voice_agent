@@ -19,6 +19,7 @@ import { newId } from "../../common/security/ids.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
 import { normalizeTransientSquadForAdmission } from "../runtime/runtime-squad-resolution.service.js";
 import { CallSquadUniverseService } from "./call-squad-universe.service.js";
+import { StructuredOutputSchedulingService } from "../structured-outputs/structured-output-scheduling.service.js";
 import { CallService } from "./call.service.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import type { OrganizationScopedEventType } from "../../common/events/event-catalog.js";
@@ -133,6 +134,7 @@ export class CallDispatcherService {
     private readonly assistantRuntime: AssistantRuntimeResolver,
     private readonly callService: CallService,
     private readonly squadUniverse: CallSquadUniverseService,
+    private readonly structuredOutputScheduling: StructuredOutputSchedulingService,
   ) {}
 
   async claimNext(
@@ -856,6 +858,13 @@ export class CallDispatcherService {
               call.id, runtime, admissionAuthorityNow, squadGraph, providerAccounts,
             ))
             .returning();
+          // The structured-output revisions this Call runs, pinned in the SAME transaction that
+          // freezes its Assistant version and Squad topology. A deferred (scheduled) Call
+          // resolves its version here rather than at creation, so this is where its pins belong.
+          await this.structuredOutputScheduling.pinRevisionsForCallTx(
+            tx, orgId, [call.id],
+            [runtime.assistantVersionId, ...(squadGraph?.members ?? []).map((member) => member.assistantVersionId)],
+          );
           // Round C.4: the whole reachable Squad universe, frozen atomically with the resolution.
           if (squadGraph) {
             await this.squadUniverse.freezeTx(tx, {
@@ -947,6 +956,12 @@ export class CallDispatcherService {
           }
 
           [resolution] = await tx.insert(callRuntimeResolutions).values(values).returning();
+          // A legacy Call being rehydrated freezes its pins now, for the same reason: this is
+          // the transaction in which it acquires an executable configuration at all.
+          await this.structuredOutputScheduling.pinRevisionsForCallTx(
+            tx, orgId, [call.id],
+            [values.assistantVersionId, ...(squadGraph?.members ?? []).map((member: { assistantVersionId: string | null }) => member.assistantVersionId)],
+          );
           if (squadGraph) {
             await this.squadUniverse.freezeTx(tx, {
               orgId, callId: call.id, admittedSquadId: squadGraph.squadId,

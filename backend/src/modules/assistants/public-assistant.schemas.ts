@@ -9,6 +9,7 @@ import {
   VoiceConfigSchema,
 } from "./assistant.schemas.js";
 import { RuntimeServerConfigPatchSchema } from "./runtime-server.schemas.js";
+import { ArtifactPlanPatchSchema } from "../structured-outputs/structured-output.schemas.js";
 
 const PublicToolIdSchema = z.string().trim().min(1).max(160);
 const PublicToolVersionLabelSchema = z.string().trim().regex(/^v[1-9]\d*$/, "Tool version must be a numbered published label such as v3.").max(64);
@@ -82,6 +83,8 @@ export const PublicCreateAssistantSchema = z.object({
    */
   runtimeServer: RuntimeServerConfigPatchSchema.optional(),
   files: z.array(FileBindingSchema).max(500).optional(),
+  /** `artifactPlan.structuredOutputIds` / `artifactPlan.structuredOutputs`, as the reference API takes them. */
+  artifactPlan: ArtifactPlanPatchSchema.optional(),
 }).strict();
 
 export const PublicPatchAssistantSchema = PublicCreateAssistantSchema.refine(

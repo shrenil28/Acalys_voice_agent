@@ -1,4 +1,8 @@
-import { liveAdvancedFromSnapshot } from "./assistant-version.schemas.js";
+import {
+  liveAdvancedFromSnapshot,
+  snapshotArtifactPlan,
+  snapshotReusableTools,
+} from "./assistant-version.schemas.js";
 import { Injectable } from "@nestjs/common";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
@@ -10,6 +14,7 @@ import {
   assistantDraftSecrets,
   assistantDraftToolBindings,
   assistantDrafts,
+  assistantStructuredOutputBindings,
   assistantToolBindings,
   auditEvents,
   toolVersions,
@@ -34,6 +39,7 @@ import {
 import type { CreatePublicAssistantDraftInput } from "./assistant-draft.schemas.js";
 import type { PublicAssistantDraftEntity } from "./assistant-draft.types.js";
 import { AssistantToolBindingService } from "./assistant-tool-binding.service.js";
+import { StructuredOutputBindingService } from "../structured-outputs/structured-output-binding.service.js";
 import { AssistantVersionService } from "./assistant-version.service.js";
 import { splitPublicAssistantInput, type PublicAssistantToolRefInput } from "./public-assistant.schemas.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
@@ -56,6 +62,7 @@ export class AssistantDraftService {
     private readonly encryption: EncryptionService,
     private readonly versions: AssistantVersionService,
     private readonly toolBindings: AssistantToolBindingService,
+    private readonly structuredOutputBindings: StructuredOutputBindingService,
   ) {}
 
   /**
@@ -162,8 +169,8 @@ export class AssistantDraftService {
       let reusableTools: NormalizedToolBinding[];
       if (split.reusableTools !== undefined) {
         reusableTools = await this.toolBindings.normalizePublicSelectionTx(tx, orgId, split.reusableTools);
-      } else if (snapshot.schemaVersion === 2) {
-        reusableTools = snapshot.reusableTools.map((binding) => ({ ...binding }));
+      } else if (snapshotReusableTools(snapshot)) {
+        reusableTools = snapshotReusableTools(snapshot)!;
         await this.toolBindings.assertDependenciesTx(tx, orgId, reusableTools);
       } else {
         // V1 Assistant snapshots predate first-class reusable Tool selection. Preserve the
@@ -182,6 +189,27 @@ export class AssistantDraftService {
         }));
         await this.toolBindings.assertDependenciesTx(tx, orgId, reusableTools);
       }
+
+      /**
+       * The structured-output plan this draft starts from.
+       *
+       * From the base version when that version froze one. A version published before artifact
+       * plans existed froze nothing, so the currently materialized attachment is carried
+       * instead -- creating a draft must never be a silent way to detach every structured
+       * output the Assistant runs.
+       */
+      const basePlan = snapshotArtifactPlan(snapshot);
+      const structuredOutputIds = basePlan
+        ? basePlan.structuredOutputIds
+        : (await tx.select({ structuredOutputId: assistantStructuredOutputBindings.structuredOutputId })
+          .from(assistantStructuredOutputBindings)
+          .where(and(
+            eq(assistantStructuredOutputBindings.orgId, orgId),
+            eq(assistantStructuredOutputBindings.assistantId, assistantId),
+          ))
+          .orderBy(asc(assistantStructuredOutputBindings.position), asc(assistantStructuredOutputBindings.structuredOutputId)))
+          .map((row: { structuredOutputId: string }) => row.structuredOutputId);
+      const inlineStructuredOutputs = basePlan ? basePlan.structuredOutputs : assistant.artifactPlanStructuredOutputs;
 
       const revision = assistant.revision + 1;
       const [draft] = await tx.insert(assistantDrafts).values({
@@ -208,6 +236,8 @@ export class AssistantDraftService {
         runtimeServerCredentialId: null,
         serverUrlSecretMode: replacementSecret ? "replace" : "inherit",
         toolBindingsInitialized: true,
+        artifactPlanStructuredOutputs: inlineStructuredOutputs,
+        structuredOutputBindingsInitialized: true,
         createdAt: now,
         updatedAt: now,
       }).returning();
@@ -249,6 +279,13 @@ export class AssistantDraftService {
           createdAt: now,
           updatedAt: now,
         })));
+      }
+
+      if (structuredOutputIds.length) {
+        await this.structuredOutputBindings.assertOutputsExistTx(tx, orgId, structuredOutputIds, "artifactPlan.structuredOutputIds");
+        await this.structuredOutputBindings.replaceDraftSelectionTx(
+          tx, orgId, assistantId, draftId, structuredOutputIds, now,
+        );
       }
 
       if (replacementSecret) {

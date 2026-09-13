@@ -736,7 +736,7 @@ function ReviewPanes({
   /* Only outputs that resolve to a single comparable value — or an object of
    * them — can be asserted on, which is what the live copy means by
    * "a primitive type or object fields". */
-  const evaluable = outputs.filter((output) => output.format !== "array");
+  const evaluable = outputs.filter((output) => output.schema.type !== "array");
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">

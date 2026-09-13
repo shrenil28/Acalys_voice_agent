@@ -579,7 +579,14 @@ describe.sequential("assistant immutable versions", () => {
     expect(exported.headers["cache-control"]).toBe("private, no-store");
     expect(exported.headers["x-content-type-options"]).toBe("nosniff");
     const snapshot = json<any>(exported);
-    expect(snapshot).toMatchObject({ schemaVersion: 2, name: "Diff after", model: { systemPrompt: "new prompt" } });
+    // V3 is what a publish writes now: it additionally freezes the structured-output artifact
+    // plan, which is what makes publishing an empty plan actually detach.
+    expect(snapshot).toMatchObject({
+      schemaVersion: 3,
+      name: "Diff after",
+      model: { systemPrompt: "new prompt" },
+      artifactPlan: { structuredOutputIds: [], structuredOutputs: [] },
+    });
     expect(snapshot.advanced.serverUrlSecret).toBeUndefined();
   });
 

@@ -17,7 +17,7 @@ import {
   type AssistantRuntimeResolveInput,
 } from "./assistant-runtime.schemas.js";
 import type { AssistantRuntimeConfiguration, AssistantRuntimeWarning } from "./assistant-runtime.types.js";
-import type { AssistantReusableToolSnapshot } from "./assistant-version.schemas.js";
+import { snapshotReusableTools, type AssistantReusableToolSnapshot } from "./assistant-version.schemas.js";
 import { verifyAssistantVersionSnapshot } from "./assistant-version-integrity.js";
 
 @Injectable()
@@ -150,8 +150,9 @@ export class AssistantRuntimeResolver {
       const warnings: AssistantRuntimeWarning[] = [];
       let reusableSelections: AssistantReusableToolSnapshot[];
 
-      if (snapshot.schemaVersion === 2) {
-        reusableSelections = snapshot.reusableTools.map((selection) => ({ ...selection }));
+      const versionedSelections = snapshotReusableTools(snapshot);
+      if (versionedSelections) {
+        reusableSelections = versionedSelections;
       } else {
         // Legacy V1 snapshots predate versioned reusable Tool selections. Keeping the active
         // materialized selection is the only backward-compatible runtime behavior available;

@@ -24,6 +24,7 @@ export class InboundBindingUnavailableError extends Error {
 }
 import { newId } from "../../../common/security/ids.js";
 import { AssistantRuntimeResolver } from "../../assistants/assistant-runtime-resolver.service.js";
+import { StructuredOutputSchedulingService } from "../../structured-outputs/structured-output-scheduling.service.js";
 import { CallService } from "../call.service.js";
 import { callRuntimeResolutions, callStateTransitions } from "../../../common/db/schema.js";
 import {
@@ -79,6 +80,7 @@ export class InboundIngressService {
     private readonly admission: InboundAdmissionService,
     private readonly calls: CallService,
     private readonly assistantRuntime: AssistantRuntimeResolver,
+    private readonly structuredOutputScheduling: StructuredOutputSchedulingService,
     @Inject(INBOUND_TELEPHONY_TRANSPORT) private readonly transport: InboundTelephonyTransport,
   ) {}
 
@@ -215,6 +217,10 @@ export class InboundIngressService {
       });
       await tx.insert(callRuntimeResolutions).values(
         this.calls.runtimeResolutionValues(callId, runtime, new Date(), undefined, providerAccounts),
+      );
+      // The structured-output revisions this inbound Call runs, frozen with its resolution.
+      await this.structuredOutputScheduling.pinRevisionsForCallTx(
+        tx, decision.orgId, [callId], [runtime.assistantVersionId],
       );
       await tx.update(inboundCallAdmissions).set({
         state: "admitted",

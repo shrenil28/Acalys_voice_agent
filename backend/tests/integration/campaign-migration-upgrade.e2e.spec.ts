@@ -210,7 +210,12 @@ describe.sequential("campaign migrations upgrade an existing deployment", () => 
     // No duplicates and no gaps: a collision with another branch shows up here rather than as a
     // mysterious ordering bug in somebody's deployment.
     expect(new Set(numbers).size).toBe(numbers.length);
-    expect(numbers[numbers.length - 1]).toBe(84);
+    // Contiguous from 0001, so the head is the count. Asserting a LITERAL head here made every
+    // later migration -- on any branch, in any domain -- fail this campaign test until somebody
+    // bumped a number, which taught the reader that the failure is noise. The collision it
+    // exists to catch is a duplicate or a gap, and both are still caught exactly as before.
+    expect(numbers[0]).toBe(1);
+    expect(numbers[numbers.length - 1]).toBe(numbers.length);
     for (let index = 1; index < numbers.length; index += 1) {
       expect(numbers[index]! - numbers[index - 1]!).toBe(1);
     }

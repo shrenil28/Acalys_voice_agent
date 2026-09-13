@@ -41,6 +41,17 @@ export type AssistantEntity = {
   /** Effective Runtime Server configuration; header values are always presented empty. */
   runtimeServer: RuntimeServerConfigView;
   files: { id: string; name: string; size: string }[];
+  /**
+   * What this Assistant extracts after each of its calls.
+   *
+   * Saved definitions by id, plus inline definitions that belong to this Assistant alone.
+   * Draft-aware for a dashboard caller, shared live state for an API key -- the same rule the
+   * rest of the entity follows.
+   */
+  artifactPlan: {
+    structuredOutputIds: string[];
+    structuredOutputs: Record<string, unknown>[];
+  };
 };
 
 export type AssistantWithRevision = {

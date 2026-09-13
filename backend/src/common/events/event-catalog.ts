@@ -33,7 +33,8 @@ export type EventDomain =
   | "squads"
   | "phone_numbers"
   | "files"
-  | "campaigns";
+  | "campaigns"
+  | "structured_outputs";
 
 export type EventVisibility = "customer" | "internal";
 
@@ -747,6 +748,67 @@ export const PLATFORM_EVENTS = [
     aggregateType: "campaign_contact",
     label: "Campaign contact pre-dial failed",
     description: "A pre-dial decision was unavailable or ambiguous, so the contact was failed closed. No Call was created.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+
+  // --- Structured Outputs -------------------------------------------------------------
+  /**
+   * Definition lifecycle, registered for audit, recovery and internal consumers.
+   *
+   * Deliberately NOT customer-deliverable. Customers observe structured outputs through the
+   * Call artifact, which is where the reference platform surfaces them too; a webhook fired
+   * because somebody renamed a definition would be noise on a subscription that exists to
+   * carry call outcomes. The payloads carry identifiers and counts only -- never a schema, a
+   * prompt, or anything extracted.
+   */
+  {
+    type: "structured_output.created",
+    domain: "structured_outputs",
+    aggregateType: "structured_output",
+    label: "Structured Output created",
+    description: "A structured-output definition was created.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  {
+    type: "structured_output.updated",
+    domain: "structured_outputs",
+    aggregateType: "structured_output",
+    label: "Structured Output updated",
+    description: "A structured-output definition changed. A change to the executable definition also mints a new immutable revision.",
+    routingScope: "organization",
+    visibility: "internal",
+    webhookDeliverable: false,
+  },
+  /**
+   * The one customer-visible structured-output event.
+   *
+   * The reference platform delivers extracted VALUES inline in its end-of-call report. Acalys
+   * notifies that they are ready and leaves the values to be read from the Call, for a reason
+   * that is not stylistic: an outbox payload is durable and replayed, so putting extracted
+   * content in one would store it in a second place -- and a result the organization's
+   * compliance mode says must not be stored would be stored there anyway. Identifiers and
+   * counts carry the signal without carrying the conversation.
+   */
+  {
+    type: "call.structured_outputs.completed",
+    domain: "structured_outputs",
+    aggregateType: "call",
+    label: "Call structured outputs completed",
+    description: "Every structured output planned for a Call has finished. Read the Call to get the extracted values.",
+    routingScope: "assistant",
+    visibility: "customer",
+    webhookDeliverable: true,
+  },
+  {
+    type: "structured_output.deleted",
+    domain: "structured_outputs",
+    aggregateType: "structured_output",
+    label: "Structured Output deleted",
+    description: "A structured-output definition was deleted. Historical Call results and their frozen revisions survive.",
     routingScope: "organization",
     visibility: "internal",
     webhookDeliverable: false,

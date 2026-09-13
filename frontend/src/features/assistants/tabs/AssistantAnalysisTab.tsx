@@ -1,10 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Flag, Plus, ChevronDown, ChevronUp, Check, Search, Sparkles, Regex, Play, Info, Wrench, MoreHorizontal } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { StructuredOutputDraft } from "@/types/acalys-structured-output";
 import { Collapsible, Dropdown, PanelShell, Toggle, useDismiss } from "../panel-primitives";
+import { listDashboardCalls, type DashboardCall } from "@/lib/api/calls";
+import { draftToWrite, previewStructuredOutput } from "@/lib/api/structured-outputs";
+import { AcalysApiError } from "@/lib/api/client";
 import { ALL_ENDED_REASONS } from "../ended-reasons";
 
 /* ------------------------------------------------------------------ */
@@ -67,8 +70,19 @@ export const RESULT_FORMATS: ResultFormat[] = [
 
 const ENDED_REASON_CONDITIONS = ["No condition", "Is one of", "Is not one of"];
 
-const MODEL_PROVIDERS = [
-  "Use default (GPT-4.1)",
+/**
+ * The extraction model a customer may choose.
+ *
+ * "Use default" is the Acalys managed extraction model, which is deployment configuration
+ * rather than a model name frozen into the UI: naming a specific model here would be a claim
+ * this page cannot keep, and the run record reports the model that actually executed.
+ *
+ * Providers this deployment cannot execute are still offered, and the server refuses them with
+ * a reason the drawer shows. That is deliberate — the alternative, silently substituting a
+ * provider the customer did not pick, is the one outcome that must never happen.
+ */
+export const MODEL_PROVIDERS = [
+  "Use default (Acalys managed)",
   "OpenAI",
   "Anthropic",
   "Anthropic Bedrock",
@@ -606,6 +620,16 @@ function ExtractionMethodCard({
   );
 }
 
+/**
+ * What a save attempt reported back.
+ *
+ * The drawer stays open on failure and shows the reason, because the alternative -- closing and
+ * discarding what the customer typed -- loses their work over a fixable validation error.
+ */
+export type StructuredOutputSaveResult =
+  | { ok: true }
+  | { ok: false; message: string; code?: string; needsSchemaOverride?: boolean };
+
 export function CreateStructuredOutputDrawer({
   assistants,
   currentAssistantId,
@@ -620,8 +644,17 @@ export function CreateStructuredOutputDrawer({
   /** Existing output to edit; omit to start from a blank draft. */
   initial?: StructuredOutputDraft;
   title?: string;
-  /** Called with the finished draft. Without it, Save just closes the drawer. */
-  onSave?: (draft: StructuredOutputDraft) => void;
+  /**
+   * Persist the finished draft. Without it, Save just closes the drawer.
+   *
+   * `schemaOverride` is passed through on a retry: changing the result format of an output that
+   * already has results changes the shape of every one of them, so the server refuses it until
+   * the customer confirms.
+   */
+  onSave?: (
+    draft: StructuredOutputDraft,
+    options: { schemaOverride?: boolean },
+  ) => void | Promise<StructuredOutputSaveResult | { ok: true; output?: unknown } | void>;
   onClose: () => void;
 }) {
   const [method, setMethod] = useState<"ai" | "regex">(initial?.method ?? "ai");
@@ -650,7 +683,100 @@ export function CreateStructuredOutputDrawer({
   const [complianceOpen, setComplianceOpen] = useState(false);
   const [hipaaStorage, setHipaaStorage] = useState(initial?.hipaaStorage ?? false);
 
+  /**
+   * The Test tab.
+   *
+   * Calls are loaded when the drawer opens rather than on tab change, so the picker is already
+   * populated when somebody reaches it. A failure leaves the list empty -- the rest of the
+   * drawer still works, and a broken picker must not block saving a definition.
+   */
+  const [recentCalls, setRecentCalls] = useState<{ id: string; label: string }[]>([]);
+  const [previewCallId, setPreviewCallId] = useState("");
+  const [previewing, setPreviewing] = useState(false);
+  const [preview, setPreview] = useState<PreviewOutcome | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    listDashboardCalls({ limit: 20 }, controller.signal)
+      .then((page) => setRecentCalls(page.items.map(toPreviewOption)))
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
+
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  /** Set when the server refused a result-format change until the customer confirms it. */
+  const [confirmFormatChange, setConfirmFormatChange] = useState(false);
+
   const selectedFormat = RESULT_FORMATS.find((f) => f.id === format) ?? RESULT_FORMATS[0];
+
+  const currentDraft = (): StructuredOutputDraft => ({
+    name: name.trim(),
+    description,
+    method,
+    format,
+    formatDescription,
+    regexPattern,
+    assistantIds: attachedAssistants,
+    minMessages,
+    minDuration,
+    endedCondition,
+    endedReasons,
+    modelProvider,
+    temperature,
+    maxTokens,
+    hipaaStorage,
+  });
+
+  /**
+   * Preview this draft against the selected call.
+   *
+   * Sent as a TRANSIENT definition -- exactly what is on screen, saved or not -- so the preview
+   * answers "what would this configuration extract", which is the question being asked. A saved
+   * definition would answer a different one whenever the drawer has unsaved edits.
+   */
+  const runPreview = async () => {
+    if (!previewCallId) return;
+    setPreviewing(true);
+    setPreview(null);
+    try {
+      const response = await previewStructuredOutput({
+        callId: previewCallId,
+        structuredOutput: draftToWrite(currentDraft()),
+      });
+      setPreview(readPreview(response, currentDraft().name));
+    } catch (error) {
+      setPreview({ kind: "error", message: describePreviewError(error) });
+    } finally {
+      setPreviewing(false);
+    }
+  };
+
+  /**
+   * Save, and only close when the platform actually accepted it.
+   *
+   * A drawer that closes on a failed write tells the customer their extraction is configured
+   * when it is not -- and the next call proves otherwise, silently, hours later.
+   */
+  const save = async (close: () => void, options: { schemaOverride?: boolean } = {}) => {
+    if (!onSave) {
+      close();
+      return;
+    }
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const result = await onSave(currentDraft(), options);
+      if (!result || result.ok) {
+        close();
+        return;
+      }
+      setSaveError(result.message);
+      setConfirmFormatChange(Boolean(result.needsSchemaOverride));
+    } finally {
+      setSaving(false);
+    }
+  };
 
   return (
     <PanelShell
@@ -661,6 +787,11 @@ export function CreateStructuredOutputDrawer({
       overlay
       footer={(close) => (
         <>
+          {saveError ? (
+            <p role="alert" className="mr-auto max-w-[420px] whitespace-pre-line text-xs leading-[18px] text-rose-300">
+              {saveError}
+            </p>
+          ) : null}
           <button
             type="button"
             onClick={close}
@@ -668,32 +799,23 @@ export function CreateStructuredOutputDrawer({
           >
             Cancel
           </button>
+          {confirmFormatChange ? (
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void save(close, { schemaOverride: true })}
+              className="cursor-pointer rounded-md bg-amber-600 px-5 py-2 text-sm font-medium text-white transition-colors hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Change result format anyway
+            </button>
+          ) : null}
           <button
             type="button"
-            disabled={!name.trim()}
-            onClick={() => {
-              onSave?.({
-                name: name.trim(),
-                description,
-                method,
-                format,
-                formatDescription,
-                regexPattern,
-                assistantIds: attachedAssistants,
-                minMessages,
-                minDuration,
-                endedCondition,
-                endedReasons,
-                modelProvider,
-                temperature,
-                maxTokens,
-                hipaaStorage,
-              });
-              close();
-            }}
+            disabled={!name.trim() || saving}
+            onClick={() => void save(close)}
             className="cursor-pointer rounded-md bg-teal-600 px-5 py-2 text-sm font-medium text-white transition-colors hover:bg-teal-500 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            Save
+            {saving ? "Saving…" : "Save"}
           </button>
         </>
       )}
@@ -746,6 +868,7 @@ export function CreateStructuredOutputDrawer({
             <FieldLabel>Name</FieldLabel>
             <input
               value={name}
+              maxLength={40}
               onChange={(e) => setName(e.target.value)}
               placeholder="e.g. booking_made"
               aria-label="Name"
@@ -906,7 +1029,7 @@ export function CreateStructuredOutputDrawer({
           {method === "ai" ? (
           <Collapsible
             title="Model configuration"
-            description="Optional. Override the default GPT-4.1 extractor and tune generation."
+            description="Optional. Override the default Acalys extractor and tune generation."
             open={modelOpen}
             onToggle={() => setModelOpen((v) => !v)}
           >
@@ -914,7 +1037,9 @@ export function CreateStructuredOutputDrawer({
               <div>
                 <FieldLabel>Model provider</FieldLabel>
                 <HelpText>
-                  Optional. Select a specific provider to override the default GPT-4.1 extractor.
+                  Optional. Select a specific provider to override the default Acalys extractor.
+                  Acalys picks that provider&apos;s default extraction model, and every call records the
+                  model that actually ran.
                 </HelpText>
                 <Dropdown
                   ariaLabel="Model provider"
@@ -995,28 +1120,53 @@ export function CreateStructuredOutputDrawer({
         <section className="rounded-xl border border-zinc-800/80 bg-zinc-900/30 p-4">
           <h3 className="text-sm font-semibold text-white">Test with Call</h3>
           <p className="mt-1 mb-4 text-xs text-white/50">
-            Select a recent call to preview the structured output extraction.
+            Select a recent call to preview the structured output extraction. The preview runs
+            the real extraction against that call and never changes it.
           </p>
           <div className="flex items-end gap-3">
             <div className="min-w-0 flex-1">
               <FieldLabel>Recent call</FieldLabel>
               <Dropdown
                 ariaLabel="Recent call"
-                placeholder="No recent calls found"
+                placeholder={recentCalls.length === 0 ? "No recent calls found" : "Select a call"}
                 emptyText="No recent calls found."
-                value=""
-                options={[]}
-                onChange={() => {}}
+                value={previewCallId}
+                options={recentCalls.map((call) => ({ value: call.id, label: call.label }))}
+                onChange={setPreviewCallId}
               />
             </div>
             <button
               type="button"
-              className="flex h-[38px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-zinc-700 bg-neutral-900 px-4 text-sm text-white transition-colors hover:bg-zinc-800"
+              disabled={!previewCallId || previewing}
+              onClick={() => void runPreview()}
+              className="flex h-[38px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-zinc-700 bg-neutral-900 px-4 text-sm text-white transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5 fill-white" />
-              Preview
+              {previewing ? "Running…" : "Preview"}
             </button>
           </div>
+
+          {preview ? (
+            <div
+              className={cn(
+                "mt-4 rounded-xl border p-3",
+                preview.kind === "result" ? "border-teal-700/40 bg-teal-500/5" : "",
+                preview.kind === "skipped" ? "border-amber-700/40 bg-amber-500/5" : "",
+                preview.kind === "error" ? "border-rose-700/40 bg-rose-500/5" : "",
+              )}
+            >
+              <div className="text-xs font-semibold uppercase tracking-wide text-white/70">
+                {preview.kind === "result" ? "Extracted" : preview.kind === "skipped" ? "Skipped" : "Could not extract"}
+              </div>
+              {preview.kind === "result" ? (
+                <pre className="mt-2 overflow-x-auto whitespace-pre-wrap rounded-md border border-zinc-800 bg-black px-3 py-2 font-mono text-xs text-white">
+                  {preview.value}
+                </pre>
+              ) : (
+                <p className="mt-1.5 whitespace-pre-line text-xs leading-[18px] text-white/70">{preview.message}</p>
+              )}
+            </div>
+          ) : null}
         </section>
       )}
     </PanelShell>
@@ -1127,4 +1277,58 @@ export function AssistantAnalysisTab({ onAddField }: { onAddField: () => void })
         </Card>
     </div>
   );
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Preview                                                             */
+/* ------------------------------------------------------------------ */
+
+type PreviewOutcome =
+  | { kind: "result"; value: string }
+  | { kind: "skipped"; message: string }
+  | { kind: "error"; message: string };
+
+/** A call, as the Test tab's picker labels it. */
+function toPreviewOption(call: DashboardCall): { id: string; label: string } {
+  const when = new Date(call.startedAt ?? call.createdAt).toLocaleString();
+  const who = call.assistantName || call.assistantId;
+  return { id: call.id, label: `${when} · ${who}${call.endedReason ? ` · ${call.endedReason}` : ""}` };
+}
+
+/**
+ * Read the preview response.
+ *
+ * The shape is the reference platform's: results keyed by output id at the top level, with
+ * `skipped` beside them. A skipped preview is reported AS skipped -- rendering it as an empty
+ * result is exactly the confusion the separate state exists to prevent.
+ */
+function readPreview(response: Record<string, unknown>, name: string): PreviewOutcome {
+  const skipped = response.skipped as Record<string, { name: string; unmetCondition?: unknown }> | undefined;
+  const firstSkip = skipped ? Object.values(skipped)[0] : undefined;
+  if (firstSkip) {
+    return {
+      kind: "skipped",
+      message: `This call did not meet the conditions for ${firstSkip.name || name}, so no extraction ran.`,
+    };
+  }
+  const entry = Object.entries(response).find(([key]) => key !== "skipped")?.[1] as
+    | { name?: string; result?: unknown }
+    | undefined;
+  if (!entry) return { kind: "error", message: "The preview returned no result." };
+  return { kind: "result", value: JSON.stringify(entry.result ?? null, null, 2) };
+}
+
+/** The server's reason, which names the field or the classified failure. */
+function describePreviewError(error: unknown): string {
+  if (error instanceof AcalysApiError) {
+    const details = error.details as Record<string, unknown> | undefined;
+    const fields = details && typeof details === "object" && !Array.isArray(details)
+      ? Object.entries(details)
+        .filter(([key, value]) => typeof value === "string" && key !== "failureCode")
+        .map(([key, value]) => `${key}: ${value as string}`)
+      : [];
+    return fields.length > 0 ? `${error.message}\n${fields.join("\n")}` : error.message;
+  }
+  return error instanceof Error ? error.message : "The preview could not be run.";
 }

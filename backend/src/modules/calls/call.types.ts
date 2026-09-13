@@ -33,7 +33,18 @@ export type CallEntity = {
   phoneNumberId?: string;
   customer?: CallCustomer;
   assistantOverrides: Record<string, unknown>;
-  artifact?: { variableValues: Record<string, unknown> };
+  /**
+   * What this Call produced. `variableValues` is the runtime's; the structured-output maps are
+   * projected from the authoritative run records rather than stored a second time here.
+   */
+  artifact?: {
+    variableValues?: Record<string, unknown>;
+    structuredOutputs?: Record<string, { name: string; result: unknown }>;
+    skippedStructuredOutputs?: Record<string, { name: string; unmetCondition: unknown; reason: string }>;
+    failedStructuredOutputs?: Record<string, { name: string; failureCode: string; message: string }>;
+    pendingStructuredOutputs?: Record<string, { name: string; state: string }>;
+    structuredOutputsLastUpdatedAt?: string;
+  };
   schedulePlan?: { earliestAt: string; latestAt?: string };
   cost: number;
   duration: number | null;

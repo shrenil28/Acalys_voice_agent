@@ -23,12 +23,14 @@ import {
   assistantDraftInlineTools,
   assistantDraftRuntimeServerHeaders,
   assistantDraftSecrets,
+  assistantDraftStructuredOutputBindings,
   assistantRuntimeServerHeaders,
   assistantDraftToolBindings,
   assistantDrafts,
   assistantFiles,
   assistantFolders,
   assistantInlineTools,
+  assistantStructuredOutputBindings,
   assistantToolBindings,
   assistantSecrets,
   assistants,
@@ -61,6 +63,11 @@ import {
 } from "./assistant.schemas.js";
 import type { AssistantEntity, AssistantTool, AssistantWithRevision } from "./assistant.types.js";
 import { AssistantToolBindingService } from "./assistant-tool-binding.service.js";
+import { StructuredOutputBindingService } from "../structured-outputs/structured-output-binding.service.js";
+import {
+  assertInlineArtifactPlanExecutable,
+  type ArtifactPlanPatchInput,
+} from "../structured-outputs/structured-output.schemas.js";
 import type { PublicAssistantToolRefInput } from "./public-assistant.schemas.js";
 import { assistantDraftSecretAad, assistantSecretAad } from "./assistant-secret-aad.js";
 import {
@@ -159,6 +166,7 @@ export class AssistantService {
     private readonly database: Database,
     private readonly encryption: EncryptionService,
     private readonly assistantToolBindings: AssistantToolBindingService,
+    private readonly structuredOutputBindings: StructuredOutputBindingService,
   ) {}
 
   async list(
@@ -401,6 +409,10 @@ export class AssistantService {
           await this.assistantToolBindings.replaceSharedFromPublicTx(tx, orgId, id, reusableTools, now);
         }
 
+        if (input.artifactPlan) {
+          await this.applySharedArtifactPlanTx(tx, orgId, id, input.artifactPlan, now);
+        }
+
         await this.appendEvents(tx, context, orgId, "assistant.created", id, {
           name,
           folderId: input.folderId ?? null,
@@ -607,6 +619,10 @@ export class AssistantService {
         });
       }
 
+      if (input.artifactPlan) {
+        await this.applySharedArtifactPlanTx(tx, orgId, id, input.artifactPlan, now);
+      }
+
       await this.appendEvents(tx, context, orgId, "assistant.updated", id, {
         changedFields: [
           ...Object.keys(input),
@@ -809,7 +825,22 @@ export class AssistantService {
         ? input.files.map((file) => ({ id: file.id, name: file.name, size: file.size }))
         : currentFiles.map((file: any) => ({ id: file.fileId, name: file.nameSnapshot, size: file.sizeSnapshot }));
 
+      /**
+       * The structured-output plan has to take part in the change comparison.
+       *
+       * The early return below is what stops an unchanged save burning a revision, and it is
+       * decided from these bytes alone. A plan edit that was invisible here took that return:
+       * HTTP 200, no draft written, the attachment silently discarded -- the same failure the
+       * Runtime Server header values hit, for the same reason.
+       */
+      const currentPlan = await this.effectiveDraftPlanTx(tx, orgId, id, draft, parent);
+      const nextPlan = {
+        structuredOutputIds: input.artifactPlan?.structuredOutputIds ?? currentPlan.structuredOutputIds,
+        structuredOutputs: (input.artifactPlan?.structuredOutputs ?? currentPlan.structuredOutputs) as Record<string, unknown>[],
+      };
+
       const currentComparable = {
+        artifactPlan: currentPlan,
         name: currentName, transcriber: currentTranscriber, model: currentModel, voice: currentVoice,
         analysis: currentAnalysis, advanced: currentAdvanced, secretMode: currentSecretMode,
         runtimeServer: currentRuntimeServer, runtimeServerCredentialId: currentRuntimeServerCredentialId,
@@ -820,6 +851,7 @@ export class AssistantService {
         files: currentFiles.map((file: any) => ({ id: file.fileId, name: file.nameSnapshot, size: file.sizeSnapshot })),
       };
       const nextComparable = {
+        artifactPlan: nextPlan,
         name: input.name ?? currentName, transcriber: nextTranscriber, model: nextModel, voice: nextVoice,
         analysis: nextAnalysis, advanced: nextAdvanced, secretMode: nextSecretMode,
         runtimeServer: nextRuntimeServer, runtimeServerCredentialId: nextRuntimeServerCredentialId,
@@ -920,6 +952,32 @@ export class AssistantService {
 
       if (!draft || !draft.toolBindingsInitialized) {
         await this.snapshotSharedToolBindingsIntoDraft(tx, orgId, id, draftId, now);
+      }
+
+      /**
+       * The structured-output plan lands in the DRAFT, and only reaches calls on publish.
+       *
+       * An uninitialised draft still inherits the shared selection, so a caller who edits an
+       * unrelated field does not silently detach every structured output when they publish.
+       */
+      if (!draft || !draft.structuredOutputBindingsInitialized) {
+        await this.structuredOutputBindings.snapshotSharedIntoDraftTx(tx, orgId, id, draftId, now);
+      }
+      if (input.artifactPlan) {
+        if (input.artifactPlan.structuredOutputs !== undefined) {
+          assertInlineArtifactPlanExecutable(input.artifactPlan.structuredOutputs);
+          await tx.update(assistantDrafts)
+            .set({ artifactPlanStructuredOutputs: nextPlan.structuredOutputs, updatedAt: now })
+            .where(eq(assistantDrafts.id, draftId));
+        }
+        if (input.artifactPlan.structuredOutputIds !== undefined) {
+          await this.structuredOutputBindings.assertOutputsExistTx(
+            tx, orgId, nextPlan.structuredOutputIds, "artifactPlan.structuredOutputIds",
+          );
+          await this.structuredOutputBindings.replaceDraftSelectionTx(
+            tx, orgId, id, draftId, nextPlan.structuredOutputIds, now,
+          );
+        }
       }
 
       await tx.delete(assistantDraftInlineTools).where(and(eq(assistantDraftInlineTools.orgId, orgId), eq(assistantDraftInlineTools.draftId, draftId)));
@@ -1267,6 +1325,71 @@ export class AssistantService {
     });
   }
 
+  /**
+   * The caller's effective structured-output plan: their draft's, or the shared one.
+   *
+   * Same rule as every other section -- a draft that has not taken ownership of the selection
+   * still inherits the shared one, so an unrelated edit cannot detach anything.
+   */
+  private async effectiveDraftPlanTx(
+    tx: any,
+    orgId: string,
+    assistantId: string,
+    draft: AssistantDraftRow | null | undefined,
+    parent: AssistantRow,
+  ): Promise<{ structuredOutputIds: string[]; structuredOutputs: Record<string, unknown>[] }> {
+    const rows = draft?.structuredOutputBindingsInitialized
+      ? await tx.select({ structuredOutputId: assistantDraftStructuredOutputBindings.structuredOutputId })
+        .from(assistantDraftStructuredOutputBindings)
+        .where(and(
+          eq(assistantDraftStructuredOutputBindings.orgId, orgId),
+          eq(assistantDraftStructuredOutputBindings.draftId, draft.id),
+        ))
+        .orderBy(asc(assistantDraftStructuredOutputBindings.position))
+      : await tx.select({ structuredOutputId: assistantStructuredOutputBindings.structuredOutputId })
+        .from(assistantStructuredOutputBindings)
+        .where(and(
+          eq(assistantStructuredOutputBindings.orgId, orgId),
+          eq(assistantStructuredOutputBindings.assistantId, assistantId),
+        ))
+        .orderBy(asc(assistantStructuredOutputBindings.position));
+
+    return {
+      structuredOutputIds: rows.map((row: { structuredOutputId: string }) => row.structuredOutputId),
+      structuredOutputs: ((draft?.artifactPlanStructuredOutputs ?? parent.artifactPlanStructuredOutputs) ?? []) as Record<string, unknown>[],
+    };
+  }
+
+  /**
+   * Apply an artifact plan to the SHARED live Assistant.
+   *
+   * The API-key path, and the create path, which has no draft to land in. Partial: a plan that
+   * names only `structuredOutputIds` leaves inline definitions alone, and vice versa, so a
+   * client updating one never silently clears the other.
+   */
+  private async applySharedArtifactPlanTx(
+    tx: any,
+    orgId: string,
+    assistantId: string,
+    plan: ArtifactPlanPatchInput,
+    now: Date,
+  ): Promise<void> {
+    if (plan.structuredOutputs !== undefined) {
+      assertInlineArtifactPlanExecutable(plan.structuredOutputs);
+      await tx.update(assistants)
+        .set({ artifactPlanStructuredOutputs: plan.structuredOutputs, updatedAt: now })
+        .where(and(eq(assistants.orgId, orgId), eq(assistants.id, assistantId)));
+    }
+    if (plan.structuredOutputIds !== undefined) {
+      await this.structuredOutputBindings.assertOutputsExistTx(
+        tx, orgId, plan.structuredOutputIds, "artifactPlan.structuredOutputIds",
+      );
+      await this.structuredOutputBindings.replaceSharedSelectionTx(
+        tx, orgId, assistantId, plan.structuredOutputIds, now,
+      );
+    }
+  }
+
   private async snapshotSharedToolBindingsIntoDraft(
     tx: any,
     orgId: string,
@@ -1605,6 +1728,41 @@ export class AssistantService {
       ])
       : [[], []];
 
+    /**
+     * Structured-output attachment, for the whole page in one query per scope.
+     *
+     * Per-assistant lookups here would be an N+1 on the Assistants list, which is one of the
+     * most-requested endpoints in the product.
+     */
+    const [sharedOutputRows, draftOutputRows] = await Promise.all([
+      this.database.db.select().from(assistantStructuredOutputBindings)
+        .where(and(
+          inArray(assistantStructuredOutputBindings.assistantId, ids),
+          inArray(assistantStructuredOutputBindings.orgId, orgIds),
+        ))
+        .orderBy(asc(assistantStructuredOutputBindings.assistantId), asc(assistantStructuredOutputBindings.position)),
+      draftIds.length
+        ? this.database.db.select().from(assistantDraftStructuredOutputBindings)
+          .where(and(
+            inArray(assistantDraftStructuredOutputBindings.draftId, draftIds),
+            inArray(assistantDraftStructuredOutputBindings.orgId, orgIds),
+          ))
+          .orderBy(asc(assistantDraftStructuredOutputBindings.draftId), asc(assistantDraftStructuredOutputBindings.position))
+        : Promise.resolve([]),
+    ]);
+    const sharedOutputsByAssistant = new Map<string, string[]>();
+    for (const row of sharedOutputRows) {
+      sharedOutputsByAssistant.set(row.assistantId, [
+        ...(sharedOutputsByAssistant.get(row.assistantId) ?? []), row.structuredOutputId,
+      ]);
+    }
+    const draftOutputsByDraft = new Map<string, string[]>();
+    for (const row of draftOutputRows) {
+      draftOutputsByDraft.set(row.draftId, [
+        ...(draftOutputsByDraft.get(row.draftId) ?? []), row.structuredOutputId,
+      ]);
+    }
+
     const parentToolsByAssistant = new Map<string, AssistantTool[]>();
     for (const tool of parentToolRows) {
       const list = parentToolsByAssistant.get(tool.assistantId) ?? [];
@@ -1671,6 +1829,16 @@ export class AssistantService {
           draft ? draft.runtimeServerCredentialId : row.runtimeServerCredentialId,
         ),
         files: draft ? (draftFilesByDraft.get(draft.id) ?? []) : (parentFilesByAssistant.get(row.id) ?? []),
+        /**
+         * The caller's EFFECTIVE plan: their own draft when it has taken ownership of the
+         * selection, otherwise shared live state -- the same rule every other section follows.
+         */
+        artifactPlan: {
+          structuredOutputIds: draft?.structuredOutputBindingsInitialized
+            ? (draftOutputsByDraft.get(draft.id) ?? [])
+            : (sharedOutputsByAssistant.get(row.id) ?? []),
+          structuredOutputs: (draft?.artifactPlanStructuredOutputs ?? row.artifactPlanStructuredOutputs ?? []) as Record<string, unknown>[],
+        },
       };
     });
   }

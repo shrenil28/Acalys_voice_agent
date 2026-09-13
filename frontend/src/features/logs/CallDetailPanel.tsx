@@ -435,6 +435,109 @@ function EventInspector({
 
 /* ------------------------------------------------------------------ */
 
+type CallArtifact = NonNullable<DashboardCall["artifact"]>;
+
+/** One extracted value, rendered by what it IS rather than stringified into a line. */
+function ResultValue({ value }: { value: unknown }) {
+  if (typeof value === "boolean") {
+    return (
+      <span className={cn("text-sm font-medium", value ? "text-teal-300" : "text-white/60")}>
+        {value ? "true" : "false"}
+      </span>
+    );
+  }
+  if (value === null || value === undefined) {
+    return <span className="text-sm italic text-white/45">Not established by the conversation</span>;
+  }
+  if (typeof value === "number") return <span className="text-sm font-medium text-white">{value}</span>;
+  if (typeof value === "string") return <span className="text-sm text-white">{value}</span>;
+  // Objects and arrays keep their shape: flattening them into one line is how a structured
+  // output stops being structured.
+  return <JsonBlock value={value} className="mt-1" />;
+}
+
+function OutputCard({
+  name,
+  tone,
+  badge,
+  children,
+}: {
+  name: string;
+  tone: "succeeded" | "skipped" | "failed" | "pending";
+  badge: string;
+  children: React.ReactNode;
+}) {
+  const badgeClass = {
+    succeeded: "bg-teal-500/10 text-teal-300",
+    skipped: "bg-amber-500/10 text-amber-300",
+    failed: "bg-rose-500/10 text-rose-300",
+    pending: "bg-white/10 text-white/60",
+  }[tone];
+  return (
+    <section className="rounded-lg border border-[#33333c] bg-[#121215] px-3 py-2.5">
+      <div className="flex items-center gap-2">
+        <span className="font-mono text-sm text-white/85">{name}</span>
+        <span className={cn("rounded-full px-2 py-0.5 text-[11px]", badgeClass)}>{badge}</span>
+      </div>
+      <div className="mt-1.5">{children}</div>
+    </section>
+  );
+}
+
+/**
+ * A call's structured outputs, in the four states they can actually be in.
+ *
+ * Skipped is deliberately NOT shown as a failure: the customer configured a condition and it
+ * did what it was asked to. Showing a blank result instead -- which is what one merged map
+ * forces -- is how an operator concludes the extraction is broken.
+ */
+function StructuredOutputResults({ artifact }: { artifact?: CallArtifact }) {
+  const succeeded = Object.entries(artifact?.structuredOutputs ?? {});
+  const skipped = Object.entries(artifact?.skippedStructuredOutputs ?? {});
+  const failed = Object.entries(artifact?.failedStructuredOutputs ?? {});
+  const pending = Object.entries(artifact?.pendingStructuredOutputs ?? {});
+  const total = succeeded.length + skipped.length + failed.length + pending.length;
+
+  if (total === 0) {
+    return (
+      <p className="mt-3 rounded-lg border border-[#33333c] bg-[#121215] px-3 py-6 text-center text-sm text-white/45">
+        No structured outputs ran for this call.
+      </p>
+    );
+  }
+
+  return (
+    <div className="mt-3 space-y-2">
+      {succeeded.map(([key, entry]) => (
+        <OutputCard key={key} name={entry.name} tone="succeeded" badge="Extracted">
+          <ResultValue value={entry.result} />
+        </OutputCard>
+      ))}
+      {skipped.map(([key, entry]) => (
+        <OutputCard key={key} name={entry.name} tone="skipped" badge="Skipped">
+          <span className="text-sm text-white/60">{entry.reason}</span>
+        </OutputCard>
+      ))}
+      {failed.map(([key, entry]) => (
+        <OutputCard key={key} name={entry.name} tone="failed" badge="Failed">
+          <span className="text-sm text-white/60">{entry.message}</span>
+          <span className="mt-0.5 block font-mono text-[11px] text-white/35">{entry.failureCode}</span>
+        </OutputCard>
+      ))}
+      {pending.map(([key, entry]) => (
+        <OutputCard key={key} name={entry.name} tone="pending" badge="Processing">
+          <span className="text-sm text-white/45">Extraction is still running for this call.</span>
+        </OutputCard>
+      ))}
+      {artifact?.structuredOutputsLastUpdatedAt ? (
+        <p className="pt-1 text-xs text-white/35">
+          Last updated {formatClockTime(Date.parse(artifact.structuredOutputsLastUpdatedAt))}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 export function CallDetailPanel({
   row,
   call,
@@ -465,6 +568,14 @@ export function CallDetailPanel({
 
   const derived = useMemo(() => (effectiveRow ? buildCallDetail(effectiveRow) : null), [effectiveRow]);
   const detail = providedDetail ?? derived;
+  /**
+   * The call's own artifact, when the caller handed us a real API record.
+   *
+   * A `CallLogRow` is the table's projection and carries none, which is the honest answer for a
+   * row that was never fetched in full -- the panel then shows "no structured outputs ran"
+   * rather than inventing a value.
+   */
+  const artifact = call && "artifact" in call ? (call as DashboardCall).artifact : undefined;
 
   const [tab, setTab] = useState<Tab>("Transcripts");
   const [logQuery, setLogQuery] = useState("");
@@ -848,7 +959,7 @@ export function CallDetailPanel({
                   <p className="mt-1 text-sm text-white/45">
                     These are the structured outputs extracted or skipped based on the conversation.
                   </p>
-                  <JsonBlock value="N/A" className="mt-3" />
+                  <StructuredOutputResults artifact={artifact} />
                 </div>
               ) : null}
 
