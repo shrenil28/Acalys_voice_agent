@@ -328,3 +328,65 @@ These are already true and already tested. Every round keeps them.
 
 **Known limitations:** none for a docs-and-tooling round. Every gap above is scheduled into a named
 round; none is deferred without one.
+
+---
+
+## M1A: model catalogue foundation
+
+Branch `phase/model-layer-m1-catalogue`, stacked on M0 (#43).
+
+M1 is split in two, because its halves have different blast radius:
+
+- **M1A** adds a read-only catalogue. It touches no stored data.
+- **M1B** changes provider rows and keys (`gemini` → `google`, superseding `whisper`, new `tavus` and
+  custom-provider rows). Those touch stored credentials and Assistant configuration.
+
+### What M1A adds
+
+**`GET /dashboard/v1/catalog/models?kind=&provider=`**
+- One entry per enabled model, transcriber or voice provider: its models, languages and voice ids.
+- Each list says whether a value outside it is accepted (`acceptsUnlisted`).
+- Same session, dashboard-origin and `catalog:read` boundary as the provider catalogue.
+- A provider with no authoritative lists is served with `source: "none"` and a reason, never with invented lists.
+
+**`backend/src/modules/model-catalog/reference-catalog.generated.ts`**
+- Emitted by the M0 generator from the same spec as the inventory.
+- Holds only what a customer picks from a list, for all 51 reference providers.
+
+**`backend/src/modules/model-catalog/model-registry.ts`**
+- Lines the reference lists up with `PROVIDER_REGISTRY`.
+- Every mismatch is a named entry with a reason: aliases, reference providers not yet catalogued, and Acalys providers with no reference lists.
+
+### Decisions taken in M1A
+
+| Decision | Why |
+| --- | --- |
+| **No `model_catalog_entries` table.** The catalogue is code-owned and served from code. | `provider_catalog_entries` exists because a database trigger checks credentials against it. Nothing in the database consumes model identity, and a projection would need a migration every time a provider ships a model. Operators keep the ability to withdraw a provider without a deploy: the endpoint honours that provider's `enabled` row, which an integration test proves. |
+| **`acceptsUnlisted` is read from the reference schema, not decided per provider.** | A closed enum there is a closed list here; an enum alongside a free string, or a bare string, is open. This follows decision 2 exactly and extends it to transcribers and voices with no judgement call. Deepgram transcriber models and most voice ids are open; OpenAI, Anthropic and Google models are closed. |
+| **Lifecycle (deprecated/retired) and model capabilities are not in M1A.** | Neither exists in the reference data, and inventing them would contradict "`null` beats fabricated". They arrive in M2 with the publish gate that consumes them, each sourced from the provider's own documentation. |
+| **Existing Acalys keys stand; reference spellings are aliases.** | `together`, `perplexity` and `rime` are already stored in Assistant configuration and credentials, and migrations are forward-only. `gemini` is aliased from the reference `google` until M1B converges it. |
+
+### Findings for later rounds
+
+- **The default transcriber model is stored as the display label `"Nova 3"`,** not Deepgram's id `nova-3`
+  (`assistant.defaults.ts`). Deepgram's list is open, so it is not refused, but M2 must normalize stored
+  labels to ids before any publish gate compares them. A unit test records the gap.
+- **The reference platform accepts a Mistral credential but publishes no Mistral model schema.** Mistral is
+  served with `source: "none"` until its adapter brings its own list (M7a).
+
+### M1A result
+
+| Check | Result |
+| --- | --- |
+| Backend typecheck and production build (the generated file compiles and is emitted) | executed-pass |
+| Backend lint | executed-pass |
+| `tests/unit/model-catalog.spec.ts`: placement, aliases, reasons, value coverage, uniqueness, spec and data digests, defaults (12) | executed-pass |
+| Full unit and contract suites | executed-pass |
+| `tests/integration/model-catalog.e2e.spec.ts` plus `credentials-and-catalog.e2e.spec.ts` against real PostgreSQL: 401 without a session, viewer read, closed vs open lists, `source: "none"`, filters, 422s, operator-disabled provider withdrawn without a deploy (18) | executed-pass |
+| Generator output (Markdown and TypeScript) byte-identical across runs from one spec | executed-pass |
+| Mutation: drop the `rime-ai` alias | executed-fail as intended. The placement and stale-reason tests fail |
+| Mutation: flip OpenAI's model list to open-ended inside the generated file | executed-fail as intended. The data-digest and default-model tests fail. Before the digest was added, only the default-model test caught it; that gap is closed |
+| `scripts/verify-repository.sh` on a CI-equivalent checkout (tracked plus new files) | executed-pass |
+| Canonical CI on the PR head | unverified until the PR runs |
+
+**Known limitations:** none within M1A's scope. M1B and M2 own the items listed above.

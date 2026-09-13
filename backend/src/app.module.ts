@@ -12,6 +12,7 @@ import { SessionMaintenanceModule } from "./modules/auth/session-maintenance.mod
 import { HealthModule } from "./modules/health/health.module.js";
 import { CredentialModule } from "./modules/credentials/credential.module.js";
 import { ProviderCatalogModule } from "./modules/provider-catalog/provider-catalog.module.js";
+import { ModelCatalogModule } from "./modules/model-catalog/model-catalog.module.js";
 import { ToolModule } from "./modules/tools/tool.module.js";
 import { CallModule } from "./modules/calls/call.module.js";
 import { CampaignModule } from "./modules/campaigns/campaign.module.js";
@@ -38,6 +39,7 @@ import { StructuredOutputModule } from "./modules/structured-outputs/structured-
     SquadModule,
     CredentialModule,
     ProviderCatalogModule,
+    ModelCatalogModule,
     ToolModule,
     CallModule,
     CampaignModule,
