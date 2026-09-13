@@ -58,6 +58,25 @@ The pgvector service sits behind Compose's `test` profile, so ordinary
 deployment. If it is not running, the suite fails with the missing dependency named and the
 command to start it, rather than with a bare `ECONNREFUSED 127.0.0.1:5544`.
 
+#### If your Postgres volume predates this setup
+
+`acalys_test` and `acalys_local` are created by `docker/initdb`, which PostgreSQL runs ONLY when
+it initialises an empty data directory. That is deliberate -- an init script that ran on every
+start would be a standing risk to a database somebody cares about -- but it means a volume
+created before this existed will not have them, and the suite fails with
+`database "acalys_test" does not exist`. Create it once:
+
+```bash
+docker compose exec postgres psql -U acalys -d postgres -c 'CREATE DATABASE acalys_test'
+```
+
+Or discard the volume and let it initialise from scratch, which destroys every local database
+in that volume including any development data:
+
+```bash
+docker compose down -v && npm run test:infra:up
+```
+
 Backend suites are transformed by SWC (`unplugin-swc` in `vitest.config.ts`), not by Vitest's
 default esbuild. Nest resolves a constructor parameter typed as a class from the
 `design:paramtypes` metadata that `emitDecoratorMetadata` emits, and esbuild does not implement
