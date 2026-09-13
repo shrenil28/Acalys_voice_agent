@@ -99,6 +99,24 @@ describe("Query Tool knowledge base files", () => {
     expect(await screen.findByText(/no longer available/i)).toBeTruthy();
   });
 
+  it("keeps the file picker open when the autosave replaces a new knowledge base's id", async () => {
+    // The server replaces a client id it has not stored with one of its own. Keyed by that id,
+    // the row was rebuilt when the save landed, and the picker the customer had just opened
+    // closed -- the intermittent end-to-end failure this reproduces deterministically.
+    listMock.mockResolvedValue([file()]);
+    const { rerender } = render(<QuerySections tool={tool()} onChange={() => {}} />);
+    await openFilesPicker();
+    expect(await screen.findByLabelText("Search Knowledge base files")).toBeTruthy();
+
+    const saved = {
+      query: { knowledgeBases: [{ id: "toolPart_server_1", name: "policies", description: "Company policy", model: "Gemini 2.5 Flash", fileIds: [] }] },
+    } as unknown as AcalysTool;
+    rerender(<QuerySections tool={saved} onChange={() => {}} />);
+
+    expect(screen.getByLabelText("Search Knowledge base files")).toBeTruthy();
+    expect(screen.getByText("handbook.pdf")).toBeTruthy();
+  });
+
   it("explains a failed load and offers a retry rather than looking empty", async () => {
     listMock.mockRejectedValueOnce(new Error("Network unreachable"));
     render(<QuerySections tool={tool()} onChange={() => {}} />);
