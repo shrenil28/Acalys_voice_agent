@@ -70,17 +70,18 @@ export const REFERENCE_PROVIDER_ALIASES: Readonly<Record<CataloguedKind, Readonl
     "deep-seek": "deepseek",
     "together-ai": "together",
     "perplexity-ai": "perplexity",
-    // Converges on `google` in M1B; until then the model catalogue row is still keyed `gemini`.
-    google: "gemini",
   },
   transcriber: {
     "11labs": "elevenlabs",
+    // One `custom` provider per kind instead of three spellings; the kind is the enclosing object.
+    "custom-transcriber": "custom",
   },
   voice: {
     "11labs": "elevenlabs",
     "rime-ai": "rime",
     // The reference platform's managed voice is the capability Acalys' managed voice provides.
     vapi: "acalys",
+    "custom-voice": "custom",
   },
 };
 
@@ -95,13 +96,9 @@ export const REFERENCE_PROVIDERS_NOT_YET_CATALOGUED: Readonly<Record<CataloguedK
     vapi: "A managed Acalys model offering is a future catalogue entry under a managed provider, not a copy of another platform's managed model (M1B).",
   },
   transcriber: {
-    "custom-transcriber": "Custom transcribers become `provider: \"custom\"` with the shared server shape (M1B registry row, M7f runtime).",
-    vapi: "A managed Acalys transcriber is a future catalogue entry under a managed provider (M1B).",
+    vapi: "A managed Acalys transcriber is a future catalogue entry under a managed provider, not a copy of another platform's managed transcriber.",
   },
-  voice: {
-    "custom-voice": "Custom voices become `provider: \"custom\"` with the shared server shape (M1B registry row, M7f runtime).",
-    tavus: "Tavus has no Acalys provider row yet (M1B registry breadth).",
-  },
+  voice: {},
 };
 
 /**
@@ -113,6 +110,8 @@ export const REFERENCE_PROVIDERS_NOT_YET_CATALOGUED: Readonly<Record<CataloguedK
 export const PROVIDERS_WITHOUT_REFERENCE_LISTS: Readonly<Record<string, string>> = {
   "model:azure-openai":
     "Azure OpenAI is an OpenAI model reached through the customer's own Azure resource, not a separate model list: deployments must be named with OpenAI model ids, and region routing belongs on the OpenAI model (M6).",
+  "model:gemini":
+    "Superseded key for Google's models; the `google` row carries their lists and holds the Gemini API key. Kept only so historical usage recorded under this key stays resolvable.",
   "model:mistral":
     "The reference platform accepts a Mistral credential but publishes no Mistral model schema, so there is no authoritative model list to serve. Mistral's own list arrives with its adapter (M7a).",
   "transcriber:whisper":

@@ -106,7 +106,7 @@ describe("credential policy", () => {
     expect([...providersWithCapability("provider_voice")].sort())
       .toEqual(["cartesia", "deepgram", "elevenlabs", "openai"]);
     expect([...providersWithCapability("provider_model")].sort())
-      .toEqual(["anthropic", "gemini", "groq", "mistral", "openai", "openrouter"]);
+      .toEqual(["anthropic", "google", "groq", "mistral", "openai", "openrouter"]);
     // No provider credential may ever satisfy a customer-server capability.
     expect(providersWithCapability("runtime_server_auth")).toEqual([]);
     expect(providersWithCapability("tool_auth")).toEqual([]);
