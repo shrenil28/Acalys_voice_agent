@@ -390,3 +390,69 @@ M1 is split in two, because its halves have different blast radius:
 | Canonical CI on the PR head | unverified until the PR runs |
 
 **Known limitations:** none within M1A's scope. M1B and M2 own the items listed above.
+
+---
+
+## M1B: provider keys line up with the reference provider set
+
+Branch `phase/model-layer-m1b-provider-keys`, stacked on M1A (#44). Migration `0089_provider_keys_google_tavus_custom.sql`.
+
+M1B changes no runtime behaviour: none of the providers it touches is executable. It resolves every
+registry-key mismatch M0 recorded, except the ones that need stored Assistant configuration converted,
+which belong to M2.
+
+### What changed and why
+
+| Change | Why |
+| --- | --- |
+| **`google` serves the model and the transcriber, and accepts the Gemini API key.** | The reference platform's `google` model and `google` transcriber are both Gemini models behind one single-key credential (inventory: `GoogleModel`, `GoogleTranscriber`, `CreateGoogleCredentialDTO`). Two Acalys keys for one account would make a customer store the same key twice. |
+| **`gemini` is superseded.** It is de-listed, refuses new credentials, and its row stays. | Historical usage rows name it; a catalogue row keeps that history resolvable. |
+| **Stored `gemini` credentials, quotas and usage counters move to `google`.** | A credential and a quota are current state and must keep applying to the account. Counters are the maintained totals a quota check reads; moving a quota without its counter would silently reset a moved limit to zero used. Usage events are immutable history and stay under the key that existed at the time. |
+| **`whisper` is de-listed but stays selectable.** | Its models are catalogued as the `openai` transcriber's. Stored Assistant configuration still names it until M2 converts that configuration. |
+| **`tavus` (voice) and `custom` (transcriber, voice) get catalogue rows.** Neither is executable or selectable, and neither accepts a provider credential. | Every provider the reference platform offers for these kinds now exists. `custom` is one provider across kinds, per the rename table. The custom model stays `custom-llm` until M2 converts stored configuration. |
+
+The model catalogue follows automatically:
+- Reference `google` maps straight onto `google`, with no alias.
+- `custom-transcriber` and `custom-voice` alias onto `custom`.
+- `tavus` maps directly.
+- `gemini` is served as `source: "none"`, with its supersession reason.
+- Only the managed `vapi` model and transcriber remain uncatalogued, with reasons.
+
+### Why the migration is safe
+
+- **Secrets stay decryptable.** The encryption AAD binds `(org_id, credential_id)` (`credentialAad`), never
+  `provider_key`, so a moved credential decrypts exactly as before. The identity trigger forbids changing
+  `id`, `org_id` and `created_at`, and none of them change.
+- **Order is forced by the database.** `google` accepts credentials before any credential moves (the provider
+  trigger would refuse otherwise), and `gemini` stops accepting only after none remain.
+- **No default, quota or counter can collide.** `google` could hold no credential and record no usage
+  before 0089, so no organization has a `google` default, quota or counter to clash with a moved one.
+- **Fails closed.** A guard block raises and rolls the migration back if any `gemini` credential, quota or
+  counter survives the move.
+- **No Call history affected.** `gemini` was never executable, so no `call_runtime_resolutions` row can
+  have frozen it.
+
+### Deploy-order note
+
+`docs/DEPLOYMENT_ORDERING_CONTRACT.md` already covers the mixed-version window this migration creates.
+- **Order.** Migrations run as a job before application processes start, and traffic arrives only after `readyz` returns 200.
+- **Old code.** An old process meeting the migrated database reports schema state `ahead` and refuses readiness (503), so it receives no traffic.
+- **Backstop.** Even if an old process did serve a request to create a `gemini` credential, the database would still refuse it, because `gemini` no longer accepts credentials.
+
+### M1B result
+
+| Check | Result |
+| --- | --- |
+| Backend typecheck and lint | executed-pass |
+| Full unit and contract suites (126 files, 1524 tests) | executed-pass |
+| `tests/integration/provider-keys-migration-upgrade.e2e.spec.ts`: a database built at 0088 and seeded with a verified default `gemini` credential, a soft-deleted one, a second organization, an unrelated `openai` default, a quota, its counter and immutable usage history, then upgraded with 0089 (9 tests) | executed-pass |
+| Upgrade checks | Every moved credential is column-for-column identical apart from `provider_key` and `updated_at`. The `openai` credential is untouched. Quota and counter moved together; history unchanged. New `gemini` refused; new `google` accepted. A moved default is counted by the default uniqueness index. `tavus` and `custom` refuse credentials. The upgraded catalogue equals the registry projection. |
+| `provider-credentials`, `credentials-and-catalog` and `model-catalog` integration suites (fresh schema, including the registry-to-table sync) | executed-pass |
+| Mutation: remove the usage-counter move | executed-fail as intended. The guard aborts the migration ("usage counters still name gemini"), so it fails closed rather than silently resetting quotas |
+| Mutation: remove the `display_name = 'Google'` convergence | executed-fail as intended. The upgraded-catalogue-equals-registry test fails |
+| Full backend integration suite | executed-pass for 103 of 104 files (1463 tests passed, 7 skipped). One file is unverified locally: `pgvector-index.e2e.spec.ts` needs a second, pgvector-enabled PostgreSQL on port 5544 that this machine does not run, so its 7 tests were skipped. It exercises vector search, which M1B does not touch. |
+| `scripts/verify-repository.sh` on a CI-equivalent checkout | executed-pass |
+| Canonical CI on the PR head | unverified until the PR runs |
+
+**Known limitations:** none within M1B's scope. M2 converts stored Assistant configuration naming `whisper`
+and `custom-llm`, and moves the custom model onto `custom`.

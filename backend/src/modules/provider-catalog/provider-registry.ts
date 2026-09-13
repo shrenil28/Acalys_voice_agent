@@ -390,6 +390,9 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     },
     executableKinds: [],
     assistantSelectableKinds: ["transcriber"],
+    // De-listed in M1B (migration 0089): its models are catalogued as the `openai` transcriber's.
+    // Still selectable, because stored Assistant configuration names it until M2 converts it.
+    catalogEnabled: false,
     catalogCapabilities: { supportsLanguages: true },
   },
   {
@@ -411,13 +414,38 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     catalogCapabilities: { supportsLanguages: true },
   },
   {
+    /**
+     * One Google account, two kinds.
+     *
+     * The reference platform's `google` model and `google` transcriber are both Gemini models
+     * behind the same single-API-key credential, so a customer holds one key for both. Before
+     * M1B the model half lived under a separate `gemini` key while this row covered only the
+     * transcriber, which would have made a customer store the same key twice. Migration 0089 moved
+     * every stored `gemini` credential here; `gemini` is superseded below.
+     */
     providerKey: "google",
-    displayName: "Google Speech-to-Text",
-    kinds: [{ kind: "transcriber", sortOrder: 70 }],
-    credential: { supported: false, reason: NO_PROBE_CONFIRMED },
+    displayName: "Google",
+    kinds: [{ kind: "model", sortOrder: 70 }, { kind: "transcriber", sortOrder: 70 }],
+    credential: {
+      supported: true,
+      fields: apiKeyField(),
+      probe: {
+        url: "https://generativelanguage.googleapis.com/v1beta/models",
+        method: "GET",
+        // Google documents both `?key=` and this header. The header is the only acceptable
+        // choice: a secret in a query string is written to our outbound logs, Google's access
+        // logs, and any proxy in between, none of which redact URLs.
+        headers: (secret) => ({ "x-goog-api-key": secret }),
+        // Google's troubleshooting guide lumps 403 together with 400 as "issues like invalid
+        // API keys or bad syntax" without separating an invalid key from a permission
+        // failure. Ambiguous documentation is not authority to call a key bad.
+        forbidden: "inconclusive",
+        documentedAt: "https://ai.google.dev/gemini-api/docs/api-key",
+      },
+    },
     executableKinds: [],
     assistantSelectableKinds: [],
-    catalogCapabilities: { supportsLanguages: true },
+    catalogCapabilities: { supportsCustomCredentials: true, supportsLanguages: true },
   },
   {
     providerKey: "soniox",
@@ -523,24 +551,14 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     displayName: "Google Gemini",
     kinds: [{ kind: "model", sortOrder: 70 }],
     credential: {
-      supported: true,
-      fields: apiKeyField(),
-      probe: {
-        url: "https://generativelanguage.googleapis.com/v1beta/models",
-        method: "GET",
-        // Google documents both `?key=` and this header. The header is the only acceptable
-        // choice: a secret in a query string is written to our outbound logs, Google's access
-        // logs, and any proxy in between, none of which redact URLs.
-        headers: (secret) => ({ "x-goog-api-key": secret }),
-        // Google's troubleshooting guide lumps 403 together with 400 as "issues like invalid
-        // API keys or bad syntax" without separating an invalid key from a permission
-        // failure. Ambiguous documentation is not authority to call a key bad.
-        forbidden: "inconclusive",
-        documentedAt: "https://ai.google.dev/gemini-api/docs/api-key",
-      },
+      supported: false,
+      reason: "Superseded by `google`, which holds the same Gemini API key and serves both the model and the transcriber. Migration 0089 moved every stored `gemini` credential to `google`, so a second place to store one key would only let the two drift.",
     },
     executableKinds: [],
     assistantSelectableKinds: [],
+    // De-listed rather than deleted, like `vapi`: historical usage rows name this key, and a
+    // catalogue row keeps it resolvable for anyone reading that history.
+    catalogEnabled: false,
     catalogCapabilities: { supportsCustomCredentials: true },
   },
   {
@@ -772,6 +790,35 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     executableKinds: [],
     assistantSelectableKinds: [],
     catalogCapabilities: {},
+  },
+  {
+    providerKey: "tavus",
+    displayName: "Tavus",
+    kinds: [{ kind: "voice", sortOrder: 190 }],
+    credential: { supported: false, reason: NO_PROBE_CONFIRMED },
+    executableKinds: [],
+    assistantSelectableKinds: [],
+    catalogCapabilities: {},
+  },
+  {
+    /**
+     * A customer's own transcription or speech server.
+     *
+     * One provider across kinds, rather than a `custom-transcriber` and a `custom-voice`: the kind
+     * is already the enclosing configuration object, and three spellings for one idea is exactly
+     * what the configuration design rules exist to avoid. The custom MODEL is still `custom-llm`,
+     * because stored Assistant configuration names it; M2 converts it and moves the kind here.
+     */
+    providerKey: "custom",
+    displayName: "Custom",
+    kinds: [{ kind: "transcriber", sortOrder: 140 }, { kind: "voice", sortOrder: 200 }],
+    credential: {
+      supported: false,
+      reason: "Authenticates to the CUSTOMER's own server, which is the server_auth credential family's purpose. A provider-key path to the same server would be two credentials meaning one thing.",
+    },
+    executableKinds: [],
+    assistantSelectableKinds: [],
+    catalogCapabilities: { supportsCustomEndpoint: true },
   },
 
   // ===========================================================================

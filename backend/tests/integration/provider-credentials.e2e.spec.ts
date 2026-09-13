@@ -231,7 +231,7 @@ describe("creating a provider credential", () => {
   });
 
   it("refuses a provider that does not accept credentials", async () => {
-    for (const providerKey of ["twilio", "whisper", "custom-llm", "acalys", "not-a-provider"]) {
+    for (const providerKey of ["twilio", "whisper", "gemini", "custom", "custom-llm", "acalys", "not-a-provider"]) {
       const response = await createProviderCredential({ providerKey });
       expect(response.statusCode, providerKey).toBe(422);
     }
@@ -270,7 +270,7 @@ describe("the database enforces the family split without the application", () =>
     // 0031's trigger only checked that the provider EXISTS. Every carrier exists too, so
     // without the accepts_credential predicate this would duplicate carrier secrets that
     // already live encrypted and number-bound in the Phone Number domain.
-    for (const providerKey of ["twilio", "vonage", "telnyx", "byo-sip", "whisper", "vapi"]) {
+    for (const providerKey of ["twilio", "vonage", "telnyx", "byo-sip", "whisper", "vapi", "gemini", "custom", "tavus"]) {
       await rejects(rawInsert({ provider_key: providerKey }));
     }
   });
@@ -683,7 +683,7 @@ describe("tenancy, authorization and disclosure", () => {
 
   it("records which secret version a rotation produced, so attribution can name one", async () => {
     nextOutcome = { outcome: "valid" };
-    const created = expectCreated(await createProviderCredential({ name: "Attributable", providerKey: "gemini" }));
+    const created = expectCreated(await createProviderCredential({ name: "Attributable", providerKey: "google" }));
     await inject({
       method: "POST", url: `/dashboard/v1/credentials/${created.id}/rotate`,
       headers: { cookie }, payload: { secret: "sk-live-v2" },
@@ -693,7 +693,7 @@ describe("tenancy, authorization and disclosure", () => {
        WHERE org_id = ${orgId} AND resource_id = ${created.id} AND action = 'credential.rotated'
     `;
     expect(audit!.metadata.secretVersion).toBe(2);
-    expect(audit!.metadata.providerKey).toBe("gemini");
+    expect(audit!.metadata.providerKey).toBe("google");
   });
 
   it("requires credential:write to verify or promote, not merely credential:read", async () => {

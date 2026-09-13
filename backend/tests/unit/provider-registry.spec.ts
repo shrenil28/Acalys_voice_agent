@@ -172,6 +172,36 @@ describe("the three sources of provider truth agree", () => {
     expect(projectedCatalogRows().find((row) => row.id === "provider_voice_acalys")?.enabled).toBe(true);
   });
 
+  it("serves Google's model and transcriber from one provider that holds one key", () => {
+    // The reference platform's google model and google transcriber are both Gemini models behind
+    // one API key. Two Acalys keys for that account would make a customer store it twice.
+    const google = providerEntry("google");
+    expect(google?.kinds.map((served) => served.kind).sort()).toEqual(["model", "transcriber"]);
+    expect(providerAcceptsCredential("google")).toBe(true);
+    expect(projectedCatalogRows().filter((row) => row.providerKey === "google").every((row) => row.enabled && row.acceptsCredential)).toBe(true);
+  });
+
+  it("supersedes gemini: de-listed, and refusing a second place to store the Google key", () => {
+    expect(providerAcceptsCredential("gemini")).toBe(false);
+    expect(projectedCatalogRows().find((row) => row.id === "provider_model_gemini")?.enabled).toBe(false);
+  });
+
+  it("de-lists whisper while stored configuration can still select it", () => {
+    expect(projectedCatalogRows().find((row) => row.id === "provider_transcriber_whisper")?.enabled).toBe(false);
+    expect(assistantSelectableProviders("transcriber")).toContain("whisper");
+  });
+
+  it("catalogues tavus and the custom transcriber and voice, without claiming they run", () => {
+    expect(providerEntry("tavus")?.kinds.map((served) => served.kind)).toEqual(["voice"]);
+    expect(providerEntry("custom")?.kinds.map((served) => served.kind).sort()).toEqual(["transcriber", "voice"]);
+    for (const providerKey of ["tavus", "custom"]) {
+      expect(providerEntry(providerKey)?.executableKinds, providerKey).toEqual([]);
+      expect(providerEntry(providerKey)?.assistantSelectableKinds, providerKey).toEqual([]);
+      // A custom provider authenticates to the customer's own server, which is server_auth's job.
+      expect(providerAcceptsCredential(providerKey), providerKey).toBe(false);
+    }
+  });
+
   it("drives only what the adapters implement", () => {
     const executable = PROVIDER_REGISTRY
       .flatMap((entry) => entry.executableKinds.map((kind) => `${entry.providerKey}:${kind}`))
@@ -201,7 +231,7 @@ describe("credential-bearing providers", () => {
     // at save time instead.
     expect(credentialBearingProviders().map((entry) => entry.providerKey).sort()).toEqual([
       "anthropic", "assembly-ai", "cartesia", "deepgram", "elevenlabs",
-      "gemini", "groq", "livekit", "mistral", "openai", "openrouter",
+      "google", "groq", "livekit", "mistral", "openai", "openrouter",
     ]);
   });
 
