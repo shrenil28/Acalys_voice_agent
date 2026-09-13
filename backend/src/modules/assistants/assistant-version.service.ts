@@ -53,7 +53,12 @@ import {
   upcastLegacyRuntimeServer,
 } from "./runtime-server.schemas.js";
 import { assistantVersionSnapshotHash, verifyAssistantVersionSnapshot } from "./assistant-version-integrity.js";
-import { assertModelPublishable, assertTranscriberPublishable, assertVoicePublishable } from "../model-catalog/catalogue-conformance.js";
+import {
+  assertModelParametersPublishable,
+  assertModelPublishable,
+  assertTranscriberPublishable,
+  assertVoicePublishable,
+} from "../model-catalog/catalogue-conformance.js";
 import { assertProviderCompliance, providerComplianceIssues } from "../model-catalog/provider-compliance.js";
 import { readComplianceModeTx } from "../structured-outputs/compliance-policy.service.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
@@ -675,6 +680,7 @@ export class AssistantVersionService {
       // Judged only now, when a NEW version is about to be minted. The no-op above returns first,
       // so re-publishing bytes that are already the current version is never refused.
       assertModelPublishable(snapshot);
+      assertModelParametersPublishable(snapshot);
       assertTranscriberPublishable(snapshot);
       assertVoicePublishable(snapshot);
       const publishMode = await readComplianceModeTx(tx, orgId);
@@ -883,6 +889,7 @@ export class AssistantVersionService {
         // pointer back to a version that was already published is not: that version already ran,
         // and decision 1 keeps it runnable.
         assertModelPublishable(selectedSnapshot);
+        assertModelParametersPublishable(selectedSnapshot);
         assertTranscriberPublishable(selectedSnapshot);
         assertVoicePublishable(selectedSnapshot);
         const firstPublishMode = await readComplianceModeTx(tx, orgId);
@@ -1066,6 +1073,7 @@ export class AssistantVersionService {
       // Minting a new current version is a publish, so it is judged; the two branches above only
       // repoint to or repair the version that is already current, and are not.
       assertModelPublishable(restoredSnapshot);
+      assertModelParametersPublishable(restoredSnapshot);
       assertTranscriberPublishable(restoredSnapshot);
       assertVoicePublishable(restoredSnapshot);
       const restoreMode = await readComplianceModeTx(tx, orgId);

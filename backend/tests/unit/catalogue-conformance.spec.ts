@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "../../src/common/errors/api-error.js";
 import {
+  assertModelParametersPublishable,
   assertModelPublishable,
   assertTranscriberPublishable,
   assertVoicePublishable,
   modelCatalogueIssue,
+  modelParameterIssues,
   transcriberCatalogueIssues,
   voiceCatalogueIssues,
 } from "../../src/modules/model-catalog/catalogue-conformance.js";
@@ -132,6 +134,58 @@ describe("transcriber catalogue conformance", () => {
 
   it("does not throw for a publishable transcriber", () => {
     expect(() => assertTranscriberPublishable({ transcriber: { provider: "deepgram", model: "nova-3", language: "en-US" } })).not.toThrow();
+  });
+});
+
+describe("model parameter ranges", () => {
+  it("accepts the default model settings and the edges of each range", () => {
+    expect(modelParameterIssues({ provider: "openai", temperature: 0.7 })).toEqual([]);
+    expect(modelParameterIssues({ provider: "openai", temperature: 0, maxTokens: 50 })).toEqual([]);
+    expect(modelParameterIssues({ provider: "openai", temperature: 2, maxTokens: 10_000 })).toEqual([]);
+    expect(modelParameterIssues({ provider: "anthropic", temperature: 1, maxTokens: 500 })).toEqual([]);
+  });
+
+  it.each([
+    ["openai", -0.01],
+    ["openai", 2.01],
+    ["groq", 2.5],
+  ])("refuses a %s temperature of %d, naming the range", (provider, temperature) => {
+    expect(modelParameterIssues({ provider, temperature })).toEqual([
+      { field: "model.temperature", provider, value: temperature, minimum: 0, maximum: 2 },
+    ]);
+  });
+
+  it("holds Anthropic to its own 0-1 temperature range, not the wider one", () => {
+    // Anthropic's API rejects anything above 1.0; the wider range would pass it through to the Call.
+    expect(modelParameterIssues({ provider: "anthropic", temperature: 1.2 })).toEqual([
+      { field: "model.temperature", provider: "anthropic", value: 1.2, minimum: 0, maximum: 1 },
+    ]);
+  });
+
+  it.each([49, 10_001, 1, 1_000_000])("refuses maxTokens of %d", (maxTokens) => {
+    expect(modelParameterIssues({ provider: "openai", temperature: 0.7, maxTokens })).toEqual([
+      { field: "model.maxTokens", provider: "openai", value: maxTokens, minimum: 50, maximum: 10_000 },
+    ]);
+  });
+
+  it("reports every out-of-range setting at once", () => {
+    expect(modelParameterIssues({ provider: "anthropic", temperature: 1.5, maxTokens: 20 }).map((issue) => issue.field))
+      .toEqual(["model.temperature", "model.maxTokens"]);
+  });
+
+  it("throws a 422 carrying every issue", () => {
+    try {
+      assertModelParametersPublishable({ model: { provider: "anthropic", temperature: 1.5 } });
+      expect.unreachable();
+    } catch (error) {
+      expect(error).toBeInstanceOf(ApiError);
+      const apiError = error as ApiError;
+      expect(apiError.statusCode).toBe(422);
+      expect(apiError.code).toBe("MODEL_PARAMETER_OUT_OF_RANGE");
+      expect(apiError.details).toEqual({
+        issues: [{ field: "model.temperature", provider: "anthropic", value: 1.5, minimum: 0, maximum: 1 }],
+      });
+    }
   });
 });
 
