@@ -3,6 +3,8 @@
 > **Generated. Do not edit by hand.** Regenerate with `node scripts/generate-vapi-model-inventory.mjs`.
 >
 > Source: `https://api.vapi.ai/api-json` · OpenAPI 3.0.0 · spec SHA-256 `cdbbb87411a5974ff9b8ec02dd3bf242adc71522b4287d6eda8e16f4bd22b1b3` · 987 schemas · retrieved 2026-09-13.
+>
+> Catalogue data digest (`backend/src/modules/model-catalog/reference-catalog.generated.ts`): `09d165f5eaa0dba821f4868659cee49ac0f36fa4f8b9b30e4ed267ec56de5025`.
 
 This is the **capability floor** for the Acalys model layer: every field below must have exactly one
 home in the Acalys configuration shape (see `docs/MODEL_LAYER_LEDGER.md`, configuration design rules).

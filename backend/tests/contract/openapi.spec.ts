@@ -19,6 +19,7 @@ const REQUIRED_PATHS = [
   "/dashboard/v1/credentials/{id}",
   "/dashboard/v1/credentials/{id}/rotate",
   "/dashboard/v1/catalog/providers",
+  "/dashboard/v1/catalog/models",
   "/dashboard/v1/tools",
   "/dashboard/v1/tools/{id}",
   "/dashboard/v1/tools/{id}/publish",
