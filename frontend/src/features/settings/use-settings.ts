@@ -89,7 +89,7 @@ const PERSISTABLE_SETTINGS = persistedObject({
     persistedObject({ id: persisted, email: persisted, name: persisted, role: persisted }),
   ),
   invitations: persistedArray(
-    persistedObject({ id: persisted, email: persisted, role: persisted, invitedAt: persisted }),
+    persistedObject({ id: persisted, email: persisted, role: persisted }),
   ),
   hideChannelPrompt: persisted,
 });

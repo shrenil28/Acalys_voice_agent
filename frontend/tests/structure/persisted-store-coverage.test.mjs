@@ -1,0 +1,171 @@
+import assert from "node:assert/strict";
+import path from "node:path";
+import test from "node:test";
+import ts from "typescript";
+
+/**
+ * Every browser store's persisted allowlist matches the type it stores.
+ *
+ * The allowlist boundary fails CLOSED: a field a store holds but does not declare is silently
+ * not persisted. That is the right default for storage that must never hold secrets -- and it
+ * is also exactly how this codebase nearly lost data. The Assistant allowlist was written
+ * against the August type; main then added the voicemail, transcript and logging primitives,
+ * and a textually clean merge would have dropped all of them from the cache. The only signal a
+ * wrong allowlist gives at runtime is a development-mode console warning.
+ *
+ * So the rule is checked against the COMPILER's view of each type, not a hand-kept list:
+ *
+ *   - a typed field that is not declared must be listed below as an intentional exclusion,
+ *     with the reason it must never be persisted;
+ *   - a declared field that no type describes is drift in the other direction, and fails;
+ *   - an exclusion that no longer exists in the type fails too, so the list cannot rot into
+ *     permission for something nobody remembers.
+ */
+
+const root = process.cwd();
+
+const STORES = [
+  {
+    store: "src/features/assistants/use-assistants.ts",
+    shape: "PERSISTABLE_ASSISTANTS",
+    typeFile: "src/types/acalys-assistant.ts",
+    typeName: "AcalysAssistant",
+    excluded: {
+      "advanced.serverUrlSecret":
+        "credential material; it belongs in the encrypted server-side store, never the browser",
+      "tools[].parameters":
+        "an arbitrary JSON Schema owned by the server-side Tool; persisting it needs an opaque shape, which reopens the fail-closed boundary, and no reader or writer uses the cached copy",
+    },
+  },
+  {
+    store: "src/features/settings/use-settings.ts",
+    shape: "PERSISTABLE_SETTINGS",
+    typeFile: "src/features/settings/use-settings.ts",
+    typeName: "SettingsState",
+    excluded: {},
+  },
+  {
+    store: "src/features/monitoring/use-notifiers.ts",
+    shape: "PERSISTABLE_NOTIFIERS",
+    typeFile: "src/features/monitoring/use-notifiers.ts",
+    typeName: "Notifier",
+    excluded: {},
+  },
+];
+
+const config = ts.getParsedCommandLineOfConfigFile(path.join(root, "tsconfig.json"), {}, {
+  ...ts.sys,
+  onUnRecoverableConfigFileDiagnostic: (diagnostic) => {
+    throw new Error(ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n"));
+  },
+});
+const files = [...new Set(STORES.flatMap((s) => [s.store, s.typeFile]))].map((f) => path.join(root, f));
+const program = ts.createProgram(files, config.options);
+const checker = program.getTypeChecker();
+
+function findNode(file, predicate) {
+  let found;
+  ts.forEachChild(program.getSourceFile(path.join(root, file)), function visit(node) {
+    if (!found && predicate(node)) found = node;
+    ts.forEachChild(node, visit);
+  });
+  return found;
+}
+
+const isPlainObject = (type) =>
+  (type.flags & ts.TypeFlags.Object) !== 0 &&
+  type.getCallSignatures().length === 0 &&
+  checker.getPropertiesOfType(type).length > 0 &&
+  type.symbol?.name !== "Date";
+
+/** Dotted paths of every field the compiler says the type has; arrays contribute `[]`. */
+function typePaths(typeFile, typeName) {
+  const declaration = findNode(
+    typeFile,
+    (n) => (ts.isTypeAliasDeclaration(n) || ts.isInterfaceDeclaration(n)) && n.name.text === typeName,
+  );
+  assert.ok(declaration, `${typeName} is not declared in ${typeFile}`);
+  const paths = new Set();
+  const walk = (type, prefix, depth) => {
+    if (depth > 8) return;
+    for (const property of checker.getPropertiesOfType(type)) {
+      let inner = checker.getNonNullableType(checker.getTypeOfSymbol(property));
+      const here = prefix ? `${prefix}.${property.name}` : property.name;
+      paths.add(here);
+      let isArray = false;
+      if (checker.isArrayType(inner)) {
+        inner = checker.getNonNullableType(checker.getTypeArguments(inner)[0]);
+        isArray = true;
+      }
+      const next = here + (isArray ? "[]" : "");
+      if (inner.isUnion()) {
+        const members = inner.types.filter((m) => !(m.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)));
+        if (members.length > 0 && members.every(isPlainObject)) {
+          for (const member of members) walk(member, next, depth + 1);
+        }
+      } else if (isPlainObject(inner)) {
+        walk(inner, next, depth + 1);
+      }
+    }
+  };
+  walk(checker.getTypeAtLocation(declaration.name), "", 0);
+  return paths;
+}
+
+/** Dotted paths the store's persisted shape declares, read from its source. */
+function declaredPaths(store, shapeName) {
+  const variable = findNode(store, (n) => ts.isVariableDeclaration(n) && n.name.getText() === shapeName);
+  assert.ok(variable, `${shapeName} is not declared in ${store}`);
+  const source = variable.getSourceFile();
+  const paths = new Set();
+  const read = (node, prefix, isTop) => {
+    assert.ok(ts.isCallExpression(node), `${shapeName} contains a shape that is not a persisted* call: ${node.getText(source)}`);
+    const fn = node.expression.getText(source);
+    const [argument] = node.arguments;
+    if (fn === "persistedArray") return read(argument, isTop ? "" : `${prefix}[]`, false);
+    if (fn === "persistedObject") {
+      assert.ok(ts.isObjectLiteralExpression(argument), `${shapeName}: persistedObject needs an object literal`);
+      for (const property of argument.properties) {
+        const key = property.name.getText(source);
+        const here = prefix ? `${prefix}.${key}` : key;
+        paths.add(here);
+        if (ts.isPropertyAssignment(property) && ts.isCallExpression(property.initializer)) {
+          read(property.initializer, here, false);
+        }
+      }
+    }
+  };
+  read(variable.initializer, "", true);
+  return paths;
+}
+
+for (const spec of STORES) {
+  test(`${spec.shape} declares everything ${spec.typeName} holds, and nothing it does not`, () => {
+    const typed = typePaths(spec.typeFile, spec.typeName);
+    const declared = declaredPaths(spec.store, spec.shape);
+    const excluded = Object.keys(spec.excluded);
+
+    const undeclared = [...typed].filter((p) => !declared.has(p) && !excluded.includes(p)).sort();
+    assert.deepEqual(
+      undeclared,
+      [],
+      `${spec.typeName} has fields ${spec.shape} does not declare, so they are silently not persisted: ` +
+        `${undeclared.join(", ")}. Declare each one, or add it to the exclusion list with the reason it must never be stored.`,
+    );
+
+    const dead = [...declared].filter((p) => !typed.has(p)).sort();
+    assert.deepEqual(
+      dead,
+      [],
+      `${spec.shape} declares fields ${spec.typeName} does not have: ${dead.join(", ")}. ` +
+        `A declaration nothing types lets an unplanned field into storage; remove it or add it to the type.`,
+    );
+
+    const stale = excluded.filter((p) => !typed.has(p)).sort();
+    assert.deepEqual(
+      stale,
+      [],
+      `Exclusions for ${spec.typeName} name fields the type no longer has: ${stale.join(", ")}. Remove them.`,
+    );
+  });
+}
