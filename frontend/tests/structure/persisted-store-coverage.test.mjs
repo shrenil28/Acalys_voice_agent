@@ -30,26 +30,18 @@ const STORES = [
     shape: "PERSISTABLE_ASSISTANTS",
     typeFile: "src/types/acalys-assistant.ts",
     typeName: "AcalysAssistant",
-    excluded: {
-      "advanced.serverUrlSecret":
-        "credential material; it belongs in the encrypted server-side store, never the browser",
-      "tools[].parameters":
-        "an arbitrary JSON Schema owned by the server-side Tool; persisting it needs an opaque shape, which reopens the fail-closed boundary, and no reader or writer uses the cached copy",
-    },
   },
   {
     store: "src/features/settings/use-settings.ts",
     shape: "PERSISTABLE_SETTINGS",
     typeFile: "src/features/settings/use-settings.ts",
     typeName: "SettingsState",
-    excluded: {},
   },
   {
     store: "src/features/monitoring/use-notifiers.ts",
     shape: "PERSISTABLE_NOTIFIERS",
     typeFile: "src/features/monitoring/use-notifiers.ts",
     typeName: "Notifier",
-    excluded: {},
   },
 ];
 
@@ -113,11 +105,17 @@ function typePaths(typeFile, typeName) {
 }
 
 /** Dotted paths the store's persisted shape declares, read from its source. */
+/**
+ * What the store's persisted shape declares, read from its source: the paths it persists, and the
+ * paths it deliberately EXCLUDES via `excluded("reason")`. Exclusions live in the shape itself so
+ * the decision and its reason sit next to the code, not in a second list that can drift from it.
+ */
 function declaredPaths(store, shapeName) {
   const variable = findNode(store, (n) => ts.isVariableDeclaration(n) && n.name.getText() === shapeName);
   assert.ok(variable, `${shapeName} is not declared in ${store}`);
   const source = variable.getSourceFile();
-  const paths = new Set();
+  const declared = new Set();
+  const excludedPaths = new Map();
   const read = (node, prefix, isTop) => {
     assert.ok(ts.isCallExpression(node), `${shapeName} contains a shape that is not a persisted* call: ${node.getText(source)}`);
     const fn = node.expression.getText(source);
@@ -128,29 +126,37 @@ function declaredPaths(store, shapeName) {
       for (const property of argument.properties) {
         const key = property.name.getText(source);
         const here = prefix ? `${prefix}.${key}` : key;
-        paths.add(here);
-        if (ts.isPropertyAssignment(property) && ts.isCallExpression(property.initializer)) {
-          read(property.initializer, here, false);
+        const init = ts.isPropertyAssignment(property) ? property.initializer : undefined;
+        if (init && ts.isCallExpression(init) && init.expression.getText(source) === "excluded") {
+          const [reason] = init.arguments;
+          assert.ok(
+            reason && ts.isStringLiteralLike(reason) && reason.text.trim().length > 0,
+            `${shapeName}: excluded(...) at ${here} must state why the field is never stored`,
+          );
+          excludedPaths.set(here, reason.text);
+          continue;
         }
+        declared.add(here);
+        if (init && ts.isCallExpression(init)) read(init, here, false);
       }
     }
   };
   read(variable.initializer, "", true);
-  return paths;
+  return { declared, excludedPaths };
 }
 
 for (const spec of STORES) {
   test(`${spec.shape} declares everything ${spec.typeName} holds, and nothing it does not`, () => {
     const typed = typePaths(spec.typeFile, spec.typeName);
-    const declared = declaredPaths(spec.store, spec.shape);
-    const excluded = Object.keys(spec.excluded);
+    const { declared, excludedPaths } = declaredPaths(spec.store, spec.shape);
+    const excluded = [...excludedPaths.keys()];
 
     const undeclared = [...typed].filter((p) => !declared.has(p) && !excluded.includes(p)).sort();
     assert.deepEqual(
       undeclared,
       [],
       `${spec.typeName} has fields ${spec.shape} does not declare, so they are silently not persisted: ` +
-        `${undeclared.join(", ")}. Declare each one, or add it to the exclusion list with the reason it must never be stored.`,
+        `${undeclared.join(", ")}. Declare each one, or mark it excluded("reason") in the shape if it must never be stored.`,
     );
 
     const dead = [...declared].filter((p) => !typed.has(p)).sort();
@@ -165,7 +171,7 @@ for (const spec of STORES) {
     assert.deepEqual(
       stale,
       [],
-      `Exclusions for ${spec.typeName} name fields the type no longer has: ${stale.join(", ")}. Remove them.`,
+      `Exclusions for ${spec.typeName} name fields the type no longer has: ${stale.join(", ")}. Remove the excluded(...) marker.`,
     );
   });
 }

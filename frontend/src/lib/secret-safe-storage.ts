@@ -374,7 +374,8 @@ export function purgeSecretResidueFromBrowserStorage(): void {
 export type PersistShape =
   | { kind: "value" }
   | { kind: "object"; fields: Record<string, PersistShape> }
-  | { kind: "array"; of: PersistShape };
+  | { kind: "array"; of: PersistShape }
+  | { kind: "excluded"; reason: string };
 
 /** A leaf the store may persist as-is: string, number, boolean, null. */
 export const persisted: PersistShape = { kind: "value" };
@@ -383,6 +384,18 @@ export const persistedObject = (fields: Record<string, PersistShape>): PersistSh
   fields,
 });
 export const persistedArray = (of: PersistShape): PersistShape => ({ kind: "array", of });
+
+/**
+ * A field the store HOLDS but must never persist, named with the reason.
+ *
+ * Distinct from simply leaving a field out. An undeclared field is reported, because it is
+ * usually drift -- a field someone added to the type and forgot to declare. A field that is kept
+ * out ON PURPOSE (credential material, a large server-owned blob) would otherwise be reported
+ * on every write, and a warning that fires on every write is one nobody reads -- which is how
+ * the real drift warnings stop being seen. Excluding it here records the decision in the shape
+ * itself, drops it silently, and lets the structure guard check the exclusion is still real.
+ */
+export const excluded = (reason: string): PersistShape => ({ kind: "excluded", reason });
 
 export type PickResult = {
   value: unknown;
@@ -398,6 +411,9 @@ export type PickResult = {
  * shape nobody planned for, and persisting it is how unforeseen structures get in.
  */
 export function pickPersistable(input: unknown, shape: PersistShape, path = ""): PickResult {
+  // Deliberately kept out: dropped, and NOT reported -- it is a decision, not drift.
+  if (shape.kind === "excluded") return { value: undefined, undeclared: [] };
+
   if (shape.kind === "value") {
     const isPrimitive =
       input === null || ["string", "number", "boolean"].includes(typeof input);

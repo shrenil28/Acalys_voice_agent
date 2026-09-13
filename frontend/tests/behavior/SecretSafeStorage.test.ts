@@ -4,6 +4,7 @@ import {
   persisted,
   persistedArray,
   persistedObject,
+  excluded,
   pickPersistable,
   sanitizeForStorage,
   isSensitiveHeaderName,
@@ -400,6 +401,37 @@ describe("deciding what to do with a stored entry", () => {
 });
 
 describe("the allowlist, which is what ends the fail-open class", () => {
+  it("drops a deliberately excluded field WITHOUT reporting it as undeclared", () => {
+    // An intentional exclusion that warned on every write trained people to ignore the warning,
+    // and the real drift it exists to surface went unseen.
+    const shape = persistedObject({ id: persisted, secret: excluded("credential material") });
+    const { value, undeclared } = pickPersistable({ id: "a1", secret: "hunter2" }, shape);
+    expect(value).toEqual({ id: "a1" });
+    expect(undeclared).toEqual([]);
+  });
+
+  it("still reports a genuinely undeclared field next to an excluded one", () => {
+    const shape = persistedObject({ id: persisted, secret: excluded("credential material") });
+    const { value, undeclared } = pickPersistable({ id: "a1", secret: "x", drifted: true }, shape);
+    expect(value).toEqual({ id: "a1" });
+    expect(undeclared).toEqual(["drifted"]);
+  });
+
+  it("excludes an object-valued field inside arrays, silently", () => {
+    const shape = persistedArray(persistedObject({ id: persisted, parameters: excluded("server-owned JSON Schema") }));
+    const { value, undeclared } = pickPersistable([{ id: "t1", parameters: { type: "object" } }], shape);
+    expect(value).toEqual([{ id: "t1" }]);
+    expect(undeclared).toEqual([]);
+  });
+
+  it("keeps an excluded field out of storage even if it carries credential-looking content", () => {
+    const shape = persistedObject({ advanced: persistedObject({ serverUrlSecret: excluded("credential material") }) });
+    const { value, removed, undeclared } = sanitizeForStorage({ advanced: { serverUrlSecret: "sk_live_123" } }, shape);
+    expect(JSON.stringify(value)).not.toContain("sk_live_123");
+    expect(undeclared).toEqual([]);
+    expect(removed).toEqual([]);
+  });
+
   const shape = persistedObject({
     org: persistedObject({
       name: persisted,
