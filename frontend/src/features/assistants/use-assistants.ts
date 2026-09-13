@@ -64,6 +64,8 @@ const PERSISTABLE_ASSISTANTS = persistedArray(
     voice: persistedObject({
       provider: persisted,
       voiceId: persisted,
+      name: persisted,
+      model: persisted,
       speed: persisted,
       stability: persisted,
       similarityBoost: persisted,
@@ -92,6 +94,12 @@ const PERSISTABLE_ASSISTANTS = persistedArray(
       silenceTimeoutSeconds: persisted,
       maxDurationSeconds: persisted,
       serverUrl: persisted,
+      // Added to the Assistant type on main after this allowlist was first written (voicemail,
+      // transcript and logging primitives). Undeclared, they were silently dropped from the cache.
+      voicemailMessage: persisted,
+      loggingEnabled: persisted,
+      transcriptPlan: persistedObject({ enabled: persisted, assistantName: persisted, userName: persisted }),
+      // serverUrlSecret is deliberately NOT declared: credential material stays out of browser storage.
     }),
     files: persistedArray(persistedObject({ id: persisted, name: persisted, size: persisted })),
   }),
