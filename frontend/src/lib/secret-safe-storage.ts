@@ -117,6 +117,16 @@ const HEADER_RECORD_FIELDS = new Set(["id", "key", "name", "header", "value", "e
 /** Suffixes that make a header name credential-bearing whatever its prefix. */
 const SENSITIVE_HEADER_SUFFIXES = ["token", "secret", "apikey", "password", "credential", "auth"] as const;
 
+/**
+ * Keys that are never legitimate stored configuration and are dangerous to copy.
+ *
+ * This boundary parses JSON that came from browser storage, which anything running on the
+ * origin can write. Assigning a parsed `__proto__` key onto a fresh object does not create an
+ * own property -- it REPLACES that object's prototype with attacker-supplied data. Dropping
+ * these outright is the only reading that is safe, and none of them can be real settings.
+ */
+const POLLUTING_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 function normalizeKey(key: string): string {
   return key.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
@@ -140,8 +150,17 @@ export function isSecretBearingKey(key: string): boolean {
 export type SanitizeResult = {
   /** The value with secret-bearing properties removed, at any depth. */
   value: unknown;
-  /** Dotted paths of everything removed, for tests and diagnostics. Never the values. */
+  /** Dotted paths of secret material removed. Never the values themselves. */
   removed: string[];
+  /**
+   * Dotted paths of unsafe keys dropped that are NOT secrets -- prototype-polluting names.
+   *
+   * Kept separate from `removed` so diagnostics stay honest about what was a secret, but
+   * still counted when deciding whether stored data has to be rewritten. Reporting nothing
+   * for them made `sanitizeStoredEntry` answer "keep", so the read path went on parsing the
+   * ORIGINAL string and the polluting key survived everything this guard exists to stop.
+   */
+  droppedUnsafeKeys: string[];
 };
 
 /**
@@ -154,15 +173,19 @@ export type SanitizeResult = {
 export function stripSecretBearing(input: unknown, path = ""): SanitizeResult {
   if (Array.isArray(input)) {
     const removed: string[] = [];
+    const droppedUnsafeKeys: string[] = [];
     const value = input.map((entry, index) => {
       const result = stripSecretBearing(entry, `${path}[${index}]`);
       removed.push(...result.removed);
+      droppedUnsafeKeys.push(...result.droppedUnsafeKeys);
       return result.value;
     });
-    return { value, removed };
+    return { value, removed, droppedUnsafeKeys };
   }
 
-  if (input === null || typeof input !== "object") return { value: input, removed: [] };
+  if (input === null || typeof input !== "object") {
+    return { value: input, removed: [], droppedUnsafeKeys: [] };
+  }
 
   const record = input as Record<string, unknown>;
 
@@ -189,7 +212,14 @@ export function stripSecretBearing(input: unknown, path = ""): SanitizeResult {
   const unambiguousNames = ["key", "header"]
     .map((field) => record[field])
     .filter((candidate): candidate is string => typeof candidate === "string");
-  const shapedLikeHeader = Object.keys(record).every((field) => HEADER_RECORD_FIELDS.has(field));
+  // Polluting keys are excluded before judging the shape, because they are dropped anyway and
+  // their presence must not change how the rest of the record is classified. Counting them
+  // meant adding `__proto__` to a record made `shapedLikeHeader` false, the `name` spelling
+  // stopped counting, and `{ name: "Authorization", value: "Bearer ..." }` was preserved --
+  // one guard disabling the other, and a way to defeat the header rule on purpose.
+  const shapedLikeHeader = Object.keys(record)
+    .filter((field) => !POLLUTING_KEYS.has(field))
+    .every((field) => HEADER_RECORD_FIELDS.has(field));
   const named = typeof record["name"] === "string" ? (record["name"] as string) : undefined;
   const applicableNames =
     shapedLikeHeader && named !== undefined ? [...unambiguousNames, named] : unambiguousNames;
@@ -197,9 +227,16 @@ export function stripSecretBearing(input: unknown, path = ""): SanitizeResult {
     "value" in record && applicableNames.some((candidate) => isSensitiveHeaderName(candidate));
 
   const removed: string[] = [];
+  const droppedUnsafeKeys: string[] = [];
   const value: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(record)) {
     const here = path ? `${path}.${key}` : key;
+    if (POLLUTING_KEYS.has(key)) {
+      // Not a secret, so not reported as one -- but still recorded, because stored data
+      // containing it has to be rewritten rather than left as it is.
+      droppedUnsafeKeys.push(here);
+      continue;
+    }
     if (isSensitiveHeaderRecord && key === "value") {
       // Reported as removed only when there was something to remove. A blanked header is
       // still recognised as sensitive on the next pass, so reporting it unconditionally
@@ -215,9 +252,10 @@ export function stripSecretBearing(input: unknown, path = ""): SanitizeResult {
     }
     const result = stripSecretBearing(entry, here);
     removed.push(...result.removed);
+    droppedUnsafeKeys.push(...result.droppedUnsafeKeys);
     value[key] = result.value;
   }
-  return { value, removed };
+  return { value, removed, droppedUnsafeKeys };
 }
 
 /** What the read boundary should do with a stored entry. */
@@ -244,8 +282,9 @@ export function sanitizeStoredEntry(raw: string): StoredEntryAction {
     return { kind: "remove" };
   }
 
-  const { value, removed } = stripSecretBearing(parsed);
-  if (removed.length === 0) return { kind: "keep" };
+  const { value, removed, droppedUnsafeKeys } = stripSecretBearing(parsed);
+  // Either kind of change means the stored form is not what should be read back.
+  if (removed.length === 0 && droppedUnsafeKeys.length === 0) return { kind: "keep" };
 
   // Only once sanitizing has emptied the entry is removing it the right answer.
   const isEmptyObject =
@@ -268,6 +307,10 @@ export const SANITIZED_STORAGE_KEYS = [
   // Notifier delivery headers are user-supplied names and values, so an Authorization header
   // put a bearer token in plaintext here exactly as it did in settings.
   "acalys.notifiers.v1",
+  // An Assistant carries `advanced.serverUrlSecret`. Nothing populates it today -- the editor
+  // sends secrets through a write-only endpoint -- but the field is persisted, so the store is
+  // one UI wiring away from leaking it.
+  "acalys.assistants.v1",
 ] as const;
 
 /**
@@ -302,4 +345,124 @@ export function purgeSecretResidueFromBrowserStorage(): void {
       }
     }
   }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Allowlist: the design that ends the class                                  */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Everything above is a DENYLIST. It enumerates dangerous shapes, which means every shape it
+ * does not enumerate is a hole, and it fails OPEN on anything unforeseen. Eight rounds of
+ * review found eight structurally different shapes it did not recognise -- an early return
+ * that skipped siblings, a shape check that rejected polluted records, first-match field
+ * ordering, prototype copying, a store the audit missed, dropped keys not forcing a rewrite,
+ * and two guards disabling each other. That is not a run of bad luck; it is what a denylist
+ * does.
+ *
+ * This is the inversion. A store declares the fields it may persist, and everything else is
+ * dropped. An unforeseen field fails CLOSED, so there is no next variant to discover.
+ *
+ * The denylist is kept behind it as a second pass rather than deleted: an allowlisted field
+ * can still contain secret material -- a header record is allowed to persist, and its value
+ * is still scrubbed by name. Allowlist decides WHAT may persist; denylist scrubs WHAT IS LEFT.
+ *
+ * The trade is real and worth stating: a field added to a store without being added here is
+ * silently not persisted. That is the correct direction for storage that must not hold
+ * secrets, and it is loud in development rather than silent.
+ */
+export type PersistShape =
+  | { kind: "value" }
+  | { kind: "object"; fields: Record<string, PersistShape> }
+  | { kind: "array"; of: PersistShape };
+
+/** A leaf the store may persist as-is: string, number, boolean, null. */
+export const persisted: PersistShape = { kind: "value" };
+export const persistedObject = (fields: Record<string, PersistShape>): PersistShape => ({
+  kind: "object",
+  fields,
+});
+export const persistedArray = (of: PersistShape): PersistShape => ({ kind: "array", of });
+
+export type PickResult = {
+  value: unknown;
+  /** Dotted paths dropped because the shape does not declare them. */
+  undeclared: string[];
+};
+
+/**
+ * Keep only what the shape declares.
+ *
+ * Objects and arrays are walked; anything not named is dropped and reported. A declared
+ * `value` leaf keeps primitives only -- an object arriving where a scalar was declared is a
+ * shape nobody planned for, and persisting it is how unforeseen structures get in.
+ */
+export function pickPersistable(input: unknown, shape: PersistShape, path = ""): PickResult {
+  if (shape.kind === "value") {
+    const isPrimitive =
+      input === null || ["string", "number", "boolean"].includes(typeof input);
+    return isPrimitive ? { value: input, undeclared: [] } : { value: undefined, undeclared: [path] };
+  }
+
+  if (shape.kind === "array") {
+    if (!Array.isArray(input)) return { value: undefined, undeclared: [path] };
+    const undeclared: string[] = [];
+    const value = input.map((entry, index) => {
+      const result = pickPersistable(entry, shape.of, `${path}[${index}]`);
+      undeclared.push(...result.undeclared);
+      return result.value;
+    });
+    return { value, undeclared };
+  }
+
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    return { value: undefined, undeclared: [path] };
+  }
+
+  const record = input as Record<string, unknown>;
+  const undeclared: string[] = [];
+  const value: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    const here = path ? `${path}.${key}` : key;
+    const fieldShape = Object.prototype.hasOwnProperty.call(shape.fields, key)
+      ? shape.fields[key]
+      : undefined;
+    if (fieldShape === undefined) {
+      // Includes prototype-polluting keys, by construction: they are never declared, so they
+      // are never copied. The denylist no longer has to be the thing that catches them.
+      undeclared.push(here);
+      continue;
+    }
+    if (entry === undefined) {
+      // A DECLARED optional field that simply has no value. Dropping it is right -- there is
+      // nothing to store -- but reporting it as undeclared would be false, and a warning that
+      // fires for every absent optional field is one nobody reads, which is how a real
+      // undeclared-field warning gets ignored.
+      continue;
+    }
+    const result = pickPersistable(entry, fieldShape, here);
+    undeclared.push(...result.undeclared);
+    if (result.value !== undefined) value[key] = result.value;
+  }
+  return { value, undeclared };
+}
+
+/**
+ * The full boundary: allowlist first, then scrub what survives.
+ *
+ * Both layers matter. The allowlist stops shapes nobody anticipated from being stored at all;
+ * the denylist scrubs credential material out of shapes that ARE anticipated, such as a
+ * header record whose value the user filled with a bearer token.
+ */
+export function sanitizeForStorage(
+  input: unknown,
+  shape: PersistShape,
+): { value: unknown; removed: string[]; undeclared: string[] } {
+  const picked = pickPersistable(input, shape);
+  const scrubbed = stripSecretBearing(picked.value);
+  return {
+    value: scrubbed.value,
+    removed: scrubbed.removed,
+    undeclared: picked.undeclared,
+  };
 }

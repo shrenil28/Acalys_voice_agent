@@ -21,6 +21,93 @@ import {
   createScratchAssistant,
   type AssistantTemplateId,
 } from "./assistant-templates";
+import {
+  persisted,
+  persistedArray,
+  persistedObject,
+  sanitizeForStorage,
+  sanitizeStoredEntry,
+} from "@/lib/secret-safe-storage";
+
+/**
+ * Exactly what this store may put in browser storage.
+ *
+ * Derived from `AcalysAssistant` field by field rather than inferred at runtime, so a field
+ * added to the type without being added here is NOT persisted. Lower risk than it sounds for
+ * this store in particular: since Assistant edits go to the API, this is a cache of server
+ * truth rather than the record itself, and a dropped field returns on the next load.
+ *
+ * `advanced.serverUrlSecret` is deliberately ABSENT. It is credential material, it belongs in
+ * the encrypted server-side store, and under an allowlist it stops being persisted because
+ * nobody declared it -- no rule required.
+ */
+const PERSISTABLE_ASSISTANTS = persistedArray(
+  persistedObject({
+    id: persisted,
+    name: persisted,
+    version: persisted,
+    orgId: persisted,
+    folderId: persisted,
+    createdAt: persisted,
+    updatedAt: persisted,
+    platformWebhookUrl: persisted,
+    transcriber: persistedObject({ provider: persisted, model: persisted, language: persisted }),
+    model: persistedObject({
+      provider: persisted,
+      model: persisted,
+      temperature: persisted,
+      maxTokens: persisted,
+      systemPrompt: persisted,
+      firstMessage: persisted,
+      firstMessageMode: persisted,
+    }),
+    voice: persistedObject({
+      provider: persisted,
+      voiceId: persisted,
+      name: persisted,
+      model: persisted,
+      speed: persisted,
+      stability: persisted,
+      similarityBoost: persisted,
+    }),
+    // `parameters` is deliberately NOT declared. It is an arbitrary JSON Schema owned by the Tool
+    // resource on the server; the editor reads tools through the bindings API, this cache is only
+    // read for tool counts, and no write path sends cached tools back. Declaring it would need an
+    // opaque shape, which is exactly the unforeseen-structure hole this allowlist exists to close.
+    tools: persistedArray(
+      persistedObject({
+        id: persisted,
+        type: persisted,
+        name: persisted,
+        description: persisted,
+        enabled: persisted,
+        functionName: persisted,
+        destNumber: persisted,
+      }),
+    ),
+    analysis: persistedObject({
+      structuredDataSchema: persisted,
+      summaryPrompt: persisted,
+      successEvaluationPrompt: persisted,
+      successEvaluationRubric: persisted,
+    }),
+    advanced: persistedObject({
+      privacyMode: persisted,
+      recordingEnabled: persisted,
+      backgroundSound: persisted,
+      silenceTimeoutSeconds: persisted,
+      maxDurationSeconds: persisted,
+      serverUrl: persisted,
+      // Added to the Assistant type on main after this allowlist was first written (voicemail,
+      // transcript and logging primitives). Undeclared, they were silently dropped from the cache.
+      voicemailMessage: persisted,
+      loggingEnabled: persisted,
+      transcriptPlan: persistedObject({ enabled: persisted, assistantName: persisted, userName: persisted }),
+      // serverUrlSecret is deliberately NOT declared: credential material stays out of browser storage.
+    }),
+    files: persistedArray(persistedObject({ id: persisted, name: persisted, size: persisted })),
+  }),
+);
 
 /**
  * Legacy fixture data used by still-fixture-backed surfaces such as eval previews.
@@ -303,14 +390,53 @@ function readStoredAssistants(): AcalysAssistant[] {
   }
 
   if (cachedStorageValue === raw) return cachedAssistants;
-  cachedStorageValue = raw;
-  cachedAssistants = parseStoredAssistants(raw);
+
+  // Sanitized before parsing, through the same boundary the settings and notifier stores use.
+  // An Assistant carries `advanced.serverUrlSecret`, which is credential material by name, and
+  // the shape is one UI wiring away from holding a real value -- at which point this store
+  // would have leaked it to browser storage with nobody noticing.
+  let clean = raw;
+  if (raw !== null) {
+    const action = sanitizeStoredEntry(raw);
+    if (action.kind === "remove") {
+      clean = null;
+      try {
+        window.localStorage.removeItem(STORAGE_KEY);
+      } catch {
+        // A cleanup that cannot be written is still applied in memory below.
+      }
+    } else if (action.kind === "rewrite") {
+      clean = action.raw;
+      try {
+        window.localStorage.setItem(STORAGE_KEY, action.raw);
+      } catch {
+        // Full or read-only storage. The sanitized value is still what this session uses;
+        // letting this throw would discard every Assistant over a failed cleanup write.
+      }
+    }
+  }
+
+  cachedStorageValue = clean;
+  cachedAssistants = parseStoredAssistants(clean);
   return cachedAssistants;
 }
 
 function publishAssistants(next: AcalysAssistant[]) {
   cachedAssistants = next;
-  const raw = JSON.stringify(next);
+  // The in-memory list keeps what the editor is working with; only what reaches storage is
+  // stripped. Secret material belongs in the encrypted server-side store, never here.
+  const { value, removed, undeclared } = sanitizeForStorage(next, PERSISTABLE_ASSISTANTS);
+  if (undeclared.length > 0 && process.env.NODE_ENV !== "production") {
+    console.error(
+      `Assistant fields not persisted because they are not declared persistable: ${undeclared.join(", ")}`,
+    );
+  }
+  if (removed.length > 0 && process.env.NODE_ENV !== "production") {
+    console.error(
+      `Refusing to persist secret-bearing Assistant fields to browser storage: ${removed.join(", ")}`,
+    );
+  }
+  const raw = JSON.stringify(value);
   cachedStorageValue = raw;
   try {
     window.localStorage.setItem(STORAGE_KEY, raw);

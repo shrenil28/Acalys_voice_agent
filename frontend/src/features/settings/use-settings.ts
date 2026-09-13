@@ -49,7 +49,50 @@ export type Invitation = { id: string; email: string; role: string };
  * the shape cannot be reintroduced by accident.
  */
 
-import { sanitizeStoredEntry, stripSecretBearing } from "@/lib/secret-safe-storage";
+import {
+  persisted,
+  persistedArray,
+  persistedObject,
+  sanitizeForStorage,
+  sanitizeStoredEntry,
+} from "@/lib/secret-safe-storage";
+
+/**
+ * Exactly what this store may put in browser storage.
+ *
+ * Declared rather than inferred, so a field added to `SettingsState` without being added here
+ * is NOT persisted. That direction is deliberate: for storage that must never hold secrets,
+ * an unforeseen field failing closed is the safe answer, and the alternative -- persisting
+ * whatever happens to be on the object -- is exactly how credential material got here.
+ */
+const PERSISTABLE_SETTINGS = persistedObject({
+  org: persistedObject({
+    name: persisted,
+    email: persisted,
+    orgId: persisted,
+    walletId: persisted,
+    channel: persisted,
+    concurrencyLimit: persisted,
+    rateLimit: persisted,
+    autoTranscriberFallback: persisted,
+    serverUrl: persisted,
+    timeout: persisted,
+    // A reference to a credential held server-side, never a credential.
+    credentialId: persisted,
+    // Header VALUES are still scrubbed by name afterwards; being allowed to persist a header
+    // is not the same as being allowed to persist what it carries.
+    headers: persistedArray(persistedObject({ id: persisted, key: persisted, value: persisted })),
+    staticIps: persisted,
+  }),
+  profile: persistedObject({ firstName: persisted, lastName: persisted, email: persisted }),
+  members: persistedArray(
+    persistedObject({ id: persisted, email: persisted, name: persisted, role: persisted }),
+  ),
+  invitations: persistedArray(
+    persistedObject({ id: persisted, email: persisted, role: persisted }),
+  ),
+  hideChannelPrompt: persisted,
+});
 
 export type SettingsState = {
   org: OrgSettings;
@@ -155,7 +198,15 @@ function write(next: SettingsState) {
   // Sanitized on the way out as well as on the way in. The guard is a policy about the
   // storage boundary, not a check for one field name, so a future shape that nests secret
   // material cannot reintroduce the defect by not looking like the old one.
-  const { value, removed } = stripSecretBearing(next);
+  const { value, removed, undeclared } = sanitizeForStorage(next, PERSISTABLE_SETTINGS);
+  if (undeclared.length > 0 && process.env.NODE_ENV !== "production") {
+    // Loud rather than silent: a field that is not persisted because nobody declared it is a
+    // bug in the declaration, and finding it in development is far better than finding it as
+    // a setting that mysteriously does not survive a reload.
+    console.error(
+      `Settings fields not persisted because they are not declared persistable: ${undeclared.join(", ")}`,
+    );
+  }
   if (removed.length > 0 && process.env.NODE_ENV !== "production") {
     // Loud in development, because reaching here means a caller tried to persist secret
     // material and the only reason it did not is this guard.

@@ -137,16 +137,17 @@ test("there is exactly one browser-storage sanitization boundary", () => {
     .map((file) => path.relative(SOURCE_ROOT, file));
   assert.deepEqual(legacy, [], `superseded purge implementation present: ${legacy.join(", ")}`);
 
-  // Storage removal belongs to the sanitizer and the settings store's own sanitized read
-  // path. Any OTHER feature file removing storage entries is a second cleanup path, which is
-  // how the duplicate arose.
+  // Removing a storage entry is legitimate only as part of routing through the shared
+  // sanitizer -- a store drops an entry the policy emptied. Removing without it is a second
+  // cleanup implementation, which is exactly how the composition bug arose.
+  //
+  // Stated as a rule rather than a list of allowed filenames: an allowlist has to be edited
+  // every time a store is onboarded, and editing it to make a failure go away is how the
+  // rule would quietly stop meaning anything.
   const strayCleanups = files
     .filter((file) => !file.endsWith("secret-safe-storage.ts"))
-    .filter((file) => !file.endsWith("use-settings.ts"))
-    // The notifier store sanitizes on read through the same shared boundary, so it removes
-    // an entry it has emptied. It is not a second implementation.
-    .filter((file) => !file.endsWith("use-notifiers.ts"))
     .filter((file) => /(localStorage|sessionStorage)\s*\.\s*removeItem/.test(code(file)))
+    .filter((file) => !/stripSecretBearing|sanitizeStoredEntry/.test(code(file)))
     .map((file) => path.relative(SOURCE_ROOT, file));
   assert.deepEqual(strayCleanups, [], `storage cleanup outside the boundary: ${strayCleanups.join(", ")}`);
 });
@@ -173,4 +174,33 @@ test("every store holding user-supplied headers goes through the boundary", () =
   // And each such key is purged at bootstrap for residue already in a browser.
   assert.match(boundary, /acalys\.settings\.v1/);
   assert.match(boundary, /acalys\.notifiers\.v1/);
+});
+
+test("every store persisting a secret-named field crosses the boundary", () => {
+  // The header rule was found by review; the Assistant store's `serverUrlSecret` was missed by
+  // an audit that grepped for a fixed list of field names. This applies the POLICY instead:
+  // any storage-writing module that names a field the sanitizer would strip must route
+  // through the sanitizer, and its key must participate in bootstrap sanitation.
+  const boundary = code(path.join(SOURCE_ROOT, "lib/secret-safe-storage.ts"));
+  const SECRET_NAMED_FIELD =
+    /\b\w*(?:[Ss]ecret|[Pp]assword|[Pp]assphrase|[Aa]piKey|[Pp]rivateKey|[Aa]ccessToken|[Rr]efreshToken|[Aa]uthToken|[Bb]earerToken)\b\s*[?:]/;
+
+  const offenders = sourceFiles(SOURCE_ROOT)
+    .filter((file) => /(localStorage|sessionStorage)\s*\.\s*setItem/.test(code(file)))
+    .filter((file) => !file.endsWith("secret-safe-storage.ts"))
+    .filter((file) => SECRET_NAMED_FIELD.test(code(file)))
+    .filter((file) => !/stripSecretBearing|sanitizeStoredEntry/.test(code(file)))
+    .map((file) => path.relative(SOURCE_ROOT, file));
+
+  assert.deepEqual(
+    offenders,
+    [],
+    `stores persisting secret-named fields without the sanitizer: ${offenders.join(", ")}`,
+  );
+
+  // Each sanitized store's key must also be purged at bootstrap, or residue already in a
+  // browser is never cleaned even though new writes are guarded.
+  for (const key of ["acalys.settings.v1", "acalys.notifiers.v1", "acalys.assistants.v1"]) {
+    assert.ok(boundary.includes(key), `${key} is not purged at bootstrap`);
+  }
 });
