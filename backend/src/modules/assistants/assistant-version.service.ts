@@ -53,6 +53,7 @@ import {
   upcastLegacyRuntimeServer,
 } from "./runtime-server.schemas.js";
 import { assistantVersionSnapshotHash, verifyAssistantVersionSnapshot } from "./assistant-version-integrity.js";
+import { assertModelPublishable } from "../model-catalog/catalogue-conformance.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import type { AssistantScopedEventType } from "../../common/events/event-catalog.js";
 
@@ -669,6 +670,10 @@ export class AssistantVersionService {
         }
       }
 
+      // Judged only now, when a NEW version is about to be minted. The no-op above returns first,
+      // so re-publishing bytes that are already the current version is never refused.
+      assertModelPublishable(snapshot);
+
       const [counter] = await tx.select({ maxVersion: sql<number>`coalesce(max(${assistantVersions.versionNumber}), 0)::int` })
         .from(assistantVersions)
         .where(and(eq(assistantVersions.orgId, orgId), eq(assistantVersions.assistantId, assistantId)));
@@ -868,6 +873,10 @@ export class AssistantVersionService {
 
       const now = new Date();
       if (!version.publishedAt) {
+        // First publication of a captured checkpoint is a NEW publish, so it is judged. Moving the
+        // pointer back to a version that was already published is not: that version already ran,
+        // and decision 1 keeps it runnable.
+        assertModelPublishable(selectedSnapshot);
         await tx.update(assistantVersions).set({
           publishedAt: now,
           publishedByUserId: userId,
@@ -1044,6 +1053,9 @@ export class AssistantVersionService {
       }
 
       // Historical restore: copy historical bytes into a brand-new immutable/current version.
+      // Minting a new current version is a publish, so it is judged; the two branches above only
+      // repoint to or repair the version that is already current, and are not.
+      assertModelPublishable(restoredSnapshot);
       const [counter] = await tx.select({ maxVersion: sql<number>`coalesce(max(${assistantVersions.versionNumber}), 0)::int` })
         .from(assistantVersions)
         .where(and(eq(assistantVersions.orgId, orgId), eq(assistantVersions.assistantId, assistantId)));
