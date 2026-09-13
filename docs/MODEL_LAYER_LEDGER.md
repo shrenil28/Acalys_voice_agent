@@ -645,3 +645,89 @@ eligible, so no extraction definition needs refusing.
 | Canonical CI | unverified: blocked on the GitHub Actions billing refusal that also blocks #46 |
 
 **Known limitations:** none within M2B's scope. Acceptance is additionally gated on #46 merging green.
+
+---
+
+## M2C: transcriber picker saves real ids, and publish refuses an unlisted transcriber model or language
+
+Branch `phase/model-layer-m2c-transcriber-catalogue-gate`, stacked on M2B (#47).
+
+**Verification policy.** From 13 September 2026 GitHub Actions cannot run (free limit reached). By user direction, every
+job in `.github/workflows/ci.yml` is reproduced locally on the exact head, and a PR merges once it is verified that
+way. See the local verification policy.
+
+### The defect
+
+The transcriber panel had the M2A model-picker defect, and a worse form of it.
+
+- **It saved a display name, and never the provider.** It stored only `model.name`: picking "Flux General English"
+  stored that label under whatever provider was already set.
+- **The adapter's normalization only sometimes rescued it.** The Deepgram adapter turns a label into
+  `trim().toLowerCase().replace(/\s+/g, "-")`, which happens to rescue "Nova 3" (→ `nova-3`). It does not rescue
+  "Flux General English" (→ `flux-general-english`), because Deepgram's real id is `flux-general-en`. A dashboard
+  pick of Flux therefore failed at call time.
+- **It offered providers an Assistant cannot select.** Soniox, ElevenLabs, Google, OpenAI, xAI and Talkscriber
+  appeared in the list, and picking one saved its model name under the existing provider.
+- **It always opened on its first hard-coded entry**, not the saved transcriber.
+- **The defaults and templates held labels too.** The default transcriber model was the label `"Nova 3"`, and so
+  was the dashboard template's. One template's Anthropic model, `claude-3-5-sonnet`, is not an Anthropic id either,
+  so publishing an Assistant created from it would have been refused by M2A's gate.
+
+### What M2C adds
+
+**Backend**
+
+- `transcriberCatalogueIssues` and `assertTranscriberPublishable` (in `catalogue-conformance.ts`).
+  - Refusal: 422 `TRANSCRIBER_NOT_IN_CATALOG`, with `details: { issues: [{ field: "transcriber.model" | "transcriber.language", provider, value }], catalogue }`.
+  - Each field is judged on its own. A list that accepts unlisted values (Deepgram's models and languages) is never
+    judged; neither is a provider with no authoritative list (`whisper`), nor a setting the provider does not take.
+- Applied at M2A's three mint points, beside the model gate: `publishCurrentDraft`, first publication of a
+  checkpoint, and historical restore.
+- Today it refuses only on the closed lists: `assembly-ai`, `gladia`, `speechmatics`. The executable transcriber,
+  Deepgram, is open.
+- `DEFAULT_TRANSCRIBER.model` is now `nova-3`, a listed Deepgram id.
+- A unit test asserts both the default model and the default language are LISTED, not merely accepted. A default that
+  only passes because a list is open would stop passing the day that list closes.
+
+**Dashboard**
+
+- **`CatalogModelPicker.tsx`:** the model picker extracted from M2A and shared by the model and transcriber panels,
+  parameterized by catalogue kind and by the providers an Assistant may select for it. The two panels were the same
+  picker with a different list, and both carried the same defect.
+- **`ModelSettingsPanel`** uses the shared picker, with no behaviour change; M2A's picker tests pass unchanged.
+- **`TranscriberSettingsPanel`** uses the shared picker for the transcriber kind:
+  - it shows the saved transcriber;
+  - it lists only selectable providers' real ids;
+  - it saves `{ provider, model }`, which `AssistantsView` now writes;
+  - its old hard-coded picker and sort options are removed;
+  - **switching provider carries a language the new provider lists.** Deepgram lists `en-US`, while AssemblyAI,
+    Gladia and Speechmatics list only `en`. Without this, picking one of them kept `en-US`, the new gate refused
+    the publish, and nothing in the dashboard could fix it (the language picker saves nothing until M12). A
+    regional language moves to its base subtag only when the provider lists it; anything else is left for the
+    publish refusal to name, never guessed.
+- **Templates** now store `nova-3` and `claude-3-5-sonnet-20241022`.
+
+### Not in M2C, and where it goes
+
+| Item | Round |
+| --- | --- |
+| The panel's **language picker** saves nothing today (local state only) and lists display names ("English"), so no language can be set from the dashboard. It becomes a catalogue-backed, saved picker with the languages list. | M12 |
+| The panel's **fallback transcriber list** is local-only and still uses the static list. Transcriber fallback is not a real configuration yet. | M5 |
+| **Existing stored labels** (e.g. `"Nova 3"`) are not rewritten. Deepgram's list is open, so they still publish, and the runtime still normalizes them. | Not needed |
+| **Voice gates** | M2, after voice normalization |
+
+### M2C result (so far)
+
+| Check | Result |
+| --- | --- |
+| Backend typecheck and lint | executed-pass |
+| Backend unit and contract suites (128 files, 1566 tests), including `catalogue-conformance.spec.ts` transcriber cases | executed-pass |
+| Frontend typecheck and full lint | executed-pass |
+| Frontend behaviour suite (39 files, 443 tests), including `TranscriberSettingsPanel.test.tsx` (3) and the unchanged `ModelSettingsPanel.test.tsx` | executed-pass |
+| Frontend structure suite in the working tree | 31 of 32. The one failure is the local git-ignored `.env.local` check; to be re-run on a clean checkout |
+| Frontend production build | executed-pass |
+| `assistant-versions.e2e.spec.ts` M2C test: a display-name Gladia transcriber model and an unlisted language are refused, both named, with no version minted | pending. The database was in use by #46's local CI run |
+| Mutation checks and full backend integration suite | pending |
+| Every `ci.yml` job reproduced locally on the exact head | pending |
+
+**Known limitations:** none within M2C's scope; the table above schedules every deferred item.

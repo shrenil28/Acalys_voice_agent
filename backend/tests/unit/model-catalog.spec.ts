@@ -139,13 +139,14 @@ describe("model catalogue against today's defaults", () => {
     expect(openai.models?.values).toContain(DEFAULT_MODEL.model);
   });
 
-  it("accepts the default transcriber model, whose id is not yet the provider's canonical spelling", () => {
-    // `Nova 3` is a display label, not Deepgram's id `nova-3`. Deepgram's model list is open, so
-    // it is not refused; M2 normalizes stored labels to ids. Recorded so the gap is not forgotten.
+  it("lists the default transcriber model and language, not display labels", () => {
+    // The default used to be the label `Nova 3`. It is now Deepgram's own id, and it must stay a
+    // LISTED value rather than merely an accepted unlisted one: a default that only passes because
+    // the list is open would stop passing the day Deepgram's list closes.
     const deepgram = modelCatalogFor(DEFAULT_TRANSCRIBER.provider, "transcriber");
     expect(deepgram?.source).toBe("reference");
     if (deepgram?.source !== "reference") return;
-    expect(deepgram.models?.acceptsUnlisted).toBe(true);
-    expect(deepgram.models?.values).toContain("nova-3");
+    expect(deepgram.models?.values).toContain(DEFAULT_TRANSCRIBER.model);
+    expect(deepgram.languages?.values).toContain(DEFAULT_TRANSCRIBER.language);
   });
 });

@@ -1,10 +1,8 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useState } from "react";
 import {
   Brain,
-  ChevronDown,
-  Check,
   Thermometer,
   Boxes,
   FastForward,
@@ -12,41 +10,32 @@ import {
   KeyRound,
   Wrench,
 } from "lucide-react";
-import { cn } from "@/lib/utils";
-import { fetchModelCatalog, type ModelCatalogEntry } from "@/lib/api/catalog";
 import type { ModelProvider } from "@/types/acalys-assistant";
+import { CatalogModelPicker, type CatalogModelChoice } from "./CatalogModelPicker";
 import {
   Collapsible,
-  dropClasses,
   Dropdown,
   Field,
   InfoDot,
   NumberInput,
   PanelShell,
-  pickDropDirection,
-  PickerHeader,
   SegmentedControl,
   Slider,
-  useDismiss,
 } from "./panel-primitives";
 
 /* ------------------------------------------------------------------ */
-/* Model catalogue                                                     */
+/* Model providers                                                     */
 /* ------------------------------------------------------------------ */
 
 /** What the picker saves: a provider and that provider's own model id, never a display name. */
-export type ModelChoice = { provider: ModelProvider; model: string };
+export type ModelChoice = CatalogModelChoice<ModelProvider>;
 
 /**
- * The providers an Assistant may currently select, as the Assistant schema spells them.
- *
- * The catalogue's `selectable` flag decides which appear; this only guards the type, so a
- * provider the server starts offering before the dashboard knows its key is skipped rather than
- * saved as a value the Assistant type cannot hold.
+ * The providers an Assistant may select for its model, as the Assistant schema spells them. The
+ * catalogue's `selectable` flag decides which appear; this map only supplies their labels and keeps
+ * the saved provider inside the Assistant type.
  */
-const MODEL_PROVIDERS: readonly ModelProvider[] = ["openai", "anthropic", "groq", "together", "anyscale", "custom-llm"];
-
-const PROVIDER_LABELS: Record<ModelProvider, string> = {
+const MODEL_PROVIDER_LABELS: Readonly<Record<ModelProvider, string>> = {
   openai: "OpenAI",
   anthropic: "Anthropic",
   groq: "Groq",
@@ -55,204 +44,7 @@ const PROVIDER_LABELS: Record<ModelProvider, string> = {
   "custom-llm": "Custom LLM",
 };
 
-const SORT_OPTIONS = ["Provider", "Model id"];
 const TOOL_STRICT_OPTIONS = ["Off", "Auto", "On"];
-
-function isModelProvider(key: string): key is ModelProvider {
-  return (MODEL_PROVIDERS as readonly string[]).includes(key);
-}
-
-function providerLabel(key: string): string {
-  return isModelProvider(key) ? PROVIDER_LABELS[key] : key;
-}
-
-/**
- * The model catalogue, loaded only while the panel is open.
- *
- * A failure is reported but never fatal: not being able to LIST models must not stop someone
- * editing the rest of the Assistant, and the current model is still shown.
- */
-function useModelCatalog(enabled: boolean) {
-  const [entries, setEntries] = useState<ModelCatalogEntry[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!enabled) return;
-    let disposed = false;
-    const controller = new AbortController();
-    const load = async () => {
-      try {
-        const rows = await fetchModelCatalog({ kind: "model" }, controller.signal);
-        if (!disposed) {
-          setEntries(rows.filter((row) => row.selectable && isModelProvider(row.provider)));
-          setError(null);
-        }
-      } catch (failure) {
-        if (disposed || controller.signal.aborted) return;
-        setError(failure instanceof Error ? failure.message : "Could not load the model catalogue.");
-      }
-    };
-    void load();
-    return () => {
-      disposed = true;
-      controller.abort();
-    };
-  }, [enabled]);
-
-  return { entries, error };
-}
-
-type Row = { provider: ModelProvider; model: string; executable: boolean; custom?: true };
-
-function rowMeta(row: Row): string {
-  const runs = row.executable ? "Runs in this deployment" : "Not runnable in this deployment yet";
-  return `${providerLabel(row.provider)} · ${row.custom ? "Custom model id" : runs}`;
-}
-
-/* ------------------------------------------------------------------ */
-
-function ModelPicker({
-  value,
-  entries,
-  error,
-  onChange,
-}: {
-  value: { provider: string; model: string };
-  entries: ModelCatalogEntry[] | null;
-  error: string | null;
-  onChange: (choice: ModelChoice) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [direction, setDirection] = useState<"up" | "down">("down");
-  const [query, setQuery] = useState("");
-  const [provider, setProvider] = useState("All");
-  const [sort, setSort] = useState(SORT_OPTIONS[0]!);
-  const ref = useDismiss(open, () => setOpen(false));
-
-  const providerLabels = useMemo(
-    () => (entries ?? []).map((entry) => providerLabel(entry.provider)),
-    [entries],
-  );
-
-  const rows = useMemo<Row[]>(() => {
-    const needle = query.trim().toLowerCase();
-    const listed: Row[] = (entries ?? []).flatMap((entry) =>
-      isModelProvider(entry.provider)
-        ? (entry.models?.values ?? []).map((model): Row => ({ provider: entry.provider as ModelProvider, model, executable: entry.executable }))
-        : [],
-    );
-    const filtered = listed.filter(
-      (row) =>
-        (provider === "All" || providerLabel(row.provider) === provider) &&
-        (row.model.toLowerCase().includes(needle) || providerLabel(row.provider).toLowerCase().includes(needle)),
-    );
-    const sorted = [...filtered].sort((a, b) =>
-      sort === "Provider"
-        ? providerLabel(a.provider).localeCompare(providerLabel(b.provider)) || a.model.localeCompare(b.model)
-        : a.model.localeCompare(b.model),
-    );
-
-    // A provider whose list accepts unlisted ids (a custom endpoint, an aggregator) can take any id
-    // the customer types. Offered only once a provider is chosen, so an id is never saved under a
-    // provider the customer did not pick.
-    const chosen = (entries ?? []).find((entry) => providerLabel(entry.provider) === provider);
-    const typed = query.trim();
-    if (chosen && isModelProvider(chosen.provider) && chosen.models?.acceptsUnlisted && typed
-      && !sorted.some((row) => row.model === typed)) {
-      sorted.unshift({ provider: chosen.provider, model: typed, executable: chosen.executable, custom: true });
-    }
-    return sorted;
-  }, [entries, query, provider, sort]);
-
-  const chosenAcceptsUnlisted = (entries ?? []).some(
-    (entry) => providerLabel(entry.provider) === provider && entry.models?.acceptsUnlisted,
-  );
-
-  const emptyMessage = error
-    ? "Could not load the model catalogue. The current model is unchanged."
-    : entries === null
-      ? "Loading models…"
-      : chosenAcceptsUnlisted
-        ? "Type a model id to use it with this provider."
-        : "No models match.";
-
-  return (
-    <div ref={ref} className="relative">
-      <button
-        type="button"
-        onClick={() => {
-          if (!open) setDirection(pickDropDirection(ref.current));
-          setOpen((v) => !v);
-        }}
-        aria-expanded={open}
-        className="flex w-full cursor-pointer items-center justify-between rounded-md border border-zinc-700 bg-black px-3 py-2.5 text-left transition-colors hover:border-zinc-600"
-      >
-        <span className="flex min-w-0 items-center gap-2">
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-zinc-700 text-[10px] font-bold text-white">
-            {providerLabel(value.provider).charAt(0)}
-          </span>
-          <span className="min-w-0">
-            <span className="block truncate text-sm font-medium text-white">{value.model || "No model selected"}</span>
-            <span className="block truncate text-xs text-white/50">{providerLabel(value.provider)}</span>
-          </span>
-        </span>
-        <ChevronDown className={cn("h-4 w-4 shrink-0 text-white/50 transition-transform", open && "rotate-180")} />
-      </button>
-
-      {/* The open panel deliberately has no overflow-hidden — it would clip the
-          provider/sort popovers, which are meant to overlay the model list. */}
-      {open ? (
-        <div className={cn("absolute left-0 right-0 z-50 rounded-md border border-zinc-700 bg-neutral-900 shadow-2xl", dropClasses(direction))}>
-          <PickerHeader
-            query={query}
-            onQueryChange={setQuery}
-            placeholder="Search provider models"
-            sortOptions={SORT_OPTIONS}
-            sortValue={sort}
-            onSortChange={setSort}
-            providers={providerLabels}
-            provider={provider}
-            onProviderChange={setProvider}
-          />
-          <div className="max-h-[320px] overflow-y-auto overscroll-contain rounded-b-md pb-1">
-            {rows.length === 0 ? (
-              <p className="px-4 py-6 text-center text-sm text-white/40">{emptyMessage}</p>
-            ) : (
-              rows.map((row) => {
-                const selected = row.provider === value.provider && row.model === value.model;
-                return (
-                  <button
-                    key={`${row.provider}:${row.model}:${row.custom ? "custom" : "listed"}`}
-                    type="button"
-                    onClick={() => {
-                      onChange({ provider: row.provider, model: row.model });
-                      setOpen(false);
-                    }}
-                    className={cn(
-                      "flex w-full items-center gap-2 px-3 py-2.5 text-left transition-colors hover:bg-zinc-800",
-                      selected && "bg-zinc-800/60",
-                    )}
-                  >
-                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-zinc-700 text-[10px] font-bold text-white">
-                      {providerLabel(row.provider).charAt(0)}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm font-medium text-white">
-                        {row.custom ? `Use “${row.model}”` : row.model}
-                      </span>
-                      <span className="block truncate text-xs text-white/50">{rowMeta(row)}</span>
-                    </span>
-                    {selected ? <Check className="h-4 w-4 shrink-0 text-teal-400" /> : null}
-                  </button>
-                );
-              })
-            )}
-          </div>
-        </div>
-      ) : null}
-    </div>
-  );
-}
 
 /* ------------------------------------------------------------------ */
 
@@ -269,7 +61,6 @@ export function ModelSettingsPanel({
   /** Receives the provider AND its model id; the parent saves both together. */
   onModelChange?: (choice: ModelChoice) => void;
 }) {
-  const { entries, error } = useModelCatalog(open);
   const [temperature, setTemperature] = useState(0.5);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [maxTokens, setMaxTokens] = useState(250);
@@ -278,6 +69,8 @@ export function ModelSettingsPanel({
   const [cacheKey, setCacheKey] = useState("");
   const [toolStrict, setToolStrict] = useState("Off");
 
+  // The picker loads the catalogue when it mounts, so a closed panel -- which renders nothing --
+  // never fetches it.
   if (!open) return null;
 
   return (
@@ -292,7 +85,12 @@ export function ModelSettingsPanel({
           <span className="text-sm font-medium text-white">Model</span>
           <InfoDot hint="The LLM used to generate this assistant's replies." />
         </div>
-        <ModelPicker value={current} entries={entries} error={error} onChange={(choice) => onModelChange?.(choice)} />
+        <CatalogModelPicker
+          kind="model"
+          value={current}
+          providerLabels={MODEL_PROVIDER_LABELS}
+          onChange={(choice) => onModelChange?.(choice)}
+        />
       </div>
 
       <Field

@@ -8,7 +8,10 @@ import type {
 
 export const DEFAULT_TRANSCRIBER: TranscriberConfig = {
   provider: "deepgram",
-  model: "Nova 3",
+  // Deepgram's model id, not the display label "Nova 3". The runtime adapter happened to turn the
+  // label into this id, but a label is not an id: "Flux General English" would become
+  // `flux-general-english`, which Deepgram does not have. New Assistants start from the real id.
+  model: "nova-3",
   language: "en-US",
 };
 
