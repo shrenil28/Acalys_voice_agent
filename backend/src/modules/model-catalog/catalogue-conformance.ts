@@ -1,16 +1,13 @@
 import { ApiError } from "../../common/errors/api-error.js";
+import { deepgramVoiceModelId } from "./deepgram-voices.js";
 import { modelCatalogFor } from "./model-registry.js";
 
 /**
- * Whether an Assistant's model and transcriber may be PUBLISHED, judged against the model catalogue.
+ * Whether an Assistant's model, transcriber and voice may be PUBLISHED, judged against the model catalogue.
  *
- * Judged here: the model id (M2A), and the transcriber's model and language (M2C). Each is stored
+ * Judged here: the model id (M2A), the transcriber's model and language (M2C), and the voice's
+ * model plus a Deepgram voice name (M2D), for the primary voice and every fallback. Each is stored
  * the way the provider spells it, so a closed list can be compared directly.
- *
- * NOT judged yet: voice settings. Acalys still stores some voices in a different shape from the
- * reference lists (a Deepgram voice is saved as the full `aura-2-thalia-en` model id, while the list
- * names the voice `thalia`), and comparing the two now would refuse configurations that are
- * actually valid. Voices join once M2 normalizes that configuration.
  *
  * Refuses only what is provably wrong:
  * - a list that accepts unlisted values (custom LLM, aggregators, Deepgram's custom-trained models)
@@ -94,5 +91,62 @@ export function assertTranscriberPublishable(snapshot: {
       issues,
       catalogue: `/dashboard/v1/catalog/models?kind=transcriber&provider=${encodeURIComponent(snapshot.transcriber.provider)}`,
     },
+  );
+}
+
+export type VoiceCatalogueIssue = {
+  /** `voice.model`, `voice.voiceId`, or the same under `voice.fallbackPlan.voices[i]`. */
+  readonly field: string;
+  readonly provider: string;
+  readonly value: string;
+};
+
+type VoiceChoice = { readonly provider: string; readonly voiceId: string; readonly model?: string };
+
+/**
+ * Judges one voice: its `model` against the provider's model list, and a Deepgram `voiceId`
+ * against Deepgram's own documented voices.
+ *
+ * Voice ids are otherwise never judged. The reference catalogue's voice lists are another
+ * platform's preset names (`burt`, `jennifer`), not the provider's voice ids, so they are not an
+ * authority for what a customer's ElevenLabs, PlayHT or Rime account holds -- and a cloned voice
+ * id is by definition unlisted anywhere.
+ */
+function voiceChoiceIssues(voice: VoiceChoice, prefix: string): VoiceCatalogueIssue[] {
+  if (voice.provider === "deepgram") {
+    // The Deepgram table decides both fields together: a documented combined id, or a bare name
+    // the named generation offers.
+    if (deepgramVoiceModelId(voice) !== undefined) return [];
+    const field = voice.model !== undefined && !["aura", "aura-2"].includes(voice.model) ? `${prefix}.model` : `${prefix}.voiceId`;
+    return [{ field, provider: voice.provider, value: field.endsWith(".model") ? voice.model! : voice.voiceId }];
+  }
+  const catalog = modelCatalogFor(voice.provider, "voice");
+  if (voice.model === undefined || !catalog || catalog.source !== "reference") return [];
+  const models = catalog.models;
+  if (!models || models.acceptsUnlisted || models.values.includes(voice.model)) return [];
+  return [{ field: `${prefix}.model`, provider: voice.provider, value: voice.model }];
+}
+
+/** Every voice a Call could speak with: the primary, then each fallback in order. */
+export function voiceCatalogueIssues(voice: VoiceChoice & {
+  readonly fallbackPlan?: { readonly voices: readonly VoiceChoice[] };
+}): VoiceCatalogueIssue[] {
+  return [
+    ...voiceChoiceIssues(voice, "voice"),
+    ...(voice.fallbackPlan?.voices ?? []).flatMap((fallback, index) =>
+      voiceChoiceIssues(fallback, `voice.fallbackPlan.voices[${index}]`)),
+  ];
+}
+
+export function assertVoicePublishable(snapshot: {
+  readonly voice: VoiceChoice & { readonly fallbackPlan?: { readonly voices: readonly VoiceChoice[] } };
+}): void {
+  const issues = voiceCatalogueIssues(snapshot.voice);
+  if (issues.length === 0) return;
+  throw new ApiError(
+    422,
+    "VOICE_NOT_IN_CATALOG",
+    "The Assistant's voice uses a model or voice this provider does not offer. Choose a listed model, and for Deepgram a listed voice, before publishing.",
+    { issues },
   );
 }

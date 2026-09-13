@@ -3,8 +3,10 @@ import { ApiError } from "../../src/common/errors/api-error.js";
 import {
   assertModelPublishable,
   assertTranscriberPublishable,
+  assertVoicePublishable,
   modelCatalogueIssue,
   transcriberCatalogueIssues,
+  voiceCatalogueIssues,
 } from "../../src/modules/model-catalog/catalogue-conformance.js";
 import { modelCatalogFor } from "../../src/modules/model-catalog/model-registry.js";
 
@@ -130,5 +132,61 @@ describe("transcriber catalogue conformance", () => {
 
   it("does not throw for a publishable transcriber", () => {
     expect(() => assertTranscriberPublishable({ transcriber: { provider: "deepgram", model: "nova-3", language: "en-US" } })).not.toThrow();
+  });
+});
+
+describe("voice catalogue conformance", () => {
+  it("accepts the default managed voice, which names no model", () => {
+    expect(voiceCatalogueIssues({ provider: "acalys", voiceId: "elliot-acalys-001" })).toEqual([]);
+  });
+
+  it("accepts a Deepgram voice as a bare name, with or without a generation, and a stored combined id", () => {
+    expect(voiceCatalogueIssues({ provider: "deepgram", voiceId: "thalia" })).toEqual([]);
+    expect(voiceCatalogueIssues({ provider: "deepgram", voiceId: "celeste", model: "aura-2" })).toEqual([]);
+    expect(voiceCatalogueIssues({ provider: "deepgram", voiceId: "aura-2-thalia-en" })).toEqual([]);
+  });
+
+  it("refuses a Deepgram voice Deepgram does not offer, naming the field at fault", () => {
+    expect(voiceCatalogueIssues({ provider: "deepgram", voiceId: "clara" })).toEqual([
+      { field: "voice.voiceId", provider: "deepgram", value: "clara" },
+    ]);
+    // A real name on a generation that lacks it: the voice is at fault, not the model.
+    expect(voiceCatalogueIssues({ provider: "deepgram", voiceId: "thalia", model: "aura" })).toEqual([
+      { field: "voice.voiceId", provider: "deepgram", value: "thalia" },
+    ]);
+    expect(voiceCatalogueIssues({ provider: "deepgram", voiceId: "thalia", model: "aura-3" })).toEqual([
+      { field: "voice.model", provider: "deepgram", value: "aura-3" },
+    ]);
+  });
+
+  it("judges a voice model against the provider's list, and never its voice id", () => {
+    expect(voiceCatalogueIssues({ provider: "openai", voiceId: "alloy", model: "gpt-4o-mini-tts" })).toEqual([]);
+    expect(voiceCatalogueIssues({ provider: "openai", voiceId: "alloy", model: "TTS 1 HD" })).toEqual([
+      { field: "voice.model", provider: "openai", value: "TTS 1 HD" },
+    ]);
+    // An ElevenLabs voice id is the customer's own library id (often a clone), listed nowhere.
+    expect(voiceCatalogueIssues({ provider: "elevenlabs", voiceId: "21m00Tcm4TlvDq8ikWAM", model: "eleven_turbo_v2_5" })).toEqual([]);
+    expect(voiceCatalogueIssues({ provider: "elevenlabs", voiceId: "my-cloned-voice" })).toEqual([]);
+  });
+
+  it("judges every fallback voice, because an outage would make it speak", () => {
+    expect(voiceCatalogueIssues({
+      provider: "openai",
+      voiceId: "alloy",
+      fallbackPlan: { voices: [{ provider: "openai", voiceId: "nova" }, { provider: "deepgram", voiceId: "clara" }] },
+    })).toEqual([{ field: "voice.fallbackPlan.voices[1].voiceId", provider: "deepgram", value: "clara" }]);
+  });
+
+  it("throws a 422 carrying every issue", () => {
+    try {
+      assertVoicePublishable({ voice: { provider: "deepgram", voiceId: "clara" } });
+      expect.unreachable();
+    } catch (error) {
+      expect(error).toBeInstanceOf(ApiError);
+      const apiError = error as ApiError;
+      expect(apiError.statusCode).toBe(422);
+      expect(apiError.code).toBe("VOICE_NOT_IN_CATALOG");
+      expect(apiError.details).toEqual({ issues: [{ field: "voice.voiceId", provider: "deepgram", value: "clara" }] });
+    }
   });
 });

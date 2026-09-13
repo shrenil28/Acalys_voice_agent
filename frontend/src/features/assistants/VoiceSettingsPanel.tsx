@@ -1,9 +1,8 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AudioLines,
-  ChevronDown,
   ChevronsUpDown,
   Check,
   Search,
@@ -13,12 +12,13 @@ import {
   BookOpen,
   Zap,
   RefreshCw,
-  Play,
   Plus,
   Trash2,
   X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { fetchModelCatalog, type ModelCatalogEntry } from "@/lib/api/catalog";
+import type { VoiceProvider } from "@/types/acalys-assistant";
 import {
   Collapsible,
   dropClasses,
@@ -27,7 +27,6 @@ import {
   InfoDot,
   PanelShell,
   pickDropDirection,
-  PickerHeader,
   SegmentedControl,
   Slider,
   Toggle,
@@ -48,7 +47,7 @@ export type VoiceModel = {
   humanness?: number;
 };
 
-/** Voice providers currently exposed by the editor. */
+/** Voice providers listed by the Advanced tab's local fallback editor. */
 export const VOICE_PROVIDERS = [
   "Azure",
   "Cartesia",
@@ -64,16 +63,11 @@ export const VOICE_PROVIDERS = [
   "OpenAI",
   "Rime AI",
   "Smallest AI",
-  "Acalys",
   "xAI",
 ] as const;
 
-export const VOICE_SORT_OPTIONS = ["Low latency", "High humanness", "Low cost per minute"];
-
+/** Static entries used only by the Advanced tab's local fallback editor. */
 export const VOICE_MODELS: VoiceModel[] = [
-  // First-party and commonly used models.
-  { id: "acalys-v2", name: "Acalys Voices - Version 2", provider: "Acalys", latencyMs: 430, costPerMin: "$0.02/min", humanness: 92 },
-  { id: "acalys-v1", name: "Acalys Voices - Version 1", provider: "Acalys", latencyMs: 810, costPerMin: "$0.036/min", humanness: 76 },
   { id: "sonic-3.5", name: "Sonic 3.5", provider: "Cartesia", latencyMs: 270, costPerMin: "$0.022/min", humanness: 70 },
   { id: "sonic-3.5-2026-05-04", name: "Sonic 3.5 (2026-05-04)", provider: "Cartesia", latencyMs: 270, costPerMin: "$0.022/min" },
   { id: "sonic-3", name: "Sonic 3", provider: "Cartesia", latencyMs: 310, costPerMin: "$0.022/min", humanness: 65 },
@@ -95,24 +89,6 @@ export const VOICE_MODELS: VoiceModel[] = [
   { id: "grok-voice", name: "Grok Voice", provider: "xAI", latencyMs: 450, costPerMin: "$0.024/min", humanness: 77 },
 ];
 
-export type Voice = { id: string; name: string; tags: string[]; gradient: string };
-
-/** First-party voice catalogue used until provider synchronization is connected. */
-export const ACALYS_VOICES: Voice[] = [
-  { id: "clara", name: "Clara", tags: ["Natural", "Female", "Adult", "American", "Professional"], gradient: "from-fuchsia-500 via-violet-500 to-cyan-400" },
-  { id: "godfrey", name: "Godfrey", tags: ["Natural", "Male", "Young", "American", "Professional"], gradient: "from-cyan-400 via-blue-500 to-fuchsia-500" },
-  { id: "elliot", name: "Elliot", tags: ["Natural", "Male", "Young", "American", "Calm"], gradient: "from-violet-500 via-fuchsia-500 to-cyan-400" },
-  { id: "savannah", name: "Savannah", tags: ["Natural", "Female", "Young", "American", "Friendly"], gradient: "from-pink-500 via-purple-500 to-sky-400" },
-  { id: "nico", name: "Nico", tags: ["Natural", "Male", "Young", "American", "Friendly"], gradient: "from-sky-400 via-indigo-500 to-pink-500" },
-  { id: "kai", name: "Kai", tags: ["Natural", "Male", "Young", "American", "Calm"], gradient: "from-indigo-500 via-fuchsia-500 to-teal-400" },
-  { id: "emma", name: "Emma", tags: ["Natural", "Female", "Young", "American", "Friendly"], gradient: "from-rose-500 via-fuchsia-500 to-violet-500" },
-  { id: "sagar", name: "Sagar", tags: ["Natural", "Male", "Young", "Indian American", "Friendly"], gradient: "from-teal-400 via-sky-500 to-purple-500" },
-  { id: "neil", name: "Neil", tags: ["Natural", "Male", "Young", "American", "Friendly"], gradient: "from-blue-500 via-violet-500 to-fuchsia-500" },
-  { id: "layla", name: "Layla", tags: ["Natural", "Female", "Young", "American", "Friendly"], gradient: "from-fuchsia-500 via-pink-500 to-amber-400" },
-  { id: "sid", name: "Sid", tags: ["Natural", "Male", "Young", "American", "Calm"], gradient: "from-purple-500 via-indigo-500 to-cyan-400" },
-  { id: "naina", name: "Naina", tags: ["Natural", "Female", "Young", "Indian American", "Friendly"], gradient: "from-amber-400 via-rose-500 to-violet-500" },
-];
-
 /** Languages exposed by the current voice configuration UI. */
 export const VOICE_LANGUAGES = [
   "Automatic", "English", "Arabic", "Arabic (Egypt)", "Arabic (Saudi Arabia)",
@@ -126,229 +102,186 @@ export const VOICE_LANGUAGES = [
 /** The two providers offered under "Create dictionary". */
 const DICTIONARY_PROVIDERS = ["Cartesia", "ElevenLabs"];
 
-/** "430ms · $0.02/min · 92 Humanness" — humanness is dropped when unscored. */
-function modelMeta(m: VoiceModel) {
-  const parts = [`${m.latencyMs}ms`, m.costPerMin];
-  if (m.humanness !== undefined) parts.push(`${m.humanness} Humanness`);
-  return parts.join(" · ");
-}
-
 /* ------------------------------------------------------------------ */
-/* Bits                                                                */
+/* Voice choice                                                        */
 /* ------------------------------------------------------------------ */
 
-function Tag({ children }: { children: string }) {
-  return (
-    <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[11px] leading-4 text-white/70">{children}</span>
-  );
-}
+/**
+ * Voice providers the editor offers.
+ *
+ * Not `acalys`: its named voices were cosmetic -- the runtime speaks one managed voice whatever is
+ * picked -- so offering them misled customers. Not `vapi` either, a superseded key kept only for
+ * stored configuration.
+ */
+export type SelectableVoiceProvider = Exclude<VoiceProvider, "acalys" | "vapi">;
 
-/** Gradient orb that reveals a play button on hover, as in the voice list. */
-function VoiceAvatar({ gradient, size = 32 }: { gradient: string; size?: number }) {
-  return (
-    <span
-      style={{ width: size, height: size }}
-      className={cn(
-        "group/avatar relative flex shrink-0 items-center justify-center rounded-full bg-gradient-to-br",
-        gradient,
-      )}
-    >
-      <span className="absolute inset-0 flex items-center justify-center rounded-full bg-black/50 opacity-0 transition-opacity group-hover/avatar:opacity-100">
-        <Play className="h-3 w-3 fill-white text-white" />
-      </span>
-    </span>
-  );
-}
+export const VOICE_PROVIDER_LABELS: Readonly<Record<SelectableVoiceProvider, string>> = {
+  deepgram: "Deepgram",
+  openai: "OpenAI",
+  elevenlabs: "ElevenLabs",
+  cartesia: "Cartesia",
+  azure: "Azure",
+  playht: "PlayHT",
+  rime: "Rime",
+  lmnt: "LMNT",
+};
 
-function ProviderBadge({ provider }: { provider: string }) {
-  const isCartesia = provider === "Cartesia";
-  return (
-    <span
-      className={cn(
-        "flex h-5 w-5 shrink-0 items-center justify-center rounded text-[10px] font-bold text-white",
-        isCartesia ? "bg-emerald-500" : "bg-zinc-700",
-      )}
-    >
-      {provider.charAt(0)}
-    </span>
-  );
-}
+const isSelectableVoiceProvider = (key: string): key is SelectableVoiceProvider =>
+  Object.prototype.hasOwnProperty.call(VOICE_PROVIDER_LABELS, key);
 
-/* ------------------------------------------------------------------ */
+/** What the editor saves: a provider, that provider's own voice id, and optionally its model. */
+export type VoiceChoice = { provider: SelectableVoiceProvider; voiceId: string; name: string; model?: string };
 
-function VoiceModelPicker({ value, onChange }: { value: VoiceModel; onChange: (m: VoiceModel) => void }) {
-  const [open, setOpen] = useState(false);
-  const [direction, setDirection] = useState<"up" | "down">("down");
-  const [query, setQuery] = useState("");
-  const [provider, setProvider] = useState("All");
-  const [sort, setSort] = useState(VOICE_SORT_OPTIONS[0]);
-  const ref = useDismiss(open, () => setOpen(false));
+const titleCase = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
 
-  const rows = useMemo(() => {
-    const list = VOICE_MODELS.filter(
-      (m) =>
-        (provider === "All" || m.provider === provider) &&
-        m.name.toLowerCase().includes(query.trim().toLowerCase()),
-    );
-    return [...list].sort((a, b) => {
-      if (sort === "Low latency") return a.latencyMs - b.latencyMs;
-      if (sort === "High humanness") return (b.humanness ?? -1) - (a.humanness ?? -1);
-      return parseFloat(a.costPerMin.slice(1)) - parseFloat(b.costPerMin.slice(1));
+/**
+ * Picks a provider, then its model and voice, from the server catalogue.
+ *
+ * A voice id is chosen from a list only where the provider publishes one Acalys can vouch for
+ * (Deepgram). Every other provider's voice lives in the customer's own voice library -- often a
+ * clone -- so its id is typed. Nothing is saved until a voice is chosen, so switching provider
+ * never stores half a configuration.
+ */
+function VoiceChoiceFields({
+  current,
+  onChange,
+}: {
+  current: { provider: string; voiceId: string; name: string; model?: string };
+  onChange: (choice: VoiceChoice) => void;
+}) {
+  const [entries, setEntries] = useState<ModelCatalogEntry[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const currentProvider = isSelectableVoiceProvider(current.provider) ? current.provider : "";
+  const [provider, setProvider] = useState<SelectableVoiceProvider | "">(currentProvider);
+  const [model, setModel] = useState(currentProvider ? current.model ?? "" : "");
+  const [voiceId, setVoiceId] = useState(currentProvider ? current.voiceId : "");
+  const [typedVoiceId, setTypedVoiceId] = useState(currentProvider ? current.voiceId : "");
+
+  useEffect(() => {
+    let disposed = false;
+    const controller = new AbortController();
+    void fetchModelCatalog({ kind: "voice" }, controller.signal)
+      .then((rows) => {
+        if (!disposed) setEntries(rows.filter((row) => row.selectable && isSelectableVoiceProvider(row.provider)));
+      })
+      .catch((failure: unknown) => {
+        if (disposed || controller.signal.aborted) return;
+        setError(failure instanceof Error ? failure.message : "Could not load the voice catalogue.");
+      });
+    return () => {
+      disposed = true;
+      controller.abort();
+    };
+  }, []);
+
+  const entry = entries?.find((row) => row.provider === provider);
+  const listedVoices = entry?.voices && !entry.voices.acceptsUnlisted ? entry.voices.values : null;
+
+  const save = (nextVoiceId: string, nextModel: string) => {
+    if (!provider || !nextVoiceId) return;
+    onChange({
+      provider,
+      voiceId: nextVoiceId,
+      name: listedVoices ? titleCase(nextVoiceId) : nextVoiceId,
+      ...(nextModel ? { model: nextModel } : {}),
     });
-  }, [query, provider, sort]);
+  };
+
+  if (error) {
+    return <p className="text-sm text-white/50">Could not load the voice catalogue. The current voice is unchanged.</p>;
+  }
+  if (entries === null) {
+    return <p className="text-sm text-white/50">Loading voices…</p>;
+  }
 
   return (
-    <div ref={ref} className="relative">
-      <button
-        type="button"
-        onClick={() => {
-          if (!open) setDirection(pickDropDirection(ref.current));
-          setOpen((v) => !v);
-        }}
-        aria-expanded={open}
-        className="flex w-full cursor-pointer items-center justify-between rounded-md border border-zinc-700 bg-black px-3 py-2.5 text-left transition-colors hover:border-zinc-600"
-      >
-        <span className="flex min-w-0 items-center gap-2">
-          <ProviderBadge provider={value.provider} />
-          <span className="min-w-0">
-            <span className="block truncate text-sm font-medium text-white">{value.name}</span>
-            <span className="block truncate text-xs text-white/50">{modelMeta(value)}</span>
-          </span>
-        </span>
-        <ChevronDown className={cn("h-4 w-4 shrink-0 text-white/50 transition-transform", open && "rotate-180")} />
-      </button>
+    <div className="space-y-4">
+      {!currentProvider ? (
+        <p className="text-xs text-white/50">
+          Current voice: {current.name || current.voiceId}. Choose a provider to change it.
+        </p>
+      ) : null}
 
-      {/* No overflow-hidden — the provider/sort popovers overlay this list. */}
-      {open ? (
-        <div className={cn("absolute left-0 right-0 z-50 rounded-md border border-zinc-700 bg-neutral-900 shadow-2xl", dropClasses(direction))}>
-          <PickerHeader
-            query={query}
-            onQueryChange={setQuery}
-            placeholder="Search provider models"
-            sortOptions={VOICE_SORT_OPTIONS}
-            sortValue={sort}
-            onSortChange={setSort}
-            providers={VOICE_PROVIDERS}
-            provider={provider}
-            onProviderChange={setProvider}
-          />
-          <div className="max-h-[320px] overflow-y-auto overscroll-contain rounded-b-md pb-1">
-            {rows.length === 0 ? (
-              <p className="px-4 py-6 text-center text-sm text-white/40">No models match.</p>
-            ) : (
-              rows.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => {
-                    onChange(m);
-                    setOpen(false);
-                  }}
-                  className={cn(
-                    "flex w-full items-center gap-2 px-3 py-2.5 text-left transition-colors hover:bg-zinc-800",
-                    m.id === value.id && "bg-zinc-800/60",
-                  )}
-                >
-                  <ProviderBadge provider={m.provider} />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm font-medium text-white">{m.name}</span>
-                    <span className="block truncate text-xs text-white/50">{modelMeta(m)}</span>
-                  </span>
-                  {m.id === value.id ? <Check className="h-4 w-4 shrink-0 text-teal-400" /> : null}
-                </button>
-              ))
-            )}
+      <div>
+        <div className="mb-1.5 flex items-center gap-1.5">
+          <span className="text-sm font-medium text-white">Provider</span>
+          <InfoDot hint="The text-to-speech provider that speaks for this assistant." />
+        </div>
+        <Dropdown
+          ariaLabel="Voice provider"
+          value={provider}
+          placeholder="Choose a provider"
+          options={entries.map((row) => ({
+            value: row.provider,
+            label: isSelectableVoiceProvider(row.provider) ? VOICE_PROVIDER_LABELS[row.provider] : row.provider,
+            description: row.executable ? "Runs in this deployment" : "Not runnable in this deployment yet",
+          }))}
+          onChange={(next) => {
+            if (!isSelectableVoiceProvider(next) || next === provider) return;
+            setProvider(next);
+            setModel("");
+            setVoiceId("");
+            setTypedVoiceId("");
+          }}
+        />
+      </div>
+
+      {entry?.models ? (
+        <div>
+          <div className="mb-1.5 flex items-center gap-1.5">
+            <span className="text-sm font-medium text-white">Voice model</span>
+            <InfoDot hint="The provider's text-to-speech model. Left unset, the provider's default is used." />
           </div>
+          <Dropdown
+            ariaLabel="Voice model"
+            value={model}
+            placeholder="Provider default"
+            options={entry.models.values.map((value) => ({ value, label: value }))}
+            onChange={(next) => {
+              setModel(next);
+              save(voiceId, next);
+            }}
+          />
         </div>
       ) : null}
-    </div>
-  );
-}
 
-/* ------------------------------------------------------------------ */
-
-function VoicePicker({ value, onChange }: { value: Voice; onChange: (v: Voice) => void }) {
-  const [open, setOpen] = useState(false);
-  const [direction, setDirection] = useState<"up" | "down">("down");
-  const [query, setQuery] = useState("");
-  const ref = useDismiss(open, () => setOpen(false));
-
-  const q = query.trim().toLowerCase();
-  const rows = ACALYS_VOICES.filter(
-    (v) => v.name.toLowerCase().includes(q) || v.tags.some((t) => t.toLowerCase().includes(q)),
-  );
-
-  return (
-    <div ref={ref} className="relative">
-      <button
-        type="button"
-        onClick={() => {
-          if (!open) setDirection(pickDropDirection(ref.current));
-          setOpen((v) => !v);
-        }}
-        aria-expanded={open}
-        className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border border-zinc-700 bg-black px-3 py-2.5 text-left transition-colors hover:border-zinc-600"
-      >
-        <span className="flex min-w-0 items-center gap-2.5">
-          <VoiceAvatar gradient={value.gradient} />
-          <span className="min-w-0">
-            <span className="block truncate text-sm font-medium text-white">{value.name}</span>
-            <span className="mt-0.5 flex flex-wrap gap-1">
-              {value.tags.map((t) => (
-                <Tag key={t}>{t}</Tag>
-              ))}
-            </span>
-          </span>
-        </span>
-        <ChevronDown className={cn("h-4 w-4 shrink-0 text-white/50 transition-transform", open && "rotate-180")} />
-      </button>
-
-      {open ? (
-        <div className={cn("absolute left-0 right-0 z-50 rounded-md border border-zinc-700 bg-neutral-900 shadow-2xl", dropClasses(direction))}>
-          <div className="flex items-center gap-2 border-b border-zinc-800 px-3 py-2.5">
-            <Search className="h-3.5 w-3.5 shrink-0 text-white/40" />
-            <input
-              autoFocus
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search voice..."
-              aria-label="Search voice"
-              className="w-full bg-transparent text-sm text-white outline-none placeholder:text-white/40"
+      {entry ? (
+        <div>
+          <div className="mb-1.5 text-sm font-medium text-white">Voice</div>
+          {listedVoices ? (
+            <Dropdown
+              ariaLabel="Voice"
+              value={voiceId}
+              placeholder="Choose a voice"
+              options={listedVoices.map((value) => ({ value, label: titleCase(value) }))}
+              onChange={(next) => {
+                setVoiceId(next);
+                save(next, model);
+              }}
             />
-          </div>
-          <div className="max-h-[320px] overflow-y-auto overscroll-contain rounded-b-md">
-            {rows.length === 0 ? (
-              <p className="px-4 py-6 text-center text-sm text-white/40">No voices match.</p>
-            ) : (
-              <>
-                <p className="px-3 pt-2 pb-1 text-xs text-white/40">Acalys voices</p>
-                {rows.map((v) => (
-                  <button
-                    key={v.id}
-                    type="button"
-                    onClick={() => {
-                      onChange(v);
-                      setOpen(false);
-                    }}
-                    className={cn(
-                      "flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-zinc-800",
-                      v.id === value.id && "bg-zinc-800/60",
-                    )}
-                  >
-                    <VoiceAvatar gradient={v.gradient} />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm text-white">{v.name}</span>
-                      <span className="mt-0.5 flex flex-wrap gap-1">
-                        {v.tags.map((t) => (
-                          <Tag key={t}>{t}</Tag>
-                        ))}
-                      </span>
-                    </span>
-                  </button>
-                ))}
-              </>
-            )}
-          </div>
+          ) : (
+            <div className="flex gap-2">
+              <input
+                value={typedVoiceId}
+                onChange={(event) => setTypedVoiceId(event.target.value)}
+                placeholder={`Voice id from your ${VOICE_PROVIDER_LABELS[entry.provider as SelectableVoiceProvider]} voice library`}
+                aria-label="Voice id"
+                className="min-w-0 flex-1 rounded-md border border-zinc-700 bg-black px-3 py-2 text-sm text-white outline-none placeholder:text-white/40 focus-visible:border-teal-500"
+              />
+              <button
+                type="button"
+                disabled={!typedVoiceId.trim() || typedVoiceId.trim() === voiceId}
+                onClick={() => {
+                  const next = typedVoiceId.trim();
+                  setVoiceId(next);
+                  save(next, model);
+                }}
+                className="shrink-0 cursor-pointer rounded-md bg-teal-600 px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-teal-500 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Use voice
+              </button>
+            </div>
+          )}
         </div>
       ) : null}
     </div>
@@ -618,15 +551,16 @@ function CreateDictionaryModal({
 export function VoiceSettingsPanel({
   open,
   onClose,
+  current,
   onVoiceChange,
 }: {
   open: boolean;
   onClose: () => void;
-  /** Lets the parent mirror the picked voice onto the VOICE summary card. */
-  onVoiceChange?: (v: Voice) => void;
+  /** The Assistant's saved voice, so the editor shows what is actually configured. */
+  current: { provider: string; voiceId: string; name: string; model?: string };
+  /** Receives the provider, its voice id and optional model together; the parent saves them as one. */
+  onVoiceChange?: (choice: VoiceChoice) => void;
 }) {
-  const [voiceModel, setVoiceModel] = useState<VoiceModel>(VOICE_MODELS[0]);
-  const [voice, setVoice] = useState<Voice>(ACALYS_VOICES[2]); // Elliot
   const [language, setLanguage] = useState("Automatic");
   const [speed, setSpeed] = useState(1.1);
   const [backgroundSound, setBackgroundSound] = useState("Default");
@@ -637,12 +571,9 @@ export function VoiceSettingsPanel({
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [voiceCaching, setVoiceCaching] = useState(true);
 
+  // The chooser loads the catalogue when it mounts, so a closed panel -- which renders nothing --
+  // never fetches it.
   if (!open) return null;
-
-  const pickVoice = (v: Voice) => {
-    setVoice(v);
-    onVoiceChange?.(v);
-  };
 
   return (
     <>
@@ -652,18 +583,7 @@ export function VoiceSettingsPanel({
         description="Configure the text-to-speech voice your assistant uses to speak."
         onClose={onClose}
       >
-        <div>
-          <div className="mb-1.5 flex items-center gap-1.5">
-            <span className="text-sm font-medium text-white">Voice model</span>
-            <InfoDot hint="The text-to-speech model used to synthesise this assistant's speech." />
-          </div>
-          <VoiceModelPicker value={voiceModel} onChange={setVoiceModel} />
-        </div>
-
-        <div>
-          <div className="mb-1.5 text-sm font-medium text-white">Voice</div>
-          <VoicePicker value={voice} onChange={pickVoice} />
-        </div>
+        <VoiceChoiceFields current={current} onChange={(choice) => onVoiceChange?.(choice)} />
 
         <Field
           icon={<Globe className="h-4 w-4" />}
@@ -752,7 +672,7 @@ export function VoiceSettingsPanel({
             <Field
               icon={<RefreshCw className="h-4 w-4" />}
               title="Auto-fallbacks"
-              description="Switches to a backup voice if yours fails mid-call. Always on for Acalys-managed voices."
+              description="Switches to a backup voice if yours fails mid-call."
               trailing={
                 <span className="shrink-0 rounded bg-teal-500/15 px-1.5 py-0.5 text-[11px] font-medium text-teal-400">
                   Enabled

@@ -146,6 +146,26 @@ export const FileBindingSchema = z.object({
   size: z.string().trim().min(1).max(80),
 }).strict();
 
+/** Settings that mean something only to the provider they were chosen for. */
+const PROVIDER_SPECIFIC_VOICE_KEYS = ["model", "stability", "similarityBoost"] as const;
+
+/**
+ * Applies a voice patch to a stored voice.
+ *
+ * Shallow, like every section, with one rule: a patch that switches `provider` drops the previous
+ * provider's own settings unless it restates them. A merge alone would carry an OpenAI `model:
+ * "tts-1"` onto a Deepgram voice -- a patch body cannot remove a key -- and publishing would then
+ * refuse a model the customer never chose for that provider. `speed` and `fallbackPlan` apply to
+ * any provider and are kept.
+ */
+export function mergeVoicePatch<T extends { provider?: string }>(current: T, patch: Partial<T> | undefined): T {
+  if (!patch) return current;
+  const switching = patch.provider !== undefined && patch.provider !== current.provider;
+  const base: Record<string, unknown> = { ...current };
+  if (switching) for (const key of PROVIDER_SPECIFIC_VOICE_KEYS) delete base[key];
+  return { ...base, ...patch } as T;
+}
+
 export const CreateAssistantSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   version: z.string().trim().min(1).max(32).optional(),

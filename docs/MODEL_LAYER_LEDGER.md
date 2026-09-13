@@ -716,18 +716,74 @@ The transcriber panel had the M2A model-picker defect, and a worse form of it.
 | **Existing stored labels** (e.g. `"Nova 3"`) are not rewritten. Deepgram's list is open, so they still publish, and the runtime still normalizes them. | Not needed |
 | **Voice gates** | M2, after voice normalization |
 
-### M2C result (so far)
+### M2C result
+
+Accepted 14 September 2026: PR #48, head `37d797d`, merged to `main` as `190d221`.
 
 | Check | Result |
 | --- | --- |
-| Backend typecheck and lint | executed-pass |
-| Backend unit and contract suites (128 files, 1566 tests), including `catalogue-conformance.spec.ts` transcriber cases | executed-pass |
-| Frontend typecheck and full lint | executed-pass |
-| Frontend behaviour suite (39 files, 443 tests), including `TranscriberSettingsPanel.test.tsx` (3) and the unchanged `ModelSettingsPanel.test.tsx` | executed-pass |
-| Frontend structure suite in the working tree | 31 of 32. The one failure is the local git-ignored `.env.local` check; to be re-run on a clean checkout |
-| Frontend production build | executed-pass |
-| `assistant-versions.e2e.spec.ts` M2C test: a display-name Gladia transcriber model and an unlisted language are refused, both named, with no version minted | pending. The database was in use by #46's local CI run |
-| Mutation checks and full backend integration suite | pending |
-| Every `ci.yml` job reproduced locally on the exact head | pending |
+| repository-hygiene (archive copy of the exact head) | executed-pass |
+| frontend: structure (32), behaviour (39 files, 447 tests, including `TranscriberSettingsPanel.test.tsx` (7)), lint, typecheck, build | executed-pass |
+| backend: lint, typecheck, unit (116 files, 1463 tests), contract (12 files, 103 tests), organization creation (14), integration (105 files, 1486 tests, including the M2C publish refusal in `assistant-versions.e2e.spec.ts`), build | executed-pass |
+| playwright-e2e (52 tests), no emitted media | executed-pass |
+| production-boot-gateway-smoke (migrations applied twice) | executed-pass |
+| containers (backend and web images) | executed-pass |
+| Mutation: stop judging `transcriber.language` | executed-fail as intended. Only "refuses an unlisted model and an unlisted language on a closed list" fails |
+| Mutation: judge open lists too | executed-fail as intended. Only "accepts any model and language for Deepgram" fails |
+| Mutation: disable the language carry-over | executed-fail as intended. The two carry-over behaviour tests fail |
+
+Local reproduction notes, recorded so the next round does not re-learn them:
+- The signup edge rate limit lives in the shared local Redis. Repeated runs exhaust it, and the result looks like load flakiness (`waitForURL` timeouts after "Sign Up"). Each run first deletes only the `acalys:edge-rate-limit:v1:POST/dashboard/v1/auth/signup-ip:*` key; CI starts from an empty Redis.
+- Migrations need the job's environment (`DASHBOARD_ORIGIN`, `CREDENTIAL_MASTER_KEY_BASE64`) even for a fresh database.
 
 **Known limitations:** none within M2C's scope; the table above schedules every deferred item.
+
+---
+
+## M2D: publish refuses an unoffered voice, and the dashboard saves real provider voices
+
+Branch `phase/model-layer-m2d-voice-catalogue-gate`.
+
+### The defect
+
+- **The editor saved a voice id and never the provider.** Its only voice list was twelve named Acalys voices ("Clara", "Elliot", …). Picking one on an Assistant whose provider was OpenAI or Deepgram stored `clara` under that provider, which has no such voice.
+- **The named Acalys voices did nothing.** The managed `acalys` provider always speaks `ACALYS_MANAGED_VOICE_MODEL` (default `aura-2-orion-en`), whatever `voiceId` says.
+- **Deepgram voices had no settled shape.** The adapter sent `model ?? voiceId` to Deepgram as one combined id (`aura-2-thalia-en`). Both the reference platform and the catalogue name the voice (`thalia`) and the generation (`aura-2`) separately, and the language suffix cannot be derived from the name.
+- **A voice patch could not remove a key.** Switching from an OpenAI voice with `model: "tts-1"` to Deepgram carried `tts-1` along.
+
+### Decisions taken with the user (14 September 2026)
+
+- **No `acalys` voice provider in the dashboard,** and the named Acalys voices are removed from the editor. The backend's managed voice, and its platform-account billing invariant, are unchanged.
+- **No reference-platform voice lists.** Its voice lists for ElevenLabs, PlayHT, Rime and others are that platform's own preset names (`burt`, `jennifer`), not ids a customer's provider account holds. The catalogue serves voice ids only from provider-owned sources.
+
+### What M2D adds
+
+**Backend**
+
+- **`deepgram-voices.ts`:** Deepgram's documented Aura voices with their languages, taken from https://developers.deepgram.com/docs/tts-models on 14 September 2026 (12 Aura, 90 Aura-2, in seven languages).
+  - `deepgramVoiceModelId` builds `aura-2-thalia-en` from a bare name plus an optional generation (default `aura-2`).
+  - A documented combined id already stored in `voiceId` or `model` is kept unchanged, so published voices keep working.
+- **Runtime:** the Deepgram adapter asks for that composed id, and falls back to the old behaviour for anything the table cannot place.
+- **Catalogue voice ids:** Deepgram serves the Aura-2 names as a closed list. Every other provider serves an empty, open list (the id comes from the customer's own voice library). The first-generation-only names are not offered, because a voice without a `model` uses Aura-2 and would be refused.
+- **`VOICE_NOT_IN_CATALOG`** (422, `details.issues[{ field, provider, value }]`) at the three publish mint points, for the primary voice and every fallback:
+  - a voice `model` is judged against the provider's model list;
+  - a Deepgram voice is judged against the Deepgram table;
+  - any other provider's voice id is never judged.
+- **`mergeVoicePatch`** at every voice merge site (create, shared patch, draft patch): a patch that switches `provider` drops the previous provider's `model`, `stability` and `similarityBoost` unless it restates them. `speed` and `fallbackPlan` apply to any provider and are kept.
+
+**Dashboard**
+
+- **`VoiceSettingsPanel`** is rebuilt on the server catalogue:
+  - provider (selectable providers only, never `acalys` or `vapi`), then model (when the provider has a model list), then voice (a list for Deepgram, a typed id otherwise);
+  - it saves `{ provider, voiceId, name, model? }` only once a voice is chosen;
+  - it names the current voice when that voice's provider is not offered.
+
+### Not in M2D, and where it goes
+
+| Item | Round |
+| --- | --- |
+| New Assistants still default to the managed `acalys` voice, in the backend default and the dashboard templates. Changing the default needs an organization provider key the default cannot assume. | Decision for the user |
+| Squad override panels still list `acalys` as a voice provider option | M12 |
+| The Advanced tab's fallback voice editor is local-only with static lists | M5 |
+| Squad and Call voice overrides also merge shallowly; the effective-member resolver has no runtime caller yet | M2, when that resolver is wired |
+| Voice speed ranges per provider (`MODEL_PARAMETER_OUT_OF_RANGE`) | M2, per-provider schemas |

@@ -861,6 +861,53 @@ describe.sequential("assistant immutable versions", () => {
       expect(await versionsOf(assistant.id)).toHaveLength(0);
     });
 
+    it("refuses to publish a voice or fallback voice the provider does not offer, then publishes a real one (M2D)", async () => {
+      // "clara" is one of the named Acalys voices the dashboard used to save under any provider.
+      const created = await createAssistant(app, ownerCookie, {
+        name: "Unoffered voice",
+        voice: {
+          provider: "deepgram",
+          voiceId: "clara",
+          name: "Clara",
+          fallbackPlan: { voices: [{ provider: "openai", voiceId: "alloy", name: "Alloy", model: "TTS 1 HD" }] },
+        },
+      });
+      expect(created.statusCode).toBe(201);
+      const assistant = json<any>(created);
+      const refused = await inject({
+        method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+        headers: { cookie: ownerCookie, "if-match": created.headers.etag as string },
+      });
+      expect(refused.statusCode).toBe(422);
+      expect(json<any>(refused).error).toMatchObject({
+        code: "VOICE_NOT_IN_CATALOG",
+        details: {
+          issues: [
+            { field: "voice.voiceId", provider: "deepgram", value: "clara" },
+            { field: "voice.fallbackPlan.voices[0].model", provider: "openai", value: "TTS 1 HD" },
+          ],
+        },
+      });
+      expect(await versionsOf(assistant.id)).toHaveLength(0);
+
+      const fixed = await inject({
+        method: "PATCH", url: `/dashboard/v1/assistants/${assistant.id}/voice`,
+        headers: { cookie: ownerCookie, "if-match": created.headers.etag as string },
+        payload: {
+          voiceId: "thalia",
+          name: "Thalia",
+          fallbackPlan: { voices: [{ provider: "openai", voiceId: "alloy", name: "Alloy", model: "gpt-4o-mini-tts" }] },
+        },
+      });
+      expect(fixed.statusCode).toBe(200);
+      const published = await inject({
+        method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+        headers: { cookie: ownerCookie, "if-match": fixed.headers.etag as string },
+      });
+      expect(published.statusCode).toBe(200);
+      expect(await versionsOf(assistant.id)).toHaveLength(1);
+    });
+
     it("refuses to first-publish or restore a checkpoint captured with an unlisted model", async () => {
       const created = await createAssistant(app, ownerCookie, { name: "Checkpoint gate", model: { provider: "openai", model: "gpt-4o" } });
       const assistant = json<any>(created);
