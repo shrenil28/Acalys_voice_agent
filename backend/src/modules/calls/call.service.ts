@@ -40,6 +40,14 @@ import { serializeCall } from "./call.presenter.js";
 import type { CreateCallInput } from "./call.schemas.js";
 import type { CallAnswerKind, CallEntity, CallStatus, SubscriptionLimits } from "./call.types.js";
 import { emitPlatformEvent, emitPlatformEvents } from "../../common/events/outbox-emitter.js";
+import {
+  assertProviderCompliance,
+  handoffOverrideLayers,
+  overrideLayerComplianceIssues,
+  providerComplianceIssues,
+  type ProviderSelections,
+} from "../model-catalog/provider-compliance.js";
+import { readComplianceModeTx } from "../structured-outputs/compliance-policy.service.js";
 
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60_000;
 const DEFAULT_MAX_DISPATCH_ATTEMPTS = 8;
@@ -124,7 +132,30 @@ export class CallService {
    * Kept here rather than inlined at each admission site so the create path and the dispatcher
    * path cannot drift into two different selection policies.
    */
-  async resolveProviderAccountsTx(tx: any, orgId: string, runtime: AssistantRuntimeConfiguration) {
+  async resolveProviderAccountsTx(
+    tx: any,
+    orgId: string,
+    runtime: AssistantRuntimeConfiguration,
+    /**
+     * The Call's own override document. Judged with the snapshot because a shallow-merged
+     * `voice`/`model`/`transcriber` in it could replace an eligible provider with one that is not.
+     */
+    assistantOverrides?: Record<string, unknown> | null,
+  ) {
+    /**
+     * HIPAA provider enforcement for the Assistant a Call runs, before any account is chosen.
+     *
+     * Here because every admission path -- create, campaign, both dispatcher paths and inbound --
+     * resolves accounts through this one method. A published version from before the mode was
+     * switched on still carries whatever it carried; this is the layer that stops it running.
+     * Squad members are judged where their snapshots are resolved (`resolveSquadGraphTx`, and
+     * `CallSquadUniverseService.freezeTx` for transient Squads).
+     */
+    const mode = await readComplianceModeTx(tx, orgId);
+    assertProviderCompliance(mode, [
+      ...providerComplianceIssues(mode, runtime.snapshot),
+      ...overrideLayerComplianceIssues(mode, [{ path: "assistantOverrides", document: assistantOverrides }]),
+    ]);
     const resolution = await this.providerAccounts.resolveTx(tx, orgId);
     this.providerAccounts.assertProviderAccounts(this.providersUsedBy(runtime), resolution.accounts);
     return resolution;
@@ -285,7 +316,7 @@ export class CallService {
       // admitted Assistant version, so they share one account selection. Resolving per Call
       // would open a window in which two Calls created by the same request froze different
       // accounts because a default changed between them.
-      const providerAccounts = await this.resolveProviderAccountsTx(tx, orgId, runtime);
+      const providerAccounts = await this.resolveProviderAccountsTx(tx, orgId, runtime, input.assistantOverrides);
       await tx.insert(callRuntimeResolutions).values(
         plans.map(({ callId }) => this.runtimeResolutionValues(callId, runtime!, now, squadGraph, providerAccounts)),
       );
@@ -705,9 +736,17 @@ export class CallService {
       assistantOverrides: Record<string, unknown>;
       transientAssistant: Record<string, unknown> | null;
     }> = [];
+    /**
+     * HIPAA provider enforcement for every member, saved or inline, of every saved Squad a Call
+     * can reach -- this method loads the admitted Squad and each reachable one. Read once per Squad.
+     */
+    const complianceMode = await readComplianceModeTx(tx, orgId);
     for (const member of members) {
       const handoffTools = toolsByMember.get(member.id) ?? [];
       if (!member.assistantId) {
+        assertProviderCompliance(complianceMode, providerComplianceIssues(
+          complianceMode, (member.transientAssistant ?? {}) as ProviderSelections, member.memberName,
+        ));
         resolved.push({
           memberName: member.memberName,
           assistantId: null,
@@ -721,6 +760,7 @@ export class CallService {
       // Published versions only, and it throws rather than skipping: a Squad where one member
       // cannot resolve is a different multi-agent system than the one configured.
       const memberRuntime = await this.assistantRuntime.resolveTx(tx, orgId, member.assistantId, { source });
+      assertProviderCompliance(complianceMode, providerComplianceIssues(complianceMode, memberRuntime.snapshot, member.memberName));
       resolved.push({
         memberName: member.memberName,
         assistantId: member.assistantId,
@@ -730,6 +770,18 @@ export class CallService {
         transientAssistant: null,
       });
     }
+    /**
+     * Every override layer that could replace a member's provider once it is applied: the
+     * Squad-wide overrides, each member's own, and each handoff destination's. Judged together, so
+     * one refusal names every offending layer rather than the first one found.
+     */
+    assertProviderCompliance(complianceMode, overrideLayerComplianceIssues(complianceMode, [
+      { path: "squad.overrides", document: squad.overrides },
+      ...resolved.flatMap((member) => [
+        { path: "assistantOverrides", document: member.assistantOverrides, member: member.memberName },
+        ...handoffOverrideLayers(member.handoffTools, member.memberName),
+      ]),
+    ]));
     // Scheduled Calls choose their target when they are requested but resolve versions only
     // when they become executable. Preserve that requested entry across a later reorder; an
     // immediate Call omits the override and freezes the entry held by its locked Squad row.

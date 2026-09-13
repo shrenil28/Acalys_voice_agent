@@ -82,6 +82,12 @@ import { organizationCredentials } from "../../common/db/schema.js";
 import { hasCapability } from "../credentials/credential-policy.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import type { AssistantScopedEventType } from "../../common/events/event-catalog.js";
+import {
+  assertProviderCompliance,
+  providerComplianceIssues,
+  providerSelectionsWrittenBy,
+} from "../model-catalog/provider-compliance.js";
+import { readComplianceModeTx } from "../structured-outputs/compliance-policy.service.js";
 
 /**
  * Non-secret endpoint descriptor for audit metadata.
@@ -314,6 +320,11 @@ export class AssistantService {
         await lockTextKeys(tx, [assistantOrderKey(orgId, input.folderId ?? null)]);
         if (input.folderId) await this.assertFolder(tx, orgId, input.folderId);
 
+        // A new Assistant selects all three providers, defaults included, so all three are
+        // judged. The defaults are HIPAA-eligible, so a plain create is never refused.
+        const createMode = await readComplianceModeTx(tx, orgId);
+        assertProviderCompliance(createMode, providerComplianceIssues(createMode, { transcriber, model, voice }));
+
       const [{ count: existingCount = 0 } = { count: 0 }] = await tx
         .select({ count: sql<number>`count(*)::int` })
         .from(assistants)
@@ -498,6 +509,12 @@ export class AssistantService {
       const nextVoice = input.voice
         ? VoiceConfigSchema.parse({ ...current.voice, ...input.voice })
         : current.voice;
+      // HIPAA provider enforcement on what this write selects, never on what it merely carries.
+      const patchMode = await readComplianceModeTx(tx, orgId);
+      assertProviderCompliance(patchMode, providerComplianceIssues(
+        patchMode,
+        providerSelectionsWrittenBy(input, { transcriber: nextTranscriber, model: nextModel, voice: nextVoice }),
+      ));
       const nextAnalysis = input.analysis
         ? AnalysisConfigSchema.parse({ ...current.analysis, ...input.analysis })
         : current.analysis;
@@ -773,6 +790,12 @@ export class AssistantService {
       const nextVoice = input.voice
         ? VoiceConfigSchema.parse({ ...currentVoice, ...input.voice })
         : currentVoice;
+      // The dashboard's per-user draft path: judged exactly as a shared write is.
+      const draftMode = await readComplianceModeTx(tx, orgId);
+      assertProviderCompliance(draftMode, providerComplianceIssues(
+        draftMode,
+        providerSelectionsWrittenBy(input, { transcriber: nextTranscriber, model: nextModel, voice: nextVoice }),
+      ));
       const nextAnalysis = input.analysis
         ? AnalysisConfigSchema.parse({ ...currentAnalysis, ...input.analysis })
         : currentAnalysis;

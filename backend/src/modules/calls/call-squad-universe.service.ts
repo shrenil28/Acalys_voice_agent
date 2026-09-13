@@ -5,6 +5,15 @@ import { ApiError } from "../../common/errors/api-error.js";
 import { newId } from "../../common/security/ids.js";
 import type { SquadHandoffToolEntity } from "../squads/squad.types.js";
 import { deriveTransientSquadId } from "../runtime/runtime-squad-resolution.service.js";
+import {
+  assertProviderCompliance,
+  handoffOverrideLayers,
+  overrideLayerComplianceIssues,
+  providerComplianceIssues,
+  type ComplianceMode,
+  type ProviderSelections,
+} from "../model-catalog/provider-compliance.js";
+import { readComplianceModeTx } from "../structured-outputs/compliance-policy.service.js";
 
 /**
  * What a normalized inline Squad contributes to the frozen universe.
@@ -211,6 +220,7 @@ export class CallSquadUniverseService {
        * inline definitions it reaches expand the same universe, so they are counted together.
        */
       const normalized = new Map<string, Awaited<ReturnType<NonNullable<typeof input.resolveTransient>>>>();
+      let complianceMode: ComplianceMode | undefined;
       while (pending.length > 0) {
         const definition = pending.shift()!;
         const digest = deriveTransientSquadId(definition);
@@ -218,6 +228,27 @@ export class CallSquadUniverseService {
           throw new SquadUniverseTooLargeError("squads", budget.maxSquads);
         }
         const graph = await input.resolveTransient(definition);
+        /**
+         * HIPAA provider enforcement for an inline Squad's members, judged on the normalized
+         * snapshots -- the configuration that would actually run if a handoff reached it. Read
+         * once, and only when a transient Squad exists, so a Call without one pays nothing.
+         */
+        complianceMode ??= await readComplianceModeTx(tx, input.orgId);
+        const mode = complianceMode;
+        const transientMembers = graph.members as ReadonlyArray<{
+          memberName: string; snapshot: unknown; assistantOverrides?: unknown; handoffTools?: unknown;
+        }>;
+        assertProviderCompliance(mode, [
+          ...transientMembers.flatMap((member) => providerComplianceIssues(mode, (member.snapshot ?? {}) as ProviderSelections, member.memberName)),
+          // Every override layer that could replace a member's provider after admission.
+          ...overrideLayerComplianceIssues(mode, [
+            { path: "squad.overrides", document: graph.overrides },
+            ...transientMembers.flatMap((member) => [
+              { path: "assistantOverrides", document: member.assistantOverrides, member: member.memberName },
+              ...handoffOverrideLayers(member.handoffTools, member.memberName),
+            ]),
+          ]),
+        ]);
         normalized.set(digest, graph);
         // Nested inline definitions are discovered from the NORMALIZED members, so a transient
         // member's own destinations expand the universe exactly as a saved member's do.

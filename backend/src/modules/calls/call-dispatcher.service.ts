@@ -852,7 +852,7 @@ export class CallDispatcherService {
           // fixed at the same instant as the Assistant version and the Squad topology. A
           // failure to resolve one throws into the existing catch below and dead-letters
           // before the lease -- a Call is never admitted with an account it cannot use.
-          const providerAccounts = await this.callService.resolveProviderAccountsTx(tx, orgId, runtime);
+          const providerAccounts = await this.callService.resolveProviderAccountsTx(tx, orgId, runtime, call.assistantOverrides);
           [resolution] = await tx.insert(callRuntimeResolutions)
             .values(this.callService.runtimeResolutionValues(
               call.id, runtime, admissionAuthorityNow, squadGraph, providerAccounts,
@@ -924,7 +924,7 @@ export class CallDispatcherService {
           const squadGraph = call.squadId
             ? await this.callService.resolveSquadGraphTx(tx, orgId, call.squadId, "outbound", call.assistantId)
             : null;
-          const providerAccounts = await this.callService.resolveProviderAccountsTx(tx, orgId, runtime);
+          const providerAccounts = await this.callService.resolveProviderAccountsTx(tx, orgId, runtime, call.assistantOverrides);
           const values = this.callService.runtimeResolutionValues(
             call.id, runtime, admissionAuthorityNow, squadGraph, providerAccounts,
           );

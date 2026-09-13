@@ -26,6 +26,12 @@ import type {
   SquadMemberInput,
 } from "./squad.schemas.js";
 import { resolveEntryMemberName } from "./squad.schemas.js";
+import {
+  assertProviderCompliance,
+  providerComplianceIssues,
+  type ProviderSelections,
+} from "../model-catalog/provider-compliance.js";
+import { readComplianceModeTx } from "../structured-outputs/compliance-policy.service.js";
 import { toInternalSquad, type PublicSquadInput, type PublicSquadListQuery } from "./public-squad.schemas.js";
 import type {
   SquadEntity,
@@ -732,6 +738,21 @@ export class SquadService {
     orgId: string,
     members: readonly SquadMemberInput[],
   ): Promise<void> {
+    /**
+     * HIPAA provider enforcement for members defined inline.
+     *
+     * A transient member's configuration is selected by THIS write, so it is judged here, as the
+     * reference platform judges any configuration change. A member naming a saved Assistant is
+     * not: that Assistant is judged on its own writes and publishes, and every member is judged
+     * again at Call admission.
+     */
+    const inline = members.filter((member) => member.transientAssistant !== undefined);
+    if (inline.length > 0) {
+      const mode = await readComplianceModeTx(tx, orgId);
+      assertProviderCompliance(mode, inline.flatMap((member) =>
+        providerComplianceIssues(mode, (member.transientAssistant ?? {}) as ProviderSelections, member.memberName)));
+    }
+
     const requestedAssistantIds = [...new Set(members.flatMap((member) => member.assistantId ? [member.assistantId] : []))];
     if (requestedAssistantIds.length > 0) {
       const owned = await tx.select({ id: assistants.id }).from(assistants).where(and(
