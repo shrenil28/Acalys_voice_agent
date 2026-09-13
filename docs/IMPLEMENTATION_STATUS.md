@@ -79,7 +79,7 @@ These screens are product specifications, not evidence that their domains are co
 
 1. Finish dashboard Assistant/Tool/API-key domain integration.
 2. Complete outbox delivery, durable generic job/event infrastructure and webhooks.
-3. Provider resources, credentials, model/transcriber/voice catalogues.
+3. Provider resources, credentials, model/transcriber/voice catalogues. Credentials closed in Phase 3A.1. The model layer (catalogue, per-provider configuration at reference parity, streaming adapters, speech pipeline, fallbacks, BYOK depth, metering, presets and metrics, realtime) is the M0–M12 program; M0 (capability inventory and gap analysis) is on `phase/model-layer-m0-ledger`. See docs/MODEL_LAYER_LEDGER.md and the generated docs/MODEL_LAYER_VAPI_INVENTORY.md.
 4. Files + object storage + Knowledge Bases -- control plane delivered on `slice/files-kb-production`; runtime retrieval still deferred. See docs/FILES_KB_IMPLEMENTATION_LEDGER.md for what is and is not covered.
 5. Complete Assistant runtime configuration.
 6. Complete executable Tool platform.
