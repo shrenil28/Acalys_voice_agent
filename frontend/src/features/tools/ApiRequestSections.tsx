@@ -3,6 +3,7 @@
 import { CaseSensitive, Info, Lock, Plus } from "lucide-react";
 import { Dropdown } from "../assistants/panel-primitives";
 import { ToolCard } from "./ToolCard";
+import { useStableRowKeys } from "./stable-row-keys";
 import { SchemaBuilder } from "./SchemaBuilder";
 import { AddButton, LinkButton, ResponseBodyCard, RowDelete } from "./FunctionSections";
 import { Checkbox, TextArea, TextInput } from "./tool-form";
@@ -32,6 +33,10 @@ export function ApiRequestSections({
 }) {
   const fn = tool.fn;
   const set = (updates: Partial<FunctionConfig>) => onChange({ fn: { ...fn, ...updates } });
+  // Keyed so a row being edited survives the server replacing a new row's id on autosave.
+  const headerKeys = useStableRowKeys(fn.headers);
+  const fieldKeys = useStableRowKeys(fn.staticBodyFields);
+  const aliasKeys = useStableRowKeys(fn.aliases);
 
   return (
     <>
@@ -152,8 +157,8 @@ export function ApiRequestSections({
           </div>
         ) : (
           <div className="mt-3 space-y-2">
-            {fn.headers.map((header) => (
-              <div key={header.id} className="flex items-center gap-3">
+            {fn.headers.map((header, index) => (
+              <div key={headerKeys[index]} className="flex items-center gap-3">
                 <div className="min-w-0 flex-1">
                   <TextInput
                     value={header.name}
@@ -225,9 +230,9 @@ export function ApiRequestSections({
               <span>Value</span>
               <span />
             </div>
-            {fn.staticBodyFields.map((field) => (
+            {fn.staticBodyFields.map((field, index) => (
               <div
-                key={field.id}
+                key={fieldKeys[index]}
                 className="grid grid-cols-[1fr_140px_1fr_40px] items-center gap-3 px-4 py-2"
               >
                 <TextInput
@@ -355,8 +360,8 @@ export function ApiRequestSections({
           </p>
         ) : (
           <div className="space-y-2">
-            {fn.aliases.map((alias) => (
-              <div key={alias.id} className="flex items-center gap-3">
+            {fn.aliases.map((alias, index) => (
+              <div key={aliasKeys[index]} className="flex items-center gap-3">
                 <div className="min-w-0 flex-1">
                   <TextInput
                     value={alias.from}

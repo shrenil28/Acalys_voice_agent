@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { Dropdown, useDismiss } from "../assistants/panel-primitives";
 import { ToolCard } from "./ToolCard";
+import { useStableRowKeys } from "./stable-row-keys";
 import { Checkbox, Radio, TextArea, TextInput } from "./tool-form";
 import {
   CONDITION_OPERATORS,
@@ -31,6 +32,8 @@ export function MessagesCard({
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useDismiss(menuOpen, () => setMenuOpen(false));
+  // Keyed so a message being edited survives the server replacing a new message's id on autosave.
+  const messageKeys = useStableRowKeys(tool.messages);
 
   const setMessage = (id: string, updates: Partial<ToolMessage>) =>
     onChange({ messages: tool.messages.map((m) => (m.id === id ? { ...m, ...updates } : m)) });
@@ -131,9 +134,9 @@ export function MessagesCard({
         <p className="text-sm text-white/40">No messages configured</p>
       ) : (
         <div className="space-y-3">
-          {tool.messages.map((message) => (
+          {tool.messages.map((message, index) => (
             <MessageBlock
-              key={message.id}
+              key={messageKeys[index]}
               message={message}
               onChange={(updates) => setMessage(message.id, updates)}
               onDelete={() =>
@@ -408,6 +411,8 @@ function ConditionsBlock({
     onChange({
       conditions: message.conditions.map((c) => (c.id === id ? { ...c, ...updates } : c)),
     });
+  // Keyed so a condition being typed survives the server replacing a new condition's id on autosave.
+  const conditionKeys = useStableRowKeys(message.conditions);
 
   return (
     <div className="border-t border-zinc-800 pt-4">
@@ -434,8 +439,8 @@ function ConditionsBlock({
         <p className="mt-3 text-sm text-white/40">No conditions defined</p>
       ) : (
         <div className="mt-3 space-y-2">
-          {message.conditions.map((condition) => (
-            <div key={condition.id} className="flex items-center gap-2">
+          {message.conditions.map((condition, index) => (
+            <div key={conditionKeys[index]} className="flex items-center gap-2">
               <div className="min-w-0 flex-1">
                 <TextInput
                   value={condition.parameter}

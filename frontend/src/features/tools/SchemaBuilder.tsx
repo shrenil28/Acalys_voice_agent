@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Plus, SlidersHorizontal, Trash2 } from "lucide-react";
 import { Dropdown } from "../assistants/panel-primitives";
 import { Checkbox, TextArea, TextInput } from "./tool-form";
+import { useStableRowKeys } from "./stable-row-keys";
 import {
   SCHEMA_PROPERTY_TYPES,
   createSchemaProperty,
@@ -30,6 +31,8 @@ export function SchemaBuilder({
   showDefaultValue?: boolean;
 }) {
   const [draft, setDraft] = useState<SchemaProperty | null>(null);
+  // Keyed so a property row survives the server replacing a new property's id on autosave.
+  const propertyKeys = useStableRowKeys(block.properties);
 
   const commit = () => {
     if (!draft) return;
@@ -81,9 +84,9 @@ export function SchemaBuilder({
         </div>
       ) : (
         <ul className="space-y-2">
-          {block.properties.map((property) => (
+          {block.properties.map((property, index) => (
             <li
-              key={property.id}
+              key={propertyKeys[index]}
               className="flex items-center justify-between gap-3 rounded-lg border border-zinc-800 bg-neutral-900 px-4 py-3"
             >
               <button

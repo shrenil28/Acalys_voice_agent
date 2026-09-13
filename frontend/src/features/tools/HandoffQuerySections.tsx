@@ -8,6 +8,7 @@ import { MultiSelect } from "@/components/dashboard/MultiSelect";
 import { useSelectableFiles } from "@/features/files/use-selectable-files";
 import { INITIAL_ASSISTANTS } from "@/features/assistants/use-assistants";
 import { ToolCard } from "./ToolCard";
+import { useStableRowKeys } from "./stable-row-keys";
 import { ParametersCard } from "./ToolExecutionSections";
 import { TextArea, TextInput } from "./tool-form";
 import {
@@ -34,6 +35,8 @@ export function HandoffSections({
 }) {
   const destinations = tool.handoff.destinations;
   const setDestinations = (next: HandoffDestination[]) => onChange({ handoff: { destinations: next } });
+  // Keyed so a row survives the server replacing a new destination's id on autosave.
+  const destinationKeys = useStableRowKeys(destinations);
 
   return (
     <>
@@ -64,9 +67,9 @@ export function HandoffSections({
           </div>
         ) : (
           <div className="space-y-3">
-            {destinations.map((destination) => (
+            {destinations.map((destination, index) => (
               <HandoffDestinationEditor
-                key={destination.id}
+                key={destinationKeys[index]}
                 destination={destination}
                 onChange={(updates) =>
                   setDestinations(
@@ -197,6 +200,8 @@ export function QuerySections({
 }) {
   const bases = tool.query.knowledgeBases;
   const setBases = (next: KnowledgeBase[]) => onChange({ query: { knowledgeBases: next } });
+  // Keyed so an open file picker survives the server replacing a new knowledge base's id on autosave.
+  const baseKeys = useStableRowKeys(bases);
 
   return (
     <ToolCard
@@ -225,7 +230,7 @@ export function QuerySections({
         ) : (
           bases.map((base, index) => (
             <KnowledgeBaseEditor
-              key={base.id}
+              key={baseKeys[index]}
               base={base}
               index={index}
               onChange={(updates) =>

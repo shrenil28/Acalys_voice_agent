@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Phone, Plus } from "lucide-react";
 import { ToolCard } from "./ToolCard";
+import { useStableRowKeys } from "./stable-row-keys";
 import { useDismiss } from "../assistants/panel-primitives";
 import { DestinationEditor } from "./DestinationEditor";
 import { VoicemailSections } from "./VoicemailSections";
@@ -91,6 +92,8 @@ function DestinationsCard({
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useDismiss(menuOpen, () => setMenuOpen(false));
+  // Keyed so a row survives the server replacing a new destination's id on autosave.
+  const destinationKeys = useStableRowKeys(tool.destinations);
 
   const add = (kind: DestinationKind) => {
     setMenuOpen(false);
@@ -145,9 +148,9 @@ function DestinationsCard({
         </div>
       ) : (
         <div className="space-y-3">
-          {tool.destinations.map((destination) => (
+          {tool.destinations.map((destination, index) => (
             <DestinationEditor
-              key={destination.id}
+              key={destinationKeys[index]}
               destination={destination}
               onChange={(updates: Partial<ToolDestination>) =>
                 onChange({
