@@ -1,0 +1,330 @@
+# Model layer program: ledger
+
+Opened 13 September 2026. Branch `phase/model-layer-m0-ledger`, from `main` at `c981a69`.
+
+Read this before touching the model, transcriber or voice configuration, the provider registry,
+a runtime adapter, or anything that decides which model a Call speaks through.
+
+---
+
+## The defect this program closes
+
+The provider **account** half of the platform is production-grade (Phase 3A.1, closed): encrypted
+per-organization credentials, verification on save, accounts frozen at admission, worker-only
+decryption, ownership-classified failures, voice fallback. The **model** half is not.
+
+| Defect | Evidence |
+| --- | --- |
+| A model is a free string nobody checks. `gpt-4o-mni` publishes and fails in front of a caller. | `ModelConfigSchema.model` and `TranscriberConfigSchema.model` in `backend/src/modules/assistants/assistant.schemas.ts` are `z.string()`. `OpenAIModelAdapter` passes `input.model` straight to the provider. |
+| There is no model, voice or language catalogue. The dashboard invents one. | `GET /dashboard/v1/catalog/providers` serves providers only. `ModelSettingsPanel.tsx`, `TranscriberSettingsPanel.tsx`, `VoiceSettingsPanel.tsx`, `features/squads/squad-metrics.ts` and `features/voice-library/voice-library-data.ts` hold hard-coded lists with made-up latency and cost figures. This is the frontend-constants problem constitution §98 names. |
+| Three sources of provider truth still disagree. | Registry catalogues model 18 · transcriber 13 · voice 19. The Assistant schema accepts 6 · 5 · 10. The runtime executes 1 · 1 · 4. |
+| Adapters are wired by hand. | `backend/src/bin/runtime-worker.ts` constructs `DeepgramTranscriberAdapter` and `OpenAIModelAdapter` directly. `provider-voice-adapter.ts` is an if/else over providers with its own `EXECUTABLE_VOICE_PROVIDERS` set. |
+| The model reply is not streamed. | `ModelAdapter.generate()` in `runtime-adapters.ts` waits on `collect()`, so TTS cannot start until the whole reply exists. |
+| There is no speech-shaping or turn-taking layer. | No chunk/format plan, no flush, no start/stop speaking plans (`runtime/effective-member/merge-policies.ts` marks both "no Acalys representation yet"), no denoising. |
+| Only the voice can fall back. | `runtime-provider-recovery.ts` retries the model and transcriber but has no plan for either. |
+| There are no custom providers, and BYOK is shallow. | No custom LLM, custom transcriber or custom voice. No Azure OpenAI, no Bedrock, no per-Assistant or per-Call credential. |
+| Usage is wall-clock only. | `recordCallDuration` writes seconds per provider account. Tokens, characters, audio seconds and prices are not recorded. |
+| Compliance mode does not reach provider selection. | `organizations.compliance_mode` (migration `0086`) governs structured-output storage only. |
+
+---
+
+## Target and method
+
+**Target (user direction, 13 September 2026): parity with the reference platform at full depth.**
+Every capability its model layer documents is the floor.
+
+**Method:** capability inventory, then an Acalys-native design, then production behaviour.
+
+- The **reference platform** is the capability source, never the architectural source.
+- **Dograh** (open source) was studied as a reference for *how* a model layer is implemented. See
+  "Rejected patterns" for what is deliberately not taken from it.
+
+**Sources, retrieved 13 September 2026:**
+
+- **Field inventory:** [`MODEL_LAYER_VAPI_INVENTORY.md`](MODEL_LAYER_VAPI_INVENTORY.md), generated from
+  `https://api.vapi.ai/api-json` by `scripts/generate-vapi-model-inventory.mjs`. Regenerate it; never
+  hand-edit it. The file records the spec's SHA-256, so a later diff shows exactly what changed upstream.
+- **Behaviour** that the spec cannot express, taken from `docs.vapi.ai`:
+  - Custom providers: `customization/custom-llm/using-your-server`, `customization/tool-calling-integration`,
+    `customization/custom-transcriber`, `customization/custom-voices/custom-tts`.
+  - Speech pipeline: `customization/voice-pipeline-configuration`, `customization/speech-configuration`,
+    `assistants/voice-formatting-plan`, `assistants/flush-syntax`, `assistants/pronunciation-dictionaries`,
+    `customization/custom-keywords`, `customization/multilingual`,
+    `documentation/assistants/conversation-behavior/background-speech-denoising`.
+  - Fallbacks: `voice-fallback-plan`, `customization/transcriber-fallback-plan`.
+  - Providers and keys: `openai-realtime`, `providers/model/azure-openai`, `providers/model/anthropic-bedrock`,
+    `customization/provider-keys`, `providers/integrations`, plus the model, transcriber and voice
+    provider overviews.
+  - Model intelligence: `assistants/model-intelligence/{overview,presets,metrics-methodology,understanding-cost}`.
+  - Compliance: `security-and-privacy/{hipaa,zero-data-retention,eu-region}`.
+
+---
+
+## Configuration design rules
+
+User direction, 13 September 2026: *unique, but with every field, easy to use, and no complexity
+added only to be different.* These rules govern every round.
+
+1. **Every field, nothing dropped.** Each inventory field has exactly one home in the Acalys shape. A
+   field-coverage contract test walks the inventory and fails on any field with no mapping.
+2. **Keep good names.** Where the reference name is clear (`temperature`, `maxTokens`, `voiceId`,
+   `fallbackPlan`, `startSpeakingPlan`, `keyterm`), Acalys uses it.
+3. **Change only what is actually confusing, and record why** in the rename table below.
+4. **Simple by default, deep on demand.**
+   - Only the provider plus the model or `voiceId` are required, and every default comes from the reference platform.
+   - New Assistants start from the Balanced preset.
+   - Advanced plans stay behind Advanced in the existing dashboard tabs.
+5. **Same shape everywhere.** Primary, fallback, Squad-member override and per-Call override accept the
+   identical per-provider object.
+6. **No abstraction without a customer benefit.** Adding a provider means one registry entry, one
+   catalogue entry, one adapter file and its tests. No plugin framework and no configuration DSL.
+7. **Differentiate only where the customer feels it:**
+   - errors that name the field, the allowed range and the replacement;
+   - fallbacks and credentials resolved before the Call starts;
+   - measured metrics rather than estimates presented as fact;
+   - secrets that never leave the worker;
+   - compliance that is enforced.
+
+Reference-shaped JSON is accepted by an optional **import converter** at the API edge and converted
+once. It is never a second internal model.
+
+### Renames: the initial set
+
+Each row is a rename the rules justify. M1/M2 may add rows; every addition needs its own reason.
+
+| Reference | Acalys | Why |
+| --- | --- | --- |
+| `11labs` | `elevenlabs` | A digit-leading abbreviation of a brand name. Acalys already stores `elevenlabs` in the registry and in credentials. |
+| `deep-seek` | `deepseek` | The provider's own name has no hyphen, and every other reference key follows the brand spelling. |
+| `custom-llm`, `custom-transcriber`, `custom-voice` | `provider: "custom"` inside `model`, `transcriber` and `voice` | Three spellings for one idea. The kind is already the enclosing object. |
+| region suffix `gpt-5.4:eastus2` | `model: "gpt-5.4"` + `region: "eastus2"` | Two facts packed into one string cannot be validated, filtered or defaulted independently. The suffix form stays accepted on import. |
+| `server.secret` (legacy) | not carried | The reference marks it legacy and backward-compatible only. `credentialId` covers the same need without an inline secret. |
+
+**Registry keys that differ from the reference.** Resolution of each is due in M1.
+
+| Reference | Registry today | Proposed resolution |
+| --- | --- | --- |
+| `together-ai` | `together` | Keep `together`. It is clear, and credentials may already reference it. Map on import. |
+| `perplexity-ai` | `perplexity` | Keep `perplexity`. Map on import. |
+| `rime-ai` | `rime` | Keep `rime`. It is already Assistant-selectable. Map on import. |
+| model `google` | `gemini` (model) and `google` (transcriber) | One Google AI account serves both, so the split is confusing. Converge on `google`, with `gemini` superseded (`catalogEnabled: false`, as `vapi` already is). Needs a forward migration for any stored `gemini` credential. |
+| (no reference equivalent) | `whisper` (transcriber, selectable) | Superseded by `openai` transcriber models. Stop offering it, and keep the row for stored configuration. |
+| `vapi` model, transcriber and voice | `acalys` (voice) | The managed Acalys offering. Model and transcriber managed variants are future catalogue entries, not new providers. |
+
+---
+
+## Capability gap: providers
+
+Columns: **Cat.** = catalogued · **Sel.** = Assistant-selectable · **Exec.** = runtime-executable ·
+**Key** = organization credential (`probe` verified on save · `stored` held without a probe · `none` not holdable).
+Counts come from `PROVIDER_REGISTRY` on this branch.
+
+### Model (reference 17 union members, plus `azure-openai` and `mistral` in the docs)
+
+| Reference | Registry | Cat. | Sel. | Exec. | Key | Gap |
+| --- | --- | --- | --- | --- | --- | --- |
+| `openai` | `openai` | ✓ | ✓ | ✓ | probe | Streaming, `fallbackModels`, reasoning, prompt caching, region |
+| `anthropic` | `anthropic` | ✓ | ✓ |  | probe | Adapter (first-party SDK), thinking |
+| `anthropic-bedrock` | `anthropic-bedrock` | ✓ |  |  | none | Adapter, AWS STS credential |
+| `azure-openai` (credential) | `azure-openai` | ✓ |  |  | none | Credential (endpoint, region, deployments), region routing |
+| `google` | `gemini` | ✓ |  |  | probe | Key convergence, adapter, `realtimeConfig` |
+| `groq` | `groq` | ✓ | ✓ |  | probe | Adapter (OpenAI-compatible) |
+| `together-ai` | `together` | ✓ | ✓ |  | none | Adapter, credential |
+| `anyscale` | `anyscale` | ✓ | ✓ |  | none | Adapter, credential |
+| `openrouter` | `openrouter` | ✓ |  |  | probe | Adapter, selectable |
+| `deepinfra` | `deepinfra` | ✓ |  |  | none | Adapter, credential |
+| `perplexity-ai` | `perplexity` | ✓ |  |  | none | Adapter, credential |
+| `cerebras` | `cerebras` | ✓ |  |  | none | Adapter, credential |
+| `deep-seek` | `deepseek` | ✓ |  |  | none | Adapter, credential |
+| `xai` | `xai` | ✓ |  |  | none | Adapter, credential |
+| `mistral` (docs) | `mistral` | ✓ |  |  | probe | Adapter, selectable |
+| `inflection-ai` | `inflection-ai` | ✓ |  |  | none | Adapter, credential |
+| `minimax` | `minimax` | ✓ |  |  | none | Adapter, credential |
+| `custom-llm` | `custom-llm` | ✓ | ✓ |  | none | Streaming contract, server/auth, SSRF |
+| `vapi` | (managed) | | | | | Managed model entry (reserved) |
+
+### Transcriber (reference 14)
+
+| Reference | Registry | Cat. | Sel. | Exec. | Key | Gap |
+| --- | --- | --- | --- | --- | --- | --- |
+| `deepgram` | `deepgram` | ✓ | ✓ | ✓ | probe | Keywords/keyterm, EOT fields, redaction, `fallbackPlan` |
+| `assembly-ai` | `assembly-ai` | ✓ | ✓ |  | probe | Adapter, turn-detection fields |
+| `openai` | `openai` | ✓ |  |  | probe | Adapter, selectable |
+| `azure` | `azure` | ✓ |  |  | none | Adapter, credential |
+| `google` | `google` | ✓ |  |  | none | Adapter, credential |
+| `gladia` | `gladia` | ✓ | ✓ |  | none | Adapter, credential |
+| `speechmatics` | `speechmatics` | ✓ | ✓ |  | none | Adapter, credential |
+| `soniox` | `soniox` | ✓ |  |  | none | Adapter, credential |
+| `cartesia` | `cartesia` | ✓ |  |  | probe | Adapter, selectable |
+| `11labs` | `elevenlabs` | ✓ |  |  | probe | Adapter, selectable |
+| `talkscriber` | `talkscriber` | ✓ |  |  | none | Adapter, credential |
+| `xai` | `xai` | ✓ |  |  | none | Adapter, credential |
+| `custom-transcriber` | (absent) |  |  |  |  | WebSocket contract, `server`, SSRF |
+| `vapi` | (managed) | | | | | Managed transcriber entry (reserved) |
+| (none) | `whisper` | ✓ | ✓ |  | none | Supersede (see renames) |
+
+### Voice (reference 20)
+
+| Reference | Registry | Cat. | Sel. | Exec. | Key | Gap |
+| --- | --- | --- | --- | --- | --- | --- |
+| `vapi` | `acalys` | ✓ | ✓ | ✓ | none | Pronunciation dictionaries |
+| `deepgram` | `deepgram` | ✓ | ✓ | ✓ | probe | `mipOptOut`, chunk plan |
+| `openai` | `openai` | ✓ | ✓ | ✓ | probe | `instructions`, chunk plan |
+| `11labs` | `elevenlabs` | ✓ | ✓ | ✓ | probe | style, speaker boost, latency, SSML, dictionaries |
+| `cartesia` | `cartesia` | ✓ | ✓ |  | probe | Adapter, generation config, dictionaries |
+| `azure` | `azure` | ✓ | ✓ |  | none | Adapter, credential |
+| `playht` | `playht` | ✓ | ✓ |  | none | Adapter, credential |
+| `rime-ai` | `rime` | ✓ | ✓ |  | none | Adapter, credential |
+| `lmnt` | `lmnt` | ✓ | ✓ |  | none | Adapter, credential |
+| `hume` | `hume` | ✓ |  |  | none | Adapter, credential |
+| `inworld` | `inworld` | ✓ |  |  | none | Adapter, credential |
+| `microsoft` | `microsoft` | ✓ |  |  | none | Adapter, credential |
+| `minimax` | `minimax` | ✓ |  |  | none | Adapter, credential |
+| `neuphonic` | `neuphonic` | ✓ |  |  | none | Adapter, credential |
+| `sesame` | `sesame` | ✓ |  |  | none | Adapter, credential |
+| `smallest-ai` | `smallest-ai` | ✓ |  |  | none | Adapter, credential |
+| `wellsaid` | `wellsaid` | ✓ |  |  | none | Adapter, credential |
+| `xai` | `xai` | ✓ |  |  | none | Adapter, credential |
+| `tavus` | (absent) |  |  |  |  | Catalogue, adapter, credential |
+| `custom-voice` | (absent) |  |  |  |  | HTTP PCM contract, `server`, SSRF |
+| (superseded) | `vapi` | ✓ (disabled) | ✓ |  | none | Already superseded by `acalys` |
+
+## Capability gap: behaviour
+
+| Capability | Reference behaviour (source) | Acalys today | Round |
+| --- | --- | --- | --- |
+| Model catalogue and lifecycle | Strict enums for native providers; free text for aggregators and custom; old dated models kept (spec) | None | M1–M2 |
+| Parameter ranges | `temperature` 0–2, `maxTokens` 50–10000, per-provider voice and transcriber ranges (spec) | `maxTokens` 1–1,000,000; voice `speed` 0.25–4 for every provider | M2 |
+| Reasoning, thinking, prompt caching | OpenAI `reasoningEffort` and `promptCacheRetention`/`Key`; Anthropic `thinking.budgetTokens` 1024–100000 with `maxTokens > budget` (spec) | None | M1–M2, M7 |
+| Streaming model output | Custom LLM contract is SSE; TTS starts on partial text (docs) | `collect()` | M3 |
+| Chunk and format plan | `minCharacters` 1–80, 15 punctuation boundaries, 14-step formatter, `numberToDigitsCutoff`, exact/regex replacements (spec, `voice-formatting-plan`) | Fixed 1,800-character splitter | M3 |
+| Flush syntax | `<flush />` sends preceding text immediately (`flush-syntax`) | None | M3 |
+| TTS caching | `cachingEnabled`, default true (spec) | None | M3 |
+| Start-speaking plan | `waitSeconds`, smart endpointing, transcription endpointing, custom rules, with a documented priority order (`voice-pipeline-configuration`) | Deferred marker | M4 |
+| Stop-speaking plan | `numWords` (0 = VAD), `voiceSeconds`, `backoffSeconds`, acknowledgement and interruption phrases (spec, docs) | Deferred marker | M4 |
+| Background denoising | Smart (Krisp) plus Fourier parameters (spec, docs) | `backgroundSound` only | M4 |
+| Transcriber fallback | Manual list, then auto fallback, then end; endpointing degrades to heuristic (`transcriber-fallback-plan`) | None | M5 |
+| Model fallback | OpenAI `fallbackModels[]` (spec) | Retry only | M5 |
+| Voice fallback | Ordered list, end when exhausted (`voice-fallback-plan`) | ✓ (max 4 voices) | M5 parity check |
+| Custom LLM | OpenAI chat-completions request, SSE response, tool calls, API key or OAuth2 client credentials, `metadataSendMode`, `timeoutSeconds` (docs, spec) | Selectable, not executable | M7c |
+| Custom transcriber | WebSocket `start` message, stereo 16 kHz linear16, `transcriber-response` final/partial (`custom-transcriber`) | None | M7f |
+| Custom voice | POST `voice-request`; raw mono 16-bit LE PCM at the requested rate (`custom-tts`) | None | M7f |
+| BYOK breadth | About 40 model-layer credential types; a validated key means the provider bills the customer (`provider-keys`) | 10 probed providers | M6 |
+| Azure OpenAI | Endpoint, key, optional APIM key, region, deployment names equal to model ids, region-qualified ids, never out-of-region fallback (`azure-openai`) | None | M6 |
+| Anthropic Bedrock | `aws-sts` role ARN plus optional external id, or IAM keys, over 7 regions (`anthropic-bedrock`, spec) | None | M6 |
+| Custom credential | Bearer, OAuth2 or HMAC, plus optional public-key encryption plan (spec) | Server-auth credentials exist for webhooks and Tools | M6 |
+| Per-Assistant and per-Call credentials | `credentialIds[]`, inline `credentials[]` (spec) | None | M6 |
+| HIPAA provider enforcement | Org-level; non-compliant model, voice or transcriber rejected on configuration change (`hipaa`) | `compliance_mode` exists; storage only | M2 |
+| Zero data retention | Org add-on, content not retained, metadata kept, mutually exclusive with HIPAA (`zero-data-retention`) | None | Recorded for the compliance program; out of M-scope |
+| Keywords and keyterms | Deepgram `word:intensifier` integers (Nova-2 and older), `keyterm` phrases (Nova-3); AssemblyAI ≤100 keyterms ≤50 chars (`custom-keywords`) | None | M2, M7d |
+| Multilingual | Auto-detect on Deepgram `multi`, Google, Gladia; Azure `multilingual-auto` voice (`multilingual`) | None | M1–M2 |
+| Pronunciation dictionaries | ElevenLabs phoneme/alias, Cartesia sounds-like/IPA on sonic-3 (`pronunciation-dictionaries`) | None | M7e |
+| Presets and metrics | Balanced (default), High Intelligence, Ultra Fast, Cost Saver; weekly latency medians, cost estimates, quality scores (`model-intelligence/*`) | Fabricated frontend figures | M9 |
+| Voice library | Browse, filter, preview, copy voice id (voice overview) | Fixture-backed frontend | M10, M12 |
+| Realtime speech-to-speech | OpenAI Realtime (voice restrictions, no transcriber, no KB); Gemini Live (`openai-realtime`, spec) | None | M11 |
+| Usage and cost | Per component: audio minutes, tokens, characters (`understanding-cost`) | Seconds per account | M8 |
+| EU region and data residency | One region per organization, isolated endpoints (`eu-region`) | Deployment-level concern | Recorded; not a model-layer round |
+
+## Where the reference docs and spec disagree
+
+Found while building the inventory. Where they conflict, **the spec is authoritative for shape** and the
+**docs for behaviour**. Each divergence is resolved deliberately in the named round, never by
+whichever source was read last.
+
+| Topic | Docs say | Spec says | Resolution |
+| --- | --- | --- | --- |
+| Krisp smart endpointing | A provider, with `threshold` 0–1 (default 0.5) | `smartEndpointingPlan` is one of `vapi`, `livekit`, `custom-endpointing-model`; there is no Krisp schema | M4: support audio-based endpointing as a documented capability; confirm the field shape before publishing it |
+| Smart denoising default | `smartDenoisingPlan.enabled` default `false` | default `true` | M4: default **off**. Silently altering a caller's audio is the conservative thing not to do |
+| Deepgram `eotThreshold` | Guidance mentions 0.9–1.0 | max `0.9` | M2: enforce the spec range |
+| Custom TTS sample rates | Required-field table lists 8000/16000/22050/24000 | (not in spec); the docs' own sample server also accepts 44100 | M7f: request only the four documented rates |
+| Model provider count | 18 (includes `azure-openai`, `mistral`) | 17 union members | Azure OpenAI is a credential plus region routing on `openai`; Mistral needs its own model schema in M1 |
+| Voice provider count | 18 | 20 (adds `custom-voice`, `tavus`) | Both are in scope |
+| Transcriber provider count | 12 | 14 (adds `custom-transcriber`, `vapi`) | Both are in scope; `vapi` maps to a managed entry |
+
+---
+
+## Rejected patterns
+
+Taken from Dograh as a code reference and deliberately **not** adopted. Each would regress something
+Acalys already guarantees.
+
+| Pattern | Why rejected |
+| --- | --- |
+| Provider API keys stored as plaintext JSON in an organization configuration row | Phase 3A.1 guarantees AES-256-GCM with bound AAD and worker-only decryption. |
+| `api_key: str \| list[str]` with `random.choice` on every read | Load spreading that silently changes which account pays per request, and cannot be frozen into Call history. |
+| `model: str` everywhere, with `allow_custom_input` on every field | This is the free-string defect this program closes. Custom input is a per-provider decision with a recorded reason. |
+| if/elif factories keyed on the provider string | A missed branch is a runtime 400, not a build failure. Registrations must equal the registry's executable kinds by test. |
+| No cross-provider fallback | Acalys already has voice fallback; the program extends it. |
+| Mutable organization configuration applied directly to runs | Acalys admits a frozen published version and never reads drafts at runtime. |
+
+---
+
+## Round plan
+
+One round per branch and PR, accepted only on green merged CI.
+**Order rule (approved 13 September 2026):** the adapter factory and streaming contract (M3) come
+before provider breadth (M7).
+
+| Round | Scope |
+| --- | --- |
+| **M0** | This ledger, the generated inventory and its generator. Docs and tooling only. |
+| M1 | Catalogue: registry breadth to the reference provider set; models, voices and languages with capabilities, lifecycle, `customModelPolicy`, HIPAA eligibility, regions; `model_catalog_entries` projection with a sync test; catalogue endpoint; key-naming resolutions above. |
+| M2 | Per-provider configuration schemas at reference ranges and defaults; field-coverage test; import converter; publish and admission gates; compliance-mode provider enforcement including fallbacks and Squad members. |
+| M3 | Adapter factory; streaming `ModelAdapter`; per-provider voice adapters; chunk/format engine; flush; TTS cache. |
+| M4 | Endpointing engine, stop-speaking plan, `waitSeconds`, denoising; removes the deferred markers with Squad merge semantics. |
+| M5 | Transcriber fallback (manual and auto), model `fallbackModels`, voice-plan parity. |
+| M6 | BYOK depth: credential breadth, Azure OpenAI with region routing, Bedrock STS, custom credential, per-Assistant and per-Call credentials, customer-paid usage. |
+| M7a–f | Provider breadth waves: the OpenAI-compatible family; Anthropic, Bedrock and Google; custom LLM; transcribers; voices; custom transcriber and custom voice. |
+| M8 | Metering (tokens, characters, audio seconds), append-only prices, admission quotas, per-turn latency. |
+| M9 | Presets and weekly performance metrics measured from Acalys Calls. |
+| M10 | Provider resource sync (voice libraries, model-list drift) and the voice-library endpoint. |
+| M11 | Realtime speech-to-speech (OpenAI Realtime, Gemini Live). |
+| M12 | Dashboard onto the backend catalogue with no visual redesign. |
+
+## Decisions (settled 13 September 2026)
+
+1. **Off-catalogue models.**
+   - A new publish is refused.
+   - Already-published versions are still admitted, with an internal `model.catalog.unlisted` event.
+   - Deprecated models stay selectable. Only `retired` models are refused at admission.
+   - Bring-your-own models (custom LLM and the free-text providers) are never catalogue-checked. They are validated only for URL, SSRF and credential resolution.
+2. **Free-text model names.** Allowed for custom LLM, OpenRouter, Together, DeepInfra, Anyscale and Perplexity. Every other provider uses a strict catalogue.
+3. **Order.** M3 before M7.
+
+## Invariants this program must not break
+
+These are already true and already tested. Every round keeps them.
+
+- The managed `acalys` voice bills Acalys' platform Deepgram account, never an organization's own Deepgram key.
+- Verification-on-save has three outcomes: an authoritative 401 refuses, and everything else stores `unverified` with a reason.
+- `PROVIDER_REGISTRY` and `provider_catalog_entries` are held equal by an integration test; never add a provider to only one.
+- The worker receives secrets as a lookup function, never as a serializable record of keys.
+- Recovery is refused once audio has reached the caller.
+- Published snapshot fields added later are optional with no default, because snapshots are hashed.
+- A credential deleted between admission and execution is refused, never replaced by the platform account.
+
+---
+
+## M0 result
+
+**Produced:**
+
+- `docs/MODEL_LAYER_LEDGER.md`: this document.
+- `docs/MODEL_LAYER_VAPI_INVENTORY.md`: the generated field inventory covering every model, transcriber
+  and voice schema, their fallback, chunk, format, server and auth sub-schemas, the speech-pipeline plans,
+  and every model-layer credential DTO.
+- `scripts/generate-vapi-model-inventory.mjs`: the dependency-free generator.
+
+**Evidence** (labels per the constitution: implemented / executed-pass / executed-fail / unverified):
+
+| Check | Result |
+| --- | --- |
+| Generator runs against the live spec | executed-pass |
+| Output deterministic for a fixed spec (generated twice from one saved copy, byte-identical) | executed-pass |
+| Registry counts in the gap tables read from `PROVIDER_REGISTRY` on this branch, not from memory | executed-pass |
+| `scripts/verify-repository.sh` on a CI-equivalent checkout (tracked files plus this round's new files only) | executed-pass. It fails in a developer working tree, but only on the git-ignored `backend/node_modules/@ffmpeg-installer/ffmpeg/.env`; that path is not part of any checkout |
+| Ledger's docs-vs-spec claims re-read from the generated inventory (`SmartDenoisingPlan.enabled` default `true`; `smartEndpointingPlan` has no Krisp member; `eotThreshold` max 0.9) | executed-pass |
+| Canonical CI on the PR head | unverified until the PR runs |
+
+**Known limitations:** none for a docs-and-tooling round. Every gap above is scheduled into a named
+round; none is deferred without one.
