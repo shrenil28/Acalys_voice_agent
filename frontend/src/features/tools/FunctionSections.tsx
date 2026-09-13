@@ -17,6 +17,7 @@ import {
 import { cn } from "@/lib/utils";
 import { Dropdown, Slider, Toggle } from "../assistants/panel-primitives";
 import { ToolCard } from "./ToolCard";
+import { useStableRowKeys } from "./stable-row-keys";
 import { ParametersCard } from "./ToolExecutionSections";
 import { Checkbox, TextArea, TextInput } from "./tool-form";
 import { VariableTemplateEditor } from "@/features/variables/VariableTemplateEditor";
@@ -41,6 +42,9 @@ export function FunctionSections({
 }) {
   const fn = tool.fn;
   const set = (updates: Partial<FunctionConfig>) => onChange({ fn: { ...fn, ...updates } });
+  // Keyed so a row being edited survives the server replacing a new row's id on autosave.
+  const fieldKeys = useStableRowKeys(fn.staticBodyFields);
+  const aliasKeys = useStableRowKeys(fn.aliases);
 
   return (
     <>
@@ -70,9 +74,9 @@ export function FunctionSections({
               <span>Value</span>
               <span />
             </div>
-            {fn.staticBodyFields.map((field) => (
+            {fn.staticBodyFields.map((field, index) => (
               <div
-                key={field.id}
+                key={fieldKeys[index]}
                 className="grid grid-cols-[1fr_140px_1fr_40px] items-center gap-3 px-4 py-2"
               >
                 <TextInput
@@ -143,8 +147,8 @@ export function FunctionSections({
           </p>
         ) : (
           <div className="space-y-2">
-            {fn.aliases.map((alias) => (
-              <div key={alias.id} className="flex items-center gap-3">
+            {fn.aliases.map((alias, index) => (
+              <div key={aliasKeys[index]} className="flex items-center gap-3">
                 <div className="min-w-0 flex-1">
                   <TextInput
                     value={alias.from}
@@ -196,6 +200,8 @@ export function ResponseBodyCard({
   set: (updates: Partial<FunctionConfig>) => void;
 }) {
   const [editing, setEditing] = useState<string | null>(null);
+  // Keyed so a variable being typed survives the server replacing a new variable's id on autosave.
+  const variableKeys = useStableRowKeys(fn.responseVariables);
 
   const update = (id: string, updates: Partial<FunctionConfig["responseVariables"][number]>) =>
     set({
@@ -220,8 +226,8 @@ export function ResponseBodyCard({
             <span>Actions</span>
           </div>
 
-          {fn.responseVariables.map((variable) => (
-            <div key={variable.id} className="border-b border-zinc-800/60 last:border-b-0">
+          {fn.responseVariables.map((variable, index) => (
+            <div key={variableKeys[index]} className="border-b border-zinc-800/60 last:border-b-0">
               <div className="grid grid-cols-[1fr_140px_110px_80px] items-center gap-3 px-4 py-2">
                 <input
                   value={variable.name}
@@ -369,6 +375,8 @@ export function ServerSettingsCard({
 }) {
   const fn = tool.fn;
   const set = (updates: Partial<FunctionConfig>) => onChange({ fn: { ...fn, ...updates } });
+  // Keyed so a header being typed survives the server replacing a new header's id on autosave.
+  const headerKeys = useStableRowKeys(fn.headers);
 
   return (
       <ToolCard
@@ -462,8 +470,8 @@ export function ServerSettingsCard({
               </div>
             ) : (
               <div className="mt-3 space-y-2">
-                {fn.headers.map((header) => (
-                  <div key={header.id} className="flex items-center gap-3">
+                {fn.headers.map((header, index) => (
+                  <div key={headerKeys[index]} className="flex items-center gap-3">
                     <div className="min-w-0 flex-1">
                       <TextInput
                         value={header.name}
