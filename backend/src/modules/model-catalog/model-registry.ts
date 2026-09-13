@@ -1,5 +1,6 @@
 import { PROVIDER_REGISTRY, type ProviderKind } from "../provider-catalog/provider-registry.js";
 import { REFERENCE_CATALOG, type ReferenceValueSet } from "./reference-catalog.generated.js";
+import { DEEPGRAM_VOICES } from "./deepgram-voices.js";
 
 /**
  * The model catalogue: which models, languages and voices each provider offers, and whether it
@@ -7,7 +8,8 @@ import { REFERENCE_CATALOG, type ReferenceValueSet } from "./reference-catalog.g
  *
  * Built from two declarations rather than restating either. `PROVIDER_REGISTRY` decides which
  * providers exist in Acalys; `REFERENCE_CATALOG` (generated from the reference platform's
- * published API, never hand-edited) supplies the lists. This file only records how the two
+ * published API, never hand-edited) supplies the model and language lists. Voice ids are the one
+ * exception, served from provider-owned sources only (see `voiceIdsFor`). This file only records how the two
  * line up, and every place they do not is a named decision with a reason. The tests in
  * `model-catalog.spec.ts` fail when either side changes without this file being updated.
  *
@@ -123,6 +125,26 @@ export const PROVIDERS_WITHOUT_REFERENCE_LISTS: Readonly<Record<string, string>>
 const valueSet = (reference: ReferenceValueSet | null): CatalogValueSet | null =>
   reference && { values: reference.values, acceptsUnlisted: reference.openEnded };
 
+/**
+ * A provider's voice ids, never taken from the reference platform.
+ *
+ * Its voice lists are that platform's own preset names (`burt`, `jennifer`), not the provider's
+ * voice ids, so serving them would offer customers voices their provider account does not have.
+ * Deepgram's come from Deepgram's documented model list; every other provider takes the id from
+ * the customer's own voice library, so the list is empty and open. A provider that takes no voice
+ * id at all keeps `null`.
+ */
+function voiceIdsFor(providerKey: string, reference: ReferenceValueSet | null): CatalogValueSet | null {
+  if (!reference) return null;
+  if (providerKey === "deepgram") {
+    // Aura-2 names only: a voice without a `model` uses aura-2, so offering the four names only the
+    // first generation has (`stella`, `perseus`, `angus`, `helios`) would offer voices that are then
+    // refused at publish. Stored first-generation ids stay valid; `deepgram-voices.ts` judges those.
+    return { values: Object.keys(DEEPGRAM_VOICES["aura-2"]), acceptsUnlisted: false };
+  }
+  return { values: [], acceptsUnlisted: true };
+}
+
 function buildCatalog(): readonly ProviderModelCatalog[] {
   const referenceByPair = new Map<string, (typeof REFERENCE_CATALOG)[number]>();
   for (const reference of REFERENCE_CATALOG) {
@@ -146,7 +168,7 @@ function buildCatalog(): readonly ProviderModelCatalog[] {
             referenceProvider: reference.referenceProvider,
             models: valueSet(reference.models),
             languages: valueSet(reference.languages),
-            voices: valueSet(reference.voiceIds),
+            voices: voiceIdsFor(entry.providerKey, reference.voiceIds),
           };
         }
         // An empty reason is never valid; the unit suite fails on it. Not thrown here, because a

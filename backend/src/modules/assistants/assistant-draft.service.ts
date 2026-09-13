@@ -28,6 +28,7 @@ import {
   ModelConfigSchema,
   TranscriberConfigSchema,
   VoiceConfigSchema,
+  mergeVoicePatch,
 } from "./assistant.schemas.js";
 import { assistantDraftSecretAad } from "./assistant-secret-aad.js";
 import {
@@ -122,7 +123,7 @@ export class AssistantDraftService {
         ? ModelConfigSchema.parse({ ...snapshot.model, ...split.assistant.model })
         : snapshot.model;
       const nextVoice = split.assistant.voice
-        ? VoiceConfigSchema.parse({ ...snapshot.voice, ...split.assistant.voice })
+        ? VoiceConfigSchema.parse(mergeVoicePatch(snapshot.voice, split.assistant.voice))
         : snapshot.voice;
       const nextAnalysis = split.assistant.analysis
         ? AnalysisConfigSchema.parse({ ...snapshot.analysis, ...split.assistant.analysis })

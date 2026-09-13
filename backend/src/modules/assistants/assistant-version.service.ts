@@ -53,7 +53,7 @@ import {
   upcastLegacyRuntimeServer,
 } from "./runtime-server.schemas.js";
 import { assistantVersionSnapshotHash, verifyAssistantVersionSnapshot } from "./assistant-version-integrity.js";
-import { assertModelPublishable, assertTranscriberPublishable } from "../model-catalog/catalogue-conformance.js";
+import { assertModelPublishable, assertTranscriberPublishable, assertVoicePublishable } from "../model-catalog/catalogue-conformance.js";
 import { assertProviderCompliance, providerComplianceIssues } from "../model-catalog/provider-compliance.js";
 import { readComplianceModeTx } from "../structured-outputs/compliance-policy.service.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
@@ -676,6 +676,7 @@ export class AssistantVersionService {
       // so re-publishing bytes that are already the current version is never refused.
       assertModelPublishable(snapshot);
       assertTranscriberPublishable(snapshot);
+      assertVoicePublishable(snapshot);
       const publishMode = await readComplianceModeTx(tx, orgId);
       assertProviderCompliance(publishMode, providerComplianceIssues(publishMode, snapshot));
 
@@ -883,6 +884,7 @@ export class AssistantVersionService {
         // and decision 1 keeps it runnable.
         assertModelPublishable(selectedSnapshot);
         assertTranscriberPublishable(selectedSnapshot);
+        assertVoicePublishable(selectedSnapshot);
         const firstPublishMode = await readComplianceModeTx(tx, orgId);
         assertProviderCompliance(firstPublishMode, providerComplianceIssues(firstPublishMode, selectedSnapshot));
         await tx.update(assistantVersions).set({
@@ -1065,6 +1067,7 @@ export class AssistantVersionService {
       // repoint to or repair the version that is already current, and are not.
       assertModelPublishable(restoredSnapshot);
       assertTranscriberPublishable(restoredSnapshot);
+      assertVoicePublishable(restoredSnapshot);
       const restoreMode = await readComplianceModeTx(tx, orgId);
       assertProviderCompliance(restoreMode, providerComplianceIssues(restoreMode, restoredSnapshot));
       const [counter] = await tx.select({ maxVersion: sql<number>`coalesce(max(${assistantVersions.versionNumber}), 0)::int` })

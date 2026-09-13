@@ -119,6 +119,35 @@ describe.sequential("auth + assistants production vertical slice", () => {
     expect(json<any>(stale).error.code).toBe("REVISION_MISMATCH");
   });
 
+  it("drops the previous provider's own voice settings when a voice PATCH switches provider (M2D)", async () => {
+    // A patch body cannot remove a key, so a plain merge would carry OpenAI's `tts-1` onto a
+    // Deepgram voice and publishing would refuse a model nobody chose for Deepgram.
+    const login = await app.getHttpAdapter().getInstance().inject({ method: "POST", url: "/dashboard/v1/auth/login", payload: { email: "owner-a@example.com", password: "correct-horse-battery-staple" } });
+    const cookie = sessionCookie(login.headers["set-cookie"]);
+    const created = await createAssistant(app, cookie, {
+      name: "Voice switch",
+      voice: { provider: "openai", voiceId: "alloy", name: "Alloy", model: "tts-1", speed: 1.2 },
+    });
+    expect(created.statusCode).toBe(201);
+    const assistant = json<any>(created);
+
+    const switched = await app.getHttpAdapter().getInstance().inject({
+      method: "PATCH", url: `/dashboard/v1/assistants/${assistant.id}/voice`,
+      headers: { cookie, "if-match": created.headers.etag as string },
+      payload: { provider: "deepgram", voiceId: "thalia", name: "Thalia" },
+    });
+    expect(switched.statusCode).toBe(200);
+    const voice = json<any>(switched).voice;
+    expect(voice).toMatchObject({ provider: "deepgram", voiceId: "thalia", name: "Thalia", speed: 1.2 });
+    expect(voice).not.toHaveProperty("model");
+
+    const published = await app.getHttpAdapter().getInstance().inject({
+      method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+      headers: { cookie, "if-match": switched.headers.etag as string },
+    });
+    expect(published.statusCode).toBe(200);
+  });
+
   it("makes idempotent creates crash/retry-safe at the database resource identity level", async () => {
     const login = await app.getHttpAdapter().getInstance().inject({ method: "POST", url: "/dashboard/v1/auth/login", payload: { email: "owner-a@example.com", password: "correct-horse-battery-staple" } });
     const cookie = sessionCookie(login.headers["set-cookie"]);

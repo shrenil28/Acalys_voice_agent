@@ -73,9 +73,31 @@ describe("model catalogue placement", () => {
 });
 
 describe("model catalogue content", () => {
-  it("carries every reference value through unchanged, in order", () => {
+  it("never serves the reference platform's voice names as provider voice ids", () => {
+    // Those lists are another platform's presets (`burt`, `jennifer`), not ids a customer's
+    // ElevenLabs, PlayHT or Rime account holds. Deepgram's come from Deepgram's documented list;
+    // every other provider takes the customer's own voice id.
+    for (const catalog of MODEL_CATALOG) {
+      if (catalog.source !== "reference" || catalog.voices === null) continue;
+      const label = pairOf(catalog);
+      if (catalog.providerKey === "deepgram") {
+        expect(catalog.voices.acceptsUnlisted, label).toBe(false);
+        expect(catalog.voices.values, label).toContain("thalia");
+        expect(catalog.voices.values, label).toContain("agustina");
+        // First-generation-only names would be refused under the default aura-2.
+        expect(catalog.voices.values, label).not.toContain("stella");
+        continue;
+      }
+      expect(catalog.voices, label).toEqual({ values: [], acceptsUnlisted: true });
+    }
+    const elevenlabs = modelCatalogFor("elevenlabs", "voice");
+    expect(elevenlabs?.source === "reference" ? elevenlabs.voices?.values : undefined).not.toContain("burt");
+  });
+
+  it("carries every reference model and language value through unchanged, in order", () => {
     // The field-coverage guarantee for lists: nothing the reference platform offers is dropped,
-    // reordered or quietly narrowed on the way into Acalys.
+    // reordered or quietly narrowed on the way into Acalys. Voice ids are excluded on purpose,
+    // tested above.
     for (const catalog of MODEL_CATALOG) {
       if (catalog.source !== "reference") continue;
       const reference = REFERENCE_CATALOG.find((item) => item.kind === catalog.kind && item.referenceProvider === catalog.referenceProvider)!;
@@ -83,7 +105,6 @@ describe("model catalogue content", () => {
       for (const [ours, theirs] of [
         [catalog.models, reference.models],
         [catalog.languages, reference.languages],
-        [catalog.voices, reference.voiceIds],
       ] as const) {
         if (theirs === null) {
           expect(ours, label).toBeNull();

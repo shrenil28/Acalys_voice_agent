@@ -428,7 +428,15 @@ export function AssistantsView({ assistantId }: { assistantId?: string } = {}) {
       <VoiceSettingsPanel
         open={activeConfigDrawerSection === "voice"}
         onClose={() => setActiveConfigDrawerSection(null)}
-        onVoiceChange={(voice) => updateVoiceConfig(selectedAssistant.id, { voiceId: voice.id, name: voice.name })}
+        current={selectedAssistant.voice}
+        // Provider, voice id and model together. Saving only a voice id kept whatever provider was
+        // already set, so an Acalys voice name landed under OpenAI or Deepgram, which have no such voice.
+        onVoiceChange={(choice) => updateVoiceConfig(selectedAssistant.id, {
+          provider: choice.provider,
+          voiceId: choice.voiceId,
+          name: choice.name,
+          ...(choice.model === undefined ? {} : { model: choice.model }),
+        })}
       />
 
       {isStructuredOutputOpen ? (

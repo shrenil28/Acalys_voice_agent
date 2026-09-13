@@ -57,6 +57,7 @@ import {
   ModelConfigSchema,
   TranscriberConfigSchema,
   VoiceConfigSchema,
+  mergeVoicePatch,
   type AssistantListQuery,
   type CreateAssistantInput,
   type PatchAssistantInput,
@@ -285,7 +286,7 @@ export class AssistantService {
     const id = newId("assistant");
     const transcriber = TranscriberConfigSchema.parse({ ...DEFAULT_TRANSCRIBER, ...input.transcriber });
     const model = ModelConfigSchema.parse({ ...DEFAULT_MODEL, ...input.model });
-    const voice = VoiceConfigSchema.parse({ ...DEFAULT_VOICE, ...input.voice });
+    const voice = VoiceConfigSchema.parse(mergeVoicePatch(DEFAULT_VOICE, input.voice));
     const analysis = AnalysisConfigSchema.parse({ ...DEFAULT_ANALYSIS, ...input.analysis });
     const advancedParsed = AdvancedConfigSchema.parse({
       ...DEFAULT_ADVANCED,
@@ -507,7 +508,7 @@ export class AssistantService {
         ? ModelConfigSchema.parse({ ...current.model, ...input.model })
         : current.model;
       const nextVoice = input.voice
-        ? VoiceConfigSchema.parse({ ...current.voice, ...input.voice })
+        ? VoiceConfigSchema.parse(mergeVoicePatch(current.voice, input.voice))
         : current.voice;
       // HIPAA provider enforcement on what this write selects, never on what it merely carries.
       const patchMode = await readComplianceModeTx(tx, orgId);
@@ -788,7 +789,7 @@ export class AssistantService {
         ? ModelConfigSchema.parse({ ...currentModel, ...input.model })
         : currentModel;
       const nextVoice = input.voice
-        ? VoiceConfigSchema.parse({ ...currentVoice, ...input.voice })
+        ? VoiceConfigSchema.parse(mergeVoicePatch(currentVoice, input.voice))
         : currentVoice;
       // The dashboard's per-user draft path: judged exactly as a shared write is.
       const draftMode = await readComplianceModeTx(tx, orgId);

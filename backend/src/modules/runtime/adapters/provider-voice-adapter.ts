@@ -2,6 +2,7 @@ import { TTS as DeepgramTTS } from "@livekit/agents-plugin-deepgram";
 import { TTS as ElevenLabsTTS } from "@livekit/agents-plugin-elevenlabs";
 import { TTS as OpenAITTS, type TTSVoices } from "@livekit/agents-plugin-openai";
 import type { RuntimeAudioFrame, RuntimeVoiceRequest, VoiceAdapter } from "../runtime-adapters.js";
+import { deepgramVoiceModelId } from "../../model-catalog/deepgram-voices.js";
 
 const MAX_SYNTHESIS_CHARS = 1_800;
 
@@ -89,7 +90,12 @@ export class ProviderVoiceAdapter implements VoiceAdapter {
           await engine.close().catch(() => undefined);
         }
       } else {
-        const model = this.provider === "acalys" ? this.credentials.managedVoiceModel : (input.model ?? input.voiceId);
+        // A Deepgram voice is a bare name plus a generation (`thalia` + `aura-2`); Deepgram takes
+        // the combined `aura-2-thalia-en`. Anything the table cannot place keeps the old behaviour
+        // and is sent as stored, so a voice published before this shape still reaches Deepgram.
+        const model = this.provider === "acalys"
+          ? this.credentials.managedVoiceModel
+          : (deepgramVoiceModelId(input) ?? input.model ?? input.voiceId);
         const engine = new DeepgramTTS({
           // `acalys` resolves to the platform Deepgram account and `deepgram` to the
           // organization's, which is the whole reason this is a lookup and not a field.
