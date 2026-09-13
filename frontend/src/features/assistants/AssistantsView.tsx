@@ -406,7 +406,14 @@ export function AssistantsView({ assistantId }: { assistantId?: string } = {}) {
       <TranscriberSettingsPanel
         open={activeConfigDrawerSection === "transcriber"}
         onClose={() => setActiveConfigDrawerSection(null)}
-        onModelChange={(model) => updateTranscriberConfig(selectedAssistant.id, { model: model.name })}
+        current={selectedAssistant.transcriber}
+        // Provider and model id together, for the same reason as the model panel: saving a display
+        // name ("Flux General English") produced an id the provider does not have.
+        onModelChange={(choice) => updateTranscriberConfig(selectedAssistant.id, {
+          provider: choice.provider,
+          model: choice.model,
+          ...(choice.language === undefined ? {} : { language: choice.language }),
+        })}
       />
 
       <ModelSettingsPanel

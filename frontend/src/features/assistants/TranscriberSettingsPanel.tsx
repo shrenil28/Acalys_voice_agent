@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import {
   AlignLeft,
   ChevronDown,
@@ -19,6 +19,9 @@ import {
   Trash2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import type { TranscriberProvider } from "@/types/acalys-assistant";
+import type { ModelCatalogEntry } from "@/lib/api/catalog";
+import { CatalogModelPicker, type CatalogModelChoice } from "./CatalogModelPicker";
 import {
   Collapsible,
   dropClasses,
@@ -27,7 +30,6 @@ import {
   MiniSelect,
   PanelShell,
   pickDropDirection,
-  PickerHeader,
   Slider,
   Toggle,
   useDismiss,
@@ -61,8 +63,6 @@ export const STT_PROVIDERS = [
   "Talkscriber",
   "xAI",
 ] as const;
-
-export const STT_SORT_OPTIONS = ["Low latency", "Low error rate", "Low cost per minute"];
 
 export const STT_MODELS: SttModel[] = [
   // Models currently exposed by this editor.
@@ -108,102 +108,6 @@ function ProviderBadge({ provider, accent }: { provider: string; accent?: boolea
     >
       {provider.charAt(0)}
     </span>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-
-function ModelPicker({ value, onChange }: { value: SttModel; onChange: (m: SttModel) => void }) {
-  const [open, setOpen] = useState(false);
-  const [direction, setDirection] = useState<"up" | "down">("down");
-  const [query, setQuery] = useState("");
-  const [provider, setProvider] = useState("All");
-  const [sort, setSort] = useState(STT_SORT_OPTIONS[0]);
-  const ref = useDismiss(open, () => setOpen(false));
-
-  const rows = useMemo(() => {
-    const list = STT_MODELS.filter(
-      (m) =>
-        (provider === "All" || m.provider === provider) &&
-        m.name.toLowerCase().includes(query.trim().toLowerCase()),
-    );
-    return [...list].sort((a, b) => {
-      if (sort === "Low latency") return a.latencyMs - b.latencyMs;
-      if (sort === "Low error rate") return parseFloat(a.wer) - parseFloat(b.wer);
-      return parseFloat(a.costPerMin.slice(1)) - parseFloat(b.costPerMin.slice(1));
-    });
-  }, [query, provider, sort]);
-
-  return (
-    <div ref={ref} className="relative">
-      <button
-        type="button"
-        onClick={() => {
-          if (!open) setDirection(pickDropDirection(ref.current));
-          setOpen((v) => !v);
-        }}
-        aria-expanded={open}
-        className="flex w-full cursor-pointer items-center justify-between rounded-md border border-zinc-700 bg-black px-3 py-2.5 text-left transition-colors hover:border-zinc-600"
-      >
-        <span className="flex min-w-0 items-center gap-2">
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-blue-600 text-[10px] font-bold text-white">
-            {value.provider.charAt(0)}
-          </span>
-          <span className="min-w-0">
-            <span className="block truncate text-sm font-medium text-white">{value.name}</span>
-            <span className="block truncate text-xs text-white/50">{modelMeta(value)}</span>
-          </span>
-        </span>
-        <ChevronDown className={cn("h-4 w-4 shrink-0 text-white/50 transition-transform", open && "rotate-180")} />
-      </button>
-
-      {/* The open panel deliberately has no overflow-hidden — it would clip the
-          provider/sort popovers, which are meant to overlay the model list. */}
-      {open ? (
-        <div className={cn("absolute left-0 right-0 z-50 rounded-md border border-zinc-700 bg-neutral-900 shadow-2xl", dropClasses(direction))}>
-          <PickerHeader
-            query={query}
-            onQueryChange={setQuery}
-            placeholder="Search provider models"
-            sortOptions={STT_SORT_OPTIONS}
-            sortValue={sort}
-            onSortChange={setSort}
-            providers={STT_PROVIDERS}
-            provider={provider}
-            onProviderChange={setProvider}
-          />
-          <div className="max-h-[320px] overflow-y-auto overscroll-contain rounded-b-md pb-1">
-            {rows.length === 0 ? (
-              <p className="px-4 py-6 text-center text-sm text-white/40">No models match.</p>
-            ) : (
-              rows.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => {
-                    onChange(m);
-                    setOpen(false);
-                  }}
-                  className={cn(
-                    "flex w-full items-center gap-2 px-3 py-2.5 text-left transition-colors hover:bg-zinc-800",
-                    m.id === value.id && "bg-zinc-800/60",
-                  )}
-                >
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-zinc-700 text-[10px] font-bold text-white">
-                    {m.provider.charAt(0)}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm font-medium text-white">{m.name}</span>
-                    <span className="block truncate text-xs text-white/50">{modelMeta(m)}</span>
-                  </span>
-                  {m.id === value.id ? <Check className="h-4 w-4 shrink-0 text-teal-400" /> : null}
-                </button>
-              ))
-            )}
-          </div>
-        </div>
-      ) : null}
-    </div>
   );
 }
 
@@ -309,17 +213,51 @@ function LanguagePicker({ selected, onChange }: { selected: string[]; onChange: 
 
 type Fallback = { id: string; provider: string; language: string; modelId: string };
 
+/**
+ * The providers an Assistant may select for its transcriber, as the Assistant schema spells them.
+ * The catalogue's `selectable` flag decides which appear; this map only supplies their labels and
+ * keeps the saved provider inside the Assistant type.
+ */
+const TRANSCRIBER_PROVIDER_LABELS: Readonly<Record<TranscriberProvider, string>> = {
+  deepgram: "Deepgram",
+  "assembly-ai": "AssemblyAI",
+  whisper: "Whisper",
+  gladia: "Gladia",
+  speechmatics: "Speechmatics",
+};
+
+/** A transcriber pick: provider and model id, plus a language when the saved one must change. */
+export type TranscriberChoice = CatalogModelChoice<TranscriberProvider> & { language?: string };
+
+/**
+ * The language to save alongside a newly picked provider, or `undefined` to keep the saved one.
+ *
+ * Providers spell languages differently: Deepgram lists `en-US`, while AssemblyAI, Gladia and
+ * Speechmatics list only `en`. Switching provider while keeping `en-US` would be refused at publish
+ * (`TRANSCRIBER_NOT_IN_CATALOG`), and the language cannot be set from this panel yet -- so the saved
+ * language moves to its base subtag when the new provider lists that. Anything else is left for the
+ * publish refusal to name, rather than guessing a language the customer did not choose.
+ */
+export function languageForProvider(entry: ModelCatalogEntry | undefined, language: string): string | undefined {
+  const list = entry?.languages;
+  if (!list || list.acceptsUnlisted || list.values.includes(language)) return undefined;
+  const base = language.split(/[-_]/)[0] ?? "";
+  return base !== language && list.values.includes(base) ? base : undefined;
+}
+
 export function TranscriberSettingsPanel({
   open,
   onClose,
+  current,
   onModelChange,
 }: {
   open: boolean;
   onClose: () => void;
-  /** Lets the parent mirror the picked model onto the TRANSCRIBER summary card. */
-  onModelChange?: (m: SttModel) => void;
+  /** The Assistant's saved transcriber, so the picker shows what is actually configured. */
+  current: { provider: string; model: string; language: string };
+  /** Receives the provider AND its model id (and a language when it must change); the parent saves them together. */
+  onModelChange?: (choice: TranscriberChoice) => void;
 }) {
-  const [model, setModel] = useState<SttModel>(STT_MODELS[0]);
   const [languages, setLanguages] = useState<string[]>(["English"]);
   const [turnTaking, setTurnTaking] = useState(false);
   const [endOfTurnWait, setEndOfTurnWait] = useState(1.5);
@@ -334,12 +272,9 @@ export function TranscriberSettingsPanel({
   const [fallbacks, setFallbacks] = useState<Fallback[]>([]);
   const [additionalOpen, setAdditionalOpen] = useState(false);
 
+  // The picker loads the catalogue when it mounts, so a closed panel -- which renders nothing --
+  // never fetches it.
   if (!open) return null;
-
-  const pickModel = (m: SttModel) => {
-    setModel(m);
-    onModelChange?.(m);
-  };
 
   const addFallback = () =>
     setFallbacks((prev) => [
@@ -362,7 +297,16 @@ export function TranscriberSettingsPanel({
           <span className="text-sm font-medium text-white">Model</span>
           <InfoDot hint="The speech-to-text model used for this assistant." />
         </div>
-        <ModelPicker value={model} onChange={pickModel} />
+        <CatalogModelPicker
+          kind="transcriber"
+          value={current}
+          providerLabels={TRANSCRIBER_PROVIDER_LABELS}
+          onChange={(choice, entry) => {
+            const language = languageForProvider(entry, current.language);
+            onModelChange?.(language === undefined ? choice : { ...choice, language });
+          }}
+          valueBadgeClassName="bg-blue-600"
+        />
       </div>
 
       <Field

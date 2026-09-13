@@ -87,7 +87,7 @@ describe.sequential("auth + assistants production vertical slice", () => {
       runtimeServer: { url: "https://example.com/webhook" }, advanced: { serverUrlSecret: "never-echo-this" },
     });
     const assistant = json<any>(created);
-    expect(assistant.transcriber).toEqual({ provider: "deepgram", model: "Nova 3", language: "en-US" });
+    expect(assistant.transcriber).toEqual({ provider: "deepgram", model: "nova-3", language: "en-US" });
     expect(assistant.model.provider).toBe("openai");
     expect(assistant.model.model).toBe("gpt-4o");
     expect(assistant.voice).toMatchObject({ provider: "acalys", voiceId: "elliot-acalys-001", name: "Elliot" });

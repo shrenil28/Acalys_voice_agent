@@ -51,7 +51,7 @@ function baseAssistant(id: string, name: string, now: string): AcalysAssistant {
     updatedAt: now,
     transcriber: {
       provider: "deepgram",
-      model: "Nova 3",
+      model: "nova-3",
       language: "en-US",
     },
     model: {
@@ -132,7 +132,7 @@ export function createAssistantFromTemplate(templateId: AssistantTemplateId): Ac
         model: {
           ...assistant.model,
           provider: "anthropic",
-          model: "claude-3-5-sonnet",
+          model: "claude-3-5-sonnet-20241022",
           temperature: 0.65,
           firstMessage: "Hi! Thanks for your interest. What are you hoping to improve with voice AI?",
           systemPrompt:

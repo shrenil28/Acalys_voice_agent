@@ -836,6 +836,31 @@ describe.sequential("assistant immutable versions", () => {
       expect(published.statusCode).toBe(200);
     });
 
+    it("refuses to publish a transcriber model or language the provider does not offer (M2C)", async () => {
+      // A display name on a closed-list provider: exactly what the transcriber picker used to save.
+      const created = await createAssistant(app, ownerCookie, {
+        name: "Display-name transcriber",
+        transcriber: { provider: "gladia", model: "Solaria 1", language: "Klingon" },
+      });
+      const assistant = json<any>(created);
+      const refused = await inject({
+        method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+        headers: { cookie: ownerCookie, "if-match": created.headers.etag as string },
+      });
+      expect(refused.statusCode).toBe(422);
+      expect(json<any>(refused).error).toMatchObject({
+        code: "TRANSCRIBER_NOT_IN_CATALOG",
+        details: {
+          issues: [
+            { field: "transcriber.model", provider: "gladia", value: "Solaria 1" },
+            { field: "transcriber.language", provider: "gladia", value: "Klingon" },
+          ],
+          catalogue: "/dashboard/v1/catalog/models?kind=transcriber&provider=gladia",
+        },
+      });
+      expect(await versionsOf(assistant.id)).toHaveLength(0);
+    });
+
     it("refuses to first-publish or restore a checkpoint captured with an unlisted model", async () => {
       const created = await createAssistant(app, ownerCookie, { name: "Checkpoint gate", model: { provider: "openai", model: "gpt-4o" } });
       const assistant = json<any>(created);
