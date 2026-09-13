@@ -908,6 +908,32 @@ describe.sequential("assistant immutable versions", () => {
       expect(await versionsOf(assistant.id)).toHaveLength(1);
     });
 
+    it("refuses to publish model settings outside the provider's range, naming each (M2E)", async () => {
+      // Saved without complaint -- the save schema stays wide so older configuration remains
+      // editable -- and refused only when a publish would make it run.
+      const created = await createAssistant(app, ownerCookie, {
+        name: "Out-of-range settings",
+        model: { provider: "anthropic", model: "claude-3-5-sonnet-20241022", temperature: 1.5, maxTokens: 20 },
+      });
+      expect(created.statusCode).toBe(201);
+      const assistant = json<any>(created);
+      const refused = await inject({
+        method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+        headers: { cookie: ownerCookie, "if-match": created.headers.etag as string },
+      });
+      expect(refused.statusCode).toBe(422);
+      expect(json<any>(refused).error).toMatchObject({
+        code: "MODEL_PARAMETER_OUT_OF_RANGE",
+        details: {
+          issues: [
+            { field: "model.temperature", provider: "anthropic", value: 1.5, minimum: 0, maximum: 1 },
+            { field: "model.maxTokens", provider: "anthropic", value: 20, minimum: 50, maximum: 10_000 },
+          ],
+        },
+      });
+      expect(await versionsOf(assistant.id)).toHaveLength(0);
+    });
+
     it("refuses to first-publish or restore a checkpoint captured with an unlisted model", async () => {
       const created = await createAssistant(app, ownerCookie, { name: "Checkpoint gate", model: { provider: "openai", model: "gpt-4o" } });
       const assistant = json<any>(created);

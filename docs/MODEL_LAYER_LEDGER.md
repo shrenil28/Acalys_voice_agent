@@ -787,3 +787,54 @@ Branch `phase/model-layer-m2d-voice-catalogue-gate`.
 | The Advanced tab's fallback voice editor is local-only with static lists | M5 |
 | Squad and Call voice overrides also merge shallowly; the effective-member resolver has no runtime caller yet | M2, when that resolver is wired |
 | Voice speed ranges per provider (`MODEL_PARAMETER_OUT_OF_RANGE`) | M2, per-provider schemas |
+
+### M2D result
+
+Accepted 14 September 2026: PR #49, head `b4f6860`, merged to `main` as `c6519f4`.
+
+| Check | Result |
+| --- | --- |
+| repository-hygiene (archive copy of the exact head) | executed-pass |
+| frontend: structure (32), behaviour (40 files, 452 tests, including `VoiceSettingsPanel.test.tsx` (5)), lint, typecheck, build | executed-pass |
+| backend: lint, typecheck, unit (118 files, 1480 tests), contract (12 files, 103 tests), organization creation (14), build | executed-pass |
+| backend integration, first run | executed-fail: 1 of 1488. `squad-artifact-transitions.e2e.spec.ts` "lets terminal state win over a destination restatement" read the artifact `pending`. The run overlapped Playwright, the smoke and the image builds. |
+| That spec alone on the same head, three runs | executed-pass (17 of 17, three times) |
+| backend integration, quiet rerun on the same head | executed-pass (105 files, 1488 tests), including the M2D voice publish and provider-switch tests |
+| playwright-e2e (52 tests), no emitted media | executed-pass |
+| production-boot-gateway-smoke (migrations applied twice) | executed-pass |
+| containers (backend and web images) | executed-pass |
+| Mutation: stop judging fallback voices | executed-fail as intended (1 test) |
+| Mutation: stop judging Deepgram voice names | executed-fail as intended (3 tests) |
+| Mutation: judge voice models against open lists too | survived; equivalent today, because no voice provider has an open model list |
+| Mutation: `mergeVoicePatch` never drops provider-specific keys / treats restating the same provider as a switch | executed-fail as intended (1 test each) |
+| Mutation: voice editor offers unselectable providers / saves the raw id as a listed voice's name / forgets the provider | executed-fail as intended (1, 1 and 2 tests) |
+
+**Open observation, outside M2D:** the Squad artifact failure is load-sensitive. Commit `3912293` already added a bounded settle loop for it, and M2D touches neither recording nor Squad runtime code. A settled finalize whose artifact row still reads `pending` afterwards deserves its own investigation if it recurs on a quiet run.
+
+---
+
+## M2E: publish refuses model settings outside the provider's range
+
+Branch `phase/model-layer-m2e-model-parameter-ranges`.
+
+### The gap
+
+The Assistant schema accepts any `temperature` from 0 to 2 for every provider, and any `maxTokens` from 1 to 1,000,000. Those are not the ranges providers accept. Anthropic's Messages API documents `temperature` as "Ranges from 0.0 to 1.0", so an Anthropic Assistant at 1.5 published cleanly and then failed on the Call.
+
+### What M2E adds
+
+- **`modelParameterIssues` / `assertModelParametersPublishable`** (in `catalogue-conformance.ts`).
+  - Refusal: 422 `MODEL_PARAMETER_OUT_OF_RANGE`, with `details.issues[{ field, provider, value, minimum, maximum }]`.
+  - Applied at the three publish mint points, beside the model gate.
+- **Ranges:**
+  - `temperature` is 0–2, the reference platform's range, except Anthropic at 0–1. There Acalys follows the provider's own documentation rather than the wider reference range.
+  - `maxTokens` is 50–10,000, the reference platform's range, and is judged only when set.
+- **Save stays wide on purpose.** An Assistant stored before these ranges remains editable, and only a new publish is refused, naming the field, the value and the allowed range.
+
+### Not in M2E, and where it goes
+
+| Item | Round |
+| --- | --- |
+| Anthropic `thinking` (`budgetTokens` 1,024–100,000, and below `maxTokens` per Anthropic) and OpenAI `reasoningEffort` | M2, with the per-provider model schemas that add those fields |
+| The dashboard model panel's temperature and max-token controls are local-only today | M12 |
+| Voice `speed` ranges per provider | M2, per-provider voice schemas |

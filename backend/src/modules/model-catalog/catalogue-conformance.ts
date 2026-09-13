@@ -138,6 +138,68 @@ export function voiceCatalogueIssues(voice: VoiceChoice & {
   ];
 }
 
+export type ModelParameterIssue = {
+  readonly field: "model.temperature" | "model.maxTokens";
+  readonly provider: string;
+  readonly value: number;
+  readonly minimum: number;
+  readonly maximum: number;
+};
+
+/**
+ * Sampling ranges a provider accepts, where they differ from the default below.
+ *
+ * Anthropic's Messages API documents `temperature` as "Ranges from 0.0 to 1.0"
+ * (https://platform.claude.com/docs/en/api/messages). The reference platform allows 0-2 for every
+ * provider, which would pass a value Anthropic then rejects on the Call.
+ */
+const TEMPERATURE_RANGE_BY_PROVIDER: Readonly<Record<string, readonly [number, number]>> = {
+  anthropic: [0, 1],
+};
+
+/** The reference platform's range for every model provider. */
+const DEFAULT_TEMPERATURE_RANGE = [0, 2] as const;
+
+/** The reference platform's `maxTokens` range for every model provider. */
+export const MAX_TOKENS_RANGE = [50, 10_000] as const;
+
+/**
+ * Judges the model's sampling parameters against the provider's range.
+ *
+ * Judged at publish, not on save: the Assistant schema stays wide so a stored configuration from
+ * before these ranges remains editable, and the publish that would run it names the field, the
+ * value and the allowed range.
+ */
+export function modelParameterIssues(model: {
+  readonly provider: string;
+  readonly temperature: number;
+  readonly maxTokens?: number;
+}): ModelParameterIssue[] {
+  const issues: ModelParameterIssue[] = [];
+  const [minTemperature, maxTemperature] = TEMPERATURE_RANGE_BY_PROVIDER[model.provider] ?? DEFAULT_TEMPERATURE_RANGE;
+  if (model.temperature < minTemperature || model.temperature > maxTemperature) {
+    issues.push({ field: "model.temperature", provider: model.provider, value: model.temperature, minimum: minTemperature, maximum: maxTemperature });
+  }
+  const [minTokens, maxTokens] = MAX_TOKENS_RANGE;
+  if (model.maxTokens !== undefined && (model.maxTokens < minTokens || model.maxTokens > maxTokens)) {
+    issues.push({ field: "model.maxTokens", provider: model.provider, value: model.maxTokens, minimum: minTokens, maximum: maxTokens });
+  }
+  return issues;
+}
+
+export function assertModelParametersPublishable(snapshot: {
+  readonly model: { readonly provider: string; readonly temperature: number; readonly maxTokens?: number };
+}): void {
+  const issues = modelParameterIssues(snapshot.model);
+  if (issues.length === 0) return;
+  throw new ApiError(
+    422,
+    "MODEL_PARAMETER_OUT_OF_RANGE",
+    "The Assistant's model uses a setting outside the range this provider accepts. Change it before publishing.",
+    { issues },
+  );
+}
+
 export function assertVoicePublishable(snapshot: {
   readonly voice: VoiceChoice & { readonly fallbackPlan?: { readonly voices: readonly VoiceChoice[] } };
 }): void {
