@@ -551,3 +551,97 @@ but nothing renders it; it is removed or rebuilt with the dashboard work in M12.
 | Canonical CI on the PR head | unverified until the PR runs |
 
 **Known limitations:** none within M2A's scope; the table above schedules every deferred item.
+
+---
+
+## M2B: HIPAA mode permits only HIPAA-eligible providers
+
+Branch `phase/model-layer-m2b-compliance-providers`, stacked on M2A (#46). #46's canonical CI could not run
+when M2B was built: GitHub refused to start every job ("recent account payments have failed or your spending
+limit needs to be increased"). M2B is therefore unaccepted work on unaccepted work, and is retargeted onto
+`main` only after #46 merges green.
+
+### The gap
+
+`organizations.compliance_mode` (migration `0086`) governed structured-output storage only. An organization in
+HIPAA mode could still select, publish and call any model, transcriber or voice provider. The reference
+platform rejects "configuration changes that select a non-compliant provider" while HIPAA mode is on.
+
+### What M2B adds
+
+**`model-catalog/provider-compliance.ts`**
+
+- **The reference HIPAA provider list**, held in the reference's own spellings with its source URL and
+  retrieval date. It is mapped onto Acalys keys through the existing alias table:
+  - model: anthropic, anthropic-bedrock, azure-openai, custom-llm, google, openai, together, xai;
+  - voice: acalys, azure, cartesia, deepgram, elevenlabs, rime, xai;
+  - transcriber: azure, cartesia, deepgram, soniox, xai.
+- **Two listed providers with no Acalys row** (`anthropic-vertex`, `baseten`) are recorded with reasons. They
+  become eligible automatically when their registry row lands.
+- **Eligibility is per kind.** OpenAI is eligible as a model and not as a voice, exactly as listed. The custom
+  transcriber and voice are not listed, so they are not eligible.
+- **The error.** 422 `PROVIDER_NOT_COMPLIANT` with
+  `details: { mode, issues: [{ field, kind, provider, member? }] }`: provider keys, configuration paths and
+  Squad member names only, never prompt text.
+- **`readComplianceModeTx`** (in `compliance-policy.service.ts`) reads the mode inside the caller's
+  transaction, so no new module wiring is needed.
+
+**Three layers.** Only the last is load-bearing.
+
+| Layer | Where | What is judged |
+| --- | --- | --- |
+| **Save** | Assistant `create` (and `duplicate`, which calls it); shared `patch`; per-user `patchUserDraft`; Squad create/patch via `assertCompositionReferencesTx` | Only what the write **selects**. A section's `provider`, and every fallback voice when `fallbackPlan` is written. A voice-speed edit selects nothing, so an Assistant saved before the mode was on stays editable. A create judges all three sections (defaults included; they are eligible). An inline Squad member's providers are judged because the write defines them. |
+| **Publish** | The three M2A mint points: `publishCurrentDraft`, first publication of a checkpoint, historical restore | The whole snapshot, primary plus fallbacks. |
+| **Admission** | `CallService.resolveProviderAccountsTx`, which create, campaign, both dispatcher paths and inbound all call; `resolveSquadGraphTx`, for every member (saved or inline) of every saved Squad a Call reaches; `CallSquadUniverseService.freezeTx`, for every member of every transient Squad | Every snapshot the Call can run. This is what stops a version published before the mode was switched on. A dispatcher refusal dead-letters through the existing `ApiError` path rather than retrying. |
+
+**Admission judges every provider that can become active, not only the primary selections.** A HIPAA-eligible
+primary with a non-eligible alternative would otherwise pass the gate and defeat it during an outage or an override:
+
+| What can become active after admission | Judged at admission |
+| --- | --- |
+| Primary transcriber, model and voice | yes |
+| Every voice in `voice.fallbackPlan`, which a provider outage activates | yes, for the target, saved members, inline members and transient-Squad members |
+| The Call's own `assistantOverrides` (shallow-merged into the sections) | yes, on create, campaign, both dispatcher paths (read from the Call row) |
+| Squad-wide `overrides` | yes, saved and transient Squads |
+| Each member's `assistantOverrides` | yes, saved and transient Squads |
+| Each handoff destination's `assistantOverrides` and `squadOverrides` | yes, saved and transient Squads, walked defensively over stored JSON |
+| Model and transcriber fallback plans | do not exist yet; M5 must judge them when it adds them |
+
+The override resolver (`resolveEffectiveSquadMember`) has no runtime caller yet, so no override changes a provider
+today. Overrides are judged anyway, because they are already stored with the Call: the gate must hold on the day
+that resolver is wired in, not be added then. Each issue's field names its layer, e.g.
+`assistantOverrides.voice.provider` or `handoffTools[0].destinations[1].assistantOverrides.model.provider`.
+
+**Not judged:** switching the mode on. The reference platform lets the mode be enabled and then requires
+non-compliant Assistants to be changed. The admission layer is what makes that safe.
+
+**Structured-output extraction providers** (openai, anthropic, anthropic-bedrock, google, custom-llm) are all
+eligible, so no extraction definition needs refusing.
+
+### Not in M2B, and where it goes
+
+| Item | Round |
+| --- | --- |
+| Zero data retention, a separate org mode that is mutually exclusive with HIPAA | Compliance program, outside the model layer |
+| Knowledge-base embedding providers under HIPAA | M2, with per-provider schemas (embedding credentials are OpenAI today) |
+| Showing eligibility in the dashboard picker | M12 |
+
+### M2B result
+
+| Check | Result |
+| --- | --- |
+| Backend typecheck and lint | executed-pass |
+| `tests/unit/provider-compliance.spec.ts`: registry existence, placement of every reference entry, mapping, per-kind judgement, fallback paths, member tagging, override layers and handoff-destination extraction (including malformed stored JSON), write-selection semantics, error shape (17) | executed-pass |
+| Backend unit and contract suites (128 files, 1558 tests) | executed-pass |
+| `tests/integration/provider-compliance-enforcement.e2e.spec.ts` (11) | executed-pass |
+| What those 11 prove | Off mode accepts a non-eligible provider. HIPAA mode refuses a create selecting one and accepts a defaults-only create. It refuses a patch selecting a non-eligible model or fallback voice, while a speed-only edit on a pre-HIPAA Assistant succeeds. It refuses a Squad with a non-eligible inline member, naming the member. It refuses publishing a pre-HIPAA non-compliant version, which then publishes with the mode off. At admission it refuses a Call to an Assistant published before the mode was on; a Call whose own `assistantOverrides` would replace an eligible voice; a Call whose eligible primary voice has a non-eligible fallback; a Squad Call whose member override and Squad-wide override select non-eligible providers (both layers reported in one error); and a Squad Call whose non-entry member is non-compliant. |
+| 12 integration suites through the changed paths, with the mode off (assistant versions, squads, squad admission races and execution spine, arrival and dynamic-universe freeze, inbound admission, structured-output artifact plan and compliance mode) (178) | executed-pass |
+| Mutation: remove the target-assistant admission check | executed-fail as intended. Only "refuses a Call to an Assistant published with a non-eligible provider before the mode was on" fails |
+| Mutation: remove the saved-member admission check | executed-fail as intended. Only "refuses a Squad Call when any member, not only the entry, carries a non-eligible provider" fails; the entry member is eligible, so no other layer catches the specialist |
+| Mutation: remove the Call-level `assistantOverrides` layer | executed-fail as intended. Only "refuses a Call whose own assistantOverrides would replace an eligible voice with a non-eligible one" fails |
+| Mutation: remove the saved-Squad override walk (Squad-wide, member, destination) | executed-fail as intended. Only "refuses a Squad Call when a member override or the Squad-wide override would select a non-eligible provider" fails |
+| Mutation: stop judging fallback voices | executed-fail as intended. Only "refuses a Call whose eligible primary voice has a non-eligible fallback, which an outage would activate" fails |
+| Full backend integration suite, on the final code | executed-pass for 104 of 105 files (1478 passed, 7 skipped). The one file not run is `pgvector-index.e2e.spec.ts`, which needs the pgvector PostgreSQL on port 5544 that only CI provides. |
+| Canonical CI | unverified: blocked on the GitHub Actions billing refusal that also blocks #46 |
+
+**Known limitations:** none within M2B's scope. Acceptance is additionally gated on #46 merging green.

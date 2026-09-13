@@ -71,10 +71,7 @@ export class CompliancePolicyService {
 
   /** The same read inside a transaction, for a worker deciding storage as it commits. */
   async modeTx(tx: TransactionLike, orgId: string): Promise<"off" | "hipaa"> {
-    const [row] = await tx.select({ complianceMode: organizations.complianceMode })
-      .from(organizations).where(eq(organizations.id, orgId)).limit(1);
-    if (!row) throw Errors.notFound("organization");
-    return row.complianceMode as "off" | "hipaa";
+    return readComplianceModeTx(tx, orgId);
   }
 
   async update(orgId: string, input: ComplianceModeInput, principal: Principal, requestId?: string): Promise<ComplianceSettings> {
@@ -131,6 +128,19 @@ export class CompliancePolicyService {
 }
 
 type TransactionLike = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
+
+/**
+ * An organization's compliance mode, read inside the caller's transaction.
+ *
+ * A plain function as well as the service method, so Call admission and Assistant and Squad writes
+ * can judge providers in the transaction they already hold without wiring this module into theirs.
+ */
+export async function readComplianceModeTx(tx: TransactionLike, orgId: string): Promise<"off" | "hipaa"> {
+  const [row] = await tx.select({ complianceMode: organizations.complianceMode })
+    .from(organizations).where(eq(organizations.id, orgId)).limit(1);
+  if (!row) throw Errors.notFound("organization");
+  return row.complianceMode as "off" | "hipaa";
+}
 
 /** Kept as a named export too, so the worker can decide storage without a DI container. */
 export const mayPersistResult = CompliancePolicyService.mayPersistResult;
