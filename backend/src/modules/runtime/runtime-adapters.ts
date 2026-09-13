@@ -116,6 +116,41 @@ export interface ModelAdapter {
   generate(input: RuntimeModelRequest, signal: AbortSignal): Promise<RuntimeModelResponse>;
 }
 
+/** Token counts a provider reported for one model round trip. */
+export type RuntimeModelUsage = {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  /** The part of `inputTokens` served from the provider's prompt cache. */
+  readonly cachedInputTokens: number;
+};
+
+/**
+ * One event of a streamed model reply, in the order the provider produced it.
+ *
+ * - `text`: a delta, never empty; concatenated in order it is the spoken reply.
+ * - `tool_call`: a complete call, emitted once its arguments are whole.
+ * - `usage`: a running total; a later report supersedes an earlier one.
+ *
+ * The end of the reply is the end of the iterable -- a separate `done` event would be a second way
+ * to say the same thing, and the two could disagree. Names carry no dot on purpose: dotted names
+ * are the platform event namespace (`call.ended`), and these never reach the outbox.
+ */
+export type RuntimeModelEvent =
+  | { readonly type: "text"; readonly text: string }
+  | { readonly type: "tool_call"; readonly call: RuntimeToolCall }
+  | { readonly type: "usage"; readonly usage: RuntimeModelUsage };
+
+/**
+ * A model adapter that streams.
+ *
+ * Every real adapter is one, and builds `generate()` from `stream()` through the shared
+ * `collectModelStream`, so the two views cannot drift. The session still consumes `generate()`;
+ * speaking from the stream as it arrives is the next runtime step.
+ */
+export interface StreamingModelAdapter extends ModelAdapter {
+  stream(input: RuntimeModelRequest, signal: AbortSignal): AsyncIterable<RuntimeModelEvent>;
+}
+
 export interface VoiceAdapter {
   synthesize(input: RuntimeVoiceRequest, signal: AbortSignal): AsyncIterable<RuntimeAudioFrame>;
 }

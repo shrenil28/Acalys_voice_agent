@@ -6,10 +6,13 @@ import { NestFactory } from "@nestjs/core";
 import { AutoSubscribe, ServerOptions, cli, defineAgent, type JobContext } from "@livekit/agents";
 import { z } from "zod";
 import { runtimeWorkerEnv } from "../config/env.js";
-import { DeepgramTranscriberAdapter } from "../modules/runtime/adapters/deepgram-transcriber-adapter.js";
 import { LiveKitRealtimeAdapter } from "../modules/runtime/adapters/livekit-realtime-adapter.js";
-import { OpenAIModelAdapter } from "../modules/runtime/adapters/openai-model-adapter.js";
-import { assertExecutableVoiceProvider, ProviderVoiceAdapter, type ExecutableVoiceProvider } from "../modules/runtime/adapters/provider-voice-adapter.js";
+import {
+  createModelAdapter,
+  createTranscriberAdapter,
+  createVoiceAdapter,
+  type RuntimeAdapterCredentials,
+} from "../modules/runtime/runtime-adapter-factory.js";
 import { RuntimeExecutionService } from "../modules/runtime/runtime-execution.service.js";
 import { RecordingCoordinatorService, type RecordingAuthority } from "../modules/runtime/recording/recording-coordinator.service.js";
 import { RecordingReconciliationService } from "../modules/runtime/recording/recording-reconciliation.service.js";
@@ -271,7 +274,6 @@ async function execute(ctx: JobContext): Promise<void> {
         await bridge.markActive(session.sip.orgId, session.sip.callId).catch(() => undefined);
       }
     }
-    const voiceProvider = claim.admission.snapshot.voice.provider as ExecutableVoiceProvider;
     const toolSet = buildRuntimeToolSet(claim.admission.snapshot, {
       tools: resolvedTools.executable,
       voicemail: resolvedTools.voicemail,
@@ -324,14 +326,22 @@ async function execute(ctx: JobContext): Promise<void> {
       { openai: config.OPENAI_API_KEY, deepgram: config.DEEPGRAM_API_KEY },
     );
 
+    /**
+     * One lookup for every adapter this Call builds. The adapter factory chooses each adapter by
+     * the provider the admitted snapshot names -- the model adapter was once OpenAI's whatever the
+     * Assistant said -- and refuses a provider it has no adapter for, which admission has already
+     * ruled out.
+     */
+    const adapterCredentials: RuntimeAdapterCredentials = {
+      secretForProvider: (providerKey) => secrets.forProvider(providerKey),
+      managedVoiceModel: config.ACALYS_MANAGED_VOICE_MODEL,
+    };
+
     runtime = new RuntimeSession(claim.admission, {
       realtime: new LiveKitRealtimeAdapter(ctx, caller),
-      transcriber: new DeepgramTranscriberAdapter(secrets.forProvider(claim.admission.snapshot.transcriber.provider)),
-      model: new OpenAIModelAdapter(secrets.forProvider(claim.admission.snapshot.model.provider)),
-      voice: new ProviderVoiceAdapter(voiceProvider, {
-        secretForProvider: (providerKey) => secrets.forProvider(providerKey),
-        managedVoiceModel: config.ACALYS_MANAGED_VOICE_MODEL,
-      }),
+      transcriber: createTranscriberAdapter(claim.admission.snapshot.transcriber.provider, adapterCredentials),
+      model: createModelAdapter(claim.admission.snapshot.model.provider, adapterCredentials),
+      voice: createVoiceAdapter(claim.admission.snapshot.voice.provider, adapterCredentials),
       /**
        * Builds the adapter for a fallback voice.
        *
@@ -340,13 +350,7 @@ async function execute(ctx: JobContext): Promise<void> {
        * the payoff of Round 2 freezing the organization's whole account selection rather than
        * only the providers the admitted snapshot named.
        */
-      voiceFor: (providerKey) => new ProviderVoiceAdapter(
-        assertExecutableVoiceProvider(providerKey),
-        {
-          secretForProvider: (key) => secrets.forProvider(key),
-          managedVoiceModel: config.ACALYS_MANAGED_VOICE_MODEL,
-        },
-      ),
+      voiceFor: (providerKey) => createVoiceAdapter(providerKey, adapterCredentials),
     }, toolSet, directory, undefined, messageSink, artifactLogger,
     // The same attempt the sink above was bound to. Every committed message's logical
     // identity carries it, so a session that disagreed with its own producer would mint

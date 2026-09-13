@@ -838,3 +838,41 @@ The Assistant schema accepts any `temperature` from 0 to 2 for every provider, a
 | Anthropic `thinking` (`budgetTokens` 1,024–100,000, and below `maxTokens` per Anthropic) and OpenAI `reasoningEffort` | M2, with the per-provider model schemas that add those fields |
 | The dashboard model panel's temperature and max-token controls are local-only today | M12 |
 | Voice `speed` ranges per provider | M2, per-provider voice schemas |
+
+---
+
+## M3A: one adapter factory, and a streaming model contract
+
+Branch `phase/model-layer-m3-adapter-factory-streaming`.
+
+**Order decided with the user (14 September 2026):** per-provider model settings (`reasoningEffort`, prompt cache, `fallbackModels`, Anthropic `thinking`, custom-LLM `url`/`headers`/`timeoutSeconds`, `numFastTurns`) land in the round whose adapter actually sends them, with a runtime test. None is added to the Assistant schema ahead of that adapter, because a setting that saves but does nothing on a Call misleads the customer. So M3 comes before the rest of M2's schema work.
+
+### The gaps
+
+- **The worker hard-wired its adapters.** `runtime-worker.ts` built `OpenAIModelAdapter` for the model *whatever `snapshot.model.provider` named*, and `DeepgramTranscriberAdapter` for any transcriber. Admission refuses unexecutable providers today, so this never ran the wrong engine. But nothing tied what the worker builds to what the registry calls executable, so the next provider added to the registry would have been silently driven by OpenAI's adapter.
+- **The model contract could not stream.** `ModelAdapter.generate()` waited for `collect()`, so the first spoken word could only start after the whole reply existed.
+
+### What M3A adds
+
+- **`runtime-adapter-factory.ts`:** `RUNTIME_ADAPTER_BUILDERS` keyed by kind and provider, with `createModelAdapter`, `createTranscriberAdapter` and `createVoiceAdapter`.
+  - A unit test holds the builder keys equal to the registry's `executableKinds`, in both directions.
+  - A provider with no builder throws `RuntimeAdapterUnavailableError` instead of borrowing another provider's adapter.
+  - Keys are looked up as own properties, so `constructor` or `__proto__` never resolves.
+  - The worker builds the transcriber, model, voice and fallback voices through it, from one secret lookup.
+- **`StreamingModelAdapter`** (in `runtime-adapters.ts`): `stream()` yields `text` deltas (never empty), `tool_call` (whole) and `usage` (a running total). The end of the iterable is the end of the reply; there is no separate `done` event that could disagree with it.
+  - The event names carry no dot, because dotted names are the platform event namespace. The event-catalog guard, which scans source for `type: "x.y"`, correctly flagged an early `text.delta` spelling as an unregistered outbox event.
+- **`model-stream.ts`:**
+  - `modelEventsFromChunks` maps LiveKit chat chunks to those events.
+  - `collectModelStream` is the one implementation of the whole-response view, so `generate()` cannot drift between providers.
+  - A stream that finishes after its signal fired is refused, never returned.
+- **`OpenAIModelAdapter`:** `stream()` reads the chat stream. It forwards token usage, which the plugin requests with `include_usage`, and closes the provider stream on completion, abort, or a consumer that stops reading. `generate()` is built on `stream()`.
+- **The session is unchanged.** It still consumes `generate()`, so no Call behaves differently in this slice.
+
+### Not in M3A, and where it goes
+
+| Item | Round |
+| --- | --- |
+| The session speaking from the stream as it arrives (time to first audio), with barge-in cancelling model and speech together | M3B |
+| Chunk/format engine, `<flush />`, TTS cache | M3C and M3D |
+| Usage recorded per Call | M8, which consumes the `usage` event |
+| Splitting `ProviderVoiceAdapter` into one adapter per provider | M3, with the voice providers of M7e |

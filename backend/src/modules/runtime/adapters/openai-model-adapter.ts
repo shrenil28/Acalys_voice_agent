@@ -1,14 +1,20 @@
 import { llm } from "@livekit/agents";
 import { LLM } from "@livekit/agents-plugin-openai";
-import type { ModelAdapter, RuntimeModelRequest, RuntimeModelResponse } from "../runtime-adapters.js";
+import { collectModelStream, modelEventsFromChunks } from "../model-stream.js";
+import type {
+  RuntimeModelEvent,
+  RuntimeModelRequest,
+  RuntimeModelResponse,
+  StreamingModelAdapter,
+} from "../runtime-adapters.js";
 
 /**
  * Tool calls are ADVERTISED here but never executed here.
  *
  * The plugin's `execute` hook is required by its type but is deliberately unreachable: this
- * adapter only ever calls `chat()` and `collect()`, which return the requested calls for the
- * session to run. Executing inside the adapter would put tool side effects outside the
- * session's abort and barge-in control, so it throws rather than quietly working.
+ * adapter only ever reads the chat stream, which carries the requested calls for the session to
+ * run. Executing inside the adapter would put tool side effects outside the session's abort and
+ * barge-in control, so it throws rather than quietly working.
  */
 function advertise(tools: RuntimeModelRequest["tools"]) {
   return (tools ?? []).map((definition) =>
@@ -51,12 +57,17 @@ function buildContext(input: RuntimeModelRequest): llm.ChatContext {
   return context;
 }
 
-export class OpenAIModelAdapter implements ModelAdapter {
+export class OpenAIModelAdapter implements StreamingModelAdapter {
   constructor(private readonly apiKey: string) {}
 
-  async generate(input: RuntimeModelRequest, signal: AbortSignal): Promise<RuntimeModelResponse> {
+  /**
+   * Streams the reply as the provider produces it.
+   *
+   * The provider stream is closed however this ends -- completion, an abort, or a consumer that
+   * stops reading -- so a barge-in never leaves a request generating tokens nobody will hear.
+   */
+  async *stream(input: RuntimeModelRequest, signal: AbortSignal): AsyncIterable<RuntimeModelEvent> {
     if (signal.aborted) throw new DOMException("Model generation aborted.", "AbortError");
-    const context = buildContext(input);
     const tools = advertise(input.tools);
     const model = new LLM({
       apiKey: this.apiKey,
@@ -64,24 +75,24 @@ export class OpenAIModelAdapter implements ModelAdapter {
       temperature: input.temperature,
       ...(input.maxTokens === undefined ? {} : { maxCompletionTokens: input.maxTokens }),
     });
-    const stream = model.chat({ chatCtx: context, ...(tools.length ? { toolCtx: tools } : {}) });
-    const abort = (): void => stream.close();
+    const chat = model.chat({ chatCtx: buildContext(input), ...(tools.length ? { toolCtx: tools } : {}) });
+    const abort = (): void => chat.close();
     signal.addEventListener("abort", abort, { once: true });
     try {
-      const response = await stream.collect();
+      for await (const event of modelEventsFromChunks(chat)) {
+        if (signal.aborted) break;
+        yield event;
+      }
       if (signal.aborted) throw new DOMException("Model generation aborted.", "AbortError");
-      return {
-        text: response.text,
-        toolCalls: response.toolCalls.map((call) => ({
-          callId: call.callId,
-          name: call.name,
-          arguments: call.args,
-        })),
-      };
     } finally {
       signal.removeEventListener("abort", abort);
-      stream.close();
+      chat.close();
       await model.aclose().catch(() => undefined);
     }
+  }
+
+  async generate(input: RuntimeModelRequest, signal: AbortSignal): Promise<RuntimeModelResponse> {
+    const { text, toolCalls } = await collectModelStream(this.stream(input, signal), signal);
+    return { text, toolCalls };
   }
 }
