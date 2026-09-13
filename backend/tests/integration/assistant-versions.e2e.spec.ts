@@ -785,4 +785,138 @@ describe.sequential("assistant immutable versions", () => {
       await sql.end({ timeout: 2 });
     }
   });
+
+  describe("model catalogue gate (M2A)", () => {
+    const inject = (options: Record<string, unknown>) => app.getHttpAdapter().getInstance().inject(options as never);
+    const versionsOf = async (assistantId: string) =>
+      json<any[]>(await inject({ method: "GET", url: `/dashboard/v1/assistants/${assistantId}/versions`, headers: { cookie: ownerCookie } }));
+    const etagOf = async (assistantId: string) =>
+      (await inject({ method: "GET", url: `/dashboard/v1/assistants/${assistantId}`, headers: { cookie: ownerCookie } })).headers.etag as string;
+
+    it("refuses to publish a model the provider does not offer, naming the field, and mints no version", async () => {
+      // A display name is what the dashboard used to save; OpenAI would have refused it mid-Call.
+      const created = await createAssistant(app, ownerCookie, { name: "Display-name model", model: { provider: "openai", model: "GPT-5.5" } });
+      const assistant = json<any>(created);
+
+      const refused = await inject({
+        method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+        headers: { cookie: ownerCookie, "if-match": created.headers.etag as string },
+      });
+      expect(refused.statusCode).toBe(422);
+      expect(json<any>(refused).error).toMatchObject({
+        code: "MODEL_NOT_IN_CATALOG",
+        details: { field: "model.model", provider: "openai", model: "GPT-5.5", catalogue: "/dashboard/v1/catalog/models?kind=model&provider=openai" },
+      });
+      expect(await versionsOf(assistant.id)).toHaveLength(0);
+
+      // Saving stays allowed -- editing is never blocked -- and the fixed model publishes.
+      const fixed = await inject({
+        method: "PATCH", url: `/dashboard/v1/assistants/${assistant.id}`,
+        headers: { cookie: ownerCookie, "if-match": await etagOf(assistant.id) },
+        payload: { model: { model: "gpt-4o" } },
+      });
+      expect(fixed.statusCode).toBe(200);
+      const published = await inject({
+        method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+        headers: { cookie: ownerCookie, "if-match": fixed.headers.etag as string },
+      });
+      expect(published.statusCode).toBe(200);
+      expect(json<any>(published).createdVersion).toBe(true);
+    });
+
+    it("publishes any model id for a provider whose list accepts unlisted values", async () => {
+      const created = await createAssistant(app, ownerCookie, {
+        name: "Custom endpoint model", model: { provider: "custom-llm", model: "acme-finetune-v7" },
+      });
+      const assistant = json<any>(created);
+      const published = await inject({
+        method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+        headers: { cookie: ownerCookie, "if-match": created.headers.etag as string },
+      });
+      expect(published.statusCode).toBe(200);
+    });
+
+    it("refuses to first-publish or restore a checkpoint captured with an unlisted model", async () => {
+      const created = await createAssistant(app, ownerCookie, { name: "Checkpoint gate", model: { provider: "openai", model: "gpt-4o" } });
+      const assistant = json<any>(created);
+      const first = await inject({
+        method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+        headers: { cookie: ownerCookie, "if-match": created.headers.etag as string },
+      });
+      expect(first.statusCode).toBe(200);
+
+      const broken = await inject({
+        method: "PATCH", url: `/dashboard/v1/assistants/${assistant.id}`,
+        headers: { cookie: ownerCookie, "if-match": first.headers.etag as string },
+        payload: { model: { provider: "anthropic", model: "Claude Opus 4.5" } },
+      });
+      expect(broken.statusCode).toBe(200);
+      // Capturing a checkpoint is history, not a publish, so it is allowed.
+      const checkpoint = await captureVersion(app, ownerCookie, assistant.id, { name: "Unlisted model checkpoint" });
+      expect(checkpoint.statusCode).toBe(201);
+      const checkpointId = json<any>(checkpoint).id;
+
+      const publishCheckpoint = await inject({
+        method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/versions/${checkpointId}/publish`,
+        headers: { cookie: ownerCookie, "if-match": await etagOf(assistant.id) },
+      });
+      expect(publishCheckpoint.statusCode).toBe(422);
+      expect(json<any>(publishCheckpoint).error.code).toBe("MODEL_NOT_IN_CATALOG");
+
+      const restoreCheckpoint = await inject({
+        method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/versions/${checkpointId}/restore`,
+        headers: { cookie: ownerCookie, "if-match": await etagOf(assistant.id) },
+      });
+      expect(restoreCheckpoint.statusCode).toBe(422);
+      expect(json<any>(restoreCheckpoint).error.code).toBe("MODEL_NOT_IN_CATALOG");
+
+      // Neither refusal minted a version or moved the published pointer.
+      const versions = await versionsOf(assistant.id);
+      expect(versions).toHaveLength(2);
+      expect(versions.find((version) => version.current)?.id).toBe(json<any>(first).version.id);
+    });
+
+    it("keeps a version published before the gate re-publishable as the current pointer", async () => {
+      // Decision 1: an already-published version keeps working. Such a version cannot be minted
+      // through the API any more, so it is inserted the way a pre-M2A deployment would hold it --
+      // with a genuine content hash, so the integrity check passes exactly as it would in production.
+      const { assistantVersionSnapshotHash } = await import("../../src/modules/assistants/assistant-version-integrity.js");
+      const created = await createAssistant(app, ownerCookie, { name: "Legacy published", model: { provider: "openai", model: "gpt-4o" } });
+      const assistant = json<any>(created);
+      const first = await inject({
+        method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/publish`,
+        headers: { cookie: ownerCookie, "if-match": created.headers.etag as string },
+      });
+      expect(first.statusCode).toBe(200);
+      const firstVersion = json<any>(first).version;
+      const detail = json<any>(await inject({
+        method: "GET", url: `/dashboard/v1/assistants/${assistant.id}/versions/${firstVersion.id}`, headers: { cookie: ownerCookie },
+      }));
+      const legacySnapshot = { ...detail.snapshot, model: { ...detail.snapshot.model, model: "GPT-5.5" } };
+
+      const dbUrl = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
+      if (!dbUrl) throw new Error("TEST_DATABASE_URL or DATABASE_URL is required");
+      const sql = postgres(dbUrl, { max: 1, prepare: false });
+      const legacyId = `asstv_legacy_${Date.now()}`;
+      try {
+        const [owner] = await sql<{ org_id: string }[]>`SELECT org_id FROM assistants WHERE id = ${assistant.id}`;
+        await sql`
+          INSERT INTO assistant_versions (id, org_id, assistant_id, version_number, label, name, description, source_revision,
+                                          snapshot_schema_version, snapshot, snapshot_hash, published_at, created_at, updated_at)
+          VALUES (${legacyId}, ${owner!.org_id}, ${assistant.id}, 2, 'v2', 'Published before the gate', '', 1,
+                  ${legacySnapshot.schemaVersion}, ${sql.json(legacySnapshot)}, ${assistantVersionSnapshotHash(legacySnapshot)},
+                  now(), now(), now())
+        `;
+      } finally {
+        await sql.end({ timeout: 2 });
+      }
+
+      const repoint = await inject({
+        method: "POST", url: `/dashboard/v1/assistants/${assistant.id}/versions/${legacyId}/publish`,
+        headers: { cookie: ownerCookie, "if-match": await etagOf(assistant.id) },
+      });
+      expect(repoint.statusCode).toBe(200);
+      expect((await versionsOf(assistant.id)).find((version) => version.current)?.id).toBe(legacyId);
+    });
+  });
 });

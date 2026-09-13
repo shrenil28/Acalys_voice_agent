@@ -412,7 +412,10 @@ export function AssistantsView({ assistantId }: { assistantId?: string } = {}) {
       <ModelSettingsPanel
         open={activeConfigDrawerSection === "model"}
         onClose={() => setActiveConfigDrawerSection(null)}
-        onModelChange={(model) => updateModelConfig(selectedAssistant.id, { model: model.name })}
+        current={selectedAssistant.model}
+        // Provider and model id together: saving only the id would leave an Anthropic model under
+        // an OpenAI provider, and saving a display name is what the provider refused at call time.
+        onModelChange={(choice) => updateModelConfig(selectedAssistant.id, { provider: choice.provider, model: choice.model })}
       />
 
       <VoiceSettingsPanel

@@ -456,3 +456,98 @@ The model catalogue follows automatically:
 
 **Known limitations:** none within M1B's scope. M2 converts stored Assistant configuration naming `whisper`
 and `custom-llm`, and moves the custom model onto `custom`.
+
+---
+
+## M2A: publish refuses an unlisted model, and the dashboard stops saving display names
+
+Branch `phase/model-layer-m2a-publish-catalogue-gate`, from `main` at `398b648`.
+
+M2 is split into sub-slices. M2A is the first because it is the only part that can be judged exactly today.
+A model id is stored the way the provider spells it, so it compares directly against a closed catalogue list.
+
+### The defect found while scoping
+
+The dashboard saved each model's **display name** as its id:
+- `AssistantsView.tsx` called `updateModelConfig(id, { model: model.name })`.
+- `ModelSettingsPanel` offered a hard-coded list, 13 of whose entries were not real ids for their providers:
+  all three Claude entries, both Gemini entries, `grok-4` and `gpt-instant-latest`.
+
+A customer who picked "GPT-5.5" stored `model.model = "GPT-5.5"`. The OpenAI adapter sends that string
+unchanged, so the Call failed at the provider. The picker also always opened on its first hard-coded
+entry rather than the Assistant's saved model.
+
+The transcriber panel has the same display-name bug (`{ model: model.name }`). It is **not** fixed here:
+transcriber models are not judged until M2 normalizes transcriber configuration, so fixing only its picker
+would change what is saved without a gate to verify it. `ProviderSelectorModal` has its own invented lists,
+but nothing renders it; it is removed or rebuilt with the dashboard work in M12.
+
+**Decision (user, 13 September 2026):** fix the model picker in the same PR as the gate.
+- The alternative was a warning-only gate until M12. That would leave calls failing at the provider for longer.
+- A backend-only refusal would have broken every dashboard model pick until M12.
+
+### What M2A adds
+
+**Backend: `model-catalog/catalogue-conformance.ts`**
+- `modelCatalogueIssue` is a pure check; `assertModelPublishable` throws the error.
+- **422 `MODEL_NOT_IN_CATALOG`** with `details: { field: "model.model", provider, model, catalogue }`. The
+  `catalogue` value is the catalogue URL for that provider; the list itself is not inlined (OpenAI alone has over a hundred ids).
+- **Passes without judging** in three cases:
+  - a provider whose list accepts unlisted ids (custom LLM, Together, Anyscale);
+  - a provider whose catalogue has `source: "none"`;
+  - a provider with no catalogue at all.
+
+**Where it applies:** only where a NEW published version is minted.
+
+| Path | Judged | Why |
+| --- | --- | --- |
+| `publishCurrentDraft`, when it mints a version | yes | A new publish. |
+| `publishCurrentDraft`, when unchanged bytes are already current | no | No version is minted. The no-op returns before the gate. |
+| `publish(versionId)` for a checkpoint never published before | yes | First publication is a new publish. |
+| `publish(versionId)` for a version already published | no | Decision 1: an already-published version keeps working. |
+| `restore`, historical (mints a new current version) | yes | A new publish. |
+| `restore` of the current version (discard draft, or repair bytes) | no | Nothing is minted. |
+| Draft saves, `capture` checkpoints, `ensureBaselineForDraftTx` | no | Editing and history are never blocked; a baseline materializes existing state. |
+| Call admission | no | Decision 1. Only `retired` models are refused at admission, and no model is `retired` until lifecycle data exists. |
+
+**Dashboard: `ModelSettingsPanel` and `AssistantsView`**
+- The picker reads `GET /dashboard/v1/catalog/models?kind=model` while open, and lists only providers the
+  catalogue marks `selectable`.
+- It saves `{ provider, model }` together.
+- It shows the Assistant's saved model.
+- For a provider whose list accepts unlisted ids, a typed id is offered only after that provider is chosen.
+- Loading and error states keep the saved model visible.
+- The invented latency, cost and intelligence figures are gone. Each row now shows what the catalogue knows:
+  the provider, and whether it runs in this deployment.
+- Same components and layout; no visual redesign.
+
+### Not in M2A, and where it goes
+
+| Item | Round |
+| --- | --- |
+| **Transcriber and voice checks.** Acalys stores some of them in a different shape from the reference lists (a Deepgram voice is saved as `aura-2-thalia-en`, the list names `thalia`), and comparing now would refuse valid configuration. | M2, after normalization |
+| **Per-provider configuration schemas and ranges, and the field-coverage test.** | M2 |
+| **Compliance-mode provider enforcement.** | M2 |
+| **Converting stored `whisper`, `custom-llm` and display-name model values.** They remain editable; a publish tells the customer exactly which field to change. | M2 |
+| **Call and squad `assistantOverrides` changing `model.model`.** `resolveEffectiveSquadMember` re-validates merged configuration but has no runtime caller yet, so no override can bypass the gate today. The gate must be applied to override-contributed model fields when that resolver is wired in. | M2 |
+| **Region as its own field.** OpenAI's list includes 104 region-suffixed ids such as `gpt-5.4:eastus2`, which M2A compares as plain strings. | M2, with M6 |
+
+### M2A result
+
+| Check | Result |
+| --- | --- |
+| Backend typecheck and lint | executed-pass |
+| Backend unit and contract suites (127 files, 1541 tests), including `catalogue-conformance.spec.ts` (17) | executed-pass |
+| `assistant-versions.e2e.spec.ts`, including four M2A tests (30 across it and `model-catalog.e2e.spec.ts`) | executed-pass |
+| M2A integration tests | The unlisted display-name model is refused with the field named and no version minted; saving it stays allowed; the fixed model publishes. Custom LLM publishes a free-text id. A checkpoint with an unlisted model is refused on first publish and on restore, with the pointer unmoved. A version already published with an unlisted model (inserted with a genuine content hash) can still be made current. |
+| Mutation: remove the restore gate | executed-fail as intended. The checkpoint test fails |
+| Mutation: remove the first-publication gate | executed-fail as intended. The checkpoint test fails |
+| Frontend typecheck, lint on changed files, production build | executed-pass |
+| `tests/behavior/ModelSettingsPanel.test.tsx` (7) plus `AssistantPersistence.test.tsx` | executed-pass |
+| Picker behaviour tests | Shows the saved model. No fetch while closed. Lists only selectable providers' real ids. Saves provider plus id. A typed id is offered only for a chosen provider that accepts unlisted ids, and never for a closed list. A catalogue failure keeps the saved model visible. |
+| Full frontend behaviour suite (38 files, 440 tests) | executed-pass |
+| Full frontend structure suite on a CI-equivalent checkout (32 tests) | executed-pass. Locally it is 31 of 32: the one failure asserts no `.env.local` exists, and this machine has a git-ignored `frontend/.env.local` that no checkout contains |
+| Full backend integration suite | executed-pass for 103 of 104 files (1467 passed, 7 skipped; 4 more passing than before M2A, which are the new gate tests). The one file not run is `pgvector-index.e2e.spec.ts`, which needs the pgvector PostgreSQL on port 5544 that only CI provides. |
+| Canonical CI on the PR head | unverified until the PR runs |
+
+**Known limitations:** none within M2A's scope; the table above schedules every deferred item.

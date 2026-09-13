@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Brain,
   ChevronDown,
@@ -13,6 +13,8 @@ import {
   Wrench,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { fetchModelCatalog, type ModelCatalogEntry } from "@/lib/api/catalog";
+import type { ModelProvider } from "@/types/acalys-assistant";
 import {
   Collapsible,
   dropClasses,
@@ -29,108 +31,150 @@ import {
 } from "./panel-primitives";
 
 /* ------------------------------------------------------------------ */
-/* Provider / model catalogue                                          */
+/* Model catalogue                                                     */
 /* ------------------------------------------------------------------ */
 
-export type LlmModel = {
-  id: string;
-  name: string;
-  provider: string;
-  latencyMs: number;
-  costPerMin: string;
-  /** Absent for models Acalys doesn't score — e.g. GPT Instant (latest). */
-  intelligence?: number;
-};
+/** What the picker saves: a provider and that provider's own model id, never a display name. */
+export type ModelChoice = { provider: ModelProvider; model: string };
 
 /**
- * Provider catalogue exposed by the current model editor. This static catalogue
- * is replaced by provider-resource synchronization in the control plane.
+ * The providers an Assistant may currently select, as the Assistant schema spells them.
+ *
+ * The catalogue's `selectable` flag decides which appear; this only guards the type, so a
+ * provider the server starts offering before the dashboard knows its key is skipped rather than
+ * saved as a value the Assistant type cannot hold.
  */
-export const LLM_PROVIDERS = [
-  "Anthropic",
-  "Anthropic Bedrock",
-  "Anyscale",
-  "Azure OpenAI",
-  "Cerebras",
-  "Custom LLM",
-  "DeepInfra",
-  "Deepseek",
-  "Google",
-  "Groq",
-  "Inflection AI",
-  "MiniMax",
-  "Mistral",
-  "OpenAI",
-  "OpenRouter",
-  "Perplexity AI",
-  "Together AI",
-  "xAI",
-] as const;
+const MODEL_PROVIDERS: readonly ModelProvider[] = ["openai", "anthropic", "groq", "together", "anyscale", "custom-llm"];
 
-export const LLM_SORT_OPTIONS = ["Low latency", "High intelligence", "Low cost per minute"];
+const PROVIDER_LABELS: Record<ModelProvider, string> = {
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+  groq: "Groq",
+  together: "Together AI",
+  anyscale: "Anyscale",
+  "custom-llm": "Custom LLM",
+};
 
-export const LLM_MODELS: LlmModel[] = [
-  // OpenAI models currently exposed by this editor.
-  { id: "gpt-5.5", name: "GPT-5.5", provider: "OpenAI", latencyMs: 1250, costPerMin: "$0.010/min", intelligence: 36 },
-  { id: "gpt-5.6-sol", name: "GPT-5.6 Sol", provider: "OpenAI", latencyMs: 1060, costPerMin: "$0.010/min", intelligence: 42 },
-  { id: "gpt-5.6-terra", name: "GPT-5.6 Terra", provider: "OpenAI", latencyMs: 870, costPerMin: "$0.010/min", intelligence: 35 },
-  { id: "gpt-5.6-luna", name: "GPT-5.6 Luna", provider: "OpenAI", latencyMs: 770, costPerMin: "$0.010/min", intelligence: 27 },
-  { id: "gpt-instant-latest", name: "GPT Instant (latest)", provider: "OpenAI", latencyMs: 700, costPerMin: "$0.010/min" },
-  { id: "gpt-5.4", name: "GPT-5.4", provider: "OpenAI", latencyMs: 800, costPerMin: "$0.010/min", intelligence: 28 },
-  // Static fallback entries until provider-resource synchronization is connected.
-  { id: "claude-opus-4.5", name: "Claude Opus 4.5", provider: "Anthropic", latencyMs: 1180, costPerMin: "$0.030/min", intelligence: 44 },
-  { id: "claude-sonnet-4.5", name: "Claude Sonnet 4.5", provider: "Anthropic", latencyMs: 890, costPerMin: "$0.012/min", intelligence: 38 },
-  { id: "claude-haiku-4.5", name: "Claude Haiku 4.5", provider: "Anthropic", latencyMs: 520, costPerMin: "$0.004/min", intelligence: 25 },
-  { id: "bedrock-claude-sonnet", name: "Claude Sonnet (Bedrock)", provider: "Anthropic Bedrock", latencyMs: 960, costPerMin: "$0.013/min", intelligence: 37 },
-  { id: "anyscale-llama-70b", name: "Llama 3.3 70B", provider: "Anyscale", latencyMs: 740, costPerMin: "$0.006/min", intelligence: 24 },
-  { id: "azure-gpt-5.4", name: "GPT-5.4 (Azure)", provider: "Azure OpenAI", latencyMs: 830, costPerMin: "$0.010/min", intelligence: 28 },
-  { id: "cerebras-llama-8b", name: "Llama 3.1 8B", provider: "Cerebras", latencyMs: 190, costPerMin: "$0.002/min", intelligence: 14 },
-  { id: "custom-llm", name: "Custom Endpoint", provider: "Custom LLM", latencyMs: 900, costPerMin: "$0.000/min" },
-  { id: "deepinfra-qwen", name: "Qwen 3 32B", provider: "DeepInfra", latencyMs: 680, costPerMin: "$0.004/min", intelligence: 22 },
-  { id: "deepseek-v3", name: "DeepSeek V3", provider: "Deepseek", latencyMs: 940, costPerMin: "$0.003/min", intelligence: 31 },
-  { id: "gemini-3-pro", name: "Gemini 3 Pro", provider: "Google", latencyMs: 1020, costPerMin: "$0.011/min", intelligence: 40 },
-  { id: "gemini-3-flash", name: "Gemini 3 Flash", provider: "Google", latencyMs: 480, costPerMin: "$0.003/min", intelligence: 26 },
-  { id: "groq-llama-70b", name: "Llama 3.3 70B Versatile", provider: "Groq", latencyMs: 230, costPerMin: "$0.003/min", intelligence: 24 },
-  { id: "inflection-3-pi", name: "Inflection 3 Pi", provider: "Inflection AI", latencyMs: 810, costPerMin: "$0.008/min", intelligence: 21 },
-  { id: "minimax-m2", name: "MiniMax M2", provider: "MiniMax", latencyMs: 870, costPerMin: "$0.005/min", intelligence: 29 },
-  { id: "mistral-large", name: "Mistral Large", provider: "Mistral", latencyMs: 790, costPerMin: "$0.008/min", intelligence: 30 },
-  { id: "openrouter-auto", name: "Auto Router", provider: "OpenRouter", latencyMs: 950, costPerMin: "$0.010/min" },
-  { id: "perplexity-sonar", name: "Sonar", provider: "Perplexity AI", latencyMs: 1100, costPerMin: "$0.009/min", intelligence: 23 },
-  { id: "together-llama-70b", name: "Llama 3.3 70B Turbo", provider: "Together AI", latencyMs: 700, costPerMin: "$0.005/min", intelligence: 24 },
-  { id: "grok-4", name: "Grok 4", provider: "xAI", latencyMs: 990, costPerMin: "$0.012/min", intelligence: 39 },
-];
-
+const SORT_OPTIONS = ["Provider", "Model id"];
 const TOOL_STRICT_OPTIONS = ["Off", "Auto", "On"];
 
-/** "1250ms · $0.010/min · 36 Intelligence" — intelligence is dropped when unscored. */
-function modelMeta(m: LlmModel) {
-  const parts = [`${m.latencyMs}ms`, m.costPerMin];
-  if (m.intelligence !== undefined) parts.push(`${m.intelligence} Intelligence`);
-  return parts.join(" · ");
+function isModelProvider(key: string): key is ModelProvider {
+  return (MODEL_PROVIDERS as readonly string[]).includes(key);
+}
+
+function providerLabel(key: string): string {
+  return isModelProvider(key) ? PROVIDER_LABELS[key] : key;
+}
+
+/**
+ * The model catalogue, loaded only while the panel is open.
+ *
+ * A failure is reported but never fatal: not being able to LIST models must not stop someone
+ * editing the rest of the Assistant, and the current model is still shown.
+ */
+function useModelCatalog(enabled: boolean) {
+  const [entries, setEntries] = useState<ModelCatalogEntry[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!enabled) return;
+    let disposed = false;
+    const controller = new AbortController();
+    const load = async () => {
+      try {
+        const rows = await fetchModelCatalog({ kind: "model" }, controller.signal);
+        if (!disposed) {
+          setEntries(rows.filter((row) => row.selectable && isModelProvider(row.provider)));
+          setError(null);
+        }
+      } catch (failure) {
+        if (disposed || controller.signal.aborted) return;
+        setError(failure instanceof Error ? failure.message : "Could not load the model catalogue.");
+      }
+    };
+    void load();
+    return () => {
+      disposed = true;
+      controller.abort();
+    };
+  }, [enabled]);
+
+  return { entries, error };
+}
+
+type Row = { provider: ModelProvider; model: string; executable: boolean; custom?: true };
+
+function rowMeta(row: Row): string {
+  const runs = row.executable ? "Runs in this deployment" : "Not runnable in this deployment yet";
+  return `${providerLabel(row.provider)} · ${row.custom ? "Custom model id" : runs}`;
 }
 
 /* ------------------------------------------------------------------ */
 
-function ModelPicker({ value, onChange }: { value: LlmModel; onChange: (m: LlmModel) => void }) {
+function ModelPicker({
+  value,
+  entries,
+  error,
+  onChange,
+}: {
+  value: { provider: string; model: string };
+  entries: ModelCatalogEntry[] | null;
+  error: string | null;
+  onChange: (choice: ModelChoice) => void;
+}) {
   const [open, setOpen] = useState(false);
   const [direction, setDirection] = useState<"up" | "down">("down");
   const [query, setQuery] = useState("");
   const [provider, setProvider] = useState("All");
-  const [sort, setSort] = useState(LLM_SORT_OPTIONS[0]);
+  const [sort, setSort] = useState(SORT_OPTIONS[0]!);
   const ref = useDismiss(open, () => setOpen(false));
 
-  const rows = useMemo(() => {
-    const list = LLM_MODELS.filter(
-      (m) =>
-        (provider === "All" || m.provider === provider) &&
-        m.name.toLowerCase().includes(query.trim().toLowerCase()),
+  const providerLabels = useMemo(
+    () => (entries ?? []).map((entry) => providerLabel(entry.provider)),
+    [entries],
+  );
+
+  const rows = useMemo<Row[]>(() => {
+    const needle = query.trim().toLowerCase();
+    const listed: Row[] = (entries ?? []).flatMap((entry) =>
+      isModelProvider(entry.provider)
+        ? (entry.models?.values ?? []).map((model): Row => ({ provider: entry.provider as ModelProvider, model, executable: entry.executable }))
+        : [],
     );
-    return [...list].sort((a, b) => {
-      if (sort === "Low latency") return a.latencyMs - b.latencyMs;
-      if (sort === "High intelligence") return (b.intelligence ?? -1) - (a.intelligence ?? -1);
-      return parseFloat(a.costPerMin.slice(1)) - parseFloat(b.costPerMin.slice(1));
-    });
-  }, [query, provider, sort]);
+    const filtered = listed.filter(
+      (row) =>
+        (provider === "All" || providerLabel(row.provider) === provider) &&
+        (row.model.toLowerCase().includes(needle) || providerLabel(row.provider).toLowerCase().includes(needle)),
+    );
+    const sorted = [...filtered].sort((a, b) =>
+      sort === "Provider"
+        ? providerLabel(a.provider).localeCompare(providerLabel(b.provider)) || a.model.localeCompare(b.model)
+        : a.model.localeCompare(b.model),
+    );
+
+    // A provider whose list accepts unlisted ids (a custom endpoint, an aggregator) can take any id
+    // the customer types. Offered only once a provider is chosen, so an id is never saved under a
+    // provider the customer did not pick.
+    const chosen = (entries ?? []).find((entry) => providerLabel(entry.provider) === provider);
+    const typed = query.trim();
+    if (chosen && isModelProvider(chosen.provider) && chosen.models?.acceptsUnlisted && typed
+      && !sorted.some((row) => row.model === typed)) {
+      sorted.unshift({ provider: chosen.provider, model: typed, executable: chosen.executable, custom: true });
+    }
+    return sorted;
+  }, [entries, query, provider, sort]);
+
+  const chosenAcceptsUnlisted = (entries ?? []).some(
+    (entry) => providerLabel(entry.provider) === provider && entry.models?.acceptsUnlisted,
+  );
+
+  const emptyMessage = error
+    ? "Could not load the model catalogue. The current model is unchanged."
+    : entries === null
+      ? "Loading models…"
+      : chosenAcceptsUnlisted
+        ? "Type a model id to use it with this provider."
+        : "No models match.";
 
   return (
     <div ref={ref} className="relative">
@@ -145,11 +189,11 @@ function ModelPicker({ value, onChange }: { value: LlmModel; onChange: (m: LlmMo
       >
         <span className="flex min-w-0 items-center gap-2">
           <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-zinc-700 text-[10px] font-bold text-white">
-            {value.provider.charAt(0)}
+            {providerLabel(value.provider).charAt(0)}
           </span>
           <span className="min-w-0">
-            <span className="block truncate text-sm font-medium text-white">{value.name}</span>
-            <span className="block truncate text-xs text-white/50">{modelMeta(value)}</span>
+            <span className="block truncate text-sm font-medium text-white">{value.model || "No model selected"}</span>
+            <span className="block truncate text-xs text-white/50">{providerLabel(value.provider)}</span>
           </span>
         </span>
         <ChevronDown className={cn("h-4 w-4 shrink-0 text-white/50 transition-transform", open && "rotate-180")} />
@@ -163,40 +207,45 @@ function ModelPicker({ value, onChange }: { value: LlmModel; onChange: (m: LlmMo
             query={query}
             onQueryChange={setQuery}
             placeholder="Search provider models"
-            sortOptions={LLM_SORT_OPTIONS}
+            sortOptions={SORT_OPTIONS}
             sortValue={sort}
             onSortChange={setSort}
-            providers={LLM_PROVIDERS}
+            providers={providerLabels}
             provider={provider}
             onProviderChange={setProvider}
           />
           <div className="max-h-[320px] overflow-y-auto overscroll-contain rounded-b-md pb-1">
             {rows.length === 0 ? (
-              <p className="px-4 py-6 text-center text-sm text-white/40">No models match.</p>
+              <p className="px-4 py-6 text-center text-sm text-white/40">{emptyMessage}</p>
             ) : (
-              rows.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => {
-                    onChange(m);
-                    setOpen(false);
-                  }}
-                  className={cn(
-                    "flex w-full items-center gap-2 px-3 py-2.5 text-left transition-colors hover:bg-zinc-800",
-                    m.id === value.id && "bg-zinc-800/60",
-                  )}
-                >
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-zinc-700 text-[10px] font-bold text-white">
-                    {m.provider.charAt(0)}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm font-medium text-white">{m.name}</span>
-                    <span className="block truncate text-xs text-white/50">{modelMeta(m)}</span>
-                  </span>
-                  {m.id === value.id ? <Check className="h-4 w-4 shrink-0 text-teal-400" /> : null}
-                </button>
-              ))
+              rows.map((row) => {
+                const selected = row.provider === value.provider && row.model === value.model;
+                return (
+                  <button
+                    key={`${row.provider}:${row.model}:${row.custom ? "custom" : "listed"}`}
+                    type="button"
+                    onClick={() => {
+                      onChange({ provider: row.provider, model: row.model });
+                      setOpen(false);
+                    }}
+                    className={cn(
+                      "flex w-full items-center gap-2 px-3 py-2.5 text-left transition-colors hover:bg-zinc-800",
+                      selected && "bg-zinc-800/60",
+                    )}
+                  >
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-zinc-700 text-[10px] font-bold text-white">
+                      {providerLabel(row.provider).charAt(0)}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-medium text-white">
+                        {row.custom ? `Use “${row.model}”` : row.model}
+                      </span>
+                      <span className="block truncate text-xs text-white/50">{rowMeta(row)}</span>
+                    </span>
+                    {selected ? <Check className="h-4 w-4 shrink-0 text-teal-400" /> : null}
+                  </button>
+                );
+              })
             )}
           </div>
         </div>
@@ -210,14 +259,17 @@ function ModelPicker({ value, onChange }: { value: LlmModel; onChange: (m: LlmMo
 export function ModelSettingsPanel({
   open,
   onClose,
+  current,
   onModelChange,
 }: {
   open: boolean;
   onClose: () => void;
-  /** Lets the parent mirror the picked model onto the MODEL summary card. */
-  onModelChange?: (m: LlmModel) => void;
+  /** The Assistant's saved model, so the picker shows what is actually configured. */
+  current: { provider: string; model: string };
+  /** Receives the provider AND its model id; the parent saves both together. */
+  onModelChange?: (choice: ModelChoice) => void;
 }) {
-  const [model, setModel] = useState<LlmModel>(LLM_MODELS[0]);
+  const { entries, error } = useModelCatalog(open);
   const [temperature, setTemperature] = useState(0.5);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [maxTokens, setMaxTokens] = useState(250);
@@ -227,11 +279,6 @@ export function ModelSettingsPanel({
   const [toolStrict, setToolStrict] = useState("Off");
 
   if (!open) return null;
-
-  const pickModel = (m: LlmModel) => {
-    setModel(m);
-    onModelChange?.(m);
-  };
 
   return (
     <PanelShell
@@ -245,7 +292,7 @@ export function ModelSettingsPanel({
           <span className="text-sm font-medium text-white">Model</span>
           <InfoDot hint="The LLM used to generate this assistant's replies." />
         </div>
-        <ModelPicker value={model} onChange={pickModel} />
+        <ModelPicker value={current} entries={entries} error={error} onChange={(choice) => onModelChange?.(choice)} />
       </div>
 
       <Field
