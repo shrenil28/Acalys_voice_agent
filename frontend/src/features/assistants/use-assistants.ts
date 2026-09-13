@@ -70,6 +70,10 @@ const PERSISTABLE_ASSISTANTS = persistedArray(
       stability: persisted,
       similarityBoost: persisted,
     }),
+    // `parameters` is deliberately NOT declared. It is an arbitrary JSON Schema owned by the Tool
+    // resource on the server; the editor reads tools through the bindings API, this cache is only
+    // read for tool counts, and no write path sends cached tools back. Declaring it would need an
+    // opaque shape, which is exactly the unforeseen-structure hole this allowlist exists to close.
     tools: persistedArray(
       persistedObject({
         id: persisted,
