@@ -99,6 +99,8 @@ Each row is a rename the rules justify. M1/M2 may add rows; every addition needs
 | `custom-llm`, `custom-transcriber`, `custom-voice` | `provider: "custom"` inside `model`, `transcriber` and `voice` | Three spellings for one idea. The kind is already the enclosing object. |
 | region suffix `gpt-5.4:eastus2` | `model: "gpt-5.4"` + `region: "eastus2"` | Two facts packed into one string cannot be validated, filtered or defaulted independently. The suffix form stays accepted on import. |
 | `server.secret` (legacy) | not carried | The reference marks it legacy and backward-compatible only. `credentialId` covers the same need without an inline secret. |
+| `model.messages` (system message) | `model.systemPrompt` + `model.firstMessage` | One array of role-tagged messages carried two different things: the instruction the model follows and the line the Assistant opens with. Two named fields say which is which, and each is validated and edited on its own. Added in M2G. |
+| credential `provider` | `providerKey` | Acalys credentials name a registry entry, and `providerKey` is the registry's own term. A bare `provider` beside `kind` read as a second discriminator. Added in M2G. |
 
 **Registry keys that differ from the reference.** Resolution of each is due in M1.
 
@@ -1338,3 +1340,58 @@ This predates M3B and was listed as deferred in the first slice. No existing tes
 **Not in M2F, flagged for the owner:**
 - **`MODEL_RETIRED` at admission.** There is no lifecycle data source: the reference spec carries no retired or deprecated state, so a gate built now would be empty machinery. A code-owned lifecycle table must come first.
 - **The Vapi field-coverage test and the import converter.** These are schema breadth rather than admission correctness; they are the next M2 slice.
+
+## M2G: every reference inventory field has exactly one classified home
+
+**Rule enforced:** configuration design rule 1. Every inventory field has exactly one home in the Acalys shape, and a contract test fails on any field with no mapping.
+
+**Interpretation, flagged for the owner.** Acalys implements a small part of the 1018-field floor today, so "a mapping" means exactly one of these:
+- **implemented** at an Acalys path;
+- **deferred** to a named round, with a reason;
+- **excluded**, with a reason.
+
+Only an unclassified field fails. A deferral is a decision recorded in code, not a gap passed silently.
+
+### What changes
+
+- **The generator emits the field list as data.**
+  - `scripts/generate-vapi-model-inventory.mjs` collects every rendered row and writes `backend/src/modules/model-catalog/reference-fields.generated.ts` (section, schema, field, required).
+  - It records a digest of that data in the Markdown header, the same way the catalogue data is digested.
+  - It was regenerated from the saved spec, whose SHA-256 matches the recorded one (`cdbbb874…`). The only diffs are the retrieval date and the new digest line; `reference-catalog.generated.ts` is byte-identical.
+- **`reference-field-coverage.ts` classifies each field.**
+  - Field by field for the schemas Acalys implements: OpenAI model, Deepgram transcriber, the OpenAI, Deepgram and ElevenLabs voices and their fallbacks, the fallback plan, and the M3C chunk, format and replacement plans. Every field of those schemas is listed.
+  - By an explicit schema-name rule for everything else.
+  - There are no regex catch-alls. A schema added to a newer spec is unclassified and fails. A new field on a field-level schema has no rule behind it, so it fails too. A new field on a wholly deferred provider schema is covered by that provider's deferral.
+- **`reference-field-coverage.spec.ts` checks that:**
+  - every field is classified;
+  - the digest matches both the data and the Markdown;
+  - every implemented home resolves by walking the real Zod schemas (`model`, `transcriber`, `voice`, the credential create schema and the version snapshot), through optional, default, pipe, union and array wrappers, so a home cannot be invented;
+  - every deferral names a known round with a reason;
+  - no explicit key or named schema is stale;
+  - each schema is classified one way only.
+- **Rename table:** two rows added, `model.messages` and credential `provider`.
+
+### Coverage today
+
+| Status | Fields |
+| --- | --- |
+| Implemented | 99 |
+| Deferred | 878: M7e 268, M6 134, M7a 125, M7d 105, M5 103, M4 46, M7b 39, M7f 25, M7c 16, M11 16, M2-import 1 |
+| Excluded | 41: the reference platform's managed model, transcriber and voice (and their pronunciation dictionaries), plus storage bucket configuration |
+| Unclassified | 0 |
+
+These numbers are a map of the remaining work, not a score. Each deferral names the round that gives the field its home.
+
+| Check | Result |
+| --- | --- |
+| New coverage spec (8) | executed-pass |
+| Backend typecheck and lint on the new files | executed-pass |
+| Mutation G1: an implemented mapping dropped (`OpenAIVoice.speed`) | executed-fail as intended (2 tests) |
+| Mutation G2: an invented home (`voice.chunkPlan.minChars`) | executed-fail as intended (1 test) |
+| Mutation G3: generated field list tampered | executed-fail as intended (4 tests, including the digest) |
+| Mutation G4: stale explicit key | executed-fail as intended (1 test) |
+| Mutation G5: a provider schema dropped from its rule (`CartesiaVoice`) | executed-fail as intended (3 tests) |
+| Mutation G6: an implemented schema also named in a schema rule | executed-fail as intended (1 test) |
+| Mutation G7: schema drift, `cachingEnabled` removed from the real voice schema | executed-fail as intended (1 test) |
+
+**Not in M2G:** the import converter, which is the one M2-import deferral (tool references by name), plus the region-suffix and renamed-key conversions in the rename table. It is the next M2 slice.
