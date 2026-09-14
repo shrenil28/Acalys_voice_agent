@@ -435,6 +435,56 @@ describe("RuntimeSession", () => {
     expect(h.session.history().at(-1)).toEqual({ role: "assistant", content: "I cannot do that." });
   });
 
+  describe("barge-in truth in a tool turn: the words beside a tool call join history only once heard", () => {
+    const HOLDING = "Let me look that up for you now.";
+    const ANSWER = "Sorry, I cannot do that.";
+
+    it("records the tool calls at once and the holding line only after it played, after the tool result", async () => {
+      const h = harness(withEndCall());
+      h.model.generate
+        .mockResolvedValueOnce({ text: HOLDING, toolCalls: [call("does_not_exist")] })
+        .mockResolvedValueOnce({ text: ANSWER, toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "look it up", isFinal: true });
+
+      expect(h.session.history()).toEqual([
+        { role: "user", content: "look it up" },
+        // The calls are durable at once, without words nobody had heard yet.
+        { role: "assistant", content: "", toolCalls: [call("does_not_exist")] },
+        { role: "tool", toolCallId: "call_1", content: 'Unknown tool "does_not_exist".', isError: true },
+        // Spoken, and confirmed played, after the tool ran.
+        { role: "assistant", content: HOLDING },
+        { role: "assistant", content: ANSWER },
+      ]);
+      // The follow-up model call sees the holding line the caller heard.
+      expect(h.model.generate.mock.calls[1]![0].messages.at(-1)).toEqual({ role: "assistant", content: HOLDING });
+    });
+
+    it("never records the words beside a tool call when a barge-in clears them", async () => {
+      const h = harness(withEndCall());
+      h.model.generate
+        .mockResolvedValueOnce({ text: HOLDING, toolCalls: [call("does_not_exist")] })
+        .mockResolvedValueOnce({ text: ANSWER, toolCalls: [] });
+      let releaseHolding!: (outcome: "played" | "cleared") => void;
+      h.realtime.awaitPlayout = vi.fn()
+        .mockImplementationOnce(() => new Promise((resolve) => { releaseHolding = resolve; }))
+        .mockResolvedValue("played");
+      await h.session.start();
+      const turn = h.transcript({ text: "look it up", isFinal: true });
+
+      await vi.waitFor(() => expect(h.realtime.awaitPlayout).toHaveBeenCalledTimes(1));
+      await h.transcript({ text: "never mind", isFinal: false });
+      releaseHolding("cleared");
+      await turn;
+
+      const history = h.session.history();
+      expect(history).toContainEqual({ role: "assistant", content: "", toolCalls: [call("does_not_exist")] });
+      expect(JSON.stringify(history)).not.toContain(HOLDING);
+      // The caller withdrew the question, so the follow-up answer was never generated either.
+      expect(JSON.stringify(history)).not.toContain(ANSWER);
+    });
+  });
+
   it("speaks the farewell before ending on endCall", async () => {
     const h = harness(withEndCall());
     h.model.generate.mockResolvedValueOnce({ text: "Goodbye!", toolCalls: [call("endCall")] });

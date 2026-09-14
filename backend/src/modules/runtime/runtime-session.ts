@@ -856,8 +856,11 @@ export class RuntimeSession {
       }
 
       // Recorded before the tools run, so a failure part-way through still leaves the model
-      // able to see what it had asked for.
-      await this.commitMessage({ role: "assistant", content: text, toolCalls: response.toolCalls });
+      // able to see what it had asked for. The calls are recorded WITHOUT the text beside them:
+      // nobody has heard that text yet, and under the barge-in truth invariant history holds only
+      // what the caller heard. Tool effects are durable on their own; the words join history
+      // below, and only the segments that actually played.
+      await this.commitMessage({ role: "assistant", content: "", toolCalls: response.toolCalls });
 
       let endsCall = false;
       /** The first voicemail outcome this turn. A mailbox gets one message, however many calls. */
@@ -938,9 +941,11 @@ export class RuntimeSession {
       }
 
       // Whatever the model said alongside the calls is spoken now -- a farewell before an
-      // endCall, or a holding line before a lookup. `record` is false because the assistant
-      // turn is already in history above, carrying its tool calls with it.
-      if (text) await this.respond(text, false, controller);
+      // endCall, or a holding line before a lookup. It is recorded like any other reply: only the
+      // segments that played, as its own assistant message after the tool results, which is when
+      // the caller actually heard it. A turn that never gets here (voicemail, a barge-in during
+      // the tools) leaves no unheard words behind.
+      if (text) await this.respond(text, true, controller);
       if (controller.signal.aborted || this.state !== "running") return;
       if (endsCall) {
         await this.finish("assistant_ended");

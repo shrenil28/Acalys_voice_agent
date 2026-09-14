@@ -937,5 +937,35 @@ Before M3B, `respond()` committed an assistant message only after the whole utte
 | Item | Where |
 | --- | --- |
 | The session speaking from `StreamingModelAdapter.stream()` as text arrives (time to first audio), feeding the segmenter with deltas | M3B, next slice |
-| A tool-call turn's pre-tool assistant message still carries the generated text; confining it to heard text needs the streamed turn | M3B, next slice |
+| A tool-call turn's pre-tool assistant message still carries the generated text | M3B slice 2: fixed, see below |
 | Sentence rules replaced by the chunk/format plan (`punctuationBoundaries`, `minCharacters`, formatters) | M3C |
+
+### M3B slice 2: a tool turn's spoken words join history only once heard
+
+Branch `phase/model-layer-m3b2-speak-from-stream`, stacked on the first slice.
+
+**The gap.** The first slice made `respond()` commit only played segments, but a tool-call turn bypassed it:
+- `runTurn` committed `{ role: "assistant", content: text, toolCalls }` before the tools ran, carrying the words the model said beside the calls.
+- It spoke those words (a holding line before a lookup, or a farewell before `endCall`) only after the tools finished, with `record: false`.
+
+So a holding line the caller interrupted stayed in history, and so did the words of a turn that never reached speech: the voicemail branch returns first, and a barge-in during the tools aborts first. The next model turn could then refer to something the caller never heard.
+
+This predates M3B and was listed as deferred in the first slice. No existing test asserted what history held for those words; all 77 session, voicemail and handoff tests passed with or without the fix.
+
+**The fix.**
+- The tool-call message is committed with `content: ""`. The calls stay durable before the tools run, so a failure part-way still leaves the model able to see what it asked for.
+- The words are spoken with `record: true`, so only their played segments commit, as their own assistant message after the tool results. That is when the caller actually heard them.
+- A turn that never reaches speech leaves no words behind.
+
+**Evidence**
+
+| Check | Result |
+| --- | --- |
+| New: a played holding line is recorded after the tool result, and the follow-up model request sees it | executed-pass |
+| New: a holding line cleared by a barge-in never reaches history, and the withdrawn answer is never generated | executed-pass |
+| `runtime-session.spec.ts` (36), `runtime-voicemail-tool.spec.ts`, `runtime-session-handoff.spec.ts` (79 in total), typecheck and lint | executed-pass |
+| Mutation: put the generated text back on the tool-call message | executed-fail as intended (2 tests) |
+| Mutation: speak the words with `record: false` again | executed-fail as intended (1 test) |
+| Full backend unit suite, `squad-execution-spine.e2e.spec.ts`, and every `ci.yml` job on the exact head | pending |
+
+**Still in this slice's scope:** the session speaking from `StreamingModelAdapter.stream()` as text arrives (time to first audio), feeding the segmenter with deltas.
