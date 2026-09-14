@@ -6,6 +6,7 @@ import { RedisModule } from "./common/redis/redis.module.js";
 import { ApiKeyModule } from "./modules/api-keys/api-key.module.js";
 import { AssistantFolderModule } from "./modules/assistant-folders/folder.module.js";
 import { AssistantModule } from "./modules/assistants/assistant.module.js";
+import { AssistantImportModule } from "./modules/assistant-import/assistant-import.module.js";
 import { SquadModule } from "./modules/squads/squad.module.js";
 import { AuthModule } from "./modules/auth/auth.module.js";
 import { SessionMaintenanceModule } from "./modules/auth/session-maintenance.module.js";
@@ -36,6 +37,7 @@ import { StructuredOutputModule } from "./modules/structured-outputs/structured-
     ApiKeyModule,
     AssistantFolderModule,
     AssistantModule,
+    AssistantImportModule,
     SquadModule,
     CredentialModule,
     ProviderCatalogModule,

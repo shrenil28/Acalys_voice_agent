@@ -284,6 +284,27 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
         responses: { "201": assistantResponse("Created"), "409": errorResponse("Idempotency conflict"), "422": errorResponse("Validation failed") },
       },
     },
+    "/dashboard/v1/assistants/import/vapi/preview": {
+      post: {
+        tags: ["Dashboard Assistants"], summary: "Preview converting a Vapi Assistant", security: dashboardSecurity,
+        description: "Always succeeds for any source: returns the Acalys Assistant the source converts to, a report entry for every field (converted, defaulted, omitted, secret not imported, unresolved reference, unknown field, invalid value), and the blocking and acknowledgeable paths. Secret values are never returned.",
+        requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/VapiImportPreviewRequest" } } } },
+        responses: { "200": { description: "Conversion preview", content: { "application/json": { schema: { $ref: "#/components/schemas/VapiImportPreview" } } } }, "401": errorResponse("Not authenticated") },
+      },
+    },
+    "/dashboard/v1/assistants/import/vapi": {
+      post: {
+        tags: ["Dashboard Assistants"], summary: "Import a Vapi Assistant", security: dashboardSecurity,
+        description: "Converts the source again server-side. Refused with IMPORT_BLOCKED while any field blocks, and with IMPORT_ACKNOWLEDGEMENT_REQUIRED unless acknowledgedOmissions is exactly the set of acknowledgeable paths. Creates the Assistant through the ordinary create path; secrets are never imported.",
+        parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }],
+        requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/VapiImportApplyRequest" } } } },
+        responses: {
+          "201": { description: "Imported", headers: { ETag: { schema: { type: "string" } }, Location: { schema: { type: "string" } } }, content: { "application/json": { schema: { $ref: "#/components/schemas/VapiImportApplied" } } } },
+          "409": errorResponse("Idempotency conflict"),
+          "422": errorResponse("IMPORT_BLOCKED, IMPORT_ACKNOWLEDGEMENT_REQUIRED, or the converted Assistant failed validation"),
+        },
+      },
+    },
     "/dashboard/v1/assistants/{id}": {
       get: { tags: ["Dashboard Assistants"], summary: "Get assistant", security: dashboardSecurity, parameters: [{ $ref: "#/components/parameters/ResourceId" }], responses: { "200": assistantResponse(), "404": errorResponse("Not found in caller organization") } },
       patch: { tags: ["Dashboard Assistants"], summary: "Partial assistant update with nested merge semantics", security: dashboardSecurity, parameters: [{ $ref: "#/components/parameters/ResourceId" }, { $ref: "#/components/parameters/IfMatch" }], requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/PatchAssistantRequest" } } } }, responses: { "200": assistantResponse("Updated"), "412": errorResponse("Revision mismatch"), "422": errorResponse("Merged state invalid") } },
@@ -551,6 +572,29 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       },
     },
 
+    "/assistant/import/vapi/preview": {
+      post: {
+        tags: ["Public Assistants"], summary: "Preview converting a Vapi Assistant", security: apiKeySecurity,
+        description: "The dashboard preview on the public API. Assistant-restricted keys are refused, as on Assistant create.",
+        requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/VapiImportPreviewRequest" } } } },
+        responses: { "200": { description: "Conversion preview", content: { "application/json": { schema: { $ref: "#/components/schemas/VapiImportPreview" } } } }, "401": errorResponse("Invalid/revoked API key"), "403": errorResponse("Assistant-restricted keys cannot import Assistants") },
+      },
+    },
+    "/assistant/import/vapi": {
+      post: {
+        tags: ["Public Assistants"], summary: "Import a Vapi Assistant", security: apiKeySecurity,
+        description: "The dashboard import on the public API, for scripted migrations.",
+        parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }],
+        requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/VapiImportApplyRequest" } } } },
+        responses: {
+          "201": { description: "Imported", headers: { ETag: { schema: { type: "string" } }, Location: { schema: { type: "string" } } }, content: { "application/json": { schema: { $ref: "#/components/schemas/VapiImportApplied" } } } },
+          "401": errorResponse("Invalid/revoked API key"),
+          "403": errorResponse("Assistant-restricted keys cannot import Assistants"),
+          "409": errorResponse("Idempotency conflict"),
+          "422": errorResponse("IMPORT_BLOCKED, IMPORT_ACKNOWLEDGEMENT_REQUIRED, or the converted Assistant failed validation"),
+        },
+      },
+    },
     "/assistant": {
       get: { tags: ["Public Assistants"], summary: "Vapi-style list assistants", security: apiKeySecurity, parameters: [{ $ref: "#/components/parameters/Limit" }, { $ref: "#/components/parameters/Cursor" }, { name: "search", in: "query", schema: { type: "string" } }, { name: "folderId", in: "query", schema: { type: "string" } }], responses: { "200": { description: "Assistants filtered by API-key assistant allowlist", headers: { "X-Next-Cursor": { schema: { type: "string" } }, "X-Total-Count": { schema: { type: "integer", minimum: 0 } } }, content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/PublicAssistant" } } } } }, "401": errorResponse("Invalid/revoked API key") } },
       post: { tags: ["Public Assistants"], summary: "Vapi-style create assistant", description: "Accepts reusable Tool references under model.toolIds/model.toolRefs. toolIds and toolRefs without version follow Latest; toolRefs with a version label such as v3 pin that immutable Tool version. The reusable Tool selection is persisted atomically with Assistant creation.", security: apiKeySecurity, parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }], requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/PublicCreateAssistantRequest" } } } }, responses: { "201": publicAssistantResponse("Created"), "403": errorResponse("Assistant-restricted keys cannot create resources outside their allowlist"), "409": errorResponse("Referenced Tool is not published"), "422": errorResponse("Invalid or duplicate Tool reference/version") } },
@@ -703,6 +747,47 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       PublicAssistantToolRef: { type: "object", additionalProperties: false, required: ["toolId"], properties: { toolId: { type: "string", minLength: 1, maxLength: 160 }, version: { type: "string", minLength: 2, maxLength: 64, pattern: "^v[1-9]\\d*$", example: "v3", description: "Omit to follow Latest. Supply a published Tool version label to pin that immutable version." } } },
       PublicModelConfig: { type: "object", additionalProperties: false, required: ["provider", "model", "temperature", "systemPrompt", "firstMessage", "firstMessageMode", "toolIds", "toolRefs"], properties: { provider: { type: "string", enum: ["openai", "anthropic", "groq", "together", "anyscale", "custom-llm"] }, model: { type: "string" }, temperature: { type: "number", minimum: 0, maximum: 2 }, maxTokens: { type: "integer", minimum: 1 }, systemPrompt: { type: "string" }, firstMessage: { type: "string" }, firstMessageMode: { type: "string", enum: ["assistant-speaks-first", "user-speaks-first", "assistant-speaks-first-with-model-generated-message"] }, toolIds: { type: "array", maxItems: 100, items: { type: "string" }, description: "Legacy compatibility projection of reusable Tool ids." }, toolRefs: { type: "array", maxItems: 100, items: { $ref: "#/components/schemas/PublicAssistantToolRef" }, description: "Canonical reusable Tool/version selection. Missing version means Latest." } } },
       PublicModelConfigPatch: { type: "object", additionalProperties: false, minProperties: 1, properties: { provider: { type: "string" }, model: { type: "string" }, temperature: { type: "number" }, maxTokens: { type: "integer" }, systemPrompt: { type: "string" }, firstMessage: { type: "string" }, firstMessageMode: { type: "string" }, toolIds: { type: "array", maxItems: 100, items: { type: "string", minLength: 1, maxLength: 160 }, description: "Each id follows Latest. If model.toolIds or model.toolRefs is present, their combined ordered set replaces reusable Tool bindings. When the same Tool also appears in toolRefs, the version-aware toolRefs entry takes precedence." }, toolRefs: { type: "array", maxItems: 100, items: { $ref: "#/components/schemas/PublicAssistantToolRef" }, description: "Omit each ref version for Latest; provide a published label such as v3 to pin." } } },
+      VapiImportPreviewRequest: {
+        type: "object", additionalProperties: false, required: ["source"],
+        properties: { source: { description: "The Vapi Assistant JSON, as exported. Any content is accepted and reported on." } },
+      },
+      VapiImportApplyRequest: {
+        type: "object", additionalProperties: false, required: ["source"],
+        properties: {
+          source: { description: "The same Vapi Assistant JSON the preview was run on." },
+          acknowledgedOmissions: { type: "array", maxItems: 20000, items: { type: "string", maxLength: 1000 }, description: "Exactly the preview's acknowledgeablePaths." },
+        },
+      },
+      VapiImportReportEntry: {
+        type: "object", required: ["path", "schema", "disposition", "blocking"],
+        properties: {
+          path: { type: "string", description: "Source path, or a $defaults.* path for an Acalys value used where the source says nothing. Never a value." },
+          schema: { type: "string", nullable: true },
+          disposition: { type: "string", enum: ["converted", "defaulted", "omitted", "secret_not_imported", "unresolved_reference", "unknown_field", "invalid_value"] },
+          blocking: { type: "boolean" },
+          home: { type: "string" },
+          round: { type: "string" },
+          reason: { type: "string" },
+          createIn: { type: "string" },
+        },
+      },
+      VapiImportPreview: {
+        type: "object", required: ["assistant", "report", "blockingPaths", "acknowledgeablePaths"],
+        properties: {
+          assistant: { $ref: "#/components/schemas/CreateAssistantRequest" },
+          report: { type: "array", items: { $ref: "#/components/schemas/VapiImportReportEntry" } },
+          blockingPaths: { type: "array", items: { type: "string" } },
+          acknowledgeablePaths: { type: "array", items: { type: "string" } },
+        },
+      },
+      VapiImportApplied: {
+        type: "object", required: ["assistantId", "revision", "report"],
+        properties: {
+          assistantId: { type: "string" },
+          revision: { type: "integer" },
+          report: { type: "array", items: { $ref: "#/components/schemas/VapiImportReportEntry" } },
+        },
+      },
       VoiceConfig: { type: "object", additionalProperties: false, required: ["provider", "voiceId", "name"], properties: { provider: { type: "string", enum: ["acalys", "vapi", "elevenlabs", "playht", "azure", "cartesia", "deepgram", "openai", "rime", "lmnt"] }, voiceId: { type: "string" }, name: { type: "string" }, model: { type: "string" }, speed: { type: "number", minimum: 0.25, maximum: 4 }, stability: { type: "number", minimum: 0, maximum: 1 }, similarityBoost: { type: "number", minimum: 0, maximum: 1 }, cachingEnabled: { type: "boolean", description: "Whether synthesized audio may be served from the TTS cache. Default true. Never cached under HIPAA compliance or privacy mode." }, chunkPlan: { $ref: "#/components/schemas/VoiceChunkPlan" } } },
       VoiceConfigPatch: { type: "object", additionalProperties: false, minProperties: 1, properties: { provider: { type: "string" }, voiceId: { type: "string" }, name: { type: "string" }, model: { type: "string" }, speed: { type: "number" }, stability: { type: "number" }, similarityBoost: { type: "number" }, cachingEnabled: { type: "boolean" }, chunkPlan: { $ref: "#/components/schemas/VoiceChunkPlan" } } },
       VoiceChunkPlan: { type: "object", additionalProperties: false, description: "How model output is cut into speakable chunks. <flush /> forces a boundary when enabled.", properties: { enabled: { type: "boolean", default: true }, minCharacters: { type: "integer", minimum: 1, maximum: 80, default: 30 }, punctuationBoundaries: { type: "array", minItems: 1, items: { type: "string", enum: ["。", "，", ".", "!", "?", ";", ")", "،", "۔", "।", "॥", "|", "||", ",", ":"] } }, formatPlan: { $ref: "#/components/schemas/VoiceFormatPlan" } } },

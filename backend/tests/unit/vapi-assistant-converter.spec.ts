@@ -54,6 +54,8 @@ describe("converting a Vapi Assistant", () => {
       // `11labs` is the Acalys `elevenlabs` (rename table); the display name defaults to the voice id.
       voice: { provider: "elevenlabs", voiceId: "voice_abc", stability: 0.5, similarityBoost: 0.75, name: "voice_abc" },
       advanced: { maxDurationSeconds: 900, voicemailMessage: "Please call us back." },
+      // Never the create path's default end-call Tool.
+      tools: [],
     });
     expect(CreateAssistantSchema.safeParse(result.assistant).success).toBe(true);
     // Every source field has exactly one entry.
@@ -189,6 +191,26 @@ describe("converting a Vapi Assistant", () => {
     for (let index = 0; index < MAX_IMPORT_DEPTH + 5; index += 1) deep = { fallbackPlan: { voices: [deep] } };
     expect(() => convertVapiAssistant({ voice: { provider: "openai", ...deep } }, OFF)).not.toThrow();
     expect(convertVapiAssistant("not an object", OFF).blockingPaths).toEqual([""]);
+  });
+
+  it("never lets the create path's defaults silently change an imported Assistant", () => {
+    const minimal = convertVapiAssistant({ name: "Bare" }, OFF);
+
+    // A substituted model or voice changes the call, so it blocks.
+    expect(at(minimal, "$defaults.model")).toMatchObject({ disposition: "defaulted", blocking: true });
+    expect(at(minimal, "$defaults.voice")).toMatchObject({ disposition: "defaulted", blocking: true });
+    // A default transcriber and post-call analysis are acknowledged, not silent.
+    expect(minimal.acknowledgeablePaths).toEqual(expect.arrayContaining(["$defaults.transcriber", "$defaults.analysis"]));
+    // No end-call Tool, no Acalys greeting, no Acalys prompt: the reference waits for the caller.
+    expect(minimal.assistant).toMatchObject({
+      tools: [],
+      model: { firstMessage: "", firstMessageMode: "user-speaks-first", systemPrompt: "" },
+    });
+    expect(minimal.acknowledgeablePaths).toEqual(expect.arrayContaining(["$defaults.model.firstMessageMode", "$defaults.model.systemPrompt"]));
+
+    // A source that says all of it produces no default entries at all.
+    const complete = convertVapiAssistant({ ...base(), analysisPlan: { summaryPlan: { enabled: false } } }, OFF);
+    expect(complete.report.filter((entry) => entry.disposition === "defaulted")).toEqual([]);
   });
 
   it("refuses a converted value the Acalys create schema does not accept, on its source path", () => {
