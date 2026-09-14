@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AssistantVersionSnapshot } from "../../src/modules/assistants/assistant-version.schemas.js";
 import type {
-  RealtimeSession, RuntimeAudioFrame, RuntimeModelRequest, RuntimeModelResponse,
+  RealtimeSession, RuntimeAudioFrame, RuntimeModelEvent, RuntimeModelRequest, RuntimeModelResponse,
   RuntimeToolCall, RuntimeTranscript, RuntimeVoiceRequest, TranscriberSession,
 } from "../../src/modules/runtime/runtime-adapters.js";
 import type { SquadHandoffToolEntity } from "../../src/modules/squads/squad.types.js";
@@ -154,7 +154,7 @@ describe("a handoff on a live session", () => {
     expect(effective.tools.definitions).toHaveLength(effectiveCount);
   });
 
-  it("declares a handoff after-result, since it can be refused, and keeps other Tools' declared policies", () => {
+  it("declares a handoff handoff-gated, since it can be refused, and keeps other Tools' declared policies", () => {
     // The realtime tool/speech invariant: "I'll transfer you now" is a claim the handoff's result
     // decides, so words beside it may play only after that result.
     const h = harness({
@@ -165,7 +165,7 @@ describe("a handoff on a live session", () => {
     const effective = (h.session as unknown as {
       effectiveTurnTools(): { tools: { speechPolicy(name: string): string | undefined } };
     }).effectiveTurnTools();
-    expect(effective.tools.speechPolicy("handoff_to_specialist")).toBe("after-result");
+    expect(effective.tools.speechPolicy("handoff_to_specialist")).toBe("handoff-gated");
     expect(effective.tools.speechPolicy("hang_up")).toBe("safe-preamble");
     expect(effective.tools.speechPolicy("never_advertised")).toBeUndefined();
   });
@@ -320,6 +320,236 @@ describe("a handoff on a live session", () => {
     expect(spoken).not.toContain("I'm transferring you now.");
     expect(spoken).toContain("I can still help you here.");
     expect(h.session.history().some((message) => message.content === "I'm transferring you now.")).toBe(false);
+  });
+
+  describe("handoff speech: preamble, gate and lifecycle lines", () => {
+    const sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
+    const spoken = (h: ReturnType<typeof harness>) =>
+      h.voice.synthesize.mock.calls.map((call) => call[0] as RuntimeVoiceRequest);
+    const texts = (h: ReturnType<typeof harness>) => spoken(h).map((request) => request.text);
+    const variant = (content: string) => ({ contentMode: "custom", content, blocking: false, language: "" });
+    const specialist = (): ResolvedHandoffTarget => ({ memberName: "specialist", snapshot: snapshot("specialist"), enteredSquad: false });
+
+    /** Streams `first` for the source's turn, then `rest` for every later model turn. */
+    function streamTurns(h: ReturnType<typeof harness>, first: RuntimeModelEvent[], rest: RuntimeModelEvent[]) {
+      let calls = 0;
+      const stream = vi.fn(async function* (_input: RuntimeModelRequest, _signal: AbortSignal): AsyncIterable<RuntimeModelEvent> {
+        calls += 1;
+        for (const event of calls === 1 ? first : rest) yield event;
+      });
+      Object.assign(h.model, { stream });
+      return stream;
+    }
+
+    it("streams a preamble while a handoff is only advertised, and plays no model words after the call", async () => {
+      const h = harness({});
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      let calls = 0;
+      Object.assign(h.model, {
+        stream: vi.fn(async function* (): AsyncIterable<RuntimeModelEvent> {
+          calls += 1;
+          if (calls > 1) { yield { type: "text", text: "specialist here" }; return; }
+          yield { type: "text", text: "One moment, let me look at that. " };
+          await released;
+          yield { type: "tool_call", call: handoffCall() };
+          yield { type: "text", text: "I'm transferring you now, it was lovely to chat." };
+        }),
+      });
+      await h.session.start();
+      const turn = h.transcript({ text: "billing please", isFinal: true });
+
+      // An advertised handoff does not hold the turn: the preamble plays before the model finishes.
+      await vi.waitFor(() => expect(h.realtime.publishAudio).toHaveBeenCalled());
+      release();
+      await turn;
+
+      expect(h.model.generate).not.toHaveBeenCalled();
+      expect(texts(h)).toEqual(["One moment, let me look at that.", "specialist here"]);
+      expect(spoken(h)[0]!.voiceId).toBe("greeter-voice");
+      const assistant = h.session.history().filter((message) => message.role === "assistant").map((message) => message.content);
+      expect(assistant).toContain("One moment, let me look at that.");
+      expect(assistant.some((content) => content.includes("transferring"))).toBe(false);
+    });
+
+    it("discards the unfinished tail read before the call, since it never played", async () => {
+      const h = harness({});
+      streamTurns(h, [
+        { type: "text", text: "Sure thing, one moment please. And billing will" },
+        { type: "tool_call", call: handoffCall() },
+      ], [{ type: "text", text: "specialist here" }]);
+      await h.session.start();
+      await h.transcript({ text: "billing please", isFinal: true });
+
+      expect(texts(h)).toEqual(["Sure thing, one moment please.", "specialist here"]);
+    });
+
+    it("holds a transfer announcement made before the call, and drops it once the handoff is selected", async () => {
+      const h = harness({});
+      streamTurns(h, [
+        { type: "text", text: "I'm transferring you to a specialist now. " },
+        { type: "tool_call", call: handoffCall() },
+      ], [{ type: "text", text: "specialist here" }]);
+      await h.session.start();
+      await h.transcript({ text: "billing please", isFinal: true });
+
+      expect(texts(h)).toEqual(["specialist here"]);
+      expect(h.session.history().some((message) => message.content.includes("transferring"))).toBe(false);
+    });
+
+    it("releases a held announcement when no handoff was selected after all", async () => {
+      const h = harness({});
+      streamTurns(h, [
+        { type: "text", text: "I can't connect you to billing today. " },
+        { type: "text", text: "But I can take a message for them." },
+      ], []);
+      await h.session.start();
+      await h.transcript({ text: "billing please", isFinal: true });
+
+      expect(texts(h)).toEqual(["I can't connect you to billing today.", "But I can take a message for them."]);
+      expect(h.session.history().filter((message) => message.role === "assistant").map((message) => message.content))
+        .toEqual(["I can't connect you to billing today. But I can take a message for them."]);
+    });
+
+    it("speaks the failure line as the member still holding the call, then lets that member carry on", async () => {
+      const h = harness({
+        target: null,
+        tools: [handoffTool({ messages: [
+          { type: "request-failed", variants: [variant("They're unavailable right now.")] },
+          { type: "request-complete", variants: [variant("Hello, billing here.")] },
+        ] })],
+      });
+      h.model.generate
+        .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+        .mockResolvedValueOnce({ text: "I can still help you here.", toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "billing please", isFinal: true });
+
+      expect(texts(h)).toEqual(["They're unavailable right now.", "I can still help you here."]);
+      expect(spoken(h).every((request) => request.voiceId === "greeter-voice")).toBe(true);
+    });
+
+    it("keeps a silent failure silent, and the source still answers", async () => {
+      const h = harness({
+        target: null,
+        tools: [handoffTool({ messages: [
+          { type: "request-failed", variants: [{ contentMode: "none", content: "", blocking: false, language: "" }] },
+        ] })],
+      });
+      h.model.generate
+        .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+        .mockResolvedValueOnce({ text: "I can still help you here.", toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "billing please", isFinal: true });
+
+      expect(texts(h)).toEqual(["I can still help you here."]);
+    });
+
+    it("never speaks the failure line when the transfer succeeds", async () => {
+      const h = harness({
+        tools: [handoffTool({ messages: [
+          { type: "request-failed", variants: [variant("They're unavailable right now.")] },
+          { type: "request-complete", variants: [variant("Hello, billing here.")] },
+        ] })],
+      });
+      h.model.generate
+        .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+        .mockResolvedValueOnce({ text: "how can I help", toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "billing please", isFinal: true });
+
+      expect(texts(h)).toEqual(["Hello, billing here.", "how can I help"]);
+    });
+
+    it("says the delayed line as the source when the transfer is slow, and finishes it before ownership moves", async () => {
+      const DELAYED = "Still connecting, thanks for waiting.";
+      const h = harness({
+        tools: [handoffTool({ messages: [
+          { type: "request-response-delayed", timingMilliseconds: 5, variants: [variant(DELAYED)] },
+          { type: "request-complete", variants: [variant("Hello, billing here.")] },
+        ] })],
+      });
+      const timeline: string[] = [];
+      h.voice.synthesize.mockImplementation(async function* (request: RuntimeVoiceRequest) {
+        timeline.push(`start:${request.text}`);
+        if (request.text === DELAYED) await sleep(80);
+        yield frame;
+        timeline.push(`end:${request.text}`);
+      });
+      h.resolveTarget.mockImplementationOnce(async () => { await sleep(30); return specialist(); });
+      h.model.generate
+        .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+        .mockResolvedValueOnce({ text: "how can I help", toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "billing please", isFinal: true });
+
+      expect(spoken(h).find((request) => request.text === DELAYED)?.voiceId).toBe("greeter-voice");
+      // Both members can never be heard at once: the holding line ends before the arrival speaks.
+      expect(timeline.indexOf(`end:${DELAYED}`)).toBeGreaterThanOrEqual(0);
+      expect(timeline.indexOf(`end:${DELAYED}`)).toBeLessThan(timeline.indexOf("start:Hello, billing here."));
+    });
+
+    it("never speaks the delayed line once the transfer has committed in time", async () => {
+      const h = harness({
+        tools: [handoffTool({ messages: [
+          { type: "request-response-delayed", timingMilliseconds: 20, variants: [variant("Still connecting.")] },
+        ] })],
+      });
+      h.model.generate
+        .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+        .mockResolvedValueOnce({ text: "how can I help", toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "billing please", isFinal: true });
+      await sleep(60);
+
+      // No source audio may begin after ownership commits: the armed line was cancelled.
+      expect(texts(h)).toEqual(["how can I help"]);
+    });
+
+    it("finishes a delayed line already playing before the failure line starts", async () => {
+      const DELAYED = "Still connecting, thanks for waiting.";
+      const FAILED = "They're unavailable right now.";
+      const h = harness({
+        tools: [handoffTool({ messages: [
+          { type: "request-response-delayed", timingMilliseconds: 5, variants: [variant(DELAYED)] },
+          { type: "request-failed", variants: [variant(FAILED)] },
+        ] })],
+      });
+      const timeline: string[] = [];
+      h.voice.synthesize.mockImplementation(async function* (request: RuntimeVoiceRequest) {
+        timeline.push(`start:${request.text}`);
+        if (request.text === DELAYED) await sleep(80);
+        yield frame;
+        timeline.push(`end:${request.text}`);
+      });
+      h.resolveTarget.mockImplementationOnce(async () => { await sleep(30); return null; });
+      h.model.generate
+        .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+        .mockResolvedValueOnce({ text: "I can still help you here.", toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "billing please", isFinal: true });
+
+      expect(timeline.indexOf(`end:${DELAYED}`)).toBeGreaterThanOrEqual(0);
+      expect(timeline.indexOf(`end:${DELAYED}`)).toBeLessThan(timeline.indexOf(`start:${FAILED}`));
+    });
+
+    it("cancels the delayed line when the transfer fails, and speaks only the failure line", async () => {
+      const h = harness({
+        tools: [handoffTool({ messages: [
+          { type: "request-response-delayed", timingMilliseconds: 60, variants: [variant("Still connecting.")] },
+          { type: "request-failed", variants: [variant("They're unavailable right now.")] },
+        ] })],
+      });
+      h.resolveTarget.mockImplementationOnce(async () => { await sleep(20); return null; });
+      h.model.generate
+        .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+        .mockResolvedValueOnce({ text: "I can still help you here.", toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "billing please", isFinal: true });
+      await sleep(100);
+
+      expect(texts(h)).toEqual(["They're unavailable right now.", "I can still help you here."]);
+    });
   });
 
   it("does not drop the call when the target is gone", async () => {

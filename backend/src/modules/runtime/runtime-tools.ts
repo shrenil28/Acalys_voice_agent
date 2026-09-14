@@ -43,10 +43,14 @@ export type RuntimeToolOutcome = {
  * - `after-result`: the words may claim something the result decides; they play only after it.
  * - `exclusive`: the Tool owns the call's audio (a mailbox); model words never play, and only the
  *   Tool-authorized audio does.
+ * - `handoff-gated`: a Squad handoff. Words before the call streams as a preamble; from the moment
+ *   the call appears in the stream, no further model words play, and what the caller hears about
+ *   the transfer comes only from its configured lifecycle messages (start, delayed, failed,
+ *   complete). Advertising one never holds the turn.
  *
  * Declared per Tool where the Tool is built, never inferred from what the model said.
  */
-export type SpeechPolicy = "safe-preamble" | "after-result" | "exclusive";
+export type SpeechPolicy = "safe-preamble" | "after-result" | "exclusive" | "handoff-gated";
 
 /** Declared policies for inline snapshot Tool types. Every executable type must appear here. */
 export const INLINE_TOOL_SPEECH_POLICIES: Readonly<Record<string, SpeechPolicy>> = {

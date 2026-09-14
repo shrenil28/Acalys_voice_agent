@@ -1051,3 +1051,37 @@ This predates M3B and was listed as deferred in the first slice. No existing tes
   - `open`: segments play as they are synthesized.
   - `hold-until-selection`: segments are synthesized and held until the stream shows whether an after-result Tool was selected.
   - `hold-until-resolved`: when an exclusive Tool is selected, the held model audio is discarded and only the Tool-authorized audio plays.
+
+### M3B slice 3: handoff speech is a preamble, a gate and lifecycle lines
+
+**Owner decisions this slice implements (14 September 2026):**
+- **Safe preamble plus a result-gated handoff.** Only speech whose truth does not depend on the handoff streams. On success the source stops and the destination owns the floor. On refusal or failure, gated speech is discarded and the source continues naturally.
+- **One commit point.** SOURCE_OWNS_FLOOR → preparing → accepted → atomic ownership transition → DESTINATION_OWNS_FLOOR. Both assistants are never heard at once, no source audio starts after the commit, and a failure never leaves silence.
+- **Structured lifecycle messages.** Commitment language comes from configured `request-start` / `request-response-delayed` / `request-failed` / `request-complete` lines, never from free model text. Phrase matching is defence in depth only. Silent handoffs are first-class.
+
+**What changes:**
+- **The handoff policy is `handoff-gated`** (it replaces slice 2's interim `after-result`). Advertising a handoff no longer holds the turn, so Squad turns stream.
+- **The boundary is the handoff call's position in the stream.**
+  - Segments read before the call are a preamble: they play, and their heard part commits.
+  - From the call onwards no model words play: not later text, and not the unfinished tail read before it. This holds on success and failure alike.
+  - Segments are pulled from the stream only as playback asks for them, so the boundary is deterministic.
+- **Phrase guard** (`handoff-speech-guard.ts`, English). While a handoff is advertised, a segment that announces a transfer is held, together with everything after it, until the stream ends. It is released if no handoff was selected, and dropped if one was.
+- **`request-failed`** is now spoken by the member still holding the call, when the destination does not resolve, the arrival cannot be frozen, or the destination kind is unsupported. Then the source continues from the tool error.
+- **`request-response-delayed`** is armed once the start line has played.
+  - If the transfer has not committed within `timingMilliseconds`, the source speaks it.
+  - Settling it stops a line that has not started, and waits for one already playing. It settles before the ownership commit and before a failure line. The call site also settles it in a `finally`, so it never outlives the handoff.
+  - **Interpretation, flagged:** the schema leaves the timing optional and the dashboard sets none, so an unset timing uses `DEFAULT_HANDOFF_DELAYED_MESSAGE_MS` (2 000 ms) rather than never speaking.
+- **Unchanged:** `request-start` before the transfer, `request-complete` after the commit, and `contentMode: "none"` as silence for every phase. Rejection and limit lines keep their own configured text.
+
+| Check | Result |
+| --- | --- |
+| New session tests (11): preamble streams with a handoff advertised; no words after the call; unfinished tail dropped; guarded announcement dropped on selection and released without one; failure line from the source; silent failure; no failure line on success; delayed line from the source, finished before the arrival speaks; delayed line cancelled on an in-time commit and on failure; a playing delayed line finishes before the failure line | executed-pass |
+| New planner tests (4) and guard tests (13) | executed-pass |
+| Handoff, planner, session, voicemail, speech-policy and guard specs; typecheck and lint | executed-pass |
+| Mutations M1–M9 (handoff holds the gate; words after the call; guard off; no failure line; no settle before commit; settle not waiting; failure path not settling; delayed line never cancelled; no default delay) | executed-fail as intended (4, 3, 1, 3, 1, 2, 1, 2, 1 tests) |
+
+**Not in this slice, and where it goes:**
+- A customer log event for a guarded announcement. It needs a new artifact log type, and so a migration of the CHECK constraint.
+- A handoff acceptance timeout. None exists today, so there is no timeout outcome to speak a failure line for.
+- Phrase patterns for languages other than English.
+- Re-evaluating a failure line's conditions at failure time. They are evaluated when the handoff is planned, as every other phase's are.

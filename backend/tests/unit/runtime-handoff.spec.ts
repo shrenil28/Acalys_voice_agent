@@ -364,6 +364,54 @@ describe("context and messages", () => {
       spy.mockRestore();
     }
   });
+
+  it("reports the failure and delayed lines, with the delay the author set", () => {
+    const outcome = plan({
+      tool: tool({
+        messages: [
+          { type: "request-failed", variants: [{ contentMode: "custom", content: "Sorry {{tier}} member, they're busy.", blocking: false, language: "" }] },
+          { type: "request-response-delayed", timingMilliseconds: 750, variants: [{ contentMode: "custom", content: "Still connecting.", blocking: false, language: "" }] },
+        ],
+      }),
+    });
+    expect(outcome).toMatchObject({
+      failedMessage: { text: "Sorry gold member, they're busy." },
+      delayedMessage: { text: "Still connecting.", afterMilliseconds: 750 },
+    });
+  });
+
+  it("gives a delayed line with no stated timing the documented default, rather than never speaking it", () => {
+    const outcome = plan({
+      tool: tool({
+        messages: [{ type: "request-response-delayed", variants: [{ contentMode: "custom", content: "Still connecting.", blocking: false, language: "" }] }],
+      }),
+    });
+    expect(outcome).toMatchObject({ delayedMessage: { text: "Still connecting.", afterMilliseconds: 2_000 } });
+  });
+
+  it("keeps silent failure and delayed phases silent", () => {
+    const silent = { contentMode: "none", content: "", blocking: false, language: "" };
+    const outcome = plan({
+      tool: tool({
+        messages: [
+          { type: "request-failed", variants: [silent] },
+          { type: "request-response-delayed", variants: [silent] },
+        ],
+      }),
+    });
+    expect(outcome).toMatchObject({ failedMessage: null, delayedMessage: null });
+  });
+
+  it("carries the failure line on a destination this deployment cannot run", () => {
+    const outcome = plan({
+      policy: { allowTransientSquads: false },
+      destination: destination({ kind: "transient-squad", toMemberName: null, toAssistantId: null, transientSquad: { members: [] } }),
+      tool: tool({
+        messages: [{ type: "request-failed", variants: [{ contentMode: "custom", content: "They're unavailable.", blocking: false, language: "" }] }],
+      }),
+    });
+    expect(outcome).toMatchObject({ decision: "unsupported", failedMessage: { text: "They're unavailable." } });
+  });
 });
 
 describe("variable aliases", () => {
