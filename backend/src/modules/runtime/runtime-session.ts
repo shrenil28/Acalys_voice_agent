@@ -17,6 +17,11 @@ type StreamedReply = {
   readonly segments: AsyncIterable<string>;
   /** Characters of reply text seen so far; for logs, which record length and never content. */
   characterCount(): number;
+  /**
+   * Speculative speech: synthesized as the segments arrive, but nothing is published until this
+   * resolves -- true releases the reply, false discards it unheard. Absent means publish at once.
+   */
+  readonly release?: Promise<boolean>;
 };
 import { buildRuntimeToolSet, MAX_EFFECTIVE_RUNTIME_TOOLS, type RuntimeToolSet } from "./runtime-tools.js";
 import { applyVariableAliases, planHandoff, resolveContextPlan, type HandoffState } from "./runtime-handoff.js";
@@ -49,6 +54,7 @@ import type { RuntimeExecutionAuthority } from "./runtime-execution-fence.js";
 import { Chunker } from "./speech/chunker.js";
 import { formatSpeakable } from "./speech/format-plan.js";
 import { resolveSpeechPlan, type SpeechPlan } from "./speech/speech-plan.js";
+import { SPECULATIVE_SYNTHESIS_LOOKAHEAD, SpeculativeSynthesis } from "./speech/speculative-synthesis.js";
 import type { TtsCache, TtsCacheIdentity } from "./speech/tts-cache.js";
 import { executablePipelineIssues } from "./runtime-pipeline-support.js";
 import { soundsLikeTransferCommitment } from "./handoff-speech-guard.js";
@@ -873,6 +879,7 @@ export class RuntimeSession {
         const toolCalls: RuntimeModelResponse["toolCalls"][number][] = [];
         let streamedText = "";
         let modelFailed = false;
+        let modelError: unknown;
         // The active voice's chunk plan decides the boundaries: the one unit of speech and truth.
         const segmenter = new Chunker(this.speechPlan().chunking);
         const { handoffs } = effective;
@@ -882,8 +889,9 @@ export class RuntimeSession {
            * segments completed before it are a preamble and play; from the call onwards no model
            * words play at all -- not later text, not the unfinished tail -- whether the handoff
            * then succeeds or fails. What the caller hears about the transfer comes from its
-           * configured lifecycle messages. The segments are pulled only as playback asks for them,
-           * so "before the call" is exactly "read from the stream before the call was read".
+           * configured lifecycle messages. "Before the call" is exactly "completed in the stream before
+           * the call was read": speculative synthesis reads ahead, but reading ahead never yields a
+           * segment from after the call.
            *
            * Defence in depth: a segment that announces a transfer before the call appears is held,
            * with everything after it, until the stream ends -- released if no handoff was selected.
@@ -912,6 +920,7 @@ export class RuntimeSession {
             yield* segmenter.flush();
           } catch (error) {
             modelFailed = true;
+            modelError = error;
             throw error;
           }
         })();
@@ -927,18 +936,32 @@ export class RuntimeSession {
              * Never released on stream position or on what the words say: only on the Tool not
              * having been selected.
              */
-            const held: string[] = [];
-            for await (const segment of segments) held.push(segment);
+            let streamEnded!: () => void;
+            const ended = new Promise<void>((resolve) => { streamEnded = resolve; });
+            const tracked = (async function* () {
+              try {
+                yield* segments;
+              } finally {
+                streamEnded();
+              }
+            })();
+            let decide!: (release: boolean) => void;
+            const release = new Promise<boolean>((resolve) => { decide = resolve; });
+            // Synthesized as the stream produces it -- which is the latency -- and published only once released.
+            const speaking = this.respond({
+              segments: tracked,
+              characterCount: () => streamedText.trim().length,
+              release,
+            }, true, controller);
+            await Promise.race([ended, speaking]);
             const afterResultSelected = toolCalls.some(
               (call) => effective.tools.speechPolicy(call.name) === "after-result",
             );
-            // Selected: discarded unheard, and the Tool's lifecycle speech is what the caller hears.
-            if (!afterResultSelected && held.length > 0 && !controller.signal.aborted) {
-              await this.respond({
-                segments: (async function* () { yield* held; })(),
-                characterCount: () => streamedText.trim().length,
-              }, true, controller);
-            }
+            // Selected: discarded unheard, and the Tool's lifecycle speech is what the caller hears. A
+            // model that failed releases nothing either.
+            decide(!modelFailed && !afterResultSelected && !controller.signal.aborted);
+            await speaking;
+            if (modelFailed) throw modelError;
           }
         } catch (error) {
           if (modelFailed) await logModelFailure();
@@ -2106,32 +2129,8 @@ export class RuntimeSession {
       && !this.zeroDataRetention;
     let chosenProvider = plan[0]!.provider;
 
-    try {
-      for await (const segment of segments) {
-      segmentCount += 1;
-      /**
-       * The canonical pre-speech contract: `segment` is the model's own text for this chunk and is
-       * what history commits once heard; `speakable` is its rendering for the voice under the
-       * frozen format plan. A chunk that renders to nothing (markup only) is never spoken, so it
-       * is never heard and never committed.
-       */
-      const speakable = formatSpeakable(segment, speech.format, { language: speech.language });
-      if (!speakable) continue;
-      let segmentFrames = 0;
-      while (true) {
-      const chosen = plan[planIndex]!;
-      chosenProvider = chosen.provider;
-      // Chosen by the voice's PROVIDER, for the primary as well as fallbacks: after a handoff the
-      // active member's primary voice can be on a different provider from the entry member's.
-      const adapter = this.voiceAdapterFor(chosen.provider);
-      if (!adapter) {
-        // A deployment with no factory cannot drive an alternative provider. Refusing is the
-        // honest outcome; carrying on with the primary adapter would speak the fallback's
-        // voiceId in the primary's voice, which is not what anybody configured.
-        throw new Error("Voice fallback is configured but this runtime cannot build the alternative adapter.");
-      }
-      try {
-      const cacheIdentity: TtsCacheIdentity | null = cacheAllowed && chosen.cachingEnabled !== false
+    const cacheIdentityFor = (chosen: (typeof plan)[number], speakable: string): TtsCacheIdentity | null =>
+      cacheAllowed && chosen.cachingEnabled !== false
         ? {
             orgId: this.admission.orgId,
             provider: chosen.provider,
@@ -2145,41 +2144,111 @@ export class RuntimeSession {
             speakable,
           }
         : null;
-      // A hit is published and playout-confirmed exactly like live audio: truth never depends on it.
-      const cached = cacheIdentity ? await ttsCache!.read(cacheIdentity) : null;
-      if (cached) cacheHits += 1;
-      // Filled only for a live synthesis that may be cached; written once the chunk completes.
-      const captured: RuntimeAudioFrame[] | null = cacheIdentity && !cached ? [] : null;
-      for await (const frame of cached ?? adapter.synthesize({
-        text: speakable,
-        voiceId: chosen.voiceId,
-        ...(chosen.model === undefined ? {} : { model: chosen.model }),
-        ...(chosen.speed === undefined ? {} : { speed: chosen.speed }),
-      }, controller.signal)) {
-        if (controller.signal.aborted || this.state !== "running") return;
-        if (
-          frame.data.byteLength === 0
-          || frame.data.byteLength > MAX_AUDIO_FRAME_BYTES
-          || !Number.isInteger(frame.sampleRateHz)
-          || frame.sampleRateHz < 8_000
-          || frame.sampleRateHz > 192_000
-          || (frame.channels !== 1 && frame.channels !== 2)
-        ) {
-          throw new Error("Voice adapter emitted an invalid runtime audio frame.");
+    /**
+     * Speculative synthesis: chunks are synthesized ahead of playback, up to the lookahead, into
+     * buffers only the loop below publishes. That loop is the one place that publishes, confirms
+     * playout, commits, and decides retry or fallback -- because only it knows whether anything of
+     * this reply has been published. A buffered chunk never taken for playout is never heard, never
+     * committed and never cached.
+     */
+    const synthesis = new SpeculativeSynthesis<{
+      identity: TtsCacheIdentity | null;
+      cached: boolean;
+      captured: RuntimeAudioFrame[] | null;
+    }>(segments, {
+      lookahead: SPECULATIVE_SYNTHESIS_LOOKAHEAD,
+      signal: controller.signal,
+      voiceIndex: () => planIndex,
+      /**
+       * The canonical pre-speech contract: the segment is the model's own text for this chunk and is
+       * what history commits once heard; `speakable` is its rendering for the voice under the frozen
+       * format plan.
+       */
+      speakable: (segment) => formatSpeakable(segment, speech.format, { language: speech.language }),
+      synthesize: async (speakable, voiceIndex, signal) => {
+        const chosen = plan[voiceIndex]!;
+        // Chosen by the voice's PROVIDER, for the primary as well as fallbacks: after a handoff the
+        // active member's primary voice can be on a different provider from the entry member's.
+        const adapter = this.voiceAdapterFor(chosen.provider);
+        if (!adapter) {
+          throw new Error("Voice fallback is configured but this runtime cannot build the alternative adapter.");
         }
+        const identity = cacheIdentityFor(chosen, speakable);
+        // A hit is published and playout-confirmed exactly like live audio: truth never depends on it.
+        const hit = identity ? await ttsCache!.read(identity) : null;
+        // Filled only for a live synthesis that may be cached; written once the chunk has been published.
+        const captured: RuntimeAudioFrame[] | null = identity && !hit ? [] : null;
+        const source: Iterable<RuntimeAudioFrame> | AsyncIterable<RuntimeAudioFrame> = hit ?? adapter.synthesize({
+          text: speakable,
+          voiceId: chosen.voiceId,
+          ...(chosen.model === undefined ? {} : { model: chosen.model }),
+          ...(chosen.speed === undefined ? {} : { speed: chosen.speed }),
+        }, signal);
+        return {
+          meta: { identity, cached: hit !== null, captured },
+          frames: (async function* () {
+            for await (const frame of source) {
+              if (
+                frame.data.byteLength === 0
+                || frame.data.byteLength > MAX_AUDIO_FRAME_BYTES
+                || !Number.isInteger(frame.sampleRateHz)
+                || frame.sampleRateHz < 8_000
+                || frame.sampleRateHz > 192_000
+                || (frame.channels !== 1 && frame.channels !== 2)
+              ) {
+                throw new Error("Voice adapter emitted an invalid runtime audio frame.");
+              }
+              captured?.push({ ...frame, data: frame.data.slice() });
+              yield frame;
+            }
+          })(),
+        };
+      },
+    });
+    synthesis.start();
+
+    try {
+      // A speculative reply publishes nothing until its release is decided, and a discarded one never does.
+      if (streamed?.release) {
+        const release = streamed.release;
+        const released = await new Promise<boolean>((resolve) => {
+          if (controller.signal.aborted) {
+            resolve(false);
+          } else {
+            controller.signal.addEventListener("abort", () => resolve(false), { once: true });
+            release.then(resolve, () => resolve(false));
+          }
+        });
+        if (!released || controller.signal.aborted || this.state !== "running") return;
+      }
+      for (let entry = await synthesis.next(); entry; entry = await synthesis.next()) {
+      segmentCount += 1;
+      // A chunk that renders to nothing (markup only) is never spoken, so it is never heard and never committed.
+      if (!entry.speakable) continue;
+      while (true) {
+      const chosen = plan[planIndex]!;
+      chosenProvider = chosen.provider;
+      if (!this.voiceAdapterFor(chosen.provider)) {
+        // A deployment with no factory cannot drive an alternative provider. Refusing is the
+        // honest outcome; carrying on with the primary adapter would speak the fallback's
+        // voiceId in the primary's voice, which is not what anybody configured.
+        throw new Error("Voice fallback is configured but this runtime cannot build the alternative adapter.");
+      }
+      try {
+      for await (const frame of synthesis.frames(entry)) {
+        if (controller.signal.aborted || this.state !== "running") return;
         if (audioFrames === 0) options.onFirstPublish?.();
-        captured?.push({ ...frame, data: frame.data.slice() });
         await this.realtime!.publishAudio(frame, controller.signal);
         audioFrames += 1;
-        segmentFrames += 1;
       }
-      if (!controller.signal.aborted && this.state === "running" && segmentFrames === 0) {
-        throw new Error("Voice adapter completed without emitting audio.");
-      }
-      // Only a chunk synthesized to completion, unaborted, is cached. Fire-and-forget: a write can
-      // never delay or fail speech, and it never throws.
-      if (captured && cacheIdentity && !controller.signal.aborted && this.state === "running") {
-        void ttsCache!.write(cacheIdentity, captured);
+      if (controller.signal.aborted || this.state !== "running") return;
+      const attempt = synthesis.attemptOf(entry);
+      if (attempt?.meta?.cached) cacheHits += 1;
+      // Only a chunk synthesized to completion, unaborted and actually published is cached; a
+      // speculative chunk nobody took for playout never is. Fire-and-forget: a write can never delay
+      // or fail speech, and it never throws.
+      if (attempt?.meta?.captured && attempt.meta.identity) {
+        void ttsCache!.write(attempt.meta.identity, attempt.meta.captured);
       }
       break;
       } catch (attemptError) {
@@ -2197,7 +2266,8 @@ export class RuntimeSession {
           // The constraint that decides whether recovery is possible at all: once frames are
           // playing, both a retry and a fallback restart the utterance and the caller hears
           // the first half twice. Counted across segments: a reply that has started speaking
-          // cannot restart in another voice.
+          // cannot restart in another voice. Speculative synthesis changes nothing here: only
+          // PUBLISHED frames count, and the decision is made where they are published.
           hasEmittedAudio: audioFrames > 0,
         });
 
@@ -2218,17 +2288,21 @@ export class RuntimeSession {
         if (recovery.action === "retry") {
           attemptsAgainstProvider += 1;
           await new Promise<void>((resolve) => { setTimeout(resolve, recovery.afterMs); });
+          synthesis.restart(entry, planIndex);
           continue;
         }
         planIndex += 1;
         attemptsAgainstProvider = 0;
+        // Every chunk synthesized ahead in the failed voice starts again in the new one.
+        synthesis.restart(entry, planIndex);
+        synthesis.restartAfter(entry, planIndex);
       }
       }
       // Only a segment the caller actually heard counts. A clear (barge-in) or an abort means
       // this segment, and everything after it, never reached them.
       const playout = await this.realtime!.awaitPlayout(controller.signal);
       if (playout !== "played" || controller.signal.aborted || this.state !== "running") return;
-      heard.push(segment);
+      heard.push(entry.segment);
       }
       // A streamed turn that produced only tool calls spoke nothing, and is not a synthesis.
       if (segmentCount > 0) {
@@ -2246,6 +2320,8 @@ export class RuntimeSession {
             cacheHits,
             voiceProvider: chosenProvider,
             ...(planIndex > 0 ? { fallbackDepth: planIndex } : {}),
+            // Chunks synthesized ahead that were never played (a barge-in cut the reply short): a count only.
+            ...(synthesis.discardedCount() > 0 ? { speculativeDiscardedChunks: synthesis.discardedCount() } : {}),
           },
         });
       }
@@ -2263,6 +2339,8 @@ export class RuntimeSession {
       }
       throw error;
     } finally {
+      // Nothing synthesized ahead outlives the reply.
+      synthesis.close();
       // The one commit for this reply: exactly the confirmed segments, whatever ended it.
       if (record && heard.length > 0 && this.state === "running") {
         await this.commitMessage({ role: "assistant", content: heard.join(" ") });

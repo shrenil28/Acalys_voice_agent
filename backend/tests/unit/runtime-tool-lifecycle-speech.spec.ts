@@ -19,7 +19,8 @@ import { buildRuntimeToolSet } from "../../src/modules/runtime/runtime-tools.js"
  * lines while the result is pending, and a complete/failed line in place of a model response.
  */
 
-const frame: RuntimeAudioFrame = { data: new Uint8Array([1]), sampleRateHz: 24_000, channels: 1 };
+/** A frame that carries the text it was synthesized from, so a test can read what was actually published. */
+const frameOf = (text: string): RuntimeAudioFrame => ({ data: new TextEncoder().encode(text), sampleRateHz: 24_000, channels: 1 });
 const OK: RuntimeHttpToolResult = { outcome: "ok", statusCode: 200, body: '{"status":"shipped"}', truncated: false };
 
 function snapshot(language: string): AssistantVersionSnapshot {
@@ -77,7 +78,7 @@ function harness(options: {
   const model = {
     generate: vi.fn(async (_input: RuntimeModelRequest, _signal: AbortSignal): Promise<RuntimeModelResponse> => ({ text: "answer", toolCalls: [] })),
   };
-  const voice = { synthesize: vi.fn(async function* (_input: RuntimeVoiceRequest, _signal: AbortSignal) { yield frame; }) };
+  const voice = { synthesize: vi.fn(async function* (input: RuntimeVoiceRequest, _signal: AbortSignal) { yield frameOf(input.text); }) };
   const version = snapshot(options.language ?? "en-US");
   const send = vi.fn(options.send ?? (async () => OK));
   const tools = buildRuntimeToolSet(version, { tools: [lookup(options.messages ?? [])], client: { send } });
@@ -103,7 +104,11 @@ function streaming(h: ReturnType<typeof harness>, ...turns: StreamEvent[][]) {
   return stream;
 }
 
-const spoken = (h: ReturnType<typeof harness>) => h.voice.synthesize.mock.calls.map(([input]) => input.text);
+/** What reached the call: published audio, in order. Speculative synthesis is not speech. */
+const spoken = (h: ReturnType<typeof harness>) =>
+  vi.mocked(h.realtime.publishAudio).mock.calls.map(([published]) => new TextDecoder().decode(published.data));
+/** What was synthesized, including chunks synthesized ahead and never published. */
+const synthesized = (h: ReturnType<typeof harness>) => h.voice.synthesize.mock.calls.map(([input]) => input.text);
 const lookupCall: RuntimeToolCall = { callId: "call_1", name: "lookup_order", arguments: "{}" };
 const text = (value: string): StreamEvent => ({ type: "text", text: value });
 const toolCall = (call: RuntimeToolCall): StreamEvent => ({ type: "tool_call", call });
@@ -140,8 +145,8 @@ describe("speculative model speech beside an after-result Tool", () => {
 
     await vi.waitFor(() => expect(stream).toHaveBeenCalledOnce());
     await new Promise((resolve) => { setTimeout(resolve, 20); });
-    // Complete sentences are available, and still nothing may enter playout.
-    expect(h.voice.synthesize).not.toHaveBeenCalled();
+    // Complete sentences are already being synthesized -- the latency -- and still nothing may enter playout.
+    expect(synthesized(h)).toEqual(["Your order is on its way. It left the warehouse this morning."]);
     expect(h.realtime.publishAudio).not.toHaveBeenCalled();
 
     gate.resolve();
@@ -162,6 +167,9 @@ describe("speculative model speech beside an after-result Tool", () => {
     expect(said).toHaveLength(2);
     expect(DEFAULT_TOOL_START_FILLERS).toContain(said[0]);
     expect(said[1]).toBe("It shipped on Monday.");
+    // Synthesized ahead while the Tool could still be selected, then discarded: never published.
+    expect(synthesized(h)).toContain("Your order shipped yesterday, it is already out for delivery.");
+    expect(said.join(" ")).not.toContain("shipped yesterday");
     expect(h.send).toHaveBeenCalledOnce();
     // Never heard, so never history: the model answers from the result instead.
     expect(JSON.stringify(h.session.history())).not.toContain("shipped yesterday");

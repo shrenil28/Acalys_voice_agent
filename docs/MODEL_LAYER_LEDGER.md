@@ -1526,3 +1526,43 @@ This supersedes slice 2's "after-result words play after the result".
 | Mutation M5: no exclusive OR (the model asked again after a spoken outcome line) | executed-fail as intended (2 tests) |
 | Mutation M6: blocking start ignored | executed-fail as intended (1 test) |
 | Mutation M7: AI-generated line spoken instead of given as a hint | executed-fail as intended (1 test) |
+
+## M3B slice 5: speculative synthesis
+
+The latency half of the owner decision. Slice 4 decided when speculative speech may play; this slice starts synthesizing it before that decision, and before the previous chunk has finished playing.
+
+**What cost latency before (verified):**
+- `respond()` synthesized chunk N+1 only after chunk N's playout was confirmed, so every chunk boundary added the provider's time to first byte to the silence.
+- A speculative turn synthesized nothing until the stream ended.
+
+**What changes:**
+- **`speech/speculative-synthesis.ts`**
+  - It reads the reply's segments eagerly and starts synthesis for the chunk about to play plus `SPECULATIVE_SYNTHESIS_LOOKAHEAD` (2) after it.
+  - Frames go into per-attempt buffers that it never publishes.
+  - A retry or fallback is a new attempt. `restartAfter` restarts every later chunk already synthesizing in another voice.
+  - A source (model) failure surfaces only after the chunks produced before it.
+  - Abort and `close()` stop every attempt.
+- **`respond()` is the only consumer.** It alone publishes, confirms playout, commits and decides recovery, because only it knows whether anything of the reply was published.
+  - `hasEmittedAudio` still counts published frames only.
+  - The cache is written only for a chunk that was synthesized to completion and published. A chunk synthesized ahead and never played is never cached.
+- **A speculative turn passes `release`.** Synthesis runs while the stream is read; nothing publishes until the stream's end releases it, and a discard never publishes.
+  - The handoff boundary is unchanged: reading ahead never yields a segment from after the handoff call.
+- **Call log.** `voice.synthesis.completed` gains `speculativeDiscardedChunks`.
+  - **Existing gap closed:** `segmentCount`, `voiceProvider` and `fallbackDepth` were already sent but were not allowlisted, so the sanitizer silently dropped them, and the log could not say which voice spoke after a fallback. They are now allowlisted and contract-tested.
+- **Mutation-driven simplification.** A per-chunk "restart if synthesized in another voice" check before publishing could never decide anything: every attempt starts in the current voice, and a fallback restarts the current chunk and every later one. It was removed rather than kept as untested code.
+
+| Check | Result |
+| --- | --- |
+| New class unit spec (8): lookahead bound; order, with chunks that render to nothing never synthesized; buffered then live frames; attempt failure and silent completion; restart in a new voice abandoning the old attempt; source failure after earlier chunks; abort; close and the discarded count | executed-pass |
+| New session spec (5): later chunks synthesized while the first plays, with none synthesized twice; a barge-in publishes, commits and caches nothing past the cleared chunk and aborts synthesis still in flight; a failure on a chunk synthesized ahead after the first played ends the reply there; a transient failure retries as a new synthesis in the same voice; a fallback with chunks synthesized ahead publishes every chunk in the fallback voice | executed-pass |
+| Updated: slice 4's speculative test asserts synthesis starts while nothing publishes; its helper reads published audio, not synthesis calls. The session barge-in test asserts publishes instead of synthesis calls | executed-pass |
+| New contract test: the synthesis log keeps segment count, voice provider, fallback depth and discarded speculative chunks | executed-pass |
+| Runtime session, handoff, voicemail, lifecycle speech and TTS cache specs, typecheck and lint | executed-pass |
+| Mutation S1: lookahead ignored | executed-fail as intended (1 test) |
+| Mutation S2: a chunk cached as soon as it is synthesized, played or not | executed-fail as intended (1 test) |
+| Mutation S3: a fallback does not restart later chunks | executed-fail as intended (1 test: a chunk published in the failed voice) |
+| Mutation S4: no wait for release | executed-fail as intended (2 tests) |
+| Mutation S5: a fallback does not restart the failing chunk | executed-fail as intended (1 test, after the fallback test was changed from a retryable 503, which masked it behind a retry, to a non-retryable 401) |
+| Mutation S6: `close()` never called | executed-fail as intended (1 test) |
+| Mutation S7: an abort does not stop attempts | executed-fail as intended (1 test) |
+| Mutation S8: a retry re-reads the failed attempt instead of starting a new one | executed-fail as intended (1 test, added after this mutation survived) |
