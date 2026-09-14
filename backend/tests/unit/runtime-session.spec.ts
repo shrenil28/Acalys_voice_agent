@@ -30,6 +30,7 @@ function harness(version = snapshot()) {
     onParticipantLeft: (handler) => { leftHandler = handler; },
     onError: (handler) => { realtimeErrorHandler = handler; },
     publishAudio: vi.fn(async () => undefined), clearPublishedAudio: vi.fn(async () => undefined), close: vi.fn(async () => undefined),
+    awaitPlayout: vi.fn(async () => "played" as const),
   };
   const transcriber: TranscriberSession = {
     onTranscript: (handler) => { transcriptHandler = handler; },
@@ -112,6 +113,78 @@ describe("RuntimeSession", () => {
     await Promise.resolve(first).catch(() => undefined);
     await second;
     expect(h.session.history().filter((message) => message.role === "assistant")).toEqual([{ role: "assistant", content: "answer" }]);
+  });
+
+  describe("barge-in truth: history holds only what the caller heard", () => {
+    const REPLY = "Your order shipped yesterday. It should arrive by Friday.";
+
+    it("commits every segment of a reply that played in full", async () => {
+      const h = harness();
+      h.model.generate.mockResolvedValueOnce({ text: REPLY, toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "where is my order", isFinal: true });
+
+      expect(h.voice.synthesize).toHaveBeenCalledTimes(2);
+      expect(h.realtime.awaitPlayout).toHaveBeenCalledTimes(2);
+      expect(h.session.history().filter((message) => message.role === "assistant")).toEqual([{ role: "assistant", content: REPLY }]);
+    });
+
+    it("commits only the segments that played when a barge-in clears the rest", async () => {
+      const h = harness();
+      h.model.generate.mockResolvedValueOnce({ text: REPLY, toolCalls: [] });
+      let releaseSecond!: (outcome: "played" | "cleared") => void;
+      h.realtime.awaitPlayout = vi.fn()
+        .mockResolvedValueOnce("played")
+        .mockImplementationOnce(() => new Promise((resolve) => { releaseSecond = resolve; }))
+        .mockResolvedValue("played");
+      await h.session.start();
+      const turn = h.transcript({ text: "where is my order", isFinal: true });
+
+      await vi.waitFor(() => expect(h.realtime.awaitPlayout).toHaveBeenCalledTimes(2));
+      // The caller starts talking while the second sentence is still queued; the clear discards it.
+      await h.transcript({ text: "wait", isFinal: false });
+      expect(h.realtime.clearPublishedAudio).toHaveBeenCalled();
+      releaseSecond("cleared");
+      await turn;
+
+      expect(h.session.history().filter((message) => message.role === "assistant"))
+        .toEqual([{ role: "assistant", content: "Your order shipped yesterday." }]);
+
+      // The next model turn sees exactly what the caller heard, never the discarded sentence.
+      await h.transcript({ text: "okay thanks", isFinal: true });
+      const next = h.model.generate.mock.calls.at(-1)![0].messages;
+      expect(next).toContainEqual({ role: "assistant", content: "Your order shipped yesterday." });
+      expect(JSON.stringify(next)).not.toContain("Friday");
+    });
+
+    it("commits nothing when the first segment never played", async () => {
+      const h = harness();
+      h.model.generate.mockResolvedValueOnce({ text: REPLY, toolCalls: [] });
+      h.realtime.awaitPlayout = vi.fn().mockResolvedValue("cleared");
+      await h.session.start();
+      await h.transcript({ text: "where is my order", isFinal: true });
+
+      expect(h.voice.synthesize).toHaveBeenCalledTimes(1);
+      expect(h.session.history().filter((message) => message.role === "assistant")).toEqual([]);
+    });
+
+    it("keeps the heard segments when the voice fails after they played, without retrying in another voice", async () => {
+      const h = harness();
+      h.model.generate.mockResolvedValueOnce({ text: REPLY, toolCalls: [] });
+      let synthesis = 0;
+      h.voice.synthesize.mockImplementation(async function* () {
+        synthesis += 1;
+        if (synthesis > 1) throw new Error("voice provider unavailable");
+        yield frame;
+      });
+      await h.session.start();
+      await h.transcript({ text: "where is my order", isFinal: true });
+
+      // Audio already played, so recovery is refused and the reply is not restarted.
+      expect(h.voice.synthesize).toHaveBeenCalledTimes(2);
+      expect(h.session.history().filter((message) => message.role === "assistant"))
+        .toEqual([{ role: "assistant", content: "Your order shipped yesterday." }]);
+    });
   });
 
   it("closes both provider sessions when the participant leaves", async () => {

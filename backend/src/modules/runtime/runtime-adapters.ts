@@ -91,6 +91,15 @@ export interface RealtimeSession {
   onError(handler: (error: Error) => void | Promise<void>): void;
   publishAudio(frame: RuntimeAudioFrame, signal: AbortSignal): Promise<void>;
   clearPublishedAudio(): Promise<void>;
+  /**
+   * Waits until every frame published so far has actually played to the caller.
+   *
+   * `"played"` only when the output queue drained with no clear and no abort in between; anything
+   * else is `"cleared"`. Publishing a frame is not hearing it -- a frame can sit in the output queue
+   * and be discarded by a barge-in -- and the barge-in truth invariant commits to history only what
+   * this reports as played.
+   */
+  awaitPlayout(signal: AbortSignal): Promise<"played" | "cleared">;
   close(): Promise<void>;
 }
 

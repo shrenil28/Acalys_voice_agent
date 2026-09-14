@@ -39,6 +39,7 @@ import {
   isExecutionOwnershipFailure, type RuntimeContextHistorySink,
 } from "./context-history/runtime-context-history-sink.js";
 import type { RuntimeExecutionAuthority } from "./runtime-execution-fence.js";
+import { SpeechSegmenter } from "./speech-segmenter.js";
 
 export type AdmittedAssistantRuntime = {
   /** Carried so the worker can resolve org-scoped Tools without a second lookup. */
@@ -1645,9 +1646,27 @@ export class RuntimeSession {
     let planIndex = 0;
     let attemptsAgainstProvider = 0;
 
+    /**
+     * The barge-in truth invariant: history holds only what the caller actually heard.
+     *
+     * The reply is spoken one segment at a time, and a segment joins `heard` only once the realtime
+     * output confirms it PLAYED -- publishing a frame is not hearing it, since a barge-in discards
+     * whatever is still queued. Whatever ends this reply (completion, a barge-in, or a voice failure
+     * after some segments played), exactly the confirmed segments are committed, once, in `finally`,
+     * before this method returns. A caller's next turn waits on this turn through `inputTail`, so it
+     * always reads history with the heard text already in it, never generated-but-unheard text.
+     */
+    const segmenter = new SpeechSegmenter();
+    const segments = [...segmenter.push(normalized), ...segmenter.flush()];
+    const heard: string[] = [];
+    let chosenProvider = plan[0]!.provider;
+
     try {
+      for (const segment of segments) {
+      let segmentFrames = 0;
       while (true) {
       const chosen = plan[planIndex]!;
+      chosenProvider = chosen.provider;
       const adapter = planIndex === 0
         ? this.adapters.voice
         : this.adapters.voiceFor?.(chosen.provider);
@@ -1659,7 +1678,7 @@ export class RuntimeSession {
       }
       try {
       for await (const frame of adapter.synthesize({
-        text: normalized,
+        text: segment,
         voiceId: chosen.voiceId,
         ...(chosen.model === undefined ? {} : { model: chosen.model }),
         ...(chosen.speed === undefined ? {} : { speed: chosen.speed }),
@@ -1677,27 +1696,12 @@ export class RuntimeSession {
         }
         await this.realtime!.publishAudio(frame, controller.signal);
         audioFrames += 1;
+        segmentFrames += 1;
       }
-      if (!controller.signal.aborted && this.state === "running" && audioFrames === 0) {
+      if (!controller.signal.aborted && this.state === "running" && segmentFrames === 0) {
         throw new Error("Voice adapter completed without emitting audio.");
       }
-      await this.logEvent("voice.synthesis.completed", `${voiceKey}:completed`, {
-        outcome: controller.signal.aborted ? "aborted" : "success",
-        durationMs: Date.now() - voiceStartedAt,
-        // Frame count and text LENGTH. What was spoken belongs to the transcript, under the
-        // transcript's own policy. `voiceProvider` is recorded because after a fallback it is
-        // no longer the one the Assistant is configured with.
-        payload: {
-          frameCount: audioFrames,
-          characterCount: normalized.length,
-          voiceProvider: chosen.provider,
-          ...(planIndex > 0 ? { fallbackDepth: planIndex } : {}),
-        },
-      });
-      if (!controller.signal.aborted && this.state === "running" && record) {
-        await this.commitMessage({ role: "assistant", content: normalized });
-      }
-      return;
+      break;
       } catch (attemptError) {
         // Local interruption is not a provider failure. The controller, not an SDK error
         // class, is authoritative for it -- some SDKs reject with provider-specific errors
@@ -1712,7 +1716,8 @@ export class RuntimeSession {
           remainingAlternatives: plan.length - planIndex - 1,
           // The constraint that decides whether recovery is possible at all: once frames are
           // playing, both a retry and a fallback restart the utterance and the caller hears
-          // the first half twice.
+          // the first half twice. Counted across segments: a reply that has started speaking
+          // cannot restart in another voice.
           hasEmittedAudio: audioFrames > 0,
         });
 
@@ -1739,6 +1744,26 @@ export class RuntimeSession {
         attemptsAgainstProvider = 0;
       }
       }
+      // Only a segment the caller actually heard counts. A clear (barge-in) or an abort means
+      // this segment, and everything after it, never reached them.
+      const playout = await this.realtime!.awaitPlayout(controller.signal);
+      if (playout !== "played" || controller.signal.aborted || this.state !== "running") return;
+      heard.push(segment);
+      }
+      await this.logEvent("voice.synthesis.completed", `${voiceKey}:completed`, {
+        outcome: "success",
+        durationMs: Date.now() - voiceStartedAt,
+        // Frame count and text LENGTH. What was spoken belongs to the transcript, under the
+        // transcript's own policy. `voiceProvider` is recorded because after a fallback it is
+        // no longer the one the Assistant is configured with.
+        payload: {
+          frameCount: audioFrames,
+          characterCount: normalized.length,
+          segmentCount: segments.length,
+          voiceProvider: chosenProvider,
+          ...(planIndex > 0 ? { fallbackDepth: planIndex } : {}),
+        },
+      });
     } catch (error) {
       // Reached only for an abort, or once recovery has refused. The per-attempt log above
       // already recorded the provider-shaped detail.
@@ -1753,6 +1778,10 @@ export class RuntimeSession {
       }
       throw error;
     } finally {
+      // The one commit for this reply: exactly the confirmed segments, whatever ended it.
+      if (record && heard.length > 0 && this.state === "running") {
+        await this.commitMessage({ role: "assistant", content: heard.join(" ") });
+      }
       if (owned && this.response === controller) {
         this.response = null;
         if (this.state === "running") this.armSilenceTimeout();

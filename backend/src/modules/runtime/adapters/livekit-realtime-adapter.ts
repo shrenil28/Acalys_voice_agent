@@ -4,6 +4,7 @@ import {
   type RemoteParticipant, type RemoteTrack, type RemoteTrackPublication,
 } from "@livekit/rtc-node";
 import type { RealtimeAdapter, RealtimeSession, RuntimeAudioFrame } from "../runtime-adapters.js";
+import { PlayoutTracker } from "./playout-tracker.js";
 
 const OUTPUT_SAMPLE_RATE = 24_000;
 
@@ -41,6 +42,8 @@ export class LiveKitRealtimeAdapter implements RealtimeAdapter {
 
 class LiveKitRealtimeSession implements RealtimeSession {
   private readonly source = new AudioSource(OUTPUT_SAMPLE_RATE, 1, 250);
+  /** Every clear goes through this, so a playout wait resolved by a barge-in never reads as played. */
+  private readonly playout = new PlayoutTracker(this.source);
   private readonly outputTrack = LocalAudioTrack.createAudioTrack("acalys-runtime-audio", this.source);
   private inputReader: ReadableStreamDefaultReader<AudioFrame> | null = null;
   private audioHandler: (frame: RuntimeAudioFrame) => void | Promise<void> = NOOP_AUDIO_HANDLER;
@@ -94,7 +97,12 @@ class LiveKitRealtimeSession implements RealtimeSession {
     await this.source.captureFrame(new AudioFrame(samples, OUTPUT_SAMPLE_RATE, 1, samples.length));
   }
 
-  async clearPublishedAudio(): Promise<void> { this.source.clearQueue(); }
+  async clearPublishedAudio(): Promise<void> { this.playout.clear(); }
+
+  async awaitPlayout(signal: AbortSignal): Promise<"played" | "cleared"> {
+    if (this.closed) return "cleared";
+    return this.playout.awaitPlayout(signal);
+  }
 
   async close(): Promise<void> {
     if (this.closed) return;
