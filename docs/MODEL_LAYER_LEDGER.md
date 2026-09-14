@@ -1085,3 +1085,29 @@ This predates M3B and was listed as deferred in the first slice. No existing tes
 - A handoff acceptance timeout. None exists today, so there is no timeout outcome to speak a failure line for.
 - Phrase patterns for languages other than English.
 - Re-evaluating a failure line's conditions at failure time. They are evaluated when the handoff is planned, as every other phase's are.
+
+### M3B slice 3 follow-up: delayed line defaults to 3 s and is suppressed until its playout begins
+
+**Owner decision (14 September 2026):** an unset `request-response-delayed` timing waits 3000 ms, replacing the slice's 2000 ms interpretation. If the handoff resolves before the delayed line's playout begins, the line must be suppressed, race-safely.
+
+**What changes:**
+- `DEFAULT_HANDOFF_DELAYED_MESSAGE_MS` is `3_000`.
+- **"Playout begins" means the line's first frame is published.** Before this change, a settle waited for a line whose timer had fired even while it was still synthesizing, so a transfer that resolved in that window still let the line play.
+- **The delayed line now has its own `AbortController`.** It is linked to the turn's controller, so a barge-in still stops it.
+- **`respond()` takes an optional `onFirstPublish()`.** It is called synchronously after the last abort check and immediately before the first frame is published. The delayed line uses it to record that playout began.
+- **Settle** marks the transfer resolved, clears the timer, aborts the line if playout has not begun, then waits for it. Settle is synchronous up to that abort.
+- **Why there is no race:** no `await` separates `respond()`'s abort check, `onFirstPublish` and the publish. The outcome is exactly one of two:
+  - the settle ran first: the abort is seen and nothing of the line is heard;
+  - the first publish ran first: `playing` is true, so the line finishes before the commit or failure line.
+- **A mutation-driven simplification.** The first draft also had the claim refuse once the transfer had resolved. The mutation check showed that refusal could never decide anything, because the abort always does. It was removed, not kept as untested code.
+
+| Check | Result |
+| --- | --- |
+| New: a transfer committing while the delayed line is still synthesizing publishes none of it | executed-pass |
+| New: a transfer failing in that window publishes only the failure line | executed-pass |
+| Updated: a line whose first frame was published finishes before the arrival or failure line | executed-pass |
+| Handoff session and planner specs (69), typecheck and lint | executed-pass |
+| Mutation MA: `onFirstPublish` never called | executed-fail as intended (2 tests: the playing-line tests) |
+| Mutation MB: settle aborts even a line whose playout began | executed-fail as intended (2 tests) |
+| Mutation MC: settle never aborts | executed-fail as intended (2 tests: both suppression tests) |
+| Mutation MD: default back to 2000 ms | executed-fail as intended (1 test) |

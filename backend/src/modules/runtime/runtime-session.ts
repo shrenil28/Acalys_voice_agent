@@ -1458,27 +1458,46 @@ export class RuntimeSession {
 
   /**
    * Arms the delayed line: spoken by the member still holding the call if the transfer has not
-   * committed within the configured time. Settling it stops a line that has not started and waits
-   * for one already playing, so it is always over before either the commit or a failure line.
+   * committed within the configured time.
+   *
+   * Settling it (the transfer resolved, either way) decides by PLAYOUT, not by the timer:
+   * - not yet fired, or fired but still synthesizing with no frame published: suppressed, nothing
+   *   of it is ever heard;
+   * - its first frame already published: it finishes, so it is over before the commit or a failure
+   *   line and both members are never heard at once.
+   *
+   * The two outcomes are separated without a race: a settle is synchronous up to its abort, and
+   * `respond()` checks the abort and calls `onFirstPublish` synchronously right before the first
+   * publish. Either the settle ran first (the abort is seen, nothing is published) or the first
+   * publish did (`playing` is already true, so the settle waits instead of aborting).
    */
   private scheduleHandoffDelayedLine(
     message: { text: string; afterMilliseconds: number } | null,
     controller: AbortController,
   ): void {
     if (!message) return;
-    let settled = false;
+    // The line's own controller: a barge-in on the turn stops it, and so does a suppressing settle.
+    const line = new AbortController();
+    const stopLine = () => line.abort();
+    controller.signal.addEventListener("abort", stopLine, { once: true });
+    let resolved = false;
+    let playing = false;
     let speaking: Promise<void> | undefined;
     const timer = setTimeout(() => {
-      if (settled || controller.signal.aborted || this.state !== "running") return;
+      if (resolved || controller.signal.aborted || this.state !== "running") return;
       // A voice failure is already logged by respond(); the handoff itself must not fail because a
       // holding line could not be spoken.
-      speaking = this.respond(message.text, false, controller).catch(() => undefined);
+      speaking = this.respond(message.text, false, line, {
+        onFirstPublish: () => { playing = true; },
+      }).catch(() => undefined);
     }, message.afterMilliseconds);
     this.handoffDelayedLine = {
       settle: async () => {
-        settled = true;
+        resolved = true;
         clearTimeout(timer);
+        if (!playing) line.abort();
         await speaking;
+        controller.signal.removeEventListener("abort", stopLine);
       },
     };
   }
@@ -1803,7 +1822,20 @@ export class RuntimeSession {
     await retired.close().catch(() => undefined);
   }
 
-  private async respond(source: string | StreamedReply, record: boolean, existing?: AbortController): Promise<void> {
+  private async respond(
+    source: string | StreamedReply,
+    record: boolean,
+    existing?: AbortController,
+    options: {
+      /**
+       * Called synchronously immediately before the reply's FIRST frame is published, after the last
+       * abort check. No await sits between that check, this call and the publish, so a caller that
+       * aborts this reply's controller either does so before it (nothing is published) or after it
+       * (playout had already begun, and the caller knows so).
+       */
+      onFirstPublish?: () => void;
+    } = {},
+  ): Promise<void> {
     const streamed = typeof source === "string" ? null : source;
     const normalized = typeof source === "string" ? source.trim() : "";
     if ((!streamed && !normalized) || this.state !== "running") return;
@@ -1885,6 +1917,7 @@ export class RuntimeSession {
         ) {
           throw new Error("Voice adapter emitted an invalid runtime audio frame.");
         }
+        if (audioFrames === 0) options.onFirstPublish?.();
         await this.realtime!.publishAudio(frame, controller.signal);
         audioFrames += 1;
         segmentFrames += 1;
