@@ -1620,3 +1620,52 @@ The destination for every field is `docs/VAPI_IMPORT_DESTINATION_MAP.md`, accept
 | Typecheck and lint | executed-pass |
 | Mutations C1-C5 (classification: rule removed, home misspelled, `headers` not secret, stale key, context ignored) | executed-fail as intended (each 1-3 tests) |
 | Mutations V1-V11 (converter: header dependency, aliases, when-set default, HIPAA check, schema check, unknown field, silence hook, request messages, multi-plan order, secret value in report) | executed-fail as intended (each 1-2 tests) |
+
+## M2-import I2: preview and apply endpoints
+
+**Routes.** The same two routes exist on both surfaces:
+
+| Surface | Preview | Apply |
+| --- | --- | --- |
+| Dashboard (session) | `POST /dashboard/v1/assistants/import/vapi/preview` | `POST /dashboard/v1/assistants/import/vapi` |
+| Public (API key) | `POST /assistant/import/vapi/preview` | `POST /assistant/import/vapi` |
+
+Both need `assistant:write`. Assistant-restricted API keys are refused, as on Assistant create.
+
+**What changes:**
+- **Preview.** Always 200, for any content.
+  - The source is typed `unknown`, so a wrong type, an unknown field or a nesting bomb is reported, not refused.
+  - Only the envelope is validated, and the global 1 MiB body limit bounds its size.
+- **Apply.** Never trusts a client-sent conversion.
+  - It converts the source again against the organization's compliance mode as it is now.
+  - It refuses with 422 `IMPORT_BLOCKED` while any path blocks.
+  - It refuses with 422 `IMPORT_ACKNOWLEDGEMENT_REQUIRED` unless `acknowledgedOmissions` is exactly the acknowledgeable set. A missing path is an omission nobody accepted; an extra one is a stale acknowledgement that could hide a changed source.
+  - The Assistant is then created through the ordinary create path, so every create rule, compliance included, still applies.
+  - It returns `assistantId`, `revision` and the report, with `ETag` and `Location`.
+- **Audit.** `AssistantService.create` gains an audit-only metadata parameter. The import's record (source, converted count, acknowledged omissions and the paths of secrets not imported) goes on the creation's audit row in the same transaction. It never reaches the platform event, whose payload is a registered, customer-visible shape.
+- **Idempotency.** It hashes the source and the acknowledgements, so a reused key with a different source conflicts. Only the hash is stored, so the pasted source, secrets included, never reaches a row.
+- **Defaults the create path would otherwise invent.** A plain create gives an Assistant an end-call Tool, a greeting, an Acalys prompt and a default model, voice and transcriber. An import must not silently gain those, so the converter now:
+  - sets `tools: []`;
+  - blocks when the source has no model or no voice;
+  - requires acknowledgement of a default transcriber and of the default post-call analysis;
+  - with no opening line, waits for the caller as the reference does: `user-speaks-first` with an empty message;
+  - uses an empty system prompt, not the Acalys one.
+
+  Each of these is reported on a `$defaults.*` path.
+
+**Not in I2:**
+- Tools and Squads conversion (I3).
+- The dashboard import screen (M12).
+
+| Check | Result |
+| --- | --- |
+| New integration spec (7): preview reports every field and never echoes a secret; a non-Assistant source still gets a report; apply refuses blocking fields; apply refuses missing and extra acknowledgements; a successful import reads back through GET with `tools: []`, the audit row carries the import record, and no Assistant, audit, idempotency or outbox row contains the secret; idempotent replay returns the same Assistant and a reused key with another source conflicts; public API preview and apply; restricted keys refused | executed-pass |
+| Converter spec (14): new test that the create path's defaults never silently change an import | executed-pass |
+| Contract suite (104), including OpenAPI route coverage for the four routes; typecheck and lint | executed-pass |
+| Mutation A1: apply ignores blocking paths | executed-fail as intended (1 test) |
+| Mutation A2: extra acknowledgements accepted | executed-fail as intended (1 test) |
+| Mutation A3: missing acknowledgements accepted | executed-fail as intended (1 test) |
+| Mutation A4: import record dropped from the audit row | executed-fail as intended (1 test) |
+| Mutation A5: idempotency hash ignores the source | executed-fail as intended (1 test: the reused key replayed instead of conflicting) |
+| Mutation A6: restricted keys allowed to import | executed-fail as intended (1 test) |
+| Mutation A7: the create path's default Tools kept | executed-fail as intended (1 test) |
