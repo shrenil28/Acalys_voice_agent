@@ -1,5 +1,5 @@
 import { Injectable } from "@nestjs/common";
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 import { env } from "../../config/env.js";
 import { EncryptionKeyring, parseKeyring } from "./encryption-keyring.js";
 
@@ -48,6 +48,21 @@ export class EncryptionService {
   /** The version new ciphertext is written under. A backfill reads this to know its target. */
   get activeKeyVersion(): number {
     return this.keyring.activeVersion;
+  }
+
+  /**
+   * A purpose-bound subkey of the ACTIVE key, with the version it was derived from.
+   *
+   * HKDF-SHA256 with the label as `info`, so one purpose's key reveals nothing about the master key
+   * or about any other purpose's. Never returns master material. A caller that keys stored data by
+   * a derived key must record `keyVersion` beside it, so a rotation reads as a clean miss rather
+   * than as a wrong hit under a different key.
+   */
+  deriveKey(label: string): { key: Buffer; keyVersion: number } {
+    if (!/^[a-z0-9][a-z0-9:.-]{2,63}$/.test(label)) throw new Error("A derived-key label must be a short lowercase identifier.");
+    const keyVersion = this.keyring.activeVersion;
+    const key = Buffer.from(hkdfSync("sha256", this.keyring.keyFor(keyVersion), Buffer.from("acalys-derived-key", "utf8"), Buffer.from(label, "utf8"), 32));
+    return { key, keyVersion };
   }
 
   encrypt(plaintext: string, aad: string): EncryptedValue {

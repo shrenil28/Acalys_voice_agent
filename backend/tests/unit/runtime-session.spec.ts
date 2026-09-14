@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AssistantVersionSnapshot } from "../../src/modules/assistants/assistant-version.schemas.js";
 import type { RealtimeSession, RuntimeAudioFrame, RuntimeModelEvent, RuntimeModelRequest, RuntimeModelResponse, RuntimeToolCall, RuntimeTranscript, RuntimeVoiceRequest, TranscriberSession } from "../../src/modules/runtime/runtime-adapters.js";
-import { RuntimeSession } from "../../src/modules/runtime/runtime-session.js";
+import { RuntimeSession, type AdmittedAssistantRuntime } from "../../src/modules/runtime/runtime-session.js";
+import { randomBytes } from "node:crypto";
+import { EncryptionService } from "../../src/common/crypto/encryption.service.js";
+import { parseKeyring } from "../../src/common/crypto/encryption-keyring.js";
+import { TtsCache, type TtsCacheStore } from "../../src/modules/runtime/speech/tts-cache.js";
 
 const frame: RuntimeAudioFrame = { data: new Uint8Array([1]), sampleRateHz: 24_000, channels: 1 };
 
@@ -23,7 +27,7 @@ function withEndCallSnapshot(): AssistantVersionSnapshot {
   return configured;
 }
 
-function harness(version = snapshot()) {
+function harness(version = snapshot(), extra: { admission?: Partial<AdmittedAssistantRuntime>; ttsCache?: TtsCache } = {}) {
   let audioHandler: (value: RuntimeAudioFrame) => void | Promise<void> = () => undefined;
   let speechHandler: () => void | Promise<void> = () => undefined;
   let leftHandler: () => void | Promise<void> = () => undefined;
@@ -58,8 +62,9 @@ function harness(version = snapshot()) {
   const voice = { synthesize: vi.fn(async function* (_input: RuntimeVoiceRequest, _signal: AbortSignal) { yield frame; }) };
   const realtimeAdapter = { open: vi.fn(async (_input: { sessionId: string; callId: string }, _signal: AbortSignal) => realtime) };
   const transcriberAdapter = { open: vi.fn(async (_input: { sessionId: string; model: string; language: string }, _signal: AbortSignal) => transcriber) };
-  const session = new RuntimeSession({ orgId: "org", callId: "call", sessionId: "session", assistantVersionId: "version", snapshot: version }, {
+  const session = new RuntimeSession({ orgId: "org", callId: "call", sessionId: "session", assistantVersionId: "version", snapshot: version, ...extra.admission }, {
     realtime: realtimeAdapter, transcriber: transcriberAdapter, model, voice,
+    ...(extra.ttsCache ? { ttsCache: extra.ttsCache } : {}),
   });
   return {
     session, realtime, transcriber, model, voice, realtimeAdapter, transcriberAdapter,
@@ -344,6 +349,105 @@ describe("RuntimeSession", () => {
       await h.transcript({ text: "what do I owe", isFinal: true });
 
       expect(spoken(h)).toEqual(["Your total comes to $42.50 for this month."]);
+    });
+  });
+
+  /**
+   * M3C2: the production TTS cache in front of synthesis. A hit is published and confirmed like live
+   * audio; only a chunk synthesized to completion is written; every refusal reason keeps it off.
+   */
+  describe("the TTS cache", () => {
+    const REPLY = "Your order shipped out yesterday afternoon.";
+    function cacheWithMemory() {
+      const entries = new Map<string, string>();
+      const store: TtsCacheStore = {
+        get: vi.fn(async (key: string) => entries.get(key) ?? null),
+        set: vi.fn(async (key: string, value: string) => { entries.set(key, value); }),
+      };
+      const crypto = EncryptionService.withKeyring(parseKeyring({ masterKeyBase64: randomBytes(32).toString("base64") }));
+      return { store, entries, cache: new TtsCache(store, crypto, { ttlSeconds: 600, maxEntryBytes: 1_048_576, readBudgetMs: 200 }) };
+    }
+    const allowed = { complianceMode: "off" as const };
+    async function sayTwice(h: ReturnType<typeof harness>) {
+      h.model.generate.mockResolvedValue({ text: REPLY, toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "where is my order", isFinal: true });
+      await vi.waitFor(() => undefined);
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+      await h.transcript({ text: "say that again", isFinal: true });
+    }
+
+    it("serves an identical chunk from the cache on the next reply, and still commits it only once heard", async () => {
+      const { cache, store } = cacheWithMemory();
+      const h = harness(snapshot(), { admission: allowed, ttsCache: cache });
+      await sayTwice(h);
+
+      expect(store.set).toHaveBeenCalledTimes(1);
+      expect(h.voice.synthesize).toHaveBeenCalledTimes(1);
+      expect(h.realtime.publishAudio).toHaveBeenCalledTimes(2);
+      expect(h.realtime.awaitPlayout).toHaveBeenCalledTimes(2);
+      expect(h.session.history().filter((message) => message.role === "assistant").map((message) => message.content))
+        .toEqual([REPLY, REPLY]);
+    });
+
+    it.each([
+      ["the voice turns caching off", () => {
+        const configured = snapshot();
+        configured.voice = { ...configured.voice, cachingEnabled: false };
+        return { version: configured, admission: allowed };
+      }],
+      ["the organization is under HIPAA", () => ({ version: snapshot(), admission: { complianceMode: "hipaa" as const } })],
+      ["the compliance mode was never frozen", () => ({ version: snapshot(), admission: {} })],
+      ["the member is in privacy mode", () => {
+        const configured = snapshot();
+        configured.advanced = { ...configured.advanced, privacyMode: true };
+        return { version: configured, admission: allowed };
+      }],
+    ])("never reads or writes the cache when %s", async (_name, setup) => {
+      const { cache, store } = cacheWithMemory();
+      const { version, admission } = setup();
+      const h = harness(version, { admission, ttsCache: cache });
+      await sayTwice(h);
+
+      expect(store.get).not.toHaveBeenCalled();
+      expect(store.set).not.toHaveBeenCalled();
+      expect(h.voice.synthesize).toHaveBeenCalledTimes(2);
+    });
+
+    it("never writes a chunk whose synthesis was cut off by a barge-in", async () => {
+      const { cache, store } = cacheWithMemory();
+      const h = harness(snapshot(), { admission: allowed, ttsCache: cache });
+      h.model.generate.mockResolvedValueOnce({ text: REPLY, toolCalls: [] });
+      let release!: () => void;
+      h.voice.synthesize.mockImplementation(async function* (_input: RuntimeVoiceRequest, signal: AbortSignal) {
+        yield frame;
+        await new Promise<void>((resolve) => { release = resolve; });
+        if (signal.aborted) throw new DOMException("aborted", "AbortError");
+        yield frame;
+      });
+      await h.session.start();
+      const turn = h.transcript({ text: "where is my order", isFinal: true });
+      await vi.waitFor(() => expect(h.realtime.publishAudio).toHaveBeenCalled());
+      await h.transcript({ text: "wait", isFinal: false });
+      release();
+      await turn;
+
+      expect(store.set).not.toHaveBeenCalled();
+    });
+
+    it("falls through to live synthesis when the cache cannot be read", async () => {
+      const crypto = EncryptionService.withKeyring(parseKeyring({ masterKeyBase64: randomBytes(32).toString("base64") }));
+      const broken: TtsCacheStore = { get: async () => { throw new Error("redis down"); }, set: async () => { throw new Error("redis down"); } };
+      const h = harness(snapshot(), {
+        admission: allowed,
+        ttsCache: new TtsCache(broken, crypto, { ttlSeconds: 600, maxEntryBytes: 1_048_576, readBudgetMs: 200 }),
+      });
+      h.model.generate.mockResolvedValueOnce({ text: REPLY, toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "where is my order", isFinal: true });
+
+      expect(h.voice.synthesize).toHaveBeenCalledTimes(1);
+      expect(h.session.history().filter((message) => message.role === "assistant").map((message) => message.content)).toEqual([REPLY]);
     });
   });
 

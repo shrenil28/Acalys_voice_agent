@@ -199,6 +199,19 @@ const EnvSchema = z.object({
    */
   OPENAI_BASE_URL: z.string().trim().default("https://api.openai.com/v1"),
   ACALYS_MANAGED_VOICE_MODEL: z.string().trim().min(1).max(160).default("aura-2-orion-en"),
+  /* --- TTS cache (runtime worker) ---------------------------------------------------- */
+  /**
+   * Whether the worker may serve synthesized chunks from Redis. On by default, as Vapi's
+   * `cachingEnabled` is; the session still refuses it per voice, under HIPAA, for a privacy-mode
+   * member and for voicemail. Entries are org-scoped, HMAC-keyed and AES-256-GCM encrypted.
+   */
+  TTS_CACHE_ENABLED: z.enum(["true", "false"]).default("true").transform((v) => v === "true"),
+  /** How long an entry lives. Bounded: 60 seconds to 30 days; default 7 days. */
+  TTS_CACHE_TTL_SECONDS: z.coerce.number().int().min(60).max(60 * 60 * 24 * 30).default(60 * 60 * 24 * 7),
+  /** A chunk whose audio is larger than this is never stored. Default 1 MiB. */
+  TTS_CACHE_MAX_ENTRY_BYTES: z.coerce.number().int().min(1_024).max(8 * 1_048_576).default(1_048_576),
+  /** A cache read slower than this is a miss, so the cache can never be slower than synthesis. */
+  TTS_CACHE_READ_BUDGET_MS: z.coerce.number().int().min(5).max(1_000).default(50),
   /* --- Files + Knowledge Bases ---------------------------------------------------- */
   /**
    * Where uploaded File content lives. "filesystem" is a real, supported deployment for a

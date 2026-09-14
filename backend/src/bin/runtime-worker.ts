@@ -1,4 +1,7 @@
 import { RuntimeProviderSecretsService } from "../modules/runtime/runtime-provider-secrets.service.js";
+import { RedisService } from "../common/redis/redis.service.js";
+import { EncryptionService } from "../common/crypto/encryption.service.js";
+import { TtsCache, redisTtsCacheStore } from "../modules/runtime/speech/tts-cache.js";
 import "reflect-metadata";
 import { fileURLToPath } from "node:url";
 import { Logger, type INestApplicationContext } from "@nestjs/common";
@@ -337,6 +340,28 @@ async function execute(ctx: JobContext): Promise<void> {
       managedVoiceModel: config.ACALYS_MANAGED_VOICE_MODEL,
     };
 
+    /**
+     * The production TTS cache, shared by every Call this worker runs through Redis.
+     *
+     * Built only when the deployment enables it. Whether a given chunk may use it -- the voice's
+     * `cachingEnabled`, HIPAA, a privacy-mode member, a voicemail -- is the session's decision.
+     * A fault is an operational signal (operation and reason only, never content) and never
+     * reaches the Call: a failed read is a miss and a failed write is dropped.
+     */
+    const ttsCacheLogger = new Logger("TtsCache");
+    const ttsCache = config.TTS_CACHE_ENABLED
+      ? new TtsCache(
+          redisTtsCacheStore(application.get(RedisService).client),
+          application.get(EncryptionService),
+          {
+            ttlSeconds: config.TTS_CACHE_TTL_SECONDS,
+            maxEntryBytes: config.TTS_CACHE_MAX_ENTRY_BYTES,
+            readBudgetMs: config.TTS_CACHE_READ_BUDGET_MS,
+            onFault: (operation, reason) => ttsCacheLogger.warn({ event: "tts_cache_fault", operation, reason }),
+          },
+        )
+      : undefined;
+
     runtime = new RuntimeSession(claim.admission, {
       realtime: new LiveKitRealtimeAdapter(ctx, caller),
       transcriber: createTranscriberAdapter(claim.admission.snapshot.transcriber.provider, adapterCredentials),
@@ -351,6 +376,7 @@ async function execute(ctx: JobContext): Promise<void> {
        * only the providers the admitted snapshot named.
        */
       voiceFor: (providerKey) => createVoiceAdapter(providerKey, adapterCredentials),
+      ...(ttsCache ? { ttsCache } : {}),
     }, toolSet, directory, undefined, messageSink, artifactLogger,
     // The same attempt the sink above was bound to. Every committed message's logical
     // identity carries it, so a session that disagreed with its own producer would mint

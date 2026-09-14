@@ -21,6 +21,7 @@ import {
   type RuntimeExecutionAuthority,
 } from "./runtime-execution-fence.js";
 import type { AdmittedAssistantRuntime, RuntimeSessionEnd } from "./runtime-session.js";
+import { readComplianceModeTx } from "../structured-outputs/compliance-policy.service.js";
 
 export type { RuntimeExecutionAuthority };
 
@@ -148,6 +149,10 @@ export class RuntimeExecutionService {
           // The account this Call bills, read from the durable resolution like everything else
           // here. References only; the worker decrypts.
           providerAccounts: resolution.providerCredentials,
+          // Read inside the claim transaction and frozen for this execution: the worker never asks
+          // the database mid-call, and an organization switched to HIPAA during a Call does not
+          // half-apply to it. The next claim reads the new mode.
+          complianceMode: await readComplianceModeTx(tx, session.orgId),
           // Read from the durable resolution, never from current Squad state.
           ...(resolution.squadId && resolution.squadEntryMemberName
             ? {

@@ -17,6 +17,11 @@ import { RuntimeVariableBag } from "../../src/modules/runtime/runtime-variable-b
  * machine because something interrupted the message.
  */
 
+import { randomBytes } from "node:crypto";
+import { EncryptionService } from "../../src/common/crypto/encryption.service.js";
+import { parseKeyring } from "../../src/common/crypto/encryption-keyring.js";
+import { TtsCache, type TtsCacheStore } from "../../src/modules/runtime/speech/tts-cache.js";
+
 const frame: RuntimeAudioFrame = { data: new Uint8Array([1]), sampleRateHz: 24_000, channels: 1 };
 const unusedClient = { send: async () => ({ outcome: "error" as const, reason: "not_configured" as const }) };
 
@@ -158,7 +163,7 @@ describe("voicemail Tool execution", () => {
   });
 });
 
-function harness(voicemailTools: ResolvedVoicemailTool[], variables: Record<string, unknown> = {}) {
+function harness(voicemailTools: ResolvedVoicemailTool[], variables: Record<string, unknown> = {}, ttsCache?: TtsCache) {
   let transcriptHandler: (value: RuntimeTranscript) => void | Promise<void> = () => undefined;
   const realtime: RealtimeSession = {
     onParticipantAudio: () => undefined,
@@ -178,13 +183,17 @@ function harness(voicemailTools: ResolvedVoicemailTool[], variables: Record<stri
     generate: vi.fn(async (_input: RuntimeModelRequest, _signal: AbortSignal): Promise<RuntimeModelResponse> => ({ text: "answer", toolCalls: [] })),
   };
   const voice = { synthesize: vi.fn(async function* (_input: RuntimeVoiceRequest, _signal: AbortSignal) { yield frame; }) };
-  const admission = { orgId: "org", callId: "call", sessionId: "session", assistantVersionId: "version", snapshot: snapshot() };
+  const admission = {
+    orgId: "org", callId: "call", sessionId: "session", assistantVersionId: "version", snapshot: snapshot(),
+    complianceMode: "off" as const,
+  };
   const bag = bagWith(variables);
   const tools = buildRuntimeToolSet(admission.snapshot, { tools: [], voicemail: voicemailTools, client: unusedClient, variableBag: bag });
   const session = new RuntimeSession(admission, {
     realtime: { open: vi.fn(async () => realtime) },
     transcriber: { open: vi.fn(async () => transcriber) },
     model, voice,
+    ...(ttsCache ? { ttsCache } : {}),
   }, tools);
   return { session, realtime, model, voice, transcript: (value: RuntimeTranscript) => transcriptHandler(value) };
 }
@@ -222,6 +231,31 @@ describe("a session leaving a voicemail", () => {
     expect(stream).not.toHaveBeenCalled();
     // Only the Tool-authorized message reached the recording.
     expect(spoken(h)).toEqual(["Hi Ada, this is Acme about your renewal on October 1st."]);
+  });
+
+  it("never serves a voicemail message from the TTS cache or writes one to it", async () => {
+    const store: TtsCacheStore = { get: vi.fn(async () => null), set: vi.fn(async () => undefined) };
+    const crypto = EncryptionService.withKeyring(parseKeyring({ masterKeyBase64: randomBytes(32).toString("base64") }));
+    const cache = new TtsCache(store, crypto, { ttlSeconds: 600, maxEntryBytes: 1_048_576, readBudgetMs: 200 });
+
+    // Not vacuous: the same session and cache DO use it for an ordinary reply.
+    const ordinary = harness([mailbox()], { name: "Ada", renewal_date: "October 1st" }, cache);
+    ordinary.model.generate.mockResolvedValueOnce({ text: "Thanks for calling Acme today.", toolCalls: [] });
+    await ordinary.session.start();
+    await ordinary.transcript({ text: "hello", isFinal: true });
+    expect(store.get).toHaveBeenCalled();
+    vi.mocked(store.get).mockClear();
+    vi.mocked(store.set).mockClear();
+
+    const h = harness([mailbox()], { name: "Ada", renewal_date: "October 1st" }, cache);
+    h.model.generate.mockResolvedValueOnce({ text: "", toolCalls: [call("leave_voicemail")] });
+    await h.session.start();
+    await h.transcript({ text: "Hi, you've reached Ada, leave a message after the tone", isFinal: true });
+
+    await expect(h.session.waitForEnd()).resolves.toEqual({ reason: "voicemail" });
+    expect(spoken(h)).toEqual(["Hi Ada, this is Acme about your renewal on October 1st."]);
+    expect(store.get).not.toHaveBeenCalled();
+    expect(store.set).not.toHaveBeenCalled();
   });
 
   it("skip hangs up without saying anything", async () => {
