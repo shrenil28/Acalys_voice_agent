@@ -75,6 +75,25 @@ describe("call log payload sanitizer", () => {
     expect(JSON.stringify(safe).length).toBeLessThanOrEqual(4_096);
   });
 
+  it("keeps a synthesis's segment count, voice provider and fallback depth", () => {
+    // These were sent before and silently dropped, so the log could not say which voice actually spoke.
+    expect(sanitizeLogPayload("voice.synthesis.completed", {
+      frameCount: 10,
+      characterCount: 80,
+      segmentCount: 2,
+      cacheHits: 1,
+      voiceProvider: "elevenlabs",
+      fallbackDepth: 1,
+    })).toEqual({
+      frameCount: 10,
+      characterCount: 80,
+      segmentCount: 2,
+      cacheHits: 1,
+      voiceProvider: "elevenlabs",
+      fallbackDepth: 1,
+    });
+  });
+
   it("ignores values that are not finite numbers", () => {
     expect(sanitizeLogPayload("voice.synthesis.completed", {
       frameCount: Number.NaN,

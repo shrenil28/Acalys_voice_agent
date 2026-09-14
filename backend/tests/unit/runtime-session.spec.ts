@@ -178,7 +178,8 @@ describe("RuntimeSession", () => {
       await h.session.start();
       await h.transcript({ text: "where is my order", isFinal: true });
 
-      expect(h.voice.synthesize).toHaveBeenCalledTimes(1);
+      // The second chunk may already be synthesized ahead, but nothing after the cleared one is published.
+      expect(h.realtime.publishAudio).toHaveBeenCalledTimes(1);
       expect(h.session.history().filter((message) => message.role === "assistant")).toEqual([]);
     });
 

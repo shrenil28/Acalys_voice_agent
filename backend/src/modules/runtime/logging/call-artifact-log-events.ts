@@ -102,7 +102,9 @@ const PAYLOAD_ALLOWLIST: Readonly<Record<CallArtifactLogEventType, readonly stri
   "handoff.extraction.completed": ["fieldCount", "extractedCount"],
   "handoff.extraction.failed": ["fieldCount"],
   "transcriber.replaced": ["fromMember", "toMember", "model", "language"],
-  "voice.synthesis.completed": ["frameCount", "characterCount", "cacheHits"],
+  "voice.synthesis.completed": [
+    "frameCount", "characterCount", "segmentCount", "cacheHits", "voiceProvider", "fallbackDepth",
+  ],
   "voice.synthesis.failed": ["characterCount"],
   "runtime.adapter.failed": ["adapter"],
 };
