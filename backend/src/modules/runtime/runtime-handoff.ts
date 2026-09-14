@@ -1,5 +1,6 @@
 import {
   ContextEngineeringPlanSchema,
+  HANDOFF_MESSAGE_TYPES,
   HandoffMessageSchema,
   HandoffPolicySchema,
   RejectionPlanSchema,
@@ -47,7 +48,7 @@ export type HandoffOutcome =
   /** The call has been passed around as far as the operator allows. */
   | { decision: "limit-reached"; action: "refuse" | "end-call"; spoken: string }
   /** Configured, but this deployment will not run it. */
-  | { decision: "unsupported"; reason: string; spoken: string }
+  | { decision: "unsupported"; reason: string; spoken: string; failedMessage: { text: string } | null }
   /** Go ahead, and here is exactly what to carry. */
   | {
       decision: "transfer";
@@ -67,7 +68,20 @@ export type HandoffOutcome =
       startMessage: { text: string; blocking: boolean } | null;
       /** Spoken once control has moved. */
       completeMessage: { text: string; asSystemHint: boolean; endCallAfterSpoken: boolean } | null;
+      /** Spoken by the member still holding the call when the transfer fails after planning. */
+      failedMessage: { text: string } | null;
+      /** Spoken by the member still holding the call if the transfer has not committed in time. */
+      delayedMessage: { text: string; afterMilliseconds: number } | null;
     };
+
+/**
+ * When a `request-response-delayed` message states no `timingMilliseconds`.
+ *
+ * The schema leaves the timing optional and the dashboard sets none, so a configured delayed line
+ * needs some wait rather than silently never playing. Two seconds is long enough that an ordinary
+ * transfer commits first, and short enough that a slow one does not leave dead air.
+ */
+export const DEFAULT_HANDOFF_DELAYED_MESSAGE_MS = 2_000;
 
 export type PlanHandoffInput = {
   tool: SquadHandoffToolEntity;
@@ -226,9 +240,17 @@ export function planHandoff(input: PlanHandoffInput): HandoffOutcome {
     };
   }
 
+  /** One lifecycle phase's line: the message whose conditions hold, then one of its phrasings. */
+  const phaseLine = (type: (typeof HANDOFF_MESSAGE_TYPES)[number]) => {
+    const message = messageFor(input.tool, type, conditionContext, language);
+    const variant = message ? selectVariant(message, language, variables) : null;
+    return message && variant ? { message, text: variant.text, blocking: variant.blocking } : null;
+  };
+
   const target = resolveTarget(input.destination, policy);
   if ("reason" in target) {
-    return { decision: "unsupported", reason: target.reason, spoken: "" };
+    const failed = phaseLine("request-failed");
+    return { decision: "unsupported", reason: target.reason, spoken: "", failedMessage: failed ? { text: failed.text } : null };
   }
 
   if (
@@ -243,10 +265,10 @@ export function planHandoff(input: PlanHandoffInput): HandoffOutcome {
   }
 
   const contextPlan = resolveContextPlan(input);
-  const start = messageFor(input.tool, "request-start", conditionContext, language);
-  const complete = messageFor(input.tool, "request-complete", conditionContext, language);
-  const startVariant = start ? selectVariant(start, language, variables) : null;
-  const completeVariant = complete ? selectVariant(complete, language, variables) : null;
+  const start = phaseLine("request-start");
+  const complete = phaseLine("request-complete");
+  const failed = phaseLine("request-failed");
+  const delayed = phaseLine("request-response-delayed");
 
   return {
     decision: "transfer",
@@ -260,13 +282,17 @@ export function planHandoff(input: PlanHandoffInput): HandoffOutcome {
       input.state.handoverIndex,
       input.systemPrompt ?? "",
     ),
-    startMessage: startVariant,
-    completeMessage: completeVariant
+    startMessage: start ? { text: start.text, blocking: start.blocking } : null,
+    completeMessage: complete
       ? {
-          text: completeVariant.text,
-          asSystemHint: complete!.role === "system",
-          endCallAfterSpoken: complete!.endCallAfterSpoken,
+          text: complete.text,
+          asSystemHint: complete.message.role === "system",
+          endCallAfterSpoken: complete.message.endCallAfterSpoken,
         }
+      : null,
+    failedMessage: failed ? { text: failed.text } : null,
+    delayedMessage: delayed
+      ? { text: delayed.text, afterMilliseconds: delayed.message.timingMilliseconds ?? DEFAULT_HANDOFF_DELAYED_MESSAGE_MS }
       : null,
   };
 }

@@ -47,6 +47,7 @@ import {
 } from "./context-history/runtime-context-history-sink.js";
 import type { RuntimeExecutionAuthority } from "./runtime-execution-fence.js";
 import { SpeechSegmenter } from "./speech-segmenter.js";
+import { soundsLikeTransferCommitment } from "./handoff-speech-guard.js";
 
 export type AdmittedAssistantRuntime = {
   /** Carried so the worker can resolve org-scoped Tools without a second lookup. */
@@ -846,7 +847,21 @@ export class RuntimeSession {
         let streamedText = "";
         let modelFailed = false;
         const segmenter = new SpeechSegmenter();
+        const { handoffs } = effective;
         const segments = (async function* () {
+          /**
+           * Squad handoff speech. The handoff call's position in the stream is the boundary:
+           * segments completed before it are a preamble and play; from the call onwards no model
+           * words play at all -- not later text, not the unfinished tail -- whether the handoff
+           * then succeeds or fails. What the caller hears about the transfer comes from its
+           * configured lifecycle messages. The segments are pulled only as playback asks for them,
+           * so "before the call" is exactly "read from the stream before the call was read".
+           *
+           * Defence in depth: a segment that announces a transfer before the call appears is held,
+           * with everything after it, until the stream ends -- released if no handoff was selected.
+           */
+          let handoffBegun = false;
+          const held: string[] = [];
           try {
             for await (const event of events) {
               if (event.type === "text") {
@@ -854,11 +869,18 @@ export class RuntimeSession {
                 if (streamedText.length > MAX_MODEL_RESPONSE_CHARACTERS) {
                   throw new Error("Model response exceeds the runtime safety limit.");
                 }
-                yield* segmenter.push(event.text);
+                if (handoffBegun) continue;
+                for (const segment of segmenter.push(event.text)) {
+                  if (held.length === 0 && !(handoffs.size > 0 && soundsLikeTransferCommitment(segment))) yield segment;
+                  else held.push(segment);
+                }
               } else if (event.type === "tool_call") {
                 toolCalls.push(event.call);
+                if (handoffs.has(event.call.name)) handoffBegun = true;
               }
             }
+            if (handoffBegun) return;
+            yield* held;
             yield* segmenter.flush();
           } catch (error) {
             modelFailed = true;
@@ -931,9 +953,15 @@ export class RuntimeSession {
         // decided and applied by the session rather than executed by the tool set.
         const handoff = effective.handoffs.get(call.name);
         if (handoff) {
-          const result = await this.performHandoff(
-            handoff, { toolCallId: call.callId, arguments: call.arguments }, controller,
-          );
+          let result: { output: string; isError?: boolean; endsCall?: boolean } | "aborted";
+          try {
+            result = await this.performHandoff(
+              handoff, { toolCallId: call.callId, arguments: call.arguments }, controller,
+            );
+          } finally {
+            // A delayed line never outlives its handoff, however the handoff ended -- a throw included.
+            await this.settleHandoffDelayedLine();
+          }
           if (result === "aborted") return;
           await this.commitMessage({
             role: "tool",
@@ -1030,11 +1058,15 @@ export class RuntimeSession {
   /**
    * The playback gate for one turn, from the speech policies of the Tools it advertises.
    *
-   * `open` only when every advertised Tool is a speech-safe preamble (or none is advertised). A
-   * Tool with no declared policy holds, rather than being guessed about.
+   * `open` only when every advertised Tool is a speech-safe preamble or a handoff (or none is
+   * advertised): a handoff gates the words from its own position in the stream, so advertising one
+   * never holds the turn. A Tool with no declared policy holds, rather than being guessed about.
    */
   private speechGateFor(tools: RuntimeToolSet): "open" | "hold" {
-    return tools.definitions.every((definition) => tools.speechPolicy(definition.name) === "safe-preamble")
+    return tools.definitions.every((definition) => {
+      const policy = tools.speechPolicy(definition.name);
+      return policy === "safe-preamble" || policy === "handoff-gated";
+    })
       ? "open"
       : "hold";
   }
@@ -1071,10 +1103,11 @@ export class RuntimeSession {
       tools: {
         definitions,
         variableBag: this.variableBag,
-        // A handoff can be refused or aborted, so "I'll transfer you now" is a claim its result
-        // decides. Everything else keeps the policy declared where it was built.
+        // A handoff can be refused or aborted, so "I'm transferring you now" is never the model's to
+        // say: its words stop at the call, and the transfer speaks through its lifecycle messages.
+        // Everything else keeps the policy declared where it was built.
         speechPolicy: (name) => handoffs.has(name)
-          ? "after-result"
+          ? "handoff-gated"
           : appendedSet?.definitions.some((definition) => definition.name === name)
             ? appendedSet.speechPolicy(name)
             : this.tools.speechPolicy(name),
@@ -1157,6 +1190,7 @@ export class RuntimeSession {
       return { output: "The handoff was declined for this conversation.", isError: true };
     }
     if (outcome.decision === "unsupported") {
+      await this.speakHandoffLine(outcome.failedMessage, controller);
       return { output: `The handoff could not be made: ${outcome.reason}.`, isError: true };
     }
     if (outcome.decision === "limit-reached") {
@@ -1171,6 +1205,9 @@ export class RuntimeSession {
       await this.respond(outcome.startMessage.text, false, controller);
     }
     if (controller.signal.aborted || this.state !== "running") return "aborted";
+    // From here until the ownership commit the transfer is PREPARING. If that takes longer than the
+    // configured delay, the member still holding the call says so; it can never play past the commit.
+    this.scheduleHandoffDelayedLine(outcome.delayedMessage, controller);
 
     /**
      * A handoff the Call has already frozen an arrival for is REPLAYED, not re-resolved.
@@ -1215,6 +1252,8 @@ export class RuntimeSession {
       });
       // A member that no longer exists is a failed handoff the assistant can talk around, not
       // a reason to drop a caller.
+      await this.settleHandoffDelayedLine();
+      await this.speakHandoffLine(outcome.failedMessage, controller);
       return { output: "The intended assistant is unavailable.", isError: true };
     }
     /**
@@ -1287,6 +1326,8 @@ export class RuntimeSession {
         });
         // Reported the same way a destination that would not resolve is: a handoff that did not
         // happen, which the assistant can talk around rather than a reason to drop a caller.
+        await this.settleHandoffDelayedLine();
+        await this.speakHandoffLine(outcome.failedMessage, controller);
         return { output: "The intended assistant is unavailable.", isError: true };
       }
     }
@@ -1316,6 +1357,10 @@ export class RuntimeSession {
         operationId: `destination:${this.handoffState.handoffsSoFar + 1}:${index}:${layer.source}`,
       });
     }
+    // The last point the member still holding the call may speak. A delayed line not yet started
+    // never will; one already playing finishes first, so both members can never be heard at once
+    // and no source audio starts after the ownership commit below.
+    await this.settleHandoffDelayedLine();
     if (controller.signal.aborted || this.state !== "running") return "aborted";
 
     const projected = projectContext(
@@ -1399,6 +1444,49 @@ export class RuntimeSession {
     }
 
     return { output: `Control passed to ${resolved.memberName}.` };
+  }
+
+  /** A configured handoff lifecycle line, spoken by whoever holds the call; nothing for a silent phase. */
+  private async speakHandoffLine(line: { text: string } | null, controller: AbortController): Promise<void> {
+    if (line && !controller.signal.aborted && this.state === "running") {
+      await this.respond(line.text, false, controller);
+    }
+  }
+
+  /** The pending `request-response-delayed` line of the handoff in progress, if any. */
+  private handoffDelayedLine: { settle(): Promise<void> } | null = null;
+
+  /**
+   * Arms the delayed line: spoken by the member still holding the call if the transfer has not
+   * committed within the configured time. Settling it stops a line that has not started and waits
+   * for one already playing, so it is always over before either the commit or a failure line.
+   */
+  private scheduleHandoffDelayedLine(
+    message: { text: string; afterMilliseconds: number } | null,
+    controller: AbortController,
+  ): void {
+    if (!message) return;
+    let settled = false;
+    let speaking: Promise<void> | undefined;
+    const timer = setTimeout(() => {
+      if (settled || controller.signal.aborted || this.state !== "running") return;
+      // A voice failure is already logged by respond(); the handoff itself must not fail because a
+      // holding line could not be spoken.
+      speaking = this.respond(message.text, false, controller).catch(() => undefined);
+    }, message.afterMilliseconds);
+    this.handoffDelayedLine = {
+      settle: async () => {
+        settled = true;
+        clearTimeout(timer);
+        await speaking;
+      },
+    };
+  }
+
+  private async settleHandoffDelayedLine(): Promise<void> {
+    const line = this.handoffDelayedLine;
+    this.handoffDelayedLine = null;
+    await line?.settle();
   }
 
   /**
