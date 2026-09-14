@@ -1395,3 +1395,62 @@ These numbers are a map of the remaining work, not a score. Each deferral names 
 | Mutation G7: schema drift, `cachingEnabled` removed from the real voice schema | executed-fail as intended (1 test) |
 
 **Not in M2G:** the import converter, which is the one M2-import deferral (tool references by name), plus the region-suffix and renamed-key conversions in the rename table. It is the next M2 slice.
+
+## M2H: an authoritative model lifecycle registry, and `MODEL_RETIRED`
+
+### Owner decisions (14 September 2026)
+
+**The registry**
+- States: `active`, `deprecated`, `retired`, `unknown`.
+- Each record carries provenance, timestamps and an optional replacement.
+
+**Rules**
+- Only authoritative provider data, or an audited operator override, may mark a model retired.
+- Unknown lifecycle never blocks.
+- A known-retired model is refused on a new publish and at admission.
+- Retirement is never inferred from catalogue absence or from provider errors.
+
+**Override mechanism.** An operator-only database record, written through an operator CLI or a migration and never a customer API. Each change stores who, when, why and the source reference.
+
+**Also decided:**
+- The Vapi import converter is deferred until after M3B latency.
+- M3B's held speech follows the trusted-preamble-lane rule, recorded with that round.
+
+### What changes
+
+- **Migration `0090_model_lifecycle_registry.sql`: `model_lifecycle_records`, append-only.**
+  - Its composite foreign key requires a provider the catalogue knows for that kind.
+  - CHECK constraints refuse an unknown state or source, an empty model id, reference or operator identity, an operator override without a reason, provider data without an `https://` reference, and a replacement on anything but a deprecated or retired record, or naming the model itself.
+  - A trigger refuses every UPDATE and DELETE, so a correction is always a new record.
+  - Global rather than per organization: a provider retires a model for everyone, and `audit_events` is organization-scoped.
+- **`model-lifecycle.ts`**
+  - `resolveLifecycle` orders records by when they were recorded, so a later correction supersedes, whatever dates it carries. The current state is the newest record already in effect.
+  - A newer record that takes effect later, such as a retirement announced for a future date, is reported as `pending` and refuses nothing yet.
+  - No record in effect means `unknown`.
+  - `assertModelsNotRetiredTx` reads every selected model in one query, resolves against database time, and raises 422 `MODEL_RETIRED`. Its details carry member, provider, model, replacement, effective date and source kind. They never carry the operator's reason or identity.
+- **Where it is judged**
+  - **New publish:** at the three `AssistantVersionService` sites (new version, first publication of a checkpoint, historical restore).
+  - **Admission:** for the lone or campaign target in `resolveProviderAccountsTx`, including versions published before the retirement; every reachable saved or inline Squad member; and every member of an inline Squad.
+  - **Not judged:** save, so a draft can always be switched to a current model, and repointing to an already-current version, since admission refuses at call time anyway.
+- **Operator CLI (`src/bin/model-lifecycle.ts`)**
+  - Verbs: `show`, `list [--state]` and `record`. There is no edit or delete verb; withdrawing an override means recording `unknown` or `active` with a reason.
+  - `record` validates input with the same rules as the CHECKs before touching the database.
+
+**Not in M2H:**
+- **Catalogue exposure of lifecycle** (`GET /catalog/models` showing state and replacement). It changes the public contract, so it lands with M12's dashboard catalogue work.
+- **Dynamic destinations judged at arrival.** Lifecycle needs the database, and arrival is judged in the worker session.
+- **Automatic provider lifecycle sync.** That is M10. Until then, provider data enters through the CLI with its `https://` source.
+
+| Check | Result |
+| --- | --- |
+| New lifecycle unit spec (14): unknown never blocks, newest effective record wins, a future retirement is pending, withdrawal restores, ordering by recorded time, issues name only providers, models and the replacement, and CLI input validation | executed-pass |
+| Backend typecheck, lint, and the full unit suite (130 files, 1684 tests) | executed-pass |
+| Mutation L1: a future-dated retirement treated as effective | executed-fail as intended (1 test) |
+| Mutation L2: unknown lifecycle blocks | executed-fail as intended (2 tests) |
+| Mutation L3: records ordered by the date they carry | executed-fail as intended (1 test) |
+| Mutation L4: provider data accepted without an `https://` source | executed-fail as intended (1 test) |
+| New integration spec (11): append-only trigger and CHECKs; unknown, deprecated and future-dated retirements not blocking publish; a retired model refused with the replacement named and restored by a withdrawal; an already-published Assistant refused at admission; a retired Squad member refused, naming the member; a CLI record then show round trip | executed-pass |
+| Mutation H1: publish gate removed | executed-fail as intended (1 test: the retired model published with 200) |
+| Mutation H2: lone-target admission gate removed | executed-fail as intended (1 test: the Call was admitted with 201) |
+| Mutation H3: Squad member gate removed | executed-fail as intended (1 test: the Squad Call was admitted with 201) |
+| Mutation H4: append-only trigger dropped from the migration | executed-fail as intended (1 test: the UPDATE succeeded) |

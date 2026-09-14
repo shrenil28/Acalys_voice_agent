@@ -54,6 +54,7 @@ const PREFIX = {
   structuredOutputRevision: "sorev",
   structuredOutputRun: "sorun",
   structuredOutputRunAttempt: "soatt",
+  modelLifecycleRecord: "mlr",
 } as const;
 
 export type IdKind = keyof typeof PREFIX;

@@ -61,6 +61,7 @@ import {
 } from "../model-catalog/catalogue-conformance.js";
 import { assertProviderCompliance, providerComplianceIssues } from "../model-catalog/provider-compliance.js";
 import { readComplianceModeTx } from "../structured-outputs/compliance-policy.service.js";
+import { assertModelsNotRetiredTx } from "../model-catalog/model-lifecycle.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import type { AssistantScopedEventType } from "../../common/events/event-catalog.js";
 
@@ -683,6 +684,8 @@ export class AssistantVersionService {
       assertModelParametersPublishable(snapshot);
       assertTranscriberPublishable(snapshot);
       assertVoicePublishable(snapshot);
+      // A known-retired model cannot be minted into a new version (authoritative registry only).
+      await assertModelsNotRetiredTx(tx, [{ snapshot }]);
       const publishMode = await readComplianceModeTx(tx, orgId);
       assertProviderCompliance(publishMode, providerComplianceIssues(publishMode, snapshot));
 
@@ -892,6 +895,7 @@ export class AssistantVersionService {
         assertModelParametersPublishable(selectedSnapshot);
         assertTranscriberPublishable(selectedSnapshot);
         assertVoicePublishable(selectedSnapshot);
+        await assertModelsNotRetiredTx(tx, [{ snapshot: selectedSnapshot }]);
         const firstPublishMode = await readComplianceModeTx(tx, orgId);
         assertProviderCompliance(firstPublishMode, providerComplianceIssues(firstPublishMode, selectedSnapshot));
         await tx.update(assistantVersions).set({
@@ -1076,6 +1080,7 @@ export class AssistantVersionService {
       assertModelParametersPublishable(restoredSnapshot);
       assertTranscriberPublishable(restoredSnapshot);
       assertVoicePublishable(restoredSnapshot);
+      await assertModelsNotRetiredTx(tx, [{ snapshot: restoredSnapshot }]);
       const restoreMode = await readComplianceModeTx(tx, orgId);
       assertProviderCompliance(restoreMode, providerComplianceIssues(restoreMode, restoredSnapshot));
       const [counter] = await tx.select({ maxVersion: sql<number>`coalesce(max(${assistantVersions.versionNumber}), 0)::int` })

@@ -16,6 +16,7 @@ import {
 import { readComplianceModeTx } from "../structured-outputs/compliance-policy.service.js";
 import { assertMemberConfigurationPublishable } from "../model-catalog/catalogue-conformance.js";
 import { assertExecutableMembers } from "../runtime/runtime-pipeline-support.js";
+import { assertModelsNotRetiredTx } from "../model-catalog/model-lifecycle.js";
 import { AssistantVersionSnapshotSchema as MemberSnapshotSchema } from "../assistants/assistant-version.schemas.js";
 
 /**
@@ -266,6 +267,7 @@ export class CallSquadUniverseService {
             return [{ memberName: member.memberName, snapshot: parsed.data }];
           });
         assertExecutableMembers(judged);
+        await assertModelsNotRetiredTx(tx, judged);
         normalized.set(digest, graph);
         // Nested inline definitions are discovered from the NORMALIZED members, so a transient
         // member's own destinations expand the universe exactly as a saved member's do.
