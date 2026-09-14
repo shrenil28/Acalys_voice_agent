@@ -937,5 +937,117 @@ Before M3B, `respond()` committed an assistant message only after the whole utte
 | Item | Where |
 | --- | --- |
 | The session speaking from `StreamingModelAdapter.stream()` as text arrives (time to first audio), feeding the segmenter with deltas | M3B, next slice |
-| A tool-call turn's pre-tool assistant message still carries the generated text; confining it to heard text needs the streamed turn | M3B, next slice |
+| A tool-call turn's pre-tool assistant message still carries the generated text | M3B slice 2: fixed, see below |
 | Sentence rules replaced by the chunk/format plan (`punctuationBoundaries`, `minCharacters`, formatters) | M3C |
+
+### M3B slice 2: a tool turn's spoken words join history only once heard
+
+Branch `phase/model-layer-m3b2-speak-from-stream`, stacked on the first slice.
+
+**The gap.** The first slice made `respond()` commit only played segments, but a tool-call turn bypassed it:
+- `runTurn` committed `{ role: "assistant", content: text, toolCalls }` before the tools ran, carrying the words the model said beside the calls.
+- It spoke those words (a holding line before a lookup, or a farewell before `endCall`) only after the tools finished, with `record: false`.
+
+So a holding line the caller interrupted stayed in history, and so did the words of a turn that never reached speech: the voicemail branch returns first, and a barge-in during the tools aborts first. The next model turn could then refer to something the caller never heard.
+
+This predates M3B and was listed as deferred in the first slice. No existing test asserted what history held for those words; all 77 session, voicemail and handoff tests passed with or without the fix.
+
+**The fix.**
+- The tool-call message is committed with `content: ""`. The calls stay durable before the tools run, so a failure part-way still leaves the model able to see what it asked for.
+- The words are spoken with `record: true`, so only their played segments commit, as their own assistant message after the tool results. That is when the caller actually heard them.
+- A turn that never reaches speech leaves no words behind.
+
+**Evidence**
+
+| Check | Result |
+| --- | --- |
+| New: a played holding line is recorded after the tool result, and the follow-up model request sees it | executed-pass |
+| New: a holding line cleared by a barge-in never reaches history, and the withdrawn answer is never generated | executed-pass |
+| `runtime-session.spec.ts` (36), `runtime-voicemail-tool.spec.ts`, `runtime-session-handoff.spec.ts` (79 in total), typecheck and lint | executed-pass |
+| Mutation: put the generated text back on the tool-call message | executed-fail as intended (2 tests) |
+| Mutation: speak the words with `record: false` again | executed-fail as intended (1 test) |
+| Full backend unit suite, `squad-execution-spine.e2e.spec.ts`, and every `ci.yml` job on the exact head | pending |
+
+### Decision (owner, 14 September 2026): the realtime tool/speech invariant
+
+> Stream assistant speech as early as safely possible. Tool availability alone must not disable streaming. Each executable Tool declares a speech policy. Speech-safe preambles may play immediately; result-dependent claims may play only after the relevant Tool result; speech-exclusive tools such as voicemail must hold all model-generated audio until the turn resolves. If an exclusive Tool is selected, discard speculative model audio and play only the Tool-authorized audio.
+
+**How it is applied.**
+- Model generation and speech synthesis always run as early as possible. A policy only decides when synthesized audio may be *played*, or whether it is discarded.
+- Policies are declared where each Tool is built (`RuntimeToolSet.speechPolicy(name)`). They are never inferred from what the model said.
+
+### Speech policies declared (this slice)
+
+| Tool kind | Policy | Why |
+| --- | --- | --- |
+| Inline `endCall` | `safe-preamble` | A farewell before hanging up asserts nothing a result could contradict. |
+| Reusable HTTP Tool | `after-result` | Its output is external data, and the words beside it may claim what that data decides. |
+| Voicemail Tool | `exclusive` | Model words must never reach a mailbox. Only the configured message is Tool-authorized. |
+| Squad handoff Tool | `after-result` | A handoff can be refused or aborted, and "I'll transfer you now" would then be false. **This is an interpretation, flagged to the owner.** |
+
+- `INLINE_TOOL_SPEECH_POLICIES` holds the inline types. A sync test fails if any entry of `EXECUTABLE_TOOL_TYPES` lacks a declared policy.
+- A name that was never advertised has no policy, because calling it is a model error that is reported back.
+
+| Check | Result |
+| --- | --- |
+| `runtime-tool-speech-policy.spec.ts` (6): each declared policy; nothing declared for an unadvertised name; every advertised Tool and every executable inline type has a policy | executed-pass |
+| `runtime-session-handoff.spec.ts`: the handoff is after-result, and inline Tools keep their declared policy through `effectiveTurnTools()` (26 in the file) | executed-pass |
+| Tool-set specs (`runtime-http-tools`, `runtime-voicemail-tool`, `runtime-tool-prototype-safety`, `runtime-session`, `runtime-session-handoff`, the new policy spec; 117 in total), typecheck and lint | executed-pass |
+| Mutation A: voicemail declared `after-result` | executed-fail as intended (1 test) |
+| Mutation B: HTTP Tools declared `safe-preamble` | executed-fail as intended (1 test) |
+| Mutation C: `endCall` policy removed | executed-fail as intended (3 tests, including both sync tests) |
+| Mutation D: handoff declared `safe-preamble` | executed-fail as intended (1 test) |
+
+### Speaking from the model stream (this slice)
+
+- **When a turn streams.**
+  - `runTurn` streams only when the model adapter can (`"stream" in adapter`) and the turn's playback gate is `open`.
+  - The gate is `open` only when every advertised Tool's declared policy is `safe-preamble`. A Tool with no declared policy holds the turn.
+  - Otherwise the turn keeps the non-streaming path. Nothing plays until the model finishes, after-result words play after the tools, and an exclusive voicemail call discards the model's words. That already satisfies the held gates.
+- **`respond()`** accepts a whole text or a live segment source, and iterates it with `for await`. The per-segment speak / confirm-playout / commit-once logic is unchanged.
+- **The streamed source** feeds text deltas through `SpeechSegmenter` and collects tool calls.
+  - Heard words commit as they are confirmed, ahead of the tool-call message, because they were spoken before the tools ran.
+  - They are never spoken again after the tools.
+  - `MAX_MODEL_RESPONSE_CHARACTERS` is enforced over the stream.
+  - A model failure mid-stream is logged as `model.request.failed`, not mistaken for a voice failure.
+  - `voice.synthesis.completed` is logged only when a segment was spoken.
+
+| Check | Result |
+| --- | --- |
+| New: the first sentence's audio is published before the model stream finishes | executed-pass |
+| New: a barge-in mid-stream commits only the played sentences, and `generate` is never called | executed-pass |
+| New: a farewell beside `endCall` streams before the tool runs and is recorded ahead of the calls | executed-pass |
+| New: a turn advertising voicemail never streams, and only the configured message is spoken | executed-pass |
+| `runtime-session.spec.ts` + `runtime-voicemail-tool.spec.ts` (58), plus handoff and speech-policy specs (90 in total), typecheck and lint | executed-pass |
+| Mutation M1: gate always open | executed-fail as intended (the voicemail hold test fails, by timeout, because the turn streams) |
+| Mutation M2: speak streamed words again after the tools | executed-fail as intended (1 test) |
+| Mutation M3: never stream | executed-fail as intended (3 tests) |
+
+### Words beside a handoff call are discarded (this slice)
+
+- **The defect, found by the local CI run.** `call-artifact-context-history.e2e.spec.ts` failed: the model's words beside a handoff call were recorded under the arriving member, generation 1.
+  - Cause: once the tool-turn fix spoke those words after the tools, they played after `applyTransfer` had moved ownership, so they were in the destination's voice and turn.
+  - The playout itself predates M3B; the recording under the destination is new in this slice.
+- **The fix follows the owner's handoff decision.** No source audio begins after ownership commits, and success language comes only from the handoff's lifecycle messages.
+  - When a turn selects a handoff call, `runTurn` never speaks or records the words beside it, whether the handoff succeeds or fails.
+  - On failure the source talks around the tool error on its next model turn, so the caller is not left in silence.
+- **Test change.** The integration test now finds the outgoing member's tool-call message by its tool calls (greeter, generation 0, empty content), and asserts the discarded words were never spoken or recorded.
+
+| Check | Result |
+| --- | --- |
+| New: words beside a successful handoff are never synthesized or recorded; the destination speaks | executed-pass |
+| New: words beside a failed handoff are discarded; the source's next turn speaks | executed-pass |
+| `call-artifact-context-history.e2e.spec.ts` (65) | executed-pass |
+| Runtime session, handoff, voicemail and speech-policy specs (92), typecheck and lint | executed-pass |
+| Mutation H1: speak words beside a handoff after the tools | executed-fail as intended (2 tests) |
+
+**Not yet in this slice:**
+- For held gates, synthesizing speculative audio ahead of the model finishing (a latency optimization within the same safety).
+- Playing held `safe-preamble` words before the tools when an `after-result` Tool is advertised but not selected.
+
+**Still in this slice's scope:**
+- **Speak from the stream.** Done for `open` turns (above).
+- **Gate playback by policy.** A playback gate is computed from the policies of the Tools advertised this turn:
+  - `open`: segments play as they are synthesized.
+  - `hold-until-selection`: segments are synthesized and held until the stream shows whether an after-result Tool was selected.
+  - `hold-until-resolved`: when an exclusive Tool is selected, the held model audio is discarded and only the Tool-authorized audio plays.

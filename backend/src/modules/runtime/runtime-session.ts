@@ -8,9 +8,16 @@ import {
 import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import type {
   ModelAdapter, RealtimeAdapter, RealtimeSession, RuntimeContextMessage, RuntimeConversationMessage,
-  RuntimeModelResponse, RuntimeToolDefinition, RuntimeTranscript, TranscriberAdapter, TranscriberSession,
-  VoiceAdapter,
+  RuntimeModelResponse, RuntimeToolDefinition, RuntimeTranscript, StreamingModelAdapter, TranscriberAdapter,
+  TranscriberSession, VoiceAdapter,
 } from "./runtime-adapters.js";
+
+/** A reply spoken while the model is still producing it: segments arrive as the text does. */
+type StreamedReply = {
+  readonly segments: AsyncIterable<string>;
+  /** Characters of reply text seen so far; for logs, which record length and never content. */
+  characterCount(): number;
+};
 import { buildRuntimeToolSet, MAX_EFFECTIVE_RUNTIME_TOOLS, type RuntimeToolSet } from "./runtime-tools.js";
 import { applyVariableAliases, planHandoff, resolveContextPlan, type HandoffState } from "./runtime-handoff.js";
 import type { ResolvedHandoffTarget, SquadRuntimeDirectory } from "./runtime-squad-directory.js";
@@ -805,19 +812,18 @@ export class RuntimeSession {
           toolCount: effective.tools.definitions.length,
         },
       });
-      try {
-        response = await this.adapters.model.generate({
-          // Rendered per turn against what the call currently holds, so a value extracted
-          // during the handoff is already in front of the member on its very first turn.
-          // The frozen snapshot is never written to: this produces an execution view of it.
-          systemPrompt: renderTemplate(model.systemPrompt, this.variableBag.snapshot()),
-          messages: this.history(),
-          model: model.model,
-          temperature: model.temperature,
-          ...(model.maxTokens === undefined ? {} : { maxTokens: model.maxTokens }),
-          ...(effective.tools.definitions.length ? { tools: effective.tools.definitions } : {}),
-        }, controller.signal);
-      } catch (error) {
+      const request = {
+        // Rendered per turn against what the call currently holds, so a value extracted
+        // during the handoff is already in front of the member on its very first turn.
+        // The frozen snapshot is never written to: this produces an execution view of it.
+        systemPrompt: renderTemplate(model.systemPrompt, this.variableBag.snapshot()),
+        messages: this.history(),
+        model: model.model,
+        temperature: model.temperature,
+        ...(model.maxTokens === undefined ? {} : { maxTokens: model.maxTokens }),
+        ...(effective.tools.definitions.length ? { tools: effective.tools.definitions } : {}),
+      };
+      const logModelFailure = async () => {
         await this.logEvent("model.request.failed", `${requestKey}:failed`, {
           outcome: controller.signal.aborted ? "aborted" : "failed",
           // A normalized code, never the provider's own text: that can carry a request body,
@@ -826,8 +832,62 @@ export class RuntimeSession {
           durationMs: Date.now() - requestStartedAt,
           payload: { turn: this.turnOrdinal, iteration, model: model.model, provider: model.provider },
         });
-        if (controller.signal.aborted) return;
-        throw error;
+      };
+      /**
+       * The realtime tool/speech invariant: speak while the model is still producing the reply, but
+       * only when every Tool this turn advertises is a speech-safe preamble. Any after-result or
+       * exclusive Tool keeps the reply held until the model has finished, so words cannot play
+       * before a result they may depend on, or onto a mailbox.
+       */
+      const streaming = "stream" in this.adapters.model && this.speechGateFor(effective.tools) === "open";
+      if (streaming) {
+        const events = (this.adapters.model as StreamingModelAdapter).stream(request, controller.signal);
+        const toolCalls: RuntimeModelResponse["toolCalls"][number][] = [];
+        let streamedText = "";
+        let modelFailed = false;
+        const segmenter = new SpeechSegmenter();
+        const segments = (async function* () {
+          try {
+            for await (const event of events) {
+              if (event.type === "text") {
+                streamedText += event.text;
+                if (streamedText.length > MAX_MODEL_RESPONSE_CHARACTERS) {
+                  throw new Error("Model response exceeds the runtime safety limit.");
+                }
+                yield* segmenter.push(event.text);
+              } else if (event.type === "tool_call") {
+                toolCalls.push(event.call);
+              }
+            }
+            yield* segmenter.flush();
+          } catch (error) {
+            modelFailed = true;
+            throw error;
+          }
+        })();
+        try {
+          // Spoken and committed as it plays: only confirmed segments reach history.
+          await this.respond({ segments, characterCount: () => streamedText.trim().length }, true, controller);
+        } catch (error) {
+          if (modelFailed) await logModelFailure();
+          if (controller.signal.aborted) return;
+          throw error;
+        }
+        if (modelFailed) {
+          // respond() treats an abort as the end of the reply; a model that failed under an abort
+          // is recorded as aborted, and the turn ends like any interrupted one.
+          await logModelFailure();
+          return;
+        }
+        response = { text: streamedText, toolCalls };
+      } else {
+        try {
+          response = await this.adapters.model.generate(request, controller.signal);
+        } catch (error) {
+          await logModelFailure();
+          if (controller.signal.aborted) return;
+          throw error;
+        }
       }
       await this.logEvent("model.request.completed", `${requestKey}:completed`, {
         outcome: "success",
@@ -851,13 +911,17 @@ export class RuntimeSession {
 
       if (response.toolCalls.length === 0) {
         if (!text) throw new Error("Model returned an empty response for an executable turn.");
-        await this.respond(text, true, controller);
+        // A streamed reply was already spoken, and its heard segments committed, as it arrived.
+        if (!streaming) await this.respond(text, true, controller);
         return;
       }
 
       // Recorded before the tools run, so a failure part-way through still leaves the model
-      // able to see what it had asked for.
-      await this.commitMessage({ role: "assistant", content: text, toolCalls: response.toolCalls });
+      // able to see what it had asked for. The calls are recorded WITHOUT the text beside them:
+      // nobody has heard that text yet, and under the barge-in truth invariant history holds only
+      // what the caller heard. Tool effects are durable on their own; the words join history
+      // below, and only the segments that actually played.
+      await this.commitMessage({ role: "assistant", content: "", toolCalls: response.toolCalls });
 
       let endsCall = false;
       /** The first voicemail outcome this turn. A mailbox gets one message, however many calls. */
@@ -938,9 +1002,21 @@ export class RuntimeSession {
       }
 
       // Whatever the model said alongside the calls is spoken now -- a farewell before an
-      // endCall, or a holding line before a lookup. `record` is false because the assistant
-      // turn is already in history above, carrying its tool calls with it.
-      if (text) await this.respond(text, false, controller);
+      // endCall, or a holding line before a lookup. It is recorded like any other reply: only the
+      // segments that played, as its own assistant message after the tool results, which is when
+      // the caller actually heard it. A turn that never gets here (voicemail, a barge-in during
+      // the tools) leaves no unheard words behind.
+      // A streamed turn spoke its words before the tools ran (every advertised Tool was a
+      // speech-safe preamble), and they are already in history ahead of the calls.
+      //
+      // Words beside a HANDOFF are never spoken here. A successful handoff has already moved
+      // ownership, so speaking them now would put the source's words in the destination's voice
+      // and turn -- and "I'm transferring you now" after the fact. A refused or failed one
+      // leaves them discarded too: the source continues naturally from the tool result on its
+      // next model turn. What the caller hears around a handoff comes from its configured
+      // lifecycle messages, not from free model text.
+      const handoffSelected = response.toolCalls.some((call) => effective.handoffs.has(call.name));
+      if (text && !streaming && !handoffSelected) await this.respond(text, true, controller);
       if (controller.signal.aborted || this.state !== "running") return;
       if (endsCall) {
         await this.finish("assistant_ended");
@@ -949,6 +1025,18 @@ export class RuntimeSession {
     }
 
     throw new Error("Model exceeded the runtime tool-call limit for a single turn.");
+  }
+
+  /**
+   * The playback gate for one turn, from the speech policies of the Tools it advertises.
+   *
+   * `open` only when every advertised Tool is a speech-safe preamble (or none is advertised). A
+   * Tool with no declared policy holds, rather than being guessed about.
+   */
+  private speechGateFor(tools: RuntimeToolSet): "open" | "hold" {
+    return tools.definitions.every((definition) => tools.speechPolicy(definition.name) === "safe-preamble")
+      ? "open"
+      : "hold";
   }
 
   /** One source for everything this turn may execute and therefore everything it advertises. */
@@ -983,6 +1071,13 @@ export class RuntimeSession {
       tools: {
         definitions,
         variableBag: this.variableBag,
+        // A handoff can be refused or aborted, so "I'll transfer you now" is a claim its result
+        // decides. Everything else keeps the policy declared where it was built.
+        speechPolicy: (name) => handoffs.has(name)
+          ? "after-result"
+          : appendedSet?.definitions.some((definition) => definition.name === name)
+            ? appendedSet.speechPolicy(name)
+            : this.tools.speechPolicy(name),
         execute: (call) => appendedSet?.definitions.some((definition) => definition.name === call.name)
           ? appendedSet.execute(call)
           : this.tools.execute(call),
@@ -1620,9 +1715,11 @@ export class RuntimeSession {
     await retired.close().catch(() => undefined);
   }
 
-  private async respond(text: string, record: boolean, existing?: AbortController): Promise<void> {
-    const normalized = text.trim();
-    if (!normalized || this.state !== "running") return;
+  private async respond(source: string | StreamedReply, record: boolean, existing?: AbortController): Promise<void> {
+    const streamed = typeof source === "string" ? null : source;
+    const normalized = typeof source === "string" ? source.trim() : "";
+    if ((!streamed && !normalized) || this.state !== "running") return;
+    const characterCount = () => (streamed ? streamed.characterCount() : normalized.length);
     // A caller-supplied controller belongs to a turn that is still in progress. Clearing it
     // here would leave `this.response` empty while the turn continues, and barge-in reads
     // exactly that field -- so an interrupted caller would be talked over by the rest of the
@@ -1656,13 +1753,19 @@ export class RuntimeSession {
      * before this method returns. A caller's next turn waits on this turn through `inputTail`, so it
      * always reads history with the heard text already in it, never generated-but-unheard text.
      */
-    const segmenter = new SpeechSegmenter();
-    const segments = [...segmenter.push(normalized), ...segmenter.flush()];
+    const segments: AsyncIterable<string> = streamed
+      ? streamed.segments
+      : (async function* () {
+        const segmenter = new SpeechSegmenter();
+        yield* [...segmenter.push(normalized), ...segmenter.flush()];
+      })();
     const heard: string[] = [];
+    let segmentCount = 0;
     let chosenProvider = plan[0]!.provider;
 
     try {
-      for (const segment of segments) {
+      for await (const segment of segments) {
+      segmentCount += 1;
       let segmentFrames = 0;
       while (true) {
       const chosen = plan[planIndex]!;
@@ -1726,7 +1829,7 @@ export class RuntimeSession {
           errorCode: failure.code,
           durationMs: Date.now() - voiceStartedAt,
           payload: {
-            characterCount: normalized.length,
+            characterCount: characterCount(),
             voiceProvider: chosen.provider,
             owner: failure.owner,
             recovery: recovery.action,
@@ -1750,20 +1853,23 @@ export class RuntimeSession {
       if (playout !== "played" || controller.signal.aborted || this.state !== "running") return;
       heard.push(segment);
       }
-      await this.logEvent("voice.synthesis.completed", `${voiceKey}:completed`, {
-        outcome: "success",
-        durationMs: Date.now() - voiceStartedAt,
-        // Frame count and text LENGTH. What was spoken belongs to the transcript, under the
-        // transcript's own policy. `voiceProvider` is recorded because after a fallback it is
-        // no longer the one the Assistant is configured with.
-        payload: {
-          frameCount: audioFrames,
-          characterCount: normalized.length,
-          segmentCount: segments.length,
-          voiceProvider: chosenProvider,
-          ...(planIndex > 0 ? { fallbackDepth: planIndex } : {}),
-        },
-      });
+      // A streamed turn that produced only tool calls spoke nothing, and is not a synthesis.
+      if (segmentCount > 0) {
+        await this.logEvent("voice.synthesis.completed", `${voiceKey}:completed`, {
+          outcome: "success",
+          durationMs: Date.now() - voiceStartedAt,
+          // Frame count and text LENGTH. What was spoken belongs to the transcript, under the
+          // transcript's own policy. `voiceProvider` is recorded because after a fallback it is
+          // no longer the one the Assistant is configured with.
+          payload: {
+            frameCount: audioFrames,
+            characterCount: characterCount(),
+            segmentCount,
+            voiceProvider: chosenProvider,
+            ...(planIndex > 0 ? { fallbackDepth: planIndex } : {}),
+          },
+        });
+      }
     } catch (error) {
       // Reached only for an abort, or once recovery has refused. The per-attempt log above
       // already recorded the provider-shaped detail.
@@ -1772,7 +1878,7 @@ export class RuntimeSession {
           outcome: "aborted",
           errorCode: "aborted",
           durationMs: Date.now() - voiceStartedAt,
-          payload: { characterCount: normalized.length },
+          payload: { characterCount: characterCount() },
         });
         return;
       }

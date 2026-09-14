@@ -36,11 +36,31 @@ export type RuntimeToolOutcome = {
   voicemail?: { message: string | null };
 };
 
+/**
+ * When words the model speaks beside a Tool call may be played -- the realtime tool/speech invariant.
+ *
+ * - `safe-preamble`: nothing the words say depends on the Tool's result; they may play at once.
+ * - `after-result`: the words may claim something the result decides; they play only after it.
+ * - `exclusive`: the Tool owns the call's audio (a mailbox); model words never play, and only the
+ *   Tool-authorized audio does.
+ *
+ * Declared per Tool where the Tool is built, never inferred from what the model said.
+ */
+export type SpeechPolicy = "safe-preamble" | "after-result" | "exclusive";
+
+/** Declared policies for inline snapshot Tool types. Every executable type must appear here. */
+export const INLINE_TOOL_SPEECH_POLICIES: Readonly<Record<string, SpeechPolicy>> = {
+  // A farewell before hanging up asserts nothing a result could contradict.
+  endCall: "safe-preamble",
+};
+
 export type RuntimeToolSet = {
   definitions: readonly RuntimeToolDefinition[];
   /** The same call-scoped bag used by prompts and handoffs. */
   variableBag?: RuntimeVariableBag;
   execute(call: RuntimeToolCall): Promise<RuntimeToolOutcome>;
+  /** The declared speech policy of an advertised Tool; `undefined` for a name never advertised. */
+  speechPolicy(name: string): SpeechPolicy | undefined;
 };
 
 /** Methods that carry the model's arguments as a JSON body rather than as query parameters. */
@@ -210,6 +230,15 @@ export function buildRuntimeToolSet(
   return {
     definitions,
     variableBag,
+    speechPolicy(name: string): SpeechPolicy | undefined {
+      // A reusable HTTP Tool returns external data, and the words beside it may claim what that
+      // data decides.
+      if (httpByName.has(name)) return "after-result";
+      // A mailbox is recording: only the configured message may reach it.
+      if (voicemailByName.has(name)) return "exclusive";
+      const tool = byName.get(name);
+      return tool ? INLINE_TOOL_SPEECH_POLICIES[tool.type] : undefined;
+    },
     async execute(call: RuntimeToolCall): Promise<RuntimeToolOutcome> {
       const remote = httpByName.get(call.name);
       if (remote && http) {

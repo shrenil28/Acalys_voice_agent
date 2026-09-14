@@ -154,6 +154,22 @@ describe("a handoff on a live session", () => {
     expect(effective.tools.definitions).toHaveLength(effectiveCount);
   });
 
+  it("declares a handoff after-result, since it can be refused, and keeps other Tools' declared policies", () => {
+    // The realtime tool/speech invariant: "I'll transfer you now" is a claim the handoff's result
+    // decides, so words beside it may play only after that result.
+    const h = harness({
+      entrySnapshot: snapshot("greeter", {
+        tools: [{ type: "endCall" as const, name: "End Call", description: "", enabled: true, functionName: "hang_up" }],
+      }),
+    });
+    const effective = (h.session as unknown as {
+      effectiveTurnTools(): { tools: { speechPolicy(name: string): string | undefined } };
+    }).effectiveTurnTools();
+    expect(effective.tools.speechPolicy("handoff_to_specialist")).toBe("after-result");
+    expect(effective.tools.speechPolicy("hang_up")).toBe("safe-preamble");
+    expect(effective.tools.speechPolicy("never_advertised")).toBeUndefined();
+  });
+
   it("rejects an effective set one tool beyond the limit", () => {
     const tools = Array.from({ length: 100 }, (_, index) => ({
       type: "endCall" as const,
@@ -274,6 +290,36 @@ describe("a handoff on a live session", () => {
 
     const spoken = h.voice.synthesize.mock.calls.map((call) => (call[0] as RuntimeVoiceRequest).text);
     expect(spoken.slice(0, 2)).toEqual(["Putting you through.", "Hello, billing here."]);
+  });
+
+  it("never speaks or records the words beside a handoff call that succeeded", async () => {
+    // Ownership has moved by the time the tool loop returns: speaking them now would be the source's
+    // commitment in the destination's voice and turn.
+    const h = harness({});
+    h.model.generate
+      .mockResolvedValueOnce({ text: "I'm transferring you now.", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "specialist here", toolCalls: [] });
+    await h.session.start();
+    await h.transcript({ text: "billing please", isFinal: true });
+
+    const spoken = h.voice.synthesize.mock.calls.map((call) => (call[0] as RuntimeVoiceRequest).text);
+    expect(spoken).not.toContain("I'm transferring you now.");
+    expect(spoken).toContain("specialist here");
+    expect(h.session.history().some((message) => message.content === "I'm transferring you now.")).toBe(false);
+  });
+
+  it("discards the words beside a handoff call that failed, and the source talks around the error", async () => {
+    const h = harness({ target: null });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "I'm transferring you now.", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "I can still help you here.", toolCalls: [] });
+    await h.session.start();
+    await h.transcript({ text: "billing please", isFinal: true });
+
+    const spoken = h.voice.synthesize.mock.calls.map((call) => (call[0] as RuntimeVoiceRequest).text);
+    expect(spoken).not.toContain("I'm transferring you now.");
+    expect(spoken).toContain("I can still help you here.");
+    expect(h.session.history().some((message) => message.content === "I'm transferring you now.")).toBe(false);
   });
 
   it("does not drop the call when the target is gone", async () => {
