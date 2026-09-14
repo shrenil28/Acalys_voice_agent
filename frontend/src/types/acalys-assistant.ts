@@ -22,6 +22,22 @@ export type ModelConfig = {
 
 export type VoiceProvider = "acalys" | "vapi" | "elevenlabs" | "playht" | "azure" | "cartesia" | "deepgram" | "openai" | "rime" | "lmnt";
 
+export type VoiceReplacement =
+  | { type: "exact"; key: string; value: string; replaceAllEnabled?: boolean }
+  | { type: "regex"; regex: string; value: string; options?: { type: "ignore-case" | "whole-word" | "multi-line"; enabled: boolean }[] };
+
+export type VoiceChunkPlan = {
+  enabled?: boolean;
+  minCharacters?: number;
+  punctuationBoundaries?: string[];
+  formatPlan?: {
+    enabled?: boolean;
+    numberToDigitsCutoff?: number;
+    replacements?: VoiceReplacement[];
+    formattersEnabled?: string[];
+  };
+};
+
 export type VoiceConfig = {
   provider: VoiceProvider;
   voiceId: string;
@@ -30,13 +46,20 @@ export type VoiceConfig = {
   speed?: number;
   stability?: number;
   similarityBoost?: number;
+  /** Whether synthesized audio may be served from the TTS cache (server default: true). */
+  cachingEnabled?: boolean;
+  /**
+   * How model output is chunked and formatted before this voice speaks it (server-owned, optional).
+   * Typed so the fail-closed persistence allowlist keeps a configured plan rather than dropping it.
+   */
+  chunkPlan?: VoiceChunkPlan;
   /**
    * Voices to try, in order, when the primary one fails (server-owned, optional, at most four).
    *
    * Absent from this type before, so the fail-closed persistence allowlist dropped a configured
    * plan from the browser cache as an unknown field.
    */
-  fallbackPlan?: { voices: Omit<VoiceConfig, "fallbackPlan">[] };
+  fallbackPlan?: { voices: Omit<VoiceConfig, "fallbackPlan" | "chunkPlan">[] };
 };
 
 export type ToolType = "endCall" | "transferCall" | "dtmf" | "function" | "ghl" | "make";

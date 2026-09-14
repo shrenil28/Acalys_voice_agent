@@ -3,6 +3,10 @@ import { isPublicHttpsUrl } from "../../common/security/outbound-http.js";
 import { RuntimeServerConfigPatchSchema } from "./runtime-server.schemas.js";
 import { patchPartial } from "../../common/validation/zod.js";
 import { ArtifactPlanPatchSchema } from "../structured-outputs/structured-output.schemas.js";
+import { PUNCTUATION_BOUNDARIES } from "../runtime/speech/chunker.js";
+import {
+  FORMATTER_NAMES, MAX_REPLACEMENT_PATTERN_LENGTH, MAX_REPLACEMENTS, REGEX_OPTION_TYPES, replacementRegexIssue,
+} from "../runtime/speech/format-plan.js";
 
 export const TranscriberConfigSchema = z.object({
   provider: z.enum(["deepgram", "assembly-ai", "whisper", "gladia", "speechmatics"]),
@@ -43,9 +47,56 @@ const VoiceChoiceSchema = z.object({
   speed: z.number().finite().min(0.25).max(4).optional(),
   stability: z.number().finite().min(0).max(1).optional(),
   similarityBoost: z.number().finite().min(0).max(1).optional(),
+  /**
+   * Whether synthesized audio for this voice may be served from the TTS cache. Absent means on,
+   * as in Vapi. The runtime also never caches under HIPAA compliance or a privacy-mode member,
+   * whatever this says.
+   */
+  cachingEnabled: z.boolean().optional(),
+}).strict();
+
+const ReplacementSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("exact"),
+    key: z.string().min(1).max(1_000),
+    value: z.string().max(1_000),
+    /** Vapi's default: only the first occurrence is replaced. */
+    replaceAllEnabled: z.boolean().optional(),
+  }).strict(),
+  z.object({
+    type: z.literal("regex"),
+    regex: z.string().min(1).max(MAX_REPLACEMENT_PATTERN_LENGTH),
+    value: z.string().max(1_000),
+    options: z.array(z.object({ type: z.enum(REGEX_OPTION_TYPES), enabled: z.boolean() }).strict()).max(3).optional(),
+  }).strict().superRefine((value, ctx) => {
+    // Customer patterns run on a live call, so an unsafe one is never stored at all.
+    const issue = replacementRegexIssue(value.regex);
+    if (issue) ctx.addIssue({ code: z.ZodIssueCode.custom, message: issue, path: ["regex"] });
+  }),
+]);
+
+/** How each chunk is rendered for the voice: Vapi's `FormatPlan`. Absent fields take Vapi's defaults. */
+export const FormatPlanSchema = z.object({
+  enabled: z.boolean().optional(),
+  numberToDigitsCutoff: z.number().finite().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  replacements: z.array(ReplacementSchema).max(MAX_REPLACEMENTS).optional(),
+  formattersEnabled: z.array(z.enum(FORMATTER_NAMES)).max(FORMATTER_NAMES.length).optional(),
+}).strict();
+
+/** Where model output is cut into speakable chunks: Vapi's `ChunkPlan`. Absent fields take Vapi's defaults. */
+export const ChunkPlanSchema = z.object({
+  enabled: z.boolean().optional(),
+  minCharacters: z.number().int().min(1).max(80).optional(),
+  punctuationBoundaries: z.array(z.enum(PUNCTUATION_BOUNDARIES)).min(1).max(PUNCTUATION_BOUNDARIES.length).optional(),
+  formatPlan: FormatPlanSchema.optional(),
 }).strict();
 
 export const VoiceConfigSchema = VoiceChoiceSchema.extend({
+  /**
+   * How the reply is chunked and formatted before it reaches this voice or any fallback. It belongs
+   * to the voice as a whole: a fallback speaks exactly the chunks the primary would have.
+   */
+  chunkPlan: ChunkPlanSchema.optional(),
   /**
    * Voices to try, in order, when the primary one fails.
    *

@@ -1111,3 +1111,115 @@ This predates M3B and was listed as deferred in the first slice. No existing tes
 | Mutation MB: settle aborts even a line whose playout began | executed-fail as intended (2 tests) |
 | Mutation MC: settle never aborts | executed-fail as intended (2 tests: both suppression tests) |
 | Mutation MD: default back to 2000 ms | executed-fail as intended (1 test) |
+
+## M3C: one pre-speech layer
+
+**Owner direction (14 September 2026):** build text shaping, `chunkPlan`, `formatPlan`, `<flush />` and production TTS caching as one coherent pre-speech layer.
+- M3C establishes the canonical speakable text and the chunk boundaries before any speculative-TTS or other M3B latency work.
+- After M3C comes the remaining M2 admission and schema correctness, then M3B latency.
+
+**Sources checked, not written from memory:**
+- The Vapi OpenAPI `ChunkPlan`, `FormatPlan`, `ExactReplacement`, `RegexReplacement`, `RegexOption` and `cachingEnabled`. The spec states their defaults: chunking on, `minCharacters` 30, formatting on, `numberToDigitsCutoff` 2025, exact replacements first-match only, caching on.
+- Vapi docs `voice-formatting-plan.md` (the ordered pipeline) and `flush-syntax.md` (the tag forms, and that flush requires chunking).
+
+**Slices:**
+- **M3C1**: the speakable-text contract.
+- **M3C2**: the production TTS cache.
+
+### M3C1: the speakable-text contract
+
+**The contract:** model deltas → `Chunker` → chunk `source` → `formatSpeakable(source)` → voice. Only a confirmed-played chunk commits its `source`.
+- **A chunk is the one unit of speech and of truth.** Formatting never splits or merges chunks, so barge-in truth, the TTS cache and later speculative synthesis all use the same boundaries.
+- **History commits the chunk's `source`**, the model's own words with flush tags removed, never the voice rendering.
+  - History is the model's context: "$42.50" is what was said, and "forty two dollars and fifty cents" is how a voice says it.
+  - Committing renderings would also rewrite history whenever a formatter improved.
+
+**`Chunker`** (`speech/chunker.ts`) replaces `SpeechSegmenter`.
+- **Boundaries:** a configured mark followed by whitespace (CJK `。` and `，` need none), or a newline. A boundary closes a chunk only once the chunk reaches `minCharacters`.
+- **Hard cap:** 400 characters, even with chunking off. It bounds voice requests, regex work, and what one playout confirmation vouches for.
+- **`<flush />`**, in every documented form, is a forced boundary that ignores the minimum, and the tag is removed. A tag split across deltas is held until it resolves.
+  - Inner whitespace is bounded at 8 characters so a hold always resolves. Vapi's documented pattern is unbounded.
+- **Determinism:** decided from buffer content alone, and tested across 1-, 2-, 3-, 5-, 7- and 11-character delta splits.
+- **Chunking disabled:** one chunk per reply, cut only by the cap. Flush tags stay text, and formatting is off, both as Vapi documents.
+- **Interpretation, flagged:** the default boundaries are `. ! ? ;` plus the CJK, Arabic and Devanagari sentence marks, for every provider. Vapi says only "balanced per provider". `,` and `:` are excluded, so existing Assistants keep sentence-level prosody.
+
+**`formatSpeakable`** (`speech/format-plan.ts`) follows Vapi's order:
+1. Angle-bracket removal, keeping `<break>`, `<spell>` and `<< >>`.
+2. Markdown.
+3. Asterisk phrases.
+4. Quotes.
+5. Dashes.
+6. Newlines.
+7. Colons (sparing times and URLs).
+8. Acronyms.
+9. Dollar amounts.
+10. Emails.
+11. Dates.
+12. Times.
+13. Distances.
+14. Units.
+15. Percentages.
+16. Phone numbers.
+17. Numbers: words up to the cutoff, digits above it, and paired year style for 1100–9999.
+18. Stray asterisks.
+19. Replacements.
+
+`formattersEnabled` limits which steps run.
+- **Interpretation, flagged:** the word-rendering formatters (steps 8–17) apply only to an English or unset language. Structural steps and replacements apply in every language.
+- **Deliberately stricter than Vapi:** markup is stripped even with formatting disabled, so model-injected SSML never reaches a provider.
+- **Replacements:**
+  - Exact replacements change the first match only, unless `replaceAllEnabled` is set.
+  - Regex replacements honour `ignore-case`, `whole-word` and `multi-line`, and support `$1` groups.
+  - A result longer than twice the input plus 256 characters is dropped.
+
+**Configuration**, landing with its adapter:
+- `VoiceConfigSchema` gains `chunkPlan` (with `formatPlan`). Every voice choice, primary and fallback, gains `cachingEnabled`. The Zod schemas are strict and use Vapi's ranges.
+- **Save-time regex safety.** A pattern must be ≤ 500 characters and compile with `u`. Nested unbounded quantifiers and repeated alternations are refused, so an unsafe pattern is never stored, and the runtime re-checks before running any pattern.
+  - **Flagged:** JavaScript has no regex timeout, so this is a layered heuristic. A guarantee needs RE2, which is a dependency choice for the owner.
+- **OpenAPI:** `VoiceConfig` and `VoiceConfigPatch` gain the new `VoiceChunkPlan` and `VoiceFormatPlan`.
+- **Frontend:** the `VoiceConfig` type gains them too, so the persistence allowlist keeps them.
+- `mergeVoicePatch` keeps them across a provider switch, since they apply to any voice.
+- No dashboard controls yet (no redesign); they land with M12.
+
+**The session** resolves the active voice's plan per use (`resolveSpeechPlan`: Vapi defaults, formatting forced off without chunking), because a Squad handoff changes the active voice.
+- Streamed and whole replies are chunked by that plan.
+- The voice receives `speakable`, and history commits `source`.
+- A chunk that renders to nothing is never spoken, so it is never heard or committed.
+
+**Fixtures:** the default minimum is now Vapi's 30 (it was 20). Two session fixtures used a 29-character first sentence and were lengthened. Their truth assertions are unchanged.
+
+**Two defects found by the mutation run, both fixed in this slice:**
+1. **The chunker was not deterministic around a held `<`.** Mutation C2 (remove the partial-tag hold) failed no test.
+   - Cause: the held region's end was treated as a bound, so a streamed "…that.<" cut at "that.", while the same text delivered whole did not ("." before "<" is not a boundary).
+   - Fix: a region is bounded only by a real tag or the end of the reply.
+   - Two determinism tests now pin it: a mark before a `<` that is not a tag, and a flush tag straddling the hard cap.
+2. **The regex-guard test hung the suite instead of failing.** With the guard removed (F2), it ran `(a+)+$` against 40 `a`s plus `b`, which is catastrophic backtracking that blocks the event loop, exactly as it would on a live call.
+   - Fix: the test uses a refused pattern that matches instantly, so a missing guard fails fast.
+
+**A defect found by the local frontend CI run, also fixed in this slice:**
+3. **The new voice fields were typed but not persisted in the browser.** The first head (`df77759`) failed `persisted-store-coverage.test.mjs`: `PERSISTABLE_ASSISTANTS` did not declare `voice.cachingEnabled`, `voice.chunkPlan` or its nested format and replacement fields, so the fail-closed browser store would have silently dropped a configured plan.
+   - Fix: every field is declared in `use-assistants.ts`.
+   - The same test exposed a type error: fallback voices were typed as able to carry a `chunkPlan`, which the backend schema does not accept (the plan belongs to the voice as a whole). The fallback type is now `Omit<VoiceConfig, "fallbackPlan" | "chunkPlan">`.
+
+| Check | Result |
+| --- | --- |
+| New chunker spec (18): boundaries, minimum, CJK, `\|\|`, newline, cap, delta-split determinism, every flush form, split tag, a `<` that is not a tag, a tag straddling the cap, repeated tags, chunking disabled | executed-pass |
+| New format-plan spec (34): each formatter, pipeline order, cutoff, language gating, disabled formatting, replacement semantics, regex safety, number words | executed-pass |
+| New voice schema spec: Vapi's full shape accepted, 11 refusals, merge keeps the plan, resolver defaults | executed-pass |
+| New session tests (6): voice gets the rendering while history keeps the source; the voice's minimum; flush; markup-only chunk; chunking disabled; formatting disabled | executed-pass |
+| Backend contract (103), backend and frontend typecheck, lint | executed-pass |
+| Frontend structure `persisted-store-coverage` (every new voice field persisted; fallback voices carry no chunk plan) | first head executed-fail (defect 3); after the fix, executed-pass |
+| Frontend behavior (41 files, 459 tests) | executed-pass |
+| Mutation S1: voice gets the raw chunk | executed-fail as intended (2 tests) |
+| Mutation S2: history commits the rendering | executed-fail as intended (1 test) |
+| Mutation S3: voice chunk plan ignored | executed-fail as intended (3 tests) |
+| Mutation S4: an empty rendering is still spoken | executed-fail as intended (1 test) |
+| Mutation C1: flush is not a boundary | executed-fail as intended (4 tests) |
+| Mutation C2: partial tag not held | first run survived (defect 1); after the fix, executed-fail as intended (1 test) |
+| Mutation C3: minimum ignored | executed-fail as intended (1 test) |
+| Mutation C4: held text treated as a bound (defect 1 reintroduced) | executed-fail as intended (1 test) |
+| Mutation F1: replace-all ignored | executed-fail as intended (1 test) |
+| Mutation F2: regex safety off | first run hung (defect 2); after the test fix, executed-fail as intended (at least 6 tests, no hang) |
+| Mutation F3: numbers formatted before currency | executed-fail as intended (2 tests) |
+| Mutation F4: disabled formatting still formats | executed-fail as intended (3 tests) |
+| Mutation P1: formatting survives disabled chunking | executed-fail as intended (2 tests) |

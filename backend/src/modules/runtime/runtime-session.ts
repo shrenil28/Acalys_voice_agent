@@ -46,7 +46,9 @@ import {
   isExecutionOwnershipFailure, type RuntimeContextHistorySink,
 } from "./context-history/runtime-context-history-sink.js";
 import type { RuntimeExecutionAuthority } from "./runtime-execution-fence.js";
-import { SpeechSegmenter } from "./speech-segmenter.js";
+import { Chunker } from "./speech/chunker.js";
+import { formatSpeakable } from "./speech/format-plan.js";
+import { resolveSpeechPlan, type SpeechPlan } from "./speech/speech-plan.js";
 import { soundsLikeTransferCommitment } from "./handoff-speech-guard.js";
 
 export type AdmittedAssistantRuntime = {
@@ -846,7 +848,8 @@ export class RuntimeSession {
         const toolCalls: RuntimeModelResponse["toolCalls"][number][] = [];
         let streamedText = "";
         let modelFailed = false;
-        const segmenter = new SpeechSegmenter();
+        // The active voice's chunk plan decides the boundaries: the one unit of speech and truth.
+        const segmenter = new Chunker(this.speechPlan().chunking);
         const { handoffs } = effective;
         const segments = (async function* () {
           /**
@@ -1446,6 +1449,14 @@ export class RuntimeSession {
     return { output: `Control passed to ${resolved.memberName}.` };
   }
 
+  /**
+   * The active voice's pre-speech plan: where replies are cut into chunks and how each chunk is
+   * rendered for the voice. Read per use, because a Squad handoff changes which voice is active.
+   */
+  private speechPlan(): SpeechPlan {
+    return resolveSpeechPlan(this.active.voice, this.active.transcriber.language);
+  }
+
   /** A configured handoff lifecycle line, spoken by whoever holds the call; nothing for a silent phase. */
   private async speakHandoffLine(line: { text: string } | null, controller: AbortController): Promise<void> {
     if (line && !controller.signal.aborted && this.state === "running") {
@@ -1847,6 +1858,7 @@ export class RuntimeSession {
     const controller = existing ?? await this.beginResponse();
     const owned = existing === undefined;
     const { voice } = this.active;
+    const speech = this.speechPlan();
     this.responseOrdinal += 1;
     const voiceKey = `voice:${this.responseOrdinal}`;
     const voiceStartedAt = Date.now();
@@ -1876,8 +1888,8 @@ export class RuntimeSession {
     const segments: AsyncIterable<string> = streamed
       ? streamed.segments
       : (async function* () {
-        const segmenter = new SpeechSegmenter();
-        yield* [...segmenter.push(normalized), ...segmenter.flush()];
+        const chunker = new Chunker(speech.chunking);
+        yield* [...chunker.push(normalized), ...chunker.flush()];
       })();
     const heard: string[] = [];
     let segmentCount = 0;
@@ -1886,6 +1898,14 @@ export class RuntimeSession {
     try {
       for await (const segment of segments) {
       segmentCount += 1;
+      /**
+       * The canonical pre-speech contract: `segment` is the model's own text for this chunk and is
+       * what history commits once heard; `speakable` is its rendering for the voice under the
+       * frozen format plan. A chunk that renders to nothing (markup only) is never spoken, so it
+       * is never heard and never committed.
+       */
+      const speakable = formatSpeakable(segment, speech.format, { language: speech.language });
+      if (!speakable) continue;
       let segmentFrames = 0;
       while (true) {
       const chosen = plan[planIndex]!;
@@ -1901,7 +1921,7 @@ export class RuntimeSession {
       }
       try {
       for await (const frame of adapter.synthesize({
-        text: segment,
+        text: speakable,
         voiceId: chosen.voiceId,
         ...(chosen.model === undefined ? {} : { model: chosen.model }),
         ...(chosen.speed === undefined ? {} : { speed: chosen.speed }),
