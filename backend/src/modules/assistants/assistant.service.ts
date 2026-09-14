@@ -276,6 +276,12 @@ export class AssistantService {
     context: WriteContext,
     idempotency?: IdempotencyInput,
     reusableTools?: readonly PublicAssistantToolRefInput[],
+    /**
+     * Recorded on the creation's audit row only, in the same transaction -- never on the platform
+     * event, whose payload is a registered, customer-visible shape. An import records its report
+     * here, as paths and counts.
+     */
+    auditMetadata: Record<string, unknown> = {},
   ): Promise<AssistantWithRevision> {
     const idem = idempotency ? this.prepareIdempotency(idempotency) : undefined;
     if (idem) {
@@ -429,7 +435,7 @@ export class AssistantService {
           name,
           folderId: input.folderId ?? null,
           ...(reusableTools !== undefined ? { reusableToolCount: reusableTools.length } : {}),
-        });
+        }, auditMetadata);
       });
     } catch (error) {
       if (error instanceof IdempotencyRaceError && idem) {
@@ -1950,6 +1956,8 @@ export class AssistantService {
     eventType: AssistantScopedEventType,
     assistantId: string,
     metadata: Record<string, unknown>,
+    /** Audit-only detail: kept out of the platform event payload. */
+    auditOnly: Record<string, unknown> = {},
   ) {
     const who = actor(context);
     await tx.insert(auditEvents).values({
@@ -1961,7 +1969,7 @@ export class AssistantService {
       resourceType: "assistant",
       resourceId: assistantId,
       requestId: context.requestId,
-      metadata,
+      metadata: { ...metadata, ...auditOnly },
     });
     await emitPlatformEvent(tx, {
       orgId,

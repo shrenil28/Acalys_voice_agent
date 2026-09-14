@@ -27,6 +27,8 @@ import {
 
 export type ImportDisposition =
   | "converted"
+  /** Nothing in the source: an Acalys value is used instead, and the report says which. */
+  | "defaulted"
   | "omitted"
   | "secret_not_imported"
   | "unresolved_reference"
@@ -496,6 +498,7 @@ export function convertVapiAssistant(source: unknown, context: VapiImportContext
     if (entry) report({ ...entry, blocking: true, reason: "The server authenticated with these headers, which are never imported. Attach an Acalys credential to the Runtime Server instead." });
   }
 
+  applyImportDefaults(source, assistant, report);
   fillRequired(assistant);
 
   // A converted entry the builder did not write is not a conversion.
@@ -535,6 +538,66 @@ function placeMultiPlans(source: Json, assistant: Json, offset: number): void {
   for (const plan of plans) {
     if (!isObject(plan) || typeof plan.key !== "string" || !isObject(plan.plan) || plan.plan.enabled === false) continue;
     outputs.push({ name: plan.key, schema: plan.plan.schema ?? {} });
+  }
+}
+
+/**
+ * What the Acalys create path would otherwise fill in, decided here instead.
+ *
+ * A plain create gives a new Assistant an end-call Tool, a greeting, an Acalys system prompt and a
+ * default model, voice and transcriber. An imported Assistant that never had those must not
+ * silently gain them, so each is either set explicitly to what the source means, or reported: a
+ * substitution that changes what the call does blocks, and one that does not must be
+ * acknowledged. Report paths start with `$defaults.`, because no source field exists.
+ */
+function applyImportDefaults(source: Json, assistant: Json, report: (entry: ImportReportEntry) => void): void {
+  // Tools are converted in their own round; until then an imported Assistant carries none, not the
+  // create path's end-call Tool.
+  assistant.tools = [];
+
+  if (!isObject(source.model)) {
+    report({
+      path: "$defaults.model", schema: null, disposition: "defaulted", blocking: true, home: "model",
+      reason: "The source names no model. Acalys would substitute its own default model and prompt; choose one in the source.",
+    });
+  }
+  if (!isObject(source.voice)) {
+    report({
+      path: "$defaults.voice", schema: null, disposition: "defaulted", blocking: true, home: "voice",
+      reason: "The source names no voice. Acalys would substitute a default voice; choose one in the source.",
+    });
+  }
+  if (!isObject(source.transcriber)) {
+    report({
+      path: "$defaults.transcriber", schema: null, disposition: "defaulted", blocking: false, home: "transcriber",
+      reason: "The source names no transcriber; Acalys uses Deepgram nova-3 (en-US).",
+    });
+  }
+
+  const model = (assistant.model ??= {}) as Json;
+  if (source.firstMessage === undefined) {
+    model.firstMessage = "";
+    if (source.firstMessageMode === undefined) {
+      // With no opening line the reference Assistant waits for the caller and answers with the model.
+      model.firstMessageMode = "user-speaks-first";
+      report({
+        path: "$defaults.model.firstMessageMode", schema: null, disposition: "defaulted", blocking: false, home: "model.firstMessageMode",
+        reason: "The source has no opening line, so the Assistant waits for the caller to speak first, as the reference does.",
+      });
+    }
+  }
+  if (typeof model.systemPrompt !== "string") {
+    model.systemPrompt = "";
+    report({
+      path: "$defaults.model.systemPrompt", schema: null, disposition: "defaulted", blocking: false, home: "model.systemPrompt",
+      reason: "The source has no system prompt; the Assistant is imported with an empty one, not the Acalys default.",
+    });
+  }
+  if (!isObject(source.analysisPlan)) {
+    report({
+      path: "$defaults.analysis", schema: null, disposition: "defaulted", blocking: false, home: "analysis",
+      reason: "The source has no analysis plan; the Acalys post-call summary and success evaluation defaults apply.",
+    });
   }
 }
 
