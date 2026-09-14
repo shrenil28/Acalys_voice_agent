@@ -1223,3 +1223,63 @@ This predates M3B and was listed as deferred in the first slice. No existing tes
 | Mutation F3: numbers formatted before currency | executed-fail as intended (2 tests) |
 | Mutation F4: disabled formatting still formats | executed-fail as intended (3 tests) |
 | Mutation P1: formatting survives disabled chunking | executed-fail as intended (2 tests) |
+
+### M3C2: the production TTS cache
+
+**Scope.** Audio for one speakable chunk (M3C1's `speakable`) is reused across Calls of one organization. It sits in front of every synthesis attempt, fallback voices included. The rule throughout: the cache may only make speech faster. It must never make speech wrong, leak it, or fail it.
+
+**Keys and values** (`speech/tts-cache.ts`):
+- **Key.** An HMAC-SHA256 under a purpose-derived secret: `EncryptionService.deriveKey("tts-cache-key.v1")`, HKDF-SHA256 over the active credential key, never the master key itself.
+  - It covers the format version, organization, provider, the synthesizing **account**, voice id, model, speed, stability, similarity boost, language and the speakable text. These are encoded as a JSON array, so no field can shift into another.
+  - The key version is part of the Redis key (`acalys:tts-cache:v1:k<version>:<hex>`), so a rotation is a clean miss, never a wrong hit.
+  - Nothing readable (text, voice, organization) appears in Redis.
+- **Account.** A frozen organization credential appears as `organization:<credentialId>:<secretVersion>`, the platform as `platform:<account>`. So platform-billed audio never serves a Call on the organization's own key or the reverse, and rotating a credential starts a fresh cache.
+- **Organization.** No audio is shared across organizations, even for identical text; a cross-org hit would reveal what another organization says.
+- **Value.** AES-256-GCM through `EncryptionService.encrypt`, with the cache key as associated data, so an entry cannot be replayed under another key.
+  - Every entry expires (`EX`).
+  - Chunks above the byte cap are never stored.
+
+**Failure policy:**
+- A read that errors, exceeds its budget, fails authentication, names an unknown key version, or yields a malformed entry or invalid frame is a **miss**.
+- A failed write is dropped.
+- Faults are reported operationally (operation and reason only) and never reach the Call.
+
+**When a chunk may use the cache** (decided once per reply in the session, plus the voice's own setting per attempt):
+- A cache is configured, and `TTS_CACHE_ENABLED` is set.
+- The organization's `complianceMode` is exactly `"off"`. HIPAA never uses the cache, and neither does a mode that was not frozen, which is unknown and so treated as not allowed.
+- The active member is not in privacy mode.
+- The reply is not a voicemail message, which is left once on a recording.
+- The chosen voice (primary or fallback) does not set `cachingEnabled: false`.
+
+**Truth.** A hit is published and playout-confirmed exactly like live audio, and history still commits only confirmed chunks. Only a chunk synthesized to completion, unaborted, with every frame valid, is written, and the write is fire-and-forget.
+
+**Compliance freeze.** The execution claim reads the organization's compliance mode inside the claim transaction and freezes it into the admission.
+- The worker never queries it mid-call.
+- A Call keeps the mode it was claimed under.
+- A recovered execution reads the new mode.
+
+**Wiring:**
+- `RuntimeWorkerModule` registers `RedisModule` and `SecurityModule`, following the Structured Output worker's precedent; `DashboardOriginGuard` reads config per request, so it is inert there.
+- The worker builds one `TtsCache` per job when enabled.
+- Env bounds: `TTS_CACHE_ENABLED` (default true), `TTS_CACHE_TTL_SECONDS` (60 s–30 d, default 7 d), `TTS_CACHE_MAX_ENTRY_BYTES` (1 KiB–8 MiB, default 1 MiB), `TTS_CACHE_READ_BUDGET_MS` (5–1000, default 50). These are documented in `.env.example`.
+- `voice.synthesis.completed` gains `cacheHits`, a count that is allowlisted. A later metering round can use it to avoid billing characters that were never synthesized.
+
+| Check | Result |
+| --- | --- |
+| New cache spec (16): byte-exact round trip with TTL, nothing readable in Redis, no hit across organization, account, voice, model, speed, language or text, field-shift resistance, clean miss after rotation, tampered and replayed entries missed, a failing or slow store never fails or delays speech, oversized, empty and invalid chunks never stored, Redis `EX`, derived-key properties | executed-pass |
+| New session tests (7): an identical chunk served from cache on the next reply and still committed only once heard; never used when the voice disables caching, under HIPAA, with the mode not frozen, or for a privacy member; a barge-in-truncated chunk never written; an unreadable cache falls through to live synthesis | executed-pass |
+| New voicemail test: an ordinary reply does use the cache (not vacuous), a voicemail message never reads or writes it | executed-pass |
+| New real-Redis integration spec (4): round trip with expiry, nothing readable, no cross-org hit, clean miss after rotation | executed-pass |
+| New claim integration spec: mode frozen at claim, unchanged for the running execution, re-read on recovery (the switch is attributed, as the `organizations_compliance_mode_attribution_chk` constraint requires) | executed-pass |
+| Mutation E1: the claim does not read the organization's mode | executed-fail as intended (1 test) |
+| Full backend unit suite (127 files, 1650 tests), typecheck, lint | executed-pass |
+| Mutation T1: compliance mode ignored | executed-fail as intended (2 tests) |
+| Mutation T2: privacy mode ignored | executed-fail as intended (1 test) |
+| Mutation T3: the voice's `cachingEnabled` ignored | executed-fail as intended (1 test) |
+| Mutation T4: partial chunk written during synthesis | executed-fail as intended (2 tests) |
+| Mutation T5: voicemail no-cache ignored | first run survived (no test covered it); after adding the voicemail test, executed-fail as intended (1 test) |
+| Mutation K1: organization missing from the key | executed-fail as intended (1 test) |
+| Mutation K2: ciphertext not bound to its key | executed-fail as intended (1 test) |
+| Mutation K3: read budget ignored | executed-fail as intended (1 test, by the suite's 30 s timeout) |
+| Mutation K4: account missing from the key | executed-fail as intended (1 test) |
+| Mutation K5: entry size cap ignored | executed-fail as intended (1 test) |

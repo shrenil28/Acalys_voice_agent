@@ -7,7 +7,7 @@ import {
 } from "./runtime-provider-failures.js";
 import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import type {
-  ModelAdapter, RealtimeAdapter, RealtimeSession, RuntimeContextMessage, RuntimeConversationMessage,
+  ModelAdapter, RealtimeAdapter, RealtimeSession, RuntimeAudioFrame, RuntimeContextMessage, RuntimeConversationMessage,
   RuntimeModelResponse, RuntimeToolDefinition, RuntimeTranscript, StreamingModelAdapter, TranscriberAdapter,
   TranscriberSession, VoiceAdapter,
 } from "./runtime-adapters.js";
@@ -49,6 +49,7 @@ import type { RuntimeExecutionAuthority } from "./runtime-execution-fence.js";
 import { Chunker } from "./speech/chunker.js";
 import { formatSpeakable } from "./speech/format-plan.js";
 import { resolveSpeechPlan, type SpeechPlan } from "./speech/speech-plan.js";
+import type { TtsCache, TtsCacheIdentity } from "./speech/tts-cache.js";
 import { soundsLikeTransferCommitment } from "./handoff-speech-guard.js";
 
 export type AdmittedAssistantRuntime = {
@@ -63,6 +64,11 @@ export type AdmittedAssistantRuntime = {
    * admitted before migration 0058, which falls back to the platform account per provider.
    */
   providerAccounts?: ReadonlyArray<FrozenProviderAccount>;
+  /**
+   * The organization's compliance mode, frozen when this execution was claimed. Absent is treated
+   * as unknown, which never enables anything that HIPAA would forbid (the TTS cache stays off).
+   */
+  complianceMode?: "off" | "hipaa";
   /**
    * The Squad this Call was admitted to, and the members frozen with it.
    *
@@ -348,6 +354,11 @@ export class RuntimeSession {
        * is what makes falling back affordable while a caller waits.
        */
       voiceFor?: (provider: string) => VoiceAdapter;
+      /**
+       * The production TTS cache. Optional: without one every chunk is synthesized live. The session
+       * alone decides whether a chunk may use it (voice setting, compliance, privacy, voicemail).
+       */
+      ttsCache?: TtsCache;
     },
     /**
      * The executable tool set. Supplied by the worker after admission is rechecked; omitted,
@@ -1023,7 +1034,8 @@ export class RuntimeSession {
         // A greeting that barged in BEFORE the flag was set has already aborted this turn's
         // controller; speaking on it would silently skip the message. A fresh one is used then.
         if (voicemail.message !== null) {
-          await this.respond(voicemail.message, true, controller.signal.aborted ? undefined : controller);
+          // A voicemail message is left once, on a recording: never served from or written to the cache.
+          await this.respond(voicemail.message, true, controller.signal.aborted ? undefined : controller, { noCache: true });
         }
         // Deliberately NOT gated on the turn's abort signal: the tool already established a
         // machine answered, so whatever interrupted, the only correct next step is to hang up.
@@ -1457,6 +1469,19 @@ export class RuntimeSession {
     return resolveSpeechPlan(this.active.voice, this.active.transcriber.language);
   }
 
+  /**
+   * Which account synthesizes for a provider, as a TTS cache key component. Audio made on the
+   * platform's account never serves a Call on an organization's own key or the reverse, and a
+   * rotated organization credential starts a fresh cache.
+   */
+  private ttsAccountFor(provider: string): string {
+    const account = this.admission.providerAccounts?.find((entry) => entry.providerKey === provider);
+    if (!account) return "platform";
+    return account.source === "organization"
+      ? `organization:${account.credentialId}:${account.secretVersion}`
+      : `platform:${account.platformAccount}`;
+  }
+
   /** A configured handoff lifecycle line, spoken by whoever holds the call; nothing for a silent phase. */
   private async speakHandoffLine(line: { text: string } | null, controller: AbortController): Promise<void> {
     if (line && !controller.signal.aborted && this.state === "running") {
@@ -1845,6 +1870,8 @@ export class RuntimeSession {
        * (playout had already begun, and the caller knows so).
        */
       onFirstPublish?: () => void;
+      /** Never read or write the TTS cache for this reply (a voicemail message is one of a kind). */
+      noCache?: boolean;
     } = {},
   ): Promise<void> {
     const streamed = typeof source === "string" ? null : source;
@@ -1893,6 +1920,18 @@ export class RuntimeSession {
       })();
     const heard: string[] = [];
     let segmentCount = 0;
+    let cacheHits = 0;
+    /**
+     * Whether this reply may touch the TTS cache at all. Every reason to refuse is checked here, once:
+     * no cache configured, a one-of-a-kind message, a HIPAA organization (or one whose mode was not
+     * frozen), or a privacy-mode member. The voice's own `cachingEnabled` is checked per attempt,
+     * because a fallback voice carries its own setting.
+     */
+    const ttsCache = this.adapters.ttsCache;
+    const cacheAllowed = ttsCache !== undefined
+      && options.noCache !== true
+      && this.admission.complianceMode === "off"
+      && !this.zeroDataRetention;
     let chosenProvider = plan[0]!.provider;
 
     try {
@@ -1920,7 +1959,26 @@ export class RuntimeSession {
         throw new Error("Voice fallback is configured but this runtime cannot build the alternative adapter.");
       }
       try {
-      for await (const frame of adapter.synthesize({
+      const cacheIdentity: TtsCacheIdentity | null = cacheAllowed && chosen.cachingEnabled !== false
+        ? {
+            orgId: this.admission.orgId,
+            provider: chosen.provider,
+            account: this.ttsAccountFor(chosen.provider),
+            voiceId: chosen.voiceId,
+            model: chosen.model,
+            speed: chosen.speed,
+            stability: chosen.stability,
+            similarityBoost: chosen.similarityBoost,
+            language: speech.language,
+            speakable,
+          }
+        : null;
+      // A hit is published and playout-confirmed exactly like live audio: truth never depends on it.
+      const cached = cacheIdentity ? await ttsCache!.read(cacheIdentity) : null;
+      if (cached) cacheHits += 1;
+      // Filled only for a live synthesis that may be cached; written once the chunk completes.
+      const captured: RuntimeAudioFrame[] | null = cacheIdentity && !cached ? [] : null;
+      for await (const frame of cached ?? adapter.synthesize({
         text: speakable,
         voiceId: chosen.voiceId,
         ...(chosen.model === undefined ? {} : { model: chosen.model }),
@@ -1938,12 +1996,18 @@ export class RuntimeSession {
           throw new Error("Voice adapter emitted an invalid runtime audio frame.");
         }
         if (audioFrames === 0) options.onFirstPublish?.();
+        captured?.push({ ...frame, data: frame.data.slice() });
         await this.realtime!.publishAudio(frame, controller.signal);
         audioFrames += 1;
         segmentFrames += 1;
       }
       if (!controller.signal.aborted && this.state === "running" && segmentFrames === 0) {
         throw new Error("Voice adapter completed without emitting audio.");
+      }
+      // Only a chunk synthesized to completion, unaborted, is cached. Fire-and-forget: a write can
+      // never delay or fail speech, and it never throws.
+      if (captured && cacheIdentity && !controller.signal.aborted && this.state === "running") {
+        void ttsCache!.write(cacheIdentity, captured);
       }
       break;
       } catch (attemptError) {
@@ -2006,6 +2070,8 @@ export class RuntimeSession {
             frameCount: audioFrames,
             characterCount: characterCount(),
             segmentCount,
+            // How many chunks were served from the TTS cache rather than synthesized (a count only).
+            cacheHits,
             voiceProvider: chosenProvider,
             ...(planIndex > 0 ? { fallbackDepth: planIndex } : {}),
           },
