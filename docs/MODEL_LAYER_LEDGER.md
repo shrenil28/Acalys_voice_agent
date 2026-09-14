@@ -1283,3 +1283,58 @@ This predates M3B and was listed as deferred in the first slice. No existing tes
 | Mutation K3: read budget ignored | executed-fail as intended (1 test, by the suite's 30 s timeout) |
 | Mutation K4: account missing from the key | executed-fail as intended (1 test) |
 | Mutation K5: entry size cap ignored | executed-fail as intended (1 test) |
+
+## M2F: every member a Call can reach is judged at admission, and adapters follow the active member
+
+**Owner direction (14 September 2026):** after M3C, close the remaining M2 admission and schema correctness, then return to M3B latency.
+
+### What the code actually did (verified before changing anything)
+
+1. **Executability was judged for the entry version only.** `assertExecutablePipeline` had exactly two callers:
+   - `CallService.assertTargetExecutableTx`, for a lone target or a campaign;
+   - `RuntimeProvisioningService.claim`, for the Call's resolved Assistant version.
+
+   No saved Squad member, inline (transient) member, or member of an inline Squad was judged. A handoff to one this deployment cannot run was discovered mid-call.
+2. **Inline members skipped every publish gate.** They are never published, so the model, transcriber and voice catalogue checks and `MODEL_PARAMETER_OUT_OF_RANGE` never ran on them. Admission only schema-parsed them and judged HIPAA provider compliance.
+3. **A handoff did not change adapters. This was a runtime defect.** `applyTransfer` swapped the active snapshot, but:
+   - `respond()` synthesized the primary voice through `this.adapters.voice`, which is built for the entry member's provider;
+   - `runTurn` always called `this.adapters.model`;
+   - a transcriber change reopened through the entry provider's adapter.
+
+   Today one model provider (`openai`) and one transcriber (`deepgram`) are executable, so the live defect was voice. An OpenAI-voice entry handing off to a Deepgram-voice member asked the OpenAI adapter for a Deepgram voice id. No test handed off across providers.
+4. **Dynamic (routing-server) destinations** resolve to a member only at arrival, so admission cannot see them.
+5. **Unchanged, as already recorded.** Model, voice and transcriber keys in `assistantOverrides` are stored and compliance-judged but not applied at runtime, because the effective-member resolver has no runtime caller. The catalogue gate for override-contributed fields lands when that resolver is wired.
+
+### What changes
+
+- **(A) Admission judges every reachable member.**
+  - `executablePipelineIssues(snapshot)` returns the unsupported record; `assertExecutablePipeline` keeps its contract on top of it.
+  - `assertExecutableMembers(members)` issues one 409 `RUNTIME_PIPELINE_UNSUPPORTED` naming every offending member, as `{ members: { billing: { voice: "cartesia" } } }`. It carries member and provider names only.
+  - It is called in Squad graph admission, for saved members' published snapshots and inline members' parsed snapshots. It is also called in inline-Squad normalization, for every member of an inline Squad.
+  - `assertMemberConfigurationPublishable(memberName, snapshot)` runs the four publish gates on an inline member, with the same codes and details and the member named in `details`, never in the message.
+  - An inline member that does not parse is left to the existing refusal where it is resolved.
+- **(B) Adapters follow the active member.**
+  - The session's adapters gain `modelFor` and `transcriberFor` beside `voiceFor`, and the worker supplies them from the same factory and secrets.
+  - The model, the primary voice and the transcriber are chosen by the active member's provider. The entry provider keeps the worker's adapters, and another provider gets its own, built once per Call.
+  - The transcriber also reopens on a provider change, not only a model or language change.
+  - A missing factory for a different provider is refused rather than guessed.
+- **(C) A destination this deployment cannot run is a failed handoff.** It is judged in `performHandoff` after resolution and before the arrival freeze. The result is `handoff.failed` with `handoff_destination_unexecutable`, the failure line is spoken, and the source continues.
+
+**Testing note.** This deployment drives one model and one transcriber provider, so a handoff between two executable providers of those kinds cannot be expressed with the real registry. The handoff spec wraps `providerIsExecutable` so a test can mark `model:anthropic` or `transcriber:gladia` executable. The mark is cleared after every test, so every other test judges against the real registry. This proves the mechanism now, before M7 adds the providers that need it.
+
+| Check | Result |
+| --- | --- |
+| New member-gate spec (6): single-version contract unchanged, all-executable Squad accepted, one refusal naming every offending member, inline member accepted, and refused for an unlisted model, an out-of-range setting or an unlisted Deepgram voice, with the member in details only | executed-pass |
+| New handoff tests (4): the arriving member's voice provider used (red before the fix), its model provider, a provider-only transcriber change reopened through its own provider, and an unexecutable destination that fails the handoff while the source carries on | executed-pass |
+| Full backend unit suite (128 files, 1662 tests), typecheck, lint | executed-pass |
+| Mutation R1: voice back to the entry adapter | executed-fail as intended (1 test) |
+| Mutation R2: `modelFor` ignored | executed-fail as intended (1 test) |
+| Mutation R3: transcriber reopen ignores a provider change | first run survived (the test also changed the model); after making the test change the provider only, executed-fail as intended (1 test) |
+| Mutation R4: transcriber reopen through the entry adapter | executed-fail as intended (1 test) |
+| Mutation C1: arrival executability check removed | executed-fail as intended (1 test) |
+| New admission integration spec (4): an all-executable Squad admitted; a non-entry `cartesia` member refused, naming the member; an inline member with an unlisted model refused with `MODEL_NOT_IN_CATALOG`; a valid inline member admitted | executed-pass |
+| Mutation A1: saved-Squad member gate removed | executed-fail as intended (1 test: the Call with a `cartesia` member was admitted with 201) |
+
+**Not in M2F, flagged for the owner:**
+- **`MODEL_RETIRED` at admission.** There is no lifecycle data source: the reference spec carries no retired or deprecated state, so a gate built now would be empty machinery. A code-owned lifecycle table must come first.
+- **The Vapi field-coverage test and the import converter.** These are schema breadth rather than admission correctness; they are the next M2 slice.
