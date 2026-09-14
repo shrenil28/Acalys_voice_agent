@@ -1,8 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AssistantVersionSnapshot } from "../../src/modules/assistants/assistant-version.schemas.js";
 import type {
   RealtimeSession, RuntimeAudioFrame, RuntimeModelEvent, RuntimeModelRequest, RuntimeModelResponse,
   RuntimeToolCall, RuntimeTranscript, RuntimeVoiceRequest, TranscriberSession,
+  ModelAdapter, TranscriberAdapter, VoiceAdapter,
 } from "../../src/modules/runtime/runtime-adapters.js";
 import type { SquadHandoffToolEntity } from "../../src/modules/squads/squad.types.js";
 import type { HandoffTarget } from "../../src/modules/runtime/runtime-handoff.js";
@@ -20,6 +21,25 @@ import { strictModel } from "../helpers/strict-model.js";
  * that the caller ends up talking to somebody else, that the swap cannot be left half applied,
  * and that a caller who interrupts is not talked over by the member arriving.
  */
+
+/**
+ * Providers a test marks executable, as `<kind>:<provider>`, on top of the real registry.
+ *
+ * This deployment drives exactly one model provider and one transcriber provider, so a handoff
+ * between two different EXECUTABLE ones cannot be expressed with the real registry today. The
+ * adapter-following mechanism must still be proven now, before M7 adds the providers that need it.
+ * Cleared after every test, so every other test judges against the real registry.
+ */
+const executableForTest = vi.hoisted(() => new Set<string>());
+vi.mock("../../src/modules/provider-catalog/provider-registry.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/modules/provider-catalog/provider-registry.js")>();
+  return {
+    ...actual,
+    providerIsExecutable: (providerKey: string, kind: Parameters<typeof actual.providerIsExecutable>[1]) =>
+      executableForTest.has(`${kind}:${providerKey}`) || actual.providerIsExecutable(providerKey, kind),
+  };
+});
+afterEach(() => { executableForTest.clear(); });
 
 const frame: RuntimeAudioFrame = { data: new Uint8Array([1]), sampleRateHz: 24_000, channels: 1 };
 
@@ -68,6 +88,11 @@ function harness(options: {
   toolOverridesFor?: (memberName: string) => AssistantVersionSnapshot["tools"];
   callVariables?: Record<string, unknown>;
   variableOverridesFor?: SquadRuntimeDirectory["variableOverridesFor"];
+  factories?: {
+    voiceFor?: (provider: string) => VoiceAdapter;
+    modelFor?: (provider: string) => ModelAdapter;
+    transcriberFor?: (provider: string) => TranscriberAdapter;
+  };
 } = {}) {
   let transcriptHandler: (value: RuntimeTranscript) => void | Promise<void> = () => undefined;
   const transcriberSessions: TranscriberSession[] = [];
@@ -125,7 +150,7 @@ function harness(options: {
       snapshot: options.entrySnapshot ?? snapshot("greeter"),
       assistantOverrides: { variableValues: options.callVariables ?? {} },
     },
-    { realtime: { open: vi.fn(async () => realtime) }, transcriber: transcriberAdapter, model, voice },
+    { realtime: { open: vi.fn(async () => realtime) }, transcriber: transcriberAdapter, model, voice, ...(options.factories ?? {}) },
     undefined,
     directory,
     options.extractor,
@@ -611,6 +636,96 @@ describe("a handoff on a live session", () => {
       await sleep(100);
 
       expect(texts(h)).toEqual(["They're unavailable right now.", "I can still help you here."]);
+    });
+  });
+
+  /**
+   * M2F: after a handoff the arriving member is driven through its OWN providers. The entry member's
+   * adapters were built for the entry member's providers; asking them for another provider's voice id
+   * or model name fails mid-call, or synthesizes through the wrong engine.
+   */
+  describe("adapters follow the active member", () => {
+    it("speaks through the arriving member's own voice provider, not the entry member's", async () => {
+      const deepgramVoice: VoiceAdapter = { synthesize: vi.fn(async function* (_input: RuntimeVoiceRequest, _signal: AbortSignal) { yield frame; }) };
+      const voiceFor = vi.fn((provider: string) => {
+        if (provider !== "deepgram") throw new Error(`no adapter expected for ${provider}`);
+        return deepgramVoice;
+      });
+      const h = harness({
+        targetSnapshot: snapshot("specialist", { voice: { provider: "deepgram", voiceId: "thalia", name: "Thalia" } }),
+        factories: { voiceFor },
+      });
+      h.model.generate
+        .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+        .mockResolvedValueOnce({ text: "specialist here", toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "billing please", isFinal: true });
+
+      expect(voiceFor).toHaveBeenCalledWith("deepgram");
+      expect(deepgramVoice.synthesize).toHaveBeenCalledWith(
+        expect.objectContaining({ text: "specialist here", voiceId: "thalia" }), expect.any(AbortSignal),
+      );
+      expect(h.voice.synthesize.mock.calls.map((call) => (call[0] as RuntimeVoiceRequest).text)).not.toContain("specialist here");
+    });
+
+    it("asks the arriving member's own model provider", async () => {
+      const otherModel = { generate: vi.fn(async (): Promise<RuntimeModelResponse> => ({ text: "specialist model here", toolCalls: [] })) };
+      const modelFor = vi.fn((_provider: string) => otherModel);
+      executableForTest.add("model:anthropic");
+      const target = snapshot("specialist");
+      target.model = { ...target.model, provider: "anthropic" };
+      const h = harness({ targetSnapshot: target, factories: { modelFor } });
+      h.model.generate.mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] });
+      await h.session.start();
+      await h.transcript({ text: "billing please", isFinal: true });
+
+      expect(modelFor).toHaveBeenCalledWith("anthropic");
+      expect(otherModel.generate).toHaveBeenCalledTimes(1);
+      expect(h.model.generate).toHaveBeenCalledTimes(1);
+    });
+
+    it("reopens transcription through the arriving member's own transcriber provider", async () => {
+      const otherSession: TranscriberSession = {
+        onTranscript: () => undefined, onSpeechStart: () => undefined, onError: () => undefined,
+        send: vi.fn(async () => undefined), close: vi.fn(async () => undefined),
+      };
+      const otherTranscriber: TranscriberAdapter = { open: vi.fn(async () => otherSession) };
+      const transcriberFor = vi.fn((_provider: string) => otherTranscriber);
+      executableForTest.add("transcriber:gladia");
+      const target = snapshot("specialist");
+      // ONLY the provider differs -- same model and language -- so the reopen is decided by the
+      // provider change itself, not carried along by a model change.
+      target.transcriber = { provider: "gladia", model: "nova", language: "en-US" };
+      const h = harness({ targetSnapshot: target, factories: { transcriberFor } });
+      h.model.generate
+        .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+        .mockResolvedValueOnce({ text: "specialist here", toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "billing please", isFinal: true });
+
+      expect(transcriberFor).toHaveBeenCalledWith("gladia");
+      expect(otherTranscriber.open).toHaveBeenCalledWith(expect.objectContaining({ model: "nova" }), expect.any(AbortSignal));
+      expect(h.transcriberAdapter.open).toHaveBeenCalledTimes(1);
+    });
+
+    it("fails a handoff to a destination this deployment cannot run, and the source carries on", async () => {
+      const h = harness({
+        targetSnapshot: snapshot("specialist", { voice: { provider: "cartesia", voiceId: "v", name: "V" } }),
+        tools: [handoffTool({ messages: [
+          { type: "request-failed", variants: [{ contentMode: "custom", content: "They're unavailable right now.", blocking: false, language: "" }] },
+        ] })],
+      });
+      h.model.generate
+        .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+        .mockResolvedValueOnce({ text: "I can still help you here.", toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "billing please", isFinal: true });
+
+      expect(h.voice.synthesize.mock.calls.map((call) => (call[0] as RuntimeVoiceRequest).text))
+        .toEqual(["They're unavailable right now.", "I can still help you here."]);
+      expect(h.session.history().find((message) => message.role === "tool")).toMatchObject({ isError: true });
+      // The source member still holds the call.
+      expect(h.model.generate.mock.calls[1]![0].systemPrompt).toBe("greeter prompt");
     });
   });
 

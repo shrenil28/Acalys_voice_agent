@@ -29,7 +29,7 @@ function isExecutable(providerKey: string, kind: ProviderKind): boolean {
  * are resolved at provisioning because this snapshot contains only their frozen identities,
  * not the immutable HTTP contract needed to decide whether this deployment can execute them.
  */
-export function assertExecutablePipeline(snapshot: AssistantVersionSnapshot): void {
+export function executablePipelineIssues(snapshot: AssistantVersionSnapshot): Record<string, string> {
   const unsupported: Record<string, string> = {};
 
   if (!isExecutable(snapshot.transcriber.provider, "transcriber")) {
@@ -67,7 +67,12 @@ export function assertExecutablePipeline(snapshot: AssistantVersionSnapshot): vo
   // path depends on the published Tool version behind it. Provisioning resolves them and
   // refuses there, where the api type is actually known.
   if (inlineUnsupported > 0) unsupported.tools = String(inlineUnsupported);
+  return unsupported;
+}
 
+/** The single-version contract admission and provisioning rely on, on top of the issue list above. */
+export function assertExecutablePipeline(snapshot: AssistantVersionSnapshot): void {
+  const unsupported = executablePipelineIssues(snapshot);
   if (Object.keys(unsupported).length === 0) return;
 
   throw new ApiError(
@@ -77,5 +82,31 @@ export function assertExecutablePipeline(snapshot: AssistantVersionSnapshot): vo
     // Provider names and a count only. This reaches a Call failure reason, so it carries no
     // prompt text, no tool definitions and nothing else drawn from customer configuration.
     { unsupported },
+  );
+}
+
+/**
+ * Refuses, at admission, a Squad whose reachable members this runtime cannot execute.
+ *
+ * The entry version is not enough. A handoff can reach any member -- saved, inline, or in an inline
+ * Squad -- and a member on a provider this deployment has no adapter for fails at the worst moment:
+ * mid-call, right after the caller was told they are being connected. Judged together so one
+ * refusal names every offending member, not the first found.
+ */
+export function assertExecutableMembers(
+  members: ReadonlyArray<{ readonly memberName: string; readonly snapshot: AssistantVersionSnapshot }>,
+): void {
+  const offending: Record<string, Record<string, string>> = {};
+  for (const member of members) {
+    const unsupported = executablePipelineIssues(member.snapshot);
+    if (Object.keys(unsupported).length > 0) offending[member.memberName] = unsupported;
+  }
+  if (Object.keys(offending).length === 0) return;
+  throw new ApiError(
+    409,
+    "RUNTIME_PIPELINE_UNSUPPORTED",
+    "A Squad member this Call can reach uses capabilities that this runtime deployment cannot execute.",
+    // Member names and provider names only, exactly like the single-version refusal.
+    { members: offending },
   );
 }

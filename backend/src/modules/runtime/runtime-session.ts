@@ -50,6 +50,7 @@ import { Chunker } from "./speech/chunker.js";
 import { formatSpeakable } from "./speech/format-plan.js";
 import { resolveSpeechPlan, type SpeechPlan } from "./speech/speech-plan.js";
 import type { TtsCache, TtsCacheIdentity } from "./speech/tts-cache.js";
+import { executablePipelineIssues } from "./runtime-pipeline-support.js";
 import { soundsLikeTransferCommitment } from "./handoff-speech-guard.js";
 
 export type AdmittedAssistantRuntime = {
@@ -354,6 +355,14 @@ export class RuntimeSession {
        * is what makes falling back affordable while a caller waits.
        */
       voiceFor?: (provider: string) => VoiceAdapter;
+      /**
+       * Builds a model adapter for a member whose model provider differs from the entry member's.
+       * Without it a Squad could only hand off between members on one model provider; with it the
+       * arriving member is asked through its OWN provider, never the entry member's adapter.
+       */
+      modelFor?: (provider: string) => ModelAdapter;
+      /** The same, for a member whose transcriber provider differs from the entry member's. */
+      transcriberFor?: (provider: string) => TranscriberAdapter;
       /**
        * The production TTS cache. Optional: without one every chunk is synthesized live. The session
        * alone decides whether a chunk may use it (voice setting, compliance, privacy, voicemail).
@@ -810,6 +819,8 @@ export class RuntimeSession {
       // who is answering, and a destructure at the top would keep talking as the member who
       // just said goodbye.
       const { model } = this.active;
+      // The ACTIVE member's provider, not the entry member's: after a handoff they can differ.
+      const modelAdapter = this.modelAdapterFor(model.provider);
       const effective = this.effectiveTurnTools();
       let response: RuntimeModelResponse;
       // Identifies this exact model round trip, so a retried append cannot record it twice.
@@ -853,9 +864,9 @@ export class RuntimeSession {
        * exclusive Tool keeps the reply held until the model has finished, so words cannot play
        * before a result they may depend on, or onto a mailbox.
        */
-      const streaming = "stream" in this.adapters.model && this.speechGateFor(effective.tools) === "open";
+      const streaming = "stream" in modelAdapter && this.speechGateFor(effective.tools) === "open";
       if (streaming) {
-        const events = (this.adapters.model as StreamingModelAdapter).stream(request, controller.signal);
+        const events = (modelAdapter as StreamingModelAdapter).stream(request, controller.signal);
         const toolCalls: RuntimeModelResponse["toolCalls"][number][] = [];
         let streamedText = "";
         let modelFailed = false;
@@ -918,7 +929,7 @@ export class RuntimeSession {
         response = { text: streamedText, toolCalls };
       } else {
         try {
-          response = await this.adapters.model.generate(request, controller.signal);
+          response = await modelAdapter.generate(request, controller.signal);
         } catch (error) {
           await logModelFailure();
           if (controller.signal.aborted) return;
@@ -1272,6 +1283,24 @@ export class RuntimeSession {
       return { output: "The intended assistant is unavailable.", isError: true };
     }
     /**
+     * A destination this deployment cannot run is a failed handoff, not a mid-call crash.
+     *
+     * Admission refuses every member it can see; a dynamic (routing-server) destination resolves to
+     * a member only now, so this is the one place it can be judged. Judged before the arrival is
+     * frozen and before anything moves, so a refusal leaves the source member exactly as it was.
+     */
+    if (Object.keys(executablePipelineIssues(resolved.snapshot)).length > 0) {
+      await this.logEvent("handoff.failed", `${handoffKey}:failed`, {
+        outcome: "failed",
+        errorCode: "handoff_destination_unexecutable",
+        durationMs: Date.now() - handoffStartedAt,
+        payload: { toolName: tool.name, ...(fromMember ? { fromMember } : {}) },
+      });
+      await this.settleHandoffDelayedLine();
+      await this.speakHandoffLine(outcome.failedMessage, controller);
+      return { output: "The intended assistant cannot run in this deployment.", isError: true };
+    }
+    /**
      * Immutable arrival truth, frozen BEFORE anything else moves.
      *
      * Placed here rather than later because `resolved` is already complete -- it carries the
@@ -1480,6 +1509,44 @@ export class RuntimeSession {
     return account.source === "organization"
       ? `organization:${account.credentialId}:${account.secretVersion}`
       : `platform:${account.platformAccount}`;
+  }
+
+  /** Adapters built for providers other than the entry member's, one per kind and provider, for this Call. */
+  private readonly memberAdapters = new Map<string, ModelAdapter | TranscriberAdapter>();
+
+  /**
+   * The model adapter for a provider. The entry member's provider uses the adapter the worker built;
+   * another member's provider gets its own, built once. Refused rather than guessed when this
+   * runtime cannot build it -- asking the entry provider's adapter for another provider's model is
+   * exactly the defect this replaces.
+   */
+  private modelAdapterFor(provider: string): ModelAdapter {
+    if (provider === this.admission.snapshot.model.provider) return this.adapters.model;
+    const key = `model:${provider}`;
+    const cached = this.memberAdapters.get(key) as ModelAdapter | undefined;
+    if (cached) return cached;
+    const built = this.adapters.modelFor?.(provider);
+    if (!built) throw new Error("The active member's model provider differs from the entry member's, and this runtime cannot build its adapter.");
+    this.memberAdapters.set(key, built);
+    return built;
+  }
+
+  /** The transcriber adapter for a provider, on the same terms as `modelAdapterFor`. */
+  private transcriberAdapterFor(provider: string): TranscriberAdapter {
+    if (provider === this.admission.snapshot.transcriber.provider) return this.adapters.transcriber;
+    const key = `transcriber:${provider}`;
+    const cached = this.memberAdapters.get(key) as TranscriberAdapter | undefined;
+    if (cached) return cached;
+    const built = this.adapters.transcriberFor?.(provider);
+    if (!built) throw new Error("The active member's transcriber provider differs from the entry member's, and this runtime cannot build its adapter.");
+    this.memberAdapters.set(key, built);
+    return built;
+  }
+
+  /** The voice adapter for a provider: the worker's own for the entry provider, otherwise `voiceFor`. */
+  private voiceAdapterFor(provider: string): VoiceAdapter | undefined {
+    if (provider === this.admission.snapshot.voice.provider) return this.adapters.voice;
+    return this.adapters.voiceFor?.(provider);
   }
 
   /** A configured handoff lifecycle line, spoken by whoever holds the call; nothing for a silent phase. */
@@ -1833,11 +1900,12 @@ export class RuntimeSession {
     // a different stream. Reopened only on an actual change: tearing down a working stream to
     // rebuild an identical one would put a silent gap in the middle of the conversation.
     const changed =
-      previous.transcriber.model !== resolved.snapshot.transcriber.model
+      previous.transcriber.provider !== resolved.snapshot.transcriber.provider
+      || previous.transcriber.model !== resolved.snapshot.transcriber.model
       || previous.transcriber.language !== resolved.snapshot.transcriber.language;
     if (!changed || !this.transcriber) return;
 
-    const replacement = await this.adapters.transcriber.open({
+    const replacement = await this.transcriberAdapterFor(resolved.snapshot.transcriber.provider).open({
       sessionId: this.admission.sessionId,
       model: resolved.snapshot.transcriber.model,
       language: resolved.snapshot.transcriber.language,
@@ -1949,9 +2017,9 @@ export class RuntimeSession {
       while (true) {
       const chosen = plan[planIndex]!;
       chosenProvider = chosen.provider;
-      const adapter = planIndex === 0
-        ? this.adapters.voice
-        : this.adapters.voiceFor?.(chosen.provider);
+      // Chosen by the voice's PROVIDER, for the primary as well as fallbacks: after a handoff the
+      // active member's primary voice can be on a different provider from the entry member's.
+      const adapter = this.voiceAdapterFor(chosen.provider);
       if (!adapter) {
         // A deployment with no factory cannot drive an alternative provider. Refusing is the
         // honest outcome; carrying on with the primary adapter would speak the fallback's

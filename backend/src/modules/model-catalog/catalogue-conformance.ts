@@ -200,6 +200,32 @@ export function assertModelParametersPublishable(snapshot: {
   );
 }
 
+/**
+ * The publish gates, for a Squad member that is never published: an inline (transient) member.
+ *
+ * A saved member's configuration passed these gates when its version was published. An inline
+ * member's never did, so without this an inline member could run a model, transcriber, voice or
+ * sampling setting that no published Assistant is allowed to. Same codes, same details, with the
+ * member named -- the member name only, in `details`, never in the message.
+ */
+export function assertMemberConfigurationPublishable(
+  memberName: string,
+  snapshot: Parameters<typeof assertModelPublishable>[0]
+    & Parameters<typeof assertTranscriberPublishable>[0]
+    & Parameters<typeof assertVoicePublishable>[0]
+    & Parameters<typeof assertModelParametersPublishable>[0],
+): void {
+  const gates = [assertModelPublishable, assertTranscriberPublishable, assertVoicePublishable, assertModelParametersPublishable] as const;
+  for (const gate of gates) {
+    try {
+      gate(snapshot);
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error;
+      throw new ApiError(error.statusCode, error.code, error.message, { ...(error.details ?? {}), member: memberName });
+    }
+  }
+}
+
 export function assertVoicePublishable(snapshot: {
   readonly voice: VoiceChoice & { readonly fallbackPlan?: { readonly voices: readonly VoiceChoice[] } };
 }): void {

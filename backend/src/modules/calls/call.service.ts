@@ -27,7 +27,12 @@ import {
 } from "../credentials/provider-account-resolver.service.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
 import { normalizeTransientSquadForAdmission } from "../runtime/runtime-squad-resolution.service.js";
-import { assertExecutablePipeline } from "../runtime/runtime-pipeline-support.js";
+import { assertExecutableMembers, assertExecutablePipeline } from "../runtime/runtime-pipeline-support.js";
+import { assertMemberConfigurationPublishable } from "../model-catalog/catalogue-conformance.js";
+import {
+  AssistantVersionSnapshotSchema as MemberSnapshotSchema,
+  type AssistantVersionSnapshot as MemberSnapshot,
+} from "../assistants/assistant-version.schemas.js";
 import { RuntimeToolResolutionService } from "../runtime/runtime-tool-resolution.service.js";
 import { StructuredOutputSchedulingService } from "../structured-outputs/structured-output-scheduling.service.js";
 import { StructuredOutputArtifactService } from "../structured-outputs/structured-output-artifact.service.js";
@@ -741,12 +746,24 @@ export class CallService {
      * can reach -- this method loads the admitted Squad and each reachable one. Read once per Squad.
      */
     const complianceMode = await readComplianceModeTx(tx, orgId);
+    /** Every member a handoff can reach, with the configuration that would run: judged together below. */
+    const reachable: Array<{ memberName: string; snapshot: MemberSnapshot }> = [];
     for (const member of members) {
       const handoffTools = toolsByMember.get(member.id) ?? [];
       if (!member.assistantId) {
         assertProviderCompliance(complianceMode, providerComplianceIssues(
           complianceMode, (member.transientAssistant ?? {}) as ProviderSelections, member.memberName,
         ));
+        /**
+         * An inline member is never published, so the publish gates never ran on it. Held to them
+         * here, so it cannot run a model, transcriber, voice or setting no published Assistant may.
+         * Judged only when it parses: one that does not is refused, as today, where it is resolved.
+         */
+        const inline = MemberSnapshotSchema.safeParse(member.transientAssistant ?? {});
+        if (inline.success) {
+          assertMemberConfigurationPublishable(member.memberName, inline.data);
+          reachable.push({ memberName: member.memberName, snapshot: inline.data });
+        }
         resolved.push({
           memberName: member.memberName,
           assistantId: null,
@@ -761,6 +778,7 @@ export class CallService {
       // cannot resolve is a different multi-agent system than the one configured.
       const memberRuntime = await this.assistantRuntime.resolveTx(tx, orgId, member.assistantId, { source });
       assertProviderCompliance(complianceMode, providerComplianceIssues(complianceMode, memberRuntime.snapshot, member.memberName));
+      reachable.push({ memberName: member.memberName, snapshot: memberRuntime.snapshot });
       resolved.push({
         memberName: member.memberName,
         assistantId: member.assistantId,
@@ -775,6 +793,12 @@ export class CallService {
      * Squad-wide overrides, each member's own, and each handoff destination's. Judged together, so
      * one refusal names every offending layer rather than the first one found.
      */
+    /**
+     * Every reachable member must be something this deployment can run -- not only the entry
+     * version. A handoff to one that is not would otherwise fail mid-call, right after the caller
+     * was told they are being connected.
+     */
+    assertExecutableMembers(reachable);
     assertProviderCompliance(complianceMode, overrideLayerComplianceIssues(complianceMode, [
       { path: "squad.overrides", document: squad.overrides },
       ...resolved.flatMap((member) => [

@@ -376,6 +376,10 @@ async function execute(ctx: JobContext): Promise<void> {
        * only the providers the admitted snapshot named.
        */
       voiceFor: (providerKey) => createVoiceAdapter(providerKey, adapterCredentials),
+      // A Squad member on another model or transcriber provider is driven through its own adapter,
+      // from the same factory and the same secrets resolved above -- no database access mid-call.
+      modelFor: (providerKey) => createModelAdapter(providerKey, adapterCredentials),
+      transcriberFor: (providerKey) => createTranscriberAdapter(providerKey, adapterCredentials),
       ...(ttsCache ? { ttsCache } : {}),
     }, toolSet, directory, undefined, messageSink, artifactLogger,
     // The same attempt the sink above was bound to. Every committed message's logical

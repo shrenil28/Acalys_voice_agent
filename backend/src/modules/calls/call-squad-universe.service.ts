@@ -14,6 +14,9 @@ import {
   type ProviderSelections,
 } from "../model-catalog/provider-compliance.js";
 import { readComplianceModeTx } from "../structured-outputs/compliance-policy.service.js";
+import { assertMemberConfigurationPublishable } from "../model-catalog/catalogue-conformance.js";
+import { assertExecutableMembers } from "../runtime/runtime-pipeline-support.js";
+import { AssistantVersionSnapshotSchema as MemberSnapshotSchema } from "../assistants/assistant-version.schemas.js";
 
 /**
  * What a normalized inline Squad contributes to the frozen universe.
@@ -249,6 +252,20 @@ export class CallSquadUniverseService {
             ]),
           ]),
         ]);
+        /**
+         * The members of an inline Squad are reachable members too. Each must be executable here,
+         * and an inline member -- one naming no saved Assistant, so never published -- is held to
+         * the publish gates. A member naming a saved Assistant carries a published snapshot, which
+         * passed them when it was published.
+         */
+        const judged = (graph.members as ReadonlyArray<{ memberName: string; assistantId?: string | null; snapshot: unknown }>)
+          .flatMap((member) => {
+            const parsed = MemberSnapshotSchema.safeParse(member.snapshot);
+            if (!parsed.success) return [];
+            if (!member.assistantId) assertMemberConfigurationPublishable(member.memberName, parsed.data);
+            return [{ memberName: member.memberName, snapshot: parsed.data }];
+          });
+        assertExecutableMembers(judged);
         normalized.set(digest, graph);
         // Nested inline definitions are discovered from the NORMALIZED members, so a transient
         // member's own destinations expand the universe exactly as a saved member's do.
