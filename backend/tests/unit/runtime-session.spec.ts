@@ -123,7 +123,9 @@ describe("RuntimeSession", () => {
   });
 
   describe("barge-in truth: history holds only what the caller heard", () => {
-    const REPLY = "Your order shipped yesterday. It should arrive by Friday.";
+    // Each sentence is past the default 30-character chunk minimum, so each is its own chunk.
+    const HEARD_FIRST = "Your order shipped out yesterday afternoon.";
+    const REPLY = `${HEARD_FIRST} It should arrive by Friday morning.`;
 
     it("commits every segment of a reply that played in full", async () => {
       const h = harness();
@@ -155,12 +157,12 @@ describe("RuntimeSession", () => {
       await turn;
 
       expect(h.session.history().filter((message) => message.role === "assistant"))
-        .toEqual([{ role: "assistant", content: "Your order shipped yesterday." }]);
+        .toEqual([{ role: "assistant", content: HEARD_FIRST }]);
 
       // The next model turn sees exactly what the caller heard, never the discarded sentence.
       await h.transcript({ text: "okay thanks", isFinal: true });
       const next = h.model.generate.mock.calls.at(-1)![0].messages;
-      expect(next).toContainEqual({ role: "assistant", content: "Your order shipped yesterday." });
+      expect(next).toContainEqual({ role: "assistant", content: HEARD_FIRST });
       expect(JSON.stringify(next)).not.toContain("Friday");
     });
 
@@ -190,13 +192,14 @@ describe("RuntimeSession", () => {
       // Audio already played, so recovery is refused and the reply is not restarted.
       expect(h.voice.synthesize).toHaveBeenCalledTimes(2);
       expect(h.session.history().filter((message) => message.role === "assistant"))
-        .toEqual([{ role: "assistant", content: "Your order shipped yesterday." }]);
+        .toEqual([{ role: "assistant", content: HEARD_FIRST }]);
     });
   });
 
   describe("speaking from the model stream (the realtime tool/speech invariant)", () => {
-    const FIRST = "Your order shipped yesterday.";
-    const SECOND = "It should arrive by Friday.";
+    // Past the default 30-character chunk minimum, so the first sentence is a chunk on its own.
+    const FIRST = "Your order shipped out yesterday afternoon.";
+    const SECOND = "It should arrive by Friday morning.";
 
     /** A streaming model double: yields the first sentence, waits to be released, then the rest. */
     function streamingModel(h: ReturnType<typeof harness>, rest: RuntimeModelEvent[] = [{ type: "text", text: ` ${SECOND}` }]) {
@@ -264,6 +267,83 @@ describe("RuntimeSession", () => {
       ]);
       expect(h.voice.synthesize).toHaveBeenCalledTimes(1);
       expect(h.realtime.close).toHaveBeenCalled();
+    });
+  });
+
+  /**
+   * M3C's canonical pre-speech contract: the chunker decides boundaries from the voice's chunk plan,
+   * the voice receives each chunk's formatted rendering, and history commits the chunk's own text.
+   */
+  describe("the pre-speech layer: chunk plan, format plan and <flush />", () => {
+    type ChunkPlanSetting = NonNullable<AssistantVersionSnapshot["voice"]["chunkPlan"]>;
+    const withChunkPlan = (chunkPlan: ChunkPlanSetting): AssistantVersionSnapshot => {
+      const configured = snapshot();
+      configured.voice = { ...configured.voice, chunkPlan };
+      return configured;
+    };
+    const spoken = (h: ReturnType<typeof harness>) =>
+      h.voice.synthesize.mock.calls.map((call) => (call[0] as RuntimeVoiceRequest).text);
+    const assistantHistory = (h: ReturnType<typeof harness>) =>
+      h.session.history().filter((message) => message.role === "assistant").map((message) => message.content);
+
+    it("sends the voice the formatted rendering and commits the model's own words", async () => {
+      const h = harness();
+      h.model.generate.mockResolvedValueOnce({ text: "Your total comes to $42.50 for this month.", toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "what do I owe", isFinal: true });
+
+      expect(spoken(h)).toEqual(["Your total comes to forty two dollars and fifty cents for this month."]);
+      // History is conversation context for the model: the truth it said, not a voice rendering.
+      expect(assistantHistory(h)).toEqual(["Your total comes to $42.50 for this month."]);
+    });
+
+    it("cuts at the voice's own minimum instead of the default", async () => {
+      const h = harness(withChunkPlan({ minCharacters: 5 }));
+      h.model.generate.mockResolvedValueOnce({ text: "Hi there. All set now.", toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "status", isFinal: true });
+
+      expect(spoken(h)).toEqual(["Hi there.", "All set now."]);
+      expect(assistantHistory(h)).toEqual(["Hi there. All set now."]);
+    });
+
+    it("forces a boundary at <flush /> and never lets the tag reach the voice or history", async () => {
+      const h = harness();
+      h.model.generate.mockResolvedValueOnce({ text: "One moment.<flush /> I am pulling up your account details now.", toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "check my account", isFinal: true });
+
+      expect(spoken(h)).toEqual(["One moment.", "I am pulling up your account details now."]);
+      expect(assistantHistory(h)).toEqual(["One moment. I am pulling up your account details now."]);
+    });
+
+    it("neither speaks nor commits a chunk that renders to nothing", async () => {
+      const h = harness();
+      h.model.generate.mockResolvedValueOnce({ text: "<prosody rate=\"x-fast\"></prosody>", toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "hello", isFinal: true });
+
+      expect(h.voice.synthesize).not.toHaveBeenCalled();
+      expect(assistantHistory(h)).toEqual([]);
+    });
+
+    it("keeps a reply whole with chunking disabled, and still never forwards markup to the voice", async () => {
+      const h = harness(withChunkPlan({ enabled: false }));
+      h.model.generate.mockResolvedValueOnce({ text: "One moment.<flush /> Your total is $5 today.", toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "total", isFinal: true });
+
+      // One chunk, and no formatting (Vapi: formatting is off without chunking) -- only markup is stripped.
+      expect(spoken(h)).toEqual(["One moment. Your total is $5 today."]);
+    });
+
+    it("sends text unformatted when the format plan is disabled", async () => {
+      const h = harness(withChunkPlan({ formatPlan: { enabled: false } }));
+      h.model.generate.mockResolvedValueOnce({ text: "Your total comes to $42.50 for this month.", toolCalls: [] });
+      await h.session.start();
+      await h.transcript({ text: "what do I owe", isFinal: true });
+
+      expect(spoken(h)).toEqual(["Your total comes to $42.50 for this month."]);
     });
   });
 
