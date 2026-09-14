@@ -29,6 +29,7 @@ import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolv
 import { normalizeTransientSquadForAdmission } from "../runtime/runtime-squad-resolution.service.js";
 import { assertExecutableMembers, assertExecutablePipeline } from "../runtime/runtime-pipeline-support.js";
 import { assertMemberConfigurationPublishable } from "../model-catalog/catalogue-conformance.js";
+import { assertModelsNotRetiredTx } from "../model-catalog/model-lifecycle.js";
 import {
   AssistantVersionSnapshotSchema as MemberSnapshotSchema,
   type AssistantVersionSnapshot as MemberSnapshot,
@@ -161,6 +162,12 @@ export class CallService {
       ...providerComplianceIssues(mode, runtime.snapshot),
       ...overrideLayerComplianceIssues(mode, [{ path: "assistantOverrides", document: assistantOverrides }]),
     ]);
+    /**
+     * A known-retired model is refused at admission, including for a version published before it
+     * was retired -- the Call would reach a model its provider no longer serves. Only an
+     * authoritative registry record decides this; unknown lifecycle never blocks.
+     */
+    await assertModelsNotRetiredTx(tx, [{ snapshot: runtime.snapshot }]);
     const resolution = await this.providerAccounts.resolveTx(tx, orgId);
     this.providerAccounts.assertProviderAccounts(this.providersUsedBy(runtime), resolution.accounts);
     return resolution;
@@ -799,6 +806,7 @@ export class CallService {
      * was told they are being connected.
      */
     assertExecutableMembers(reachable);
+    await assertModelsNotRetiredTx(tx, reachable);
     assertProviderCompliance(complianceMode, overrideLayerComplianceIssues(complianceMode, [
       { path: "squad.overrides", document: squad.overrides },
       ...resolved.flatMap((member) => [

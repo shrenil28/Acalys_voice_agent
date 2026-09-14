@@ -267,6 +267,33 @@ export const providerCatalogEntries = pgTable(
   ],
 );
 
+/**
+ * The authoritative model lifecycle registry (migration 0090), append-only.
+ *
+ * The current state of a (kind, provider, model) is its newest record that has taken effect; no
+ * record means `unknown`, which never blocks. Written only by the operator CLI and migrations.
+ */
+export const modelLifecycleRecords = pgTable(
+  "model_lifecycle_records",
+  {
+    id: text("id").primaryKey(),
+    kind: text("kind").$type<"model" | "transcriber" | "voice">().notNull(),
+    providerKey: text("provider_key").notNull(),
+    modelId: text("model_id").notNull(),
+    state: text("state").$type<"active" | "deprecated" | "retired" | "unknown">().notNull(),
+    effectiveAt: timestamp("effective_at", { withTimezone: true, mode: "date" }).notNull(),
+    replacementModelId: text("replacement_model_id"),
+    sourceKind: text("source_kind").$type<"provider" | "operator">().notNull(),
+    sourceReference: text("source_reference").notNull(),
+    reason: text("reason"),
+    recordedBy: text("recorded_by").notNull(),
+    recordedAt: timestamp("recorded_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("model_lifecycle_records_lookup_idx").on(table.kind, table.providerKey, table.modelId, table.recordedAt, table.id),
+  ],
+);
+
 export type TranscriberConfig = {
   provider: "deepgram" | "assembly-ai" | "whisper" | "gladia" | "speechmatics";
   model: string;
