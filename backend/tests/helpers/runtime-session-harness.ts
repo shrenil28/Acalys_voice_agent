@@ -35,6 +35,7 @@ export function sessionHarness(options: {
     onError() {},
     async publishAudio() {},
     async clearPublishedAudio() {},
+    async awaitPlayout() { return "played" as const; },
     async close() {},
   };
 

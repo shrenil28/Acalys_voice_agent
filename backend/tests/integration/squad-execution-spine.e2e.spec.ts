@@ -95,6 +95,7 @@ describe.sequential("Squad execution spine", () => {
       onError: () => undefined,
       publishAudio: vi.fn(async () => undefined),
       clearPublishedAudio: vi.fn(async () => undefined),
+      awaitPlayout: vi.fn(async () => "played" as const),
       close: vi.fn(async () => undefined),
     };
 

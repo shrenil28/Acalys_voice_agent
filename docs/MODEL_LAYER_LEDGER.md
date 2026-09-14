@@ -876,3 +876,66 @@ Branch `phase/model-layer-m3-adapter-factory-streaming`.
 | Chunk/format engine, `<flush />`, TTS cache | M3C and M3D |
 | Usage recorded per Call | M8, which consumes the `usage` event |
 | Splitting `ProviderVoiceAdapter` into one adapter per provider | M3, with the voice providers of M7e |
+
+### M3A result
+
+Accepted 14 September 2026: PR #51, merged to `main` as `61f7b58`.
+
+- **First head `1602044`:** Playwright failed `files-knowledge-base.spec.ts` on a pre-existing defect: Tool editor rows remounted when the server renamed a new row's id. That defect was fixed separately in #52 (`2406fa9`).
+- **Merged head `4a41122`:** `main` was merged in without force, and all six jobs were reproduced locally.
+  - backend integration first failed 1 of 1489: `call-dispatch-claim-concurrency.e2e.spec.ts` hit "canceling statement due to user request" on a slow post-reboot run. The spec then passed alone 3/3 and on a quiet full rerun, 105 files / 1489 tests.
+  - Playwright passed 52/52.
+  - The gateway smoke passed once the local harness passed the TLS proxy its port variables.
+
+---
+
+## M3B: history holds only what the caller heard
+
+Branch `phase/model-layer-m3b-streaming-speech`.
+
+### Decision (owner, 14 September 2026): the barge-in truth invariant
+
+After an interruption, canonical assistant conversation history must contain only assistant content whose audio was confirmed played to the caller. Content that was generated but not heard must never influence a later model turn. Tool effects remain independently durable. Cancellation, playback accounting and history truncation must be race-safe, crash-safe and deterministic.
+
+### Why a rule was needed now
+
+Before M3B, `respond()` committed an assistant message only after the whole utterance synthesized without an abort, so an interrupted reply was recorded as nothing. Speaking from the model stream (M3B's second slice) makes part of a reply audible before it ends, which forces the question of what a barge-in leaves in history. This slice answers it before any streaming reaches a caller.
+
+### What this slice adds
+
+- **Playout confirmation:** `RealtimeSession.awaitPlayout(signal)` returns `"played"` or `"cleared"`.
+  - Publishing a frame is not hearing it: LiveKit's `AudioSource` holds a 250 ms queue that a barge-in discards.
+  - `PlayoutTracker` (`adapters/playout-tracker.ts`) wraps `waitForPlayout()`/`clearQueue()` with a clear epoch. `waitForPlayout()` also resolves on a clear, so the epoch is the only thing that separates played from discarded.
+  - Every clear goes through the tracker.
+- **`SpeechSegmenter`** (`speech-segmenter.ts`) cuts a reply at sentence ends once a segment is at least 20 characters, and at the last space when a segment reaches 400.
+  - It is deterministic: the same text produces the same segments however the stream was chunked, so what history records never depends on network timing.
+- **`respond()`:**
+  - Speaks one segment at a time through the existing voice plan. A retry or fallback restarts only that segment, and recovery is still refused once any audio has played.
+  - Confirms each segment's playout; a segment joins the heard text only on `"played"`.
+  - Commits exactly the heard segments once, in `finally`, whatever ended the reply: completion, a barge-in, or a voice failure after some segments played.
+  - A caller's next turn waits on this turn through `inputTail`, so it always reads history with the heard text in it.
+- **Crash-safety:** a crash before the commit loses the heard text. That is the safe direction, because nothing unheard is ever written. A replayed commit is a no-op, since `transcript-capture.service.ts` inserts messages with `onConflictDoNothing` on the id derived from attempt and ordinal.
+
+### Evidence
+
+| Check | Result |
+| --- | --- |
+| `playout-tracker.spec.ts` (5): drain is played; a clear that also resolves the wait is cleared; an abort is cleared; a pre-aborted signal is cleared; a later wait after a clear confirms normally | executed-pass |
+| `speech-segmenter.spec.ts` (6): sentence cuts, chunking-independence, no tiny fragments, release only at a certain end, run-on cap without loss, newlines and blanks | executed-pass |
+| `runtime-session.spec.ts` barge-in truth (4): full reply commits all segments; a barge-in commits only played segments and the next model request never sees the discarded one; nothing played commits nothing; a voice failure after playout keeps the heard segments without recovery | executed-pass |
+| Backend typecheck and lint | executed-pass |
+| Backend unit suite (122 files, 1515 tests) | executed-pass |
+| Session, handoff, voicemail and harness-based integration specs (10 files, 229 tests); `squad-execution-spine.e2e.spec.ts` (13) | executed-pass |
+| Mutation: ignore the clear epoch | executed-fail as intended (2 tests) |
+| Mutation: commit the generated reply instead of the heard segments | executed-fail as intended (2 tests) |
+| Mutation: count a segment as heard without confirming playout | executed-fail as intended ("commits nothing when the first segment never played") |
+| Mutation: commit only when the reply completes | executed-fail as intended (2 tests) |
+| Every `ci.yml` job reproduced locally on the exact head | pending |
+
+### Not in this slice, and where it goes
+
+| Item | Where |
+| --- | --- |
+| The session speaking from `StreamingModelAdapter.stream()` as text arrives (time to first audio), feeding the segmenter with deltas | M3B, next slice |
+| A tool-call turn's pre-tool assistant message still carries the generated text; confining it to heard text needs the streamed turn | M3B, next slice |
+| Sentence rules replaced by the chunk/format plan (`punctuationBoundaries`, `minCharacters`, formatters) | M3C |

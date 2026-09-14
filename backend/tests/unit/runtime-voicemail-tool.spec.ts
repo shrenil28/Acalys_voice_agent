@@ -166,6 +166,7 @@ function harness(voicemailTools: ResolvedVoicemailTool[], variables: Record<stri
     onParticipantLeft: () => undefined,
     onError: () => undefined,
     publishAudio: vi.fn(async () => undefined), clearPublishedAudio: vi.fn(async () => undefined), close: vi.fn(async () => undefined),
+    awaitPlayout: vi.fn(async () => "played" as const),
   };
   const transcriber: TranscriberSession = {
     onTranscript: (handler) => { transcriptHandler = handler; },
