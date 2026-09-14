@@ -51,6 +51,30 @@ function enumValues(prop) {
   return [...new Set(members.flatMap((member) => member.enum ?? []))];
 }
 
+/**
+ * The reference default as the spec states it: the `default` keyword, or an `@default` tag in the
+ * description (how most of the reference platform's defaults are written).
+ *
+ * A tag becomes a value only when it reads as one exactly -- a number, true/false, a quoted string,
+ * or a JSON literal. Anything else ("5 seconds", "{ position: -1 }") is kept as `defaultText` and
+ * never compared: an unreadable default must not make a field look unchanged.
+ */
+function defaultOf(prop) {
+  if (prop.default !== undefined) return { default: prop.default };
+  const match = /@default\s+([^\n]+)/.exec(prop.description ?? "");
+  if (!match) return {};
+  const text = match[1].trim();
+  if (/^-?\d+(\.\d+)?$/.test(text)) return { default: Number(text) };
+  if (text === "true" || text === "false") return { default: text === "true" };
+  const quoted = /^'([^']*)'$|^"([^"]*)"$/.exec(text);
+  if (quoted) return { default: quoted[1] ?? quoted[2] };
+  try {
+    return { default: JSON.parse(text) };
+  } catch {
+    return { defaultText: text };
+  }
+}
+
 /** The JSON type the property carries, looking through a single-member `allOf` wrapper. */
 function jsonType(prop) {
   if (prop.type) return prop.type;
@@ -98,7 +122,7 @@ for (const schema of order) {
       enum: enumValues(prop),
       // The reference default, when the spec states one. A field left at its default changes nothing,
       // so omitting it on import is never blocking.
-      ...(prop.default === undefined ? {} : { default: prop.default }),
+      ...defaultOf(prop),
     });
   }
 }
@@ -145,8 +169,10 @@ export type VapiAssistantField = {
   /** Schemas the field's value may be; more than one means a union. */
   readonly refs: readonly string[];
   readonly enum: readonly unknown[];
-  /** The reference default, when the spec states one. */
+  /** The reference default, when the spec states one as a readable value. */
   readonly default?: unknown;
+  /** A default the spec states only in prose; never compared. */
+  readonly defaultText?: string;
 };
 
 export type VapiAssistantUnion = {

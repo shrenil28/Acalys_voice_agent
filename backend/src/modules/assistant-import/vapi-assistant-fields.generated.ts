@@ -11,8 +11,10 @@ export type VapiAssistantField = {
   /** Schemas the field's value may be; more than one means a union. */
   readonly refs: readonly string[];
   readonly enum: readonly unknown[];
-  /** The reference default, when the spec states one. */
+  /** The reference default, when the spec states one as a readable value. */
   readonly default?: unknown;
+  /** A default the spec states only in prose; never compared. */
+  readonly defaultText?: string;
 };
 
 export type VapiAssistantUnion = {
@@ -26,7 +28,7 @@ export const VAPI_ASSISTANT_INVENTORY_SPEC = {
   "source": "https://api.vapi.ai/api-json",
   "root": "CreateAssistantDTO",
   "sha256": "cdbbb87411a5974ff9b8ec02dd3bf242adc71522b4287d6eda8e16f4bd22b1b3",
-  "fieldsSha256": "f75e575acc1b5d9edfec6507af40a7d0e3e1152036dc38e29ed92f94d503e6ff",
+  "fieldsSha256": "746312b9c5065987e334a972f0985dfc9eba8fc784522494e59d45186965c16c",
   "schemas": 319,
   "fields": 1780
 } as const;
@@ -137,7 +139,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
       "assistant-speaks-first",
       "assistant-speaks-first-with-model-generated-message",
       "assistant-waits-for-user"
-    ]
+    ],
+    "default": "assistant-speaks-first"
   },
   {
     "schema": "CreateAssistantDTO",
@@ -225,7 +228,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "defaultText": "600 (10 minutes)"
   },
   {
     "schema": "CreateAssistantDTO",
@@ -244,7 +248,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "CreateAssistantDTO",
@@ -511,7 +516,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0.4
   },
   {
     "schema": "AssemblyAITranscriber",
@@ -519,7 +525,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "AssemblyAITranscriber",
@@ -527,7 +534,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0.7
   },
   {
     "schema": "AssemblyAITranscriber",
@@ -535,7 +543,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 160
   },
   {
     "schema": "AssemblyAITranscriber",
@@ -551,7 +560,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 400
   },
   {
     "schema": "AssemblyAITranscriber",
@@ -559,7 +569,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "AssemblyAITranscriber",
@@ -571,7 +582,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
       "max_accuracy",
       "min_latency",
       "balanced"
-    ]
+    ],
+    "default": "balanced"
   },
   {
     "schema": "AssemblyAITranscriber",
@@ -626,7 +638,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
       "universal-streaming-english",
       "universal-streaming-multilingual",
       "universal-3-5-pro"
-    ]
+    ],
+    "default": "universal-streaming-english"
   },
   {
     "schema": "AssemblyAITranscriber",
@@ -1082,7 +1095,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "DeepgramTranscriber",
@@ -1090,7 +1104,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "DeepgramTranscriber",
@@ -1111,7 +1126,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0.4
   },
   {
     "schema": "DeepgramTranscriber",
@@ -1119,7 +1135,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0.7
   },
   {
     "schema": "DeepgramTranscriber",
@@ -1127,7 +1144,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 5000
   },
   {
     "schema": "DeepgramTranscriber",
@@ -1159,7 +1177,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 10
   },
   {
     "schema": "DeepgramTranscriber",
@@ -1709,7 +1728,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0.4
   },
   {
     "schema": "GladiaTranscriber",
@@ -3618,7 +3638,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "AnthropicModel",
@@ -3626,7 +3647,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "AnthropicBedrockModel",
@@ -3788,7 +3810,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "AnthropicBedrockModel",
@@ -3796,7 +3819,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "AnyscaleModel",
@@ -3908,7 +3932,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "AnyscaleModel",
@@ -3916,7 +3941,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "CerebrasModel",
@@ -4031,7 +4057,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "CerebrasModel",
@@ -4039,7 +4066,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "CustomLLMModel",
@@ -4195,7 +4223,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "CustomLLMModel",
@@ -4203,7 +4232,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "DeepInfraModel",
@@ -4315,7 +4345,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "DeepInfraModel",
@@ -4323,7 +4354,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "DeepSeekModel",
@@ -4438,7 +4470,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "DeepSeekModel",
@@ -4446,7 +4479,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "GoogleModel",
@@ -4586,7 +4620,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "GoogleModel",
@@ -4594,7 +4629,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "GroqModel",
@@ -4721,7 +4757,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "GroqModel",
@@ -4729,7 +4766,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "InflectionAIModel",
@@ -4843,7 +4881,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "InflectionAIModel",
@@ -4851,7 +4890,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "MinimaxLLMModel",
@@ -4965,7 +5005,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "MinimaxLLMModel",
@@ -4973,7 +5014,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "OpenAIModel",
@@ -5238,7 +5280,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
       "gpt-4.1:australiaeast",
       "gpt-4o:australiaeast",
       "gpt-5.4-mini:australiaeast"
-    ]
+    ],
+    "defaultText": "undefined"
   },
   {
     "schema": "OpenAIModel",
@@ -5414,7 +5457,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "enum": [
       "strip-parameters-with-unsupported-validation",
       "strip-unsupported-validation"
-    ]
+    ],
+    "defaultText": "`strip-unsupported-validation`"
   },
   {
     "schema": "OpenAIModel",
@@ -5425,7 +5469,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "enum": [
       "in_memory",
       "24h"
-    ]
+    ],
+    "defaultText": "undefined (uses API default which is 'in_memory')"
   },
   {
     "schema": "OpenAIModel",
@@ -5433,7 +5478,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "string",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "defaultText": "undefined"
   },
   {
     "schema": "OpenAIModel",
@@ -5472,7 +5518,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "OpenAIModel",
@@ -5480,7 +5527,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "OpenRouterModel",
@@ -5592,7 +5640,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "OpenRouterModel",
@@ -5600,7 +5649,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "PerplexityAIModel",
@@ -5712,7 +5762,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "PerplexityAIModel",
@@ -5720,7 +5771,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "TogetherAIModel",
@@ -5832,7 +5884,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "TogetherAIModel",
@@ -5840,7 +5893,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "XaiModel",
@@ -5961,7 +6015,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "XaiModel",
@@ -5969,7 +6024,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "VapiModel",
@@ -6102,7 +6158,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "VapiModel",
@@ -6110,7 +6167,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "AzureVoice",
@@ -6601,7 +6659,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "ElevenLabsVoice",
@@ -8646,7 +8705,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "enum": [
       "audio",
       "transcript"
-    ]
+    ],
+    "defaultText": "'audio' (audio detection)"
   },
   {
     "schema": "OpenAIVoicemailDetectionPlan",
@@ -8686,7 +8746,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "enum": [
       "audio",
       "transcript"
-    ]
+    ],
+    "defaultText": "'audio' (audio detection)"
   },
   {
     "schema": "TwilioVoicemailDetectionPlan",
@@ -8712,7 +8773,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
       "machine_end_beep",
       "machine_end_silence",
       "machine_end_other"
-    ]
+    ],
+    "defaultText": "{Array} ['machine_end_beep', 'machine_end_silence']"
   },
   {
     "schema": "TwilioVoicemailDetectionPlan",
@@ -8720,7 +8782,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "TwilioVoicemailDetectionPlan",
@@ -8728,7 +8791,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 30
   },
   {
     "schema": "TwilioVoicemailDetectionPlan",
@@ -8736,7 +8800,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 2400
   },
   {
     "schema": "TwilioVoicemailDetectionPlan",
@@ -8744,7 +8809,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 1200
   },
   {
     "schema": "TwilioVoicemailDetectionPlan",
@@ -8752,7 +8818,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 5000
   },
   {
     "schema": "VapiVoicemailDetectionPlan",
@@ -8792,7 +8859,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "enum": [
       "audio",
       "transcript"
-    ]
+    ],
+    "defaultText": "'audio' (audio detection)"
   },
   {
     "schema": "TransportConfigurationTwilio",
@@ -8810,7 +8878,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 60
   },
   {
     "schema": "TransportConfigurationTwilio",
@@ -8818,7 +8887,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "TransportConfigurationTwilio",
@@ -8829,7 +8899,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "enum": [
       "mono",
       "dual"
-    ]
+    ],
+    "default": "mono"
   },
   {
     "schema": "LangfuseObservabilityPlan",
@@ -9244,7 +9315,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "CreateByoSipTrunkCredentialDTO",
@@ -10948,7 +11020,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "string",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "defaultText": "UUID"
   },
   {
     "schema": "SessionCreatedHook",
@@ -10976,7 +11049,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "string",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "defaultText": "UUID"
   },
   {
     "schema": "CompliancePlan",
@@ -11041,7 +11115,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 2
   },
   {
     "schema": "AnalysisPlan",
@@ -11097,7 +11172,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "ArtifactPlan",
@@ -11108,7 +11184,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "enum": [
       "wav;l16",
       "mp3"
-    ]
+    ],
+    "default": "wav;l16"
   },
   {
     "schema": "ArtifactPlan",
@@ -11116,7 +11193,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "ArtifactPlan",
@@ -11124,7 +11202,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "ArtifactPlan",
@@ -11140,7 +11219,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "ArtifactPlan",
@@ -11148,7 +11228,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "string",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": "/"
   },
   {
     "schema": "ArtifactPlan",
@@ -11156,7 +11237,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "ArtifactPlan",
@@ -11164,7 +11246,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "ArtifactPlan",
@@ -11172,7 +11255,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "ArtifactPlan",
@@ -11190,7 +11274,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "string",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": "/"
   },
   {
     "schema": "ArtifactPlan",
@@ -11234,7 +11319,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "string",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": "/"
   },
   {
     "schema": "StartSpeakingPlan",
@@ -11242,7 +11328,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0.4
   },
   {
     "schema": "StartSpeakingPlan",
@@ -11276,7 +11363,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
       "CustomerCustomEndpointingRule",
       "BothCustomEndpointingRule"
     ],
-    "enum": []
+    "enum": [],
+    "default": []
   },
   {
     "schema": "StartSpeakingPlan",
@@ -11294,7 +11382,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "StopSpeakingPlan",
@@ -11302,7 +11391,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0.2
   },
   {
     "schema": "StopSpeakingPlan",
@@ -11310,7 +11400,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 1
   },
   {
     "schema": "StopSpeakingPlan",
@@ -11380,7 +11471,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "MonitorPlan",
@@ -11388,7 +11480,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "MonitorPlan",
@@ -11396,7 +11489,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "MonitorPlan",
@@ -11404,7 +11498,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "MonitorPlan",
@@ -11412,7 +11507,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "array",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": []
   },
   {
     "schema": "Server",
@@ -11420,7 +11516,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 20
   },
   {
     "schema": "Server",
@@ -11436,7 +11533,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "Server",
@@ -11470,7 +11568,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "refs": [
       "BackoffPlan"
     ],
-    "enum": []
+    "enum": [],
+    "defaultText": "undefined (the request will not be retried)"
   },
   {
     "schema": "KeypadInputPlan",
@@ -11478,7 +11577,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "KeypadInputPlan",
@@ -11486,7 +11586,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 2
   },
   {
     "schema": "KeypadInputPlan",
@@ -11646,7 +11747,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 20
   },
   {
     "schema": "CreateApiRequestToolDTO",
@@ -11718,7 +11820,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "refs": [
       "BackoffPlan"
     ],
-    "enum": []
+    "enum": [],
+    "defaultText": "undefined (the request will not be retried)"
   },
   {
     "schema": "CreateApiRequestToolDTO",
@@ -11869,7 +11972,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 10
   },
   {
     "schema": "CreateCodeToolDTO",
@@ -13339,7 +13443,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "ChunkPlan",
@@ -13347,7 +13452,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 30
   },
   {
     "schema": "ChunkPlan",
@@ -13706,7 +13812,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "string",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": "/"
   },
   {
     "schema": "SipTrunkGateway",
@@ -13722,7 +13829,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 5060
   },
   {
     "schema": "SipTrunkGateway",
@@ -13730,7 +13838,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 32
   },
   {
     "schema": "SipTrunkGateway",
@@ -13738,7 +13847,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "SipTrunkGateway",
@@ -13746,7 +13856,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "SipTrunkGateway",
@@ -13759,7 +13870,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
       "tcp",
       "tls",
       "udp"
-    ]
+    ],
+    "defaultText": "udp"
   },
   {
     "schema": "SipTrunkGateway",
@@ -13767,7 +13879,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "SipTrunkOutboundAuthenticationPlan",
@@ -13833,7 +13946,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "string",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": "/"
   },
   {
     "schema": "OAuth2AuthenticationPlan",
@@ -13987,7 +14101,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "string",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": "/"
   },
   {
     "schema": "BucketPlan",
@@ -14449,7 +14564,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "enum": [
       "onUserSpeech",
       "never"
-    ]
+    ],
+    "defaultText": "never"
   },
   {
     "schema": "CustomerSpeechTimeoutOptions",
@@ -14457,7 +14573,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": true,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 7.5
   },
   {
     "schema": "CustomerSpeechTimeoutOptions",
@@ -14465,7 +14582,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 3
   },
   {
     "schema": "SecurityFilterPlan",
@@ -14728,7 +14846,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "SummaryPlan",
@@ -14736,7 +14855,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "defaultText": "5 seconds"
   },
   {
     "schema": "StructuredDataPlan",
@@ -14752,7 +14872,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "StructuredDataPlan",
@@ -14770,7 +14891,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "defaultText": "5 seconds"
   },
   {
     "schema": "StructuredDataMultiPlan",
@@ -14821,7 +14943,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "SuccessEvaluationPlan",
@@ -14829,7 +14952,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "defaultText": "5 seconds"
   },
   {
     "schema": "TranscriptPlan",
@@ -14837,7 +14961,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "TranscriptPlan",
@@ -14845,7 +14970,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "string",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": "AI"
   },
   {
     "schema": "TranscriptPlan",
@@ -14853,7 +14979,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "string",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": "User"
   },
   {
     "schema": "CreateStructuredOutputDTO",
@@ -15017,7 +15144,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "string",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": "20 + 500 * sqrt(x) + 2500 * x^3"
   },
   {
     "schema": "CustomEndpointingModelSmartEndpointingPlan",
@@ -15067,7 +15195,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "refs": [
       "RegexOption"
     ],
-    "enum": []
+    "enum": [],
+    "default": []
   },
   {
     "schema": "AssistantCustomEndpointingRule",
@@ -15103,7 +15232,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "refs": [
       "RegexOption"
     ],
-    "enum": []
+    "enum": [],
+    "default": []
   },
   {
     "schema": "CustomerCustomEndpointingRule",
@@ -15139,7 +15269,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "refs": [
       "RegexOption"
     ],
-    "enum": []
+    "enum": [],
+    "default": []
   },
   {
     "schema": "BothCustomEndpointingRule",
@@ -15157,7 +15288,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "refs": [
       "RegexOption"
     ],
-    "enum": []
+    "enum": [],
+    "default": []
   },
   {
     "schema": "BothCustomEndpointingRule",
@@ -15173,7 +15305,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0.1
   },
   {
     "schema": "TranscriptionEndpointingPlan",
@@ -15181,7 +15314,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 1.5
   },
   {
     "schema": "TranscriptionEndpointingPlan",
@@ -15189,7 +15323,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0.5
   },
   {
     "schema": "BackoffPlan",
@@ -15200,7 +15335,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "enum": [
       "fixed",
       "exponential"
-    ]
+    ],
+    "defaultText": "fixed"
   },
   {
     "schema": "BackoffPlan",
@@ -15208,7 +15344,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": true,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0
   },
   {
     "schema": "BackoffPlan",
@@ -15253,7 +15390,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0.4
   },
   {
     "schema": "FallbackAssemblyAITranscriber",
@@ -15261,7 +15399,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "FallbackAssemblyAITranscriber",
@@ -15269,7 +15408,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0.7
   },
   {
     "schema": "FallbackAssemblyAITranscriber",
@@ -15277,7 +15417,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 160
   },
   {
     "schema": "FallbackAssemblyAITranscriber",
@@ -15293,7 +15434,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 400
   },
   {
     "schema": "FallbackAssemblyAITranscriber",
@@ -15301,7 +15443,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "FallbackAssemblyAITranscriber",
@@ -15313,7 +15456,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
       "max_accuracy",
       "min_latency",
       "balanced"
-    ]
+    ],
+    "default": "balanced"
   },
   {
     "schema": "FallbackAssemblyAITranscriber",
@@ -15368,7 +15512,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
       "universal-streaming-english",
       "universal-streaming-multilingual",
       "universal-3-5-pro"
-    ]
+    ],
+    "default": "universal-streaming-english"
   },
   {
     "schema": "FallbackAssemblyAITranscriber",
@@ -15794,7 +15939,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "FallbackDeepgramTranscriber",
@@ -15802,7 +15948,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "FallbackDeepgramTranscriber",
@@ -15823,7 +15970,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0.4
   },
   {
     "schema": "FallbackDeepgramTranscriber",
@@ -15831,7 +15979,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0.7
   },
   {
     "schema": "FallbackDeepgramTranscriber",
@@ -15839,7 +15988,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 5000
   },
   {
     "schema": "FallbackDeepgramTranscriber",
@@ -15871,7 +16021,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 10
   },
   {
     "schema": "FallbackElevenLabsTranscriber",
@@ -16401,7 +16552,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 0.4
   },
   {
     "schema": "FallbackGladiaTranscriber",
@@ -17782,7 +17934,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "ToolMessageComplete",
@@ -17839,7 +17992,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "ToolMessageFailed",
@@ -18044,7 +18198,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
       "LiquidCondition",
       "GroupCondition"
     ],
-    "enum": []
+    "enum": [],
+    "defaultText": "[] - Empty array means tool always executes"
   },
   {
     "schema": "CodeToolEnvironmentVariable",
@@ -18404,7 +18559,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
       "swap-system-message-in-history",
       "swap-system-message-in-history-and-remove-transfer-tool-messages",
       "delete-history"
-    ]
+    ],
+    "default": "rolling-history"
   },
   {
     "schema": "TransferDestinationAssistant",
@@ -18491,7 +18647,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "refs": [
       "TransferPlan"
     ],
-    "enum": []
+    "enum": [],
+    "defaultText": "`transferPlan.mode='blind-transfer'`"
   },
   {
     "schema": "TransferDestinationNumber",
@@ -18553,7 +18710,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "refs": [
       "TransferPlan"
     ],
-    "enum": []
+    "enum": [],
+    "defaultText": "`transferPlan.mode='blind-transfer'`"
   },
   {
     "schema": "TransferDestinationSip",
@@ -19370,7 +19528,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": true
   },
   {
     "schema": "FormatPlan",
@@ -19378,7 +19537,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": 2025
   },
   {
     "schema": "FormatPlan",
@@ -19389,7 +19549,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
       "ExactReplacement",
       "RegexReplacement"
     ],
-    "enum": []
+    "enum": [],
+    "default": []
   },
   {
     "schema": "FormatPlan",
@@ -19415,7 +19576,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
       "phoneNumber",
       "number",
       "stripAsterisk"
-    ]
+    ],
+    "defaultText": "undefined"
   },
   {
     "schema": "FallbackAzureVoice",
@@ -19930,7 +20092,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "FallbackElevenLabsVoice",
@@ -21975,7 +22138,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": true,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "TextContent",
@@ -22262,7 +22426,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "refs": [
       "MessageTarget"
     ],
-    "enum": []
+    "enum": [],
+    "defaultText": "{ position: -1 }"
   },
   {
     "schema": "RegexCondition",
@@ -22270,7 +22435,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "LiquidCondition",
@@ -22514,7 +22680,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
       "assistant-speaks-first",
       "assistant-speaks-first-with-model-generated-message",
       "assistant-waits-for-user"
-    ]
+    ],
+    "default": "assistant-speaks-first"
   },
   {
     "schema": "AssistantOverrides",
@@ -22602,7 +22769,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "defaultText": "600 (10 minutes)"
   },
   {
     "schema": "AssistantOverrides",
@@ -22621,7 +22789,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "AssistantOverrides",
@@ -22972,7 +23141,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
       "warm-transfer-wait-for-operator-to-speak-first-and-then-say-message",
       "warm-transfer-wait-for-operator-to-speak-first-and-then-say-summary",
       "warm-transfer-experimental"
-    ]
+    ],
+    "default": "blind-transfer"
   },
   {
     "schema": "TransferPlan",
@@ -23041,7 +23211,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
       "ContextEngineeringPlanNone",
       "ContextEngineeringPlanAll"
     ],
-    "enum": []
+    "enum": [],
+    "defaultText": "{ type: 'all' }"
   },
   {
     "schema": "TransferPlan",
@@ -23067,7 +23238,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "boolean",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "default": false
   },
   {
     "schema": "TransferPlan",
@@ -23186,7 +23358,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "refs": [
       "RegexOption"
     ],
-    "enum": []
+    "enum": [],
+    "default": []
   },
   {
     "schema": "RegexReplacement",
@@ -23316,7 +23489,8 @@ export const VAPI_ASSISTANT_FIELDS: readonly VapiAssistantField[] = [
     "required": false,
     "type": "number",
     "refs": [],
-    "enum": []
+    "enum": [],
+    "defaultText": "-1 (most recent message)"
   },
   {
     "schema": "SquadMemberDTO",

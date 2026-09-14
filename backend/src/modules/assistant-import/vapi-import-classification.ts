@@ -52,7 +52,9 @@ const designed = (round: ImportRound, home: string, blocking: ImportBlocking, re
 const excluded = (blocking: ImportBlocking, reason: string): ImportClassification => ({ status: "excluded", blocking, reason });
 const perMember = (note: string): ImportClassification => implemented(PER_MEMBER, note);
 
-const UNRESOLVED = "A Vapi id never resolves inside Acalys; reference the Acalys resource instead.";
+/** The reason every unresolvable reference carries, so the converter reports it as `unresolved_reference`. */
+export const UNRESOLVED_REFERENCE_REASON = "A Vapi id never resolves inside Acalys; reference the Acalys resource instead.";
+const UNRESOLVED = UNRESOLVED_REFERENCE_REASON;
 const POST_CALL = "Post-call analysis settings, built with the post-call round.";
 const SPEECH = "Speech pipeline behaviour, built with the speech pipeline round (M4).";
 const TOOLS_I3 = "Inline Vapi Tools become reusable Acalys Tools, created and bound by apply (owner decision); converted in I3.";
