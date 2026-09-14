@@ -154,6 +154,22 @@ describe("a handoff on a live session", () => {
     expect(effective.tools.definitions).toHaveLength(effectiveCount);
   });
 
+  it("declares a handoff after-result, since it can be refused, and keeps other Tools' declared policies", () => {
+    // The realtime tool/speech invariant: "I'll transfer you now" is a claim the handoff's result
+    // decides, so words beside it may play only after that result.
+    const h = harness({
+      entrySnapshot: snapshot("greeter", {
+        tools: [{ type: "endCall" as const, name: "End Call", description: "", enabled: true, functionName: "hang_up" }],
+      }),
+    });
+    const effective = (h.session as unknown as {
+      effectiveTurnTools(): { tools: { speechPolicy(name: string): string | undefined } };
+    }).effectiveTurnTools();
+    expect(effective.tools.speechPolicy("handoff_to_specialist")).toBe("after-result");
+    expect(effective.tools.speechPolicy("hang_up")).toBe("safe-preamble");
+    expect(effective.tools.speechPolicy("never_advertised")).toBeUndefined();
+  });
+
   it("rejects an effective set one tool beyond the limit", () => {
     const tools = Array.from({ length: 100 }, (_, index) => ({
       type: "endCall" as const,

@@ -513,6 +513,8 @@ describe.sequential("durable Call log artifact", () => {
     const PLAIN_CUSTOMER_CONTENT = "the cardholder is Dana Whitfield born 1984-07-02 card 4111111111111111";
     const tools: RuntimeToolSet = {
       definitions: [{ name: "lookup_account", description: "Look up an account.", parameters: { type: "object", properties: {} } }],
+      // An external lookup: words beside it may claim what its result decides.
+      speechPolicy: () => "after-result",
       async execute() {
         return { output: `${PLAIN_CUSTOMER_CONTENT} (token ${SECRET})`, isError: false };
       },
@@ -551,6 +553,7 @@ describe.sequential("durable Call log artifact", () => {
 
     const tools: RuntimeToolSet = {
       definitions: [{ name: "charge_card", description: "Charge.", parameters: { type: "object", properties: {} } }],
+      speechPolicy: () => "after-result",
       async execute() {
         return { output: "upstream 502: <html>gateway error at https://psp.internal/charge?key=abcd1234</html>", isError: true };
       },
@@ -609,6 +612,7 @@ describe.sequential("durable Call log artifact", () => {
 
     const tools: RuntimeToolSet = {
       definitions: [{ name: "ping", description: "Ping.", parameters: { type: "object", properties: {} } }],
+      speechPolicy: () => "after-result",
       async execute() { return { output: "pong", isError: false }; },
     };
     const { session, harness } = await loggedSession({

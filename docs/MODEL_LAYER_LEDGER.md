@@ -968,4 +968,39 @@ This predates M3B and was listed as deferred in the first slice. No existing tes
 | Mutation: speak the words with `record: false` again | executed-fail as intended (1 test) |
 | Full backend unit suite, `squad-execution-spine.e2e.spec.ts`, and every `ci.yml` job on the exact head | pending |
 
-**Still in this slice's scope:** the session speaking from `StreamingModelAdapter.stream()` as text arrives (time to first audio), feeding the segmenter with deltas.
+### Decision (owner, 14 September 2026): the realtime tool/speech invariant
+
+> Stream assistant speech as early as safely possible. Tool availability alone must not disable streaming. Each executable Tool declares a speech policy. Speech-safe preambles may play immediately; result-dependent claims may play only after the relevant Tool result; speech-exclusive tools such as voicemail must hold all model-generated audio until the turn resolves. If an exclusive Tool is selected, discard speculative model audio and play only the Tool-authorized audio.
+
+**How it is applied.**
+- Model generation and speech synthesis always run as early as possible. A policy only decides when synthesized audio may be *played*, or whether it is discarded.
+- Policies are declared where each Tool is built (`RuntimeToolSet.speechPolicy(name)`). They are never inferred from what the model said.
+
+### Speech policies declared (this slice)
+
+| Tool kind | Policy | Why |
+| --- | --- | --- |
+| Inline `endCall` | `safe-preamble` | A farewell before hanging up asserts nothing a result could contradict. |
+| Reusable HTTP Tool | `after-result` | Its output is external data, and the words beside it may claim what that data decides. |
+| Voicemail Tool | `exclusive` | Model words must never reach a mailbox. Only the configured message is Tool-authorized. |
+| Squad handoff Tool | `after-result` | A handoff can be refused or aborted, and "I'll transfer you now" would then be false. **This is an interpretation, flagged to the owner.** |
+
+- `INLINE_TOOL_SPEECH_POLICIES` holds the inline types. A sync test fails if any entry of `EXECUTABLE_TOOL_TYPES` lacks a declared policy.
+- A name that was never advertised has no policy, because calling it is a model error that is reported back.
+
+| Check | Result |
+| --- | --- |
+| `runtime-tool-speech-policy.spec.ts` (6): each declared policy; nothing declared for an unadvertised name; every advertised Tool and every executable inline type has a policy | executed-pass |
+| `runtime-session-handoff.spec.ts`: the handoff is after-result, and inline Tools keep their declared policy through `effectiveTurnTools()` (26 in the file) | executed-pass |
+| Tool-set specs (`runtime-http-tools`, `runtime-voicemail-tool`, `runtime-tool-prototype-safety`, `runtime-session`, `runtime-session-handoff`, the new policy spec; 117 in total), typecheck and lint | executed-pass |
+| Mutation A: voicemail declared `after-result` | executed-fail as intended (1 test) |
+| Mutation B: HTTP Tools declared `safe-preamble` | executed-fail as intended (1 test) |
+| Mutation C: `endCall` policy removed | executed-fail as intended (3 tests, including both sync tests) |
+| Mutation D: handoff declared `safe-preamble` | executed-fail as intended (1 test) |
+
+**Still in this slice's scope:**
+- **Speak from the stream.** The session speaks from `StreamingModelAdapter.stream()` as text arrives (time to first audio), feeding the segmenter with deltas.
+- **Gate playback by policy.** A playback gate is computed from the policies of the Tools advertised this turn:
+  - `open`: segments play as they are synthesized.
+  - `hold-until-selection`: segments are synthesized and held until the stream shows whether an after-result Tool was selected.
+  - `hold-until-resolved`: when an exclusive Tool is selected, the held model audio is discarded and only the Tool-authorized audio plays.

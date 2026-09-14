@@ -988,6 +988,13 @@ export class RuntimeSession {
       tools: {
         definitions,
         variableBag: this.variableBag,
+        // A handoff can be refused or aborted, so "I'll transfer you now" is a claim its result
+        // decides. Everything else keeps the policy declared where it was built.
+        speechPolicy: (name) => handoffs.has(name)
+          ? "after-result"
+          : appendedSet?.definitions.some((definition) => definition.name === name)
+            ? appendedSet.speechPolicy(name)
+            : this.tools.speechPolicy(name),
         execute: (call) => appendedSet?.definitions.some((definition) => definition.name === call.name)
           ? appendedSet.execute(call)
           : this.tools.execute(call),
