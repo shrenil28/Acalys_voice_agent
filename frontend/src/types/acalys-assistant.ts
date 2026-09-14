@@ -59,7 +59,7 @@ export type VoiceConfig = {
    * Absent from this type before, so the fail-closed persistence allowlist dropped a configured
    * plan from the browser cache as an unknown field.
    */
-  fallbackPlan?: { voices: Omit<VoiceConfig, "fallbackPlan">[] };
+  fallbackPlan?: { voices: Omit<VoiceConfig, "fallbackPlan" | "chunkPlan">[] };
 };
 
 export type ToolType = "endCall" | "transferCall" | "dtmf" | "function" | "ghl" | "make";

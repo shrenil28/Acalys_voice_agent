@@ -70,6 +70,32 @@ const PERSISTABLE_ASSISTANTS = persistedArray(
       speed: persisted,
       stability: persisted,
       similarityBoost: persisted,
+      cachingEnabled: persisted,
+      chunkPlan: persistedObject({
+        enabled: persisted,
+        minCharacters: persisted,
+        punctuationBoundaries: persisted,
+        formatPlan: persistedObject({
+          enabled: persisted,
+          numberToDigitsCutoff: persisted,
+          formattersEnabled: persisted,
+          replacements: persistedArray(
+            persistedObject({
+              type: persisted,
+              key: persisted,
+              regex: persisted,
+              value: persisted,
+              replaceAllEnabled: persisted,
+              options: persistedArray(
+                persistedObject({
+                  type: persisted,
+                  enabled: persisted,
+                }),
+              ),
+            }),
+          ),
+        }),
+      }),
       fallbackPlan: persistedObject({
         voices: persistedArray(
           persistedObject({
@@ -80,6 +106,7 @@ const PERSISTABLE_ASSISTANTS = persistedArray(
             speed: persisted,
             stability: persisted,
             similarityBoost: persisted,
+            cachingEnabled: persisted,
           }),
         ),
       }),

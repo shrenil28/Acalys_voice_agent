@@ -1196,6 +1196,11 @@ This predates M3B and was listed as deferred in the first slice. No existing tes
 2. **The regex-guard test hung the suite instead of failing.** With the guard removed (F2), it ran `(a+)+$` against 40 `a`s plus `b`, which is catastrophic backtracking that blocks the event loop, exactly as it would on a live call.
    - Fix: the test uses a refused pattern that matches instantly, so a missing guard fails fast.
 
+**A defect found by the local frontend CI run, also fixed in this slice:**
+3. **The new voice fields were typed but not persisted in the browser.** The first head (`df77759`) failed `persisted-store-coverage.test.mjs`: `PERSISTABLE_ASSISTANTS` did not declare `voice.cachingEnabled`, `voice.chunkPlan` or its nested format and replacement fields, so the fail-closed browser store would have silently dropped a configured plan.
+   - Fix: every field is declared in `use-assistants.ts`.
+   - The same test exposed a type error: fallback voices were typed as able to carry a `chunkPlan`, which the backend schema does not accept (the plan belongs to the voice as a whole). The fallback type is now `Omit<VoiceConfig, "fallbackPlan" | "chunkPlan">`.
+
 | Check | Result |
 | --- | --- |
 | New chunker spec (18): boundaries, minimum, CJK, `\|\|`, newline, cap, delta-split determinism, every flush form, split tag, a `<` that is not a tag, a tag straddling the cap, repeated tags, chunking disabled | executed-pass |
@@ -1203,6 +1208,8 @@ This predates M3B and was listed as deferred in the first slice. No existing tes
 | New voice schema spec: Vapi's full shape accepted, 11 refusals, merge keeps the plan, resolver defaults | executed-pass |
 | New session tests (6): voice gets the rendering while history keeps the source; the voice's minimum; flush; markup-only chunk; chunking disabled; formatting disabled | executed-pass |
 | Backend contract (103), backend and frontend typecheck, lint | executed-pass |
+| Frontend structure `persisted-store-coverage` (every new voice field persisted; fallback voices carry no chunk plan) | first head executed-fail (defect 3); after the fix, executed-pass |
+| Frontend behavior (41 files, 459 tests) | executed-pass |
 | Mutation S1: voice gets the raw chunk | executed-fail as intended (2 tests) |
 | Mutation S2: history commits the rendering | executed-fail as intended (1 test) |
 | Mutation S3: voice chunk plan ignored | executed-fail as intended (3 tests) |
