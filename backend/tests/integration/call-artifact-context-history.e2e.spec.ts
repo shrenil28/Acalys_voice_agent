@@ -633,8 +633,13 @@ describe.sequential("Call artifact context history", () => {
       // outgoing member asking to leave, the result is the arriving member already holding the
       // call. The attribution is the stamp read at commit time, never anything reconstructed
       // from row order afterwards.
-      expect(rows.find((row) => row.content === TOOL_TURN))
-        .toMatchObject({ role: "assistant", memberName: "greeter", handoffGeneration: 0 });
+      expect(rows.find((row) => row.role === "assistant" && (row.toolCalls?.length ?? 0) > 0))
+        .toMatchObject({ memberName: "greeter", handoffGeneration: 0, content: "" });
+      // The words the model put beside the handoff call are discarded: once ownership moved they
+      // would be the source speaking in the destination's voice, so they are never spoken and
+      // never recorded under either member.
+      expect(rows.some((row) => row.content === TOOL_TURN)).toBe(false);
+      expect(squadSpoken).not.toContain(TOOL_TURN);
       expect(rows.find((row) => row.role === "tool"))
         .toMatchObject({ memberName: "payments", handoffGeneration: 1 });
 

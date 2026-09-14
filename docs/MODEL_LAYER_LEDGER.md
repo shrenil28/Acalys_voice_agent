@@ -1023,6 +1023,24 @@ This predates M3B and was listed as deferred in the first slice. No existing tes
 | Mutation M2: speak streamed words again after the tools | executed-fail as intended (1 test) |
 | Mutation M3: never stream | executed-fail as intended (3 tests) |
 
+### Words beside a handoff call are discarded (this slice)
+
+- **The defect, found by the local CI run.** `call-artifact-context-history.e2e.spec.ts` failed: the model's words beside a handoff call were recorded under the arriving member, generation 1.
+  - Cause: once the tool-turn fix spoke those words after the tools, they played after `applyTransfer` had moved ownership, so they were in the destination's voice and turn.
+  - The playout itself predates M3B; the recording under the destination is new in this slice.
+- **The fix follows the owner's handoff decision.** No source audio begins after ownership commits, and success language comes only from the handoff's lifecycle messages.
+  - When a turn selects a handoff call, `runTurn` never speaks or records the words beside it, whether the handoff succeeds or fails.
+  - On failure the source talks around the tool error on its next model turn, so the caller is not left in silence.
+- **Test change.** The integration test now finds the outgoing member's tool-call message by its tool calls (greeter, generation 0, empty content), and asserts the discarded words were never spoken or recorded.
+
+| Check | Result |
+| --- | --- |
+| New: words beside a successful handoff are never synthesized or recorded; the destination speaks | executed-pass |
+| New: words beside a failed handoff are discarded; the source's next turn speaks | executed-pass |
+| `call-artifact-context-history.e2e.spec.ts` (65) | executed-pass |
+| Runtime session, handoff, voicemail and speech-policy specs (92), typecheck and lint | executed-pass |
+| Mutation H1: speak words beside a handoff after the tools | executed-fail as intended (2 tests) |
+
 **Not yet in this slice:**
 - For held gates, synthesizing speculative audio ahead of the model finishing (a latency optimization within the same safety).
 - Playing held `safe-preamble` words before the tools when an `after-result` Tool is advertised but not selected.

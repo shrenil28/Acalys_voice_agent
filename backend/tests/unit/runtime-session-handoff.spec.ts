@@ -292,6 +292,36 @@ describe("a handoff on a live session", () => {
     expect(spoken.slice(0, 2)).toEqual(["Putting you through.", "Hello, billing here."]);
   });
 
+  it("never speaks or records the words beside a handoff call that succeeded", async () => {
+    // Ownership has moved by the time the tool loop returns: speaking them now would be the source's
+    // commitment in the destination's voice and turn.
+    const h = harness({});
+    h.model.generate
+      .mockResolvedValueOnce({ text: "I'm transferring you now.", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "specialist here", toolCalls: [] });
+    await h.session.start();
+    await h.transcript({ text: "billing please", isFinal: true });
+
+    const spoken = h.voice.synthesize.mock.calls.map((call) => (call[0] as RuntimeVoiceRequest).text);
+    expect(spoken).not.toContain("I'm transferring you now.");
+    expect(spoken).toContain("specialist here");
+    expect(h.session.history().some((message) => message.content === "I'm transferring you now.")).toBe(false);
+  });
+
+  it("discards the words beside a handoff call that failed, and the source talks around the error", async () => {
+    const h = harness({ target: null });
+    h.model.generate
+      .mockResolvedValueOnce({ text: "I'm transferring you now.", toolCalls: [handoffCall()] })
+      .mockResolvedValueOnce({ text: "I can still help you here.", toolCalls: [] });
+    await h.session.start();
+    await h.transcript({ text: "billing please", isFinal: true });
+
+    const spoken = h.voice.synthesize.mock.calls.map((call) => (call[0] as RuntimeVoiceRequest).text);
+    expect(spoken).not.toContain("I'm transferring you now.");
+    expect(spoken).toContain("I can still help you here.");
+    expect(h.session.history().some((message) => message.content === "I'm transferring you now.")).toBe(false);
+  });
+
   it("does not drop the call when the target is gone", async () => {
     // A member that no longer exists is a failed handoff the assistant can talk around.
     const h = harness({ target: null });

@@ -1008,7 +1008,15 @@ export class RuntimeSession {
       // the tools) leaves no unheard words behind.
       // A streamed turn spoke its words before the tools ran (every advertised Tool was a
       // speech-safe preamble), and they are already in history ahead of the calls.
-      if (text && !streaming) await this.respond(text, true, controller);
+      //
+      // Words beside a HANDOFF are never spoken here. A successful handoff has already moved
+      // ownership, so speaking them now would put the source's words in the destination's voice
+      // and turn -- and "I'm transferring you now" after the fact. A refused or failed one
+      // leaves them discarded too: the source continues naturally from the tool result on its
+      // next model turn. What the caller hears around a handoff comes from its configured
+      // lifecycle messages, not from free model text.
+      const handoffSelected = response.toolCalls.some((call) => effective.handoffs.has(call.name));
+      if (text && !streaming && !handoffSelected) await this.respond(text, true, controller);
       if (controller.signal.aborted || this.state !== "running") return;
       if (endsCall) {
         await this.finish("assistant_ended");
