@@ -1569,3 +1569,54 @@ The latency half of the owner decision. Slice 4 decided when speculative speech 
 | Mutation S7: an abort does not stop attempts | executed-fail as intended (1 test) |
 | Mutation S8: a retry re-reads the failed attempt instead of starting a new one | executed-fail as intended (1 test, added after this mutation survived) |
 | Mutation S9: an interrupted reply falls through to the completed log | executed-fail as intended (1 test) |
+
+## M2-import I1: every Vapi Assistant field classified, and the pure converter
+
+**Owner decisions (14 September 2026):**
+- The Vapi import is a one-way "switching from Vapi" door covering the whole Assistant.
+- The preview always succeeds with a complete field-by-field report.
+- An omission is blocking or acknowledgeable.
+- Secrets and inline credentials are never imported.
+- The design must be unique, and give every field a home.
+
+The destination for every field is `docs/VAPI_IMPORT_DESTINATION_MAP.md`, accepted by the owner along with these decisions:
+- inline Tools become reusable Tools;
+- handoff Tools import as a Squad;
+- hooks fold into existing concepts;
+- Workflows and code-running Tools are excluded;
+- the blocking policy stands as drafted.
+
+**What changes:**
+- **`scripts/generate-vapi-assistant-import-inventory.mjs`.**
+  - A separate generator, so the model-layer inventory and its digests never change underneath it.
+  - It walks every field reachable from `CreateAssistantDTO` with no expansion filter: 319 schemas and 1,780 fields.
+  - For each field it records references, enums and union discriminators.
+  - It records the reference default from both the `default` keyword and `@default` description tags: 278 readable, 27 prose-only and never compared.
+- **`vapi-import-classification.ts`.** Each field gets exactly one of four statuses:
+  - `implemented`: a real Acalys home, checked against the create schemas;
+  - `designed`: a named home plus its round;
+  - `excluded`: with an Acalys reason;
+  - `secret`: never imported.
+
+  Blocking is `always`, `when-set` or `never`. Model-layer fields reuse the M2G table. Context overrides give shared shapes their home per top-level field; for example, `Server` under `server` is the Runtime Server, while under a custom voice it stays M7f.
+- **`vapi-assistant-converter.ts`.** Pure and bounded.
+  - Every present field gets one report entry.
+  - The rename table is applied: provider aliases, `firstMessageMode`, success rubrics, and server message types mapped to the Acalys runtime message catalogue.
+  - A silence hook that only ends the call converts to `advanced.silenceTimeoutSeconds`.
+  - A value is written only through its classified home, and a converted entry that was not written is downgraded.
+  - The real `CreateAssistantSchema` has the last word on each converted value.
+  - Secret values never appear in the report; a server whose auth headers were dropped blocks.
+  - A HIPAA Assistant blocks for a non-HIPAA organization, and the import never changes the organization's mode.
+  - A Vapi region suffix on the model id blocks, pending M6.
+
+**Not in I1:**
+- The preview and apply endpoints, the acknowledgement protocol and audit (I2).
+- Tools and Squads conversion (I3).
+
+| Check | Result |
+| --- | --- |
+| Classification spec (9): all 1,780 fields classified under every top-level field that reaches them; every implemented home resolves; rounds and reasons present; no secret or credential importable; stale-key and override checks; owner decisions | executed-pass |
+| Converter spec (13): plain Assistant into the create shape; secrets and header dependency; unknown field; default versus changed designed field; Tools and Vapi ids; region suffix; HIPAA per organization mode; analysis and structured outputs; silence hook; server message mapping; code Tools; unrecognised shapes and depth bound; schema refusal on its source path | executed-pass |
+| Typecheck and lint | executed-pass |
+| Mutations C1-C5 (classification: rule removed, home misspelled, `headers` not secret, stale key, context ignored) | executed-fail as intended (each 1-3 tests) |
+| Mutations V1-V11 (converter: header dependency, aliases, when-set default, HIPAA check, schema check, unknown field, silence hook, request messages, multi-plan order, secret value in report) | executed-fail as intended (each 1-2 tests) |
