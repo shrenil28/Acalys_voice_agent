@@ -7,6 +7,8 @@ import type {
   RealtimeSession, RuntimeAudioFrame, RuntimeModelRequest, RuntimeModelResponse,
   RuntimeTranscript, RuntimeVoiceRequest, TranscriberSession,
 } from "../../src/modules/runtime/runtime-adapters.js";
+import type { CallArtifactLogEvent } from "../../src/modules/runtime/logging/call-artifact-log-events.js";
+import type { CallArtifactLogger } from "../../src/modules/runtime/logging/call-artifact-logger.js";
 import { RuntimeSession } from "../../src/modules/runtime/runtime-session.js";
 import { TtsCache, type TtsCacheStore } from "../../src/modules/runtime/speech/tts-cache.js";
 
@@ -35,7 +37,11 @@ function snapshot(): AssistantVersionSnapshot {
   };
 }
 
-function harness(ttsCache?: TtsCache, version: AssistantVersionSnapshot = snapshot()) {
+function harness(
+  ttsCache?: TtsCache,
+  version: AssistantVersionSnapshot = snapshot(),
+  artifactLog?: CallArtifactLogger,
+) {
   let transcriptHandler: (value: RuntimeTranscript) => void | Promise<void> = () => undefined;
   const realtime: RealtimeSession = {
     onParticipantAudio: () => undefined,
@@ -62,7 +68,7 @@ function harness(ttsCache?: TtsCache, version: AssistantVersionSnapshot = snapsh
     transcriber: { open: vi.fn(async () => transcriber) },
     model, voice,
     ...(ttsCache ? { ttsCache } : {}),
-  });
+  }, undefined, undefined, undefined, undefined, artifactLog);
   return { session, realtime, model, voice, transcript: (value: RuntimeTranscript) => transcriptHandler(value) };
 }
 
@@ -146,6 +152,28 @@ describe("speculative synthesis in a reply", () => {
     expect(published(h)).toEqual([FIRST]);
     // What played is what history holds; the failure never reaches the chunks after it.
     expect(h.session.history().filter((message) => message.role === "assistant")).toEqual([{ role: "assistant", content: FIRST }]);
+  });
+
+  it("records a reply interrupted while waiting for the model's next chunk as aborted, not completed", async () => {
+    const events: CallArtifactLogEvent[] = [];
+    const h = harness(undefined, snapshot(), { append: async (event) => { events.push(event); } });
+    // One complete chunk, then the model is still thinking when the caller barges in.
+    const stream = vi.fn(async function* (_request: RuntimeModelRequest, signal: AbortSignal) {
+      yield { type: "text" as const, text: `${FIRST} ` };
+      await new Promise<void>((resolve) => { signal.addEventListener("abort", () => resolve(), { once: true }); });
+      throw new DOMException("Model generation aborted.", "AbortError");
+    });
+    Object.assign(h.model, { stream });
+    await h.session.start();
+    const turn = h.transcript({ text: "where is my order", isFinal: true });
+
+    await vi.waitFor(() => expect(published(h)).toEqual([FIRST]));
+    await vi.waitFor(() => expect(h.realtime.awaitPlayout).toHaveBeenCalledOnce());
+    await h.transcript({ text: "never mind", isFinal: false });
+    await turn;
+
+    const synthesisEvents = events.filter((event) => event.type.startsWith("voice.synthesis."));
+    expect(synthesisEvents.map((event) => [event.type, event.outcome])).toEqual([["voice.synthesis.failed", "aborted"]]);
   });
 
   it("retries a chunk that failed transiently before anything played, as a new synthesis in the same voice", async () => {

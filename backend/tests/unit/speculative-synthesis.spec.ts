@@ -136,11 +136,10 @@ describe("speculative synthesis", () => {
     expect(await synthesis.next()).toBeNull();
   });
 
-  it("drops everything on close, and counts the chunks synthesized ahead that were never taken", async () => {
+  it("drops everything on close, including the chunks synthesized ahead that were never taken", async () => {
     const { synthesis, calls } = queue(from(["one", "two", "three"]));
     await tick();
     await synthesis.next();
-    expect(synthesis.discardedCount()).toBe(2);
     synthesis.close();
     expect(calls.every((call) => call.signal.aborted)).toBe(true);
     expect(await synthesis.next()).toBeNull();

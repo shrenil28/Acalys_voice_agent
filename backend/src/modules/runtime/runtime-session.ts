@@ -2304,6 +2304,10 @@ export class RuntimeSession {
       if (playout !== "played" || controller.signal.aborted || this.state !== "running") return;
       heard.push(entry.segment);
       }
+      // The chunks can run out because the reply was interrupted, not finished: that is an abort, and is
+      // recorded as one rather than as a completed synthesis.
+      if (controller.signal.aborted) throw new DOMException("The reply was interrupted.", "AbortError");
+      if (this.state !== "running") return;
       // A streamed turn that produced only tool calls spoke nothing, and is not a synthesis.
       if (segmentCount > 0) {
         await this.logEvent("voice.synthesis.completed", `${voiceKey}:completed`, {
@@ -2320,8 +2324,6 @@ export class RuntimeSession {
             cacheHits,
             voiceProvider: chosenProvider,
             ...(planIndex > 0 ? { fallbackDepth: planIndex } : {}),
-            // Chunks synthesized ahead that were never played (a barge-in cut the reply short): a count only.
-            ...(synthesis.discardedCount() > 0 ? { speculativeDiscardedChunks: synthesis.discardedCount() } : {}),
           },
         });
       }

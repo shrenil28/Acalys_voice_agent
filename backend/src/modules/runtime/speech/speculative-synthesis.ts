@@ -155,11 +155,6 @@ export class SpeculativeSynthesis<M> {
     }
   }
 
-  /** Chunks whose synthesis started but that were never taken for playout. A count only. */
-  discardedCount(): number {
-    return this.entries.slice(this.cursor).filter((entry) => entry.attempt !== null).length;
-  }
-
   /** Ends the reply's synthesis: aborts every attempt, stops reading, drops every buffer. */
   close(): void {
     if (this.closed) return;
