@@ -46,6 +46,8 @@ function resolved(overrides: Partial<ResolvedRuntimeTool> = {}): ResolvedRuntime
     encryptedPaths: [],
     requireStaticEgress: false,
     credential: null,
+    async: false,
+    messages: [],
     ...overrides,
   };
 }

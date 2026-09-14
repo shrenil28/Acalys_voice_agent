@@ -1454,3 +1454,75 @@ These numbers are a map of the remaining work, not a score. Each deferral names 
 | Mutation H2: lone-target admission gate removed | executed-fail as intended (1 test: the Call was admitted with 201) |
 | Mutation H3: Squad member gate removed | executed-fail as intended (1 test: the Squad Call was admitted with 201) |
 | Mutation H4: append-only trigger dropped from the migration | executed-fail as intended (1 test: the UPDATE succeeded) |
+
+## M3B slice 4: speculative model speech and the Tool's trusted lane
+
+**Owner decision (14 September 2026):**
+- **Speculative speech.** While an unresolved `after-result` Tool could still be selected, arbitrary model speech is speculative: it may be produced, but it cannot enter playout.
+- **Immediate speech.** Only a deterministic, speech-safe source owned by the Tool or the runtime may speak at once.
+- **Release or discard.** If the model finishes without calling the Tool, the held speech is released immediately. If it calls the Tool, the speculative words are discarded and the Tool's lifecycle speech is used instead.
+- **No inference.** Safety is never inferred from stream position or from phrase classification.
+- **Handoffs.** They keep their own protocol (slice 3).
+
+This supersedes slice 2's "after-result words play after the result".
+
+**What the code did before (verified):**
+- **No streaming.** Any advertised HTTP Tool held the whole turn on `generate()`, even on turns that never called it.
+- **No Tool lifecycle speech.**
+  - `ToolMessageInputSchema` stored `request-start`, `request-complete`, `request-failed` and `request-response-delayed` messages.
+  - Tool versions froze them.
+  - But `ResolvedRuntimeTool` did not carry them, and nothing in the runtime ever spoke one.
+
+**What changes:**
+- **Frozen at resolution.** `ResolvedRuntimeTool` gains `async` and `messages`.
+  - A message with broken Liquid is refused at resolution: `tool_message_template_invalid`.
+  - So is a condition whose parameter can never be read: `tool_message_condition_invalid`.
+  - The refusal comes from the same function admission uses, so the Call never starts, rather than speaking raw template text to a caller.
+- **`runtime-tool-messages.ts` is the pure planner**, following the reference semantics:
+  - **`request-start`**
+    - With no start message, it speaks a reference filler ("Hold on a sec", "One moment", "Just a sec", "Give me a moment", "This'll just take a sec").
+    - `default` speaks a filler, `none` is silence, `custom` speaks its content, and variant mode picks one variant.
+    - `waitForSpoken` means blocking. An async Tool has no start line.
+  - **`request-response-delayed`**
+    - Messages with the same timing are variants of one line; different timings are staged lines, in order.
+  - **`request-complete` / `request-failed`**
+    - A configured line is an exclusive OR with the model's response.
+    - `aiGenerated` is the reference `role: system`: a hint the model acts on, which never ends the Call itself.
+    - An async Tool has no failed line.
+  - **Conditions**
+    - They read the call's own arguments (own properties only), and all must hold.
+    - Numbers compare as numbers. Otherwise only `==` and `!=` apply, as exact text.
+    - A missing or non-plain argument satisfies no condition, `!=` included.
+  - **Acalys choice: fillers are English**, spoken only when the caller's language is English or unset. This is the same rule as M3C's word formatters, because an English filler on a Spanish call is a defect, not a default.
+- **The speech gate has three states.**
+  - `open`: unchanged.
+  - `speculative`: an after-result Tool is advertised. The turn streams, the segments are held (the handoff boundary and guard apply unchanged), and the stream's end decides: no after-result call selected means released at once, before any safe-preamble Tool runs; one selected means discarded unheard.
+  - `hold`: an exclusive (voicemail) or undeclared Tool is advertised. Unchanged, not streamed.
+  - A non-streaming adapter discards the words beside a selected after-result Tool in the same way.
+- **The session speaks the trusted lane around each Tool call:**
+  - the start line, before execution when blocking, or alongside it;
+  - delayed lines while the result is pending;
+  - after the result, the complete or failed line. A spoken line is recorded as what the Assistant said, `endCallAfterSpoken` is applied, and when every call in the response spoke one, the model is not asked again. A hint enters history as a `user` turn captured as `system`, the same as a handoff's.
+  - Start and delayed lines are lifecycle lines: never recorded as the model's reply, the same as handoff lines.
+- **One delayed-line mechanism.** `scheduleDelayedLines` replaces the handoff-only scheduler and serves both handoffs and Tools.
+  - Staged lines play one at a time, behind the start line.
+  - Settle suppresses every line whose first frame has not been published, including one queued behind a playing line, and waits for one already playing.
+  - The race-free argument from the slice 3 follow-up holds per line.
+
+**Not in this slice:**
+- **Speculative synthesis.** Held chunks are synthesized ahead of the release but not published (design L2, next slice). Until then, a speculative turn's first audio still waits for the stream to end.
+- **Async Tool execution.** The runtime still awaits every Tool. Only the lifecycle-speech consequence of `async` is honoured.
+- **Tool lifecycle speech for inline Squad Tool overrides.** Those build no HTTP Tools today.
+
+| Check | Result |
+| --- | --- |
+| New planner unit spec (20): fillers and language, none/custom/variants, blocking, conditions (numeric, text, missing, prototype, unparseable), staged and variant delayed lines, exclusive complete/failed, hint, async, freeze refusals | executed-pass |
+| New session spec (15): a speculative turn streams and releases; nothing is published while selection is unresolved; selected-Tool words discarded (streaming and not) with the filler spoken and history holding only what was heard; a safe-preamble farewell released; blocking and non-blocking start; complete line in place of the model, with end-call; failed line; AI hint; delayed line spoken while pending, suppressed when the result arrives first, and staged lines queued with the queued one suppressed; no English filler in Spanish | executed-pass |
+| Existing runtime session, handoff (shared delayed-line scheduler), voicemail and HTTP Tool specs (155), typecheck and lint | executed-pass |
+| Mutation M1: held words released even when the after-result Tool was selected | executed-fail as intended (1 test) |
+| Mutation M2: speculative turn plays as open | executed-fail as intended (2 tests) |
+| Mutation M3: non-streaming words not discarded | executed-fail as intended (2 tests) |
+| Mutation M4: settle never suppresses a delayed line | executed-fail as intended (3 tests, across Tool and handoff specs) |
+| Mutation M5: no exclusive OR (the model asked again after a spoken outcome line) | executed-fail as intended (2 tests) |
+| Mutation M6: blocking start ignored | executed-fail as intended (1 test) |
+| Mutation M7: AI-generated line spoken instead of given as a hint | executed-fail as intended (1 test) |

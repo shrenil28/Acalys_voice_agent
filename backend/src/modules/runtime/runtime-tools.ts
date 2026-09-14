@@ -5,6 +5,7 @@ import type { RuntimeToolCall, RuntimeToolDefinition } from "./runtime-adapters.
 import type { RuntimeHttpToolClient } from "./runtime-http-tool-client.js";
 import type { ResolvedRuntimeTool, ResolvedVoicemailTool } from "./runtime-tool-resolution.service.js";
 import { renderTemplate, renderTemplateStrict, readTemplatePath } from "./runtime-template.js";
+import { planToolLifecycle, type ToolLifecyclePlan } from "./runtime-tool-messages.js";
 import { RuntimeVariableBag } from "./runtime-variable-bag.js";
 
 /**
@@ -65,6 +66,11 @@ export type RuntimeToolSet = {
   execute(call: RuntimeToolCall): Promise<RuntimeToolOutcome>;
   /** The declared speech policy of an advertised Tool; `undefined` for a name never advertised. */
   speechPolicy(name: string): SpeechPolicy | undefined;
+  /**
+   * The lifecycle lines one call of this Tool speaks, from its frozen version; null for a Tool that
+   * has no lifecycle speech (inline, voicemail, or never advertised).
+   */
+  lifecycle?(call: RuntimeToolCall, language: string): ToolLifecyclePlan | null;
 };
 
 /** Methods that carry the model's arguments as a JSON body rather than as query parameters. */
@@ -242,6 +248,16 @@ export function buildRuntimeToolSet(
       if (voicemailByName.has(name)) return "exclusive";
       const tool = byName.get(name);
       return tool ? INLINE_TOOL_SPEECH_POLICIES[tool.type] : undefined;
+    },
+    lifecycle(call: RuntimeToolCall, language: string): ToolLifecyclePlan | null {
+      const remote = httpByName.get(call.name);
+      if (!remote) return null;
+      return planToolLifecycle(remote.messages, {
+        arguments: call.arguments,
+        variables: variableBag.snapshot(),
+        language,
+        async: remote.async,
+      });
     },
     async execute(call: RuntimeToolCall): Promise<RuntimeToolOutcome> {
       const remote = httpByName.get(call.name);

@@ -10,6 +10,7 @@ import { credentialAad } from "../credentials/credential.service.js";
 import { hasCapability, type CredentialKind } from "../credentials/credential-policy.js";
 import { MAX_TOOL_REQUEST_BYTES } from "./runtime-http-tool-client.js";
 import { validateTemplate } from "./runtime-template.js";
+import { freezeToolMessages, type ResolvedToolMessage } from "./runtime-tool-messages.js";
 import {
   toolVersionEnvelopeHash,
   toolVersionHeaderAad,
@@ -43,6 +44,10 @@ export type ResolvedRuntimeTool = {
   encryptedPaths: string[];
   requireStaticEgress: boolean;
   credential: ResolvedRuntimeToolCredential | null;
+  /** Whether the version is async. An async Tool speaks no `request-start` or `request-failed` line. */
+  async: boolean;
+  /** The version's lifecycle messages, frozen: what the caller hears around this Tool. */
+  messages: ResolvedToolMessage[];
 };
 
 export type ResolvedRuntimeToolCredential = {
@@ -445,6 +450,12 @@ export class RuntimeToolResolutionService {
         }
       }
 
+      const lifecycle = freezeToolMessages(snapshot.document.messages);
+      if ("refusal" in lifecycle) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: lifecycle.refusal });
+        continue;
+      }
+
       executable.push({
         toolId: entry.toolId,
         versionId: row.id,
@@ -461,6 +472,8 @@ export class RuntimeToolResolutionService {
         encryptedPaths,
         requireStaticEgress: fn.staticIps,
         credential,
+        async: snapshot.async,
+        messages: lifecycle.messages,
       });
     }
 

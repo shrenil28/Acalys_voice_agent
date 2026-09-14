@@ -293,6 +293,60 @@ describe.sequential("runtime tool resolution", () => {
     expect(resolved.unresolvable[0]!.reason).toBe("invalid_static_body_field");
   });
 
+  /** Every field a lifecycle message carries, as the editor sends it. */
+  const toolMessage = (overrides: Record<string, unknown>) => ({
+    id: `msg_${Math.random().toString(36).slice(2)}`,
+    trigger: "request-start", option: "custom", variantMode: false, variants: [], waitForSpoken: false,
+    content: "", aiGenerated: false, endCallAfterSpoken: false, timingMs: 1_000, conditions: [],
+    ...overrides,
+  });
+
+  it("freezes the admitted version's lifecycle messages for the runtime to speak", async () => {
+    const tool = await publishedTool("booking_with_messages", "function", undefined, undefined, {}, {
+      messages: [
+        toolMessage({
+          content: "Checking that for you, {{name}}.", waitForSpoken: true,
+          conditions: [{ id: "cond_1", parameter: "partySize", operator: ">", value: "4" }],
+        }),
+        toolMessage({ trigger: "request-response-delayed", option: "default", variants: ["Still checking."], timingMs: 4_000 }),
+        toolMessage({ trigger: "request-complete", option: "default", content: "You're booked.", endCallAfterSpoken: true }),
+      ],
+    });
+    const callId = await callUsing([tool.id], "Booking Messages Assistant");
+
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.unresolvable).toEqual([]);
+    expect(resolved.executable[0]!.async).toBe(false);
+    // Editor ids are gone; what the caller can hear is exactly what was published.
+    expect(resolved.executable[0]!.messages).toEqual([
+      {
+        trigger: "request-start", option: "custom", variantMode: false, variants: [], waitForSpoken: true,
+        content: "Checking that for you, {{name}}.", aiGenerated: false, endCallAfterSpoken: false, timingMs: 1_000,
+        conditions: [{ parameter: "partySize", operator: ">", value: "4" }],
+      },
+      {
+        trigger: "request-response-delayed", option: "default", variantMode: false, variants: ["Still checking."],
+        waitForSpoken: false, content: "", aiGenerated: false, endCallAfterSpoken: false, timingMs: 4_000, conditions: [],
+      },
+      {
+        trigger: "request-complete", option: "default", variantMode: false, variants: [], waitForSpoken: false,
+        content: "You're booked.", aiGenerated: false, endCallAfterSpoken: true, timingMs: 1_000, conditions: [],
+      },
+    ]);
+  });
+
+  it("refuses a lifecycle message that would be spoken with broken Liquid", async () => {
+    // A caller would hear the raw template. Refused where the Call can still not start.
+    const tool = await publishedTool("broken_message_tool", "function", undefined, undefined, {}, {
+      messages: [toolMessage({ trigger: "request-complete", content: "Booked for {% if %}" })],
+    });
+    const callId = await callUsing([tool.id], "Broken Message Assistant");
+
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.executable).toEqual([]);
+    expect(resolved.unresolvable[0]!.reason).toBe("tool_message_template_invalid");
+  });
+
   it("refuses array-shaped Objects and an oversized configured request before a live turn", async () => {
     const arrayTool = await publishedTool("array_static_tool", "function", [
       { id: "sbf_array", key: "record", type: "Object", value: "[]" },
