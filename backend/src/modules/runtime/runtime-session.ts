@@ -859,12 +859,15 @@ export class RuntimeSession {
         });
       };
       /**
-       * The realtime tool/speech invariant: speak while the model is still producing the reply, but
-       * only when every Tool this turn advertises is a speech-safe preamble. Any after-result or
-       * exclusive Tool keeps the reply held until the model has finished, so words cannot play
-       * before a result they may depend on, or onto a mailbox.
+       * The realtime tool/speech invariant. Every turn a streaming adapter can stream is streamed;
+       * the gate decides only when its words may PLAY:
+       * - `open`: as they are produced (every advertised Tool is a speech-safe preamble or a handoff);
+       * - `speculative`: an after-result Tool is advertised, so the words are held until the stream
+       *   shows whether it was selected -- released at once if not, discarded if it was;
+       * - `hold`: an exclusive or undeclared Tool is advertised; the turn is not streamed at all.
        */
-      const streaming = "stream" in modelAdapter && this.speechGateFor(effective.tools) === "open";
+      const gate = this.speechGateFor(effective.tools);
+      const streaming = "stream" in modelAdapter && gate !== "hold";
       if (streaming) {
         const events = (modelAdapter as StreamingModelAdapter).stream(request, controller.signal);
         const toolCalls: RuntimeModelResponse["toolCalls"][number][] = [];
@@ -913,8 +916,30 @@ export class RuntimeSession {
           }
         })();
         try {
-          // Spoken and committed as it plays: only confirmed segments reach history.
-          await this.respond({ segments, characterCount: () => streamedText.trim().length }, true, controller);
+          if (gate === "open") {
+            // Spoken and committed as it plays: only confirmed segments reach history.
+            await this.respond({ segments, characterCount: () => streamedText.trim().length }, true, controller);
+          } else {
+            /**
+             * Speculative model speech (owner decision, 14 September 2026). While an after-result Tool
+             * could still be selected, nothing the model says may enter playout. The stream is read in
+             * full -- the handoff boundary and guard apply exactly as they would have -- and held.
+             * Never released on stream position or on what the words say: only on the Tool not
+             * having been selected.
+             */
+            const held: string[] = [];
+            for await (const segment of segments) held.push(segment);
+            const afterResultSelected = toolCalls.some(
+              (call) => effective.tools.speechPolicy(call.name) === "after-result",
+            );
+            // Selected: discarded unheard, and the Tool's lifecycle speech is what the caller hears.
+            if (!afterResultSelected && held.length > 0 && !controller.signal.aborted) {
+              await this.respond({
+                segments: (async function* () { yield* held; })(),
+                characterCount: () => streamedText.trim().length,
+              }, true, controller);
+            }
+          }
         } catch (error) {
           if (modelFailed) await logModelFailure();
           if (controller.signal.aborted) return;
@@ -971,6 +996,8 @@ export class RuntimeSession {
       await this.commitMessage({ role: "assistant", content: "", toolCalls: response.toolCalls });
 
       let endsCall = false;
+      /** Calls whose configured complete/failed line was spoken in place of a model response. */
+      const spokenOutcomes = new Set<string>();
       /** The first voicemail outcome this turn. A mailbox gets one message, however many calls. */
       let voicemail: { message: string | null } | undefined;
       for (const call of response.toolCalls) {
@@ -1000,11 +1027,42 @@ export class RuntimeSession {
         // The model's own call id is the stable logical identity of this execution. Two
         // identical tool calls in one turn are two events, and this is what keeps them apart.
         const toolKey = `tool.call:${sanitizeLogicalKeyPart(call.callId)}`;
+        /**
+         * The trusted lane: the Tool's own lifecycle speech, from its frozen version. The start line
+         * plays as the call begins -- before it, when blocking -- and the delayed lines only while
+         * the result has not arrived, never once it has (the same suppression rule as a handoff).
+         */
+        const lifecycle = effective.tools.lifecycle?.(call, this.speechPlan().language) ?? null;
+        let startSpeech: Promise<{ error: unknown } | null> = Promise.resolve(null);
+        if (lifecycle?.start) {
+          const speaking = this.respond(lifecycle.start.text, false, controller)
+            .then(() => null, (error: unknown) => ({ error }));
+          if (lifecycle.start.blocking) {
+            const failed = await speaking;
+            if (failed) throw failed.error;
+          } else {
+            startSpeech = speaking;
+          }
+          if (controller.signal.aborted || this.state !== "running") {
+            await startSpeech;
+            return;
+          }
+        }
+        const delayedLines = this.scheduleDelayedLines(lifecycle?.delayed ?? [], controller, startSpeech);
         const toolStartedAt = Date.now();
-        await this.logEvent("tool.execution.started", `${toolKey}:started`, {
-          payload: { toolName: call.name },
-        });
-        const outcome = await effective.tools.execute(call);
+        let outcome: Awaited<ReturnType<RuntimeToolSet["execute"]>>;
+        try {
+          await this.logEvent("tool.execution.started", `${toolKey}:started`, {
+            payload: { toolName: call.name },
+          });
+          outcome = await effective.tools.execute(call);
+        } finally {
+          // A holding line never outlives the result, however execution ended.
+          await delayedLines.settle();
+          await startSpeech;
+        }
+        const startFailure = await startSpeech;
+        if (startFailure) throw startFailure.error;
         await this.logEvent(
           outcome.isError ? "tool.execution.failed" : "tool.execution.completed",
           `${toolKey}:${outcome.isError ? "failed" : "completed"}`,
@@ -1035,6 +1093,24 @@ export class RuntimeSession {
           ...(outcome.isError ? { isError: true } : {}),
         });
         endsCall = endsCall || outcome.endsCall === true;
+
+        /**
+         * A configured complete/failed line is an exclusive choice with the model's response: it is
+         * spoken, recorded as what the Assistant said, and the model is not asked again. A hint
+         * instead enters history for the model to act on, and the model answers.
+         */
+        const outcomeLine = outcome.isError ? lifecycle?.failed : lifecycle?.complete;
+        if (outcomeLine && outcome.voicemail === undefined) {
+          if (outcomeLine.asSystemHint) {
+            // Captured as `system`, because no participant said it; a user turn so the model acts on it.
+            await this.commitMessage({ role: "user", content: outcomeLine.text }, { artifactRole: "system" });
+          } else {
+            await this.respond(outcomeLine.text, true, controller);
+            if (controller.signal.aborted || this.state !== "running") return;
+            spokenOutcomes.add(call.callId);
+            endsCall = endsCall || outcomeLine.endCallAfterSpoken;
+          }
+        }
       }
 
       if (voicemail !== undefined) {
@@ -1070,12 +1146,19 @@ export class RuntimeSession {
       // next model turn. What the caller hears around a handoff comes from its configured
       // lifecycle messages, not from free model text.
       const handoffSelected = response.toolCalls.some((call) => effective.handoffs.has(call.name));
-      if (text && !streaming && !handoffSelected) await this.respond(text, true, controller);
+      // Words beside a selected after-result Tool were speculative and are discarded, streamed or not:
+      // the caller heard the Tool's lifecycle speech, and the model answers from the result.
+      const afterResultSelected = response.toolCalls.some(
+        (call) => effective.tools.speechPolicy(call.name) === "after-result",
+      );
+      if (text && !streaming && !handoffSelected && !afterResultSelected) await this.respond(text, true, controller);
       if (controller.signal.aborted || this.state !== "running") return;
       if (endsCall) {
         await this.finish("assistant_ended");
         return;
       }
+      // Every call spoke its configured outcome line in place of a model response: the turn is over.
+      if (response.toolCalls.every((call) => spokenOutcomes.has(call.callId))) return;
     }
 
     throw new Error("Model exceeded the runtime tool-call limit for a single turn.");
@@ -1084,17 +1167,25 @@ export class RuntimeSession {
   /**
    * The playback gate for one turn, from the speech policies of the Tools it advertises.
    *
-   * `open` only when every advertised Tool is a speech-safe preamble or a handoff (or none is
-   * advertised): a handoff gates the words from its own position in the stream, so advertising one
-   * never holds the turn. A Tool with no declared policy holds, rather than being guessed about.
+   * - `open` when every advertised Tool is a speech-safe preamble or a handoff (or none is
+   *   advertised): a handoff gates the words from its own position in the stream, so advertising one
+   *   never holds the turn.
+   * - `speculative` when an after-result Tool is advertised and nothing stricter is.
+   * - `hold` when an exclusive Tool is advertised, or a Tool with no declared policy -- held, rather
+   *   than being guessed about.
    */
-  private speechGateFor(tools: RuntimeToolSet): "open" | "hold" {
-    return tools.definitions.every((definition) => {
+  private speechGateFor(tools: RuntimeToolSet): "open" | "speculative" | "hold" {
+    let speculative = false;
+    for (const definition of tools.definitions) {
       const policy = tools.speechPolicy(definition.name);
-      return policy === "safe-preamble" || policy === "handoff-gated";
-    })
-      ? "open"
-      : "hold";
+      if (policy === "safe-preamble" || policy === "handoff-gated") continue;
+      if (policy === "after-result") {
+        speculative = true;
+        continue;
+      }
+      return "hold";
+    }
+    return speculative ? "speculative" : "open";
   }
 
   /** One source for everything this turn may execute and therefore everything it advertises. */
@@ -1140,6 +1231,9 @@ export class RuntimeSession {
         execute: (call) => appendedSet?.definitions.some((definition) => definition.name === call.name)
           ? appendedSet.execute(call)
           : this.tools.execute(call),
+        lifecycle: (call, language) => appendedSet?.definitions.some((definition) => definition.name === call.name)
+          ? appendedSet.lifecycle?.(call, language) ?? null
+          : this.tools.lifecycle?.(call, language) ?? null,
       },
     };
   }
@@ -1233,7 +1327,7 @@ export class RuntimeSession {
     if (controller.signal.aborted || this.state !== "running") return "aborted";
     // From here until the ownership commit the transfer is PREPARING. If that takes longer than the
     // configured delay, the member still holding the call says so; it can never play past the commit.
-    this.scheduleHandoffDelayedLine(outcome.delayedMessage, controller);
+    this.handoffDelayedLine = this.scheduleDelayedLines(outcome.delayedMessage ? [outcome.delayedMessage] : [], controller);
 
     /**
      * A handoff the Call has already frozen an arrival for is REPLAYED, not re-resolved.
@@ -1560,47 +1654,57 @@ export class RuntimeSession {
   private handoffDelayedLine: { settle(): Promise<void> } | null = null;
 
   /**
-   * Arms the delayed line: spoken by the member still holding the call if the transfer has not
-   * committed within the configured time.
+   * Arms `request-response-delayed` lines -- a handoff's, or a Tool's staged ones: each is spoken if
+   * the transfer or the Tool result has not arrived within its time, in order, one at a time, after
+   * whatever is already being said (`after`).
    *
-   * Settling it (the transfer resolved, either way) decides by PLAYOUT, not by the timer:
-   * - not yet fired, or fired but still synthesizing with no frame published: suppressed, nothing
-   *   of it is ever heard;
-   * - its first frame already published: it finishes, so it is over before the commit or a failure
-   *   line and both members are never heard at once.
+   * Settling (the wait resolved, either way) decides each line by PLAYOUT, not by its timer:
+   * - not yet fired, queued behind another line, or fired but still synthesizing with no frame
+   *   published: suppressed, nothing of it is ever heard;
+   * - its first frame already published: it finishes, so it is over before the commit, the result's
+   *   line or a failure line, and two lines are never heard at once.
    *
-   * The two outcomes are separated without a race: a settle is synchronous up to its abort, and
+   * The two outcomes are separated without a race: a settle is synchronous up to its aborts, and
    * `respond()` checks the abort and calls `onFirstPublish` synchronously right before the first
    * publish. Either the settle ran first (the abort is seen, nothing is published) or the first
    * publish did (`playing` is already true, so the settle waits instead of aborting).
    */
-  private scheduleHandoffDelayedLine(
-    message: { text: string; afterMilliseconds: number } | null,
+  private scheduleDelayedLines(
+    lines: ReadonlyArray<{ text: string; afterMilliseconds: number }>,
     controller: AbortController,
-  ): void {
-    if (!message) return;
-    // The line's own controller: a barge-in on the turn stops it, and so does a suppressing settle.
-    const line = new AbortController();
-    const stopLine = () => line.abort();
-    controller.signal.addEventListener("abort", stopLine, { once: true });
+    after: Promise<unknown> = Promise.resolve(),
+  ): { settle(): Promise<void> } {
     let resolved = false;
-    let playing = false;
-    let speaking: Promise<void> | undefined;
-    const timer = setTimeout(() => {
-      if (resolved || controller.signal.aborted || this.state !== "running") return;
-      // A voice failure is already logged by respond(); the handoff itself must not fail because a
-      // holding line could not be spoken.
-      speaking = this.respond(message.text, false, line, {
-        onFirstPublish: () => { playing = true; },
-      }).catch(() => undefined);
-    }, message.afterMilliseconds);
-    this.handoffDelayedLine = {
+    let tail: Promise<unknown> = after;
+    // Each line has its own controller: a barge-in on the turn stops them all, a suppressing settle
+    // only the ones not yet playing.
+    const armed: Array<{ timer: ReturnType<typeof setTimeout>; line: AbortController; playing: boolean }> = [];
+    const stopAll = () => { for (const entry of armed) entry.line.abort(); };
+    controller.signal.addEventListener("abort", stopAll, { once: true });
+    for (const message of lines) {
+      const entry = { line: new AbortController(), playing: false } as (typeof armed)[number];
+      entry.timer = setTimeout(() => {
+        if (resolved || controller.signal.aborted || this.state !== "running") return;
+        tail = tail.then(async () => {
+          if (entry.line.signal.aborted || this.state !== "running") return;
+          // A voice failure is already logged by respond(); the wait itself must not fail because a
+          // holding line could not be spoken.
+          await this.respond(message.text, false, entry.line, {
+            onFirstPublish: () => { entry.playing = true; },
+          }).catch(() => undefined);
+        });
+      }, message.afterMilliseconds);
+      armed.push(entry);
+    }
+    return {
       settle: async () => {
         resolved = true;
-        clearTimeout(timer);
-        if (!playing) line.abort();
-        await speaking;
-        controller.signal.removeEventListener("abort", stopLine);
+        for (const entry of armed) {
+          clearTimeout(entry.timer);
+          if (!entry.playing) entry.line.abort();
+        }
+        await tail;
+        controller.signal.removeEventListener("abort", stopAll);
       },
     };
   }
