@@ -78,10 +78,10 @@ export type HandoffOutcome =
  * When a `request-response-delayed` message states no `timingMilliseconds`.
  *
  * The schema leaves the timing optional and the dashboard sets none, so a configured delayed line
- * needs some wait rather than silently never playing. Two seconds is long enough that an ordinary
- * transfer commits first, and short enough that a slow one does not leave dead air.
+ * needs some wait rather than silently never playing. Three seconds (owner decision, 14 September
+ * 2026): an ordinary transfer commits first, and a genuinely slow one does not leave dead air.
  */
-export const DEFAULT_HANDOFF_DELAYED_MESSAGE_MS = 2_000;
+export const DEFAULT_HANDOFF_DELAYED_MESSAGE_MS = 3_000;
 
 export type PlanHandoffInput = {
   tool: SquadHandoffToolEntity;

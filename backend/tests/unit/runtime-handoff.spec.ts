@@ -386,7 +386,7 @@ describe("context and messages", () => {
         messages: [{ type: "request-response-delayed", variants: [{ contentMode: "custom", content: "Still connecting.", blocking: false, language: "" }] }],
       }),
     });
-    expect(outcome).toMatchObject({ delayedMessage: { text: "Still connecting.", afterMilliseconds: 2_000 } });
+    expect(outcome).toMatchObject({ delayedMessage: { text: "Still connecting.", afterMilliseconds: 3_000 } });
   });
 
   it("keeps silent failure and delayed phases silent", () => {

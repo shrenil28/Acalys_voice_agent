@@ -470,10 +470,11 @@ describe("a handoff on a live session", () => {
         ] })],
       });
       const timeline: string[] = [];
+      // The delayed line's first frame is published at once (its playout has begun), then it runs on.
       h.voice.synthesize.mockImplementation(async function* (request: RuntimeVoiceRequest) {
         timeline.push(`start:${request.text}`);
-        if (request.text === DELAYED) await sleep(80);
         yield frame;
+        if (request.text === DELAYED) { await sleep(80); yield frame; }
         timeline.push(`end:${request.text}`);
       });
       h.resolveTarget.mockImplementationOnce(async () => { await sleep(30); return specialist(); });
@@ -516,10 +517,11 @@ describe("a handoff on a live session", () => {
         ] })],
       });
       const timeline: string[] = [];
+      // Playout of the delayed line has begun (first frame published) before the transfer fails.
       h.voice.synthesize.mockImplementation(async function* (request: RuntimeVoiceRequest) {
         timeline.push(`start:${request.text}`);
-        if (request.text === DELAYED) await sleep(80);
         yield frame;
+        if (request.text === DELAYED) { await sleep(80); yield frame; }
         timeline.push(`end:${request.text}`);
       });
       h.resolveTarget.mockImplementationOnce(async () => { await sleep(30); return null; });
@@ -531,6 +533,66 @@ describe("a handoff on a live session", () => {
 
       expect(timeline.indexOf(`end:${DELAYED}`)).toBeGreaterThanOrEqual(0);
       expect(timeline.indexOf(`end:${DELAYED}`)).toBeLessThan(timeline.indexOf(`start:${FAILED}`));
+    });
+
+    /**
+     * The delayed line's timer has fired and synthesis is under way, but no frame is published yet
+     * when the transfer resolves. Nothing of it may ever be heard, on success or failure.
+     */
+    describe("a transfer that resolves before the delayed line's playout begins", () => {
+      const DELAYED = "Still connecting, thanks for waiting.";
+
+      function slowFirstFrame(h: ReturnType<typeof harness>) {
+        const published: string[] = [];
+        h.voice.synthesize.mockImplementation(async function* (request: RuntimeVoiceRequest) {
+          if (request.text === DELAYED) await sleep(80);
+          yield frame;
+          published.push(request.text);
+        });
+        return published;
+      }
+
+      it("suppresses the line when the transfer commits first", async () => {
+        const h = harness({
+          tools: [handoffTool({ messages: [
+            { type: "request-response-delayed", timingMilliseconds: 5, variants: [variant(DELAYED)] },
+            { type: "request-complete", variants: [variant("Hello, billing here.")] },
+          ] })],
+        });
+        const published = slowFirstFrame(h);
+        h.resolveTarget.mockImplementationOnce(async () => { await sleep(30); return specialist(); });
+        h.model.generate
+          .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+          .mockResolvedValueOnce({ text: "how can I help", toolCalls: [] });
+        await h.session.start();
+        await h.transcript({ text: "billing please", isFinal: true });
+        await sleep(120);
+
+        // Synthesis had started (the timer fired) -- so this is suppression, not a timer that never fired.
+        expect(texts(h)).toContain(DELAYED);
+        expect(published).not.toContain(DELAYED);
+        expect(published).toEqual(["Hello, billing here.", "how can I help"]);
+      });
+
+      it("suppresses the line when the transfer fails first, and only the failure line plays", async () => {
+        const h = harness({
+          tools: [handoffTool({ messages: [
+            { type: "request-response-delayed", timingMilliseconds: 5, variants: [variant(DELAYED)] },
+            { type: "request-failed", variants: [variant("They're unavailable right now.")] },
+          ] })],
+        });
+        const published = slowFirstFrame(h);
+        h.resolveTarget.mockImplementationOnce(async () => { await sleep(30); return null; });
+        h.model.generate
+          .mockResolvedValueOnce({ text: "", toolCalls: [handoffCall()] })
+          .mockResolvedValueOnce({ text: "I can still help you here.", toolCalls: [] });
+        await h.session.start();
+        await h.transcript({ text: "billing please", isFinal: true });
+        await sleep(120);
+
+        expect(texts(h)).toContain(DELAYED);
+        expect(published).toEqual(["They're unavailable right now.", "I can still help you here."]);
+      });
     });
 
     it("cancels the delayed line when the transfer fails, and speaks only the failure line", async () => {
