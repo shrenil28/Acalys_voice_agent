@@ -998,8 +998,37 @@ This predates M3B and was listed as deferred in the first slice. No existing tes
 | Mutation C: `endCall` policy removed | executed-fail as intended (3 tests, including both sync tests) |
 | Mutation D: handoff declared `safe-preamble` | executed-fail as intended (1 test) |
 
+### Speaking from the model stream (this slice)
+
+- **When a turn streams.**
+  - `runTurn` streams only when the model adapter can (`"stream" in adapter`) and the turn's playback gate is `open`.
+  - The gate is `open` only when every advertised Tool's declared policy is `safe-preamble`. A Tool with no declared policy holds the turn.
+  - Otherwise the turn keeps the non-streaming path. Nothing plays until the model finishes, after-result words play after the tools, and an exclusive voicemail call discards the model's words. That already satisfies the held gates.
+- **`respond()`** accepts a whole text or a live segment source, and iterates it with `for await`. The per-segment speak / confirm-playout / commit-once logic is unchanged.
+- **The streamed source** feeds text deltas through `SpeechSegmenter` and collects tool calls.
+  - Heard words commit as they are confirmed, ahead of the tool-call message, because they were spoken before the tools ran.
+  - They are never spoken again after the tools.
+  - `MAX_MODEL_RESPONSE_CHARACTERS` is enforced over the stream.
+  - A model failure mid-stream is logged as `model.request.failed`, not mistaken for a voice failure.
+  - `voice.synthesis.completed` is logged only when a segment was spoken.
+
+| Check | Result |
+| --- | --- |
+| New: the first sentence's audio is published before the model stream finishes | executed-pass |
+| New: a barge-in mid-stream commits only the played sentences, and `generate` is never called | executed-pass |
+| New: a farewell beside `endCall` streams before the tool runs and is recorded ahead of the calls | executed-pass |
+| New: a turn advertising voicemail never streams, and only the configured message is spoken | executed-pass |
+| `runtime-session.spec.ts` + `runtime-voicemail-tool.spec.ts` (58), plus handoff and speech-policy specs (90 in total), typecheck and lint | executed-pass |
+| Mutation M1: gate always open | executed-fail as intended (the voicemail hold test fails, by timeout, because the turn streams) |
+| Mutation M2: speak streamed words again after the tools | executed-fail as intended (1 test) |
+| Mutation M3: never stream | executed-fail as intended (3 tests) |
+
+**Not yet in this slice:**
+- For held gates, synthesizing speculative audio ahead of the model finishing (a latency optimization within the same safety).
+- Playing held `safe-preamble` words before the tools when an `after-result` Tool is advertised but not selected.
+
 **Still in this slice's scope:**
-- **Speak from the stream.** The session speaks from `StreamingModelAdapter.stream()` as text arrives (time to first audio), feeding the segmenter with deltas.
+- **Speak from the stream.** Done for `open` turns (above).
 - **Gate playback by policy.** A playback gate is computed from the policies of the Tools advertised this turn:
   - `open`: segments play as they are synthesized.
   - `hold-until-selection`: segments are synthesized and held until the stream shows whether an after-result Tool was selected.

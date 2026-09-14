@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AssistantVersionSnapshot } from "../../src/modules/assistants/assistant-version.schemas.js";
-import type { RealtimeSession, RuntimeAudioFrame, RuntimeModelRequest, RuntimeModelResponse, RuntimeToolCall, RuntimeTranscript, RuntimeVoiceRequest, TranscriberSession } from "../../src/modules/runtime/runtime-adapters.js";
+import type { RealtimeSession, RuntimeAudioFrame, RuntimeModelEvent, RuntimeModelRequest, RuntimeModelResponse, RuntimeToolCall, RuntimeTranscript, RuntimeVoiceRequest, TranscriberSession } from "../../src/modules/runtime/runtime-adapters.js";
 import { RuntimeSession } from "../../src/modules/runtime/runtime-session.js";
 
 const frame: RuntimeAudioFrame = { data: new Uint8Array([1]), sampleRateHz: 24_000, channels: 1 };
@@ -14,6 +14,13 @@ function snapshot(firstMessageMode: AssistantVersionSnapshot["model"]["firstMess
     analysis: { structuredDataSchema: "", summaryPrompt: "", successEvaluationPrompt: "", successEvaluationRubric: "Checklist" },
     advanced: { silenceTimeoutSeconds: 30, maxDurationSeconds: 300, backgroundSound: "off", recordingEnabled: false, privacyMode: false },
   };
+}
+
+/** The published snapshot with one enabled endCall Tool. */
+function withEndCallSnapshot(): AssistantVersionSnapshot {
+  const configured = snapshot();
+  configured.tools = [{ type: "endCall", name: "End Call", description: "Hang up when done.", enabled: true }];
+  return configured;
 }
 
 function harness(version = snapshot()) {
@@ -184,6 +191,79 @@ describe("RuntimeSession", () => {
       expect(h.voice.synthesize).toHaveBeenCalledTimes(2);
       expect(h.session.history().filter((message) => message.role === "assistant"))
         .toEqual([{ role: "assistant", content: "Your order shipped yesterday." }]);
+    });
+  });
+
+  describe("speaking from the model stream (the realtime tool/speech invariant)", () => {
+    const FIRST = "Your order shipped yesterday.";
+    const SECOND = "It should arrive by Friday.";
+
+    /** A streaming model double: yields the first sentence, waits to be released, then the rest. */
+    function streamingModel(h: ReturnType<typeof harness>, rest: RuntimeModelEvent[] = [{ type: "text", text: ` ${SECOND}` }]) {
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      const stream = vi.fn(async function* (_input: RuntimeModelRequest, signal: AbortSignal): AsyncIterable<RuntimeModelEvent> {
+        yield { type: "text", text: `${FIRST} ` };
+        await Promise.race([released, new Promise<void>((resolve) => { signal.addEventListener("abort", () => resolve(), { once: true }); })]);
+        if (signal.aborted) throw new DOMException("aborted", "AbortError");
+        for (const event of rest) yield event;
+      });
+      Object.assign(h.model, { stream });
+      return { stream, release };
+    }
+
+    it("publishes the first sentence's audio before the model has finished", async () => {
+      const h = harness();
+      const model = streamingModel(h);
+      await h.session.start();
+      const turn = h.transcript({ text: "where is my order", isFinal: true });
+
+      // Time to first audio: speech starts while the model is still producing the reply.
+      await vi.waitFor(() => expect(h.realtime.publishAudio).toHaveBeenCalled());
+      expect(h.voice.synthesize).toHaveBeenCalledWith(expect.objectContaining({ text: FIRST }), expect.any(AbortSignal));
+      model.release();
+      await turn;
+
+      expect(h.model.generate).not.toHaveBeenCalled();
+      expect(h.session.history().filter((message) => message.role === "assistant"))
+        .toEqual([{ role: "assistant", content: `${FIRST} ${SECOND}` }]);
+    });
+
+    it("commits only the sentences that played when the caller barges in mid-stream", async () => {
+      const h = harness();
+      streamingModel(h);
+      await h.session.start();
+      const turn = h.transcript({ text: "where is my order", isFinal: true });
+
+      await vi.waitFor(() => expect(h.realtime.awaitPlayout).toHaveBeenCalledTimes(1));
+      await h.transcript({ text: "wait", isFinal: false });
+      await turn;
+
+      // The model was cut off mid-reply; the second sentence was never generated into speech.
+      expect(h.voice.synthesize).toHaveBeenCalledTimes(1);
+      expect(h.session.history().filter((message) => message.role === "assistant"))
+        .toEqual([{ role: "assistant", content: FIRST }]);
+    });
+
+    it("speaks a farewell beside endCall before the Tool runs, since endCall is a speech-safe preamble", async () => {
+      const h = harness(withEndCallSnapshot());
+      const model = streamingModel(h, [{ type: "tool_call", call: { callId: "call_1", name: "endCall", arguments: "{}" } }]);
+      await h.session.start();
+      const turn = h.transcript({ text: "that's all, bye", isFinal: true });
+
+      await vi.waitFor(() => expect(h.realtime.publishAudio).toHaveBeenCalled());
+      model.release();
+      await turn;
+
+      expect(h.session.history()).toEqual([
+        { role: "user", content: "that's all, bye" },
+        // Heard before the Tool ran, so recorded ahead of the calls.
+        { role: "assistant", content: FIRST },
+        { role: "assistant", content: "", toolCalls: [{ callId: "call_1", name: "endCall", arguments: "{}" }] },
+        { role: "tool", toolCallId: "call_1", content: "The call is ending." },
+      ]);
+      expect(h.voice.synthesize).toHaveBeenCalledTimes(1);
+      expect(h.realtime.close).toHaveBeenCalled();
     });
   });
 

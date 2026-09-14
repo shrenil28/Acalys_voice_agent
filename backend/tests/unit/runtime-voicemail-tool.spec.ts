@@ -206,6 +206,24 @@ describe("a session leaving a voicemail", () => {
     });
   });
 
+  it("holds a turn that advertises voicemail instead of streaming model words that could reach a mailbox", async () => {
+    // The realtime tool/speech invariant: voicemail is speech-exclusive, so while it is advertised
+    // no model audio may play until the turn resolves. The turn is not streamed at all.
+    const h = harness([mailbox()], { name: "Ada", renewal_date: "October 1st" });
+    h.model.generate.mockResolvedValueOnce({ text: "Looks like a voicemail, I'll leave a note!", toolCalls: [call("leave_voicemail")] });
+    const stream = vi.fn(async function* () {
+      yield { type: "text" as const, text: "Looks like a voicemail, I'll leave a note! " };
+    });
+    Object.assign(h.model, { stream });
+    await h.session.start();
+    await h.transcript({ text: "Hi, you've reached Ada, leave a message after the tone", isFinal: true });
+
+    await expect(h.session.waitForEnd()).resolves.toEqual({ reason: "voicemail" });
+    expect(stream).not.toHaveBeenCalled();
+    // Only the Tool-authorized message reached the recording.
+    expect(spoken(h)).toEqual(["Hi Ada, this is Acme about your renewal on October 1st."]);
+  });
+
   it("skip hangs up without saying anything", async () => {
     const h = harness([mailbox({ mode: "skip", script: "" })]);
     h.model.generate.mockResolvedValueOnce({ text: "", toolCalls: [call("leave_voicemail")] });
