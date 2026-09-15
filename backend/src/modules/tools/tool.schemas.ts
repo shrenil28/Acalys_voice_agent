@@ -68,15 +68,42 @@ export const ToolMessageInputSchema = z.object({
   conditions: z.array(MessageConditionInputSchema).max(100),
 }).strict();
 
-export const SchemaPropertyInputSchema = z.object({
+/**
+ * One parameter builder row (Function Tool parity P4).
+ *
+ * `properties` (an object's children), `items` (an array's element) , `pattern` and `format` are
+ * OPTIONAL with no default, like every field added to a published document: a default would change the
+ * parsed snapshot, and so the hash, of every version published before the field existed. Depth,
+ * size, pattern safety and which keywords fit which type are judged at publish and at resolution by
+ * `parameter-schema.ts`, so storage stays a plain, bounded shape.
+ */
+export type SchemaPropertyInput = {
+  id?: string | undefined;
+  name: string;
+  type: "string" | "integer" | "number" | "boolean" | "object" | "array";
+  defaultValue: string;
+  description: string;
+  enumValues: string[];
+  required: boolean;
+  properties?: SchemaPropertyInput[] | undefined;
+  items?: SchemaPropertyInput | undefined;
+  pattern?: string | undefined;
+  format?: string | undefined;
+};
+
+export const SchemaPropertyInputSchema: z.ZodType<SchemaPropertyInput> = z.lazy(() => z.object({
   id: NestedIdSchema,
   name: z.string().max(256),
-  type: z.enum(["string", "number", "boolean", "object", "array"]),
+  type: z.enum(["string", "integer", "number", "boolean", "object", "array"]),
   defaultValue: z.string().max(16_000),
   description: z.string().max(4000),
   enumValues: z.array(z.string().max(1000)).max(200),
   required: z.boolean(),
-}).strict();
+  properties: z.array(SchemaPropertyInputSchema).max(250).optional(),
+  items: SchemaPropertyInputSchema.optional(),
+  pattern: z.string().max(256).optional(),
+  format: z.string().max(64).optional(),
+}).strict());
 
 export const SchemaBlockInputSchema = z.object({
   properties: z.array(SchemaPropertyInputSchema).max(250),
@@ -170,8 +197,14 @@ export const ResponseVariableInputSchema = z.object({
 
 export const ResponseAliasInputSchema = z.object({
   id: NestedIdSchema,
+  /** A response path. Empty when the alias is an `expression` instead. */
   from: z.string().max(512),
   to: z.string().max(512),
+  /**
+   * A Liquid expression over the variables extracted from this response only, rendered strictly into
+   * a string (Function Tool parity P4). Optional with no default, for the same hash reason as above.
+   */
+  expression: z.string().max(2000).optional(),
 }).strict();
 
 /**

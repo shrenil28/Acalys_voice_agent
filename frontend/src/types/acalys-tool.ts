@@ -126,7 +126,17 @@ export type SchemaProperty = {
   description: string;
   enumValues: string[];
   required: boolean;
+  /** An object property's children. Tool parameters nest at most 5 levels; SIP headers never nest. */
+  properties?: SchemaProperty[];
+  /** An array property's element definition. */
+  items?: SchemaProperty;
+  /** Strings only: enforced on the model's argument. */
+  pattern?: string;
+  /** Strings only: guidance for the model, never enforced. */
+  format?: string;
 };
+
+export const SCHEMA_PROPERTY_FORMATS = ["date-time", "date", "time", "email", "uri", "uuid", "hostname", "ipv4", "ipv6"] as const;
 
 export function createSchemaProperty(): SchemaProperty {
   return {
@@ -276,7 +286,8 @@ export type ResponseVariable = {
   description: string;
 };
 
-export type ResponseAlias = { id: string; from: string; to: string };
+/** A path alias copies `from`; an expression alias (with `from` empty) renders Liquid over this response's variables. */
+export type ResponseAlias = { id: string; from: string; to: string; expression?: string };
 
 export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 
