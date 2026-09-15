@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 import { Dropdown, Slider, Toggle } from "../assistants/panel-primitives";
 import { ResponseAliasCard } from "./ResponseAliasCard";
 import { ToolCard } from "./ToolCard";
+import { RejectionPlanCard } from "../conditions/RejectionPlanCard";
 import { useStableRowKeys } from "./stable-row-keys";
 import { ParametersCard } from "./ToolExecutionSections";
 import { Checkbox, TextArea, TextInput } from "./tool-form";
@@ -147,6 +148,7 @@ export function FunctionSections({
       <ResponseBodyCard fn={fn} set={set} />
 
       <ResponseAliasCard fn={fn} set={set} />
+      <RejectionPlanCard tool={tool} onChange={onChange} />
     </>
   );
 }

@@ -797,6 +797,57 @@ describe.sequential("runtime tool resolution", () => {
     expect(refused.body).toContain("fn.aliases.0.expression");
   });
 
+  it("publishes a rejection plan, freezes it for the runtime, and removes it with null", async () => {
+    const plan = {
+      mode: "on-condition",
+      operator: "or",
+      message: "I can't cancel that yet, {{ customer.name }}.",
+      conditions: [
+        { kind: "regex", pattern: "\\bcancel\\b", role: "user", position: -1, negate: false },
+        { kind: "group", operator: "and", negate: true, conditions: [{ kind: "template", expression: "{% if messages.size > 2 %}true{% endif %}", negate: false }] },
+      ],
+    };
+    const tool = await publishedTool("rejecting_tool", "function", undefined, undefined, {}, { rejectionPlan: plan });
+    const callId = await callUsing([tool.id], "Rejecting Tool Assistant");
+
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.unresolvable).toEqual([]);
+    expect(resolved.executable[0]!.rejectionPlan).toEqual(plan);
+
+    const current = await inject({ method: "GET", url: `/dashboard/v1/tools/${tool.id}`, headers: { cookie } });
+    expect(json<any>(current).rejectionPlan).toEqual(plan);
+    const removed = await inject({
+      method: "PATCH", url: `/dashboard/v1/tools/${tool.id}`,
+      headers: { cookie, "if-match": current.headers.etag as string }, payload: { rejectionPlan: null },
+    });
+    expect(removed.statusCode).toBe(200);
+    expect(json<any>(removed)).not.toHaveProperty("rejectionPlan");
+  });
+
+  it("refuses to publish a rejection plan the runtime could not enforce safely", async () => {
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/tools", headers: { cookie }, payload: { name: "unsafe_rejection", apiType: "function" },
+    });
+    expect(created.statusCode).toBe(201);
+    const tool = json<any>(created);
+    const configured = await inject({
+      method: "PATCH", url: `/dashboard/v1/tools/${tool.id}`,
+      headers: { cookie, "if-match": created.headers.etag as string },
+      payload: {
+        fn: { requestUrl: "https://tools.example.com/unsafe_rejection", httpMethod: "POST", timeoutSec: 12 },
+        rejectionPlan: { mode: "on-condition", conditions: [{ kind: "regex", pattern: "(a+)+$" }] },
+      },
+    });
+    expect(configured.statusCode).toBe(200);
+
+    const refused = await inject({
+      method: "POST", url: `/dashboard/v1/tools/${tool.id}/publish`,
+      headers: { cookie, "if-match": configured.headers.etag as string }, payload: {},
+    });
+    expect(refused.statusCode).toBe(422);
+    expect(refused.body).toContain("rejectionPlan.conditions.0.pattern");
+  });
+
   it("refuses headers owned by the transport instead of silently overwriting them", async () => {
     const tool = await publishedTool("reserved_header", "function", undefined, undefined, {
       headers: [{ id: "header_content_type", name: "Content-Type", value: "text/plain" }],

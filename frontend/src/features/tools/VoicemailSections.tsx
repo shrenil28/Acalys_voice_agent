@@ -3,6 +3,7 @@
 import { cn } from "@/lib/utils";
 import { Toggle } from "../assistants/panel-primitives";
 import { ToolCard } from "./ToolCard";
+import { RejectionPlanCard } from "../conditions/RejectionPlanCard";
 import { TextArea } from "./tool-form";
 import { VOICEMAIL_MODES, type AcalysTool, type VoicemailMode } from "@/types/acalys-tool";
 
@@ -81,6 +82,7 @@ export function VoicemailSections({
           )}
         </div>
       </ToolCard>
+      <RejectionPlanCard tool={tool} onChange={onChange} />
     </>
   );
 }

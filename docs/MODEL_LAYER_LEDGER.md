@@ -1885,3 +1885,63 @@ The design is recorded in `docs/FUNCTION_TOOL_PARITY_AUDIT.md` under *P4*.
 | Contract suite (104); backend typecheck and lint; frontend behaviour suite (476), typecheck and lint | executed-pass |
 | Mutations P4-1 to P4-7, each caught: an unbounded pattern accepted; a sixth level accepted; nested object children unchecked; array items unchecked; an expression over unknown variables accepted; nested client ids kept; the import dropping unsupported keywords without confirmation | executed-fail as intended (each) |
 | Not test-covered: the pattern boundedness check is a heuristic, not a proof of linear-time matching, and the 10,000-character input cap is what bounds the rest | unverified |
+
+## Function Tool parity P5: rejection plans on reusable Tools
+
+**Owner decisions (15 September 2026):**
+- **A rejection is a decision, not a failure.**
+  - Nothing is sent, accepted or left on a mailbox.
+  - The model gets the stable `tool_call_rejected` result, never naming the matched condition.
+  - An authored line plays in the trusted lane.
+  - No `request-failed` line plays, and the Call log records the rejection apart from failures.
+- **Reuse the Acalys rejection plan, with its condition promoted to one shared primitive.** For parity, regex conditions gain integer message positions and Liquid conditions gain `messages` and `now`.
+- **Every reusable Tool** (Function, API Request, Voicemail) honours its plan: after argument validation, before the first effect.
+- **A reusable condition tree builder**, with JSON import and export of the same tree.
+
+The design is recorded in `docs/FUNCTION_TOOL_PARITY_AUDIT.md` under *P5*.
+
+**What changes:**
+- **Shared condition primitive** (`conditions/condition.schemas.ts`):
+  - `RuntimeCondition` and `RejectionPlanSchema` move out of the Squad schemas, which re-export them under their old names.
+  - Regex `position` accepts an integer from -200 to 199.
+  - The evaluator indexes within the targeted role, and an index past the transcript is unmet.
+  - Template conditions render over the variables plus `messages` and `now`, and the runtime names win.
+  - Stored handoff plans parse unchanged.
+- **Tool document.** Optional `rejectionPlan` with no default, so snapshot hashes are unchanged. A PATCH replaces it whole, and `null` removes it.
+  - The response and publish-validation entities, which list fields one by one, now carry it.
+- **Publish.** A plan is refused on a Tool type that does not honour it, and so are unbounded patterns (by path, nested groups included) and Liquid that does not parse, in a condition or the message.
+- **Resolution.** The plan is frozen on resolved HTTP and voicemail Tools only when it can refuse, so a Tool without one resolves exactly as before. A stored plan that no longer parses is `invalid_rejection_plan`.
+- **Runtime.**
+  - `RuntimeToolSet.rejection(call, context)` decides a call. An invalid call is not a rejection, and a match returns the stable result plus an optional rendered line.
+  - The session asks before lifecycle speech. On a rejection it logs `tool.execution.rejected` (outcome `rejected`), commits the result, speaks the line, and skips the call.
+  - Squad tool overrides forward the decision.
+- **Migration 0094.** The Call log event-type constraint gains `tool.execution.rejected`.
+- **OpenAPI.**
+  - A shared `RuntimeCondition` component.
+  - `RejectionPlan` now documents the condition tree; it wrongly described a single `condition` string before.
+  - `rejectionPlan` is added on the Tool document, snapshot and patch.
+- **Dashboard.** A Rejection Plan card on Function, API Request and Voicemail Tools, holding:
+  - the on/off switch and the ALL/ANY operator;
+  - the `ConditionTreeBuilder`, with regex rows (pattern, role, position including by index, negate), Liquid rows and nested groups to depth 4;
+  - the message;
+  - a JSON tab that reads and writes the same tree.
+
+  The plan is saved only once the server would accept it, so an unfinished pattern never fails the Tool's autosave. Turning the plan off sends `null` so the saved plan is really removed.
+
+**Not in P5:**
+- Applying the bounded-pattern publish check to Squad handoff plans. It would refuse existing drafts at their next publish, so it needs its own decision.
+- Moving the Squad handoff inspector onto the builder.
+- The I3 mapping of Vapi `regex`/`liquid`/`group` conditions, with `IMPORT_BLOCKED` beyond the bounds.
+
+| Check | Result |
+| --- | --- |
+| Condition parity spec (10): integer positions from either end, within a role, past the transcript, named positions unchanged, index bounds; `messages` and `now` in templates, variables unable to shadow them; a stored handoff plan parses unchanged; on-condition without conditions and never with conditions refused | executed-pass |
+| Existing condition, handoff and Squad specs (24 files, 268) against the moved primitive | executed-pass |
+| Runtime rejection spec (9): stable result that never names the match; no request; an authored line rendered over variables; invalid arguments not a rejection; async never accepted; no plan, never plan or unknown name never refuses; voicemail refused before anything is left, or left when unmatched; frozen plans and `invalid` | executed-pass |
+| Session gate spec (4): decided from the transcript; never started, lifecycle speech never planned, never executed; logged as rejected, not started or failed; stable result committed and the model answers; an authored line spoken instead; an unmatched call runs as before | executed-pass |
+| Publish spec (4): a bounded plan accepted on Function, API Request and Voicemail; refused on other Tool types; unbounded patterns refused by path in nested groups; invalid Liquid in a condition and the message | executed-pass |
+| Resolution integration (42, 2 new): a published plan with an integer position and a `messages` template is frozen for the runtime and returned by the API, and PATCH `null` removes it; an unbounded pattern is refused at publish with 422 | executed-pass |
+| Dashboard (behaviour, 10): condition checks mirror the server; five levels refused; JSON round-trip, defaults filled, out-of-shape input refused with the reason; an unfinished condition not saved; a nested group and an index position saved; turning it off sends `null`; a pasted plan applied onto the tree | executed-pass |
+| Contract suite (104) with the 0094 taxonomy and OpenAPI components; backend unit suite (1892), typecheck and lint; frontend behaviour suite (486), typecheck and lint | executed-pass |
+| Mutations P5-1 to P5-10, each caught: the session never consulting the plan; a rejection logged as a failure; rejection before argument validation; an unparseable plan frozen as none; a negative index off by one; variables shadowing `messages`/`now`; unbounded patterns published; a plan published on a non-enforcing type; the card saving an unfinished plan; turning it off sending `undefined` | executed-fail as intended (each) |
+| Not test-covered: the session driving the real resolved Tool set end to end (the gate is tested with an injected set, and the Tool set's decision separately) | unverified |

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { RejectionPlanSchema } from "../conditions/condition.schemas.js";
 import { RetryPolicySchema } from "../assistants/runtime-server.schemas.js";
 
 export const ToolApiTypeSchema = z.enum([
@@ -282,6 +283,11 @@ export const ToolDocumentSchema = z.object({
   fn: FunctionConfigSchema,
   integration: IntegrationConfigSchema,
   messages: z.array(ToolMessageInputSchema).min(1).max(100),
+  /**
+   * When a call of this Tool is refused rather than performed (P5). Optional with no default, so every
+   * version published before it keeps its snapshot hash.
+   */
+  rejectionPlan: RejectionPlanSchema.optional(),
 }).strict();
 
 export const CreateToolSchema = z.object({
@@ -306,6 +312,8 @@ export const PatchToolSchema = z.object({
   fn: FunctionConfigSchema.partial().strict().optional(),
   integration: IntegrationConfigSchema.partial().strict().optional(),
   messages: z.array(ToolMessageInputSchema).min(1).max(100).optional(),
+  /** Replaces the plan whole; null removes it. */
+  rejectionPlan: RejectionPlanSchema.nullable().optional(),
 }).strict().refine((value) => Object.keys(value).length > 0, { message: "At least one field must be provided." });
 
 export type ToolApiType = z.infer<typeof ToolApiTypeSchema>;

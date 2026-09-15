@@ -21,6 +21,7 @@ import type { ResolvedRuntimeTool, ResolvedVoicemailTool } from "./runtime-tool-
 import { renderTemplate, renderTemplateStrict, readTemplatePath } from "./runtime-template.js";
 import { planToolLifecycle, type ToolLifecyclePlan } from "./runtime-tool-messages.js";
 import { RuntimeVariableBag } from "./runtime-variable-bag.js";
+import { evaluateConditions, type ConditionContext } from "./runtime-conditions.js";
 
 /**
  * Tool types this runtime can actually execute.
@@ -59,7 +60,21 @@ export type RuntimeToolOutcome = {
    * session; the tool-execution worker carries it out, and its result never enters the conversation.
    */
   accepted?: true;
+  /**
+   * The Tool's rejection plan refused this call (P5). Nothing was sent, accepted or left: a decision, not
+   * a failure, so no request-failed line plays and the Call log records it apart from failures.
+   */
+  rejected?: true;
 };
+
+/**
+ * What the model is told when a rejection plan refuses a call. Stable and deliberately generic: which
+ * condition matched is the customer's policy, and naming it would teach the model how to get around it.
+ */
+export const TOOL_CALL_REJECTED_OUTPUT = JSON.stringify({
+  code: "tool_call_rejected",
+  message: "The tool call was rejected by its configured rejection policy.",
+});
 
 /**
  * When words the model speaks beside a Tool call may be played -- the realtime tool/speech invariant.
@@ -100,6 +115,11 @@ export type RuntimeToolSet = {
    * has no lifecycle speech (inline, voicemail, or never advertised).
    */
   lifecycle?(call: RuntimeToolCall, language: string): ToolLifecyclePlan | null;
+  /**
+   * Whether this call is refused by its Tool's rejection plan, decided before anything else happens: no
+   * lifecycle line, no request, no async acceptance, no voicemail. Null when the call may run.
+   */
+  rejection?(call: RuntimeToolCall, context: ConditionContext): RuntimeToolOutcome | null;
 };
 
 /** Methods that carry the model's arguments as a JSON body rather than as query parameters. */
@@ -291,6 +311,23 @@ export function buildRuntimeToolSet(
         language,
         async: remote.async,
       });
+    },
+    rejection(call: RuntimeToolCall, context: ConditionContext): RuntimeToolOutcome | null {
+      const remote = httpByName.get(call.name);
+      const plan = remote ? remote.rejectionPlan : voicemailByName.get(call.name)?.rejectionPlan;
+      if (!plan || plan.mode !== "on-condition") return null;
+      // Decided on a call that could otherwise run: arguments that miss the published schema, or a static
+      // field that cannot resolve, are reported by `execute` as the model's or the configuration's error.
+      if (remote && typeof prepareToolArguments(remote, call.arguments, variableBag) === "string") return null;
+      if (!evaluateConditions(plan.conditions, plan.operator, context)) return null;
+      const line = renderTemplate(plan.message, variableBag.snapshot()).trim();
+      return {
+        output: TOOL_CALL_REJECTED_OUTPUT,
+        isError: true,
+        rejected: true,
+        // The authored line is the Tool's own configuration, so it plays in the trusted lane.
+        ...(line ? { spokenLine: { text: line, asSystemHint: false, endCallAfterSpoken: false } } : {}),
+      };
     },
     async execute(call: RuntimeToolCall, invocation?: ToolInvocationContext): Promise<RuntimeToolOutcome> {
       const remote = httpByName.get(call.name);

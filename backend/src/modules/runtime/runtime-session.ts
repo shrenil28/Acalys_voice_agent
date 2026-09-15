@@ -25,6 +25,7 @@ type StreamedReply = {
 };
 import { buildRuntimeToolSet, MAX_EFFECTIVE_RUNTIME_TOOLS, type RuntimeToolSet } from "./runtime-tools.js";
 import type { ToolInvocationContext } from "./tool-call-codecs.js";
+import type { ConditionContext } from "./runtime-conditions.js";
 import { applyVariableAliases, planHandoff, resolveContextPlan, type HandoffState } from "./runtime-handoff.js";
 import type { ResolvedHandoffTarget, SquadRuntimeDirectory } from "./runtime-squad-directory.js";
 import type {
@@ -1047,6 +1048,24 @@ export class RuntimeSession {
         // The model's own call id is the stable logical identity of this execution. Two
         // identical tool calls in one turn are two events, and this is what keeps them apart.
         const toolKey = `tool.call:${sanitizeLogicalKeyPart(call.callId)}`;
+        // A rejection plan is decided before anything the call would do, lifecycle speech included: a
+        // refused call never says "let me check that", sends nothing and accepts nothing (P5).
+        const rejected = effective.tools.rejection?.(call, this.conditionContext()) ?? null;
+        if (rejected) {
+          await this.logEvent("tool.execution.rejected", `${toolKey}:rejected`, {
+            outcome: "rejected",
+            errorCode: normalizeLogErrorCode("tool_call_rejected"),
+            payload: { toolName: call.name },
+          });
+          if (controller.signal.aborted || this.state !== "running") return;
+          await this.commitMessage({ role: "tool", toolCallId: call.callId, content: rejected.output, isError: true });
+          if (rejected.spokenLine) {
+            await this.respond(rejected.spokenLine.text, true, controller);
+            if (controller.signal.aborted || this.state !== "running") return;
+            spokenOutcomes.add(call.callId);
+          }
+          continue;
+        }
         /**
          * The trusted lane: the Tool's own lifecycle speech, from its frozen version. The start line
          * plays as the call begins -- before it, when blocking -- and the delayed lines only while
@@ -1217,6 +1236,14 @@ export class RuntimeSession {
    * now. Read per call, so a handoff changes the Assistant identity the Tool sees. The codec decides
    * what of it leaves, under the Tool's opt-ins and organization policy.
    */
+  /** What a rejection plan decides from: the whole transcript so far and the call's variables. Never shared. */
+  private conditionContext(): ConditionContext {
+    return {
+      messages: this.messages.map((entry) => ({ role: entry.message.role, content: entry.message.content })),
+      variables: this.variableBag.snapshot(),
+    };
+  }
+
   private toolInvocationContext(): ToolInvocationContext {
     const transportType = this.admission.transport?.type;
     const callType = this.admission.call?.type;
@@ -1282,6 +1309,9 @@ export class RuntimeSession {
         lifecycle: (call, language) => appendedSet?.definitions.some((definition) => definition.name === call.name)
           ? appendedSet.lifecycle?.(call, language) ?? null
           : this.tools.lifecycle?.(call, language) ?? null,
+        rejection: (call, context) => appendedSet?.definitions.some((definition) => definition.name === call.name)
+          ? appendedSet.rejection?.(call, context) ?? null
+          : this.tools.rejection?.(call, context) ?? null,
       },
     };
   }

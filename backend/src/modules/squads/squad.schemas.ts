@@ -1,4 +1,13 @@
 import { z } from "zod";
+import {
+  MAX_CONDITION_DEPTH,
+  MAX_CONDITIONS_PER_GROUP,
+  RejectionPlanSchema,
+  RuntimeConditionSchema,
+  assertConditionDepth,
+  conditionDepth,
+  type RuntimeCondition,
+} from "../conditions/condition.schemas.js";
 
 /**
  * Request contracts for Squads.
@@ -121,97 +130,14 @@ const MAX_VARIANTS_PER_PHASE = 20;
 /* Conditions                                                                  */
 /* -------------------------------------------------------------------------- */
 
-/** Bounded so a condition tree cannot be nested deeply enough to be expensive to evaluate. */
-export const MAX_HANDOFF_CONDITION_DEPTH = 4;
-const MAX_CONDITIONS_PER_GROUP = 20;
-
 /**
- * A rule the runtime can decide for itself.
- *
- * Deliberately NOT a free-text instruction for the model to interpret. Whether a handoff was
- * refused, or a particular line was spoken, has to be answerable after the fact from the
- * configuration and the transcript alone -- a prompt that a model reads differently on
- * different days is not something a customer can test, and not something support can explain.
- *
- * `regex` matches message text; `template` evaluates an expression against the call's
- * variables and must produce exactly "true" or "false"; `group` combines the others.
+ * Handoff conditions are the canonical runtime condition, shared with Tool rejection plans and
+ * lifecycle messages (`conditions/condition.schemas.ts`). These names keep existing imports working.
  */
-export type HandoffCondition =
-  | { kind: "regex"; pattern: string; role: "any" | "user" | "assistant" | "system"; position: "any" | "first" | "last"; negate: boolean }
-  | { kind: "template"; expression: string; negate: boolean }
-  | { kind: "group"; operator: "and" | "or"; conditions: HandoffCondition[]; negate: boolean };
-
-const RegexConditionSchema = z
-  .object({
-    kind: z.literal("regex"),
-    /**
-     * Bounded in length, and compiled once at admission rather than per turn. A pattern that
-     * backtracks catastrophically would otherwise stall a live call.
-     */
-    pattern: z.string().min(1).max(1000),
-    role: z.enum(["any", "user", "assistant", "system"]).default("any"),
-    /** Which message in the transcript to test: any of them, the first, or the most recent. */
-    position: z.enum(["any", "first", "last"]).default("any"),
-    negate: z.boolean().default(false),
-  })
-  .strict()
-  .superRefine((value, ctx) => {
-    try {
-      new RegExp(value.pattern, "u");
-    } catch {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "pattern is not a valid regular expression.",
-        path: ["pattern"],
-      });
-    }
-  });
-
-const TemplateConditionSchema = z
-  .object({
-    kind: z.literal("template"),
-    /** Must evaluate to exactly "true" or "false". Anything else is treated as false. */
-    expression: z.string().min(1).max(4000),
-    negate: z.boolean().default(false),
-  })
-  .strict();
-
-export const HandoffConditionSchema: z.ZodType<HandoffCondition> = z.lazy(() =>
-  z.discriminatedUnion("kind", [
-    RegexConditionSchema,
-    TemplateConditionSchema,
-    z
-      .object({
-        kind: z.literal("group"),
-        operator: z.enum(["and", "or"]).default("and"),
-        conditions: z.array(HandoffConditionSchema).min(1).max(MAX_CONDITIONS_PER_GROUP),
-        negate: z.boolean().default(false),
-      })
-      .strict(),
-  ]),
-);
-
-/** Rejects a tree deeper than the runtime is willing to evaluate on a live turn. */
-export function conditionDepth(condition: HandoffCondition): number {
-  if (condition.kind !== "group") return 1;
-  return 1 + Math.max(...condition.conditions.map(conditionDepth));
-}
-
-export function assertConditionDepth(
-  conditions: readonly HandoffCondition[],
-  ctx: z.RefinementCtx,
-  path: (string | number)[],
-): void {
-  conditions.forEach((condition, index) => {
-    if (conditionDepth(condition) > MAX_HANDOFF_CONDITION_DEPTH) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: `Condition nesting exceeds the maximum depth of ${MAX_HANDOFF_CONDITION_DEPTH}.`,
-        path: [...path, index],
-      });
-    }
-  });
-}
+export const MAX_HANDOFF_CONDITION_DEPTH = MAX_CONDITION_DEPTH;
+export type HandoffCondition = RuntimeCondition;
+export const HandoffConditionSchema = RuntimeConditionSchema;
+export { assertConditionDepth, conditionDepth };
 
 /**
  * One phrasing of a phase message.
@@ -561,44 +487,8 @@ export const VariableExtractionPlanSchema = z
     }
   });
 
-/**
- * When the handoff is refused rather than performed.
- *
- * A handoff the receiving member should not accept has to fail as a decision, with something
- * to say to the caller -- otherwise a refusal is indistinguishable from a broken transfer.
- */
-export const RejectionPlanSchema = z
-  .object({
-    mode: z.enum(["never", "on-condition"]).default("never"),
-    /**
-     * Required by `on-condition`. Structured rather than a sentence for the model to weigh:
-     * "why was this handoff refused" has to be answerable from the configuration and the
-     * transcript, months later, without rerunning a model.
-     */
-    conditions: z.array(HandoffConditionSchema).max(MAX_CONDITIONS_PER_GROUP).default([]),
-    /** How the conditions combine. */
-    operator: z.enum(["and", "or"]).default("and"),
-    /** Spoken when the handoff is refused, and recorded in the transcript. */
-    message: Text(4000).default(""),
-  })
-  .strict()
-  .superRefine((value, ctx) => {
-    assertConditionDepth(value.conditions, ctx, ["conditions"]);
-    if (value.mode === "on-condition" && value.conditions.length === 0) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "mode \"on-condition\" requires at least one condition.",
-        path: ["conditions"],
-      });
-    }
-    if (value.mode === "never" && value.conditions.length > 0) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "conditions apply only to mode \"on-condition\".",
-        path: ["conditions"],
-      });
-    }
-  });
+/** When the handoff is refused rather than performed: the shared rejection plan. */
+export { RejectionPlanSchema };
 
 /* -------------------------------------------------------------------------- */
 /* Destinations                                                                */

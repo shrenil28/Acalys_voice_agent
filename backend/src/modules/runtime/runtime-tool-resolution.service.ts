@@ -1,3 +1,4 @@
+import { RejectionPlanSchema, type RejectionPlan } from "../conditions/condition.schemas.js";
 import { Injectable } from "@nestjs/common";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
@@ -90,6 +91,8 @@ export type ResolvedRuntimeTool = {
   signingSecret: string | null;
   /** The version's retry policy. Absent or null means no retries. */
   retryPolicy?: ToolRetryPolicy | null;
+  /** The version's rejection plan when it can refuse a call; absent or null never refuses. */
+  rejectionPlan?: RejectionPlan | null;
 };
 
 /** Who a Call's inherited tool-call destinations belong to. */
@@ -144,6 +147,8 @@ export type ResolvedVoicemailTool = {
   /** Liquid, rendered against the call's variable bag at the moment it is spoken. Empty for
    * `assistant`, whose text comes from the snapshot, and for `skip`. */
   script: string;
+  /** The version's rejection plan when it can refuse a call; absent or null never refuses. */
+  rejectionPlan?: RejectionPlan | null;
 };
 
 export type RuntimeToolResolution = {
@@ -272,6 +277,14 @@ export class RuntimeToolResolutionService {
       }
       modelNames.add(snapshot.name);
 
+      // Every reusable Tool honours its rejection plan (P5). A stored plan that no longer parses is refused
+      // here, before the Call starts, rather than silently never refusing anything.
+      const rejectionPlan = frozenRejectionPlan((snapshot.document as { rejectionPlan?: unknown }).rejectionPlan);
+      if (rejectionPlan === "invalid") {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "invalid_rejection_plan" });
+        continue;
+      }
+
       if (snapshot.apiType === "voicemail") {
         const refusal = voicemailRefusal(snapshot.document.voicemail);
         if (refusal) {
@@ -285,6 +298,8 @@ export class RuntimeToolResolutionService {
           description: snapshot.description,
           mode: snapshot.document.voicemail.mode as ResolvedVoicemailTool["mode"],
           script: snapshot.document.voicemail.script,
+          // Present only when the version can refuse a call, so a Tool without a plan resolves exactly as before.
+          ...(rejectionPlan ? { rejectionPlan } : {}),
         });
         continue;
       }
@@ -619,6 +634,7 @@ export class RuntimeToolResolutionService {
         destination,
         signingSecret: inherited?.signingSecret ?? null,
         retryPolicy: fn.retryPolicy ?? null,
+        ...(rejectionPlan ? { rejectionPlan } : {}),
       });
     }
 
@@ -914,4 +930,15 @@ export function voicemailRefusal(config: { mode: string; script: string; beepDet
   if (config.script.trim() === "") return "voicemail_script_empty";
   if (!validateTemplate(config.script).valid) return "voicemail_script_invalid";
   return null;
+}
+
+/**
+ * The rejection plan a version runs with: null when it can never refuse (absent, or `never`), the parsed
+ * plan when it can, and "invalid" when the stored value no longer parses.
+ */
+export function frozenRejectionPlan(raw: unknown): RejectionPlan | null | "invalid" {
+  if (raw === undefined || raw === null) return null;
+  const parsed = RejectionPlanSchema.safeParse(raw);
+  if (!parsed.success) return "invalid";
+  return parsed.data.mode === "on-condition" ? parsed.data : null;
 }

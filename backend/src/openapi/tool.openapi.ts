@@ -500,6 +500,10 @@ export const TOOL_SCHEMAS: Record<string, any> = {
       fn: { $ref: "#/components/schemas/ToolFunctionConfig" },
       integration: { $ref: "#/components/schemas/ToolIntegrationConfig" },
       messages: { type: "array", minItems: 1, maxItems: 100, items: { $ref: "#/components/schemas/ToolMessage" } },
+      rejectionPlan: {
+        $ref: "#/components/schemas/RejectionPlan",
+        description: "When a call of this Tool is refused rather than performed. Honoured by Function, API Request and Voicemail Tools; the model is told the call was rejected, and the message is spoken when set.",
+      },
       createdAt: { type: "string", format: "date-time" },
     },
   },
@@ -638,6 +642,7 @@ TOOL_SCHEMAS.ToolVersionDocument = {
     fn: { $ref: "#/components/schemas/ToolVersionFunctionConfig" },
     integration: { $ref: "#/components/schemas/ToolIntegrationConfig" },
     messages: { type: "array", minItems: 1, maxItems: 100, items: { $ref: "#/components/schemas/ToolMessageSnapshot" } },
+    rejectionPlan: { $ref: "#/components/schemas/RejectionPlan" },
   },
 };
 
@@ -674,3 +679,7 @@ patch.properties.query = { type: "object", additionalProperties: false, minPrope
 patch.properties.fn = { type: "object", additionalProperties: false, minProperties: 1, properties: { protocol: { type: "string", enum: ["direct", "tool-call-envelope", "compatible-tool-call-envelope"] }, sharedContext: { $ref: "#/components/schemas/ToolSharedContext" }, retryPolicy: { $ref: "#/components/schemas/ToolRetryPolicy" }, serverUrl: { type: "string", maxLength: 2048 }, requestUrl: { type: "string", maxLength: 2048 }, httpMethod: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"] }, timeoutSec: { type: "integer", minimum: 1, maximum: 300 }, credential: { type: "string", minLength: 1, maxLength: 100 }, headers: { type: "array", maxItems: 100, items: { $ref: "#/components/schemas/ToolHttpHeader" } }, staticIps: { type: "boolean" }, encryptedPaths: { type: "array", maxItems: 500, items: { type: "string", maxLength: 1000 } }, staticBodyFields: { type: "array", maxItems: 250, items: { $ref: "#/components/schemas/ToolStaticBodyField" } }, responseVariables: { type: "array", maxItems: 250, items: { $ref: "#/components/schemas/ToolResponseVariable" } }, aliases: { type: "array", maxItems: 250, items: { $ref: "#/components/schemas/ToolResponseAlias" } } } };
 patch.properties.integration = { type: "object", additionalProperties: false, minProperties: 1, properties: { mcpProtocol: { type: "string", enum: ["shttp", "sse"] }, spreadsheetId: { type: "string", maxLength: 512 }, sheetRange: { type: "string", maxLength: 512 }, calendarId: { type: "string", maxLength: 512 }, timezone: { type: "string", maxLength: 120 }, useCustomerPhone: { type: "boolean" } } };
 patch.properties.messages = { type: "array", minItems: 1, maxItems: 100, items: { $ref: "#/components/schemas/ToolMessage" } };
+patch.properties.rejectionPlan = {
+  description: "Replaces the rejection plan whole; null removes it.",
+  oneOf: [{ $ref: "#/components/schemas/RejectionPlan" }, { type: "null" }],
+};

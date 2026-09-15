@@ -289,6 +289,44 @@ CALL ENDS: media, model, STT and TTS stop. Accepted executions continue.
 - **Import is not a second model.** A pasted JSON Schema is converted onto builder rows. A keyword the builder cannot represent is reported, not silently dropped, following the import policy already decided.
 - **A defect fixed here:** the editor offers `integer` as a parameter type, but the backend parameter schema refuses it, so saving such a Tool fails. `integer` becomes a stored type, and the runtime already validates it.
 
+## P5: rejection plans on reusable Tools (owner decisions, 15 September 2026)
+
+Vapi's rejection plan works like this:
+- It is evaluated from conversation state.
+- Top-level conditions combine with AND.
+- Groups nest AND or OR.
+- A regex condition targets a message by role and by an integer position.
+- A Liquid condition sees `messages`, `now` and the variables.
+- It applies to any Tool call.
+
+**Owner decisions:**
+- **On reject, the model is told and an optional line plays.** A rejection is a decision, not a failure.
+  - Nothing happens: no HTTP request, no async persistence, no call mutation.
+  - The model gets the stable result `{code: "tool_call_rejected", message: "The tool call was rejected by its configured rejection policy."}`, which never names the condition that matched.
+  - An authored line plays in the trusted lane.
+  - No `request-failed` line plays, and the Call log records the rejection separately from failures.
+- **Reuse the Acalys rejection plan, and promote its conditions to one shared primitive.** It is `mode` never/on-condition, `conditions`, `operator` and `message`. The same condition vocabulary serves handoff rejection, Tool rejection and conditional lifecycle messages. For parity:
+  - a regex `position` also takes an integer (0 is the first message of that role, -1 the most recent; an index past the transcript is unmet);
+  - a Liquid condition sees `messages` and `now`.
+  - Stored handoff JSON stays valid unchanged.
+- **Every reusable Tool** (Function, API Request, Voicemail).
+  - The order is: parse, validate the schema, apply static fields, evaluate the rejection, then the first irreversible effect.
+  - An async Tool is refused before durable acceptance.
+  - A voicemail Tool is refused before any audio and before the call ends.
+  - End Call, Transfer, DTMF and integrations adopt the same hook as each domain lands.
+- **A condition tree builder** in the editor, reusable across Acalys, with JSON import and export of the same tree.
+
+**Details (to the security and simplicity bar, not owner decisions):**
+- **One decision point.** The session asks the Tool set before lifecycle speech, so a refused call never says "let me check that", and it does not execute.
+  - Arguments that fail the schema, or a static field that cannot resolve, are not rejections; they stay the model's or the configuration's error.
+- **Bounded.**
+  - Existing bounds stay: depth 4, 20 conditions per group, 200 messages tested at up to 8,000 characters each, and patterns at most 1,000 characters.
+  - At Tool publish, a pattern with backreferences, lookbehind or nested repetition is refused, and so is Liquid that does not parse.
+  - A plan on a Tool type whose runtime does not enforce it is refused at publish, so it is never a control the customer believes is on.
+- **Template scope.** The runtime's `messages` and `now` take precedence over a call variable of the same name.
+- **Optional with no default.** `rejectionPlan` sits on the Tool document, so every existing version keeps its snapshot hash. A PATCH replaces the plan whole, and `null` removes it.
+- **A defect fixed here:** the published OpenAPI `RejectionPlan` described a single `condition` string, while the server has always stored a condition tree. It now documents the tree through a shared `RuntimeCondition` component.
+
 ## Proposed slices
 
 | Slice | Scope |

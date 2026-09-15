@@ -435,15 +435,67 @@ export const SQUAD_SCHEMAS: Record<string, any> = {
       fields: { type: "array", maxItems: 200, items: { $ref: "#/components/schemas/VariableExtractionField" } },
     },
   },
+  RuntimeCondition: {
+    description:
+      "A rule the runtime decides for itself, shared by handoff rejection, Tool rejection and conditional messages. `regex` tests message text (case-insensitive) by role and position; `template` is Liquid over the call's variables plus `messages` and `now` and must render exactly \"true\"; `group` combines conditions. Trees nest at most 4 levels.",
+    oneOf: [
+      {
+        type: "object",
+        required: ["kind", "pattern"],
+        additionalProperties: false,
+        properties: {
+          kind: { type: "string", enum: ["regex"] },
+          pattern: { type: "string", minLength: 1, maxLength: 1000 },
+          role: { type: "string", enum: ["any", "user", "assistant", "system"], default: "any" },
+          position: {
+            description: "any, first, last, or a message index within that role: 0 is the first, -1 the most recent. An index past the transcript is unmet.",
+            oneOf: [
+              { type: "string", enum: ["any", "first", "last"] },
+              { type: "integer", minimum: -200, maximum: 199 },
+            ],
+            default: "any",
+          },
+          negate: { type: "boolean", default: false },
+        },
+      },
+      {
+        type: "object",
+        required: ["kind", "expression"],
+        additionalProperties: false,
+        properties: {
+          kind: { type: "string", enum: ["template"] },
+          expression: { type: "string", minLength: 1, maxLength: 4000 },
+          negate: { type: "boolean", default: false },
+        },
+      },
+      {
+        type: "object",
+        required: ["kind", "conditions"],
+        additionalProperties: false,
+        properties: {
+          kind: { type: "string", enum: ["group"] },
+          operator: { type: "string", enum: ["and", "or"], default: "and" },
+          conditions: { type: "array", minItems: 1, maxItems: 20, items: { $ref: "#/components/schemas/RuntimeCondition" } },
+          negate: { type: "boolean", default: false },
+        },
+      },
+    ],
+  },
   RejectionPlan: {
     type: "object",
     additionalProperties: false,
     description:
-      "When the handoff is refused rather than performed. A refusal needs something to say to the caller, or it is indistinguishable from a broken transfer.",
+      "When a handoff or a reusable Tool call is refused rather than performed. A refusal is a decision with something to say, not a failure.",
     properties: {
       mode: { type: "string", enum: ["never", "on-condition"], default: "never" },
-      condition: { type: "string", maxLength: 4000, description: "Required by on-condition; rejected otherwise." },
-      message: { type: "string", maxLength: 4000, default: "", description: "Spoken when the handoff is refused." },
+      conditions: {
+        type: "array",
+        maxItems: 20,
+        items: { $ref: "#/components/schemas/RuntimeCondition" },
+        description: "Required (at least one) by on-condition; refused on never.",
+      },
+      operator: { type: "string", enum: ["and", "or"], default: "and", description: "How the top-level conditions combine." },
+      message: { type: "string", maxLength: 4000, default: "", description: "Spoken when the action is refused. Liquid over the call's variables." },
     },
   },
 
