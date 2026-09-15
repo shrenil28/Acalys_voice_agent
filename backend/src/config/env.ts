@@ -332,6 +332,12 @@ const EnvSchema = z.object({
   TOOL_EXECUTION_WORKER_SHUTDOWN_GRACE_MS: z.coerce.number().int().min(0).max(330_000).default(25_000),
   TOOL_EXECUTION_WORKER_HEALTH_PORT: z.coerce.number().int().min(0).max(65_535).default(0),
   TOOL_EXECUTION_WORKER_HEALTH_HOST: z.string().min(1).default("0.0.0.0"),
+  /** Probe port serving /livez and /readyz for the telephony worker; 0 opens no socket (production readiness R8). */
+  TELEPHONY_WORKER_HEALTH_PORT: z.coerce.number().int().min(0).max(65_535).default(0),
+  TELEPHONY_WORKER_HEALTH_HOST: z.string().min(1).default("0.0.0.0"),
+  /** Probe port serving /livez and /readyz for the files worker; 0 opens no socket (production readiness R8). */
+  FILES_WORKER_HEALTH_PORT: z.coerce.number().int().min(0).max(65_535).default(0),
+  FILES_WORKER_HEALTH_HOST: z.string().min(1).default("0.0.0.0"),
   /** Wall-clock ceiling on one provider request, shorter than the run lease that covers it. */
   STRUCTURED_OUTPUT_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(300_000).default(60_000),
   /** Bounds what a provider can make this worker read into memory. */

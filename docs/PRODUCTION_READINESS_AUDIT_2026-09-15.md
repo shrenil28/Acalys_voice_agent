@@ -28,6 +28,7 @@ Every finding below comes with its evidence. Anything this audit did not examine
 | R3 | **All four for the first release:** email verification, password reset and change, invitations and roles, and MFA (TOTP). |
 | R4 | **Refuse now, build next.** Outbound phone Calls and phone Campaigns are refused at admission with a named reason immediately. Outbound SIP dialing is then built as its own round. |
 | R5 | **Hide until built.** Screens with no server domain are removed from navigation and routes, and each is restored when its domain exists. |
+| Composer | **Keep for now (16 September 2026).** Composer (`/`) has no server behind it either, but it stays visible and is completed once more of the product is implemented. |
 | R2, R8, R11 | No decision needed. R2 goes first. |
 
 Still open: R6 (a staging environment), R9 (retention defaults), R10 (runtime scope), R12 (crash policy) and R13 (API documentation exposure).
@@ -47,7 +48,7 @@ Still open: R6 (a staging environment), R9 (retention defaults), R10 (runtime sc
 | R5 | P0 | Product truth | Dashboard screens with no server domain behind them. |
 | R6 | P0 | Real environment | The pre-production gate (a real key rotation, calls through real providers) has never been executed. |
 | R7 | P1 | Observability | No metrics, tracing or error reporting. |
-| R8 | P1 | Operations | Three workers and both container images have no health probe. |
+| R8 | P1 | Operations | The telephony and files workers have no health probe, and neither container image declares one. |
 | R9 | P1 | Data lifecycle | No retention or deletion policy for Calls, recordings, transcripts or logs. |
 | R10 | P1 | Runtime depth | One model, one transcriber, four voices. No speech pipeline (M4), no model or transcriber fallback (M5), no Knowledge Base retrieval at runtime. |
 | R11 | P1 | Test reliability | Three recorded load-sensitive flaky tests. |
@@ -171,7 +172,8 @@ A release should ship none of them as if finished.
 
 **Evidence.**
 - `campaign-worker`, `structured-output-worker` and `tool-execution-worker` start the worker health server.
-- `runtime-worker`, `telephony-worker` and `files-worker` do not. Their only liveness signal is a database lease heartbeat, which an orchestrator cannot probe.
+- `telephony-worker` and `files-worker` do not. Their only liveness signal is a database lease heartbeat, which an orchestrator cannot probe.
+- `runtime-worker` is covered by LiveKit's agent framework, not by this server. In production mode `@livekit/agents` listens on port 8081, answering `/` with 200 or 503 from its own health check, and `/worker` with worker information. In development the port defaults to 0. *Corrected on 16 September 2026: the first version of this audit listed the runtime worker as having no probe.*
 - Neither `backend/Dockerfile` nor `frontend/Dockerfile` declares a `HEALTHCHECK`.
 - The API's `readyz` does check Postgres, Redis and schema compatibility.
 
@@ -339,7 +341,7 @@ These were not examined, and nothing above should be read as clearing them:
   - A flyout whose children are all hidden disappears: Simulations, Monitoring.
   - A group left empty disappears: TEST in the sidebar, ACCOUNT SETTINGS in Settings.
 - **Test retarget.** The Playwright deep-link test that returned to `/metrics?tab=latency` now uses `/logs?tab=Calls`, which proves the same safe-redirect behaviour on a backed screen.
-- **Not hidden.** Organization settings (server-backed) and every other backed screen. Composer (`/`) also has no server behind it, but it was not in the owner's list and is the landing page, so it waits for an owner decision.
+- **Not hidden.** Organization settings (server-backed) and every other backed screen. Composer (`/`) also has no server behind it. By owner decision (16 September 2026) it stays visible and is completed once more of the product is implemented.
 
 | Check | Result |
 | --- | --- |
@@ -348,6 +350,30 @@ These were not examined, and nothing above should be read as clearing them:
 | Structure (4): every page under a hidden prefix hides itself with its own route; no backed page is hidden; every navigation surface reads the registry | executed-pass |
 | Frontend typecheck and lint | executed-pass |
 | Mutations R5-M1 to R5-M6, each caught: unfiltered sidebar; palette filter removed; unfiltered Settings tabs; prefix match without a boundary; a hidden page not hiding itself; `hideIfUnbacked` not rendering not-found | executed-fail as intended (each) |
+
+### R8 — worker health probes (branch `phase/production-readiness-r8-worker-health-probes`)
+
+- **Consumers.** `TelephonyMaintenanceConsumer` and `FileIngestionConsumer` count consecutive failed ticks.
+  - A tick that throws adds one. A completed tick, or a fresh start, resets the count.
+  - `healthSnapshot()` reports whether the consumer is stopped and the count, the same contract the campaign, structured-output and tool-execution consumers already have.
+- **Workers.** `telephony-worker` and `files-worker` start the shared probe server when `TELEPHONY_WORKER_HEALTH_PORT` or `FILES_WORKER_HEALTH_PORT` is above 0. Port 0, the default, opens no socket.
+  - `/livez` answers whenever the process answers.
+  - `/readyz` requires a running consumer, fewer than 3 consecutive failures and a database that answers. The ping is bounded by the server.
+  - Stopping drops readiness first, then closes the probe port, then the context, so nothing closes under work still using it.
+  - A worker that cannot boot now logs a sanitised reason and exits with 1, instead of hanging half-initialised, like the other workers.
+- **Configuration.** `.env.example` documents the probe port and host of every worker that has one: telephony and files, plus tool-execution and structured-output, which were missing there.
+- **Runtime worker.** Already covered by LiveKit's own probe in production (see R8 above); unchanged.
+- **Not in R8:**
+  - `HEALTHCHECK` in the Dockerfiles. One backend image runs the API and every worker as different processes on different ports, so one image-level check cannot describe them all. Probes belong in each deployment's manifest, pointed at that process's port.
+  - What LiveKit's `/worker` endpoint discloses on the pod network. Not examined.
+
+| Check | Result |
+| --- | --- |
+| Consumer health (unit, 6): each consumer starts stopped; reports running with no failures once started; counts failed ticks and resets on a completed one; reports stopped at once and clears the count on a fresh start | executed-pass |
+| Worker probes (integration, 4): each worker boots against the migrated database with its probe port configured; `/livez` 200 and `/readyz` 200; the probe port is closed after stop | executed-pass |
+| Backend typecheck and lint | executed-pass |
+| Mutations R8-M1 to R8-M5, each caught: telephony never counting a failure; files never resetting after a completed tick; a fresh start keeping the old count; the telephony worker never starting its probe; the files worker leaving its probe port open | executed-fail as intended (each) |
+| A worker marked not ready under a real outage (database down, failing ticks) | unverified: readiness logic is unit-tested and shared with the three existing workers, and no outage was induced |
 
 ## Proposed order
 

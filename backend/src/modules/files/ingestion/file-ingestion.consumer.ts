@@ -24,6 +24,8 @@ export class FileIngestionConsumer implements OnModuleDestroy {
   private readonly logger = new Logger(FileIngestionConsumer.name);
   private timer: NodeJS.Timeout | null = null;
   private stopped = true;
+  /** Ticks that threw since the last one that completed; what readiness reads (production readiness R8). */
+  private consecutiveFailures = 0;
 
   constructor(
     private readonly jobs: DurableJobService,
@@ -36,6 +38,7 @@ export class FileIngestionConsumer implements OnModuleDestroy {
 
   start(workerId: string): void {
     this.stopped = false;
+    this.consecutiveFailures = 0;
     this.scheduleNext(workerId, 0);
   }
 
@@ -45,13 +48,21 @@ export class FileIngestionConsumer implements OnModuleDestroy {
     this.timer = null;
   }
 
+  /** Whether this worker can do its job now: not stopped, and recent ticks not all failing. */
+  healthSnapshot(): { stopped: boolean; consecutiveFailures: number } {
+    return { stopped: this.stopped, consecutiveFailures: this.consecutiveFailures };
+  }
+
   private scheduleNext(workerId: string, delayMs: number): void {
     if (this.stopped) return;
     // Self-scheduling rather than setInterval: the next tick is only armed once the current
     // one has fully settled, so a slow ingestion can never overlap itself on this instance.
     this.timer = setTimeout(() => {
       this.runOnce(workerId)
-        .catch((error) => this.logger.error({
+        .then(() => { this.consecutiveFailures = 0; })
+        .catch((error) => {
+          this.consecutiveFailures += 1;
+          this.logger.error({
           event: "file_worker_tick_failed",
           component: "file_ingestion_consumer",
           errorName: error instanceof Error ? error.name : typeof error,
@@ -61,7 +72,9 @@ export class FileIngestionConsumer implements OnModuleDestroy {
             error instanceof Error ? error.message : error,
             { fallback: "worker tick failed", limit: 300 },
           ),
-        }))
+          consecutiveFailures: this.consecutiveFailures,
+          });
+        })
         .finally(() => this.scheduleNext(workerId, env().FILE_INGESTION_POLL_INTERVAL_MS));
     }, delayMs);
     /**
