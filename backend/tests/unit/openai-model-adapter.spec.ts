@@ -75,6 +75,8 @@ describe("building the provider request", () => {
     await drain(new OpenAIModelAdapter("sk-test").stream(request({ maxTokens: 300 }), new AbortController().signal));
 
     expect(fake.state.options[0]).toEqual({ apiKey: "sk-test", model: "gpt-4o", temperature: 0.2 });
+    // Absent, not present as undefined: an explicit undefined can still reach the provider request.
+    expect(fake.state.options[0]).not.toHaveProperty("maxCompletionTokens");
     expect(fake.state.options[1]).toEqual({ apiKey: "sk-test", model: "gpt-4o", temperature: 0.2, maxCompletionTokens: 300 });
   });
 

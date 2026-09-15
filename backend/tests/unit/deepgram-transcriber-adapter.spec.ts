@@ -129,18 +129,31 @@ describe("recognizing speech with the library's event types", () => {
     ]);
   });
 
-  it("prefers the text end of speech carries, and a new utterance never inherits the last one's segments", async () => {
+  it("prefers the text end of speech carries over the segments it collected", async () => {
+    const { transcripts } = await open();
+    const stream = fake.state.streams[0]!;
+
+    stream.emit(event(stt.SpeechEventType.START_OF_SPEECH));
+    stream.emit(event(stt.SpeechEventType.FINAL_TRANSCRIPT, "hello"));
+    stream.emit(event(stt.SpeechEventType.END_OF_SPEECH, "hello there"));
+    // Its segments were consumed with it, so an empty end of speech says nothing.
+    stream.emit(event(stt.SpeechEventType.END_OF_SPEECH));
+    await flush();
+
+    expect(transcripts).toEqual([{ text: "hello there", isFinal: true }]);
+  });
+
+  it("starts a new utterance clean: segments heard before speech start never join it", async () => {
     const { transcripts } = await open();
     const stream = fake.state.streams[0]!;
 
     stream.emit(event(stt.SpeechEventType.FINAL_TRANSCRIPT, "stale segment"));
     stream.emit(event(stt.SpeechEventType.START_OF_SPEECH));
     stream.emit(event(stt.SpeechEventType.FINAL_TRANSCRIPT, "hello"));
-    stream.emit(event(stt.SpeechEventType.END_OF_SPEECH, "hello there"));
     stream.emit(event(stt.SpeechEventType.END_OF_SPEECH));
     await flush();
 
-    expect(transcripts).toEqual([{ text: "hello there", isFinal: true }]);
+    expect(transcripts).toEqual([{ text: "hello", isFinal: true }]);
   });
 });
 
