@@ -7,6 +7,7 @@ import { sql } from "drizzle-orm";
 import { StructuredOutputWorkerModule } from "../structured-output-worker.module.js";
 import { Database } from "../common/db/database.js";
 import { startWorkerHealthServer, type WorkerHealthServer } from "../common/health/worker-health-server.js";
+import { installCrashOnlyHandlers } from "../common/process/crash-only.js";
 import { sanitizeDiagnosticMessage } from "../common/security/diagnostics.js";
 import { StructuredOutputWorkerConsumer } from "../modules/structured-outputs/structured-output-worker.consumer.js";
 import { env } from "../config/env.js";
@@ -90,6 +91,8 @@ export async function startStructuredOutputWorker(): Promise<{ stop: () => Promi
 
 // Only when executed directly, so importing this module from a test does not start a worker.
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  // Crash-only (production readiness R12): an unhandled failure logs one redacted line and exits 1.
+  installCrashOnlyHandlers({ component: "structured_output_worker" });
   let started: Awaited<ReturnType<typeof startStructuredOutputWorker>>;
   try {
     started = await startStructuredOutputWorker();

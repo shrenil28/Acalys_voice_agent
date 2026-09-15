@@ -7,6 +7,7 @@ import { sql } from "drizzle-orm";
 import { CampaignWorkerModule } from "../campaign-worker.module.js";
 import { Database } from "../common/db/database.js";
 import { startWorkerHealthServer, type WorkerHealthServer } from "../common/health/worker-health-server.js";
+import { installCrashOnlyHandlers } from "../common/process/crash-only.js";
 import { sanitizeDiagnosticMessage } from "../common/security/diagnostics.js";
 import { CampaignWorkerConsumer } from "../modules/campaigns/campaign-worker.consumer.js";
 import { env } from "../config/env.js";
@@ -80,6 +81,8 @@ export async function startCampaignWorker(): Promise<{ stop: () => Promise<void>
 
 // Only when executed directly, so importing this module from a test does not start a worker.
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  // Crash-only (production readiness R12): an unhandled failure logs one redacted line and exits 1.
+  installCrashOnlyHandlers({ component: "campaign_worker" });
   let started: Awaited<ReturnType<typeof startCampaignWorker>>;
   try {
     started = await startCampaignWorker();

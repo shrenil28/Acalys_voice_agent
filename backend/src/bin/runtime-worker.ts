@@ -9,6 +9,7 @@ import { NestFactory } from "@nestjs/core";
 import { AutoSubscribe, ServerOptions, cli, defineAgent, type JobContext } from "@livekit/agents";
 import { z } from "zod";
 import { runtimeWorkerEnv } from "../config/env.js";
+import { installCrashOnlyHandlers } from "../common/process/crash-only.js";
 import { LiveKitRealtimeAdapter } from "../modules/runtime/adapters/livekit-realtime-adapter.js";
 import {
   createModelAdapter,
@@ -573,6 +574,9 @@ async function waitForCaller(ctx: JobContext, timeoutMs: number): Promise<Awaite
 export default defineAgent({ entry: execute });
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  // Crash-only (production readiness R12) for the supervising process. LiveKit runs each job in a child
+  // process that imports this module without passing this guard, so a job's own failure policy is LiveKit's.
+  installCrashOnlyHandlers({ component: "runtime_worker" });
   const config = runtimeWorkerEnv();
   cli.runApp(new ServerOptions({
     agent: fileURLToPath(import.meta.url),
