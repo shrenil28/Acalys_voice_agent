@@ -21,6 +21,8 @@
     "campaign:worker:start": "node dist/bin/campaign-worker.js",
     "structured-output:worker": "tsx --env-file=.env src/bin/structured-output-worker.ts",
     "structured-output:worker:start": "node dist/bin/structured-output-worker.js",
+    "tool-execution:worker": "tsx --env-file=.env src/bin/tool-execution-worker.ts",
+    "tool-execution:worker:start": "node dist/bin/tool-execution-worker.js",
     "lint": "eslint src tests scripts --max-warnings=0",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",

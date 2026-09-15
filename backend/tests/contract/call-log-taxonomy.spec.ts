@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
@@ -8,10 +9,17 @@ import {
   sanitizeLogPayload,
 } from "../../src/modules/runtime/logging/call-artifact-log-events.js";
 
-const MIGRATION = readFileSync(
-  fileURLToPath(new URL("../../migrations/0042_call_log_artifacts.sql", import.meta.url)),
-  "utf8",
-);
+/**
+ * The constraint as the database holds it now: the LAST migration that defines it, in migration
+ * order. Pinning 0042 would compare the runtime against a list a later migration has replaced.
+ */
+const MIGRATIONS_DIR = fileURLToPath(new URL("../../migrations/", import.meta.url));
+const MIGRATION = readdirSync(MIGRATIONS_DIR)
+  .filter((name) => name.endsWith(".sql"))
+  .sort()
+  .map((name) => readFileSync(join(MIGRATIONS_DIR, name), "utf8"))
+  .filter((sql) => sql.includes("call_artifact_log_events_type_chk CHECK (event_type IN ("))
+  .at(-1)!;
 
 /**
  * The event allowlist is written down twice: as a PostgreSQL CHECK, which is the authority, and

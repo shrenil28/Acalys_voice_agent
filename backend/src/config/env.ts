@@ -321,6 +321,17 @@ const EnvSchema = z.object({
   STRUCTURED_OUTPUT_WORKER_SHUTDOWN_GRACE_MS: z.coerce.number().int().min(0).max(120_000).default(25_000),
   STRUCTURED_OUTPUT_WORKER_HEALTH_PORT: z.coerce.number().int().min(0).max(65_535).default(0),
   STRUCTURED_OUTPUT_WORKER_HEALTH_HOST: z.string().min(1).default("0.0.0.0"),
+  /**
+   * The tool-execution worker: carries out accepted async Function Tool executions, independently
+   * of the Calls that accepted them. The lease only has to outlast claiming and marking the one
+   * dispatch; once dispatch begins it is extended past the execution's own deadline.
+   */
+  TOOL_EXECUTION_WORKER_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60_000).default(500),
+  TOOL_EXECUTION_WORKER_MAX_PER_TICK: z.coerce.number().int().min(1).max(200).default(20),
+  TOOL_EXECUTION_WORKER_LEASE_MS: z.coerce.number().int().min(5_000).max(600_000).default(60_000),
+  TOOL_EXECUTION_WORKER_SHUTDOWN_GRACE_MS: z.coerce.number().int().min(0).max(330_000).default(25_000),
+  TOOL_EXECUTION_WORKER_HEALTH_PORT: z.coerce.number().int().min(0).max(65_535).default(0),
+  TOOL_EXECUTION_WORKER_HEALTH_HOST: z.string().min(1).default("0.0.0.0"),
   /** Wall-clock ceiling on one provider request, shorter than the run lease that covers it. */
   STRUCTURED_OUTPUT_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(300_000).default(60_000),
   /** Bounds what a provider can make this worker read into memory. */

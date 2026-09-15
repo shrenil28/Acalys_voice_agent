@@ -35,6 +35,7 @@ import {
 import { assistantSecretAad } from "../assistants/assistant-secret-aad.js";
 import { phoneNumberServerHeaderAad } from "../phone-numbers/phone-number-secret.js";
 import { readStoredPhoneNumberServer } from "../phone-numbers/phone-number-server.schemas.js";
+import { MAX_ASYNC_TOOL_CALL_SECONDS } from "./async-tool-execution.js";
 import {
   toolVersionEnvelopeHash,
   toolVersionHeaderAad,
@@ -329,8 +330,12 @@ export class RuntimeToolResolutionService {
           }
           inherited = loaded;
           url = loaded.url.trim();
-          // A caller waits in silence for a synchronous Tool, whatever the destination allows.
-          timeoutMs = Math.min(loaded.timeoutSeconds, MAX_SYNCHRONOUS_TOOL_CALL_SECONDS) * 1_000;
+          // A caller waits in silence for a synchronous Tool, whatever the destination allows; an
+          // async Tool is waited on by no one, up to its own ceiling.
+          timeoutMs = Math.min(
+            loaded.timeoutSeconds,
+            snapshot.async ? MAX_ASYNC_TOOL_CALL_SECONDS : MAX_SYNCHRONOUS_TOOL_CALL_SECONDS,
+          ) * 1_000;
         }
       }
       if (!url) {
@@ -564,6 +569,13 @@ export class RuntimeToolResolutionService {
           });
           continue;
         }
+      }
+
+      // An async Tool's result never reaches the conversation, so a version published before
+      // publish refused a response contract on one cannot execute it honestly: refuse, by name.
+      if (snapshot.async && (responseVariables.length > 0 || aliases.length > 0)) {
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "async_tool_response_contract" });
+        continue;
       }
 
       const lifecycle = freezeToolMessages(snapshot.document.messages);

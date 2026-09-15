@@ -133,6 +133,16 @@ export function FunctionSections({
         )}
       </ToolCard>
 
+      {tool.async ? (
+        <p
+          role="note"
+          className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-100/90"
+        >
+          This Tool runs asynchronously: its result never returns to the conversation, so response
+          variables and aliases are not used. Publishing refuses them — remove any listed below.
+        </p>
+      ) : null}
+
       <ResponseBodyCard fn={fn} set={set} />
 
       <ToolCard

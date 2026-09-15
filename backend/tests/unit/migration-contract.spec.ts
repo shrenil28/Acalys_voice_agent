@@ -50,6 +50,10 @@ const toolCallRoutesSql = await readFile(
   new URL("../../migrations/0091_call_tool_call_routes.sql", import.meta.url),
   "utf8",
 );
+const toolExecutionsSql = await readFile(
+  new URL("../../migrations/0092_tool_executions.sql", import.meta.url),
+  "utf8",
+);
 
 describe("foundation migration invariants", () => {
   it.each([
@@ -1013,5 +1017,38 @@ describe("frozen tool call routes migration (0091)", () => {
     ]) {
       expect(toolCallRoutesSql, preserved).toContain(preserved);
     }
+  });
+});
+
+
+describe("durable async Tool executions migration (0092)", () => {
+  it("holds an async execution to the owner's 300 second ceiling, measured from acceptance", () => {
+    expect(toolExecutionsSql).toContain("deadline_at > accepted_at AND deadline_at <= accepted_at + interval '300 seconds'");
+    expect(toolExecutionsSql).toContain("CHECK (state IN ('accepted', 'dispatching', 'succeeded', 'failed', 'timed_out'))");
+    // One dispatch: retries are a later, explicit policy.
+    expect(toolExecutionsSql).toContain("CHECK (attempts BETWEEN 0 AND 1)");
+    // A repeated model call id is the same execution, never a second one.
+    expect(toolExecutionsSql).toContain("UNIQUE (call_id, tool_call_id)");
+  });
+
+  it("keeps the request only while work is live, and never a partial envelope", () => {
+    expect(toolExecutionsSql).toContain("(state IN ('accepted', 'dispatching') AND request_ciphertext IS NOT NULL AND completed_at IS NULL)");
+    expect(toolExecutionsSql).toContain("state IN ('succeeded', 'failed', 'timed_out') AND request_ciphertext IS NULL AND completed_at IS NOT NULL");
+    expect(toolExecutionsSql).toContain("tool_executions_request_envelope_chk");
+    expect(toolExecutionsSql).toContain("(state = 'dispatching' AND worker_id IS NOT NULL AND lease_token_hash IS NOT NULL AND lease_expires_at IS NOT NULL)");
+  });
+
+  it("stores no destination, header or credential, and outcome codes only from a closed vocabulary", () => {
+    for (const column of ["url text", "headers", "credential_id", "signing_secret"]) {
+      expect(toolExecutionsSql.split("CREATE TABLE tool_executions")[1]!.split(");")[0], column).not.toContain(column);
+    }
+    expect(toolExecutionsSql).toContain("'delivered', 'http_status', 'unreachable', 'tool_reported_error', 'invalid_response'");
+    expect(toolExecutionsSql).toContain("'deadline_exceeded', 'destination_unresolvable', 'request_unreadable', 'executor_lost'");
+  });
+
+  it("admits the async Tool log events and a reserved detached attempt, and nothing else new", () => {
+    expect(toolExecutionsSql).toContain("'tool.execution.accepted',");
+    expect(toolExecutionsSql).toContain("'tool.execution.timed_out',");
+    expect(toolExecutionsSql).toContain("CHECK (execution_attempt BETWEEN 1 AND 1001)");
   });
 });

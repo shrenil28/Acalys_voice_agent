@@ -35,6 +35,7 @@ const PREFIX = {
   callConcurrencyLease: "callcl",
   runtimeSession: "rts",
   durableJob: "djob",
+  toolExecution: "texec",
   webhookDelivery: "whd",
   webhookReplay: "whr",
   file: "file",

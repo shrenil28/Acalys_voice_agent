@@ -1,5 +1,6 @@
 import { Injectable } from "@nestjs/common";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
+import { lockTextKeys } from "../../../common/db/advisory-lock.js";
 import { databaseAuthorityNow } from "../../../common/db/authority-time.js";
 import { Database } from "../../../common/db/database.js";
 import { callArtifactLogEvents, callArtifacts } from "../../../common/db/schema.js";
@@ -8,6 +9,7 @@ import { deriveArtifactId } from "../artifacts/derived-identity.js";
 import { deriveCallArtifactId } from "../recording/recording-identity.js";
 import {
   CALL_ARTIFACT_LOG_SCHEMA_VERSION,
+  DETACHED_LOG_EXECUTION_ATTEMPT,
   sanitizeLogPayload,
   type CallArtifactLogEvent,
 } from "./call-artifact-log-events.js";
@@ -147,6 +149,58 @@ export class LogCaptureService {
         updatedAt: now,
       }).where(eq(callArtifacts.id, context.artifactId));
     });
+  }
+
+  /**
+   * Record an event that happens OUTSIDE any live execution of the Call -- an async Tool finishing
+   * after the caller hung up -- inside the caller's transaction.
+   *
+   * Written under the reserved `DETACHED_LOG_EXECUTION_ATTEMPT`, which no live execution uses, so
+   * its sequence can never collide with a session's in-memory counter; the sequence is allocated
+   * under a per-Call advisory lock. The same logical-key identity as a live append makes a retried
+   * write a no-op. `enabled` is the decision made when the work was accepted: the member active
+   * then governs, never whoever is active later. A Call with no log artifact records nothing.
+   */
+  async appendDetachedTx(
+    tx: any,
+    input: { orgId: string; callId: string; enabled: boolean; event: CallArtifactLogEvent },
+  ): Promise<void> {
+    if (!input.enabled) return;
+    const artifactId = deriveCallArtifactId({ orgId: input.orgId, callId: input.callId, kind: "log" });
+    const [artifact] = await tx.select({ id: callArtifacts.id }).from(callArtifacts)
+      .where(and(eq(callArtifacts.orgId, input.orgId), eq(callArtifacts.id, artifactId))).limit(1);
+    if (!artifact) return;
+    await lockTextKeys(tx, [`acalys:call-log-detached:${input.orgId}:${input.callId}`]);
+    const [position] = await tx.select({
+      next: sql<number>`coalesce(max(${callArtifactLogEvents.sequence}), 0) + 1`,
+    }).from(callArtifactLogEvents).where(and(
+      eq(callArtifactLogEvents.callId, input.callId),
+      eq(callArtifactLogEvents.executionAttempt, DETACHED_LOG_EXECUTION_ATTEMPT),
+    ));
+    const { event } = input;
+    await tx.insert(callArtifactLogEvents).values({
+      id: deriveArtifactId("clog", "acalys.artifact.log.v1", [
+        input.orgId,
+        input.callId,
+        String(DETACHED_LOG_EXECUTION_ATTEMPT),
+        event.logicalKey,
+      ]),
+      orgId: input.orgId,
+      callId: input.callId,
+      artifactId,
+      executionAttempt: DETACHED_LOG_EXECUTION_ATTEMPT,
+      sequence: Number(position?.next ?? 1),
+      logicalEventKey: event.logicalKey,
+      eventType: event.type,
+      eventSchemaVersion: CALL_ARTIFACT_LOG_SCHEMA_VERSION,
+      memberName: event.memberName ?? null,
+      assistantVersionId: event.assistantVersionId ?? null,
+      msFromStart: event.msFromStart,
+      ...(typeof event.durationMs === "number" && event.durationMs >= 0 ? { durationMs: Math.round(event.durationMs) } : {}),
+      ...(event.outcome ? { outcome: event.outcome } : {}),
+      ...(event.errorCode ? { errorCode: event.errorCode } : {}),
+      payload: sanitizeLogPayload(event.type, event.payload),
+    }).onConflictDoNothing({ target: callArtifactLogEvents.id });
   }
 
   /** Close the log artifact when the Call ends. Incomplete means `failed`, not `finalized`. */

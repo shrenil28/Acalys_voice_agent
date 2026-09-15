@@ -6,6 +6,7 @@ import { toolDraftHeaderAad, toolHeaderAad } from "../../modules/tools/tool.serv
 import { organizationSigningSecretAad } from "../../modules/webhooks/webhook-signing.js";
 import { livekitSipBindingSecretAad } from "../../modules/telephony/livekit-sip-binding-aad.js";
 import { campaignServerHeaderAad } from "../../modules/campaigns/campaign-secret-aad.js";
+import { toolExecutionRequestAad } from "../../modules/runtime/tool-execution-aad.js";
 
 /**
  * Every place this system stores an encrypted value.
@@ -241,6 +242,19 @@ export const ENCRYPTED_DOMAINS: readonly EncryptedDomain[] = [
       text(row, "org_id"), text(row, "assistant_id"), text(row, "draft_id"),
     ),
     nullable: false,
+  },
+  {
+    name: "tool_execution_request",
+    table: "tool_executions",
+    ciphertextColumn: "request_ciphertext",
+    ivColumn: "request_iv",
+    tagColumn: "request_tag",
+    keyVersionColumn: "request_key_version",
+    identityColumns: ["id"],
+    aadColumns: ["org_id", "call_id"],
+    aad: (row) => toolExecutionRequestAad(text(row, "org_id"), text(row, "call_id"), text(row, "id")),
+    // Purged at every terminal state, so most rows hold no request at all.
+    nullable: true,
   },
 ];
 

@@ -136,6 +136,9 @@ export function sharedSections(shared: SharedToolContext, context: ToolInvocatio
   return sections;
 }
 
+/** The conversational sections one call may share, as `sharedSections` computes them. */
+export type SharedSections = ReturnType<typeof sharedSections>;
+
 /** Builds the request body for one call. Throws only on a programming error; limits are applied, never exceeded. */
 export function encodeToolCallEnvelope(input: {
   protocol: Exclude<ToolCallProtocol, "direct">;
@@ -146,8 +149,14 @@ export function encodeToolCallEnvelope(input: {
   context: ToolInvocationContext;
   now: Date;
   maxBytes: number;
+  /**
+   * Sections already decided for this call. An async execution passes the sections computed at
+   * acceptance -- under the opt-ins and organization policy in force then -- so the worker sends
+   * exactly what was allowed, without a live session to recompute them from.
+   */
+  sections?: SharedSections;
 }): string | null {
-  const sections = sharedSections(input.shared, input.context);
+  const sections = input.sections ?? sharedSections(input.shared, input.context);
   // If the whole envelope does not fit, conversational sections are shed before the call fails:
   // the tool call itself is never cut.
   const shedOrder: Array<keyof typeof sections> = ["conversation", "variables", "customer", "phoneNumber"];

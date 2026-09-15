@@ -17,6 +17,8 @@ import { RuntimeToolResolutionService } from "./runtime-tool-resolution.service.
 import { RuntimeSquadResolutionService } from "./runtime-squad-resolution.service.js";
 import { RuntimeDynamicDestinationService } from "./runtime-dynamic-destination.service.js";
 import { PinnedHttpToolClient } from "./runtime-http-tool-client.js";
+import { parseStaticEgressConfiguration } from "../../common/security/static-egress.js";
+import { TOOL_EXECUTION_HTTP_CLIENT, ToolExecutionService } from "./tool-execution.service.js";
 import { AssistantRuntimeResolver } from "../assistants/assistant-runtime-resolver.service.js";
 import { RecordingCoordinatorService } from "./recording/recording-coordinator.service.js";
 import { RecordingReconciliationService } from "./recording/recording-reconciliation.service.js";
@@ -83,6 +85,18 @@ import { CallArtifactHistoryResolutionService } from "./context-history/call-art
     RuntimeToolResolutionService,
     RuntimeSquadResolutionService,
     {
+      // The same pinned client, egress configuration included, that a live Tool call uses.
+      provide: TOOL_EXECUTION_HTTP_CLIENT,
+      useFactory: () => {
+        const config = env();
+        return new PinnedHttpToolClient(parseStaticEgressConfiguration({
+          proxyUrl: config.OUTBOUND_STATIC_EGRESS_PROXY_URL,
+          advertisedPublicAddresses: config.OUTBOUND_STATIC_EGRESS_PUBLIC_ADDRESSES,
+        }));
+      },
+    },
+    ToolExecutionService,
+    {
       // Built by hand: the service takes an interface-typed client, which has no runtime type
       // for the container to resolve.
       provide: RuntimeDynamicDestinationService,
@@ -113,6 +127,7 @@ import { CallArtifactHistoryResolutionService } from "./context-history/call-art
     RuntimeToolResolutionService,
     RuntimeSquadResolutionService,
     RuntimeDynamicDestinationService,
+    ToolExecutionService,
   ],
 })
 export class RuntimeModule {}

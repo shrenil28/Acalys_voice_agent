@@ -2066,6 +2066,54 @@ export const durableJobs = pgTable(
   ],
 );
 
+/**
+ * Durable async Function Tool executions (Function Tool parity P2).
+ *
+ * Accepted by the live session BEFORE the model is acknowledged, and carried out by the
+ * tool-execution worker whether or not the Call is still live. The encrypted request holds only
+ * what the Tool may send; the destination, headers and credentials are resolved again at dispatch.
+ * Migration 0092 enforces the lifecycle: a terminal row holds no request, and a lease exists only
+ * while dispatching.
+ */
+export const toolExecutions = pgTable(
+  "tool_executions",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull().references(() => calls.id, { onDelete: "cascade" }),
+    toolId: text("tool_id").notNull(),
+    toolVersionId: text("tool_version_id").notNull().references(() => toolVersions.id, { onDelete: "restrict" }),
+    toolCallId: text("tool_call_id").notNull(),
+    toolName: text("tool_name").notNull(),
+    state: text("state").$type<"accepted" | "dispatching" | "succeeded" | "failed" | "timed_out">().notNull().default("accepted"),
+    attempts: integer("attempts").notNull().default(0),
+    workerId: text("worker_id"),
+    leaseTokenHash: text("lease_token_hash"),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, mode: "date" }),
+    acceptedAt: timestamp("accepted_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    deadlineAt: timestamp("deadline_at", { withTimezone: true, mode: "date" }).notNull(),
+    dispatchedAt: timestamp("dispatched_at", { withTimezone: true, mode: "date" }),
+    completedAt: timestamp("completed_at", { withTimezone: true, mode: "date" }),
+    loggingEnabled: boolean("logging_enabled").notNull(),
+    memberName: text("member_name"),
+    assistantVersionId: text("assistant_version_id"),
+    requestCiphertext: text("request_ciphertext"),
+    requestIv: text("request_iv"),
+    requestTag: text("request_tag"),
+    requestKeyVersion: integer("request_key_version"),
+    outcomeCode: text("outcome_code"),
+    statusCode: integer("status_code"),
+    durationMs: bigint("duration_ms", { mode: "number" }),
+    responseBytes: integer("response_bytes"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    unique("tool_executions_call_tool_call_uidx").on(table.callId, table.toolCallId),
+    index("tool_executions_call_idx").on(table.orgId, table.callId, table.acceptedAt),
+  ],
+);
+
 export const idempotencyKeys = pgTable(
   "idempotency_keys",
   {

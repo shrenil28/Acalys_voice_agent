@@ -161,6 +161,16 @@ export function publishValidation(entity: any): Record<string, string> {
   }
   // A caller waits in silence for a synchronous Tool, so it is capped at 60 seconds; only an async
   // Tool, which does not hold the conversation, may wait longer (owner decision).
+  // An async Tool's result never enters the conversation, so nothing may be extracted from it:
+  // variables changed after the model has moved on would be read by prompts at an arbitrary moment.
+  if ((entity.apiType === "function" || entity.apiType === "apiRequest") && entity.async) {
+    if (entity.fn.responseVariables.length > 0) {
+      issues["fn.responseVariables"] = "An async Tool cannot extract response variables: its result is not returned to the conversation.";
+    }
+    if (entity.fn.aliases.length > 0) {
+      issues["fn.aliases"] = "An async Tool cannot define response aliases: its result is not returned to the conversation.";
+    }
+  }
   if ((entity.apiType === "function" || entity.apiType === "apiRequest") && !entity.async && entity.fn.timeoutSec > 60) {
     issues["fn.timeoutSec"] = "A synchronous Tool can wait at most 60 seconds, because the caller waits in silence. Make the Tool async to allow up to 300 seconds.";
   }

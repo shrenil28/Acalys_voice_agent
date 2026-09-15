@@ -16,7 +16,10 @@ function entity(overrides: { apiType?: string; async?: boolean; fn?: Record<stri
     parameters: { locked: false, properties: [] },
     sip: { headers: { properties: [] } },
     query: { knowledgeBases: [] },
-    fn: { serverUrl: "https://tools.example.com/webhook", requestUrl: "https://tools.example.com/api", headers: [], timeoutSec: 20, ...overrides.fn },
+    fn: {
+      serverUrl: "https://tools.example.com/webhook", requestUrl: "https://tools.example.com/api", headers: [], timeoutSec: 20,
+      responseVariables: [], aliases: [], ...overrides.fn,
+    },
   };
 }
 
@@ -26,6 +29,19 @@ describe("publishing a Function Tool's protocol and timeout", () => {
     expect(publishValidation(entity({ fn: { timeoutSec: 61 } }))["fn.timeoutSec"]).toContain("60 seconds");
     expect(publishValidation(entity({ apiType: "apiRequest", fn: { timeoutSec: 120 } }))["fn.timeoutSec"]).toBeDefined();
     expect(publishValidation(entity({ async: true, fn: { timeoutSec: 300 } }))["fn.timeoutSec"]).toBeUndefined();
+  });
+
+  it("refuses a response contract on an async Tool, whose result never reaches the conversation", () => {
+    const withContract = {
+      responseVariables: [{ id: "v1", name: "status", type: "String", required: true }],
+      aliases: [{ id: "a1", from: "status", to: "orderStatus" }],
+    };
+    const asyncIssues = publishValidation(entity({ async: true, fn: withContract }));
+    expect(asyncIssues["fn.responseVariables"]).toContain("async");
+    expect(asyncIssues["fn.aliases"]).toContain("async");
+    expect(publishValidation(entity({ async: true }))).toEqual({});
+    // A synchronous Tool keeps its contract.
+    expect(publishValidation(entity({ fn: withContract }))).toEqual({});
   });
 
   it("accepts every protocol on a Function Tool with a server, and leaves an existing Tool with none untouched", () => {

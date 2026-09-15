@@ -2,13 +2,17 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import { encryptJsonPaths } from "../../common/security/json-field-encryption.js";
 import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import type { RuntimeToolCall, RuntimeToolDefinition } from "./runtime-adapters.js";
-import { MAX_TOOL_REQUEST_BYTES, type RuntimeHttpToolClient } from "./runtime-http-tool-client.js";
+import { MAX_TOOL_REQUEST_BYTES, type RuntimeHttpToolClient, type RuntimeHttpToolResult } from "./runtime-http-tool-client.js";
 import {
   decodeToolCallResponse,
   encodeToolCallEnvelope,
+  sharedSections,
+  type DecodedToolResult,
   type ServerSpokenLine,
+  type SharedSections,
   type ToolInvocationContext,
 } from "./tool-call-codecs.js";
+import { asyncToolAcknowledgement, type AsyncToolAcceptor } from "./async-tool-execution.js";
 import { RUNTIME_SERVER_SIGNATURE_HEADER } from "./tool-call-routing.js";
 import type { ResolvedRuntimeTool, ResolvedVoicemailTool } from "./runtime-tool-resolution.service.js";
 import { renderTemplate, renderTemplateStrict, readTemplatePath } from "./runtime-template.js";
@@ -47,6 +51,11 @@ export type RuntimeToolOutcome = {
    * complete/failed line. Server-owned and deterministic per call, so it belongs to the trusted lane.
    */
   spokenLine?: ServerSpokenLine;
+  /**
+   * An async Tool was accepted durably and the model was acknowledged. Nothing was sent from the
+   * session; the tool-execution worker carries it out, and its result never enters the conversation.
+   */
+  accepted?: true;
 };
 
 /**
@@ -203,6 +212,8 @@ export function buildRuntimeToolSet(
     client: RuntimeHttpToolClient;
     context?: { callId: string; sessionId: string };
     variableBag?: RuntimeVariableBag;
+    /** Persists an accepted async execution. Absent, an async Tool refuses rather than running synchronously. */
+    asyncExecutions?: AsyncToolAcceptor;
   },
 ): RuntimeToolSet {
   if (runtimeToolSetIssues(snapshot, http?.tools, http?.voicemail).length > 0) {
@@ -279,7 +290,7 @@ export function buildRuntimeToolSet(
     async execute(call: RuntimeToolCall, invocation?: ToolInvocationContext): Promise<RuntimeToolOutcome> {
       const remote = httpByName.get(call.name);
       if (remote && http) {
-        return executeHttpTool(remote, call, http.client, variableBag, oauthTokens, http.context, invocation);
+        return executeHttpTool(remote, call, http.client, variableBag, oauthTokens, http.context, invocation, http.asyncExecutions);
       }
       const mailbox = voicemailByName.get(call.name);
       if (mailbox) return executeVoicemailTool(mailbox, variableBag, snapshot.advanced.voicemailMessage ?? "");
@@ -348,6 +359,9 @@ function executeVoicemailTool(
  * The result is deliberately plain text: it goes straight into a model context, so it carries
  * the status and body and nothing else -- never the URL, never the request headers, which hold
  * the customer's secrets.
+ *
+ * An async Tool is not run here at all: it is accepted durably and the model is acknowledged
+ * (`acceptAsyncTool`).
  */
 async function executeHttpTool(
   tool: ResolvedRuntimeTool,
@@ -357,75 +371,34 @@ async function executeHttpTool(
   oauthTokens: Map<string, { value: string; expiresAt: number }>,
   context?: { callId: string; sessionId: string },
   invocation?: ToolInvocationContext,
+  asyncExecutions?: AsyncToolAcceptor,
 ): Promise<RuntimeToolOutcome> {
-  // Static fields are applied LAST so the model cannot override them.
-  const args = parseArguments(call.arguments);
-  if (args === INVALID_VALUE || !modelArgumentsMatchSchema(args, tool.parameters)) {
+  const prepared = prepareToolArguments(tool, call.arguments, variables);
+  if (prepared === "invalid_arguments") {
     return { output: `The ${call.name} tool arguments did not satisfy its published schema.`, isError: true };
   }
-  for (const field of tool.staticFields) {
-    const rendered = resolveStaticField(field, variables);
-    if (rendered === INVALID_VALUE) {
-      return { output: `The ${call.name} tool configuration could not resolve a static field.`, isError: true };
-    }
-    args[field.key] = rendered;
+  if (prepared === "invalid_static_field") {
+    return { output: `The ${call.name} tool configuration could not resolve a static field.`, isError: true };
   }
+  if (tool.async) return acceptAsyncTool(tool, call, prepared, asyncExecutions, context, invocation);
 
-  const encrypted = encryptConfiguredPaths(args, tool);
-  if (encrypted === INVALID_VALUE) {
-    return { output: `The ${call.name} tool could not encrypt its configured request fields.`, isError: true };
-  }
-  // Validation, static fields and encryption above are shared by every protocol; only how the call
-  // is framed and how the answer is read differ.
-  if (tool.protocol !== "direct") {
-    return executeEnvelopeTool(tool, call, encrypted, client, variables, oauthTokens, context, invocation);
-  }
-
-  const url = new URL(tool.url);
-  let body: string | undefined;
-
-  if (BODY_METHODS.has(tool.method)) {
-    body = JSON.stringify(encrypted);
-  } else {
-    // GET and DELETE carry arguments as query parameters. URLSearchParams encodes them, so a
-    // value cannot break out into another parameter or into the path.
-    for (const [key, value] of Object.entries(encrypted)) {
-      url.searchParams.set(key, typeof value === "string" ? value : JSON.stringify(value));
-    }
-  }
-
-  const headers: Record<string, string> = {
-    ...tool.headers,
-    ...(body === undefined ? {} : { "content-type": "application/json" }),
-  };
-  headers["idempotency-key"] = `acalys_tool_${createHash("sha256")
-    .update(`${context?.callId ?? "call"}:\0${tool.versionId}:\0${call.callId}`)
-    .digest("hex")}`;
-
-  const authFailure = await applyAuthentication(
-    tool,
-    { method: tool.method, path: `${url.pathname}${url.search}`, body: body ?? "" },
-    headers,
+  const sent = await sendToolRequest(tool, {
+    toolName: call.name,
+    toolCallId: call.callId,
+    arguments: prepared,
     client,
     oauthTokens,
-  );
-  if (authFailure) {
-    return { output: `The ${call.name} tool could not authenticate its request: ${authFailure}`, isError: true };
-  }
-
-  const result = await client.send({
-    url: url.toString(),
-    method: tool.method,
-    headers,
-    ...(body === undefined ? {} : { body }),
-    timeoutMs: tool.timeoutMs,
-    requireStaticEgress: tool.requireStaticEgress,
+    callId: context?.callId,
+    context: invocationOrClosed(context, invocation),
   });
-
+  if (sent.kind === "refused") return { output: sent.output, isError: true };
+  const { result } = sent;
   if (result.outcome === "error") {
     // The model hears that the tool failed and can say so, rather than the call dropping.
     return { output: `The ${call.name} tool could not be reached: ${result.reason}`, isError: true };
   }
+  if (sent.decoded) return envelopeOutcome(tool, call, sent.decoded, variables);
+
   const suffix = result.truncated ? " (response truncated)" : "";
   const succeeded = result.statusCode >= 200 && result.statusCode < 300;
   if (succeeded && (tool.responseVariables.length > 0 || tool.aliases.length > 0)) {
@@ -444,25 +417,30 @@ async function executeHttpTool(
 }
 
 /**
- * A Function Tool call sent as a tool-call envelope.
- *
- * The same pinned transport, credentials, idempotency key and limits as a direct call; the request is
- * always a POST of the envelope, and the answer is read from the envelope response by this call's id.
+ * The model's arguments, checked against the published schema, with the Tool's server-owned static
+ * fields applied LAST so the model cannot override them.
  */
-async function executeEnvelopeTool(
+export function prepareToolArguments(
   tool: ResolvedRuntimeTool,
-  call: RuntimeToolCall,
-  args: Record<string, unknown>,
-  client: RuntimeHttpToolClient,
+  rawArguments: string,
   variables: RuntimeVariableBag,
-  oauthTokens: Map<string, { value: string; expiresAt: number }>,
+): Record<string, unknown> | "invalid_arguments" | "invalid_static_field" {
+  const args = parseArguments(rawArguments);
+  if (args === INVALID_VALUE || !modelArgumentsMatchSchema(args, tool.parameters)) return "invalid_arguments";
+  for (const field of tool.staticFields) {
+    const rendered = resolveStaticField(field, variables);
+    if (rendered === INVALID_VALUE) return "invalid_static_field";
+    args[field.key] = rendered;
+  }
+  return args;
+}
+
+/** Without a session context nothing conversational is shared: an unknown compliance mode never permits disclosure. */
+function invocationOrClosed(
   context: { callId: string; sessionId: string } | undefined,
   invocation: ToolInvocationContext | undefined,
-): Promise<RuntimeToolOutcome> {
-  const protocol = tool.protocol as Exclude<ResolvedRuntimeTool["protocol"], "direct">;
-  // Without a session context nothing conversational is shared: an unknown compliance mode never
-  // permits disclosure.
-  const effectiveContext: ToolInvocationContext = invocation ?? {
+): ToolInvocationContext {
+  return invocation ?? {
     callId: context?.callId ?? "unknown",
     callType: null,
     assistant: { id: null, name: "", versionId: "" },
@@ -473,43 +451,97 @@ async function executeEnvelopeTool(
     conversation: [],
     variables: {},
   };
-  const body = encodeToolCallEnvelope({
-    protocol,
-    toolCallId: call.callId,
-    arguments: args,
-    tool: {
-      toolId: tool.toolId,
-      versionId: tool.versionId,
-      name: tool.name,
-      description: tool.description,
-      parameters: tool.parameters,
-      strict: tool.parameters.additionalProperties === false,
-    },
-    shared: tool.sharedContext,
-    context: effectiveContext,
-    now: new Date(),
-    maxBytes: MAX_TOOL_REQUEST_BYTES,
-  });
-  if (body === null) {
-    return { output: `The ${call.name} tool request exceeds the size limit even without shared context.`, isError: true };
+}
+
+export type ToolRequestSent =
+  | { kind: "refused"; output: string }
+  | { kind: "sent"; result: RuntimeHttpToolResult; decoded?: DecodedToolResult };
+
+/**
+ * Frames, authenticates and sends one Tool request.
+ *
+ * Shared by a live synchronous call and the async tool-execution worker, so both use the same pinned
+ * transport, request-field encryption, credentials, idempotency key, signing and limits. A direct
+ * Tool sends its arguments; an envelope Tool always POSTs the envelope. Returns what the transport
+ * returned and, for an envelope, how the response decoded -- the caller decides what that means.
+ */
+export async function sendToolRequest(
+  tool: ResolvedRuntimeTool,
+  input: {
+    toolName: string;
+    toolCallId: string;
+    arguments: Record<string, unknown>;
+    client: RuntimeHttpToolClient;
+    oauthTokens: Map<string, { value: string; expiresAt: number }>;
+    /** The Call this request belongs to; part of the idempotency key. */
+    callId: string | undefined;
+    context: ToolInvocationContext;
+    /** Envelope context sections already decided, e.g. at an async execution's acceptance. */
+    sections?: SharedSections;
+    timeoutMs?: number;
+    maxTimeoutMs?: number;
+  },
+): Promise<ToolRequestSent> {
+  const encrypted = encryptConfiguredPaths(input.arguments, tool);
+  if (encrypted === INVALID_VALUE) {
+    return { kind: "refused", output: `The ${input.toolName} tool could not encrypt its configured request fields.` };
   }
 
+  const protocol = tool.protocol;
   const url = new URL(tool.url);
-  const headers: Record<string, string> = { ...tool.headers, "content-type": "application/json" };
+  const method = protocol === "direct" ? tool.method : "POST";
+  let body: string | undefined;
+  if (protocol !== "direct") {
+    const encoded = encodeToolCallEnvelope({
+      protocol,
+      toolCallId: input.toolCallId,
+      arguments: encrypted,
+      tool: {
+        toolId: tool.toolId,
+        versionId: tool.versionId,
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+        strict: tool.parameters.additionalProperties === false,
+      },
+      shared: tool.sharedContext,
+      context: input.context,
+      now: new Date(),
+      maxBytes: MAX_TOOL_REQUEST_BYTES,
+      ...(input.sections ? { sections: input.sections } : {}),
+    });
+    if (encoded === null) {
+      return { kind: "refused", output: `The ${input.toolName} tool request exceeds the size limit even without shared context.` };
+    }
+    body = encoded;
+  } else if (BODY_METHODS.has(tool.method)) {
+    body = JSON.stringify(encrypted);
+  } else {
+    // GET and DELETE carry arguments as query parameters. URLSearchParams encodes them, so a
+    // value cannot break out into another parameter or into the path.
+    for (const [key, value] of Object.entries(encrypted)) {
+      url.searchParams.set(key, typeof value === "string" ? value : JSON.stringify(value));
+    }
+  }
+
+  const headers: Record<string, string> = {
+    ...tool.headers,
+    ...(body === undefined ? {} : { "content-type": "application/json" }),
+  };
   headers["idempotency-key"] = `acalys_tool_${createHash("sha256")
-    .update(`${context?.callId ?? "call"}:\0${tool.versionId}:\0${call.callId}`)
+    .update(`${input.callId ?? "call"}:\0${tool.versionId}:\0${input.toolCallId}`)
     .digest("hex")}`;
   const authFailure = await applyAuthentication(
     tool,
-    { method: "POST", path: `${url.pathname}${url.search}`, body },
+    { method, path: `${url.pathname}${url.search}`, body: body ?? "" },
     headers,
-    client,
-    oauthTokens,
+    input.client,
+    input.oauthTokens,
   );
   if (authFailure) {
-    return { output: `The ${call.name} tool could not authenticate its request: ${authFailure}`, isError: true };
+    return { kind: "refused", output: `The ${input.toolName} tool could not authenticate its request: ${authFailure}` };
   }
-  if (tool.signingSecret) {
+  if (tool.signingSecret && body !== undefined) {
     // The inherited Runtime Server's own signing secret, over the exact bytes that leave, so the
     // server verifies a tool call the way it verifies anything else Acalys sends it.
     const timestamp = Math.floor(Date.now() / 1_000).toString();
@@ -517,25 +549,36 @@ async function executeEnvelopeTool(
     headers[RUNTIME_SERVER_SIGNATURE_HEADER] = `t=${timestamp},v1=${signature}`;
   }
 
-  const result = await client.send({
+  const result = await input.client.send({
     url: url.toString(),
-    method: "POST",
+    method,
     headers,
-    body,
-    timeoutMs: tool.timeoutMs,
+    ...(body === undefined ? {} : { body }),
+    timeoutMs: input.timeoutMs ?? tool.timeoutMs,
+    ...(input.maxTimeoutMs !== undefined ? { maxTimeoutMs: input.maxTimeoutMs } : {}),
     requireStaticEgress: tool.requireStaticEgress,
   });
-  if (result.outcome === "error") {
-    return { output: `The ${call.name} tool could not be reached: ${result.reason}`, isError: true };
-  }
+  if (protocol === "direct" || result.outcome === "error") return { kind: "sent", result };
+  return {
+    kind: "sent",
+    result,
+    decoded: decodeToolCallResponse({
+      protocol,
+      toolCallId: input.toolCallId,
+      statusCode: result.statusCode,
+      body: result.body,
+      truncated: result.truncated,
+    }),
+  };
+}
 
-  const decoded = decodeToolCallResponse({
-    protocol,
-    toolCallId: call.callId,
-    statusCode: result.statusCode,
-    body: result.body,
-    truncated: result.truncated,
-  });
+/** A synchronous envelope Tool's answer, read from the response by this call's id. */
+function envelopeOutcome(
+  tool: ResolvedRuntimeTool,
+  call: RuntimeToolCall,
+  decoded: DecodedToolResult,
+  variables: RuntimeVariableBag,
+): RuntimeToolOutcome {
   if (decoded.kind === "invalid") {
     return { output: `The ${call.name} tool server did not return a usable result: ${decoded.reason}`, isError: true };
   }
@@ -552,6 +595,51 @@ async function executeEnvelopeTool(
     }
   }
   return { output: decoded.output, ...(decoded.spokenLine ? { spokenLine: decoded.spokenLine } : {}) };
+}
+
+/**
+ * Accepts an async Tool call durably and acknowledges the model (owner decisions, 15 September 2026).
+ *
+ * Nothing is sent from the live session. The execution is persisted first -- with the arguments and
+ * only the context sections policy allows NOW -- and the tool-execution worker dispatches it whether
+ * or not this Call is still live. Without a durable acceptor the Tool refuses instead of running
+ * synchronously: a caller must never be made to wait on a Tool configured not to be waited on, and
+ * an acknowledgement must never be given for work nothing will carry out.
+ */
+async function acceptAsyncTool(
+  tool: ResolvedRuntimeTool,
+  call: RuntimeToolCall,
+  args: Record<string, unknown>,
+  acceptor: AsyncToolAcceptor | undefined,
+  context: { callId: string; sessionId: string } | undefined,
+  invocation: ToolInvocationContext | undefined,
+): Promise<RuntimeToolOutcome> {
+  if (!acceptor) {
+    return {
+      output: `The ${call.name} tool runs in the background, and background execution is unavailable here, so it was not started.`,
+      isError: true,
+    };
+  }
+  const closed = invocationOrClosed(context, invocation);
+  const accepted = await acceptor.accept({
+    toolId: tool.toolId,
+    toolVersionId: tool.versionId,
+    toolName: tool.name,
+    toolCallId: call.callId,
+    timeoutSeconds: Math.ceil(tool.timeoutMs / 1_000),
+    request: {
+      version: 1,
+      arguments: args,
+      // Decided now, under the opt-ins and organization policy in force at acceptance. A direct
+      // request shares no context at all.
+      sections: tool.protocol === "direct" ? {} : sharedSections(tool.sharedContext, closed),
+      identity: { callType: closed.callType, assistant: { ...closed.assistant } },
+    },
+  });
+  if (!accepted.ok) {
+    return { output: `The ${call.name} tool could not be started: ${accepted.reason}`, isError: true };
+  }
+  return { output: asyncToolAcknowledgement(call.name), accepted: true };
 }
 
 const INVALID_VALUE = Symbol("invalid-runtime-tool-value");
