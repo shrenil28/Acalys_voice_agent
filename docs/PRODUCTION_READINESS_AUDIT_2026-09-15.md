@@ -289,6 +289,17 @@ These were not examined, and nothing above should be read as clearing them:
   - A developer's own registry setting still applies locally, because npm replaces the registry host at install time.
 - **Gate.** The frontend and backend CI jobs run `npm audit --omit=dev --audit-level=high` against the official registry right after install. A new high or critical advisory fails the build.
 - **Result.** `npm audit --omit=dev` reports 0 vulnerabilities for the backend and 0 for the frontend.
+- **Coverage added.** The OpenAI model adapter and the Deepgram transcriber adapter had no behaviour tests beyond construction, although this upgrade changes the library under both.
+  - `openai-model-adapter.spec.ts` and `deepgram-transcriber-adapter.spec.ts` replace only the provider plugin. They keep the library's real `ChatContext`, function-call items, tool definitions, `stt.SpeechEventType` and rtc-node `AudioFrame`.
+  - Together they cover history translation, request options, Tools advertised but never executed, stream events, abort handling, utterance assembly, PCM16 framing, stream failures and closing.
+
+| Check | Result |
+| --- | --- |
+| `npm ci` from both normalized lockfiles, in the CI worktree (integrity hashes verified against registry.npmjs.org) | executed-pass |
+| Backend type-check and full unit suite (153 files, 1892 tests) against agents 1.8.1 | executed-pass |
+| New adapter specs (18) against agents 1.8.1; lint | executed-pass |
+| Mutations R2-M1 to R2-M8, each caught: a blank assistant turn kept; a failed Tool result losing `isError`; a token limit always sent; an abort not closing the provider stream; end of speech ignoring its text; speech start keeping earlier segments; non-PCM16 audio accepted; an early stream error lost. M3 and M6 first survived, which exposed two gaps; the specs were tightened and both are now caught | executed-fail as intended (each) |
+| Live media through the upgraded plugins (real LiveKit, Deepgram, OpenAI and ElevenLabs) | unverified; part of R6 |
 - **Upstream change carried in.** 1.8.0 emits GenAI span content to configured OpenTelemetry exporters. Acalys configures none, so no call content leaves through telemetry. Confirm under R6 that no LiveKit Cloud observability is enabled in a real deployment.
 
 ## Proposed order
