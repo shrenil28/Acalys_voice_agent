@@ -6,6 +6,7 @@ import {
   EXECUTABLE_TOOL_TYPES,
   INLINE_TOOL_SPEECH_POLICIES,
 } from "../../src/modules/runtime/runtime-tools.js";
+import { NO_SHARED_CONTEXT } from "../../src/modules/runtime/tool-call-codecs.js";
 
 /*
  * The realtime tool/speech invariant: every executable Tool declares when the words the model
@@ -32,7 +33,7 @@ const httpTool: ResolvedRuntimeTool = {
   parameters: { type: "object", properties: { email: { type: "string" } } },
   url: "https://tools.example.com/lookup", method: "POST", timeoutMs: 5_000, headers: {},
   staticFields: [], responseVariables: [], aliases: [], encryptedPaths: [], requireStaticEgress: false, credential: null,
-  async: false, messages: [],
+  async: false, messages: [], protocol: "direct", sharedContext: NO_SHARED_CONTEXT,
 };
 
 const voicemailTool: ResolvedVoicemailTool = {

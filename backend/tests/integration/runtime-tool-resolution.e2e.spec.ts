@@ -192,6 +192,58 @@ describe.sequential("runtime tool resolution", () => {
     expect(resolved.executable[0]!.timeoutMs).toBeGreaterThan(0);
   });
 
+  it("resolves an envelope Tool to its Server URL with its protocol and shared context, and a direct Tool as before", async () => {
+    const shared = { customer: true, phoneNumber: false, conversation: true, variables: false };
+    const envelope = await publishedTool("order_webhook", "function", undefined, undefined, {
+      serverUrl: "https://hooks.example.com/tool-calls",
+      protocol: "compatible-tool-call-envelope",
+      sharedContext: shared,
+    });
+    const direct = await publishedTool("order_direct", "function", undefined, undefined, {
+      serverUrl: "https://hooks.example.com/tool-calls",
+    });
+    const callId = await callUsing([envelope.id, direct.id], "Envelope Tool Assistant");
+
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.unresolvable).toEqual([]);
+    const byName = new Map(resolved.executable.map((tool) => [tool.name, tool]));
+    expect(byName.get("order_webhook")).toMatchObject({
+      versionId: envelope.versionId,
+      url: "https://hooks.example.com/tool-calls",
+      protocol: "compatible-tool-call-envelope",
+      sharedContext: shared,
+    });
+    // No protocol stored: the request URL still wins, and nothing is shared.
+    expect(byName.get("order_direct")).toMatchObject({
+      url: "https://tools.example.com/order_direct",
+      protocol: "direct",
+      sharedContext: { customer: false, phoneNumber: false, conversation: false, variables: false },
+    });
+  });
+
+  it("refuses to publish a synchronous Tool that waits over 60 seconds, or an envelope Tool with no Server URL", async () => {
+    for (const [name, fn, field] of [
+      ["slow_sync", { requestUrl: "https://tools.example.com/slow", timeoutSec: 120 }, "fn.timeoutSec"],
+      ["envelope_no_server", { requestUrl: "https://tools.example.com/x", serverUrl: "", protocol: "tool-call-envelope" }, "fn.serverUrl"],
+    ] as const) {
+      const created = await inject({ method: "POST", url: "/dashboard/v1/tools", headers: { cookie }, payload: { name, apiType: "function" } });
+      expect(created.statusCode).toBe(201);
+      const tool = json<any>(created);
+      const configured = await inject({
+        method: "PATCH", url: `/dashboard/v1/tools/${tool.id}`,
+        headers: { cookie, "if-match": created.headers.etag as string }, payload: { fn },
+      });
+      expect(configured.statusCode).toBe(200);
+      const published = await inject({
+        method: "POST", url: `/dashboard/v1/tools/${tool.id}/publish`,
+        headers: { cookie, "if-match": configured.headers.etag as string }, payload: {},
+      });
+      expect(published.statusCode, name).toBeGreaterThanOrEqual(400);
+      expect(published.statusCode, name).toBeLessThan(500);
+      expect(published.body, name).toContain(field);
+    }
+  });
+
   it("refuses invalid or duplicate model-visible Tool names instead of dropping one", async () => {
     const invalid = await publishedTool("not callable");
     const invalidCall = await callUsing([invalid.id], "Invalid Tool Name Assistant");

@@ -2,7 +2,13 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import { encryptJsonPaths } from "../../common/security/json-field-encryption.js";
 import type { AssistantVersionSnapshot } from "../assistants/assistant-version.schemas.js";
 import type { RuntimeToolCall, RuntimeToolDefinition } from "./runtime-adapters.js";
-import type { RuntimeHttpToolClient } from "./runtime-http-tool-client.js";
+import { MAX_TOOL_REQUEST_BYTES, type RuntimeHttpToolClient } from "./runtime-http-tool-client.js";
+import {
+  decodeToolCallResponse,
+  encodeToolCallEnvelope,
+  type ServerSpokenLine,
+  type ToolInvocationContext,
+} from "./tool-call-codecs.js";
 import type { ResolvedRuntimeTool, ResolvedVoicemailTool } from "./runtime-tool-resolution.service.js";
 import { renderTemplate, renderTemplateStrict, readTemplatePath } from "./runtime-template.js";
 import { planToolLifecycle, type ToolLifecyclePlan } from "./runtime-tool-messages.js";
@@ -35,6 +41,11 @@ export type RuntimeToolOutcome = {
    * before it ends the call; null ends it without leaving one (`skip`). Implies `endsCall`.
    */
   voicemail?: { message: string | null };
+  /**
+   * A line the Tool's server asked to be spoken for this call, in place of the configured
+   * complete/failed line. Server-owned and deterministic per call, so it belongs to the trusted lane.
+   */
+  spokenLine?: ServerSpokenLine;
 };
 
 /**
@@ -63,7 +74,12 @@ export type RuntimeToolSet = {
   definitions: readonly RuntimeToolDefinition[];
   /** The same call-scoped bag used by prompts and handoffs. */
   variableBag?: RuntimeVariableBag;
-  execute(call: RuntimeToolCall): Promise<RuntimeToolOutcome>;
+  /**
+   * Runs one call. `invocation` is what the session knows about the call right now; a Tool that sends
+   * a tool-call envelope shares from it only what its opt-ins and organization policy allow, and
+   * without it shares nothing conversational.
+   */
+  execute(call: RuntimeToolCall, invocation?: ToolInvocationContext): Promise<RuntimeToolOutcome>;
   /** The declared speech policy of an advertised Tool; `undefined` for a name never advertised. */
   speechPolicy(name: string): SpeechPolicy | undefined;
   /**
@@ -259,10 +275,10 @@ export function buildRuntimeToolSet(
         async: remote.async,
       });
     },
-    async execute(call: RuntimeToolCall): Promise<RuntimeToolOutcome> {
+    async execute(call: RuntimeToolCall, invocation?: ToolInvocationContext): Promise<RuntimeToolOutcome> {
       const remote = httpByName.get(call.name);
       if (remote && http) {
-        return executeHttpTool(remote, call, http.client, variableBag, oauthTokens, http.context);
+        return executeHttpTool(remote, call, http.client, variableBag, oauthTokens, http.context, invocation);
       }
       const mailbox = voicemailByName.get(call.name);
       if (mailbox) return executeVoicemailTool(mailbox, variableBag, snapshot.advanced.voicemailMessage ?? "");
@@ -339,6 +355,7 @@ async function executeHttpTool(
   variables: RuntimeVariableBag,
   oauthTokens: Map<string, { value: string; expiresAt: number }>,
   context?: { callId: string; sessionId: string },
+  invocation?: ToolInvocationContext,
 ): Promise<RuntimeToolOutcome> {
   // Static fields are applied LAST so the model cannot override them.
   const args = parseArguments(call.arguments);
@@ -357,6 +374,12 @@ async function executeHttpTool(
   if (encrypted === INVALID_VALUE) {
     return { output: `The ${call.name} tool could not encrypt its configured request fields.`, isError: true };
   }
+  // Validation, static fields and encryption above are shared by every protocol; only how the call
+  // is framed and how the answer is read differ.
+  if (tool.protocol !== "direct") {
+    return executeEnvelopeTool(tool, call, encrypted, client, variables, oauthTokens, context, invocation);
+  }
+
   const url = new URL(tool.url);
   let body: string | undefined;
 
@@ -417,6 +440,110 @@ async function executeHttpTool(
     output: `HTTP ${result.statusCode}${suffix}\n${result.body}`.slice(0, 32_000),
     ...(succeeded ? {} : { isError: true }),
   };
+}
+
+/**
+ * A Function Tool call sent as a tool-call envelope.
+ *
+ * The same pinned transport, credentials, idempotency key and limits as a direct call; the request is
+ * always a POST of the envelope, and the answer is read from the envelope response by this call's id.
+ */
+async function executeEnvelopeTool(
+  tool: ResolvedRuntimeTool,
+  call: RuntimeToolCall,
+  args: Record<string, unknown>,
+  client: RuntimeHttpToolClient,
+  variables: RuntimeVariableBag,
+  oauthTokens: Map<string, { value: string; expiresAt: number }>,
+  context: { callId: string; sessionId: string } | undefined,
+  invocation: ToolInvocationContext | undefined,
+): Promise<RuntimeToolOutcome> {
+  const protocol = tool.protocol as Exclude<ResolvedRuntimeTool["protocol"], "direct">;
+  // Without a session context nothing conversational is shared: an unknown compliance mode never
+  // permits disclosure.
+  const effectiveContext: ToolInvocationContext = invocation ?? {
+    callId: context?.callId ?? "unknown",
+    callType: null,
+    assistant: { id: null, name: "", versionId: "" },
+    complianceMode: undefined,
+    privacyMode: true,
+    customer: null,
+    phoneNumber: null,
+    conversation: [],
+    variables: {},
+  };
+  const body = encodeToolCallEnvelope({
+    protocol,
+    toolCallId: call.callId,
+    arguments: args,
+    tool: {
+      toolId: tool.toolId,
+      versionId: tool.versionId,
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+      strict: tool.parameters.additionalProperties === false,
+    },
+    shared: tool.sharedContext,
+    context: effectiveContext,
+    now: new Date(),
+    maxBytes: MAX_TOOL_REQUEST_BYTES,
+  });
+  if (body === null) {
+    return { output: `The ${call.name} tool request exceeds the size limit even without shared context.`, isError: true };
+  }
+
+  const url = new URL(tool.url);
+  const headers: Record<string, string> = { ...tool.headers, "content-type": "application/json" };
+  headers["idempotency-key"] = `acalys_tool_${createHash("sha256")
+    .update(`${context?.callId ?? "call"}:\0${tool.versionId}:\0${call.callId}`)
+    .digest("hex")}`;
+  const authFailure = await applyAuthentication(
+    tool,
+    { method: "POST", path: `${url.pathname}${url.search}`, body },
+    headers,
+    client,
+    oauthTokens,
+  );
+  if (authFailure) {
+    return { output: `The ${call.name} tool could not authenticate its request: ${authFailure}`, isError: true };
+  }
+
+  const result = await client.send({
+    url: url.toString(),
+    method: "POST",
+    headers,
+    body,
+    timeoutMs: tool.timeoutMs,
+    requireStaticEgress: tool.requireStaticEgress,
+  });
+  if (result.outcome === "error") {
+    return { output: `The ${call.name} tool could not be reached: ${result.reason}`, isError: true };
+  }
+
+  const decoded = decodeToolCallResponse({
+    protocol,
+    toolCallId: call.callId,
+    statusCode: result.statusCode,
+    body: result.body,
+    truncated: result.truncated,
+  });
+  if (decoded.kind === "invalid") {
+    return { output: `The ${call.name} tool server did not return a usable result: ${decoded.reason}`, isError: true };
+  }
+  if (decoded.kind === "error") {
+    return { output: decoded.output, isError: true, ...(decoded.spokenLine ? { spokenLine: decoded.spokenLine } : {}) };
+  }
+  if (tool.responseVariables.length > 0 || tool.aliases.length > 0) {
+    // Variables are read from the result the server returned, not from the envelope around it.
+    const extractionFailure = decoded.payload === undefined
+      ? "the result is not JSON"
+      : extractResponseVariables(tool, JSON.stringify(decoded.payload), false, variables, call.callId);
+    if (extractionFailure) {
+      return { output: `The ${call.name} tool result failed its response variable contract: ${extractionFailure}`, isError: true };
+    }
+  }
+  return { output: decoded.output, ...(decoded.spokenLine ? { spokenLine: decoded.spokenLine } : {}) };
 }
 
 const INVALID_VALUE = Symbol("invalid-runtime-tool-value");

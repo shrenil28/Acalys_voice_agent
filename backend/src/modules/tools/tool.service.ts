@@ -159,6 +159,22 @@ export function publishValidation(entity: any): Record<string, string> {
   if (entity.fn.serverUrl && !isPublicHttpsUrl(entity.fn.serverUrl)) {
     issues["fn.serverUrl"] = "Server URL must be a public HTTPS URL without embedded credentials or fragments.";
   }
+  // A caller waits in silence for a synchronous Tool, so it is capped at 60 seconds; only an async
+  // Tool, which does not hold the conversation, may wait longer (owner decision).
+  if ((entity.apiType === "function" || entity.apiType === "apiRequest") && !entity.async && entity.fn.timeoutSec > 60) {
+    issues["fn.timeoutSec"] = "A synchronous Tool can wait at most 60 seconds, because the caller waits in silence. Make the Tool async to allow up to 300 seconds.";
+  }
+  const protocol = entity.fn.protocol ?? "direct";
+  if (protocol !== "direct") {
+    if (entity.apiType !== "function") {
+      issues["fn.protocol"] = "Only Function Tools use a tool-call envelope.";
+    } else if (!entity.fn.serverUrl) {
+      issues["fn.serverUrl"] = "A Function Tool that sends a tool-call envelope needs a Server URL.";
+    }
+    if (protocol === "compatible-tool-call-envelope" && entity.fn.sharedContext?.variables) {
+      issues["fn.sharedContext.variables"] = "The compatible tool-call envelope has no field for call variables; use the native envelope to share them.";
+    }
+  }
   entity.fn.headers.forEach((header: any, index: number) => {
     if (!isSafeHttpFieldName(header.name)) issues[`fn.headers.${index}.name`] = "Header name must be a valid HTTP field-name token.";
     if (!isSafeHttpFieldValue(header.value)) issues[`fn.headers.${index}.value`] = "Header value cannot contain CR, LF, or NUL characters.";

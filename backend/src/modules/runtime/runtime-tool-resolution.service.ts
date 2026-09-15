@@ -11,6 +11,7 @@ import { hasCapability, type CredentialKind } from "../credentials/credential-po
 import { MAX_TOOL_REQUEST_BYTES } from "./runtime-http-tool-client.js";
 import { validateTemplate } from "./runtime-template.js";
 import { freezeToolMessages, type ResolvedToolMessage } from "./runtime-tool-messages.js";
+import { NO_SHARED_CONTEXT, type SharedToolContext, type ToolCallProtocol } from "./tool-call-codecs.js";
 import {
   toolVersionEnvelopeHash,
   toolVersionHeaderAad,
@@ -48,6 +49,10 @@ export type ResolvedRuntimeTool = {
   async: boolean;
   /** The version's lifecycle messages, frozen: what the caller hears around this Tool. */
   messages: ResolvedToolMessage[];
+  /** How the call travels. Absent on versions published before protocols existed, which are `direct`. */
+  protocol: ToolCallProtocol;
+  /** The conversational context this Tool may share, before organization policy is applied. */
+  sharedContext: SharedToolContext;
 };
 
 export type ResolvedRuntimeToolCredential = {
@@ -227,7 +232,10 @@ export class RuntimeToolResolutionService {
       }
 
       const fn = snapshot.document.fn;
-      const url = (fn.requestUrl || fn.serverUrl).trim();
+      const protocol = fn.protocol ?? "direct";
+      // A tool-call envelope is delivered to the Tool's server; a direct call keeps its original
+      // precedence, so every version published before protocols existed resolves exactly as before.
+      const url = (protocol === "direct" ? fn.requestUrl || fn.serverUrl : fn.serverUrl).trim();
       if (!url) {
         unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "no_request_url" });
         continue;
@@ -474,6 +482,8 @@ export class RuntimeToolResolutionService {
         credential,
         async: snapshot.async,
         messages: lifecycle.messages,
+        protocol,
+        sharedContext: fn.sharedContext ?? NO_SHARED_CONTEXT,
       });
     }
 

@@ -173,7 +173,39 @@ export const ResponseAliasInputSchema = z.object({
   to: z.string().max(512),
 }).strict();
 
+/**
+ * How a Function Tool call travels (owner decision, 15 September 2026). Source-neutral names:
+ * - `direct`: the model's arguments sent to the URL as they are (the behaviour every Tool had
+ *   before this field existed);
+ * - `tool-call-envelope`: the native Acalys tool-call envelope, with the call context this Tool
+ *   is allowed to share;
+ * - `compatible-tool-call-envelope`: the external-compatible tool-call envelope, for servers that
+ *   already implement that widely used shape. Imported Tools map to it automatically.
+ * Every protocol travels the same pinned transport, credentials, SSRF controls and idempotency.
+ */
+export const TOOL_CALL_PROTOCOLS = ["direct", "tool-call-envelope", "compatible-tool-call-envelope"] as const;
+
+/**
+ * The conversational context a Function Tool may share with its server, each an explicit opt-in.
+ * Effective only where the organization's privacy and HIPAA policy also allows it; the call's
+ * execution identity is always shared and needs no flag.
+ */
+export const SharedToolContextSchema = z.object({
+  customer: z.boolean(),
+  phoneNumber: z.boolean(),
+  conversation: z.boolean(),
+  variables: z.boolean(),
+}).strict();
+
 export const FunctionConfigSchema = z.object({
+  /**
+   * OPTIONAL with no default, deliberately: a published version is integrity-checked by hashing its
+   * parsed snapshot, so a default here would add a key to every version published before this field
+   * existed and break every one of them. Absent means `direct`, decided at resolution.
+   */
+  protocol: z.enum(TOOL_CALL_PROTOCOLS).optional(),
+  /** Absent means nothing conversational is shared. Optional for the same reason as `protocol`. */
+  sharedContext: SharedToolContextSchema.optional(),
   serverUrl: z.string().max(2048),
   requestUrl: z.string().max(2048),
   httpMethod: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),

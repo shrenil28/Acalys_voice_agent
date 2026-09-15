@@ -24,6 +24,7 @@ type StreamedReply = {
   readonly release?: Promise<boolean>;
 };
 import { buildRuntimeToolSet, MAX_EFFECTIVE_RUNTIME_TOOLS, type RuntimeToolSet } from "./runtime-tools.js";
+import type { ToolInvocationContext } from "./tool-call-codecs.js";
 import { applyVariableAliases, planHandoff, resolveContextPlan, type HandoffState } from "./runtime-handoff.js";
 import type { ResolvedHandoffTarget, SquadRuntimeDirectory } from "./runtime-squad-directory.js";
 import type {
@@ -1078,7 +1079,7 @@ export class RuntimeSession {
           await this.logEvent("tool.execution.started", `${toolKey}:started`, {
             payload: { toolName: call.name },
           });
-          outcome = await effective.tools.execute(call);
+          outcome = await effective.tools.execute(call, this.toolInvocationContext());
         } finally {
           // A holding line never outlives the result, however execution ended.
           await delayedLines.settle();
@@ -1122,7 +1123,8 @@ export class RuntimeSession {
          * spoken, recorded as what the Assistant said, and the model is not asked again. A hint
          * instead enters history for the model to act on, and the model answers.
          */
-        const outcomeLine = outcome.isError ? lifecycle?.failed : lifecycle?.complete;
+        // A line the Tool's server returned for this call comes first, then the configured line.
+        const outcomeLine = outcome.spokenLine ?? (outcome.isError ? lifecycle?.failed : lifecycle?.complete);
         if (outcomeLine && outcome.voicemail === undefined) {
           if (outcomeLine.asSystemHint) {
             // Captured as `system`, because no participant said it; a user turn so the model acts on it.
@@ -1211,6 +1213,30 @@ export class RuntimeSession {
     return speculative ? "speculative" : "open";
   }
 
+  /**
+   * What a Tool call may know about this call, built from frozen admission data and the member active
+   * now. Read per call, so a handoff changes the Assistant identity the Tool sees. The codec decides
+   * what of it leaves, under the Tool's opt-ins and organization policy.
+   */
+  private toolInvocationContext(): ToolInvocationContext {
+    const transportType = this.admission.transport?.type;
+    const callType = this.admission.call?.type;
+    return {
+      callId: this.admission.callId,
+      callType: typeof transportType === "string" ? transportType : typeof callType === "string" ? callType : null,
+      assistant: { id: null, name: this.active.name, versionId: this.activeAssistantVersionId },
+      complianceMode: this.admission.complianceMode,
+      privacyMode: this.active.advanced.privacyMode === true,
+      customer: this.admission.customer ?? null,
+      phoneNumber: this.admission.phoneNumber ?? null,
+      // The words exchanged with the caller; a turn that only called a Tool leaves no words to share.
+      conversation: this.history()
+        .filter((message) => (message.role === "user" || message.role === "assistant") && message.content.trim() !== "")
+        .map((message) => ({ role: message.role, content: message.content })),
+      variables: this.variableBag.snapshot(),
+    };
+  }
+
   /** One source for everything this turn may execute and therefore everything it advertises. */
   private effectiveTurnTools(): { tools: RuntimeToolSet; handoffs: ReadonlyMap<string, SquadHandoffToolEntity> } {
     const appended = this.squad?.toolOverridesFor(this.activeMemberName) ?? [];
@@ -1251,9 +1277,9 @@ export class RuntimeSession {
           : appendedSet?.definitions.some((definition) => definition.name === name)
             ? appendedSet.speechPolicy(name)
             : this.tools.speechPolicy(name),
-        execute: (call) => appendedSet?.definitions.some((definition) => definition.name === call.name)
-          ? appendedSet.execute(call)
-          : this.tools.execute(call),
+        execute: (call, invocation) => appendedSet?.definitions.some((definition) => definition.name === call.name)
+          ? appendedSet.execute(call, invocation)
+          : this.tools.execute(call, invocation),
         lifecycle: (call, language) => appendedSet?.definitions.some((definition) => definition.name === call.name)
           ? appendedSet.lifecycle?.(call, language) ?? null
           : this.tools.lifecycle?.(call, language) ?? null,

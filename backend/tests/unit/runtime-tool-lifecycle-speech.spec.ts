@@ -9,6 +9,7 @@ import { RuntimeSession } from "../../src/modules/runtime/runtime-session.js";
 import { DEFAULT_TOOL_START_FILLERS, type ResolvedToolMessage } from "../../src/modules/runtime/runtime-tool-messages.js";
 import type { ResolvedRuntimeTool } from "../../src/modules/runtime/runtime-tool-resolution.service.js";
 import { buildRuntimeToolSet } from "../../src/modules/runtime/runtime-tools.js";
+import { NO_SHARED_CONTEXT } from "../../src/modules/runtime/tool-call-codecs.js";
 
 /*
  * Speculative model speech and the trusted lane (owner decision, 14 September 2026).
@@ -41,7 +42,7 @@ function lookup(messages: ResolvedToolMessage[]): ResolvedRuntimeTool {
     parameters: { type: "object", properties: {}, additionalProperties: true },
     url: "https://tools.example.com/orders", method: "POST", timeoutMs: 5_000, headers: {},
     staticFields: [], responseVariables: [], aliases: [], encryptedPaths: [], requireStaticEgress: false,
-    credential: null, async: false, messages,
+    credential: null, async: false, messages, protocol: "direct", sharedContext: NO_SHARED_CONTEXT,
   };
 }
 

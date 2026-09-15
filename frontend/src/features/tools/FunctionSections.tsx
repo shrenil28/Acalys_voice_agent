@@ -22,7 +22,11 @@ import { ParametersCard } from "./ToolExecutionSections";
 import { Checkbox, TextArea, TextInput } from "./tool-form";
 import { VariableTemplateEditor } from "@/features/variables/VariableTemplateEditor";
 import {
+  NO_SHARED_CONTEXT,
   STATIC_BODY_FIELD_TYPES,
+  TOOL_CALL_PROTOCOL_OPTIONS,
+  type SharedToolContext,
+  type ToolCallProtocol,
   createHttpHeader,
   createResponseAlias,
   createResponseVariable,
@@ -375,6 +379,10 @@ export function ServerSettingsCard({
 }) {
   const fn = tool.fn;
   const set = (updates: Partial<FunctionConfig>) => onChange({ fn: { ...fn, ...updates } });
+  const protocol: ToolCallProtocol = fn.protocol ?? "direct";
+  const shared: SharedToolContext = fn.sharedContext ?? NO_SHARED_CONTEXT;
+  const share = (updates: Partial<SharedToolContext>) => set({ sharedContext: { ...shared, ...updates } });
+  const maxTimeout = tool.async ? 300 : 60;
   // Keyed so a header being typed survives the server replacing a new header's id on autosave.
   const headerKeys = useStableRowKeys(fn.headers);
 
@@ -398,19 +406,52 @@ export function ServerSettingsCard({
             />
           </IconField>
 
+          {tool.apiType === "function" && (
+            <IconField
+              icon={<Braces className="h-4 w-4" />}
+              label="Request format"
+              hint="Direct sends the arguments as the request. An envelope sends the tool call with its context and reads the result for this call."
+            >
+              <Dropdown
+                value={protocol}
+                options={TOOL_CALL_PROTOCOL_OPTIONS}
+                onChange={(v) =>
+                  // The compatible format has no field for call variables, so that opt-in cannot carry over.
+                  set(v === "compatible-tool-call-envelope" && shared.variables
+                    ? { protocol: v, sharedContext: { ...shared, variables: false } }
+                    : { protocol: v as ToolCallProtocol })
+                }
+                ariaLabel="Request format"
+              />
+              {protocol !== "direct" && (
+                <div className="mt-3 space-y-2">
+                  <p className="text-xs text-white/40">
+                    Share with your server (never under HIPAA or privacy mode):
+                  </p>
+                  <Checkbox checked={shared.customer} onChange={(v) => share({ customer: v })} label="Customer details" />
+                  <Checkbox checked={shared.phoneNumber} onChange={(v) => share({ phoneNumber: v })} label="Phone number" />
+                  <Checkbox checked={shared.conversation} onChange={(v) => share({ conversation: v })} label="Conversation so far" />
+                  {protocol === "tool-call-envelope" && (
+                    <Checkbox checked={shared.variables} onChange={(v) => share({ variables: v })} label="Call variables" />
+                  )}
+                </div>
+              )}
+            </IconField>
+          )}
+
           <IconField
             icon={<Clock className="h-4 w-4" />}
             label="Timeout"
-            hint="Server request timeout in seconds."
+            hint={tool.async ? "Server request timeout in seconds." : "Server request timeout in seconds. The caller waits, so at most 60 unless the Tool is async."}
           >
             <Slider
               value={fn.timeoutSec}
               min={1}
-              max={300}
+              max={maxTimeout}
               step={1}
               onChange={(v) => set({ timeoutSec: v })}
               minLabel="1 sec"
-              maxLabel="300 sec"
+              maxLabel={`${maxTimeout} sec`}
               displayValue={String(fn.timeoutSec)}
               ariaLabel="Timeout in seconds"
             />

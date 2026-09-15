@@ -85,6 +85,31 @@ describe("verifyToolVersionSnapshot", () => {
     }
   });
 
+  it("still verifies a version published before Function Tools had a protocol, without adding one", () => {
+    // The hash covers the PARSED snapshot, so a new field with a default would change the hash of
+    // every version stored before it and fail them all. The protocol fields are optional, no default.
+    const legacy = row();
+    expect((legacy.snapshot.document.fn as Record<string, unknown>).protocol).toBeUndefined();
+    const verified = verifyToolVersionSnapshot(legacy) as unknown as { document: { fn: Record<string, unknown> } };
+    expect(verified.document.fn).not.toHaveProperty("protocol");
+    expect(verified.document.fn).not.toHaveProperty("sharedContext");
+
+    const document = versionDocument();
+    const withProtocol = snapshot({
+      document: {
+        ...document,
+        fn: {
+          ...(document.fn as Record<string, unknown>),
+          protocol: "compatible-tool-call-envelope",
+          sharedContext: { customer: true, phoneNumber: false, conversation: false, variables: false },
+        },
+      },
+    });
+    const hash = toolVersionSnapshotHash(withProtocol as never);
+    expect(hash).not.toBe(legacy.snapshotHash);
+    expect(verifyToolVersionSnapshot({ id: "toolv_2", snapshot: withProtocol, snapshotHash: hash })).toBeTruthy();
+  });
+
   it("hashes by content, not by key order", () => {
     // Canonical hashing matters: a re-serialised row must not read as tampered.
     const original = snapshot();
