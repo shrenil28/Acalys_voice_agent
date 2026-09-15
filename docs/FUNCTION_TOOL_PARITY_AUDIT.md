@@ -276,6 +276,19 @@ CALL ENDS: media, model, STT and TTS stop. Accepted executions continue.
 - **The transport reports whether a request was sent.** The pinned client marks a failure as not-sent only when it happened before the request was written (DNS, connect, TLS). Every later failure is unknown delivery. Retry eligibility is decided from that fact, never inferred from an error message.
 - **Every attempt carries the same idempotency key**, so a destination that honours it sees one logical request.
 
+## P4: nested parameter schemas and alias expressions (owner decisions, 15 September 2026)
+
+**Owner decisions:**
+- **Builder plus JSON import and export.** Nested builder rows are the stored model: an `object` property has child properties, and an `array` property has one item definition, to a fixed depth. The editor can import a pasted JSON Schema onto those rows and shows a read-only export. No free-form schema text is stored.
+- **The runtime enforces structure plus a bounded pattern.** Before any request is sent, the model's arguments are checked at every level for `type` (including `integer`), `required`, `enum`, nested `properties`, array `items` and `additionalProperties`. `pattern` is enforced only by a length-bounded check that cannot backtrack catastrophically. `format` is advertised to the model as guidance and never enforced.
+- **An alias expression is a strict string.** Liquid renders over the variables extracted from this response only, never call variables. A missing variable fails the extraction instead of producing an empty string. The result is a string, capped in length.
+
+**Details (to the security and simplicity bar, not owner decisions):**
+- **The new fields are optional with no default**, as in P1a and P3: child `properties`, array `items`, `pattern`, `format` and an alias `expression`. Every existing version's snapshot hash is unchanged, and a flat schema publishes exactly as before.
+- **Bounded by construction.** A fixed nesting depth and a total property count, both checked at publish and again at resolution, where an over-deep or unsafe schema is refused.
+- **Import is not a second model.** A pasted JSON Schema is converted onto builder rows. A keyword the builder cannot represent is reported, not silently dropped, following the import policy already decided.
+- **A defect fixed here:** the editor offers `integer` as a parameter type, but the backend parameter schema refuses it, so saving such a Tool fails. `integer` becomes a stored type, and the runtime already validates it.
+
 ## Proposed slices
 
 | Slice | Scope |

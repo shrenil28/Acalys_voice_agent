@@ -22,11 +22,14 @@ import { newId } from "../../common/security/ids.js";
 import { isPublicHttpsUrl, isSafeHttpFieldName, isSafeHttpFieldValue } from "../../common/security/outbound-http.js";
 import { requestHash, validateIdempotencyKey, type IdempotencyInput } from "../idempotency/idempotency.js";
 import { defaultToolDocument, TOOL_SEEDED_DESCRIPTIONS } from "./tool.defaults.js";
+import { toParameterJsonSchema } from "./parameter-schema.js";
+import { aliasExpressionIssue } from "../runtime/response-alias.js";
 import {
   ToolDocumentSchema,
   type CreateToolInput,
   type HttpHeaderInput,
   type PatchToolInput,
+  type SchemaPropertyInput,
   type ToolDocument,
 } from "./tool.schemas.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
@@ -65,8 +68,14 @@ function collectIds(document: ToolDocument): IdSets {
   const ids = emptyIdSets();
   const add = (set: Set<string>, value: string | undefined) => { if (value) set.add(value); };
   for (const item of document.destinations) add(ids.destinations, item.id);
+  // Nested parameter rows are server-owned ids too, at every level and on array items.
+  const addProperty = (item: SchemaPropertyInput) => {
+    add(ids.schemaProperties, item.id);
+    for (const child of item.properties ?? []) addProperty(child);
+    if (item.items) addProperty(item.items);
+  };
   for (const block of [document.parameters, document.sip.headers, document.sip.body]) {
-    for (const item of block.properties) add(ids.schemaProperties, item.id);
+    for (const item of block.properties) addProperty(item);
   }
   for (const item of document.handoff.destinations) add(ids.handoffDestinations, item.id);
   for (const item of document.query.knowledgeBases) add(ids.knowledgeBases, item.id);
@@ -94,10 +103,24 @@ function stabilizeArrayIds<T extends { id?: string }>(items: T[], allowed: Set<s
 export function stabilizeDocumentIds(document: ToolDocument, current?: ToolDocument): ToolDocument {
   const allowed = current ? collectIds(current) : emptyIdSets();
   const next = structuredClone(document) as ToolDocument;
+  // One `used` set per document, so an id copied onto two nested rows is never kept twice.
+  const usedPropertyIds = new Set<string>();
+  const stabilizeProperties = (items: SchemaPropertyInput[]): SchemaPropertyInput[] => items.map((item) => stabilizeProperty(item));
+  const stabilizeProperty = (item: SchemaPropertyInput): SchemaPropertyInput => {
+    const candidate = item.id;
+    const id = candidate && allowed.schemaProperties.has(candidate) && !usedPropertyIds.has(candidate) ? candidate : newId("toolPart");
+    usedPropertyIds.add(id);
+    return {
+      ...item,
+      id,
+      ...(item.properties ? { properties: stabilizeProperties(item.properties) } : {}),
+      ...(item.items ? { items: stabilizeProperty(item.items) } : {}),
+    };
+  };
   next.destinations = stabilizeArrayIds(next.destinations, allowed.destinations);
-  next.parameters.properties = stabilizeArrayIds(next.parameters.properties, allowed.schemaProperties);
-  next.sip.headers.properties = stabilizeArrayIds(next.sip.headers.properties, allowed.schemaProperties);
-  next.sip.body.properties = stabilizeArrayIds(next.sip.body.properties, allowed.schemaProperties);
+  next.parameters.properties = stabilizeProperties(next.parameters.properties) as ToolDocument["parameters"]["properties"];
+  next.sip.headers.properties = stabilizeProperties(next.sip.headers.properties) as ToolDocument["sip"]["headers"]["properties"];
+  next.sip.body.properties = stabilizeProperties(next.sip.body.properties) as ToolDocument["sip"]["body"]["properties"];
   next.handoff.destinations = stabilizeArrayIds(next.handoff.destinations, allowed.handoffDestinations);
   next.query.knowledgeBases = stabilizeArrayIds(next.query.knowledgeBases, allowed.knowledgeBases);
   next.fn.headers = stabilizeArrayIds(next.fn.headers, allowed.headers);
@@ -161,6 +184,31 @@ export function publishValidation(entity: any): Record<string, string> {
   }
   // A caller waits in silence for a synchronous Tool, so it is capped at 60 seconds; only an async
   // Tool, which does not hold the conversation, may wait longer (owner decision).
+  // Nested parameters, bounded patterns and supported formats (P4), judged by the same builder the
+  // runtime publishes to the model, so a schema that publishes is one the runtime can enforce.
+  if ((entity.apiType === "function" || entity.apiType === "apiRequest") && toParameterJsonSchema(entity.parameters, entity.strict) === null) {
+    issues.parameters = "These parameters cannot be published: names must be unique identifiers, nesting at most 5 levels, patterns only on strings and without backreferences or nested repetition, and formats from the supported list.";
+  }
+  if (entity.apiType === "function" || entity.apiType === "apiRequest") {
+    const extractedNames = entity.fn.responseVariables.map((variable: any) => String(variable.name).trim());
+    for (const [index, alias] of entity.fn.aliases.entries()) {
+      if (!alias.expression?.trim()) continue;
+      if (alias.from?.trim()) {
+        issues[`fn.aliases.${index}.expression`] = "An alias uses either a response path or an expression, not both.";
+        continue;
+      }
+      const problem = aliasExpressionIssue(alias.expression, extractedNames);
+      if (problem) {
+        issues[`fn.aliases.${index}.expression`] = problem === "alias_expression_unknown_variable"
+          ? "An alias expression may only use variables extracted from this response."
+          : "The alias expression is not valid Liquid.";
+      }
+    }
+  }
+  // SIP headers are flat name/value pairs: nesting there would describe something no header can carry.
+  if (entity.sip?.headers?.properties?.some((property: any) => property.properties?.length || property.items)) {
+    issues["sip.headers"] = "SIP headers cannot have nested properties.";
+  }
   // An async Tool's result never enters the conversation, so nothing may be extracted from it:
   // variables changed after the model has moved on would be read by prompts at an arbitrary moment.
   if ((entity.apiType === "function" || entity.apiType === "apiRequest") && entity.async) {

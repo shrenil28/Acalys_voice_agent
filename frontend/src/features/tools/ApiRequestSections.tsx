@@ -2,6 +2,7 @@
 
 import { CaseSensitive, Info, Lock, Plus } from "lucide-react";
 import { Dropdown } from "../assistants/panel-primitives";
+import { ResponseAliasCard } from "./ResponseAliasCard";
 import { ToolCard } from "./ToolCard";
 import { useStableRowKeys } from "./stable-row-keys";
 import { SchemaBuilder } from "./SchemaBuilder";
@@ -12,7 +13,6 @@ import {
   HTTP_METHODS,
   STATIC_BODY_FIELD_TYPES,
   createHttpHeader,
-  createResponseAlias,
   createStaticBodyField,
   type AcalysTool,
   type FunctionConfig,
@@ -36,7 +36,6 @@ export function ApiRequestSections({
   // Keyed so a row being edited survives the server replacing a new row's id on autosave.
   const headerKeys = useStableRowKeys(fn.headers);
   const fieldKeys = useStableRowKeys(fn.staticBodyFields);
-  const aliasKeys = useStableRowKeys(fn.aliases);
 
   return (
     <>
@@ -344,62 +343,7 @@ export function ApiRequestSections({
 
       <ResponseBodyCard fn={fn} set={set} />
 
-      <ToolCard
-        title="Aliases"
-        description="Define aliases for response fields to map them to different names in the workflow."
-        action={
-          <AddButton
-            label="Add Alias"
-            onClick={() => set({ aliases: [...fn.aliases, createResponseAlias()] })}
-          />
-        }
-      >
-        {fn.aliases.length === 0 ? (
-          <p className="rounded-lg border border-zinc-800 px-4 py-4 text-center text-sm text-white/50">
-            No aliases configured. Click &quot;Add Alias&quot; to add one.
-          </p>
-        ) : (
-          <div className="space-y-2">
-            {fn.aliases.map((alias, index) => (
-              <div key={aliasKeys[index]} className="flex items-center gap-3">
-                <div className="min-w-0 flex-1">
-                  <TextInput
-                    value={alias.from}
-                    onChange={(v) =>
-                      set({
-                        aliases: fn.aliases.map((a) => (a.id === alias.id ? { ...a, from: v } : a)),
-                      })
-                    }
-                    placeholder="Original field name (e.g., user_id)"
-                    ariaLabel="Original field name"
-                  />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <TextInput
-                    value={alias.to}
-                    onChange={(v) =>
-                      set({
-                        aliases: fn.aliases.map((a) => (a.id === alias.id ? { ...a, to: v } : a)),
-                      })
-                    }
-                    placeholder="Alias name (e.g., customerId)"
-                    ariaLabel="Alias name"
-                  />
-                </div>
-                <RowDelete
-                  label="Delete alias"
-                  onClick={() => set({ aliases: fn.aliases.filter((a) => a.id !== alias.id) })}
-                />
-              </div>
-            ))}
-
-            <p className="pt-1 text-xs text-white/40">
-              The following ({fn.responseVariables.length}) variables will be extracted from the
-              response body if they&apos;re returned:
-            </p>
-          </div>
-        )}
-      </ToolCard>
+      <ResponseAliasCard fn={fn} set={set} />
     </>
   );
 }

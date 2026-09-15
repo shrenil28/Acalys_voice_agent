@@ -14,6 +14,8 @@ import {
 } from "./tool-call-codecs.js";
 import { asyncToolAcknowledgement, type AsyncToolAcceptor } from "./async-tool-execution.js";
 import { nextRetry, type AttemptFailure } from "./tool-retry.js";
+import { valueMatchesParameterSchema } from "../tools/parameter-schema.js";
+import { renderAliasExpression } from "./response-alias.js";
 import { RUNTIME_SERVER_SIGNATURE_HEADER } from "./tool-call-routing.js";
 import type { ResolvedRuntimeTool, ResolvedVoicemailTool } from "./runtime-tool-resolution.service.js";
 import { renderTemplate, renderTemplateStrict, readTemplatePath } from "./runtime-template.js";
@@ -688,36 +690,15 @@ const FULL_TEMPLATE = /^\s*{{\s*([A-Za-z_][A-Za-z0-9_.-]{0,255})\s*}}\s*$/;
  * This is a second boundary after model structured-output handling: a malformed provider
  * response or adapter regression must not become an HTTP request with missing/forged fields.
  */
+/**
+ * The model's arguments against the published schema, at every level (P4): type including integer,
+ * required, enum, nested properties, array items, additionalProperties and a bounded pattern.
+ */
 function modelArgumentsMatchSchema(args: Record<string, unknown>, schema: Record<string, unknown>): boolean {
   if (schema.type !== "object") return false;
   const properties = schema.properties;
   if (!properties || typeof properties !== "object" || Array.isArray(properties)) return false;
-  const definitions = properties as Record<string, unknown>;
-  const required = Array.isArray(schema.required) ? schema.required : [];
-  if (required.some((name) => typeof name !== "string" || !Object.hasOwn(args, name))) return false;
-  if (schema.additionalProperties === false && Object.keys(args).some((name) => !Object.hasOwn(definitions, name))) {
-    return false;
-  }
-  for (const [name, value] of Object.entries(args)) {
-    const rawDefinition = definitions[name];
-    // Non-strict schemas allow additional properties; bounded JSON parsing still applies.
-    if (rawDefinition === undefined) continue;
-    if (!rawDefinition || typeof rawDefinition !== "object" || Array.isArray(rawDefinition)) return false;
-    const definition = rawDefinition as Record<string, unknown>;
-    if (!matchesJsonSchemaType(value, definition.type)) return false;
-    if (Array.isArray(definition.enum) && !definition.enum.some((candidate) => Object.is(candidate, value))) return false;
-  }
-  return true;
-}
-
-function matchesJsonSchemaType(value: unknown, type: unknown): boolean {
-  if (type === "string") return typeof value === "string";
-  if (type === "number") return typeof value === "number" && Number.isFinite(value);
-  if (type === "integer") return typeof value === "number" && Number.isInteger(value);
-  if (type === "boolean") return typeof value === "boolean";
-  if (type === "array") return Array.isArray(value);
-  if (type === "object") return value !== null && typeof value === "object" && !Array.isArray(value);
-  return false;
+  return valueMatchesParameterSchema(args, schema);
 }
 
 function resolveStaticField(
@@ -921,7 +902,15 @@ function extractResponseVariables(
     }
     pending.set(variable.name, value);
   }
+  // An expression sees only the variables extracted from this response, never aliases or call state.
+  const extracted = new Map(pending);
   for (const alias of tool.aliases) {
+    if (alias.expression) {
+      const rendered = renderAliasExpression(alias.expression, extracted);
+      if (!rendered.ok) return `alias "${alias.to}" ${rendered.reason}`;
+      pending.set(alias.to, rendered.value);
+      continue;
+    }
     const value = readPath(payload, normalizePath(alias.from));
     if (value !== MISSING) pending.set(alias.to, value);
   }

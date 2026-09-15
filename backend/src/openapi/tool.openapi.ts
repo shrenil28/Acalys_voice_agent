@@ -258,11 +258,24 @@ const schemaProperty = {
   properties: {
     id: nestedId,
     name: { type: "string", maxLength: 256 },
-    type: { type: "string", enum: ["string", "number", "boolean", "object", "array"] },
+    type: { type: "string", enum: ["string", "integer", "number", "boolean", "object", "array"] },
     defaultValue: { type: "string", maxLength: 16000 },
     description: { type: "string", maxLength: 4000 },
     enumValues: { type: "array", maxItems: 200, items: { type: "string", maxLength: 1000 } },
     required: { type: "boolean" },
+    properties: {
+      type: "array", maxItems: 250, items: { $ref: "#/components/schemas/ToolSchemaProperty" },
+      description: "An object property's children. Tool parameters nest at most 5 levels; SIP headers never nest.",
+    },
+    items: { $ref: "#/components/schemas/ToolSchemaProperty", description: "An array property's element definition." },
+    pattern: {
+      type: "string", maxLength: 256,
+      description: "Strings only. Enforced on the model's argument, and refused at publish if it uses backreferences, lookbehind or nested repetition.",
+    },
+    format: {
+      type: "string", enum: ["date-time", "date", "time", "email", "uri", "uuid", "hostname", "ipv4", "ipv6"],
+      description: "Strings only. Advertised to the model as guidance; never enforced.",
+    },
   },
 };
 
@@ -408,7 +421,15 @@ export const TOOL_SCHEMAS: Record<string, any> = {
   },
   ToolResponseAlias: {
     type: "object", additionalProperties: false, required: ["from", "to"],
-    properties: { id: nestedId, from: { type: "string", maxLength: 512 }, to: { type: "string", maxLength: 512 } },
+    properties: {
+      id: nestedId,
+      from: { type: "string", maxLength: 512, description: "A response path. Empty when the alias is an expression." },
+      to: { type: "string", maxLength: 512 },
+      expression: {
+        type: "string", maxLength: 2000,
+        description: "A Liquid expression over the variables extracted from this response only, rendered strictly into a string: a missing value fails the extraction.",
+      },
+    },
   },
   ToolSharedContext: {
     type: "object", additionalProperties: false, required: ["customer", "phoneNumber", "conversation", "variables"],

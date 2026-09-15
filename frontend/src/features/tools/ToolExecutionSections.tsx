@@ -5,6 +5,11 @@ import { cn } from "@/lib/utils";
 import { Toggle } from "../assistants/panel-primitives";
 import { ToolCard } from "./ToolCard";
 import { SchemaBuilder } from "./SchemaBuilder";
+import {
+  MAX_PARAMETER_DEPTH,
+  exportParameterJsonSchema,
+  importParameterJsonSchema,
+} from "./parameter-json-schema";
 import type { AcalysTool, SchemaBlock } from "@/types/acalys-tool";
 
 /** Tool types whose Tool Settings card carries the Async / Strict options. */
@@ -63,41 +68,54 @@ export function ParametersCard({
     <ToolCard title="Parameters" description="Define the parameters your tool accepts">
       <SchemaEditor
         block={tool.parameters}
+        strict={tool.strict}
         onChange={(parameters) => onChange({ parameters })}
       />
     </ToolCard>
   );
 }
 
+/**
+ * Parameters as nested builder rows, with a JSON tab (owner decision, 15 September 2026). The JSON tab
+ * shows what the server publishes; Apply imports a pasted schema onto builder rows, and any keyword the
+ * builder cannot hold is listed and must be confirmed before it is left out.
+ */
 export function SchemaEditor({
   block,
   onChange,
+  strict = false,
 }: {
   block: SchemaBlock;
   onChange: (block: SchemaBlock) => void;
+  /** The Tool's strict flag, which (not the lock) decides whether the model may add properties. */
+  strict?: boolean;
 }) {
   const [mode, setMode] = useState<"visual" | "json">("visual");
   const [json, setJson] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [unsupported, setUnsupported] = useState<string[] | null>(null);
 
-  const schemaJson = JSON.stringify(
-    {
-      type: "object",
-      properties: Object.fromEntries(
-        block.properties.map((p) => [
-          p.name || "property",
-          {
-            type: p.type,
-            ...(p.description ? { description: p.description } : {}),
-            ...(p.enumValues.length ? { enum: p.enumValues } : {}),
-          },
-        ]),
-      ),
-      required: block.properties.filter((p) => p.required).map((p) => p.name),
-    },
-    null,
-    2,
-  );
+  const schemaJson = exportParameterJsonSchema(block.properties, strict);
+  const reset = (text: string) => {
+    setJson(text);
+    setError(null);
+    setUnsupported(null);
+  };
+
+  const apply = () => {
+    const imported = importParameterJsonSchema(json);
+    if (!imported.ok) {
+      setError(imported.error);
+      return;
+    }
+    if (imported.unsupported.length > 0 && unsupported === null) {
+      setUnsupported(imported.unsupported);
+      return;
+    }
+    onChange({ properties: imported.properties, locked: imported.locked });
+    reset("");
+    setMode("visual");
+  };
 
   return (
     <div className="space-y-3">
@@ -107,8 +125,7 @@ export function SchemaEditor({
             key={m}
             type="button"
             onClick={() => {
-              if (m === "json") setJson(schemaJson);
-              setError(null);
+              reset(m === "json" ? schemaJson : "");
               setMode(m);
             }}
             className={cn(
@@ -122,43 +139,49 @@ export function SchemaEditor({
       </div>
 
       {mode === "visual" ? (
-        <SchemaBuilder block={block} onChange={onChange} />
+        <SchemaBuilder block={block} onChange={onChange} levels={MAX_PARAMETER_DEPTH} />
       ) : (
         <div className="space-y-3">
+          <p className="text-xs text-white/40">
+            This is the schema the model receives. Paste a JSON Schema and apply it to replace the properties.
+          </p>
           <textarea
             value={json}
-            onChange={(e) => setJson(e.target.value)}
+            onChange={(e) => {
+              setJson(e.target.value);
+              setError(null);
+              setUnsupported(null);
+            }}
             spellCheck={false}
             aria-label="Parameters JSON"
             rows={16}
             className="w-full rounded-md border border-zinc-800 bg-black/40 p-3 font-mono text-xs leading-5 text-teal-100/90 outline-none focus:border-teal-500/60"
           />
           {error ? <p className="text-xs text-red-400">{error}</p> : null}
+          {unsupported ? (
+            <div role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-100/90">
+              <p className="font-medium">These keywords cannot be represented and will be left out:</p>
+              <ul className="mt-1 list-disc pl-4 font-mono">
+                {unsupported.map((path) => (
+                  <li key={path}>{path}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
           <div className="flex items-center justify-end gap-2">
             <button
               type="button"
-              onClick={() => {
-                setJson(schemaJson);
-                setError(null);
-              }}
+              onClick={() => reset(schemaJson)}
               className="cursor-pointer rounded-md px-3 py-1.5 text-sm text-white/70 transition-colors hover:bg-white/5 hover:text-white"
             >
               Cancel
             </button>
             <button
               type="button"
-              onClick={() => {
-                try {
-                  JSON.parse(json);
-                  setError(null);
-                  setMode("visual");
-                } catch {
-                  setError("That isn't valid JSON.");
-                }
-              }}
+              onClick={apply}
               className="cursor-pointer rounded-md bg-teal-600 px-4 py-1.5 text-sm font-medium text-white transition-colors hover:bg-teal-500"
             >
-              Apply
+              {unsupported ? "Apply without them" : "Apply"}
             </button>
           </div>
         </div>

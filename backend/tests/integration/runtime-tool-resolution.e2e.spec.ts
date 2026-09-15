@@ -717,6 +717,86 @@ describe.sequential("runtime tool resolution", () => {
       .toBe("invalid_response_aliases");
   });
 
+  it("publishes nested parameters and an alias expression, and resolves both for the runtime", async () => {
+    const row = (id: string, name: string, overrides: Record<string, unknown> = {}) => ({
+      id, name, type: "string", defaultValue: "", description: "", enumValues: [], required: false, ...overrides,
+    });
+    const tool = await publishedTool("nested_order", "function", undefined, undefined, {
+      responseVariables: [
+        { id: "rv_first", name: "first", type: "String", required: true, description: "" },
+        { id: "rv_last", name: "last", type: "String", required: true, description: "" },
+      ],
+      aliases: [{ id: "alias_full", from: "", to: "fullName", expression: "{{ first }} {{ last }}" }],
+    }, {
+      // Strict closes every level: a strict Tool publishes additionalProperties false throughout.
+      strict: true,
+      parameters: {
+        locked: true,
+        properties: [row("p_order", "order", {
+          type: "object", required: true,
+          properties: [
+            row("p_id", "id", { type: "integer", required: true }),
+            row("p_lines", "lines", { type: "array", required: true, items: row("p_line", "line", { pattern: "^[A-Z]{3}$" }) }),
+          ],
+        })],
+      },
+    });
+    const callId = await callUsing([tool.id], "Nested Order Assistant");
+
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.unresolvable).toEqual([]);
+    expect(resolved.executable[0]!.parameters).toEqual({
+      type: "object",
+      properties: {
+        order: {
+          type: "object",
+          properties: {
+            id: { type: "integer" },
+            lines: { type: "array", items: { type: "string", pattern: "^[A-Z]{3}$" } },
+          },
+          required: ["id", "lines"],
+          additionalProperties: false,
+        },
+      },
+      required: ["order"],
+      additionalProperties: false,
+    });
+    expect(resolved.executable[0]!.aliases).toEqual([{ from: "", to: "fullName", expression: "{{ first }} {{ last }}" }]);
+  });
+
+  it("refuses to publish a pattern that cannot run in bounded time or an expression over other variables", async () => {
+    const created = await inject({
+      method: "POST", url: "/dashboard/v1/tools", headers: { cookie }, payload: { name: "unsafe_nested", apiType: "function" },
+    });
+    expect(created.statusCode).toBe(201);
+    const tool = json<any>(created);
+    const configured = await inject({
+      method: "PATCH", url: `/dashboard/v1/tools/${tool.id}`,
+      headers: { cookie, "if-match": created.headers.etag as string },
+      payload: {
+        parameters: {
+          locked: false,
+          properties: [{ id: "p_code", name: "code", type: "string", defaultValue: "", description: "", enumValues: [], required: false, pattern: "(a+)+$" }],
+        },
+        fn: {
+          requestUrl: "https://tools.example.com/unsafe_nested", httpMethod: "POST", timeoutSec: 12,
+          responseVariables: [{ id: "rv_first", name: "first", type: "String", required: true, description: "" }],
+          aliases: [{ id: "alias_leak", from: "", to: "leak", expression: "{{ first }} {{ customer.number }}" }],
+        },
+      },
+    });
+    expect(configured.statusCode).toBe(200);
+
+    const refused = await inject({
+      method: "POST", url: `/dashboard/v1/tools/${tool.id}/publish`,
+      headers: { cookie, "if-match": configured.headers.etag as string }, payload: {},
+    });
+    expect(refused.statusCode).toBe(422);
+    expect(refused.body).toContain("VALIDATION_ERROR");
+    expect(refused.body).toContain("\"parameters\"");
+    expect(refused.body).toContain("fn.aliases.0.expression");
+  });
+
   it("refuses headers owned by the transport instead of silently overwriting them", async () => {
     const tool = await publishedTool("reserved_header", "function", undefined, undefined, {
       headers: [{ id: "header_content_type", name: "Content-Type", value: "text/plain" }],

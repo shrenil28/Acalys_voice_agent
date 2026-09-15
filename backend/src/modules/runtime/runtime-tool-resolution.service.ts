@@ -36,6 +36,8 @@ import { assistantSecretAad } from "../assistants/assistant-secret-aad.js";
 import { phoneNumberServerHeaderAad } from "../phone-numbers/phone-number-secret.js";
 import { readStoredPhoneNumberServer } from "../phone-numbers/phone-number-server.schemas.js";
 import { MAX_ASYNC_TOOL_CALL_SECONDS } from "./async-tool-execution.js";
+import { toParameterJsonSchema } from "../tools/parameter-schema.js";
+import { aliasExpressionIssue } from "./response-alias.js";
 import type { ToolRetryPolicy } from "./tool-retry.js";
 import {
   toolVersionEnvelopeHash,
@@ -66,7 +68,8 @@ export type ResolvedRuntimeTool = {
   /** Server-owned inputs, kept separate so they can be templated and applied after model args. */
   staticFields: Array<{ key: string; type: "String" | "Number" | "Boolean" | "Object"; value: string }>;
   responseVariables: Array<{ name: string; type: "String" | "Number" | "Boolean" | "Object"; required: boolean }>;
-  aliases: Array<{ from: string; to: string }>;
+  /** A path alias copies `from`; an expression alias renders `expression` over this response's extracted variables. */
+  aliases: Array<{ from: string; to: string; expression?: string }>;
   encryptedPaths: string[];
   requireStaticEgress: boolean;
   credential: ResolvedRuntimeToolCredential | null;
@@ -484,11 +487,15 @@ export class RuntimeToolResolutionService {
       const aliases = fn.aliases.map((alias) => ({
         from: normalizeDataPath(alias.from.trim()),
         to: alias.to.trim(),
+        ...(alias.expression?.trim() ? { expression: alias.expression } : {}),
       }));
       if (
         !uniqueNonEmpty(aliases.map((alias) => alias.to))
         || aliases.some((alias) =>
-          !isSafeDataPath(alias.from)
+          // Exactly one source: a response path, or an expression over this response's variables.
+          (alias.expression
+            ? alias.from !== "" || aliasExpressionIssue(alias.expression, responseVariables.map((variable) => variable.name)) !== null
+            : !isSafeDataPath(alias.from))
           || !isSafeVariableName(alias.to)
           || RESERVED_RUNTIME_VARIABLES.has(alias.to)
           || responseVariables.some((variable) => variable.name === alias.to)
@@ -535,7 +542,9 @@ export class RuntimeToolResolutionService {
         continue;
       }
 
-      const parameterSchema = toJsonSchema(snapshot.document.parameters, snapshot.strict);
+      // Nested properties, array items, bounded patterns and advertised formats (P4). A flat block
+      // builds exactly the schema it always did.
+      const parameterSchema = toParameterJsonSchema(snapshot.document.parameters, snapshot.strict);
       if (!parameterSchema) {
         unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "invalid_parameter_schema" });
         continue;
@@ -884,61 +893,6 @@ function hasOverlappingPaths(paths: string[]): boolean {
 function hasSupportedTemplates(value: string): boolean {
   const withoutSupported = value.replace(/{{\s*[A-Za-z_][A-Za-z0-9_.-]{0,255}\s*}}/g, "");
   return !withoutSupported.includes("{{") && !withoutSupported.includes("}}");
-}
-
-function toJsonSchema(
-  block: { properties: Array<{ name: string; type: string; description: string; enumValues: string[]; required: boolean }> },
-  strict: boolean,
-): Record<string, unknown> | null {
-  const properties: Record<string, unknown> = {};
-  const required: string[] = [];
-  for (const property of block.properties) {
-    const name = property.name.trim();
-    if (!isSafeVariableName(name) || name.includes(".") || Object.hasOwn(properties, name)) return null;
-    const enumValues = coerceSchemaEnum(property.type, property.enumValues);
-    if (enumValues === INVALID) return null;
-    properties[name] = {
-      type: property.type,
-      ...(property.description.trim() ? { description: property.description } : {}),
-      ...(enumValues.length ? { enum: enumValues } : {}),
-    };
-    if (property.required) required.push(name);
-  }
-  return {
-    type: "object",
-    properties,
-    ...(required.length ? { required } : {}),
-    additionalProperties: !strict,
-  };
-}
-
-function coerceSchemaEnum(type: string, values: string[]): unknown[] | typeof INVALID {
-  if (values.length === 0 || type === "string") return values;
-  const output: unknown[] = [];
-  for (const raw of values) {
-    if (type === "number") {
-      const value = Number(raw.trim());
-      if (!raw.trim() || !Number.isFinite(value)) return INVALID;
-      output.push(value);
-      continue;
-    }
-    if (type === "boolean") {
-      const value = raw.trim().toLowerCase();
-      if (value !== "true" && value !== "false") return INVALID;
-      output.push(value === "true");
-      continue;
-    }
-    try {
-      const value: unknown = JSON.parse(raw);
-      if (type === "array" ? !Array.isArray(value) : value === null || typeof value !== "object" || Array.isArray(value)) {
-        return INVALID;
-      }
-      output.push(value);
-    } catch {
-      return INVALID;
-    }
-  }
-  return output;
 }
 
 /**

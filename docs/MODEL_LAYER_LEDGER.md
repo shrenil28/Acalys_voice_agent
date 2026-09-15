@@ -1843,3 +1843,45 @@ The design is recorded in `docs/FUNCTION_TOOL_PARITY_AUDIT.md` under *P3*.
 | Backend unit suite (1835), lint; frontend behaviour suite (466), typecheck and lint | executed-pass |
 | Mutations P3-1–P3-6: an unknown outcome retried; a 4xx retried; the non-retryable list ignored; a retry that does not fit the budget started; exponential delay without its ceiling; every transport failure treated as never sent (caught by the synchronous spec and the executor integration) | executed-fail as intended (each) |
 | Not test-covered: the pinned client's `notSent` for a connection or handshake failure against a real server (the client refuses every local address), and the executor's lease check between retries | unverified |
+
+## Function Tool parity P4: nested parameters and alias expressions
+
+**Owner decisions (15 September 2026):**
+- Nested parameters are stored as builder rows, with a JSON Schema import onto those rows and an export of what the model receives.
+- The runtime enforces structure (types, requirements, undeclared keys under strict, integer enums) plus a bounded `pattern`. `format` is only advertised to the model.
+- An alias expression renders strictly to a string.
+
+The design is recorded in `docs/FUNCTION_TOOL_PARITY_AUDIT.md` under *P4*.
+
+**What changes:**
+- **Schema.** A property row gains optional `properties` (objects), `items` (arrays), `pattern` and `format`. `integer` is now accepted: the dashboard already offered it and the backend refused it. An alias gains optional `expression`. None of the new fields has a default, so every existing version's snapshot hash is unchanged.
+- **Parameter schema** (`tools/parameter-schema.ts`):
+  - At most five levels of properties (an array's item definition counts as a level) and 250 nodes.
+  - A flat block builds exactly the schema it always did, and the Tool's `strict` flag closes every level.
+  - Publish refuses a pattern with backreferences, lookbehind, a quantified group containing a quantifier, or quantified alternation. At runtime a pattern is tested only against inputs of at most 10,000 characters.
+- **Runtime.** The model's arguments are checked at every level before anything is sent.
+  - An expression alias renders through the strict template engine over the variables extracted from this response only.
+  - A value the response did not provide fails the extraction, and so does a result over 4,000 characters.
+- **Publish.**
+  - `parameters` issue: a schema the runtime cannot build.
+  - `fn.aliases.<i>.expression` issue: an invalid expression, or one naming anything but this response's variables.
+  - `sip.headers` issue: nested SIP headers.
+- **Ids.** Nested rows and item definitions get server-owned ids at every level, and an id copied onto two rows is kept only once.
+- **OpenAPI.** The `ToolSchemaProperty` component is recursive and gains `integer`, `properties`, `items`, `pattern` and `format`; `ToolResponseAlias` gains `expression`.
+- **Dashboard.**
+  - Parameters nest objects and array items and show a pattern and a format on strings.
+  - Changing a property's type drops the fields only the old type carried.
+  - The JSON tab used to parse and then discard what was pasted. It now shows the published schema, imports a pasted one onto builder rows, and lists by path any keyword it cannot hold, applying only after confirmation.
+  - Aliases switch per row between a path and an expression; Function and API Request Tools share one Aliases card.
+  - SIP headers and the API Request body stay flat.
+
+| Check | Result |
+| --- | --- |
+| Parameter schema spec: flat schema unchanged, nesting, integer enum, pattern and format, refusals, bounded patterns, five levels publish and a sixth does not, argument checks at every depth | executed-pass |
+| Alias expression spec; runtime spec (4): nested arguments sent, four nested violations refused before sending, an expression composed from this response, a missing value fails the extraction | executed-pass |
+| Publish spec (9): nested shapes accepted; five unbounded or invalid patterns refused; five levels and a sixth, with array items as a level; a non-integer integer enum; flat SIP headers; expressions over this response's variables only; nested ids replaced, kept and never duplicated | executed-pass |
+| Resolution integration (40, 2 new): a strict nested Tool with an expression alias publishes and resolves `additionalProperties: false` at every level; an unbounded pattern and an expression over a Call variable are refused at publish with 422 | executed-pass |
+| Dashboard (behaviour, 10): a child property added to an object; a type change drops pattern and format; the JSON tab shows the published schema and imports nested array items; unsupported keywords listed and applied only on confirmation; invalid JSON refused; alias path and expression switching; import depth matches publish | executed-pass |
+| Contract suite (104); backend typecheck and lint; frontend behaviour suite (476), typecheck and lint | executed-pass |
+| Mutations P4-1 to P4-7, each caught: an unbounded pattern accepted; a sixth level accepted; nested object children unchecked; array items unchecked; an expression over unknown variables accepted; nested client ids kept; the import dropping unsupported keywords without confirmation | executed-fail as intended (each) |
+| Not test-covered: the pattern boundedness check is a heuristic, not a proof of linear-time matching, and the 10,000-character input cap is what bounds the rest | unverified |
