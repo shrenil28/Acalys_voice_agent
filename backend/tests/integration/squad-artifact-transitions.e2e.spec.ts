@@ -865,7 +865,17 @@ describe.sequential("Squad artifact-plan transitions", () => {
     // The invariant is that terminalization is not undone: no segment is left running, and no
     // NEW segment is opened for the destination after the Call has already been finalized.
     expect(segments.every((row) => row.endedAt !== null), "a segment outlived the Call").toBe(true);
-    const [artifact] = await db.db.select().from(callArtifacts).where(eq(callArtifacts.callId, callId));
+    /**
+     * Read the RECORDING artifact, by kind.
+     *
+     * This Call also owns a transcript and a log artifact, which start `pending` and which this test never
+     * finalizes. An unfiltered, unordered read returned whichever row Postgres happened to scan first; that
+     * order shifts as the recording row is rewritten under load, which is why this assertion used to fail
+     * intermittently with `pending` after finalization had settled (production readiness R11).
+     */
+    const artifacts = await db.db.select().from(callArtifacts).where(eq(callArtifacts.callId, callId));
+    expect(artifacts.map((row) => row.kind).sort(), "the Call's artifact set changed").toEqual(["log", "recording", "transcript"]);
+    const artifact = artifacts.find((row) => row.kind === "recording");
     expect(["finalized", "failed"], "terminal state did not win").toContain(artifact!.state);
   });
 
