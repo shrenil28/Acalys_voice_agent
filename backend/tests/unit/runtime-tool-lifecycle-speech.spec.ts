@@ -42,7 +42,7 @@ function lookup(messages: ResolvedToolMessage[]): ResolvedRuntimeTool {
     parameters: { type: "object", properties: {}, additionalProperties: true },
     url: "https://tools.example.com/orders", method: "POST", timeoutMs: 5_000, headers: {},
     staticFields: [], responseVariables: [], aliases: [], encryptedPaths: [], requireStaticEgress: false,
-    credential: null, async: false, messages, protocol: "direct", sharedContext: NO_SHARED_CONTEXT,
+    credential: null, async: false, messages, protocol: "direct", sharedContext: NO_SHARED_CONTEXT, destination: null, signingSecret: null,
   };
 }
 

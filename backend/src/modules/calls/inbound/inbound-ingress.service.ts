@@ -215,8 +215,10 @@ export class InboundIngressService {
         metadata: {},
         createdAt: new Date(),
       });
+      // Routed from the number that was dialled, frozen with everything else this Call runs.
+      const toolRoutes = await this.calls.toolCallRoutesTx(tx, decision.orgId, runtime, decision.phoneNumberId);
       await tx.insert(callRuntimeResolutions).values(
-        this.calls.runtimeResolutionValues(callId, runtime, new Date(), undefined, providerAccounts),
+        this.calls.runtimeResolutionValues(callId, runtime, new Date(), undefined, providerAccounts, toolRoutes),
       );
       // The structured-output revisions this inbound Call runs, frozen with its resolution.
       await this.structuredOutputScheduling.pinRevisionsForCallTx(

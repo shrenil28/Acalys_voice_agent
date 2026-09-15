@@ -33,7 +33,7 @@ const httpTool: ResolvedRuntimeTool = {
   parameters: { type: "object", properties: { email: { type: "string" } } },
   url: "https://tools.example.com/lookup", method: "POST", timeoutMs: 5_000, headers: {},
   staticFields: [], responseVariables: [], aliases: [], encryptedPaths: [], requireStaticEgress: false, credential: null,
-  async: false, messages: [], protocol: "direct", sharedContext: NO_SHARED_CONTEXT,
+  async: false, messages: [], protocol: "direct", sharedContext: NO_SHARED_CONTEXT, destination: null, signingSecret: null,
 };
 
 const voicemailTool: ResolvedVoicemailTool = {

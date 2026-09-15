@@ -1326,6 +1326,8 @@ export const callRuntimeResolutions = pgTable(
       selectionMode?: "latest" | "pinned";
       requestedVersion?: string | null;
       configHash?: string;
+      /** Where this Tool's tool-call envelope is delivered. A destination kind and URL hash only. */
+      route?: { destination: "tool" | "assistant_runtime_server" | "phone_number_server"; urlHash: string };
     }>>().notNull().default([]),
     /**
      * Which provider account this Call was admitted against, per provider.

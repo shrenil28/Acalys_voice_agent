@@ -1714,3 +1714,53 @@ Both need `assistant:write`. Assistant-restricted API keys are refused, as on As
 | Resolution integration spec (33, 2 new): an envelope Tool resolves to its Server URL with its protocol and shared context while a direct Tool keeps its request URL and shares nothing; publish refuses a synchronous Tool over 60 seconds and an envelope Tool with no Server URL | executed-pass |
 | Mutation M14: envelope Tools resolve to the request URL | executed-fail as intended (1 test) |
 | Contract suite (104), including OpenAPI coverage of `ToolSharedContext` and the protocol fields | executed-pass |
+
+## Function Tool parity P1b: destination precedence, frozen at admission
+
+**Owner decisions (15 September 2026).** The canonical precedence for a Function Tool that sends a tool-call envelope:
+
+```
+Tool Server → Assistant Runtime Server → Call Phone Number Server → Refusal
+```
+
+Inherited destinations need an explicit subscription. Authentication is destination-scoped. Routing is frozen at admission, and security and secrets are revalidated before delivery. The design is recorded in `docs/FUNCTION_TOOL_PARITY_AUDIT.md` under *P1b*.
+
+**What changes:**
+- **Routing.** A pure module, `runtime/tool-call-routing.ts`, picks the destination.
+  - A Tool with its own Server URL uses it.
+  - Otherwise the Assistant Runtime Server is used, then the Call's phone number server, each only if it subscribes to `runtime.tool.calls.requested`.
+  - Direct and non-Function Tools are not routed.
+- **Admission.** All four admission paths (create, both dispatcher paths, inbound) freeze `route: { destination, urlHash }` onto each envelope Tool entry.
+  - The Assistant Runtime Server subscription comes from the admitted version's snapshot. The phone number server's comes from its current configuration.
+  - Campaign preflight judges routability through every number the campaign dials.
+- **Migration 0091.**
+  - `validate_call_runtime_resolution` is replaced in place. Its tool-entry allowlist admits `route` as exactly a known destination and a 64-hex hash, never a URL. It refuses a phone number route on a Call with no phone number.
+  - `acalys_phone_number_server_is_valid` is replaced in place and accepts an optional, bounded `messages` array. It refuses a subscription with no URL. Rows written before this change stay valid.
+- **Worker resolution.**
+  - An envelope Tool with no route is `no_tool_call_destination`. A Call admitted before routes existed falls back to the Tool's own Server URL.
+  - For an inherited route, the destination's current URL must hash to the frozen value (`tool_call_destination_changed`) and must still subscribe (`tool_call_destination_unsubscribed`).
+  - The destination's own header values, credential and (for the Assistant) signing secret are decrypted and re-checked. The Tool's own headers, credential and encrypted paths are never used there (`encrypted_paths_require_tool_server`).
+  - A synchronous call is capped at 60 seconds, whatever the destination allows.
+- **Delivery.** A call to an inherited Assistant Runtime Server carries `x-acalys-runtime-signature: t=…,v1=HMAC-SHA256(secret, "t.body")`. The header name is reserved against configured headers.
+- **Phone numbers.** The server gains a `messages` subscription: API schema, stored shape, tolerant read, and OpenAPI.
+- **Tool publish.** An envelope Tool no longer needs its own Server URL, because the Call supplies the destination.
+- **Dashboard.** The Assistant Webhook Server section and the phone number Server URL section each gain a "Receive tool calls" toggle.
+
+**Stricter than the pre-delivery Runtime Server note.** Secrets are only ever sent to the URL the destination is configured for now. A Call pinned to an older Assistant version whose Runtime Server has since moved is refused, not sent the new secrets at the old URL.
+
+**Not in P1b:**
+- Binding the Assistant "Server Messages" picker to the runtime message catalog. It still keeps local state and external wire names.
+- Async execution (P2), retry (P3), nested schemas and alias expressions (P4), rejection plans (P5).
+
+| Check | Result |
+| --- | --- |
+| Routing spec (6): precedence, subscription required, blank URL, direct/non-Function not routed, stable hash with no URL stored | executed-pass |
+| Phone number server spec (subscriptions: catalog types only, URL required, catalog order, tolerant read, patch keeps or replaces) and management spec fixture | executed-pass |
+| Envelope spec: an inherited Runtime Server call is signed over the exact bytes sent; the secret is never sent; no signature without a secret | executed-pass |
+| Migration contract (0091): route shape, phone route on a phone-less Call, every 0058 rule kept, phone server floor kept whole plus bounded subscriptions | executed-pass |
+| Resolution integration (38, 5 new): encrypted paths at an inherited destination are `encrypted_paths_require_tool_server`; inherits a subscribed Runtime Server with its own headers and signing secret, never the Tool's credential; the route is frozen with no URL stored; an unsubscribed Runtime Server is `no_tool_call_destination`; a Runtime Server moved and republished after admission is `tool_call_destination_changed`; the phone number server is the last fallback with the 60 s cap, and unsubscribing is `tool_call_destination_unsubscribed` | executed-pass |
+| SQL invariants integration (16): a route carrying a URL, a non-hash, an unknown destination or a non-object is refused by the route check; a phone number route on a web Call is refused. The route cases bind a real array, since a JSON string would be refused earlier by the array check and prove nothing | executed-pass |
+| Phone number management integration (14), against the replaced store-time floor | executed-pass |
+| Backend unit suite (1792), backend and frontend typecheck, phone number detail behaviour (20, 2 new), frontend behaviour suite (461) | executed-pass |
+| Mutations R1–R7, R9–R13: routing ignores the subscription; the Runtime Server step skipped; the signature dropped; a subscription allowed without a URL; the URL hash not revalidated; the subscription not revalidated; the Tool's credential used at an inherited destination; the destination's headers dropped; the 60 s cap removed; the route not frozen at admission; a phone number route allowed on a phone-less Call (database); the signing secret not delivered | executed-fail as intended (each) |
+| Mutation R8: encrypted request paths allowed at an inherited destination | executed-fail as intended (1 test) |

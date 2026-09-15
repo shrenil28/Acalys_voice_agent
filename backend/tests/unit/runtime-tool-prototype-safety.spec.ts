@@ -51,6 +51,8 @@ function resolved(overrides: Partial<ResolvedRuntimeTool> = {}): ResolvedRuntime
     messages: [],
     protocol: "direct",
     sharedContext: NO_SHARED_CONTEXT,
+    destination: null,
+    signingSecret: null,
     ...overrides,
   };
 }

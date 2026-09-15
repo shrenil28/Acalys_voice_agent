@@ -34,9 +34,13 @@ describe("publishing a Function Tool's protocol and timeout", () => {
     }
   });
 
-  it("refuses an envelope on a non-Function Tool, or without a server", () => {
+  it("refuses an envelope on a non-Function Tool", () => {
     expect(publishValidation(entity({ apiType: "apiRequest", fn: { protocol: "tool-call-envelope" } }))["fn.protocol"]).toBeDefined();
-    expect(publishValidation(entity({ fn: { protocol: "tool-call-envelope", serverUrl: "" } }))["fn.serverUrl"]).toBeDefined();
+  });
+
+  it("publishes an envelope Tool with no Server URL, whose destination the Call supplies", () => {
+    // Routed at admission to a subscribed Assistant Runtime Server or phone number server.
+    expect(publishValidation(entity({ fn: { protocol: "tool-call-envelope", serverUrl: "" } }))).toEqual({});
   });
 
   it("refuses sharing call variables through the compatible envelope, which has no field for them", () => {

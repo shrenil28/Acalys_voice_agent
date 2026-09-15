@@ -46,6 +46,7 @@ import type {
   PhoneNumberPatch,
   PhoneNumberServerHeader,
 } from "@/types/acalys-phone-number";
+import { TOOL_CALLS_RUNTIME_MESSAGE } from "@/types/acalys-phone-number";
 
 /** The option that means "send no Authorization header", distinct from any real credential. */
 const NO_CREDENTIAL = "none";
@@ -64,6 +65,7 @@ type Draft = {
   timeoutSeconds: number;
   credentialId: string | null;
   headers: PhoneNumberServerHeader[];
+  receivesToolCalls: boolean;
 };
 
 function draftOf(number: AcalysPhoneNumber): Draft {
@@ -76,6 +78,7 @@ function draftOf(number: AcalysPhoneNumber): Draft {
     timeoutSeconds: number.server.timeoutSeconds,
     credentialId: number.server.credentialId,
     headers: number.server.headers.map((header) => ({ ...header })),
+    receivesToolCalls: (number.server.messages ?? []).includes(TOOL_CALLS_RUNTIME_MESSAGE),
   };
 }
 
@@ -102,6 +105,12 @@ function patchOf(number: AcalysPhoneNumber, draft: Draft): PhoneNumberPatch {
   // Header edits are sent whole: the list is ordered, and a positional diff would have to
   // describe a reorder, which is exactly the kind of patch that gets applied out of order.
   if (JSON.stringify(draft.headers) !== JSON.stringify(number.server.headers)) server.headers = draft.headers;
+  const savedMessages = number.server.messages ?? [];
+  if (draft.receivesToolCalls !== savedMessages.includes(TOOL_CALLS_RUNTIME_MESSAGE)) {
+    // Only the tool-call subscription changes; any other subscription the number holds is kept.
+    const others = savedMessages.filter((type) => type !== TOOL_CALLS_RUNTIME_MESSAGE);
+    server.messages = draft.receivesToolCalls ? [...others, TOOL_CALLS_RUNTIME_MESSAGE] : others;
+  }
   if (Object.keys(server).length > 0) patch.server = server;
 
   return patch;
@@ -298,6 +307,19 @@ export function PhoneNumberDetail({
               className={cn(INPUT_CLASS, "resize-y leading-5")}
             />
           </Field>
+
+          <Field
+            icon={<Network className="h-4 w-4" />}
+            title="Receive tool calls"
+            description="Function Tools on calls through this number send their tool calls here when neither the Tool nor the Assistant has a server for them. Requires a Server URL."
+            trailing={
+              <Toggle
+                on={draft.receivesToolCalls}
+                onChange={(on) => { if (!disabled && (draft.url.trim() || !on)) edit({ receivesToolCalls: on }); }}
+                label="Receive tool calls"
+              />
+            }
+          />
 
           <Field icon={<Timer className="h-4 w-4" />} title="Timeout" description="Server request timeout in seconds.">
             <Slider

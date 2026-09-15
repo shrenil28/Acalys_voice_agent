@@ -464,7 +464,12 @@ export class CampaignService {
     // resolve the Assistant when they dispatch, and the operator may publish the version that
     // will run between now and then. Refusing on tonight's draft would be refusing the wrong thing.
     if (resolved.schedule.immediate) {
-      await this.callService.assertTargetExecutableTx(tx, orgId, resolved.entryAssistantId);
+      // Judged through every number the campaign dials: a Tool that inherits a phone number's
+      // server must be routable for each contact's Call, not just the first.
+      await this.callService.assertTargetExecutableTx(
+        tx, orgId, resolved.entryAssistantId,
+        [...new Set(resolved.contacts.map((contact) => contact.phoneNumberId))],
+      );
     }
 
     const campaignId = newId("campaign");

@@ -204,6 +204,33 @@ It sits between argument preparation and transport. Everything around it stays e
 - **Spoken override.** A `message` in the entry becomes this call's complete or failed line. It is server-owned and deterministic, so it is allowed in the trusted lane.
 - **Metadata** is kept for the web client round.
 
+## P1b: destination precedence (owner decisions, 15 September 2026)
+
+The canonical precedence for a Function Tool that sends a tool-call envelope:
+
+```
+Tool Server
+    ↓
+Assistant Runtime Server
+    ↓
+Call Phone Number Server
+    ↓
+Refusal
+```
+
+- **Explicit subscription for inherited destinations.** The Assistant Runtime Server or the phone number server receives a Tool's calls only if it subscribes to `runtime.tool.calls.requested`, which is off by default. Phone number servers gain a `messages` subscription for this, validated against the same runtime message catalog.
+- **Admission-time routing freeze.** Each admitted Tool entry records `route: { destination, urlHash }`: the destination kind and a SHA-256 of its URL. The URL itself is never recorded, and neither is anything secret. Migration 0091 extends the closed tool-entry allowlist to this exact shape, and refuses a phone number route on a Call with no phone number.
+- **Destination-scoped authentication.** An inherited destination authenticates with its own credential, encrypted header values and (for the Assistant Runtime Server) signing secret. A Tool's own credential, headers and encrypted paths never travel to a server they were not configured for; a Tool with encrypted paths is refused for an inherited route.
+- **Revalidation before delivery.** The worker resolves the destination immediately before execution, as it already does for Tool credentials, and never reads the database mid-call:
+  - the destination's current URL must still hash to the frozen `urlHash`, and its subscription must still be in place;
+  - its credential must still be usable and its header values must decrypt;
+  - otherwise the Tool is unresolvable and the Call does not start with a silently smaller Tool set.
+
+  SSRF validation and DNS pinning still apply to every request.
+- **Refusal.** Publishing an envelope Tool with no Server URL is allowed, because its destination depends on the Assistant and the number it runs with. A Call where no destination resolves refuses the Tool at admission with `no_tool_call_destination`.
+- **Stricter than the pre-delivery Runtime Server note.** The Runtime Server design resolved secrets from current storage even for a Call pinned to an older version, before anything delivered to it. Delivery now also requires the current URL to match the routed one, so current secrets are only ever sent to the URL they are configured for.
+- **Dashboard.** The Assistant's Server URL section and the phone number's Server URL section each gain a "Receive tool calls" toggle, saved as the `runtime.tool.calls.requested` subscription. The existing Assistant "Server Messages" picker still keeps local state only and lists external wire names; binding it to the runtime message catalog is recorded as separate work, not done here.
+
 ## Proposed slices
 
 | Slice | Scope |

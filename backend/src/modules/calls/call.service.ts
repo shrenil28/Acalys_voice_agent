@@ -38,6 +38,8 @@ import { RuntimeToolResolutionService } from "../runtime/runtime-tool-resolution
 import { StructuredOutputSchedulingService } from "../structured-outputs/structured-output-scheduling.service.js";
 import { StructuredOutputArtifactService } from "../structured-outputs/structured-output-artifact.service.js";
 import { runtimeToolSetIssues } from "../runtime/runtime-tools.js";
+import { routeToolCall, usesToolCallEnvelope, type ToolCallRoute, type ToolCallRouteServer } from "../runtime/tool-call-routing.js";
+import { readStoredPhoneNumberServer } from "../phone-numbers/phone-number-server.schemas.js";
 import type { AssistantRuntimeConfiguration } from "../assistants/assistant-runtime.types.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
 import { callExecutionIdempotencyKey } from "./call-dispatch-identity.js";
@@ -98,24 +100,90 @@ export class CallService {
    * rather refuse once than have each one refused in turn. Throws the same error provisioning
    * throws, so a customer sees one failure contract for one condition.
    */
-  async assertTargetExecutableTx(tx: any, orgId: string, assistantId: string): Promise<void> {
+  async assertTargetExecutableTx(
+    tx: any,
+    orgId: string,
+    assistantId: string,
+    /**
+     * The numbers the Calls will be placed through. A Tool whose calls inherit a phone number's
+     * server must be routable through EVERY one of them, because each contact's Call is routed
+     * from its own number. Empty judges a Call placed through no number.
+     */
+    phoneNumberIds: readonly string[] = [],
+  ): Promise<void> {
     const runtime = await this.assistantRuntime.resolveTx(tx, orgId, assistantId, { source: "outbound" });
     assertExecutablePipeline(runtime.snapshot);
-    const tools = await this.toolResolution.resolveAdmitted(
-      orgId,
-      runtime.reusableTools.map((tool) => ({ toolId: tool.toolId, toolVersionId: tool.versionId })),
-    );
-    const nameIssues = runtimeToolSetIssues(runtime.snapshot, tools.executable, tools.voicemail);
-    if (tools.unresolvable.length > 0 || nameIssues.length > 0) {
-      throw new ApiError(
-        409,
-        "RUNTIME_PIPELINE_UNSUPPORTED",
-        "The Call references Tools that this runtime deployment cannot execute.",
-        // Tool ids and refusal codes. Never a URL, header or credential: reasons are minted
-        // from a closed vocabulary precisely so they can be shown to the customer.
-        { unresolvable: tools.unresolvable, nameIssues },
+    for (const phoneNumberId of phoneNumberIds.length > 0 ? phoneNumberIds : [null]) {
+      const routes = await this.toolCallRoutesTx(tx, orgId, runtime, phoneNumberId);
+      const tools = await this.toolResolution.resolveAdmitted(
+        orgId,
+        runtime.reusableTools.map((tool) => ({
+          toolId: tool.toolId,
+          toolVersionId: tool.versionId,
+          ...(routes.has(tool.versionId) ? { route: routes.get(tool.versionId)! } : {}),
+        })),
+        { assistantId, phoneNumberId },
       );
+      const nameIssues = runtimeToolSetIssues(runtime.snapshot, tools.executable, tools.voicemail);
+      if (tools.unresolvable.length > 0 || nameIssues.length > 0) {
+        throw new ApiError(
+          409,
+          "RUNTIME_PIPELINE_UNSUPPORTED",
+          "The Call references Tools that this runtime deployment cannot execute.",
+          // Tool ids and refusal codes. Never a URL, header or credential: reasons are minted
+          // from a closed vocabulary precisely so they can be shown to the customer.
+          { unresolvable: tools.unresolvable, nameIssues },
+        );
+      }
     }
+  }
+
+  /**
+   * Where each envelope Tool's calls are delivered for a Call admitted with `runtime` through
+   * `phoneNumberId`, decided once, at admission (see `tool-call-routing.ts`).
+   *
+   * Keyed by Tool version id. The Assistant Runtime Server's subscription is read from the
+   * admitted version's frozen snapshot; the phone number's from its current configuration, which
+   * is what a number's server is. A Tool that is not routed, or that nothing can receive, has no
+   * entry -- the runtime refuses the second with `no_tool_call_destination`.
+   */
+  async toolCallRoutesTx(
+    tx: any,
+    orgId: string,
+    runtime: AssistantRuntimeConfiguration,
+    phoneNumberId: string | null,
+  ): Promise<Map<string, ToolCallRoute>> {
+    const frozenServer = runtime.snapshot.runtimeServer;
+    const assistantRuntimeServer: ToolCallRouteServer | null = frozenServer
+      ? { url: frozenServer.url, messages: frozenServer.messages }
+      : null;
+    let phoneNumberServer: ToolCallRouteServer | null = null;
+    // Read only when some Tool could actually inherit it: most Calls never need the row.
+    const mayInherit = runtime.reusableTools.some((tool) =>
+      usesToolCallEnvelope(tool.apiType, tool.document.fn.protocol) && tool.document.fn.serverUrl.trim() === "");
+    if (phoneNumberId && mayInherit) {
+      const [row] = await tx.select({ server: phoneNumbers.server }).from(phoneNumbers).where(and(
+        eq(phoneNumbers.orgId, orgId),
+        eq(phoneNumbers.id, phoneNumberId),
+        isNull(phoneNumbers.deletedAt),
+      )).limit(1);
+      if (row) {
+        const stored = readStoredPhoneNumberServer(row.server);
+        phoneNumberServer = { url: stored.url, messages: stored.messages };
+      }
+    }
+    const routes = new Map<string, ToolCallRoute>();
+    for (const tool of runtime.reusableTools) {
+      const route = routeToolCall({
+        apiType: tool.apiType,
+        protocol: tool.document.fn.protocol,
+        toolServerUrl: tool.document.fn.serverUrl,
+        assistantRuntimeServer,
+        phoneNumberServer,
+      });
+      if (route) routes.set(tool.versionId, route);
+    }
+    return routes;
   }
 
   /**
@@ -329,8 +397,10 @@ export class CallService {
       // would open a window in which two Calls created by the same request froze different
       // accounts because a default changed between them.
       const providerAccounts = await this.resolveProviderAccountsTx(tx, orgId, runtime, input.assistantOverrides);
+      // Every Call in the batch is placed through the same number, so they share one routing.
+      const toolRoutes = await this.toolCallRoutesTx(tx, orgId, runtime, isWeb ? null : input.phoneNumberId!);
       await tx.insert(callRuntimeResolutions).values(
-        plans.map(({ callId }) => this.runtimeResolutionValues(callId, runtime!, now, squadGraph, providerAccounts)),
+        plans.map(({ callId }) => this.runtimeResolutionValues(callId, runtime!, now, squadGraph, providerAccounts, toolRoutes)),
       );
       /**
        * Which REVISION of each structured output this Call runs, frozen with everything else it
@@ -858,6 +928,12 @@ export class CallService {
      * admission transaction, because it is a database read and this builder is pure.
      */
     providerAccounts: ProviderAccountResolution = { accounts: [], unverifiedProviders: [] },
+    /**
+     * Where each envelope Tool's calls are delivered, keyed by Tool version id, from
+     * `toolCallRoutesTx`. Resolved by the caller inside the admission transaction, like the
+     * accounts above. The database allows only a destination kind and a URL hash here.
+     */
+    toolRoutes: ReadonlyMap<string, ToolCallRoute> = new Map(),
   ) {
     return {
       id: newId("callRuntimeResolution"),
@@ -880,6 +956,7 @@ export class CallService {
         selectionMode: tool.versionMode,
         ...(tool.versionMode === "pinned" ? { requestedVersion: tool.versionLabel } : {}),
         configHash: tool.snapshotHash,
+        ...(toolRoutes.has(tool.versionId) ? { route: toolRoutes.get(tool.versionId)! } : {}),
       })),
       // References only -- credential id and the secret version current at admission. Never
       // material: a key frozen here would outlive the customer's own rotation and revocation.

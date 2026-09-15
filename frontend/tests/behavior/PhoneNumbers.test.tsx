@@ -10,7 +10,7 @@ const row: AcalysPhoneNumber = { id: "pn_server", provider: "twilio", number: "+
   smsEnabled: false, revision: 1, status: "requires_setup", hasProviderCredentials: true,
   telephony: { status: "not_provisioned", failureCode: null },
   inboundTarget: { kind: "none" }, fallbackDestination: "",
-  server: { url: "", timeoutSeconds: 20, credentialId: null, headers: [], networkPolicy: { staticEgressEnabled: false } },
+  server: { url: "", timeoutSeconds: 20, credentialId: null, headers: [], messages: [], networkPolicy: { staticEgressEnabled: false } },
   createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString() };
 
 beforeEach(() => { mocks.list.mockResolvedValue([]); });
