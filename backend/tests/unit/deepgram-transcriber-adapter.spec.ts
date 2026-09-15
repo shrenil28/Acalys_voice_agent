@@ -63,7 +63,7 @@ vi.mock("@livekit/agents-plugin-deepgram", () => ({ STT: fake.FakeSTT }));
 const { DeepgramTranscriberAdapter } = await import("../../src/modules/runtime/adapters/deepgram-transcriber-adapter.js");
 
 const input = { sessionId: "session_1", model: "Nova 3", language: "en-US" };
-const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+const flush = () => new Promise<void>((resolve) => { setTimeout(resolve, 0); });
 
 async function open(): Promise<{ session: TranscriberSession; transcripts: RuntimeTranscript[]; speechStarts: number[]; errors: Error[] }> {
   const session = await new DeepgramTranscriberAdapter("dg-test").open(input, new AbortController().signal);
