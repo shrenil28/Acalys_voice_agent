@@ -82,6 +82,9 @@
     "vitest": "4.1.11"
   },
   "type": "module",
+  "scarfSettings": {
+    "enabled": false
+  },
   "overrides": {
     "@nestjs/platform-fastify": {
       "fastify": "$fastify"

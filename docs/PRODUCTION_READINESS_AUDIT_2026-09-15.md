@@ -375,6 +375,44 @@ These were not examined, and nothing above should be read as clearing them:
 | Mutations R8-M1 to R8-M5, each caught: telephony never counting a failure; files never resetting after a completed tick; a fresh start keeping the old count; the telephony worker never starting its probe; the files worker leaving its probe port open | executed-fail as intended (each) |
 | A worker marked not ready under a real outage (database down, failing ticks) | unverified: readiness logic is unit-tested and shared with the three existing workers, and no outage was induced |
 
+### R11 — flaky tests (PR #76, merged)
+
+- **Squad artifact terminal test: root cause found; it was a test defect.**
+  - The failing check read the Call's first `call_artifacts` row, with no kind filter and no order.
+  - The Call also owns a transcript and a log artifact. Both start `pending`, and this test never finalizes them.
+  - Postgres returned whichever row it scanned first. That order shifts as the recording row is rewritten under load, which explains why the failure was intermittent and load-sensitive.
+  - The recording coordinator was examined first. Two product-side candidates were refuted by reading the code: a stale artifact object on the commit path, and a mismatch between the open-segment sets of `closeArtifact` and `buildResult` (both use `isRecordingSegmentOpen`).
+  - The check now reads by kind and pins the Call's artifact set.
+- **Knowledge-base picker flake:** fixed earlier by stable row keys (PR #52); green since.
+- **Dispatch-claim "canceling statement due to user request": still unexplained.**
+  - Suspected mechanism: the test times out under load, and teardown's `sql.end({ timeout: 2 })` cancels a statement still in flight.
+  - A forced 3 s test timeout produced only "Test timed out", not the PostgresError, so the mechanism is not reproduced.
+  - No retries and no raised timeouts are added without a reproduction.
+
+| Check | Result |
+| --- | --- |
+| Squad artifact spec, fixed, three consecutive solo runs | executed-pass (17/17 each) |
+| Mutation R11-M1: the check reads the transcript row instead of the recording row | executed-fail as intended, with the exact historical message `expected [ 'finalized', 'failed' ] to include 'pending'` |
+| Dispatch-claim cancel reproduced by a forced test timeout | executed-fail to reproduce: timeout only, no PostgresError |
+
+### R16 — install telemetry (branch `phase/production-readiness-r16-scarf-telemetry`)
+
+- **Finding confirmed by running it.**
+  - `@scarf/scarf`'s postinstall reporter (via `swagger-ui-dist`) was pointed at a local listener with `SCARF_LOCAL_PORT`, so nothing reached scarf.sh.
+  - It sent `POST /package-event/install` with platform, architecture, Node version, the parent package, and hashes of the installing project's name and version.
+  - The production image's `npm ci --omit=dev` runs the same script, because `swagger-ui-dist` is a production dependency.
+- **Fix:** `"scarfSettings": { "enabled": false }` in `backend/package.json`.
+  - Scarf's reporter reads the installing project's manifest and stops on exactly `false`.
+  - The manifest is chosen over an environment variable because it travels with the code into every pipeline and into the image, which copies `package*.json` before `npm ci`.
+  - The frontend does not depend on Scarf.
+
+| Check | Result |
+| --- | --- |
+| Reporter against a local listener, before the fix | 1 install event sent (the finding) |
+| Reporter against a local listener, after the fix | executed-pass: 0 requests; the reporter stops with "Scarf has been disabled via a package.json" |
+| Manifest opt-out (unit, 1) | executed-pass |
+| Mutation R16-M1: setting removed | executed-fail as intended: the unit test fails, and the reporter sends 1 event again |
+
 ## Proposed order
 
 1. **R1** restores an independent gate; nothing else is provable without it.
