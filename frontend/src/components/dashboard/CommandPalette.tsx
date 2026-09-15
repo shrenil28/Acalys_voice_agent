@@ -27,6 +27,7 @@ import {
   ApiKeysIcon,
   IntegrationsIcon,
 } from "@/components/dashboard/icons";
+import { isUnbackedRoute } from "@/lib/unbacked-routes";
 
 export type CommandItem = {
   id: string;
@@ -318,6 +319,8 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
 
   // Filter items based on query
   const filteredItems = COMMAND_ITEMS.filter((item) => {
+    // A screen with no server domain yet is not offered (production readiness R5).
+    if (item.href && isUnbackedRoute(item.href)) return false;
     if (!query.trim()) return true;
     const q = query.toLowerCase();
     return (

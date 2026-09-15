@@ -12,6 +12,7 @@ import { usePathname } from "next/navigation";
 import { Braces, CreditCard, PanelLeft, SquareDashed, UserCircle, Users, Wrench } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { ComposerIcon } from "@/components/dashboard/icons";
+import { isUnbackedRoute } from "@/lib/unbacked-routes";
 
 type SettingsLink = { href: string; label: string; icon: React.ComponentType<{ className?: string }> };
 
@@ -31,6 +32,11 @@ const GROUPS: { label: string; links: SettingsLink[] }[] = [
   },
 ];
 
+/** Settings links without screens that have no server domain yet, dropping a group left empty (production readiness R5). */
+export const VISIBLE_SETTINGS_GROUPS = GROUPS
+  .map((group) => ({ ...group, links: group.links.filter((link) => !isUnbackedRoute(link.href)) }))
+  .filter((group) => group.links.length > 0);
+
 export function SettingsShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
 
@@ -42,7 +48,7 @@ export function SettingsShell({ children }: { children: React.ReactNode }) {
         </div>
 
         <nav className="hide-scrollbar flex-1 overflow-y-auto px-3 py-2">
-          {GROUPS.map((group) => (
+          {VISIBLE_SETTINGS_GROUPS.map((group) => (
             <div key={group.label} className="mb-4">
               <p className="mb-1.5 px-2 font-mono text-[11px] tracking-wide text-white/35">
                 {group.label}
