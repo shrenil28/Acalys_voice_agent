@@ -22,11 +22,13 @@ import { ParametersCard } from "./ToolExecutionSections";
 import { Checkbox, TextArea, TextInput } from "./tool-form";
 import { VariableTemplateEditor } from "@/features/variables/VariableTemplateEditor";
 import {
+  DEFAULT_TOOL_RETRY_POLICY,
   NO_SHARED_CONTEXT,
   STATIC_BODY_FIELD_TYPES,
   TOOL_CALL_PROTOCOL_OPTIONS,
   type SharedToolContext,
   type ToolCallProtocol,
+  type ToolRetryPolicy,
   createHttpHeader,
   createResponseAlias,
   createResponseVariable,
@@ -393,6 +395,13 @@ export function ServerSettingsCard({
   const shared: SharedToolContext = fn.sharedContext ?? NO_SHARED_CONTEXT;
   const share = (updates: Partial<SharedToolContext>) => set({ sharedContext: { ...shared, ...updates } });
   const maxTimeout = tool.async ? 300 : 60;
+  const retry = fn.retryPolicy;
+  const setRetry = (updates: Partial<ToolRetryPolicy>) => {
+    if (!retry) return;
+    const next = { ...retry, ...updates };
+    // The ceiling can never sit below the base delay; the server refuses that, so the editor never offers it.
+    set({ retryPolicy: { ...next, maxDelaySeconds: Math.max(next.maxDelaySeconds, next.baseDelaySeconds) } });
+  };
   // Keyed so a header being typed survives the server replacing a new header's id on autosave.
   const headerKeys = useStableRowKeys(fn.headers);
 
@@ -465,6 +474,77 @@ export function ServerSettingsCard({
               displayValue={String(fn.timeoutSec)}
               ariaLabel="Timeout in seconds"
             />
+          </IconField>
+
+          <IconField
+            icon={<Clock className="h-4 w-4" />}
+            label="Retries"
+            hint={tool.async
+              ? "Retries only a request that never reached your server, or a 429 or 5xx response, within the execution's timeout. A request that may already have acted is never sent again."
+              : "Retries only a request that never reached your server, or a 429 or 5xx response. Every attempt fits inside the timeout above, so the caller never waits longer."}
+          >
+            <Checkbox
+              checked={Boolean(retry)}
+              onChange={(on) => set({ retryPolicy: on ? { ...DEFAULT_TOOL_RETRY_POLICY } : undefined })}
+              label="Retry failed requests"
+            />
+            {retry && (
+              <div className="mt-3 space-y-4">
+                <Dropdown
+                  value={retry.strategy}
+                  options={[
+                    { value: "fixed", label: "Fixed delay" },
+                    { value: "exponential", label: "Exponential backoff" },
+                  ]}
+                  onChange={(v) => setRetry({ strategy: v as ToolRetryPolicy["strategy"] })}
+                  ariaLabel="Retry strategy"
+                />
+                <Slider
+                  value={retry.maxRetries}
+                  min={0}
+                  max={10}
+                  step={1}
+                  onChange={(v) => setRetry({ maxRetries: v })}
+                  minLabel="0"
+                  maxLabel="10"
+                  displayValue={String(retry.maxRetries)}
+                  ariaLabel="Maximum retries"
+                />
+                <Slider
+                  value={retry.baseDelaySeconds}
+                  min={1}
+                  max={60}
+                  step={1}
+                  onChange={(v) => setRetry({ baseDelaySeconds: v })}
+                  minLabel="1 sec"
+                  maxLabel="60 sec"
+                  displayValue={`${retry.baseDelaySeconds} sec`}
+                  ariaLabel="Retry delay in seconds"
+                />
+                {retry.strategy === "exponential" && (
+                  <Slider
+                    value={retry.maxDelaySeconds}
+                    min={retry.baseDelaySeconds}
+                    max={600}
+                    step={1}
+                    onChange={(v) => setRetry({ maxDelaySeconds: v })}
+                    minLabel={`${retry.baseDelaySeconds} sec`}
+                    maxLabel="600 sec"
+                    displayValue={`${retry.maxDelaySeconds} sec`}
+                    ariaLabel="Maximum retry delay in seconds"
+                  />
+                )}
+                <TextInput
+                  value={retry.nonRetryableStatusCodes.join(", ")}
+                  onChange={(v) => setRetry({
+                    nonRetryableStatusCodes: [...new Set(v.split(/[\s,]+/).filter(Boolean).map(Number)
+                      .filter((code) => Number.isInteger(code) && code >= 100 && code <= 599))],
+                  })}
+                  placeholder="Never retry these statuses, e.g. 503"
+                  ariaLabel="Non-retryable status codes"
+                />
+              </div>
+            )}
           </IconField>
 
           <div>

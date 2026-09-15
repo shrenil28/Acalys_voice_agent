@@ -1810,3 +1810,36 @@ On Call end the owner's design is detached and durable: *once Acalys tells the m
 | Mutations P2-1–P2-11 (integration baseline passed first): an async Tool runs in the session; no durable acceptor required; context policy ignored at acceptance; publish allows a response contract on an async Tool; claiming ignores the deadline; recovery re-sends dispatched work; an unresolvable Tool is dispatched; the logging-off gate removed; the 300 s ceiling not passed to the transport; a spent budget misclassified; a repeated call id creates a second execution | executed-fail as intended (each) |
 | Dashboard: an async Function Tool's editor says response variables and aliases do not apply and that publishing refuses them, and keeps both sections editable so existing entries can be removed; a synchronous Tool shows no note (behaviour, 2) | executed-pass |
 | Not yet test-covered: the resolver's `async_tool_response_contract` refusal (publish refuses such versions, so one cannot be created through the API); the session's `tool.execution.accepted` log event; the HTTP client's raised ceiling (the pinned client cannot reach a local server) | unverified |
+
+## Function Tool parity P3: retry policy
+
+**Owner decisions (15 September 2026):**
+- A Function Tool uses `fn.retryPolicy`, the Runtime Server shape, so Acalys has one retry vocabulary.
+- A synchronous Tool's retries share its timeout (at most 60 seconds).
+- Only a request that provably never reached the server, or a 429/5xx not listed as non-retryable, is retried. A timeout or a dropped connection after sending, and any other 4xx, never is.
+- Async executions retry by the same policy within their 300-second budget, and an execution whose outcome is unknown is never re-sent.
+
+The design is recorded in `docs/FUNCTION_TOOL_PARITY_AUDIT.md` under *P3*.
+
+**What changes:**
+- **Schema.** `RetryPolicySchema` is exported from the Runtime Server schema and reused as the optional `fn.retryPolicy`. It has no default, so every existing version's snapshot hash is unchanged; absent means no retries.
+- **Transport evidence.** The pinned client marks a failure `notSent` only when it happened before a TLS connection was established (resolution, connect or handshake). A reused keep-alive socket counts as connected from the moment it is assigned. Retry eligibility is decided from that fact, never from an error message.
+- **Retry decision** (`runtime/tool-retry.ts`, pure): which failures retry, fixed or exponential delay capped at `maxDelaySeconds`, and no retry whose delay plus a one-second attempt would not fit in what is left of the budget.
+- **Synchronous path.** Attempts and delays share the Tool's timeout, and each attempt gets only the time left. Every attempt carries the same idempotency key. A refused request (encryption, framing or authentication) is configuration and is never retried.
+- **Async executor.** It applies the same decision within the execution deadline and records each retry's attempt number only while it still holds a live lease. Migration 0093 widens `tool_executions_attempts_chk` to 0–11. An unknown outcome and `executor_lost` are never re-sent.
+- **OpenAPI.** A `ToolRetryPolicy` component, referenced by the Function config, the version snapshot and the patch.
+- **Dashboard.** Server Settings gains retry controls: on/off (starting from two short fixed retries), strategy, maximum retries, delay, the ceiling for an exponential schedule, and non-retryable statuses. The hint says the caller never waits longer.
+
+**Not in P3:** honouring a server's `Retry-After` header (the transport does not surface response headers).
+
+| Check | Result |
+| --- | --- |
+| Retry decision spec (9): retryable failures, never an unknown outcome or a 4xx other than 429, the non-retryable list, fixed and exponential delays under the ceiling, the retry count, a retry that does not fit the budget, no policy | executed-pass |
+| Synchronous retry spec (9): a 5xx retried to success under one idempotency key; never-sent retried; a timeout after sending never retried; 404 and a listed status never retried; the retry count; a retry that does not fit the timeout; each attempt gets only the time left; no policy; an envelope Tool's 5xx retried before decode | executed-pass |
+| HTTP client spec: a destination refused before connecting is `notSent`; a request refused for its own shape is not | executed-pass |
+| Durable execution integration (11, 3 new): a 5xx retried within the budget to success under one idempotency key (attempts 2); never-sent requests retried to success (attempts 3); an unknown outcome is never re-sent (attempts 1) | executed-pass |
+| Contract suite (104) with the `ToolRetryPolicy` component; migration contract (0093); backend typecheck | executed-pass |
+| Dashboard retry controls (behaviour, 3): turning retries on starts from the default policy; turning them off removes it; a synchronous Tool's hint says the caller never waits longer; the ceiling control appears only for exponential backoff | executed-pass |
+| Backend unit suite (1835), lint; frontend behaviour suite (466), typecheck and lint | executed-pass |
+| Mutations P3-1–P3-6: an unknown outcome retried; a 4xx retried; the non-retryable list ignored; a retry that does not fit the budget started; exponential delay without its ceiling; every transport failure treated as never sent (caught by the synchronous spec and the executor integration) | executed-fail as intended (each) |
+| Not test-covered: the pinned client's `notSent` for a connection or handshake failure against a real server (the client refuses every local address), and the executor's lease check between retries | unverified |

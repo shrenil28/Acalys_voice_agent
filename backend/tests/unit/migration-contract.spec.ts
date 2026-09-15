@@ -54,6 +54,10 @@ const toolExecutionsSql = await readFile(
   new URL("../../migrations/0092_tool_executions.sql", import.meta.url),
   "utf8",
 );
+const toolExecutionRetriesSql = await readFile(
+  new URL("../../migrations/0093_tool_execution_retries.sql", import.meta.url),
+  "utf8",
+);
 
 describe("foundation migration invariants", () => {
   it.each([
@@ -1050,5 +1054,14 @@ describe("durable async Tool executions migration (0092)", () => {
     expect(toolExecutionsSql).toContain("'tool.execution.accepted',");
     expect(toolExecutionsSql).toContain("'tool.execution.timed_out',");
     expect(toolExecutionsSql).toContain("CHECK (execution_attempt BETWEEN 1 AND 1001)");
+  });
+});
+
+
+describe("async Tool execution retries migration (0093)", () => {
+  it("widens the attempt count to one dispatch plus at most ten retries, in place", () => {
+    expect(toolExecutionRetriesSql).toContain("DROP CONSTRAINT tool_executions_attempts_chk");
+    expect(toolExecutionRetriesSql).toContain("CHECK (attempts BETWEEN 0 AND 11)");
+    expect(toolExecutionRetriesSql).not.toMatch(/CREATE TABLE|DROP TABLE/i);
   });
 });

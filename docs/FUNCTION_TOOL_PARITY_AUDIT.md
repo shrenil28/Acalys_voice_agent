@@ -261,6 +261,21 @@ CALL ENDS: media, model, STT and TTS stop. Accepted executions continue.
 - **Call log.** The session records `tool.execution.accepted`. The executor appends `tool.execution.completed`, `tool.execution.failed` or `tool.execution.timed_out` under a reserved executor attempt, and only when logging was enabled for the member active at acceptance. `aborted` is added only when a platform or admin cancellation surface exists.
 - **Runs in a separate worker process** (`tool-execution-worker`), safe to run several of, with the same health and shutdown model as the Structured Output worker.
 
+## P3: retry policy (owner decisions, 15 September 2026)
+
+**Owner decisions:**
+- **One retry vocabulary.** A Function Tool uses `fn.retryPolicy`, the shape the Assistant Runtime Server already uses: `strategy` fixed or exponential, `maxRetries` 0–10, `baseDelaySeconds`, `maxDelaySeconds` (so exponential backoff has a ceiling), `nonRetryableStatusCodes`. The importer maps a reference `backoffPlan` onto it field by field.
+- **A synchronous Tool's retries share its timeout.** Every attempt and every backoff delay fit inside the Tool's own timeout, at most 60 seconds. A retry that could not finish in the time left is not started, so the caller never waits longer because retries exist.
+- **Only failures that provably did not act are retried.**
+  - Retried: a request that never reached the server (DNS or connection failure before the request was sent), and a 429 or 5xx response whose status is not in `nonRetryableStatusCodes`.
+  - Never retried: a timeout or a dropped connection after the request was sent, because the server may already have acted; and any 4xx other than 429.
+- **Async executions retry by the same policy, never re-sending the unknown.** The executor applies the policy within the 300-second budget; the attempt count is widened by migration. An execution whose outcome is unknown (timed out after sending, or `executor_lost`) stays failed and is never re-sent automatically.
+
+**Details (to the security and simplicity bar, not owner decisions):**
+- **`fn.retryPolicy` is optional with no default**, like the P1a fields, so every existing Tool version's snapshot hash is unchanged; absent means no retries.
+- **The transport reports whether a request was sent.** The pinned client marks a failure as not-sent only when it happened before the request was written (DNS, connect, TLS). Every later failure is unknown delivery. Retry eligibility is decided from that fact, never inferred from an error message.
+- **Every attempt carries the same idempotency key**, so a destination that honours it sees one logical request.
+
 ## Proposed slices
 
 | Slice | Scope |

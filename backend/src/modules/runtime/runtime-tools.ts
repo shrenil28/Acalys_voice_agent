@@ -13,6 +13,7 @@ import {
   type ToolInvocationContext,
 } from "./tool-call-codecs.js";
 import { asyncToolAcknowledgement, type AsyncToolAcceptor } from "./async-tool-execution.js";
+import { nextRetry, type AttemptFailure } from "./tool-retry.js";
 import { RUNTIME_SERVER_SIGNATURE_HEADER } from "./tool-call-routing.js";
 import type { ResolvedRuntimeTool, ResolvedVoicemailTool } from "./runtime-tool-resolution.service.js";
 import { renderTemplate, renderTemplateStrict, readTemplatePath } from "./runtime-template.js";
@@ -214,6 +215,8 @@ export function buildRuntimeToolSet(
     variableBag?: RuntimeVariableBag;
     /** Persists an accepted async execution. Absent, an async Tool refuses rather than running synchronously. */
     asyncExecutions?: AsyncToolAcceptor;
+    /** Waits between retries. Injected so a test can drive a retry schedule without real time passing. */
+    sleep?: (ms: number) => Promise<void>;
   },
 ): RuntimeToolSet {
   if (runtimeToolSetIssues(snapshot, http?.tools, http?.voicemail).length > 0) {
@@ -290,7 +293,7 @@ export function buildRuntimeToolSet(
     async execute(call: RuntimeToolCall, invocation?: ToolInvocationContext): Promise<RuntimeToolOutcome> {
       const remote = httpByName.get(call.name);
       if (remote && http) {
-        return executeHttpTool(remote, call, http.client, variableBag, oauthTokens, http.context, invocation, http.asyncExecutions);
+        return executeHttpTool(remote, call, http.client, variableBag, oauthTokens, http.context, invocation, http.asyncExecutions, http.sleep);
       }
       const mailbox = voicemailByName.get(call.name);
       if (mailbox) return executeVoicemailTool(mailbox, variableBag, snapshot.advanced.voicemailMessage ?? "");
@@ -372,6 +375,7 @@ async function executeHttpTool(
   context?: { callId: string; sessionId: string },
   invocation?: ToolInvocationContext,
   asyncExecutions?: AsyncToolAcceptor,
+  sleep: (ms: number) => Promise<void> = defaultSleep,
 ): Promise<RuntimeToolOutcome> {
   const prepared = prepareToolArguments(tool, call.arguments, variables);
   if (prepared === "invalid_arguments") {
@@ -382,15 +386,29 @@ async function executeHttpTool(
   }
   if (tool.async) return acceptAsyncTool(tool, call, prepared, asyncExecutions, context, invocation);
 
-  const sent = await sendToolRequest(tool, {
-    toolName: call.name,
-    toolCallId: call.callId,
-    arguments: prepared,
-    client,
-    oauthTokens,
-    callId: context?.callId,
-    context: invocationOrClosed(context, invocation),
-  });
+  // The caller waits in silence: every attempt and every delay between them fit inside the Tool's own
+  // timeout, and a retry that could not finish in the time left is not started.
+  const budgetEndsAt = Date.now() + tool.timeoutMs;
+  let retries = 0;
+  let sent: ToolRequestSent;
+  for (;;) {
+    sent = await sendToolRequest(tool, {
+      toolName: call.name,
+      toolCallId: call.callId,
+      arguments: prepared,
+      client,
+      oauthTokens,
+      callId: context?.callId,
+      context: invocationOrClosed(context, invocation),
+      timeoutMs: Math.max(1, budgetEndsAt - Date.now()),
+    });
+    const failure = attemptFailure(sent);
+    if (!failure) break;
+    const decision = nextRetry({ policy: tool.retryPolicy, retriesSoFar: retries, failure, remainingMs: budgetEndsAt - Date.now() });
+    if (!decision.retry) break;
+    await sleep(decision.delayMs);
+    retries += 1;
+  }
   if (sent.kind === "refused") return { output: sent.output, isError: true };
   const { result } = sent;
   if (result.outcome === "error") {
@@ -451,6 +469,24 @@ function invocationOrClosed(
     conversation: [],
     variables: {},
   };
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
+
+/**
+ * What one attempt's failure proves, for the retry decision -- or null when there is nothing to retry.
+ *
+ * A refused request (it could not be encrypted, framed or authenticated) is configuration, and
+ * resending it changes nothing. A transport failure is `not_sent` only when the client proved the
+ * request never reached the server; anything else may have acted. A response is a retry candidate by
+ * its status alone; which statuses retry is the policy's decision.
+ */
+export function attemptFailure(sent: ToolRequestSent): AttemptFailure | null {
+  if (sent.kind === "refused") return null;
+  const { result } = sent;
+  if (result.outcome === "error") return result.notSent ? { kind: "not_sent" } : { kind: "unknown" };
+  if (result.statusCode >= 200 && result.statusCode < 300) return null;
+  return { kind: "status", statusCode: result.statusCode };
 }
 
 export type ToolRequestSent =
