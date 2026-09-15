@@ -1,0 +1,303 @@
+# Production readiness audit — 15 September 2026
+
+Audited commit: `main` at `72c78ac`, after Function Tool parity P5.
+
+## Verdict
+
+**Not production-ready.** The code that exists has been built to a high standard:
+- tenancy, concurrency and crash recovery are enforced by the database;
+- secrets are write-only;
+- rate limiting fails closed;
+- migrations are gated by schema compatibility;
+- every merge was reproduced on all six CI jobs.
+
+What stops a release is not the quality of that code. It is five things outside it:
+- no independent CI gate;
+- known high-severity dependency advisories;
+- no account-recovery or account-protection flows;
+- dashboard screens that look finished but have no server behind them;
+- a call path that has never run against real providers, and cannot yet dial an outbound phone number.
+
+Every finding below comes with its evidence. Anything this audit did not examine is listed under *Not examined*.
+
+## Owner decisions (15 September 2026)
+
+| Finding | Decision |
+| --- | --- |
+| R1 | **A self-hosted GitHub Actions runner.** `ci.yml` keeps its jobs and runs on a machine the owner controls. Every merge since #46 gets one canonical run once the runner is live. |
+| R3 | **All four for the first release:** email verification, password reset and change, invitations and roles, and MFA (TOTP). |
+| R4 | **Refuse now, build next.** Outbound phone Calls and phone Campaigns are refused at admission with a named reason immediately. Outbound SIP dialing is then built as its own round. |
+| R5 | **Hide until built.** Screens with no server domain are removed from navigation and routes, and each is restored when its domain exists. |
+| R2, R8, R11 | No decision needed. R2 goes first. |
+
+Still open: R6 (a staging environment), R9 (retention defaults), R10 (runtime scope), R12 (crash policy) and R13 (API documentation exposure).
+
+## Findings, ranked
+
+- **P0 blocks a release.**
+- **P1 must be fixed before real customer traffic.**
+- **P2 is hardening or accuracy work.**
+
+| ID | Sev | Area | Finding |
+| --- | --- | --- | --- |
+| R1 | P0 | Release gate | No canonical CI. Every run since 13 September starts no job, because account payments failed. |
+| R2 | P0 | Supply chain | 7 high and 11 moderate advisories in backend production dependencies. |
+| R3 | P0 | Account security | No email verification, password reset, MFA, or member invitations and roles. |
+| R4 | P0 | Telephony | Outbound phone Calls cannot be placed: nothing in the source creates an outbound SIP participant. |
+| R5 | P0 | Product truth | Dashboard screens with no server domain behind them. |
+| R6 | P0 | Real environment | The pre-production gate (a real key rotation, calls through real providers) has never been executed. |
+| R7 | P1 | Observability | No metrics, tracing or error reporting. |
+| R8 | P1 | Operations | Three workers and both container images have no health probe. |
+| R9 | P1 | Data lifecycle | No retention or deletion policy for Calls, recordings, transcripts or logs. |
+| R10 | P1 | Runtime depth | One model, one transcriber, four voices. No speech pipeline (M4), no model or transcriber fallback (M5), no Knowledge Base retrieval at runtime. |
+| R11 | P1 | Test reliability | Three recorded load-sensitive flaky tests. |
+| R12 | P1 | Process safety | No declared policy for unhandled rejections or uncaught exceptions. |
+| R13 | P2 | Exposure | Swagger UI and `/openapi.json` are served unauthenticated in every environment. |
+| R14 | P2 | Documentation | The status documents are stale and contradict themselves. |
+| R15 | P2 | Deferred from P5 | Squad handoff patterns are not bounded at publish, and the session is not tested end to end against the real resolved Tool set. |
+
+### R1 — no canonical CI (P0)
+
+**Evidence.**
+- `gh run list` shows every run on `main` and on the P3–P5 branches as `failure`.
+- Every job's annotation reads: "The job was not started because recent account payments have failed or your spending limit needs to be increased."
+- Since 13 September, merges have been accepted only by reproducing all six jobs locally.
+
+**Why it blocks.** A release gate that only the author runs is not independent. The local harness has been rebuilt twice, once after a reboot, and it uses shifted ports and a smoke copy. Drift between it and `ci.yml` would not be visible.
+
+**Decision needed.** Choose one:
+- restore GitHub Actions billing;
+- move `ci.yml` to a self-hosted runner;
+- adopt another CI provider.
+
+Whichever is chosen, every merge since #46 should then run once on the canonical gate.
+
+### R2 — dependency advisories (P0)
+
+**Evidence.**
+- `npm audit --omit=dev` against the official registry:
+  - backend: 7 high, 11 moderate, 0 critical;
+  - frontend: 0.
+- All of them come through the LiveKit agents plugins, `@livekit/agents-plugin-{deepgram,elevenlabs,openai}` (≤ 1.6.0):
+  - OpenTelemetry: the Jaeger propagator's denial of service on a malformed header, and unbounded Baggage allocation;
+  - `sharp` / libvips: CVE-2026-33327, -33328, -35590 and -35591.
+- npm reports non-major fixes: the plugins at 1.8.1, plus direct OpenTelemetry upgrades.
+- Local note: this machine's global `~/.npmrc` points at `registry.npmmirror.com`, which does not implement the audit endpoint, so a plain `npm audit` here fails silently. The repository's `.npmrc` files are clean.
+
+**Fix.** A dedicated upgrade slice:
+- plugins to ≥ 1.8.1, and a regenerated lockfile;
+- the runtime worker's adapter tests, and a real media smoke under R6;
+- an audit gate added to CI, so a new high advisory fails the build.
+
+### R3 — account security (P0)
+
+**Evidence.**
+- The auth controller exposes only `signup`, `login`, `logout`, `logout-all`, `session`, `sessions`, `DELETE sessions/:id`, `create-organization` and `switch-organization`.
+- There are no routes for:
+  - email verification;
+  - password reset or change;
+  - MFA;
+  - member invitations, roles or removal.
+- The Settings screens for members, profile, organization, billing and integrations call only the credentials and webhook APIs; the rest is client state.
+
+**Why it blocks.** A customer who loses their password has no recovery. An account whose email was never verified can be created in someone else's name. An organization cannot add or remove a teammate. There is no second factor for accounts that hold provider keys and call audio.
+
+**Decision needed.** The identity scope for a first release:
+- email verification;
+- password reset;
+- invitations and roles;
+- MFA: TOTP, or delegated SSO.
+
+### R4 — outbound phone Calls are not executable (P0)
+
+**Evidence.**
+- `LiveKitWebCallTransportProvider.dispatch` provisions a runtime room only.
+- `livekit-sip-admin.adapter.ts` implements only `observe`, `create/update/deleteInboundTrunk` and `create/deleteDispatchRule`.
+- Nothing in `backend/src` creates an outbound SIP participant or outbound trunk.
+- Inbound SIP routing and Twilio number administration exist.
+
+**Why it blocks.** An outbound phone Call, and therefore every phone Campaign, can be admitted and dispatched but never dials the customer. This needs to be confirmed against a real carrier under R6. Until it is fixed, the product must not offer outbound phone Calls as working.
+
+**Decision needed.** Either build outbound SIP dialing (an outbound trunk per phone number, SIP participant creation, and carrier status fed back into the Call lifecycle), or refuse outbound phone Calls at admission with a named reason until it exists.
+
+### R5 — screens with no server behind them (P0)
+
+**Evidence.** In `frontend/src/features`, these areas import no API client and have no controllers in `backend/src`:
+- Evals;
+- Simulations;
+- Metrics;
+- Reporting Boards;
+- Monitoring (issues, monitors, notifiers);
+- Voice Library.
+
+They run on fixtures and `localStorage`. Settings for members, profile, billing and integrations are the same (R3). `docs/IMPLEMENTATION_STATUS.md` already lists these as "product specifications, not evidence that their domains are complete".
+
+**Why it blocks.** A customer cannot tell a working screen from a mock. Data they enter is lost with the browser.
+
+**Decision needed.** Per area, one of:
+- **hide:** remove from navigation and routes until built;
+- **flag:** visible behind a "preview" label, and never persisted;
+- **build.**
+
+A release should ship none of them as if finished.
+
+### R6 — the real-environment gate has never run (P0)
+
+**Evidence.** Every box in `docs/RELEASE_GATE_PREPRODUCTION_CHECKLIST.md` is still unchecked:
+- **D:** an executed encryption key rotation, with preflight counts, backfill and retirement;
+- **E:** media over a real LiveKit deployment; inbound and outbound phone Calls; Squad handoffs on real media; recording, transcript and log artifacts end to end; deliberately induced provider failures; cleanup.
+
+`GET /capabilities` reports blockers for any deployment without LiveKit, recording storage or egress. Every provider is exercised only through deterministic doubles.
+
+**Decision needed.** A staging environment with real LiveKit, a real carrier number and provider accounts. The parts that need secrets are run by the environment owner, with evidence recorded as counts and states only.
+
+### R7 — observability (P1)
+
+**Evidence.**
+- Logging is Fastify's logger plus the NestJS `Logger`.
+- The backend has no metrics endpoint, no tracing and no error reporting of its own. OpenTelemetry packages appear only as transitive dependencies of the LiveKit plugins.
+- The customer Call log and platform events exist. They are product features, not operator telemetry.
+
+**Why it matters.** Nothing alerts on call failure rates, provider error spikes, a worker falling behind on leases, outbox backlog or database saturation. An incident would be discovered by a customer.
+
+**Fix.**
+- Service metrics: HTTP, dispatch, runtime sessions, provider failures by owner, outbox and job backlog, tool executions.
+- Traces across API, dispatcher and worker.
+- Error reporting with the existing redaction rules.
+- Alert definitions.
+
+### R8 — health probes (P1)
+
+**Evidence.**
+- `campaign-worker`, `structured-output-worker` and `tool-execution-worker` start the worker health server.
+- `runtime-worker`, `telephony-worker` and `files-worker` do not. Their only liveness signal is a database lease heartbeat, which an orchestrator cannot probe.
+- Neither `backend/Dockerfile` nor `frontend/Dockerfile` declares a `HEALTHCHECK`.
+- The API's `readyz` does check Postgres, Redis and schema compatibility.
+
+**Fix.** Liveness and readiness endpoints on every worker (the event loop is responsive, the lease heartbeat is recent), and probes declared in the images or deployment manifests.
+
+### R9 — data lifecycle (P1)
+
+**Evidence.** Retention or purge logic exists only for:
+- expired sessions (`session-reaper`);
+- deleted files (`file.purge`);
+- async Tool request bodies at terminal state.
+
+Nothing expires or deletes:
+- Calls and their transcripts;
+- recordings;
+- Call logs and message journals;
+- structured outputs;
+- webhook delivery history.
+
+There is no organization or end-user data deletion path.
+
+**Why it matters.** Call audio and transcripts are personal data. Under HIPAA and GDPR expectations, retention periods and deletion on request are obligations, not features.
+
+**Decision needed.** Retention defaults per artifact, a per-organization override, and a deletion flow with audit.
+
+### R10 — runtime depth (P1)
+
+**Evidence.**
+- `RUNTIME_ADAPTER_BUILDERS` executes the `openai` model, the `deepgram` transcriber, and the `acalys`, `deepgram`, `elevenlabs` and `openai` voices.
+- Admission refuses everything else, which is safe but narrow.
+- Not built:
+  - the model-layer rounds M4 (endpointing, interruption, denoising) and M5 (model and transcriber fallback);
+  - M6–M12.
+- Query Tools (Knowledge Bases) are not executable at runtime: `docs/IMPLEMENTATION_STATUS.md` says "runtime retrieval injection … not covered".
+
+**Why it matters.** Turn-taking quality and resilience to a single provider outage decide whether calls feel production-grade, independently of correctness.
+
+**Decision needed.** Which of M4, M5, KB retrieval and provider breadth are release scope.
+
+### R11 — flaky tests (P1)
+
+**Evidence.** Recorded and not root-caused, except the third:
+- `squad-artifact-transitions.e2e.spec.ts` "lets terminal state win…" fails under load;
+- `call-dispatch-claim-concurrency.e2e.spec.ts` "rolls back every claim-owned mutation…" hit `canceling statement due to user request` under load;
+- `files-knowledge-base.spec.ts` (Playwright) times out after a server id replacement remounts a row. Its root cause is known and unfixed.
+
+**Why it matters.** A gate that is sometimes rerun trains everyone to ignore red. The first two touch concurrency invariants, where a real race would look exactly like a flake.
+
+**Fix.** Root-cause each one; fix the code or the test at its source; never add retries.
+
+### R12 — process safety (P1)
+
+**Evidence.** No `unhandledRejection` or `uncaughtException` handler exists anywhere in `backend/src`, so Node's defaults apply: the process exits.
+
+**Decision needed.** Confirm crash-only semantics: exit, restart under supervision, recover from the lease heartbeat. Record that choice in the deployment contract, and add a final redacted log line and a metric on the way out, so a crash loop is visible.
+
+### R13 — API documentation exposure (P2)
+
+**Evidence.** `main.ts` calls `SwaggerModule.setup("docs", …)` with `jsonDocumentUrl: "/openapi.json"` in every environment, without authentication.
+
+**Decision needed.** Either this is the intended public API reference, and stays, or it is gated by environment or authentication in production.
+
+### R14 — stale status documents (P2)
+
+**Evidence.**
+- `docs/BACKEND_INTEGRATION_STATUS_2026-09-06.md` marks the key rotation defect CLOSED in one paragraph, and says "not fixed" two paragraphs later.
+- Its remaining-work table predates Files/KB, Campaigns, Structured Outputs, the model layer and Tool parity.
+- `docs/IMPLEMENTATION_STATUS.md` was last updated on 13 September and does not reflect M2–M3 or P1–P5.
+
+**Fix.** Replace the release verdict with this audit's findings, and mark the older assessments as historical.
+
+### R15 — deferred from P5 (P2)
+
+- **Squad handoff patterns:** Squad handoff rejection plans and message conditions are not checked for bounded patterns at publish. Only Tool plans are. Adding the check refuses existing drafts at their next publish, which needs an owner decision.
+- **End-to-end test:** the session's rejection gate is tested with an injected Tool set, and the Tool set's decision separately, never together end to end.
+
+## Verified strengths (keep)
+
+- **Edge protection.**
+  - A global Redis-backed rate limit that fails closed.
+  - Helmet, and CORS restricted to the dashboard origin with credentials.
+  - An explicit trusted-proxy list.
+  - A 1 MiB body limit, and request ids.
+  - Authorization and cookie headers redacted from logs.
+- **Readiness.** `readyz` refuses traffic on a schema one migration behind (R2 part A).
+- **Deployment gates.** Schema compatibility, the deployment ordering contract, the compiled-artifact boot gate and operational failure modes are all closed (`docs/RELEASE_GATE_R2_DEPLOYMENT_SAFETY.md`).
+- **Containers.** Both images pin Node 24.19.0, run as a non-root user, and install production dependencies only.
+- **Secrets.** No committed secret patterns in tracked files. Secrets are write-only and decrypted only in the worker.
+- **Key rotation tooling.** It is complete: Phase 3A.1 Round 3D fixed published Tool headers.
+- **Dispatcher.** Leases on the database clock, fencing, crash recovery and fault injection.
+- **Verification.** Every merge since #46 reproduced all six CI jobs locally, with mutation evidence per slice.
+- **Frontend dependencies.** Free of known advisories.
+
+## Not examined
+
+These were not examined, and nothing above should be read as clearing them:
+- load and performance behaviour, and capacity limits;
+- backup and restore;
+- penetration testing and threat modelling of the public API;
+- multi-region and data residency;
+- the accessibility of the dashboard;
+- licence compliance of dependencies;
+- the correctness of every dashboard control, which needs the control-by-control acceptance matrix `docs/BACKEND_INTEGRATION_STATUS_2026-09-06.md` calls for.
+
+## Remediation log
+
+### R2 — dependency advisories (branch `phase/production-readiness-r2-dependencies`)
+
+- **Upgrade.** `@livekit/agents` and the Deepgram, ElevenLabs and OpenAI plugins moved from 1.5.0 to 1.8.1. This clears the OpenTelemetry chain: the Jaeger propagator denial of service and unbounded Baggage allocation.
+- **`sharp`.** `@livekit/agents` 1.8.1 still pins `sharp` at exactly 0.35.3, which is below the libheif fix in 0.35.4 (GHSA-rgj7-g3m4-5g8c).
+  - A backend `overrides` entry pins `sharp` to 0.35.4, a patch release of the same minor.
+  - `sharp` is imported only by the agents' LLM image-content utilities. Acalys sends no image content.
+- **Registry.** The committed lockfiles resolved 382 backend and 34 frontend packages from `registry.npmmirror.com`, so CI and the container builds downloaded from a third-party mirror.
+  - Every `resolved` URL now points at `registry.npmjs.org`. Integrity hashes are unchanged, and `npm ci` verifies them.
+  - A developer's own registry setting still applies locally, because npm replaces the registry host at install time.
+- **Gate.** The frontend and backend CI jobs run `npm audit --omit=dev --audit-level=high` against the official registry right after install. A new high or critical advisory fails the build.
+- **Result.** `npm audit --omit=dev` reports 0 vulnerabilities for the backend and 0 for the frontend.
+- **Upstream change carried in.** 1.8.0 emits GenAI span content to configured OpenTelemetry exporters. Acalys configures none, so no call content leaves through telemetry. Confirm under R6 that no LiveKit Cloud observability is enabled in a real deployment.
+
+## Proposed order
+
+1. **R1** restores an independent gate; nothing else is provable without it.
+2. **R2** is a small, contained upgrade.
+3. **R5 and R4:** decide hide, flag or refuse, so the product claims nothing it cannot do.
+4. **R3** identity scope.
+5. **R8, R12 and R7:** operability.
+6. **R9** data lifecycle.
+7. **R11** flakes.
+8. **R6** real-environment gate, then **R10** runtime depth by the decided scope.
+9. **R13–R15.**

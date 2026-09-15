@@ -51,6 +51,10 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
+      # A known high or critical advisory in a production dependency fails the build. Checked against the
+      # official registry explicitly, so a mirror without the advisory endpoint cannot pass it silently.
+      - name: Production dependency audit
+        run: npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org
       - name: Repository structure tests
         run: npm run test:structure
       - name: Vitest and React Testing Library
@@ -128,6 +132,10 @@ jobs:
           echo "CREDENTIAL_MASTER_KEY_BASE64=$key" >> "$GITHUB_ENV"
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
+      # A known high or critical advisory in a production dependency fails the build. Checked against the
+      # official registry explicitly, so a mirror without the advisory endpoint cannot pass it silently.
+      - name: Production dependency audit
+        run: npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org
       - name: Lint
         run: npm run lint
       - name: Type check
