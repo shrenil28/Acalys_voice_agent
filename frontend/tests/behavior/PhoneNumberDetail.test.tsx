@@ -43,7 +43,7 @@ function numberRow(overrides: Partial<AcalysPhoneNumber> = {}): AcalysPhoneNumbe
     telephony: { status: "not_provisioned", failureCode: null },
     inboundTarget: { kind: "none" },
     fallbackDestination: "",
-    server: { url: "", timeoutSeconds: 20, credentialId: null, headers: [], networkPolicy: { staticEgressEnabled: false } },
+    server: { url: "", timeoutSeconds: 20, credentialId: null, headers: [], messages: [], networkPolicy: { staticEgressEnabled: false } },
     createdAt: new Date(0).toISOString(),
     updatedAt: new Date(0).toISOString(),
     ...overrides,
@@ -136,6 +136,30 @@ describe("Editing a phone number", () => {
     expect(onSave.mock.calls[0][0]).toEqual({ label: "Main line" });
   });
 
+  it("subscribes the number's server to tool calls without touching its other subscriptions", async () => {
+    const { onSave } = await mounted(numberRow({
+      server: {
+        url: "https://hooks.example.com/acalys", timeoutSeconds: 20, credentialId: null, headers: [],
+        messages: ["runtime.call.session.started"], networkPolicy: { staticEgressEnabled: false },
+      },
+    }));
+
+    fireEvent.click(screen.getByRole("switch", { name: "Receive tool calls" }));
+    save();
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(onSave.mock.calls[0][0]).toEqual({
+      server: { messages: ["runtime.call.session.started", "runtime.tool.calls.requested"] },
+    });
+  });
+
+  it("does not subscribe to tool calls while there is no Server URL to send them to", async () => {
+    await mounted();
+
+    fireEvent.click(screen.getByRole("switch", { name: "Receive tool calls" }));
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("cannot save until something changes, and Reset puts it back", async () => {
     await mounted();
 
@@ -178,7 +202,7 @@ describe("Editing a phone number", () => {
         // What a read returns: the name, and an empty value, because the stored one is
         // encrypted and never echoed.
         headers: [{ name: "X-Trace", value: "" }],
-        networkPolicy: { staticEgressEnabled: false },
+        messages: [], networkPolicy: { staticEgressEnabled: false },
       },
     });
     const { onSave } = await mounted(row);
@@ -201,7 +225,7 @@ describe("Editing a phone number", () => {
       server: {
         url: "https://hooks.example.com/acalys", timeoutSeconds: 20, credentialId: null,
         headers: [{ name: "Authorization", value: "" }],
-        networkPolicy: { staticEgressEnabled: false },
+        messages: [], networkPolicy: { staticEgressEnabled: false },
       },
     }));
 
@@ -212,7 +236,7 @@ describe("Editing a phone number", () => {
 
   it("detaches a credential as an explicit choice", async () => {
     const { onSave } = await mounted(numberRow({
-      server: { url: "https://hooks.example.com/acalys", timeoutSeconds: 20, credentialId: "cred_1", headers: [], networkPolicy: { staticEgressEnabled: false } },
+      server: { url: "https://hooks.example.com/acalys", timeoutSeconds: 20, credentialId: "cred_1", headers: [], messages: [], networkPolicy: { staticEgressEnabled: false } },
     }));
 
     fireEvent.click(screen.getByRole("button", { name: "Credential" }));

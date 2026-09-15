@@ -1,8 +1,19 @@
 import { Injectable } from "@nestjs/common";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { Database } from "../../common/db/database.js";
-import { callRuntimeResolutions, organizationCredentials, toolVersionHttpHeaders, toolVersions } from "../../common/db/schema.js";
+import {
+  assistantRuntimeServerHeaders,
+  assistants,
+  assistantSecrets,
+  callRuntimeResolutions,
+  calls,
+  organizationCredentials,
+  phoneNumberServerHeaders,
+  phoneNumbers,
+  toolVersionHttpHeaders,
+  toolVersions,
+} from "../../common/db/schema.js";
 import { isPublicHttpsUrl, isSafeHttpFieldName, isSafeHttpFieldValue } from "../../common/security/outbound-http.js";
 import { parseStaticEgressConfiguration } from "../../common/security/static-egress.js";
 import { env } from "../../config/env.js";
@@ -12,6 +23,18 @@ import { MAX_TOOL_REQUEST_BYTES } from "./runtime-http-tool-client.js";
 import { validateTemplate } from "./runtime-template.js";
 import { freezeToolMessages, type ResolvedToolMessage } from "./runtime-tool-messages.js";
 import { NO_SHARED_CONTEXT, type SharedToolContext, type ToolCallProtocol } from "./tool-call-codecs.js";
+import {
+  MAX_SYNCHRONOUS_TOOL_CALL_SECONDS,
+  RUNTIME_SERVER_SIGNATURE_HEADER,
+  TOOL_CALLS_RUNTIME_MESSAGE,
+  destinationUrlHash,
+  usesToolCallEnvelope,
+  type ToolCallDestination,
+  type ToolCallRoute,
+} from "./tool-call-routing.js";
+import { assistantSecretAad } from "../assistants/assistant-secret-aad.js";
+import { phoneNumberServerHeaderAad } from "../phone-numbers/phone-number-secret.js";
+import { readStoredPhoneNumberServer } from "../phone-numbers/phone-number-server.schemas.js";
 import {
   toolVersionEnvelopeHash,
   toolVersionHeaderAad,
@@ -53,6 +76,27 @@ export type ResolvedRuntimeTool = {
   protocol: ToolCallProtocol;
   /** The conversational context this Tool may share, before organization policy is applied. */
   sharedContext: SharedToolContext;
+  /** Where an envelope is delivered, as admission routed it. Null for a direct Tool. */
+  destination: ToolCallDestination | null;
+  /**
+   * The inherited Assistant Runtime Server's signing secret, decrypted. Null for every other
+   * destination. Worker memory only, exactly like `headers` and `credential.secret`.
+   */
+  signingSecret: string | null;
+};
+
+/** Who a Call's inherited tool-call destinations belong to. */
+export type ToolCallDestinationContext = { assistantId: string; phoneNumberId: string | null };
+
+/** An inherited destination's CURRENT configuration and secrets, loaded once per resolution. */
+type InheritedDestination = {
+  url: string;
+  timeoutSeconds: number;
+  messages: readonly string[];
+  headers: Record<string, string>;
+  credentialId: string | null;
+  credential: CredentialRow | undefined;
+  signingSecret: string | null;
 };
 
 export type ResolvedRuntimeToolCredential = {
@@ -128,11 +172,20 @@ export class RuntimeToolResolutionService {
    * durable in the first place.
    */
   async resolve(orgId: string, callId: string): Promise<RuntimeToolResolution> {
-    const [resolution] = await this.database.db.select({ toolVersions: callRuntimeResolutions.toolVersions })
+    const [resolution] = await this.database.db.select({
+      toolVersions: callRuntimeResolutions.toolVersions,
+      assistantId: callRuntimeResolutions.assistantId,
+      phoneNumberId: calls.phoneNumberId,
+    })
       .from(callRuntimeResolutions)
+      .innerJoin(calls, and(eq(calls.orgId, callRuntimeResolutions.orgId), eq(calls.id, callRuntimeResolutions.callId)))
       .where(and(eq(callRuntimeResolutions.orgId, orgId), eq(callRuntimeResolutions.callId, callId)))
       .limit(1);
-    return this.resolveAdmitted(orgId, resolution?.toolVersions ?? []);
+    return this.resolveAdmitted(
+      orgId,
+      resolution?.toolVersions ?? [],
+      resolution ? { assistantId: resolution.assistantId, phoneNumberId: resolution.phoneNumberId } : null,
+    );
   }
 
   /**
@@ -144,7 +197,9 @@ export class RuntimeToolResolutionService {
    */
   async resolveAdmitted(
     orgId: string,
-    admitted: ReadonlyArray<{ toolId: string; toolVersionId: string }>,
+    admitted: ReadonlyArray<{ toolId: string; toolVersionId: string; route?: ToolCallRoute }>,
+    /** The Call's Assistant and phone number, for Tools whose calls inherit a destination. */
+    destinations: ToolCallDestinationContext | null = null,
   ): Promise<RuntimeToolResolution> {
     if (admitted.length === 0) return { executable: [], voicemail: [], unresolvable: [] };
 
@@ -182,6 +237,7 @@ export class RuntimeToolResolutionService {
     const voicemail: ResolvedVoicemailTool[] = [];
     const unresolvable: UnresolvableRuntimeTool[] = [];
     const modelNames = new Set<string>();
+    const destinationCache = new Map<string, Promise<InheritedDestination | string>>();
 
     for (const entry of admitted) {
       const row = byId.get(entry.toolVersionId);
@@ -233,9 +289,50 @@ export class RuntimeToolResolutionService {
 
       const fn = snapshot.document.fn;
       const protocol = fn.protocol ?? "direct";
-      // A tool-call envelope is delivered to the Tool's server; a direct call keeps its original
-      // precedence, so every version published before protocols existed resolves exactly as before.
-      const url = (protocol === "direct" ? fn.requestUrl || fn.serverUrl : fn.serverUrl).trim();
+      // A direct call keeps its original precedence, so every version published before protocols
+      // existed resolves exactly as before. An envelope goes where admission routed it.
+      let url = (fn.requestUrl || fn.serverUrl).trim();
+      let destination: ToolCallDestination | null = null;
+      let inherited: InheritedDestination | null = null;
+      let timeoutMs = fn.timeoutSec * 1_000;
+      if (usesToolCallEnvelope(snapshot.apiType, protocol)) {
+        // A Call admitted before routing was frozen carries no route; its Tool can only have been
+        // delivered to its own server.
+        const route: ToolCallRoute | null = entry.route
+          ?? (fn.serverUrl.trim() ? { destination: "tool", urlHash: destinationUrlHash(fn.serverUrl) } : null);
+        if (!route) {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "no_tool_call_destination" });
+          continue;
+        }
+        destination = route.destination;
+        if (route.destination === "tool") {
+          url = fn.serverUrl.trim();
+          if (destinationUrlHash(url) !== route.urlHash) {
+            unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "tool_call_destination_changed" });
+            continue;
+          }
+        } else {
+          const loaded = await this.inheritedDestination(orgId, route.destination, destinations, destinationCache);
+          if (typeof loaded === "string") {
+            unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: loaded });
+            continue;
+          }
+          // Revalidated against what admission routed to. Current secrets are only ever sent to
+          // the URL they are configured for now, and only while the destination still subscribes.
+          if (destinationUrlHash(loaded.url) !== route.urlHash) {
+            unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "tool_call_destination_changed" });
+            continue;
+          }
+          if (!loaded.messages.includes(TOOL_CALLS_RUNTIME_MESSAGE)) {
+            unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "tool_call_destination_unsubscribed" });
+            continue;
+          }
+          inherited = loaded;
+          url = loaded.url.trim();
+          // A caller waits in silence for a synchronous Tool, whatever the destination allows.
+          timeoutMs = Math.min(loaded.timeoutSeconds, MAX_SYNCHRONOUS_TOOL_CALL_SECONDS) * 1_000;
+        }
+      }
       if (!url) {
         unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "no_request_url" });
         continue;
@@ -250,8 +347,10 @@ export class RuntimeToolResolutionService {
       // The frozen snapshot records a hash per header. Checking it binds the stored secret to
       // the version that published it, so a header swapped underneath an immutable version is
       // caught rather than executed.
-      const storedHeaders = headersByVersion.get(row.id) ?? [];
-      if (storedHeaders.length !== snapshot.headers.length) {
+      // An inherited destination sends ITS headers, never the Tool's: a Tool's secrets do not travel
+      // to a server they were not configured for.
+      const storedHeaders = inherited ? [] : (headersByVersion.get(row.id) ?? []);
+      if (!inherited && storedHeaders.length !== snapshot.headers.length) {
         unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "header_count_mismatch" });
         continue;
       }
@@ -303,18 +402,21 @@ export class RuntimeToolResolutionService {
         unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: headerFailure });
         continue;
       }
+      if (inherited) Object.assign(headers, inherited.headers);
 
       // An attached credential is the customer saying this endpoint requires authentication.
       // Sending the request without it would be worse than not sending it at all: it looks
       // like a working integration while every call is rejected or, on a permissive endpoint,
       // succeeds as an anonymous caller.
       let credential: ResolvedRuntimeToolCredential | null = null;
-      if (snapshot.credentialId) {
+      // Destination-scoped: an inherited destination authenticates with its own credential.
+      const credentialId = inherited ? inherited.credentialId : snapshot.credentialId;
+      if (credentialId) {
         const resolvedCredential = this.resolveCredential(
           orgId,
-          snapshot.credentialId,
+          credentialId,
           headers,
-          credentialsById.get(snapshot.credentialId),
+          inherited ? inherited.credential : credentialsById.get(credentialId),
         );
         if (typeof resolvedCredential === "string") {
           unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: resolvedCredential });
@@ -397,6 +499,12 @@ export class RuntimeToolResolutionService {
         unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "invalid_encrypted_paths" });
         continue;
       }
+      if (encryptedPaths.length > 0 && inherited) {
+        // The encryption key belongs to the Tool's own credential, which never travels to an
+        // inherited destination -- so the Tool cannot protect those fields there.
+        unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "encrypted_paths_require_tool_server" });
+        continue;
+      }
       if (encryptedPaths.length > 0 && !BODY_METHODS.has(fn.httpMethod)) {
         unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "encrypted_paths_require_body_method" });
         continue;
@@ -472,7 +580,7 @@ export class RuntimeToolResolutionService {
         parameters: parameterSchema,
         url,
         method: fn.httpMethod,
-        timeoutMs: fn.timeoutSec * 1_000,
+        timeoutMs,
         headers,
         staticFields,
         responseVariables,
@@ -484,10 +592,158 @@ export class RuntimeToolResolutionService {
         messages: lifecycle.messages,
         protocol,
         sharedContext: fn.sharedContext ?? NO_SHARED_CONTEXT,
+        destination,
+        signingSecret: inherited?.signingSecret ?? null,
       });
     }
 
     return { executable, voicemail, unresolvable };
+  }
+
+  /**
+   * An inherited destination's CURRENT configuration and secrets, loaded at most once per
+   * resolution however many Tools inherit it.
+   *
+   * Current rather than versioned on purpose: a destination's credential, header values and signing
+   * secret are live secrets, so rotation and revocation apply to the next resolution. The caller
+   * revalidates the URL and subscription against the frozen route before any of it is used.
+   */
+  private inheritedDestination(
+    orgId: string,
+    destination: Exclude<ToolCallDestination, "tool">,
+    context: ToolCallDestinationContext | null,
+    cache: Map<string, Promise<InheritedDestination | string>>,
+  ): Promise<InheritedDestination | string> {
+    if (!context) return Promise.resolve("no_tool_call_destination");
+    let loaded = cache.get(destination);
+    if (!loaded) {
+      loaded = destination === "assistant_runtime_server"
+        ? this.loadAssistantRuntimeServer(orgId, context.assistantId)
+        : this.loadPhoneNumberServer(orgId, context.phoneNumberId);
+      cache.set(destination, loaded);
+    }
+    return loaded;
+  }
+
+  private async loadAssistantRuntimeServer(orgId: string, assistantId: string): Promise<InheritedDestination | string> {
+    const [assistant] = await this.database.db.select({
+      runtimeServer: assistants.runtimeServer,
+      credentialId: assistants.runtimeServerCredentialId,
+    }).from(assistants).where(and(
+      eq(assistants.orgId, orgId),
+      eq(assistants.id, assistantId),
+      isNull(assistants.deletedAt),
+    )).limit(1);
+    if (!assistant) return "tool_call_destination_missing";
+
+    // Header values and the signing secret share the Assistant's own AAD.
+    const aad = assistantSecretAad(orgId, assistantId);
+    const headerRows = await this.database.db.select().from(assistantRuntimeServerHeaders).where(and(
+      eq(assistantRuntimeServerHeaders.orgId, orgId),
+      eq(assistantRuntimeServerHeaders.assistantId, assistantId),
+    )).orderBy(asc(assistantRuntimeServerHeaders.position));
+    const headers = this.destinationHeaders(assistant.runtimeServer.headerNames, headerRows, aad);
+    if (typeof headers === "string") return headers;
+
+    const [secret] = await this.database.db.select().from(assistantSecrets).where(and(
+      eq(assistantSecrets.orgId, orgId),
+      eq(assistantSecrets.assistantId, assistantId),
+    )).limit(1);
+    let signingSecret: string | null = null;
+    if (secret) {
+      const parts = [secret.serverUrlSecretCiphertext, secret.serverUrlSecretIv, secret.serverUrlSecretTag];
+      const present = parts.filter((part) => typeof part === "string" && part.length > 0).length;
+      if (present !== 0 && present !== 3) return "destination_secret_incomplete";
+      if (present === 3) {
+        signingSecret = this.encryption.decrypt({
+          ciphertext: secret.serverUrlSecretCiphertext!,
+          iv: secret.serverUrlSecretIv!,
+          tag: secret.serverUrlSecretTag!,
+          keyVersion: secret.keyVersion,
+        }, aad);
+      }
+    }
+
+    return {
+      url: assistant.runtimeServer.url,
+      timeoutSeconds: assistant.runtimeServer.timeoutSeconds,
+      messages: assistant.runtimeServer.messages,
+      headers,
+      credentialId: assistant.credentialId,
+      credential: await this.credentialRow(orgId, assistant.credentialId),
+      signingSecret,
+    };
+  }
+
+  private async loadPhoneNumberServer(orgId: string, phoneNumberId: string | null): Promise<InheritedDestination | string> {
+    // Admission only routes here for a Call placed through a number, and the database refuses a
+    // phone number route on any other Call; reaching this without one is still a refusal.
+    if (!phoneNumberId) return "no_tool_call_destination";
+    const [number] = await this.database.db.select({
+      server: phoneNumbers.server,
+      credentialId: phoneNumbers.serverCredentialId,
+    }).from(phoneNumbers).where(and(
+      eq(phoneNumbers.orgId, orgId),
+      eq(phoneNumbers.id, phoneNumberId),
+      isNull(phoneNumbers.deletedAt),
+    )).limit(1);
+    if (!number) return "tool_call_destination_missing";
+
+    const stored = readStoredPhoneNumberServer(number.server);
+    const headerRows = await this.database.db.select().from(phoneNumberServerHeaders).where(and(
+      eq(phoneNumberServerHeaders.orgId, orgId),
+      eq(phoneNumberServerHeaders.phoneNumberId, phoneNumberId),
+    )).orderBy(asc(phoneNumberServerHeaders.position));
+    const headers = this.destinationHeaders(stored.headerNames, headerRows, phoneNumberServerHeaderAad(orgId, phoneNumberId));
+    if (typeof headers === "string") return headers;
+
+    return {
+      url: stored.url,
+      timeoutSeconds: stored.timeoutSeconds,
+      messages: stored.messages,
+      headers,
+      credentialId: number.credentialId,
+      credential: await this.credentialRow(orgId, number.credentialId),
+      // A phone number server has no signing secret; its credential is its authentication.
+      signingSecret: null,
+    };
+  }
+
+  /** A destination's header values, decrypted and re-checked, in the order its configuration names them. */
+  private destinationHeaders(
+    names: readonly string[],
+    rows: ReadonlyArray<{ name: string; valueCiphertext: string; valueIv: string; valueTag: string; keyVersion: number }>,
+    aad: string,
+  ): Record<string, string> | string {
+    // The configuration and the secret rows are written together; disagreeing means one changed
+    // without the other, and sending a half-updated header set would be guessing.
+    if (rows.length !== names.length || rows.some((row, position) => row.name !== names[position])) {
+      return "destination_header_mismatch";
+    }
+    const headers: Record<string, string> = {};
+    for (const row of rows) {
+      const value = this.encryption.decrypt({
+        ciphertext: row.valueCiphertext,
+        iv: row.valueIv,
+        tag: row.valueTag,
+        keyVersion: row.keyVersion,
+      }, aad);
+      if (!isSafeHttpFieldName(row.name) || !isSafeHttpFieldValue(value)) return "unsafe_header";
+      const normalized = row.name.toLowerCase();
+      if (GENERATED_HEADERS.has(normalized) || normalized === RUNTIME_SERVER_SIGNATURE_HEADER) return "reserved_header";
+      if (Object.keys(headers).some((name) => name.toLowerCase() === normalized)) return "duplicate_header";
+      headers[row.name] = value;
+    }
+    return headers;
+  }
+
+  private async credentialRow(orgId: string, credentialId: string | null): Promise<CredentialRow | undefined> {
+    if (!credentialId) return undefined;
+    const [row] = await this.database.db.select().from(organizationCredentials).where(and(
+      eq(organizationCredentials.orgId, orgId),
+      eq(organizationCredentials.id, credentialId),
+    )).limit(1);
+    return row;
   }
 
   /** Resolves one credential to its typed runtime contract, or a secret-free refusal reason. */

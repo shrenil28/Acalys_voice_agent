@@ -44,8 +44,13 @@ export type PhoneNumberServer = {
   timeoutSeconds: number;
   credentialId: string | null;
   headers: PhoneNumberServerHeader[];
+  /** Acalys runtime message types this server receives, e.g. `runtime.tool.calls.requested`. */
+  messages: string[];
   networkPolicy: { staticEgressEnabled: boolean };
 };
+
+/** Subscribing to this makes a number's server the last destination for Function Tool calls. */
+export const TOOL_CALLS_RUNTIME_MESSAGE = "runtime.tool.calls.requested";
 
 export type AcalysPhoneNumber = PhoneNumberDraft & {
   id: string;

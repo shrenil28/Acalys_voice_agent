@@ -50,6 +50,9 @@ import { useRuntimeServer } from "../use-runtime-server";
 import { useCredentials } from "../use-credentials";
 import type { RuntimeServerHeader } from "@/lib/api/assistants";
 
+/** The runtime message a Runtime Server subscribes to in order to receive Function Tool calls. */
+const TOOL_CALLS_RUNTIME_MESSAGE = "runtime.tool.calls.requested";
+
 /* ------------------------------------------------------------------ */
 /* Section list                                                        */
 /* ------------------------------------------------------------------ */
@@ -1007,6 +1010,15 @@ export function AssistantAdvancedTab({ assistantId, advanced, onUpdateAdvanced }
   const credentials = useCredentials();
   const credential = runtime.config?.credentialId ?? NO_CREDENTIAL;
   const headers: RuntimeServerHeader[] = runtime.config?.headers ?? [];
+  // The Runtime Server's tool-call subscription. With it, a Function Tool that sends a tool-call
+  // envelope and has no Server URL of its own delivers here; without it, nothing does.
+  const serverMessagesSaved = runtime.config?.messages ?? [];
+  const receivesToolCalls = serverMessagesSaved.includes(TOOL_CALLS_RUNTIME_MESSAGE);
+  const setReceivesToolCalls = (on: boolean) => runtime.update({
+    messages: on
+      ? [...serverMessagesSaved.filter((type) => type !== TOOL_CALLS_RUNTIME_MESSAGE), TOOL_CALLS_RUNTIME_MESSAGE]
+      : serverMessagesSaved.filter((type) => type !== TOOL_CALLS_RUNTIME_MESSAGE),
+  });
 
   // Start Speaking Plan
   const [waitSeconds, setWaitSeconds] = useState(0.4);
@@ -1235,6 +1247,19 @@ export function AssistantAdvancedTab({ assistantId, advanced, onUpdateAdvanced }
               className="w-full resize-y rounded-lg border border-zinc-800 bg-black/40 px-3 py-2.5 text-sm leading-5 text-white outline-none placeholder:text-white/40 focus-visible:border-teal-500"
             />
           </Field>
+
+          <Field
+            icon={<Cloud className="h-4 w-4" />}
+            title="Receive tool calls"
+            description="Function Tools with no Server URL of their own send their tool calls to this server. Requires a Server URL."
+            trailing={
+              <Toggle
+                on={receivesToolCalls}
+                onChange={(on) => { if (runtime.config && (serverUrl.trim() || !on)) setReceivesToolCalls(on); }}
+                label="Receive tool calls"
+              />
+            }
+          />
 
           <Field
             icon={<Timer className="h-4 w-4" />}

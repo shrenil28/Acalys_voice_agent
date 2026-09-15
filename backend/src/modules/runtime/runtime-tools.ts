@@ -9,6 +9,7 @@ import {
   type ServerSpokenLine,
   type ToolInvocationContext,
 } from "./tool-call-codecs.js";
+import { RUNTIME_SERVER_SIGNATURE_HEADER } from "./tool-call-routing.js";
 import type { ResolvedRuntimeTool, ResolvedVoicemailTool } from "./runtime-tool-resolution.service.js";
 import { renderTemplate, renderTemplateStrict, readTemplatePath } from "./runtime-template.js";
 import { planToolLifecycle, type ToolLifecyclePlan } from "./runtime-tool-messages.js";
@@ -507,6 +508,13 @@ async function executeEnvelopeTool(
   );
   if (authFailure) {
     return { output: `The ${call.name} tool could not authenticate its request: ${authFailure}`, isError: true };
+  }
+  if (tool.signingSecret) {
+    // The inherited Runtime Server's own signing secret, over the exact bytes that leave, so the
+    // server verifies a tool call the way it verifies anything else Acalys sends it.
+    const timestamp = Math.floor(Date.now() / 1_000).toString();
+    const signature = createHmac("sha256", tool.signingSecret).update(`${timestamp}.${body}`).digest("hex");
+    headers[RUNTIME_SERVER_SIGNATURE_HEADER] = `t=${timestamp},v1=${signature}`;
   }
 
   const result = await client.send({

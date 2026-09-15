@@ -2,8 +2,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import { and, eq } from "drizzle-orm";
 import { Database } from "../../src/common/db/database.js";
-import { organizationCredentials, toolVersionHttpHeaders, toolVersions } from "../../src/common/db/schema.js";
+import { callRuntimeResolutions, organizationCredentials, phoneNumbers, toolVersionHttpHeaders, toolVersions } from "../../src/common/db/schema.js";
 import { RuntimeToolResolutionService } from "../../src/modules/runtime/runtime-tool-resolution.service.js";
+import { TOOL_CALLS_RUNTIME_MESSAGE, destinationUrlHash } from "../../src/modules/runtime/tool-call-routing.js";
 import { createIntegrationApp, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
 
 /**
@@ -122,13 +123,30 @@ describe.sequential("runtime tool resolution", () => {
     return { id: tool.id as string, versionId: current!.id as string };
   }
 
-  /** A published Assistant bound to `toolIds`, plus a Call that admits it. */
-  async function callUsing(toolIds: string[], assistantName: string) {
+  /**
+   * A published Assistant bound to `toolIds`, plus a Call that admits it.
+   *
+   * `configure` is PATCHed onto the Assistant before it is published, the way the dashboard saves
+   * a Runtime Server and its signing secret; `phoneNumberId` places the Call outbound through that
+   * number instead of on the web.
+   */
+  async function callUsing(
+    toolIds: string[],
+    assistantName: string,
+    options: { configure?: Record<string, unknown>; phoneNumberId?: string } = {},
+  ) {
     const created = await inject({
       method: "POST", url: "/dashboard/v1/assistants", headers: { cookie }, payload: { name: assistantName },
     });
     expect(created.statusCode).toBe(201);
     const assistant = json<any>(created);
+    if (options.configure) {
+      const configured = await inject({
+        method: "PATCH", url: `/dashboard/v1/assistants/${assistant.id}`,
+        headers: { cookie, "if-match": created.headers.etag as string }, payload: options.configure,
+      });
+      expect(configured.statusCode, configured.body).toBe(200);
+    }
 
     const bindings = await inject({
       method: "GET", url: `/dashboard/v1/assistants/${assistant.id}/tool-bindings`, headers: { cookie },
@@ -151,10 +169,20 @@ describe.sequential("runtime tool resolution", () => {
 
     const call = await inject({
       method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
-      payload: { transport: { type: "web" }, assistantId: assistant.id },
+      payload: options.phoneNumberId
+        ? { assistantId: assistant.id, phoneNumberId: options.phoneNumberId, customer: { number: "+14155557001" } }
+        : { transport: { type: "web" }, assistantId: assistant.id },
     });
     expect(call.statusCode).toBe(201);
     return json<any>(call).id as string;
+  }
+
+  /** The route admission froze for one Tool on one Call, read straight from the durable row. */
+  async function frozenRoute(callId: string, toolId: string) {
+    const [row] = await db.db.select({ toolVersions: callRuntimeResolutions.toolVersions })
+      .from(callRuntimeResolutions)
+      .where(and(eq(callRuntimeResolutions.orgId, orgId), eq(callRuntimeResolutions.callId, callId)));
+    return row!.toolVersions.find((entry) => entry.toolId === toolId)?.route;
   }
 
   beforeAll(async () => {
@@ -221,10 +249,142 @@ describe.sequential("runtime tool resolution", () => {
     });
   });
 
-  it("refuses to publish a synchronous Tool that waits over 60 seconds, or an envelope Tool with no Server URL", async () => {
+  it("inherits a subscribed Assistant Runtime Server, with that server's own headers and signing secret", async () => {
+    const runtimeUrl = "https://runtime.example.com/acalys";
+    const toolCredential = await credential("Envelope Tool Credential", "bearer");
+    const tool = await publishedTool("inherits_runtime_server", "function", undefined, toolCredential, {
+      serverUrl: "", protocol: "tool-call-envelope",
+    });
+    const callId = await callUsing([tool.id], "Runtime Server Destination Assistant", {
+      configure: {
+        runtimeServer: {
+          url: runtimeUrl,
+          messages: [TOOL_CALLS_RUNTIME_MESSAGE],
+          headers: [{ name: "X-Runtime-Key", value: "SYNTHETIC-RUNTIME-HEADER-51" }],
+        },
+        advanced: { serverUrlSecret: "SYNTHETIC-RUNTIME-SIGNING-52" },
+      },
+    });
+
+    // Frozen at admission as a destination kind and a hash: the URL itself is never recorded.
+    const route = await frozenRoute(callId, tool.id);
+    expect(route).toEqual({ destination: "assistant_runtime_server", urlHash: destinationUrlHash(runtimeUrl) });
+    const [row] = await db.db.select({ toolVersions: callRuntimeResolutions.toolVersions }).from(callRuntimeResolutions)
+      .where(eq(callRuntimeResolutions.callId, callId));
+    expect(JSON.stringify(row)).not.toContain("runtime.example.com");
+
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.unresolvable).toEqual([]);
+    expect(resolved.executable[0]).toMatchObject({
+      url: runtimeUrl,
+      destination: "assistant_runtime_server",
+      headers: { "X-Runtime-Key": "SYNTHETIC-RUNTIME-HEADER-51" },
+      signingSecret: "SYNTHETIC-RUNTIME-SIGNING-52",
+      // Destination-scoped: the Tool's own credential never travels to the inherited server.
+      credential: null,
+    });
+  });
+
+  it("refuses encrypted request paths at an inherited destination, whose key the Tool does not own", async () => {
+    const tool = await publishedTool("encrypted_inherits_runtime_server", "function", undefined, undefined, {
+      serverUrl: "", protocol: "tool-call-envelope", encryptedPaths: ["id"],
+    });
+    const callId = await callUsing([tool.id], "Encrypted Inherited Destination Assistant", {
+      configure: { runtimeServer: { url: "https://runtime.example.com/encrypted", messages: [TOOL_CALLS_RUNTIME_MESSAGE] } },
+    });
+
+    expect(await frozenRoute(callId, tool.id))
+      .toEqual({ destination: "assistant_runtime_server", urlHash: destinationUrlHash("https://runtime.example.com/encrypted") });
+    expect((await resolver.resolve(orgId, callId)).unresolvable).toEqual([
+      { toolId: tool.id, versionId: tool.versionId, reason: "encrypted_paths_require_tool_server" },
+    ]);
+  });
+
+  it("never inherits a Runtime Server that has not subscribed to tool calls", async () => {
+    const tool = await publishedTool("unsubscribed_runtime_server", "function", undefined, undefined, {
+      serverUrl: "", protocol: "compatible-tool-call-envelope",
+    });
+    const callId = await callUsing([tool.id], "Unsubscribed Runtime Server Assistant", {
+      configure: { runtimeServer: { url: "https://runtime.example.com/unsubscribed", messages: [] } },
+    });
+
+    expect(await frozenRoute(callId, tool.id)).toBeUndefined();
+    expect((await resolver.resolve(orgId, callId)).unresolvable).toEqual([
+      { toolId: tool.id, versionId: tool.versionId, reason: "no_tool_call_destination" },
+    ]);
+  });
+
+  it("refuses a routed Runtime Server whose URL has changed since the Call was admitted", async () => {
+    const tool = await publishedTool("moved_runtime_server", "function", undefined, undefined, {
+      serverUrl: "", protocol: "tool-call-envelope",
+    });
+    const assistantName = "Moved Runtime Server Assistant";
+    const callId = await callUsing([tool.id], assistantName, {
+      configure: {
+        runtimeServer: { url: "https://runtime.example.com/before", messages: [TOOL_CALLS_RUNTIME_MESSAGE] },
+        advanced: { serverUrlSecret: "SYNTHETIC-MOVED-SIGNING-53" },
+      },
+    });
+    const [admitted] = await db.db.select({ assistantId: callRuntimeResolutions.assistantId })
+      .from(callRuntimeResolutions).where(eq(callRuntimeResolutions.callId, callId));
+
+    // The Assistant's Runtime Server moves and is republished while the Call is still queued.
+    const current = await inject({ method: "GET", url: `/dashboard/v1/assistants/${admitted!.assistantId}`, headers: { cookie } });
+    const moved = await inject({
+      method: "PATCH", url: `/dashboard/v1/assistants/${admitted!.assistantId}`,
+      headers: { cookie, "if-match": current.headers.etag as string },
+      payload: { runtimeServer: { url: "https://runtime.example.com/after" } },
+    });
+    expect(moved.statusCode).toBe(200);
+    const republished = await inject({
+      method: "POST", url: `/dashboard/v1/assistants/${admitted!.assistantId}/publish`,
+      headers: { cookie, "if-match": moved.headers.etag as string }, payload: {},
+    });
+    expect(republished.statusCode).toBe(200);
+
+    // The current signing secret is never sent to the URL routing chose before the move.
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.executable).toEqual([]);
+    expect(resolved.unresolvable).toEqual([
+      { toolId: tool.id, versionId: tool.versionId, reason: "tool_call_destination_changed" },
+    ]);
+  });
+
+  it("falls back to the Call's subscribed phone number server last, and stops when it unsubscribes", async () => {
+    const phoneNumberId = "pn_tool_destination";
+    const phoneUrl = "https://phone.example.com/acalys";
+    await db.db.insert(phoneNumbers).values({
+      id: phoneNumberId, orgId, provider: "twilio", number: "+14155557000", name: "Tool Destination Number",
+      server: { url: phoneUrl, timeoutSeconds: 90, headerNames: [], messages: [TOOL_CALLS_RUNTIME_MESSAGE], networkPolicy: { staticEgressEnabled: false } },
+    });
+    const tool = await publishedTool("inherits_phone_number_server", "function", undefined, undefined, {
+      serverUrl: "", protocol: "compatible-tool-call-envelope",
+    });
+    const callId = await callUsing([tool.id], "Phone Number Destination Assistant", { phoneNumberId });
+
+    expect(await frozenRoute(callId, tool.id))
+      .toEqual({ destination: "phone_number_server", urlHash: destinationUrlHash(phoneUrl) });
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.unresolvable).toEqual([]);
+    expect(resolved.executable[0]).toMatchObject({
+      url: phoneUrl,
+      destination: "phone_number_server",
+      signingSecret: null,
+      // A caller waits in silence for a synchronous Tool, whatever the number's server allows.
+      timeoutMs: 60_000,
+    });
+
+    await db.db.update(phoneNumbers).set({
+      server: { url: phoneUrl, timeoutSeconds: 90, headerNames: [], messages: [], networkPolicy: { staticEgressEnabled: false } },
+    }).where(eq(phoneNumbers.id, phoneNumberId));
+    expect((await resolver.resolve(orgId, callId)).unresolvable).toEqual([
+      { toolId: tool.id, versionId: tool.versionId, reason: "tool_call_destination_unsubscribed" },
+    ]);
+  });
+
+  it("refuses to publish a synchronous Tool that waits over 60 seconds", async () => {
     for (const [name, fn, field] of [
       ["slow_sync", { requestUrl: "https://tools.example.com/slow", timeoutSec: 120 }, "fn.timeoutSec"],
-      ["envelope_no_server", { requestUrl: "https://tools.example.com/x", serverUrl: "", protocol: "tool-call-envelope" }, "fn.serverUrl"],
     ] as const) {
       const created = await inject({ method: "POST", url: "/dashboard/v1/tools", headers: { cookie }, payload: { name, apiType: "function" } });
       expect(created.statusCode).toBe(201);

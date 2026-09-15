@@ -166,10 +166,11 @@ export function publishValidation(entity: any): Record<string, string> {
   }
   const protocol = entity.fn.protocol ?? "direct";
   if (protocol !== "direct") {
+    // No Server URL is not a publish error: the envelope then goes to the Assistant Runtime Server
+    // or the Call's phone number server, whichever subscribed to tool calls, and a Call where
+    // neither did refuses the Tool at admission.
     if (entity.apiType !== "function") {
       issues["fn.protocol"] = "Only Function Tools use a tool-call envelope.";
-    } else if (!entity.fn.serverUrl) {
-      issues["fn.serverUrl"] = "A Function Tool that sends a tool-call envelope needs a Server URL.";
     }
     if (protocol === "compatible-tool-call-envelope" && entity.fn.sharedContext?.variables) {
       issues["fn.sharedContext.variables"] = "The compatible tool-call envelope has no field for call variables; use the native envelope to share them.";

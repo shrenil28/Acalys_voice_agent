@@ -80,7 +80,7 @@ export const PHONE_NUMBER_SCHEMAS: Record<string, any> = {
   },
   PhoneNumberServer: {
     type: "object", additionalProperties: false,
-    required: ["url", "timeoutSeconds", "credentialId", "headers", "networkPolicy"],
+    required: ["url", "timeoutSeconds", "credentialId", "headers", "messages", "networkPolicy"],
     description: "Where Acalys reports on calls to this number. Header values are write-only and always read back empty.",
     properties: {
       url: { type: "string", maxLength: 2048 },
@@ -94,6 +94,11 @@ export const PHONE_NUMBER_SCHEMAS: Record<string, any> = {
           value: { type: "string", maxLength: 2048, writeOnly: true },
         },
       } },
+      messages: {
+        type: "array", maxItems: 100, uniqueItems: true,
+        items: { type: "string" },
+        description: "Runtime messages this number's server receives, named by Acalys runtime message type and stored in catalog order. `runtime.tool.calls.requested` makes it the last fallback for a Function Tool that sends a tool-call envelope and has no Server URL of its own. Requires a Server URL.",
+      },
       networkPolicy: { type: "object", additionalProperties: false, required: ["staticEgressEnabled"],
         properties: { staticEgressEnabled: { type: "boolean", description: "Modelled and refused while Acalys operates no fixed egress range." } } },
     },

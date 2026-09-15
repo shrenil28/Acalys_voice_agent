@@ -46,6 +46,10 @@ const toolHeaderRotationSql = await readFile(
   new URL("../../migrations/0059_tool_version_header_reencryption.sql", import.meta.url),
   "utf8",
 );
+const toolCallRoutesSql = await readFile(
+  new URL("../../migrations/0091_call_tool_call_routes.sql", import.meta.url),
+  "utf8",
+);
 
 describe("foundation migration invariants", () => {
   it.each([
@@ -952,5 +956,62 @@ describe("tool version header re-encryption migration (0059)", () => {
     expect(toolHeaderRotationSql).toContain("CREATE OR REPLACE FUNCTION enforce_tool_version_header_immutable()");
     expect(toolHeaderRotationSql).not.toMatch(/DROP TRIGGER/i);
     expect(toolHeaderRotationSql).not.toMatch(/CREATE TRIGGER/i);
+  });
+});
+
+describe("frozen tool call routes migration (0091)", () => {
+  it("replaces the validator in place rather than adding a second one", () => {
+    expect(toolCallRoutesSql).toContain("CREATE OR REPLACE FUNCTION validate_call_runtime_resolution()");
+    expect(toolCallRoutesSql).not.toMatch(/CREATE TRIGGER/i);
+  });
+
+  it("admits a route as exactly a known destination and a URL hash, never a URL", () => {
+    expect(toolCallRoutesSql).toContain("'selectionMode', 'requestedVersion', 'configHash', 'route'");
+    expect(toolCallRoutesSql).toContain("('tool', 'assistant_runtime_server', 'phone_number_server')");
+    expect(toolCallRoutesSql).toContain("'^[0-9a-f]{64}$'");
+    expect(toolCallRoutesSql).toContain("jsonb_object_keys(entry -> 'route')) <> 2");
+    expect(toolCallRoutesSql).toContain("a phone number tool route requires a Call placed through a phone number");
+  });
+
+  it("lets a phone number server subscribe without admitting any other new key", () => {
+    // Replaced in place: the constraint calls the function, so no window is left unchecked.
+    expect(toolCallRoutesSql).toContain("CREATE OR REPLACE FUNCTION acalys_phone_number_server_is_valid(config jsonb)");
+    expect(toolCallRoutesSql).toContain("CASE WHEN config ? 'messages' THEN 5 ELSE 4 END");
+    expect(toolCallRoutesSql).toContain("jsonb_array_length(config -> 'messages') <= 100");
+    // A subscription with no destination is a promise nothing can keep.
+    expect(toolCallRoutesSql).toContain("jsonb_array_length(config -> 'messages') = 0 OR config ->> 'url' <> ''");
+    // 0071's floor, still whole.
+    for (const preserved of [
+      "AND NOT acalys_is_forbidden_literal_host(acalys_url_host(config ->> 'url'))",
+      "(config ->> 'timeoutSeconds')::numeric BETWEEN 1 AND 300",
+      "jsonb_array_length(config -> 'headerNames') <= 25",
+      "(config -> 'networkPolicy' ->> 'staticEgressEnabled')::boolean = false",
+    ]) {
+      expect(toolCallRoutesSql, preserved).toContain(preserved);
+    }
+  });
+
+  it("keeps every rule the previous validator enforced", () => {
+    // CREATE OR REPLACE swaps the whole body, so anything omitted here is silently repealed.
+    for (const preserved of [
+      "call runtime resolutions are immutable",
+      "runtime resolution cannot be removed from an executable call",
+      "runtime resolution must belong to the exact call organization and assistant",
+      "runtime resolution cannot be fabricated after a Call is terminal",
+      "runtime resolution assistant version must be an exact published version of the call assistant",
+      "runtime resolution must match the version already recorded on the call",
+      "runtime resolution contains duplicate tool ids",
+      "runtime resolution tool entries may not contain executable configuration or secrets",
+      "a pinned runtime resolution must record the requested label",
+      "runtime resolution configHash must equal the resolved tool version snapshot hash",
+      "runtime resolution provider entries may not contain credential material",
+      "runtime resolution secretVersion must equal the credential secret version at admission",
+      "a Call cannot be admitted against a provider credential the provider rejected",
+      "LEGACY_ASSISTANT_VERSION_TOOL_SELECTIONS_UNVERSIONED",
+      "LEGACY_CALL_RUNTIME_REHYDRATED",
+      "PROVIDER_CREDENTIAL_UNVERIFIED",
+    ]) {
+      expect(toolCallRoutesSql, preserved).toContain(preserved);
+    }
   });
 });

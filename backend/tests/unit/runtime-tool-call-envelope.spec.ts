@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import type { AssistantVersionSnapshot } from "../../src/modules/assistants/assistant-version.schemas.js";
 import type { RuntimeHttpToolRequest, RuntimeHttpToolResult } from "../../src/modules/runtime/runtime-http-tool-client.js";
@@ -33,6 +34,7 @@ function resolved(overrides: Partial<ResolvedRuntimeTool> = {}): ResolvedRuntime
     headers: { authorization: SECRET }, staticFields: [{ key: "source", type: "String", value: "voice" }],
     responseVariables: [], aliases: [], encryptedPaths: [], requireStaticEgress: false, credential: null,
     async: false, messages: [], protocol: "compatible-tool-call-envelope", sharedContext: NO_SHARED_CONTEXT,
+    destination: "tool", signingSecret: null,
     ...overrides,
   };
 }
@@ -69,6 +71,29 @@ describe("a Function Tool sending a tool-call envelope", () => {
     expect(sent[0]!.body).not.toContain("+15550100");
     // The request headers never reach the model.
     expect(outcome.output).not.toContain("SYNTHETIC");
+    // The Tool's own server has no Runtime Server signing secret, so nothing claims one.
+    expect(sent[0]!.headers).not.toHaveProperty("x-acalys-runtime-signature");
+  });
+
+  it("signs a call to an inherited Runtime Server with that server's secret, over the exact bytes sent", async () => {
+    const { client: transport, sent } = client({ results: [{ toolCallId: "tc_1", result: "ok" }] });
+    const set = buildRuntimeToolSet(snapshot(), {
+      tools: [resolved({
+        protocol: "tool-call-envelope", destination: "assistant_runtime_server",
+        signingSecret: "SYNTHETIC-RUNTIME-SIGNING-61", headers: { "X-Runtime-Key": "runtime-header" }, credential: null,
+      })],
+      client: transport,
+    });
+    await set.execute(call(), invocation);
+
+    const signature = sent[0]!.headers["x-acalys-runtime-signature"];
+    const match = /^t=(\d+),v1=([0-9a-f]{64})$/.exec(signature ?? "");
+    expect(match).not.toBeNull();
+    const expected = createHmac("sha256", "SYNTHETIC-RUNTIME-SIGNING-61").update(`${match![1]}.${sent[0]!.body}`).digest("hex");
+    expect(match![2]).toBe(expected);
+    expect(sent[0]!.headers).toMatchObject({ "X-Runtime-Key": "runtime-header" });
+    // The secret signs; it is never sent.
+    expect(JSON.stringify(sent[0])).not.toContain("SYNTHETIC-RUNTIME-SIGNING-61");
   });
 
   it("returns a server error as a failed Tool, with the server's spoken line", async () => {

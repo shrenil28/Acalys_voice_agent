@@ -9,6 +9,12 @@ import {
   ServerUrlSchema,
   StaticEgressSchema,
 } from "../assistants/runtime-server.schemas.js";
+import {
+  RUNTIME_MESSAGE_TYPES,
+  isRuntimeMessageType,
+  normalizeRuntimeMessageSelection,
+  type RuntimeMessageType,
+} from "../../common/runtime/runtime-message-catalog.js";
 
 /**
  * Where Acalys reports on a call to this number, and where a call goes when the number's
@@ -19,34 +25,43 @@ import {
  * module owns the two things that hang off that decision:
  *
  *   server            the destination for this number's runtime messages, with the
- *                     credential and header names those requests carry
+ *                     credential and header names those requests carry, and the messages
+ *                     it subscribes to
  *   fallback          the dialable address used when the routed target cannot take the call
  *
  * ## Why this is narrower than the Assistant's Runtime Server
  *
- * `runtime-server.schemas.ts` carries message subscriptions, a retry policy and an
- * encryption policy because an Assistant's Runtime Server is versioned behaviour that a Call
- * resolves against a frozen snapshot. A number's configuration is current config for one
- * destination. Modelling the remaining knobs here would store settings nothing reads and
- * imply guarantees Acalys is not making, so the shared pieces -- the URL floor, the timeout
- * bounds, the header rules -- are imported rather than restated, and nothing else is added.
+ * `runtime-server.schemas.ts` carries a retry policy and an encryption policy because an
+ * Assistant's Runtime Server is versioned behaviour that a Call resolves against a frozen
+ * snapshot. A number's configuration is current config for one destination. Modelling the
+ * remaining knobs here would store settings nothing reads and imply guarantees Acalys is not
+ * making, so the shared pieces -- the URL floor, the timeout bounds, the header rules, the
+ * runtime message catalog -- are imported rather than restated, and nothing else is added.
  *
- * ## What is deliberately NOT delivered yet
+ * ## Subscriptions
  *
- * Acalys has no inbound telephony ingress. This is configuration truth the ingress will read
- * when it exists; validation therefore refuses anything that would record a promise the
- * platform cannot keep today, exactly as static egress is refused.
+ * `messages` names the runtime messages this number's server receives, from the same catalog
+ * an Assistant's Runtime Server subscribes from. The first one delivered is
+ * `runtime.tool.calls.requested`: a Function Tool with no Server URL of its own, running on a
+ * Call through this number, sends its tool calls here when neither the Tool nor the Assistant
+ * provides a destination -- and only when this server subscribed. Nothing arrives at a server
+ * that did not opt in.
  */
 
 export const MAX_PHONE_NUMBER_SERVER_HEADERS = MAX_RUNTIME_SERVER_HEADERS;
 
 const NetworkPolicySchema = z.object({ staticEgressEnabled: StaticEgressSchema }).strict();
 
+const MessagesSchema = z.array(z.string().refine(isRuntimeMessageType, {
+  message: "Unknown runtime message type. Subscriptions must name a type registered in the Acalys runtime message catalog.",
+})).max(RUNTIME_MESSAGE_TYPES.length);
+
 const PhoneNumberServerObject = z.object({
   url: ServerUrlSchema,
   timeoutSeconds: ServerTimeoutSchema,
   credentialId: z.string().trim().min(1).max(100).nullable(),
   headers: z.array(HttpHeaderSchema).max(MAX_PHONE_NUMBER_SERVER_HEADERS),
+  messages: MessagesSchema,
   networkPolicy: NetworkPolicySchema,
 }).strict();
 
@@ -78,14 +93,18 @@ export const PhoneNumberServerSchema = PhoneNumberServerObject.superRefine((conf
     }
   });
 
-  // Authentication and headers exist to make a request; without a destination there is no
-  // request, and storing them would read as a configured integration that can never fire.
+  // Authentication, headers and subscriptions exist to make a request; without a destination
+  // there is no request, and storing them would read as a configured integration that can
+  // never fire.
   if (config.url === "") {
     if (config.credentialId !== null) {
       ctx.addIssue({ code: "custom", path: ["credentialId"], message: "Set a Server URL before attaching a credential." });
     }
     if (config.headers.length > 0) {
       ctx.addIssue({ code: "custom", path: ["headers"], message: "Set a Server URL before adding request headers." });
+    }
+    if (config.messages.length > 0) {
+      ctx.addIssue({ code: "custom", path: ["messages"], message: "Set a Server URL before subscribing to runtime messages." });
     }
   }
 });
@@ -98,6 +117,7 @@ export const PhoneNumberServerPatchSchema = z.object({
   timeoutSeconds: PhoneNumberServerObject.shape.timeoutSeconds.optional(),
   credentialId: PhoneNumberServerObject.shape.credentialId.optional(),
   headers: PhoneNumberServerObject.shape.headers.optional(),
+  messages: PhoneNumberServerObject.shape.messages.optional(),
   networkPolicy: NetworkPolicySchema.partial().optional(),
 }).strict();
 
@@ -119,6 +139,7 @@ export function mergePhoneNumberServerPatch(
     timeoutSeconds: patch.timeoutSeconds ?? current.timeoutSeconds,
     credentialId: patch.credentialId !== undefined ? patch.credentialId : current.credentialId,
     headers: patch.headers ?? current.headers,
+    messages: patch.messages ?? current.messages,
     networkPolicy: { ...current.networkPolicy, ...patch.networkPolicy },
   };
 }
@@ -135,6 +156,7 @@ export type PhoneNumberServerStored = {
   url: string;
   timeoutSeconds: number;
   headerNames: string[];
+  messages: RuntimeMessageType[];
   networkPolicy: { staticEgressEnabled: boolean };
 };
 
@@ -142,6 +164,7 @@ export const DEFAULT_PHONE_NUMBER_SERVER: PhoneNumberServerStored = {
   url: "",
   timeoutSeconds: DEFAULT_TIMEOUT_SECONDS,
   headerNames: [],
+  messages: [],
   networkPolicy: { staticEgressEnabled: false },
 };
 
@@ -151,6 +174,8 @@ export function toStoredPhoneNumberServer(input: PhoneNumberServerInput): PhoneN
     timeoutSeconds: input.timeoutSeconds,
     // Submitted order is kept: it is user-meaningful and it is the order the request sends.
     headerNames: input.headers.map((header) => header.name),
+    // Catalog order, so one subscription has exactly one stored representation.
+    messages: normalizeRuntimeMessageSelection(input.messages as RuntimeMessageType[]),
     networkPolicy: { staticEgressEnabled: input.networkPolicy.staticEgressEnabled },
   };
 }
@@ -171,6 +196,7 @@ export function phoneNumberServerToInput(
     timeoutSeconds: stored.timeoutSeconds,
     credentialId,
     headers: stored.headerNames.map((name) => ({ name, value: "" })),
+    messages: [...stored.messages],
     networkPolicy: { staticEgressEnabled: stored.networkPolicy.staticEgressEnabled },
   };
 }
@@ -195,7 +221,8 @@ export function presentPhoneNumberServer(
  *
  * A row written before a field existed comes back missing it, and a row written by hand can
  * be anything at all. Reads go through here so a malformed document degrades to the safe
- * default -- no destination -- rather than reaching the runtime as a half-configuration.
+ * default -- no destination, no subscription -- rather than reaching the runtime as a
+ * half-configuration.
  */
 export function readStoredPhoneNumberServer(raw: unknown): PhoneNumberServerStored {
   const value = (raw ?? {}) as Partial<PhoneNumberServerStored>;
@@ -207,6 +234,10 @@ export function readStoredPhoneNumberServer(raw: unknown): PhoneNumberServerStor
     timeoutSeconds: timeout,
     headerNames: Array.isArray(value.headerNames)
       ? value.headerNames.filter((name): name is string => typeof name === "string" && name.length <= MAX_HEADER_NAME_LENGTH)
+      : [],
+    messages: Array.isArray(value.messages)
+      ? normalizeRuntimeMessageSelection(value.messages.filter((type): type is RuntimeMessageType =>
+          typeof type === "string" && isRuntimeMessageType(type)))
       : [],
     networkPolicy: { staticEgressEnabled: value.networkPolicy?.staticEgressEnabled === true },
   };

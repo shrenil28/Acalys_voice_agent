@@ -56,6 +56,7 @@ function harness(serverBody: unknown, messages: ResolvedToolMessage[] = [SILENT_
     staticFields: [], responseVariables: [], aliases: [], encryptedPaths: [], requireStaticEgress: false, credential: null,
     async: false, messages, protocol: "tool-call-envelope",
     sharedContext: { ...NO_SHARED_CONTEXT, conversation: true },
+    destination: "tool", signingSecret: null,
   };
   const version = snapshot();
   const tools = buildRuntimeToolSet(version, {

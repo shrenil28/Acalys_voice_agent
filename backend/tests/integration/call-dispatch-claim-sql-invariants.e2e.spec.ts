@@ -350,6 +350,38 @@ describe.sequential("Phase 1B.2.1 direct-SQL dispatcher invariants", () => {
     await expect(insertProvenance("callrr_prov_extra_key", {
       toolId: "tool_x", toolVersionId: "toolv_x", toolVersion: "v1", selectionMode: "latest", serverUrl: "https://evil.example.com",
     })).rejects.toMatchObject({ code: "23514" });
+
+    // A frozen Tool call route is exactly a destination kind and a URL hash (0091). Anything that
+    // could carry the URL itself, a header or a secret is refused by the route check, before the
+    // Tool version is even looked up. The value is cast from text so the database receives an
+    // ARRAY: bound as a JSON string it would be refused by the array check first, and these
+    // assertions would prove nothing about routes.
+    const insertRoute = (id: string, entry: unknown) => harness!.sql`
+      INSERT INTO call_runtime_resolutions (
+        id, org_id, call_id, assistant_id, assistant_version_id, assistant_version_label,
+        selected_by, tool_versions, warnings, resolved_at, created_at
+      ) VALUES (
+        ${id}, ${owner.orgId}, ${call.id}, ${owner.assistantId}, ${version.id}, ${version.label},
+        'current', ${JSON.stringify([entry])}::text::jsonb, '[]'::jsonb, now(), now()
+      )
+    `;
+    const hash = "a".repeat(64);
+    for (const [id, route] of [
+      ["callrr_route_url", { destination: "tool", urlHash: hash, url: "https://evil.example.com" }],
+      ["callrr_route_hash", { destination: "tool", urlHash: "https://evil.example.com" }],
+      ["callrr_route_kind", { destination: "organization_server", urlHash: hash }],
+      ["callrr_route_shape", "https://evil.example.com"],
+    ] as const) {
+      await expect(insertRoute(id, {
+        toolId: "tool_x", toolVersionId: "toolv_x", toolVersion: "v1", route,
+      }), id).rejects.toThrow(/tool route must record only a known destination and a URL hash/);
+    }
+
+    // A web Call has no phone number, so nothing may claim to route its Tool calls to one.
+    await expect(insertRoute("callrr_route_phone_on_web", {
+      toolId: "tool_x", toolVersionId: "toolv_x", toolVersion: "v1",
+      route: { destination: "phone_number_server", urlHash: hash },
+    })).rejects.toThrow(/a phone number tool route requires a Call placed through a phone number/);
   });
 
   it("rejects concurrency limit reduction below committed usage and any active counter forgery", async () => {

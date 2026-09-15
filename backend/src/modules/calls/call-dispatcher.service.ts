@@ -98,6 +98,7 @@ export type DispatchClaim = {
       selectionMode?: "latest" | "pinned";
       requestedVersion?: string | null;
       configHash?: string;
+      route?: { destination: "tool" | "assistant_runtime_server" | "phone_number_server"; urlHash: string };
     }>;
   };
 };
@@ -853,9 +854,11 @@ export class CallDispatcherService {
           // failure to resolve one throws into the existing catch below and dead-letters
           // before the lease -- a Call is never admitted with an account it cannot use.
           const providerAccounts = await this.callService.resolveProviderAccountsTx(tx, orgId, runtime, call.assistantOverrides);
+          // Tool call routing is frozen at the same instant, from the number this Call dials through.
+          const toolRoutes = await this.callService.toolCallRoutesTx(tx, orgId, runtime, call.phoneNumberId ?? null);
           [resolution] = await tx.insert(callRuntimeResolutions)
             .values(this.callService.runtimeResolutionValues(
-              call.id, runtime, admissionAuthorityNow, squadGraph, providerAccounts,
+              call.id, runtime, admissionAuthorityNow, squadGraph, providerAccounts, toolRoutes,
             ))
             .returning();
           // The structured-output revisions this Call runs, pinned in the SAME transaction that
@@ -925,8 +928,9 @@ export class CallDispatcherService {
             ? await this.callService.resolveSquadGraphTx(tx, orgId, call.squadId, "outbound", call.assistantId)
             : null;
           const providerAccounts = await this.callService.resolveProviderAccountsTx(tx, orgId, runtime, call.assistantOverrides);
+          const toolRoutes = await this.callService.toolCallRoutesTx(tx, orgId, runtime, call.phoneNumberId ?? null);
           const values = this.callService.runtimeResolutionValues(
-            call.id, runtime, admissionAuthorityNow, squadGraph, providerAccounts,
+            call.id, runtime, admissionAuthorityNow, squadGraph, providerAccounts, toolRoutes,
           );
           values.warnings = [
             ...values.warnings,

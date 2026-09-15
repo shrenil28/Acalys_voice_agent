@@ -60,7 +60,7 @@ describe("Phone number registration boundary", () => {
     const presented = presentPhoneNumber({ id: "pn_test", orgId: "org_a", provider: "twilio", number: twilio.number,
       sipUri: null, name: "Support", revision: 1, registrationStatus: "requires_setup", smsEnabled: false,
       providerSecretCiphertext: "ciphertext", providerSecretIv: "iv", providerSecretTag: "tag", providerSecretKeyVersion: 1,
-      server: { url: "", timeoutSeconds: 20, headerNames: [], networkPolicy: { staticEgressEnabled: false } },
+      server: { url: "", timeoutSeconds: 20, headerNames: [], messages: [], networkPolicy: { staticEgressEnabled: false } },
       serverCredentialId: null, inboundAssistantId: null, inboundSquadId: null,
       fallbackDestination: "",
       carrierProvisioningStatus: "not_provisioned", carrierDesiredRevision: null,
