@@ -25,6 +25,9 @@ export const CALL_ARTIFACT_LOG_EVENT_TYPES = [
   "tool.execution.started",
   "tool.execution.completed",
   "tool.execution.failed",
+  // An async Tool: accepted by the live session, then finished by the tool-execution worker.
+  "tool.execution.accepted",
+  "tool.execution.timed_out",
   "handoff.started",
   "handoff.completed",
   "handoff.rejected",
@@ -40,6 +43,14 @@ export const CALL_ARTIFACT_LOG_EVENT_TYPES = [
 export type CallArtifactLogEventType = (typeof CALL_ARTIFACT_LOG_EVENT_TYPES)[number];
 
 export const CALL_ARTIFACT_LOG_SCHEMA_VERSION = 1;
+
+/**
+ * The execution attempt reserved for events recorded outside any live execution of the Call -- an
+ * async Tool finishing after the caller hung up. Live executions use 1-1000 (claim refuses beyond),
+ * so a detached writer can never collide with a session's in-memory sequence, and its events order
+ * after every live attempt. Migration 0092 widens the database check to admit it.
+ */
+export const DETACHED_LOG_EXECUTION_ATTEMPT = 1001;
 
 export type CallArtifactLogOutcome = "success" | "failed" | "rejected" | "aborted" | "skipped";
 
@@ -95,6 +106,9 @@ const PAYLOAD_ALLOWLIST: Readonly<Record<CallArtifactLogEventType, readonly stri
   "tool.execution.started": ["toolName"],
   "tool.execution.completed": ["toolName", "characterCount", "endsCall"],
   "tool.execution.failed": ["toolName"],
+  // Sizes and status only. The async result itself is never recorded, like every other result.
+  "tool.execution.accepted": ["toolName"],
+  "tool.execution.timed_out": ["toolName"],
   "handoff.started": ["toolName", "fromMember"],
   "handoff.completed": ["toolName", "fromMember", "toMember", "enteredSquad", "handoffNumber"],
   "handoff.rejected": ["toolName", "fromMember", "decision"],
@@ -171,6 +185,18 @@ export function normalizeLogErrorCode(code: string | undefined, fallback = "runt
    */
   const candidate = raw.replace(/[.-]/g, "_");
   return ERROR_CODE_PATTERN.test(candidate) ? candidate : fallback;
+}
+
+/**
+ * Reduce a runtime identifier to something safe to use as a logical event key.
+ *
+ * A model-supplied tool-call id is a foreign string that reaches a database CHECK constraint.
+ * Normalizing it here means a strange one produces an ugly key rather than a rejected event or
+ * an injected value. Shared by the live session and detached writers, so one Tool call has one key.
+ */
+export function sanitizeLogicalKeyPart(value: string): string {
+  const cleaned = value.toLowerCase().replace(/[^a-z0-9._-]+/g, "_").slice(0, 64);
+  return cleaned || "unknown";
 }
 
 export function isCallArtifactLogEventType(value: string): value is CallArtifactLogEventType {

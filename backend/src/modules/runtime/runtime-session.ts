@@ -46,7 +46,7 @@ import { deriveEffectiveRecordingPlan } from "./recording/recording-plan.js";
 import type { RuntimeRecordingSink } from "./recording/runtime-recording-sink.js";
 import type { RuntimeArrivalSink } from "./arrivals/runtime-arrival-sink.js";
 import type { RuntimeActiveMemberSink } from "./effective-member/runtime-active-member-sink.js";
-import { normalizeLogErrorCode, type CallArtifactLogEventType, type CallArtifactLogOutcome } from "./logging/call-artifact-log-events.js";
+import { normalizeLogErrorCode, sanitizeLogicalKeyPart, type CallArtifactLogEventType, type CallArtifactLogOutcome } from "./logging/call-artifact-log-events.js";
 import { NOOP_CALL_ARTIFACT_LOGGER, type CallArtifactLogger } from "./logging/call-artifact-logger.js";
 import {
   isExecutionOwnershipFailure, type RuntimeContextHistorySink,
@@ -130,18 +130,6 @@ export type RuntimeSessionEnd = {
 
 type SessionState = "new" | "starting" | "running" | "stopping" | "stopped";
 const MAX_MODEL_RESPONSE_CHARACTERS = 250_000;
-
-/**
- * Reduce a runtime identifier to something safe to use as a logical event key.
- *
- * A model-supplied tool-call id is a foreign string that reaches a database CHECK constraint.
- * Normalizing it here means a strange one produces an ugly key rather than a rejected event or
- * an injected value.
- */
-function sanitizeLogicalKeyPart(value: string): string {
-  const cleaned = value.toLowerCase().replace(/[^a-z0-9._-]+/g, "_").slice(0, 64);
-  return cleaned || "unknown";
-}
 
 /** One log event type per artifact-facing conversation role. */
 const CONVERSATION_LOG_EVENTS: Readonly<Record<"user" | "assistant" | "tool" | "system", CallArtifactLogEventType>> = {
@@ -499,6 +487,14 @@ export class RuntimeSession {
   }
 
   /** Whether the member currently holding the call may produce customer log events. */
+  /**
+   * Who is speaking for the Call right now, for attributing work accepted now but finished later --
+   * an async Tool's outcome is logged under the member that accepted it, not whoever is active then.
+   */
+  activeLogAttribution(): { memberName: string | null; assistantVersionId: string | null } {
+    return { memberName: this.activeMemberName || null, assistantVersionId: this.activeAssistantVersionId };
+  }
+
   loggingEnabled(): boolean {
     return this.activeLoggingPlan.enabled;
   }
@@ -1087,9 +1083,12 @@ export class RuntimeSession {
         }
         const startFailure = await startSpeech;
         if (startFailure) throw startFailure.error;
+        // An accepted async Tool has not finished: its terminal event is recorded by the
+        // tool-execution worker, not here.
+        const toolPhase = outcome.accepted ? "accepted" : outcome.isError ? "failed" : "completed";
         await this.logEvent(
-          outcome.isError ? "tool.execution.failed" : "tool.execution.completed",
-          `${toolKey}:${outcome.isError ? "failed" : "completed"}`,
+          toolPhase === "accepted" ? "tool.execution.accepted" : toolPhase === "failed" ? "tool.execution.failed" : "tool.execution.completed",
+          `${toolKey}:${toolPhase}`,
           {
             outcome: outcome.isError ? "failed" : "success",
             // The tool boundary returns { output, isError, endsCall } and genuinely does not

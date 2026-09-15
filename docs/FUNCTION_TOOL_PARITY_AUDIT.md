@@ -231,6 +231,36 @@ Refusal
 - **Stricter than the pre-delivery Runtime Server note.** The Runtime Server design resolved secrets from current storage even for a Call pinned to an older version, before anything delivered to it. Delivery now also requires the current URL to match the routed one, so current secrets are only ever sent to the URL they are configured for.
 - **Dashboard.** The Assistant's Server URL section and the phone number's Server URL section each gain a "Receive tool calls" toggle, saved as the `runtime.tool.calls.requested` subscription. The existing Assistant "Server Messages" picker still keeps local state only and lists external wire names; binding it to the runtime message catalog is recorded as separate work, not done here.
 
+## P2: durable async execution (owner decisions, 15 September 2026)
+
+**The semantic.** Once Acalys tells the model an async action was accepted, ending the Call cannot revoke that acceptance. Aborting a client socket cannot undo a side effect that already reached the destination, so "cancel on Call end" would give neither real cancellation nor deterministic behaviour.
+
+```
+LIVE CALL                                  BACKGROUND EXECUTOR
+validate arguments and static fields       claim (SKIP LOCKED, hashed lease)
+persist tool_executions (accepted)         resolve destination and security again
+ACK the model                              dispatch once, within the remaining budget
+conversation continues                     persist terminal outcome, purge the request
+                                           append the outcome to the Call log
+CALL ENDS: media, model, STT and TTS stop. Accepted executions continue.
+```
+
+**Owner decisions:**
+- **The model gets an immediate acknowledgement.** The result is recorded in the Call log (state, duration, size) and never enters the conversation.
+- **No response contract on an async Tool.** Response variables and aliases are refused at publish. An already-published async version that has them is refused at admission (`async_tool_response_contract`).
+- **Detached and durable.** No conversation injection, no call-owned connection, no call-owned worker. The execution record is writable independently of the realtime session.
+- **Every async version is honoured.** The previous synchronous behaviour was the defect.
+
+**Details (chosen to the security and simplicity bar, not owner decisions):**
+- **`tool_executions` is the durable intent.** One row per model tool call (`unique (call_id, tool_call_id)`).
+  - It moves `accepted → dispatching → succeeded | failed | timed_out`.
+  - The deadline is the acceptance time plus the Tool's timeout, never more than 300 seconds, enforced by the database.
+- **The request is encrypted at rest and purged at the end.** The stored request (arguments after static fields, plus only the context sections the Tool's opt-ins and organization policy allowed at acceptance) is AES-GCM encrypted under an AAD binding the organization, Call and execution. It is deleted when the execution reaches a terminal state, and the database refuses a terminal row that still holds it. It is registered for key rotation.
+- **Destination and secrets resolve at dispatch.** The executor re-resolves the Tool through the same resolver the worker uses, so the P1b route, subscription and URL-hash revalidation and destination-scoped authentication all apply. Encrypted request paths are applied at dispatch with the credential resolved then.
+- **One attempt in P2.** Retry policy is P3. An executor that dies before dispatch has begun releases the execution for another worker. One that dies after dispatch began is recorded `failed` (`executor_lost`), never sent again, because the destination may already have acted.
+- **Call log.** The session records `tool.execution.accepted`. The executor appends `tool.execution.completed`, `tool.execution.failed` or `tool.execution.timed_out` under a reserved executor attempt, and only when logging was enabled for the member active at acceptance. `aborted` is added only when a platform or admin cancellation surface exists.
+- **Runs in a separate worker process** (`tool-execution-worker`), safe to run several of, with the same health and shutdown model as the Structured Output worker.
+
 ## Proposed slices
 
 | Slice | Scope |

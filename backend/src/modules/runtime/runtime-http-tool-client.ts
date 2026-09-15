@@ -17,19 +17,30 @@ export const MAX_TOOL_REQUEST_HEADER_BYTES = 32 * 1024;
 /** Hard ceiling regardless of the Tool's configured timeout, so one call cannot hold a turn. */
 export const MAX_TOOL_TIMEOUT_MS = 60_000;
 
+/**
+ * The ceiling for an async Tool's dispatch, which no caller waits on. Only the tool-execution
+ * worker asks for more than `MAX_TOOL_TIMEOUT_MS`, and never for more than this.
+ */
+export const MAX_ASYNC_TOOL_TIMEOUT_MS = 300_000;
+
 export type RuntimeHttpToolRequest = {
   url: string;
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   headers: Record<string, string>;
   body?: string;
   timeoutMs: number;
+  /**
+   * The ceiling `timeoutMs` is held to. Defaults to `MAX_TOOL_TIMEOUT_MS`; an async dispatch may
+   * raise it, never beyond `MAX_ASYNC_TOOL_TIMEOUT_MS`.
+   */
+  maxTimeoutMs?: number;
   /** Refuses unless the deployment has asserted fixed outbound egress. */
   requireStaticEgress?: boolean;
 };
 
 export type RuntimeHttpToolResult =
   | { outcome: "ok"; statusCode: number; body: string; truncated: boolean }
-  | { outcome: "error"; reason: string };
+  | { outcome: "error"; reason: string; timedOut?: true };
 
 export interface RuntimeHttpToolClient {
   send(input: RuntimeHttpToolRequest): Promise<RuntimeHttpToolResult>;
@@ -79,7 +90,8 @@ export class PinnedHttpToolClient implements RuntimeHttpToolClient {
 
     const url = new URL(input.url);
     const pinned = resolved.records[0]!;
-    const timeoutMs = Math.min(Math.max(input.timeoutMs, 1), MAX_TOOL_TIMEOUT_MS);
+    const ceilingMs = Math.min(Math.max(input.maxTimeoutMs ?? MAX_TOOL_TIMEOUT_MS, 1), MAX_ASYNC_TOOL_TIMEOUT_MS);
+    const timeoutMs = Math.min(Math.max(input.timeoutMs, 1), ceilingMs);
     const payload = input.body === undefined ? undefined : Buffer.from(input.body, "utf8");
     const staticAgent = input.requireStaticEgress
       ? new StaticEgressHttpsAgent(this.staticEgress!, {
@@ -93,6 +105,9 @@ export class PinnedHttpToolClient implements RuntimeHttpToolClient {
     return new Promise<RuntimeHttpToolResult>((resolve) => {
       let settled = false;
       let deadline: NodeJS.Timeout | undefined;
+      // Set by the deadline or inactivity timer, so a spent budget is reported as such rather than
+      // inferred from an error name that also describes a refused connection.
+      let timedOut = false;
       const finish = (result: RuntimeHttpToolResult): void => {
         if (settled) return;
         settled = true;
@@ -138,11 +153,21 @@ export class PinnedHttpToolClient implements RuntimeHttpToolClient {
 
       // Node's `timeout` is an inactivity timeout, not a wall clock. Without this a peer can
       // dribble one byte at a time and hold the caller's turn open indefinitely.
-      deadline = setTimeout(() => req.destroy(new Error("tool call deadline exceeded")), timeoutMs);
-      req.on("timeout", () => req.destroy(new Error("tool call timed out")));
+      deadline = setTimeout(() => {
+        timedOut = true;
+        req.destroy(new Error("tool call deadline exceeded"));
+      }, timeoutMs);
+      req.on("timeout", () => {
+        timedOut = true;
+        req.destroy(new Error("tool call timed out"));
+      });
       // The reason is deliberately the error NAME only: a transport error message can carry
       // the resolved address or other detail that has no business reaching a model context.
-      req.on("error", (error) => finish({ outcome: "error", reason: `transport error (${error.name || "Error"})` }));
+      req.on("error", (error) => finish({
+        outcome: "error",
+        reason: `transport error (${error.name || "Error"})`,
+        ...(timedOut ? { timedOut: true as const } : {}),
+      }));
       if (payload) req.write(payload);
       req.end();
     });

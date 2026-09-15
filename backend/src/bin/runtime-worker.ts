@@ -26,6 +26,7 @@ import { LogCaptureService } from "../modules/runtime/logging/log-capture.servic
 import { ContextSnapshotService } from "../modules/runtime/context-history/context-snapshot.service.js";
 import { deriveEffectiveLoggingPlan } from "../modules/runtime/logging/log-plan.js";
 import { RuntimeToolResolutionService } from "../modules/runtime/runtime-tool-resolution.service.js";
+import { ToolExecutionService } from "../modules/runtime/tool-execution.service.js";
 import { PinnedHttpToolClient } from "../modules/runtime/runtime-http-tool-client.js";
 import { parseStaticEgressConfiguration } from "../common/security/static-egress.js";
 import { buildRuntimeToolSet, runtimeToolSetIssues } from "../modules/runtime/runtime-tools.js";
@@ -285,6 +286,17 @@ async function execute(ctx: JobContext): Promise<void> {
         advertisedPublicAddresses: config.OUTBOUND_STATIC_EGRESS_PUBLIC_ADDRESSES,
       })),
       context: { callId: claim.admission.callId, sessionId: claim.admission.sessionId },
+      /**
+       * Durable acceptance for async Tools: persisted before the model is acknowledged, then carried
+       * out by the tool-execution worker whether or not this Call is still live. Read lazily at
+       * acceptance, so the member active at that moment decides logging and attribution.
+       */
+      asyncExecutions: application.get(ToolExecutionService).acceptorFor(() => ({
+        orgId: claim.admission.orgId,
+        callId: claim.admission.callId,
+        loggingEnabled: runtime?.loggingEnabled() ?? false,
+        ...(runtime?.activeLogAttribution() ?? { memberName: null, assistantVersionId: claim.admission.assistantVersionId }),
+      })),
     });
     // A Squad Call routes from the graph it was ADMITTED with. Built once, here, so no
     // database read happens mid-conversation and an edit cannot reroute a live caller.

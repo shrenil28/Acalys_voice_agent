@@ -1764,3 +1764,49 @@ Inherited destinations need an explicit subscription. Authentication is destinat
 | Backend unit suite (1792), backend and frontend typecheck, phone number detail behaviour (20, 2 new), frontend behaviour suite (461) | executed-pass |
 | Mutations R1–R7, R9–R13: routing ignores the subscription; the Runtime Server step skipped; the signature dropped; a subscription allowed without a URL; the URL hash not revalidated; the subscription not revalidated; the Tool's credential used at an inherited destination; the destination's headers dropped; the 60 s cap removed; the route not frozen at admission; a phone number route allowed on a phone-less Call (database); the signing secret not delivered | executed-fail as intended (each) |
 | Mutation R8: encrypted request paths allowed at an inherited destination | executed-fail as intended (1 test) |
+
+## Function Tool parity P2: durable async execution
+
+**Owner decisions (15 September 2026).** An async Function Tool acknowledges the model immediately. Its result is recorded in the Call log and never enters the conversation. An async Tool cannot declare response variables or aliases. Every async version is honoured.
+
+On Call end the owner's design is detached and durable: *once Acalys tells the model an async action was accepted, ending the Call cannot revoke that acceptance.* Aborting a client socket cannot undo a side effect that already reached the destination. The design is recorded in `docs/FUNCTION_TOOL_PARITY_AUDIT.md` under *P2*.
+
+**What changes:**
+- **Live session.**
+  - Arguments are validated and static fields applied before anything is stored.
+  - The execution is persisted through a durable acceptor, and only then is the model told "started … will not be reported".
+  - Nothing is sent from the session.
+  - Without an acceptor, an async Tool refuses rather than running synchronously.
+  - The session records `tool.execution.accepted`.
+- **Shared request path.** `sendToolRequest` covers request-field encryption, direct or envelope framing, idempotency, authentication, signing, sending and envelope decode. Synchronous calls and the executor both use it, so neither has a second copy of the transport rules.
+- **Migration 0092: `tool_executions`.**
+  - Each execution moves `accepted → dispatching → succeeded | failed | timed_out`, with one row per model call id.
+  - The deadline is acceptance plus the Tool's budget, at most 300 seconds, enforced by a check.
+  - At most one dispatch attempt.
+  - The request envelope is whole or absent. A terminal row holds no request, and a lease exists only while dispatching.
+  - Outcome codes come from a closed vocabulary.
+  - The Call log event-type check gains `tool.execution.accepted` and `tool.execution.timed_out`, and reserved execution attempt 1001 is admitted for detached writers.
+- **Stored request.** It holds the arguments after static fields, the context sections allowed at acceptance, and the non-sensitive identity: never a URL, header or credential. It is AES-GCM encrypted under an AAD binding organization, Call and execution, registered for key rotation, and purged at any terminal state.
+- **Executor** (`ToolExecutionService`, `tool-execution-worker`):
+  - It claims with `SKIP LOCKED` and hashed leases, and re-resolves the Tool through the live resolver, so P1b route revalidation and destination-scoped authentication apply.
+  - It dispatches once within what is left of the budget, through the pinned client with a 300-second ceiling, and completes by compare-and-swap.
+  - Lease recovery: if nothing was sent, the execution is released to `accepted`; if dispatch had begun, it is `failed` (`executor_lost`) and never sent again.
+  - Accepted work past its deadline becomes `timed_out` without being sent.
+  - The terminal event goes under reserved attempt 1001, and only when the member active at acceptance had logging on.
+- **Publish and admission.** Response variables and aliases on an async Tool are refused at publish. An already-published async version that has them is unresolvable (`async_tool_response_contract`). An inherited destination's timeout is capped at 300 seconds for async and 60 for synchronous.
+- **Deployment.** The executor is a separate process: `npm run tool-execution:worker` (development) or `tool-execution:worker:start` (built). The backend image's default command starts only the API, as for every other worker, so a deployment must run this worker for async Tools to be carried out.
+
+**Not in P2:** retries (P3); a platform or admin cancellation surface, and with it `aborted`; organization-fair claiming across tenants within one tick.
+
+| Check | Result |
+| --- | --- |
+| Async module spec (8): deadline and ceiling, remaining budget, acknowledgement text, dispatch classification, closed outcome vocabulary | executed-pass |
+| Acceptance spec (7): persists and acknowledges without sending; stores only policy-allowed sections and no configuration or secret (nothing under HIPAA, nothing for a direct Tool); refuses without an acceptor; surfaces a persistence failure; validates before persisting; synchronous Tools unchanged | executed-pass |
+| Publish spec: async Tools refuse response variables and aliases; synchronous keep them | executed-pass |
+| Migration contract (0092) and Call log taxonomy contract, which now reads the latest migration defining the constraint | executed-pass |
+| Durable execution integration (8): persisted before anyone is told, encrypted, with the database deadline; a repeated call id is the same execution; dispatched exactly once within budget, request purged, terminal event under attempt 1001; nothing logged when logging was off at acceptance; spent budget `timed_out`, error status `failed`; a vanished worker never causes a second send and unsent work is released; overdue work times out unsent; a Tool the Call does not resolve is refused unsent; the database refuses a finished row holding its request and a deadline beyond 300 seconds | executed-pass |
+| Encryption rotation integration (12) with the new domain; Call log artifact integration (14) | executed-pass |
+| Backend unit suite (1814), typecheck, lint; runtime Tool specs unchanged across the shared-path refactor (70) | executed-pass |
+| Mutations P2-1–P2-11 (integration baseline passed first): an async Tool runs in the session; no durable acceptor required; context policy ignored at acceptance; publish allows a response contract on an async Tool; claiming ignores the deadline; recovery re-sends dispatched work; an unresolvable Tool is dispatched; the logging-off gate removed; the 300 s ceiling not passed to the transport; a spent budget misclassified; a repeated call id creates a second execution | executed-fail as intended (each) |
+| Dashboard: an async Function Tool's editor says response variables and aliases do not apply and that publishing refuses them, and keeps both sections editable so existing entries can be removed; a synchronous Tool shows no note (behaviour, 2) | executed-pass |
+| Not yet test-covered: the resolver's `async_tool_response_contract` refusal (publish refuses such versions, so one cannot be created through the API); the session's `tool.execution.accepted` log event; the HTTP client's raised ceiling (the pinned client cannot reach a local server) | unverified |
