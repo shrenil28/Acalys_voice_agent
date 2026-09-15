@@ -5,7 +5,8 @@ import type {
 import { RuntimeProvisioningService } from "./runtime-provisioning.service.js";
 
 export class LiveKitWebCallTransportProvider implements CallTransportProvider {
-  readonly capabilities = { idempotentDispatch: "guaranteed" as const };
+  // Provisions a runtime room only; nothing here creates an outbound SIP participant, so it cannot dial.
+  readonly capabilities = { idempotentDispatch: "guaranteed" as const, outboundPhone: "unsupported" as const };
 
   constructor(private readonly runtime: RuntimeProvisioningService) {}
 

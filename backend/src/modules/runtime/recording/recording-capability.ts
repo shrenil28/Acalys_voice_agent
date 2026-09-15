@@ -16,6 +16,8 @@ export type RuntimeCapabilityReport = {
   readonly recordingEgress: "available" | "unavailable";
   /** The only field an operator needs: can this deployment produce a recording, yes or no. */
   readonly recordingOperational: boolean;
+  /** Whether this deployment can dial an outbound phone Call. */
+  readonly outboundPhone: "available" | "unavailable";
   readonly blockers: readonly string[];
 };
 
@@ -27,6 +29,13 @@ export type RuntimeCapabilityReport = {
  * environment variable could make recording work, and it cannot.
  */
 const PRODUCTION_RECORDING_STORAGE_IMPLEMENTED = false;
+
+/**
+ * There is no outbound phone transport in this build: the LiveKit transport provisions a runtime room and
+ * never creates an outbound SIP participant. A constant for the same reason as storage above -- no
+ * configuration can make dialing work (production readiness R4).
+ */
+const OUTBOUND_PHONE_TRANSPORT_IMPLEMENTED = false;
 
 export function runtimeCapabilityReport(config: AppEnv): RuntimeCapabilityReport {
   const realtime = config.RUNTIME_REALTIME_PROVIDER === "livekit" ? "available" : "unavailable";
@@ -41,6 +50,8 @@ export function runtimeCapabilityReport(config: AppEnv): RuntimeCapabilityReport
   if (realtime !== "available") blockers.push("realtime_provider_not_configured");
   if (recordingStorage !== "available") blockers.push("recording_storage_not_implemented");
   if (recordingEgress !== "available") blockers.push("recording_egress_unavailable");
+  const outboundPhone = OUTBOUND_PHONE_TRANSPORT_IMPLEMENTED ? "available" : "unavailable";
+  if (outboundPhone !== "available") blockers.push("outbound_phone_transport_not_implemented");
 
   return {
     realtime,
@@ -48,6 +59,7 @@ export function runtimeCapabilityReport(config: AppEnv): RuntimeCapabilityReport
     recordingStorage,
     recordingEgress,
     recordingOperational: recordingEgress === "available" && recordingStorage === "available",
+    outboundPhone,
     blockers,
   };
 }

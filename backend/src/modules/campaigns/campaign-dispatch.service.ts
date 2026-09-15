@@ -218,6 +218,14 @@ export class CampaignDispatchService {
   ): Promise<"dispatched" | "skipped" | "predial_failed" | "failed" | "deferred"> {
     const { campaign, contact, slot } = claim;
 
+    // A Campaign created before outbound dialing was refused must not retry a Call that can never
+    // ring: the contact ends without a Call, with a reason the customer can read (production readiness R4).
+    if (!this.calls.outboundPhoneAvailable()) {
+      await this.terminalizeContact(campaign, contact, slot, "contact.skipped",
+        "campaign.outbound-phone.unavailable", "outbound_phone_unavailable");
+      return "skipped";
+    }
+
     if (this.predial.isEnabled(campaign)) {
       const attempt = await this.predial.beginAttempt(campaign.orgId, contact.id);
       if (!attempt) {
@@ -447,7 +455,7 @@ export class CampaignDispatchService {
     slot: CampaignSlot,
     status: Extract<CampaignContactStatus, "contact.skipped" | "contact.predial-failed">,
     endedReason: string,
-    releaseReason: "predial_ineligible" | "predial_failed",
+    releaseReason: "predial_ineligible" | "predial_failed" | "outbound_phone_unavailable",
   ): Promise<void> {
     await this.database.db.transaction(async (tx) => {
       await tx.select({ id: campaigns.id }).from(campaigns)

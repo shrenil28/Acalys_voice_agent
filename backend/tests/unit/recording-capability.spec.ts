@@ -46,6 +46,17 @@ describe("runtime recording capability", () => {
       .toContain("realtime_provider_not_configured");
   });
 
+  it("reports outbound phone dialing as unavailable whatever the configuration, and names the blocker", () => {
+    // No transport in this build creates an outbound SIP participant, so no setting can make dialing work
+    // (production readiness R4). Saying so here is what keeps "outbound calls are implemented" from being read
+    // as "outbound calls work".
+    for (const realtime of ["livekit", "disabled"] as const) {
+      const report = runtimeCapabilityReport(config({ RUNTIME_REALTIME_PROVIDER: realtime }));
+      expect(report.outboundPhone).toBe("unavailable");
+      expect(report.blockers).toContain("outbound_phone_transport_not_implemented");
+    }
+  });
+
   it("carries no configuration values, endpoints or secrets", () => {
     // The endpoint serving this is unauthenticated, so the report must be capability names and
     // blocker codes only.

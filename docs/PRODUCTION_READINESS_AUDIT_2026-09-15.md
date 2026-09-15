@@ -302,6 +302,31 @@ These were not examined, and nothing above should be read as clearing them:
 | Live media through the upgraded plugins (real LiveKit, Deepgram, OpenAI and ElevenLabs) | unverified; part of R6 |
 - **Upstream change carried in.** 1.8.0 emits GenAI span content to configured OpenTelemetry exporters. Acalys configures none, so no call content leaves through telemetry. Confirm under R6 that no LiveKit Cloud observability is enabled in a real deployment.
 
+### R4 — outbound phone Calls refused (branch `phase/production-readiness-r4-refuse-outbound-phone`)
+
+- **Transport capability.** `CallTransportProvider.capabilities` gains `outboundPhone`.
+  - The LiveKit web transport declares `unsupported`: it provisions a runtime room and never creates an outbound SIP participant.
+  - The stub test double declares `supported` by default. Production already refuses the stub.
+- **One refusal point.** `CallService.assertPhoneNumberTx` refuses first, before the number lookup, with 422 `OUTBOUND_PHONE_CALLS_UNAVAILABLE`: "This deployment cannot place outbound phone calls yet. Web calls and inbound phone calls are unaffected."
+  - Every outbound door already passes through it: a single Call, a batch, a Campaign's numbers at creation, and a contact at dispatch.
+  - Refusing before the lookup means a missing number reveals nothing.
+- **Campaigns already running.** Dispatch checks the capability before pre-dial.
+  - A claimed contact ends as `contact.skipped` with `campaign.outbound-phone.unavailable` and no Call, and its slot is released with `outbound_phone_unavailable`.
+  - Without this, the admission error rolls back and leaves the contact pending, to be retried forever.
+- **Operators.** `/capabilities` reports `outboundPhone: "unavailable"` and the blocker `outbound_phone_transport_not_implemented`. It is a constant, because no configuration can make dialing work.
+- **Test harness.** `tests/setup-env.ts` selects the LiveKit transport, so every integration app now refused outbound phone Calls, and about 15 Call and Campaign suites broke.
+  - The integration helper builds every app with the real transport wrapped as able to dial. Dispatch, status and cancel delegate unchanged, standing in for the outbound transport a later round builds.
+  - The refusal suite overrides it with a transport that cannot dial.
+- **Local effect.** A local `.env` that selects LiveKit now refuses outbound phone Calls too, which is correct.
+
+| Check | Result |
+| --- | --- |
+| Refusal integration (6): a Call and a batch refused with no Call written; refused before resolving the number; a web Call still admitted; a phone Campaign refused before anything is stored; `/capabilities` reports the blocker; a Campaign created before the refusal has every contact skipped without a Call, its slots released, and nothing retried on the next tick | executed-pass |
+| Existing suites with the harness change: calls (7), Campaign orchestration (64), dispatch orchestrator (11), LiveKit SIP transport (34), Tool resolution (42) | executed-pass |
+| Unit: transport declarations (3), stub transport, capability report (13 with the stub and report specs); type-check; lint | executed-pass |
+| Mutations R4-M1 to R4-M5, each caught: admission no longer refusing; dispatch retrying a running Campaign's contacts; the LiveKit transport claiming it can dial; the capability blocker dropped; the refusal moved after the number lookup | executed-fail as intended (each) |
+| Outbound SIP dialing itself | not built; the next telephony round |
+
 ## Proposed order
 
 1. **R1** restores an independent gate; nothing else is provable without it.

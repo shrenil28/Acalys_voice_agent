@@ -58,6 +58,8 @@ export type SlotReleaseReason =
   | "window_expired"
   | "lease_expired"
   | "contact_not_eligible"
+  /** The deployment's Call transport cannot dial outbound phone numbers (production readiness R4). */
+  | "outbound_phone_unavailable"
   /** Claimed by a worker that began shutting down before it started on the contact. */
   | "worker_shutdown";
 

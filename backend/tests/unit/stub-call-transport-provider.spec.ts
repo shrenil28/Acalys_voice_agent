@@ -34,7 +34,9 @@ describe("StubCallTransportProvider", () => {
   });
 
   it("exposes its configured idempotency capability, defaulting to guaranteed", async () => {
-    expect(new StubCallTransportProvider().capabilities).toEqual({ idempotentDispatch: "guaranteed" });
-    expect(new StubCallTransportProvider({ idempotentDispatch: "unsupported" }).capabilities).toEqual({ idempotentDispatch: "unsupported" });
+    expect(new StubCallTransportProvider().capabilities).toEqual({ idempotentDispatch: "guaranteed", outboundPhone: "supported" });
+    expect(new StubCallTransportProvider({ idempotentDispatch: "unsupported" }).capabilities).toEqual({ idempotentDispatch: "unsupported", outboundPhone: "supported" });
+    // A test can model a deployment that cannot dial, which is what every real deployment is today.
+    expect(new StubCallTransportProvider({ outboundPhone: "unsupported" }).capabilities.outboundPhone).toBe("unsupported");
   });
 });

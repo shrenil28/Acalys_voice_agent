@@ -4,6 +4,13 @@ export const CALL_TRANSPORT_PROVIDER = Symbol("CALL_TRANSPORT_PROVIDER");
 
 export type TransportIdempotencyCapability = "guaranteed" | "best_effort" | "unsupported";
 
+/**
+ * Whether this transport can place an outbound phone Call. A transport that only provisions a runtime
+ * room cannot dial anyone, and admission refuses outbound phone Calls rather than dispatching one that
+ * never rings (production readiness R4).
+ */
+export type TransportOutboundPhoneCapability = "supported" | "unsupported";
+
 export type TransportDispatchInput = {
   attemptId: string;
   callId: string;
@@ -30,7 +37,7 @@ export type TransportCancelResult =
   | { outcome: "not_found" };
 
 export interface CallTransportProvider {
-  readonly capabilities: { idempotentDispatch: TransportIdempotencyCapability };
+  readonly capabilities: { idempotentDispatch: TransportIdempotencyCapability; outboundPhone: TransportOutboundPhoneCapability };
   dispatch(input: TransportDispatchInput): Promise<TransportDispatchResult>;
   getStatus(input: { providerIdempotencyKey: string; providerDispatchId: string | null }): Promise<TransportStatusResult>;
   cancel(input: { providerIdempotencyKey: string; providerDispatchId: string | null }): Promise<TransportCancelResult>;
