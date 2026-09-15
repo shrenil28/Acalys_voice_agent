@@ -33,6 +33,8 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
   private readonly logger = new Logger(TelephonyMaintenanceConsumer.name);
   private timer: NodeJS.Timeout | null = null;
   private stopped = true;
+  /** Ticks that threw since the last one that completed; what readiness reads (production readiness R8). */
+  private consecutiveFailures = 0;
 
   constructor(
     private readonly jobs: DurableJobService,
@@ -47,6 +49,7 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
 
   start(workerId: string): void {
     this.stopped = false;
+    this.consecutiveFailures = 0;
     this.scheduleNext(workerId, 0);
   }
 
@@ -56,13 +59,21 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     this.timer = null;
   }
 
+  /** Whether this worker can do its job now: not stopped, and recent ticks not all failing. */
+  healthSnapshot(): { stopped: boolean; consecutiveFailures: number } {
+    return { stopped: this.stopped, consecutiveFailures: this.consecutiveFailures };
+  }
+
   private scheduleNext(workerId: string, delayMs: number): void {
     if (this.stopped) return;
     // Self-scheduling, so a slow provider round trip cannot make two ticks overlap on one
     // instance. Deliberately not unref'd: this timer is what keeps the worker process alive.
     this.timer = setTimeout(() => {
       this.runOnce(workerId)
-        .catch((error) => this.logger.error({
+        .then(() => { this.consecutiveFailures = 0; })
+        .catch((error) => {
+          this.consecutiveFailures += 1;
+          this.logger.error({
           event: "telephony_worker_tick_failed",
           component: "telephony_maintenance_consumer",
           errorName: error instanceof Error ? error.name : typeof error,
@@ -70,7 +81,9 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
             error instanceof Error ? error.message : error,
             { fallback: "worker tick failed", limit: 300 },
           ),
-        }))
+          consecutiveFailures: this.consecutiveFailures,
+          });
+        })
         .finally(() => this.scheduleNext(workerId, env().TELEPHONY_WORKER_POLL_INTERVAL_MS));
     }, delayMs);
   }
