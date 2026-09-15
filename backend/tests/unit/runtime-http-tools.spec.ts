@@ -4,6 +4,7 @@ import type { AssistantVersionSnapshot } from "../../src/modules/assistants/assi
 import type { RuntimeHttpToolRequest, RuntimeHttpToolResult } from "../../src/modules/runtime/runtime-http-tool-client.js";
 import type { ResolvedRuntimeTool } from "../../src/modules/runtime/runtime-tool-resolution.service.js";
 import { buildRuntimeToolSet } from "../../src/modules/runtime/runtime-tools.js";
+import { NO_SHARED_CONTEXT } from "../../src/modules/runtime/tool-call-codecs.js";
 
 /**
  * Reusable HTTP Tools, as the session sees them.
@@ -45,6 +46,8 @@ function resolved(overrides: Partial<ResolvedRuntimeTool> = {}): ResolvedRuntime
     credential: null,
     async: false,
     messages: [],
+    protocol: "direct",
+    sharedContext: NO_SHARED_CONTEXT,
     ...overrides,
   };
 }

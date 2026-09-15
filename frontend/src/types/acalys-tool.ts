@@ -280,12 +280,26 @@ export type ResponseAlias = { id: string; from: string; to: string };
 
 export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 
+/** How a Function Tool's call travels to its server. Absent means direct. */
+export type ToolCallProtocol = "direct" | "tool-call-envelope" | "compatible-tool-call-envelope";
+
+export const TOOL_CALL_PROTOCOL_OPTIONS: { value: ToolCallProtocol; label: string }[] = [
+  { value: "direct", label: "Direct (send arguments as the request)" },
+  { value: "tool-call-envelope", label: "Tool-call envelope" },
+  { value: "compatible-tool-call-envelope", label: "Compatible tool-call envelope" },
+];
+
+/** Conversational context an envelope may share, each an explicit opt-in. Absent means none. */
+export type SharedToolContext = { customer: boolean; phoneNumber: boolean; conversation: boolean; variables: boolean };
+
+export const NO_SHARED_CONTEXT: SharedToolContext = { customer: false, phoneNumber: false, conversation: false, variables: false };
+
 export type FunctionConfig = {
   serverUrl: string;
   /** apiRequest only: the endpoint and verb it calls. */
   requestUrl: string;
   httpMethod: string;
-  /** Server request timeout, 1–300 seconds. */
+  /** Server request timeout: at most 60 seconds, or 300 for an async Tool. */
   timeoutSec: number;
   credential: string;
   headers: HttpHeader[];
@@ -294,6 +308,8 @@ export type FunctionConfig = {
   staticBodyFields: StaticBodyField[];
   responseVariables: ResponseVariable[];
   aliases: ResponseAlias[];
+  protocol?: ToolCallProtocol;
+  sharedContext?: SharedToolContext;
 };
 
 export const DEFAULT_FUNCTION: FunctionConfig = {

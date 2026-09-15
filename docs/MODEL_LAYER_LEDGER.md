@@ -1669,3 +1669,48 @@ Both need `assistant:write`. Assistant-restricted API keys are refused, as on As
 | Mutation A5: idempotency hash ignores the source | executed-fail as intended (1 test: the reused key replayed instead of conflicting) |
 | Mutation A6: restricted keys allowed to import | executed-fail as intended (1 test) |
 | Mutation A7: the create path's default Tools kept | executed-fail as intended (1 test) |
+
+## Function Tool parity P1a: tool-call envelope codecs and a least-privilege context
+
+**Why.** The reference Function Tool POSTs a tool-call envelope and reads `results[]`. Acalys sent only the arguments. Per `docs/FUNCTION_TOOL_PARITY_AUDIT.md` and the owner decisions of 15 September 2026, this is a missing Function Tool capability, not an import workaround.
+
+**What changes:**
+- **Protocol per Tool.** `fn.protocol` is `direct` (absent means direct), `tool-call-envelope` (native) or `compatible-tool-call-envelope`. No product concept is named after a vendor.
+  - Every protocol shares one runtime path: validation, static fields, encryption, credentials, SSRF-pinned transport and idempotency.
+  - Only the framing differs, in the pure module `runtime/tool-call-codecs.ts`.
+  - An envelope is always POSTed to the Tool's Server URL. A direct Tool keeps its request URL, method and output exactly as before.
+- **Context.** Execution identity is always sent: the call's id, type and status, and the Assistant's name and version.
+  - `fn.sharedContext` holds per-Tool opt-ins for customer, phone number, conversation and variables; absent means none.
+  - Each opt-in also needs organization policy: compliance mode `off` and privacy mode off. An unknown compliance mode shares nothing.
+  - Customer and phone-number fields are allowlisted.
+  - The conversation carries only non-empty user and assistant words, with no system prompt and no raw tool output.
+  - Variables never carry the protected roots (`call`, `assistant`, `customer`, `phoneNumber`, `transport`).
+  - Every section has a hard limit. When the whole envelope is too large, conversational sections are shed before the call fails; the tool call itself is never cut.
+- **Decode.** A result or error is taken only from the entry whose `toolCallId` matches this call. A non-2xx, truncated or non-JSON response, or one with no entry, becomes an error the model is told about, never a guessed result.
+  - Response variables are extracted from the returned result, not the envelope around it.
+  - A server spoken line replaces the configured complete or failed line, but only when its type matches the outcome.
+- **Publish.** A synchronous Function or API request Tool waits at most 60 seconds (async allows up to 300 when P2 lands).
+  - An envelope needs a Function Tool with a Server URL.
+  - The compatible envelope refuses the variables opt-in, because its schema has no field for variables.
+- **Integrity.** Both new fields are optional with no default, so the parsed-snapshot hash of every existing version is unchanged.
+- **Dashboard.** Server Settings gains a request-format selector and context opt-ins (Function Tools only). The timeout slider caps at 60 seconds unless the Tool is async.
+
+**Not in P1a:**
+- The destination fallback chain (P1b).
+- Async execution (P2).
+- Retry policy (P3).
+- Nested schemas and alias expressions (P4).
+- Rejection plans (P5).
+
+| Check | Result |
+| --- | --- |
+| Codec spec (11): native and compatible shapes; allowlists; policy denial under HIPAA, privacy mode and unknown compliance; per-section limits keep the newest messages; shedding; decode by `toolCallId`; outcome-matched spoken lines; unreadable responses never guessed | executed-pass |
+| Runtime envelope spec (6): POST with credentials, idempotency and static fields; error with server line; variables from the result; non-2xx; no context without a session; direct Tool unchanged | executed-pass |
+| Publish validation spec (4) and session spec (2): server line replaces the configured line and ends the turn; the session hands the call's context | executed-pass |
+| Integrity: a version without a protocol verifies unchanged and gains no field | executed-pass |
+| Backend unit suite (1778 tests), backend and frontend typecheck | executed-pass |
+| Mutations M1–M12 (policy gate, protected roots, `toolCallId` match, non-2xx, spoken-line type match, customer allowlist, shedding, system-hint end call, 60-second cap, compatible variables, server-line precedence, blank history) | executed-fail as intended (each) |
+| Mutation M13: envelope dispatch skipped | executed-fail as intended |
+| Resolution integration spec (33, 2 new): an envelope Tool resolves to its Server URL with its protocol and shared context while a direct Tool keeps its request URL and shares nothing; publish refuses a synchronous Tool over 60 seconds and an envelope Tool with no Server URL | executed-pass |
+| Mutation M14: envelope Tools resolve to the request URL | executed-fail as intended (1 test) |
+| Contract suite (104), including OpenAPI coverage of `ToolSharedContext` and the protocol fields | executed-pass |

@@ -1,0 +1,218 @@
+# Function Tool parity audit
+
+**Status:** accepted by the owner on 15 September 2026, with the decisions below. Where the proposed design further down disagrees with a decision, the decision wins.
+
+## Owner decisions (15 September 2026)
+
+1. **Wire format: an explicit per-Tool transport protocol and codec, with source-neutral names.**
+   - Internally every invocation stays a canonical Acalys ToolCall and ToolResult.
+   - A Function Tool selects either the **native Acalys tool-call envelope** or an **external-compatible tool-call envelope**, used when interoperability requires it.
+   - Acalys never exposes a "Vapi Tool" or "Vapi mode" as a product concept. Imported Vapi Tools simply map to the compatible codec automatically.
+   - The same secure HTTP transport, credentials, SSRF controls, idempotency and lifecycle handling serve every codec.
+2. **Timeout.**
+   - Synchronous Function calls stay hard-capped at **60 s**, because a caller waiting in silence for minutes is unacceptable in a realtime voice product.
+   - Up to **300 s** is allowed only for **async** execution, where the call is not blocked waiting for the response.
+   - An imported synchronous Tool asking for more than 60 s is neither clamped nor acknowledged. It is behaviour-changing, so the import **blocks** until the Tool is changed to 60 s or less, or explicitly converted to async.
+3. **Webhook context: a bounded, allowlisted, least-privilege contract.**
+   - **Always permitted:** non-sensitive execution identity.
+     - Call ID, type and status.
+     - The frozen Assistant identity and version.
+     - The Tool call's ID, name, schema and version.
+     - Safe runtime metadata.
+   - **Per-Tool opt-in, only where organization privacy and HIPAA policy also allow it:**
+     - customer PII;
+     - phone number;
+     - transcript and history;
+     - other conversational data.
+   - **`fullMessageHistoryEnabled` alone never authorizes external disclosure.**
+   - **Never sent:** protected variables, credentials, headers, secrets, raw provider tokens and internal artifacts.
+   - **Hard byte and count limits** apply to every context section.
+4. **Order:** P1 → P5, then import I3.
+
+## Why this audit exists
+
+**Owner direction (15 September 2026).** Vapi's Function-tool webhook contract is a missing capability of the canonical Acalys Function Tool. It is not an import workaround.
+- **Deterministic mapping.** Every materially useful Vapi Function field and behaviour must map deterministically onto the Acalys Function Tool.
+- **Close the gap with a codec.** Whatever protocol or codec abstraction closes the gap is added, while the existing architecture stays: secure pinned transport, immutable versions, credentials and runtime execution.
+- **Import follows parity.** Once parity is complete, the M2-import I3 step becomes a plain field-to-field mapping.
+
+**Sources.** Every claim below was checked, not recalled:
+- the Vapi OpenAPI spec (`https://api.vapi.ai/api-json`, SHA-256 `cdbbb874…`, the same spec the import inventory pins);
+- Vapi's docs `tools/custom-tools`, `tools/api-request-vs-function` and `server-url/events`;
+- the Acalys code as of `main` at `10c782c`.
+
+## The two Vapi tool types, as Vapi itself separates them
+
+| | API Request tool | Function tool |
+| --- | --- | --- |
+| Receives the call | The destination API, as a direct HTTP request | A server implementing the `tool-calls` webhook protocol, or a client-side event when there is no server |
+| Method | `GET`/`POST`/`PUT`/`PATCH`/`DELETE` | Always `POST` |
+| Input schema | Top-level `body` | `function.parameters` |
+| Static values | `parameters`, merged into the body; they override the model | `parameters`, merged into the function arguments; they override the model |
+| Success | 2xx with valid JSON; the JSON is the result | HTTP 200 with `results[]`, where each item has `toolCallId`, `name` and a string `result` |
+| Tool failure | Non-2xx or invalid JSON | HTTP 200 with the matching `results[].error` string |
+| Execution | Synchronous | Synchronous by default; `async: true` does not wait |
+
+The Acalys `apiRequest` Tool already matches the API Request column, and M2-import I3 maps it directly. This audit is about the Function column.
+
+## The Vapi Function contract
+
+**Request.** An HTTPS `POST` to the first available server URL, taken in this order: the tool's `server.url`, then the assistant's, then the phone number's, then the organization's. The body is:
+
+```json
+{ "message": {
+    "type": "tool-calls",
+    "timestamp": 1678901234567,
+    "toolCallList": [{ "id": "…", "type": "function", "function": { "name": "…", "arguments": "…" } }],
+    "toolWithToolCallList": [{ "type": "function", "function": { … }, "server": { … }, "messages": [ … ], "toolCall": { … } }],
+    "call": { … }, "assistant": { … }, "assistantVersion": "v3", "customer": { … }, "phoneNumber": { … },
+    "artifact": { "messages": [ … ] }, "chat": { … }
+} }
+```
+
+**Response.**
+
+```json
+{ "results": [{ "toolCallId": "…", "name": "…", "result": "…", "error": "…", "message": { "type": "request-complete" | "request-failed", "content": "…" }, "metadata": { … } }],
+  "error": "…" }
+```
+
+**Per-result behaviour** (from the spec's own descriptions):
+- **`result`** is added to conversation history. What is spoken is the first that exists of:
+  - the result's `message` of type `request-complete`;
+  - the tool's configured `request-complete` message;
+  - a model response.
+- **`error`** is handled the same way, with `request-failed` in place of `request-complete`.
+- **`metadata`** is sent to the client.
+
+**Server settings:**
+- **`timeoutSeconds`:** 1–300, default 20.
+- **`headers`:** a header that names `Authorization` overrides the credential, which the spec itself calls an anti-pattern.
+- **`credentialId`:** the credential used to authenticate the request.
+- **`backoffPlan`:** `fixed` or `exponential`, `maxRetries` 0–10 (default 0), `baseDelaySeconds` 0–10, `excludedStatusCodes`. Any non-2xx response is retried unless its status is excluded.
+- **`staticIpAddressesEnabled`:** send from fixed IP addresses.
+- **`encryptedPaths`:** fields in the request body to encrypt.
+
+**Tool settings:**
+- **`function`:** `name`, `description`, `strict`, and `parameters` as a full JSON Schema object.
+- **`async`:** the assistant continues without waiting.
+- **`parameters`:** static values; strings support Liquid templates.
+- **`variableExtractionPlan`:** a JSON-Schema `schema`, plus Liquid `aliases` that compose variables from other variables.
+- **`messages`:** the lifecycle messages.
+- **`rejectionPlan`:** conversation-state conditions that reject the call.
+
+**Beyond the webhook** (the `api-request-vs-function` doc):
+- a Function tool without a server URL emits a client-side `tool-calls` event through the Web SDK;
+- the webhook carries `call.monitor.controlUrl`, which lets the server drive live call control.
+
+## The canonical Acalys Function Tool today (verified)
+
+**Configuration.**
+- `apiType: "function"`, with `fn.serverUrl`, labelled "Server Settings" in the editor.
+- `fn.httpMethod`, `fn.timeoutSec` (1–300), `credential` (bearer, OAuth2 client-credentials or HMAC).
+- `fn.headers`, encrypted at rest and frozen per version by hash.
+- `fn.staticIps`, `fn.encryptedPaths`, `fn.staticBodyFields` (templated).
+- `fn.responseVariables` and `fn.aliases`, both path-based.
+- `parameters`, a flat property list: `strict` locks it and requires every property.
+- `async` and `messages`.
+- Immutable, hash-verified versions.
+
+**Runtime** (`executeHttpTool`, `PinnedHttpToolClient`):
+- **Request.** The model's arguments are validated against the published schema. Static fields are applied after the model's values. Configured paths are encrypted.
+- **Transport.** The arguments are sent directly: a JSON body for `POST`/`PUT`/`PATCH`, a query string otherwise. The request goes over a DNS-pinned HTTPS connection with no redirects. It carries an idempotency key per call and applies the configured authentication.
+- **Limits.** Request 256 KiB, response 64 KiB, and a hard wall-clock ceiling of 60 s.
+- **Result.** The model receives `HTTP <status>` followed by the body, and any non-2xx status is an error. Response variables are read from the response JSON.
+- **Speech.** Lifecycle messages are spoken through the trusted lane (M3B slice 4): start, delayed, then complete or failed, with `aiGenerated` treated as a hint.
+- **`async`** is stored, and only suppresses the start and failed lines.
+
+## Parity table
+
+Status meanings:
+- **✓** matches;
+- **◐** partial;
+- **✗** missing;
+- **—** belongs to another round, recorded there.
+
+| # | Vapi Function field or behaviour | Acalys today | Status | Proposed Acalys design |
+| --- | --- | --- | --- | --- |
+| F1 | `tool-calls` webhook request envelope | Arguments sent directly | ✗ | A **Tool call protocol** on the Function Tool (below) |
+| F2 | `results[]` response with `result`/`error` per `toolCallId` | Status plus raw body | ✗ | The same protocol's response codec |
+| F3 | Always `POST` | `fn.httpMethod` defaults to `GET`, so a Function Tool sends a query string | ✗ (existing defect) | The webhook protocol always sends `POST` |
+| F4 | Destination order: tool → assistant → phone number → organization | Tool URL only | ◐ | Tool `fn.serverUrl` → Assistant Runtime Server URL → phone number server URL. No organization runtime server exists, so the last step is recorded, not invented. |
+| F5 | `result` added to history; spoken override chain | Output is `HTTP <status>\n<body>` | ◐ | The decoded `result`/`error` becomes the Tool result; the result's `message` becomes a per-call complete/failed line in the trusted lane, ahead of the configured line |
+| F6 | `metadata` sent to the client | None | — | Web client round: carried on the runtime tool-result message |
+| F7 | `async: true` does not wait | Ignored | ✗ | Dispatch in the background, return an immediate "started" result to the model, and log the eventual outcome |
+| F8 | `timeoutSeconds` 1–300 (default 20) | Schema allows 1–300; runtime caps at 60 s | ◐ | **Owner decision:** raise the ceiling, or keep 60 s (a caller waits in silence) and steer long work to async |
+| F9 | `backoffPlan` retries | None | ✗ | `fn.retryPolicy`, reusing the Runtime Server retry policy shape; the per-call idempotency key makes retries safe; bounded by the turn |
+| F10 | `server.credentialId` (bearer, OAuth2, HMAC, custom) | Bearer, OAuth2, HMAC | ✓ (custom → M6) | Unchanged |
+| F11 | `server.headers` | Encrypted, version-frozen headers | ✓ | Unchanged; a header that shadows the credential stays refused (Acalys already refuses Vapi's own anti-pattern) |
+| F12 | `staticIpAddressesEnabled` | `fn.staticIps` | ✓ | Unchanged |
+| F13 | `encryptedPaths` | `fn.encryptedPaths` with credential encryption | ✓ | Under the webhook protocol, paths address the function arguments |
+| F14 | `function.name`, `description` | Tool name, description | ✓ | Unchanged |
+| F15 | `function.strict` | `strict` plus a locked schema | ✓ | Unchanged |
+| F16 | `function.parameters` as full JSON Schema (nested objects, arrays, formats) | Flat property list | ◐ | **Nested parameter schemas**: object properties and array items, validated at the runtime boundary. Benefits API Request Tools too. |
+| F17 | Static `parameters`, merged into the arguments with precedence over the model | `fn.staticBodyFields`, applied last | ✓ | Under the webhook protocol, merged into the function arguments |
+| F18 | `variableExtractionPlan.schema` | `fn.responseVariables`, by path | ◐ | Same model; under the webhook protocol, extraction reads the decoded `result` JSON |
+| F19 | `variableExtractionPlan.aliases` as Liquid expressions | `fn.aliases`, path to name | ◐ | Add an alias **expression** (Liquid over the extracted variables) beside the path form |
+| F20 | `messages`, the lifecycle lines | Spoken since M3B slice 4 | ◐ | Per-language variants (`contents[].language`) are missing; lands with M4 multilingual |
+| F21 | `rejectionPlan` | Handoff Tools have one; reusable Tools do not | ✗ | Reuse the handoff rejection plan and condition engine on reusable Tools |
+| F22 | Call context in the envelope (`call`, `assistant`, `customer`, `phoneNumber`, `artifact`, variables) | None | ✗ | A bounded, privacy-respecting context section (below); **owner decision** on its contents |
+| F23 | Several tools through one webhook, dispatched by name | One Tool, one URL | ✓ | Several Tools may share a server URL; the envelope carries name and id |
+| F24 | Client-side function tools (no server, Web SDK event) | None | — | Web client round |
+| F25 | Live call control through `call.monitor.controlUrl` | None | — | Telephony control round |
+
+## Proposed design: a Tool call protocol on the Function Tool
+
+**One new field, `fn.protocol`, with source-neutral values (owner decision 1):**
+- `"direct"`: today's behaviour, and the default for existing Tools, which stay byte-for-byte unchanged.
+- `"tool-call-envelope"`: the native Acalys tool-call envelope.
+- `"compatible-tool-call-envelope"`: the external-compatible envelope. Imported Tools get this value automatically.
+
+This is not a second Tool type. It is one declared choice inside the existing Function Tool, frozen into its immutable versions like every other field. Every protocol travels the same pinned transport with the same credentials, SSRF controls, idempotency and lifecycle speech.
+
+**Context opt-ins, `fn.sharedContext` (owner decision 3).** Each flag defaults to `false`:
+- `customer`;
+- `phoneNumber`;
+- `conversation`;
+- `variables` (never protected variables).
+
+At call time each flag is effective only if the organization's privacy and HIPAA policy also allows it. `fullMessageHistoryEnabled` alone authorizes nothing, and every section has a hard byte and count limit.
+
+**Timeout (owner decision 2).** `fn.timeoutSec` is capped at 60 for a synchronous Tool; up to 300 is valid only with `async`. The runtime enforces the same split.
+
+**A codec seam inside `executeHttpTool`.** A `ToolCallCodec` interface has two methods:
+- `encode(invocation, context) → { method, body }`;
+- `decode(status, body, toolCallId) → { result | error, spokenLine?, metadata? }`.
+
+It sits between argument preparation and transport. Everything around it stays exactly as it is: schema validation, static fields, path encryption, pinned transport, credentials, idempotency, size limits, response variables and the trusted-lane lifecycle speech.
+- **`DirectCodec`** is today's code moved behind the interface, so its behaviour is unchanged.
+- **`ToolCallsCodec`** is the Acalys canonical webhook protocol: the catalogue's `runtime.tool.calls.requested` message, which already declares a request-response contract.
+- **Vapi-compatible serializer.** The catalogue already records `wireCompatType: "tool-calls"` "for a future compatibility serializer". The Vapi wire shape above is that serializer, so a Vapi server keeps working unchanged.
+- **Owner decision:** whether the wire format is a per-Tool choice, or whether Acalys ships only the compatible shape.
+
+**Envelope context (F22).** Bounded and privacy-respecting, never secret:
+- **Always included:** the call id, type and status; the Assistant id, name and version; the tool call list and the tool definition.
+- **Conditionally included:**
+  - the customer number or name, only outside HIPAA and privacy mode;
+  - conversation messages, only when the Assistant keeps full message history and privacy mode is off;
+  - the call's variables, excluding protected ones.
+
+**Response decoding:**
+- **Success** is HTTP 2xx with valid JSON carrying `results[]`. The entry matching this call's `toolCallId` is used.
+- **Result versus error.** A `result` string is the Tool result. An `error` string makes it a failed result.
+- **Missing or invalid response.** A missing entry, a non-JSON body or a non-2xx status is a transport failure.
+- **Spoken override.** A `message` in the entry becomes this call's complete or failed line. It is server-owned and deterministic, so it is allowed in the trusted lane.
+- **Metadata** is kept for the web client round.
+
+## Proposed slices
+
+| Slice | Scope |
+| --- | --- |
+| P1 | Codec seam (behaviour-preserving) + `fn.protocol` + the `tool-calls` codec with Vapi-compatible wire + `POST` + destination order + result/error/spoken-line decoding + extraction from `result` + the editor protocol choice (F1–F5, F13, F17, F18, F22–F23) |
+| P2 | Async execution (F7) |
+| P3 | Retry policy (F9), and the timeout ceiling decision (F8) |
+| P4 | Nested parameter schemas and alias expressions (F16, F19) |
+| P5 | Rejection plan on reusable Tools (F21) |
+| Import I3 | Pure mapping onto the above, together with the already-direct `apiRequest`, `endCall` and `voicemail` Tools |
+
+Recorded in other rounds: F6 and F24 (web client), F20 (M4 multilingual), F25 (telephony control), custom credentials in F10 (M6).
