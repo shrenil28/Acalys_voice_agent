@@ -55,6 +55,7 @@ Still open: R6 (a staging environment), R9 (retention defaults), R10 (runtime sc
 | R13 | P2 | Exposure | Swagger UI and `/openapi.json` are served unauthenticated in every environment. |
 | R14 | P2 | Documentation | The status documents are stale and contradict themselves. |
 | R15 | P2 | Deferred from P5 | Squad handoff patterns are not bounded at publish, and the session is not tested end to end against the real resolved Tool set. |
+| R16 | P2 | Supply chain | `@scarf/scarf` 1.4.0, pulled in by `swagger-ui-dist`, runs a postinstall script (`report.js`) that sends install analytics from every CI and container build. |
 
 ### R1 — no canonical CI (P0)
 
