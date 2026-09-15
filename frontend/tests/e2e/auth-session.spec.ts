@@ -221,8 +221,9 @@ test.describe.serial("production auth/session stack", () => {
   test("login next restores the exact safe deep-link destination", async ({ page }) => {
     const account = await signup(page, "next-login");
     await apiPost(page, "/auth/logout");
-    await login(page, account.email, "/metrics?tab=latency");
-    await page.waitForURL((url) => url.pathname === "/metrics" && url.searchParams.get("tab") === "latency");
+    // A backed screen with a query string: Metrics, the previous target, is hidden until its API exists (R5).
+    await login(page, account.email, "/logs?tab=Calls");
+    await page.waitForURL((url) => url.pathname === "/logs" && url.searchParams.get("tab") === "Calls");
   });
 
   test("invalid credentials remain unauthenticated with the existing visible error", async ({ page }) => {

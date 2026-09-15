@@ -29,6 +29,7 @@ import {
   BuyCreditsIcon,
   SearchIcon,
 } from "@/components/dashboard/icons";
+import { isUnbackedRoute } from "@/lib/unbacked-routes";
 
 type NavItem = {
   label: string;
@@ -107,6 +108,19 @@ const NAV_GROUPS: NavGroup[] = [
     ],
   },
 ];
+
+/**
+ * Navigation without screens that have no server domain yet (production readiness R5). A flyout whose
+ * children are all hidden disappears, and so does a group left with nothing in it.
+ */
+const VISIBLE_NAV_GROUPS: NavGroup[] = NAV_GROUPS
+  .map((group) => ({
+    ...group,
+    items: group.items
+      .map((item) => (item.children ? { ...item, children: item.children.filter((child) => !isUnbackedRoute(child.href)) } : item))
+      .filter((item) => (item.children ? item.children.length > 0 : !isUnbackedRoute(item.href ?? ""))),
+  }))
+  .filter((group) => group.items.length > 0);
 
 type SidebarProps = {
   onOpenSearch?: () => void;
@@ -277,7 +291,7 @@ export function Sidebar({ onOpenSearch }: SidebarProps) {
 
           {/* Nav */}
           <nav className="sidebar-scroll-fade hide-scrollbar mt-2 flex-1 overflow-auto">
-            {NAV_GROUPS.map((group) => (
+            {VISIBLE_NAV_GROUPS.map((group) => (
               <div key={group.label} className="relative flex flex-col">
                 {!collapsed && (
                   <div className="sidebar-section-header mt-4 inline-flex w-full items-center gap-1 pl-1.5 first:mt-0">
@@ -393,7 +407,7 @@ export function Sidebar({ onOpenSearch }: SidebarProps) {
           style={{ top: flyout.top, left: collapsed ? 68 : 258 }}
           className="fixed z-[100] w-[220px] rounded-lg border border-zinc-700 bg-zinc-800 py-2 shadow-[0_16px_40px_-8px_rgba(0,0,0,0.8)]"
         >
-          {NAV_GROUPS.flatMap((g) => g.items)
+          {VISIBLE_NAV_GROUPS.flatMap((g) => g.items)
             .find((i) => i.label === flyout.label)
             ?.children?.map((child) => {
               const ChildIcon = child.icon;

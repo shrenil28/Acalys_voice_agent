@@ -327,6 +327,28 @@ These were not examined, and nothing above should be read as clearing them:
 | Mutations R4-M1 to R4-M5, each caught: admission no longer refusing; dispatch retrying a running Campaign's contacts; the LiveKit transport claiming it can dial; the capability blocker dropped; the refusal moved after the number lookup | executed-fail as intended (each) |
 | Outbound SIP dialing itself | not built; the next telephony round |
 
+### R5 — screens without a server hidden (branch `phase/production-readiness-r5-hide-unbacked-screens`)
+
+- **One switch.** `frontend/src/lib/unbacked-routes.ts` lists each hidden route prefix with its reason:
+  - Evals, Simulations, Metrics, Reporting Boards, Monitoring and Voice Library;
+  - the Billing, Integrations, Members and Profile settings.
+
+  Restoring a screen means deleting its entry.
+- **Routes.** All 21 pages under those prefixes call `hideIfUnbacked(ownRoute)` first. That renders the dashboard's not-found page through Next's `notFound()`, a Server Component API; all 21 pages are Server Components. The new root `app/not-found.tsx` keeps the dashboard theme.
+- **Navigation.** The sidebar, the command palette and the Settings tabs all read the same registry.
+  - A flyout whose children are all hidden disappears: Simulations, Monitoring.
+  - A group left empty disappears: TEST in the sidebar, ACCOUNT SETTINGS in Settings.
+- **Test retarget.** The Playwright deep-link test that returned to `/metrics?tab=latency` now uses `/logs?tab=Calls`, which proves the same safe-redirect behaviour on a backed screen.
+- **Not hidden.** Organization settings (server-backed) and every other backed screen. Composer (`/`) also has no server behind it, but it was not in the owner's list and is the landing page, so it waits for an owner decision.
+
+| Check | Result |
+| --- | --- |
+| Registry behaviour (5): every audited screen and its sub-routes hidden; backed screens and prefix look-alikes (`/metrics-export`) kept; queries and fragments ignored; not-found for a hidden page and nothing for a backed one; Settings offers only General Settings and drops the empty group | executed-pass |
+| Navigation render (3): the sidebar links every backed screen and no hidden one, dropping the empty flyouts and the TEST group; the command palette lists no hidden screen | executed-pass |
+| Structure (4): every page under a hidden prefix hides itself with its own route; no backed page is hidden; every navigation surface reads the registry | executed-pass |
+| Frontend typecheck and lint | executed-pass |
+| Mutations R5-M1 to R5-M6, each caught: unfiltered sidebar; palette filter removed; unfiltered Settings tabs; prefix match without a boundary; a hidden page not hiding itself; `hideIfUnbacked` not rendering not-found | executed-fail as intended (each) |
+
 ## Proposed order
 
 1. **R1** restores an independent gate; nothing else is provable without it.
