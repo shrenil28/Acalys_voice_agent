@@ -18,6 +18,21 @@ import {
 const client = new PinnedHttpToolClient();
 const base = { method: "POST" as const, headers: {}, timeoutMs: 1_000 };
 
+describe("PinnedHttpToolClient delivery evidence", () => {
+  it("marks a destination refused before any connection as never sent, so a retry cannot act twice", async () => {
+    // Refused at resolution: no socket was ever opened, so this request provably never left.
+    const result = await client.send({ ...base, url: "https://127.0.0.1/hook" });
+    expect(result).toMatchObject({ outcome: "error", notSent: true });
+  });
+
+  it("does not claim a request was never sent when it was refused for its own shape", async () => {
+    // Not a delivery question at all: resending the same malformed request changes nothing.
+    const result = await client.send({ ...base, url: "https://example.com/hook", headers: { "bad header": "x" } });
+    expect(result).toMatchObject({ outcome: "error" });
+    expect(result).not.toHaveProperty("notSent");
+  });
+});
+
 describe("PinnedHttpToolClient destination guard", () => {
   it("refuses a static-egress Tool when the deployment has not asserted fixed egress", async () => {
     const result = await client.send({

@@ -299,6 +299,68 @@ describe.sequential("durable async Tool executions", () => {
     expect(sent.length).toBe(sentBefore);
   });
 
+  describe("retrying an async execution by its Tool's policy (P3)", () => {
+    const retryPolicy = { strategy: "fixed", maxRetries: 2, baseDelaySeconds: 1, maxDelaySeconds: 1, nonRetryableStatusCodes: [] };
+    let retrying: { id: string; versionId: string };
+    let retryCall: { callId: string; assistantVersionId: string };
+
+    beforeAll(async () => {
+      // Waits between attempts are the policy's; the test does not spend real seconds on them.
+      executions.sleep = async () => undefined;
+      retrying = await publishedTool("send_retrying", {
+        serverUrl: TOOL_URL, protocol: "tool-call-envelope", timeoutSec: 120, retryPolicy,
+      }, { async: true });
+      retryCall = await callUsing([retrying.id], "Retrying Async Assistant");
+    });
+
+    async function runOnce(toolCallId: string, script: RuntimeHttpToolResult[]) {
+      const accepted = await executions.accept(
+        context(retryCall.callId, retryCall.assistantVersionId),
+        acceptance(retrying, toolCallId, retryCall.assistantVersionId, { toolName: "send_retrying" }),
+      );
+      const id = (accepted as { executionId: string }).executionId;
+      let calls = 0;
+      respond = (input) => input.body?.includes(toolCallId) ? script[Math.min(calls++, script.length - 1)]! : { outcome: "error", reason: "unexpected" };
+      const before = sent.length;
+      for (const claimed of (await executions.claim("it-retry-worker", { limit: 20, leaseMs: 60_000 })).filter((entry) => entry.row.id === id)) {
+        await executions.execute(claimed);
+      }
+      return { row: await readRow(id), sends: sent.slice(before).filter((entry) => entry.body?.includes(toolCallId)) };
+    }
+
+    const delivered = (toolCallId: string): RuntimeHttpToolResult =>
+      ({ outcome: "ok", statusCode: 200, body: JSON.stringify({ results: [{ toolCallId, result: "sent" }] }), truncated: false });
+
+    it("retries a 5xx within the budget and succeeds, with one idempotency key", async () => {
+      const { row, sends } = await runOnce("tc_retry_503", [
+        { outcome: "ok", statusCode: 503, body: "unavailable", truncated: false },
+        delivered("tc_retry_503"),
+      ]);
+      expect(row).toMatchObject({ state: "succeeded", outcomeCode: "delivered", attempts: 2, requestCiphertext: null });
+      expect(sends).toHaveLength(2);
+      expect(sends[1]!.headers["idempotency-key"]).toBe(sends[0]!.headers["idempotency-key"]);
+    });
+
+    it("retries requests that provably never reached the server", async () => {
+      const { row, sends } = await runOnce("tc_retry_unsent", [
+        { outcome: "error", reason: "transport error (Error)", notSent: true },
+        { outcome: "error", reason: "transport error (Error)", notSent: true },
+        delivered("tc_retry_unsent"),
+      ]);
+      expect(row).toMatchObject({ state: "succeeded", attempts: 3 });
+      expect(sends).toHaveLength(3);
+    });
+
+    it("never re-sends an execution whose outcome is unknown", async () => {
+      const { row, sends } = await runOnce("tc_retry_unknown", [
+        { outcome: "error", reason: "transport error (Error)" },
+        delivered("tc_retry_unknown"),
+      ]);
+      expect(row).toMatchObject({ state: "failed", outcomeCode: "unreachable", attempts: 1 });
+      expect(sends).toHaveLength(1);
+    });
+  });
+
   it("refuses a finished execution that still holds its request, and a deadline beyond 300 seconds", async () => {
     const accepted = await executions.accept(context(admitted.callId, admitted.assistantVersionId), acceptance(tool, "tc_constraints", admitted.assistantVersionId));
     const id = (accepted as { executionId: string }).executionId;

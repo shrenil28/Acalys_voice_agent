@@ -17,7 +17,8 @@ import { sanitizeLogicalKeyPart } from "./logging/call-artifact-log-events.js";
 import { LogCaptureService } from "./logging/log-capture.service.js";
 import { MAX_ASYNC_TOOL_TIMEOUT_MS, type RuntimeHttpToolClient } from "./runtime-http-tool-client.js";
 import { RuntimeToolResolutionService } from "./runtime-tool-resolution.service.js";
-import { sendToolRequest } from "./runtime-tools.js";
+import { attemptFailure, sendToolRequest, type ToolRequestSent } from "./runtime-tools.js";
+import { nextRetry } from "./tool-retry.js";
 import { toolExecutionRequestAad } from "./tool-execution-aad.js";
 
 /** The pinned HTTP client the executor dispatches with. A token so tests can supply a fake transport. */
@@ -25,8 +26,10 @@ export const TOOL_EXECUTION_HTTP_CLIENT = Symbol("TOOL_EXECUTION_HTTP_CLIENT");
 
 /** A stored request is the arguments plus bounded context sections; anything larger is refused at acceptance. */
 const MAX_STORED_REQUEST_BYTES = 1024 * 1024;
-/** How long past its deadline a dispatching execution's lease runs, so the one dispatch can report. */
+/** How long past its deadline a dispatching execution's lease runs, so the dispatch can report. */
 const LEASE_GRACE_SECONDS = 30;
+/** One dispatch plus at most ten retries, mirrored by `tool_executions_attempts_chk` (migration 0093). */
+const MAX_DISPATCH_ATTEMPTS = 11;
 
 type ExecutionRow = typeof toolExecutions.$inferSelect;
 
@@ -67,6 +70,9 @@ export class ToolExecutionService {
     private readonly logs: LogCaptureService,
     @Inject(TOOL_EXECUTION_HTTP_CLIENT) private readonly client: RuntimeHttpToolClient,
   ) {}
+
+  /** Waits between retries. Replaceable so a test can drive a retry schedule without real time passing. */
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
 
   /**
    * The acceptor a live session hands its Tool set. `context` is read at acceptance, so the member
@@ -194,31 +200,46 @@ export class ToolExecutionService {
     if (!dispatch) return;
 
     const startedAt = Date.now();
-    const sent = await sendToolRequest(tool, {
-      toolName: row.toolName,
-      toolCallId: row.toolCallId,
-      arguments: request.arguments,
-      client: this.client,
-      // Never shared across executions: a token is cached only for the lifetime of this dispatch.
-      oauthTokens: new Map(),
-      callId: row.callId,
-      // Identity only. The sections decided at acceptance are passed explicitly; nothing here would
-      // permit sharing more, because an unknown compliance mode never permits disclosure.
-      context: {
+    const budgetEndsAt = startedAt + dispatch.remainingMs;
+    // Never shared across executions: a token is cached only for the lifetime of this dispatch.
+    const oauthTokens = new Map<string, { value: string; expiresAt: number }>();
+    let retries = 0;
+    let sent: ToolRequestSent;
+    for (;;) {
+      sent = await sendToolRequest(tool, {
+        toolName: row.toolName,
+        toolCallId: row.toolCallId,
+        arguments: request.arguments,
+        client: this.client,
+        oauthTokens,
         callId: row.callId,
-        callType: request.identity.callType,
-        assistant: request.identity.assistant,
-        complianceMode: undefined,
-        privacyMode: true,
-        customer: null,
-        phoneNumber: null,
-        conversation: [],
-        variables: {},
-      },
-      sections: request.sections,
-      timeoutMs: dispatch.remainingMs,
-      maxTimeoutMs: MAX_ASYNC_TOOL_TIMEOUT_MS,
-    });
+        // Identity only. The sections decided at acceptance are passed explicitly; nothing here would
+        // permit sharing more, because an unknown compliance mode never permits disclosure.
+        context: {
+          callId: row.callId,
+          callType: request.identity.callType,
+          assistant: request.identity.assistant,
+          complianceMode: undefined,
+          privacyMode: true,
+          customer: null,
+          phoneNumber: null,
+          conversation: [],
+          variables: {},
+        },
+        sections: request.sections,
+        timeoutMs: Math.max(1, budgetEndsAt - Date.now()),
+        maxTimeoutMs: MAX_ASYNC_TOOL_TIMEOUT_MS,
+      });
+      // Retried only when the failure provably did not act; an unknown outcome is never re-sent.
+      const failure = attemptFailure(sent);
+      if (!failure || retries + 1 >= MAX_DISPATCH_ATTEMPTS) break;
+      const decision = nextRetry({ policy: tool.retryPolicy, retriesSoFar: retries, failure, remainingMs: budgetEndsAt - Date.now() });
+      if (!decision.retry) break;
+      await this.sleep(decision.delayMs);
+      // Only a worker still holding the lease may send again; a lost lease stops here, unsent.
+      if (!(await this.recordRetry(row, leaseToken, retries + 2))) return;
+      retries += 1;
+    }
     const durationMs = Date.now() - startedAt;
 
     const outcome: AsyncToolOutcome = sent.kind === "refused"
@@ -332,6 +353,21 @@ export class ToolExecutionService {
     // ends the execution without sending.
     await this.complete(row, leaseToken, { state: "timed_out", code: "deadline_exceeded" }, null);
     return null;
+  }
+
+  /** Records that attempt `attempt` is about to be sent, only while this worker still holds a live lease. */
+  private async recordRetry(row: ExecutionRow, leaseToken: string, attempt: number): Promise<boolean> {
+    const [updated] = await this.database.db.update(toolExecutions).set({
+      attempts: attempt,
+      updatedAt: sql`clock_timestamp()`,
+    }).where(and(
+      eq(toolExecutions.id, row.id),
+      eq(toolExecutions.state, "dispatching"),
+      eq(toolExecutions.leaseTokenHash, sha256Hex(leaseToken)),
+      sql`${toolExecutions.leaseExpiresAt} > clock_timestamp()`,
+      sql`${toolExecutions.deadlineAt} > clock_timestamp()`,
+    )).returning({ id: toolExecutions.id });
+    return Boolean(updated);
   }
 
   /** The terminal compare-and-swap: purges the request, releases the lease, and logs -- atomically. */

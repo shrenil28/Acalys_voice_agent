@@ -415,12 +415,24 @@ export const TOOL_SCHEMAS: Record<string, any> = {
     description: "Conversational context this Function Tool may share with its server, each an explicit opt-in. Effective only where the organization is not in HIPAA mode and the active Assistant is not in privacy mode; the call's execution identity is always shared. Protected variables, credentials, headers and secrets are never shared, and every section has a hard size limit.",
     properties: { customer: { type: "boolean" }, phoneNumber: { type: "boolean" }, conversation: { type: "boolean" }, variables: { type: "boolean", description: "Not available with compatible-tool-call-envelope, whose schema has no field for variables." } },
   },
+  ToolRetryPolicy: {
+    type: "object", additionalProperties: false,
+    required: ["strategy", "maxRetries", "baseDelaySeconds", "maxDelaySeconds", "nonRetryableStatusCodes"],
+    description: "Retries for a Function Tool request, in the same shape as the Assistant Runtime Server retry policy. Absent means no retries. Only a request that provably never reached the server, or a 429 or 5xx response not listed here, is retried; a timeout or dropped connection after sending, and any other 4xx, never is. A synchronous Tool's attempts and delays all fit inside its own timeout; an async execution's fit inside its deadline.",
+    properties: {
+      strategy: { type: "string", enum: ["fixed", "exponential"] },
+      maxRetries: { type: "integer", minimum: 0, maximum: 10 },
+      baseDelaySeconds: { type: "integer", minimum: 1, maximum: 60 },
+      maxDelaySeconds: { type: "integer", minimum: 1, maximum: 600, description: "The ceiling an exponential delay never exceeds. Must be at least baseDelaySeconds." },
+      nonRetryableStatusCodes: { type: "array", maxItems: 40, items: { type: "integer", minimum: 100, maximum: 599 } },
+    },
+  },
   ToolFunctionConfig: {
     type: "object", additionalProperties: false,
     required: ["serverUrl", "requestUrl", "httpMethod", "timeoutSec", "credential", "headers", "staticIps", "encryptedPaths", "staticBodyFields", "responseVariables", "aliases"],
     properties: {
       protocol: { type: "string", enum: ["direct", "tool-call-envelope", "compatible-tool-call-envelope"], description: "How a Function Tool call travels. Absent means direct: the arguments sent as they are. tool-call-envelope sends the native Acalys envelope; compatible-tool-call-envelope sends the external-compatible envelope. All use the same secure transport and credentials." },
-      sharedContext: { $ref: "#/components/schemas/ToolSharedContext" },
+      sharedContext: { $ref: "#/components/schemas/ToolSharedContext" }, retryPolicy: { $ref: "#/components/schemas/ToolRetryPolicy" },
       serverUrl: { type: "string", maxLength: 2048 },
       requestUrl: { type: "string", maxLength: 2048 },
       httpMethod: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"] },
@@ -578,7 +590,7 @@ TOOL_SCHEMAS.ToolVersionFunctionConfig = {
   required: ["serverUrl", "requestUrl", "httpMethod", "timeoutSec", "credential", "headers", "staticIps", "encryptedPaths", "staticBodyFields", "responseVariables", "aliases"],
   properties: {
     protocol: { type: "string", enum: ["direct", "tool-call-envelope", "compatible-tool-call-envelope"], description: "Absent on versions published before protocols existed, which are direct." },
-    sharedContext: { $ref: "#/components/schemas/ToolSharedContext" },
+    sharedContext: { $ref: "#/components/schemas/ToolSharedContext" }, retryPolicy: { $ref: "#/components/schemas/ToolRetryPolicy" },
     serverUrl: { type: "string", maxLength: 2048 }, requestUrl: { type: "string", maxLength: 2048 },
     httpMethod: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"] }, timeoutSec: { type: "integer", minimum: 1, maximum: 300 },
     credential: { type: "string", enum: ["none"], description: "Credential id is stored separately as credentialId on the snapshot." },
@@ -638,6 +650,6 @@ patch.properties.sms = { type: "object", additionalProperties: false, minPropert
 patch.properties.sip = { type: "object", additionalProperties: false, minProperties: 1, properties: { verb: { type: "string", enum: ["INFO", "MESSAGE", "NOTIFY"] }, headers: { $ref: "#/components/schemas/ToolSchemaBlock" }, bodyMode: { type: "string", enum: ["raw", "schema"] }, bodyRaw: { type: "string", maxLength: 32000 }, body: { $ref: "#/components/schemas/ToolSchemaBlock" } } };
 patch.properties.handoff = { type: "object", additionalProperties: false, minProperties: 1, properties: { destinations: { type: "array", maxItems: 100, items: { $ref: "#/components/schemas/ToolHandoffDestination" } } } };
 patch.properties.query = { type: "object", additionalProperties: false, minProperties: 1, properties: { knowledgeBases: { type: "array", maxItems: 50, items: { $ref: "#/components/schemas/ToolKnowledgeBase" } } } };
-patch.properties.fn = { type: "object", additionalProperties: false, minProperties: 1, properties: { protocol: { type: "string", enum: ["direct", "tool-call-envelope", "compatible-tool-call-envelope"] }, sharedContext: { $ref: "#/components/schemas/ToolSharedContext" }, serverUrl: { type: "string", maxLength: 2048 }, requestUrl: { type: "string", maxLength: 2048 }, httpMethod: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"] }, timeoutSec: { type: "integer", minimum: 1, maximum: 300 }, credential: { type: "string", minLength: 1, maxLength: 100 }, headers: { type: "array", maxItems: 100, items: { $ref: "#/components/schemas/ToolHttpHeader" } }, staticIps: { type: "boolean" }, encryptedPaths: { type: "array", maxItems: 500, items: { type: "string", maxLength: 1000 } }, staticBodyFields: { type: "array", maxItems: 250, items: { $ref: "#/components/schemas/ToolStaticBodyField" } }, responseVariables: { type: "array", maxItems: 250, items: { $ref: "#/components/schemas/ToolResponseVariable" } }, aliases: { type: "array", maxItems: 250, items: { $ref: "#/components/schemas/ToolResponseAlias" } } } };
+patch.properties.fn = { type: "object", additionalProperties: false, minProperties: 1, properties: { protocol: { type: "string", enum: ["direct", "tool-call-envelope", "compatible-tool-call-envelope"] }, sharedContext: { $ref: "#/components/schemas/ToolSharedContext" }, retryPolicy: { $ref: "#/components/schemas/ToolRetryPolicy" }, serverUrl: { type: "string", maxLength: 2048 }, requestUrl: { type: "string", maxLength: 2048 }, httpMethod: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"] }, timeoutSec: { type: "integer", minimum: 1, maximum: 300 }, credential: { type: "string", minLength: 1, maxLength: 100 }, headers: { type: "array", maxItems: 100, items: { $ref: "#/components/schemas/ToolHttpHeader" } }, staticIps: { type: "boolean" }, encryptedPaths: { type: "array", maxItems: 500, items: { type: "string", maxLength: 1000 } }, staticBodyFields: { type: "array", maxItems: 250, items: { $ref: "#/components/schemas/ToolStaticBodyField" } }, responseVariables: { type: "array", maxItems: 250, items: { $ref: "#/components/schemas/ToolResponseVariable" } }, aliases: { type: "array", maxItems: 250, items: { $ref: "#/components/schemas/ToolResponseAlias" } } } };
 patch.properties.integration = { type: "object", additionalProperties: false, minProperties: 1, properties: { mcpProtocol: { type: "string", enum: ["shttp", "sse"] }, spreadsheetId: { type: "string", maxLength: 512 }, sheetRange: { type: "string", maxLength: 512 }, calendarId: { type: "string", maxLength: 512 }, timezone: { type: "string", maxLength: 120 }, useCustomerPhone: { type: "boolean" } } };
 patch.properties.messages = { type: "array", minItems: 1, maxItems: 100, items: { $ref: "#/components/schemas/ToolMessage" } };

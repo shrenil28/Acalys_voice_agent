@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { RetryPolicySchema } from "../assistants/runtime-server.schemas.js";
 
 export const ToolApiTypeSchema = z.enum([
   "transferCall",
@@ -206,6 +207,13 @@ export const FunctionConfigSchema = z.object({
   protocol: z.enum(TOOL_CALL_PROTOCOLS).optional(),
   /** Absent means nothing conversational is shared. Optional for the same reason as `protocol`. */
   sharedContext: SharedToolContextSchema.optional(),
+  /**
+   * The Runtime Server retry policy shape, so Acalys has one retry vocabulary. Absent means no
+   * retries; optional with no default for the same reason as `protocol`. Only a request that never
+   * reached the server, or a 429/5xx not listed as non-retryable, is retried -- and a synchronous
+   * Tool's attempts and delays all fit inside its own timeout.
+   */
+  retryPolicy: RetryPolicySchema.optional(),
   serverUrl: z.string().max(2048),
   requestUrl: z.string().max(2048),
   httpMethod: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),

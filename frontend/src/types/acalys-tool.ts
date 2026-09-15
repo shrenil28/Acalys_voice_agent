@@ -310,6 +310,29 @@ export type FunctionConfig = {
   aliases: ResponseAlias[];
   protocol?: ToolCallProtocol;
   sharedContext?: SharedToolContext;
+  /** Retries for this Tool's request. Absent means no retries. */
+  retryPolicy?: ToolRetryPolicy;
+};
+
+/**
+ * The Runtime Server retry policy shape. Only a request that never reached the server, or a 429/5xx
+ * not listed as non-retryable, is retried; a synchronous Tool's attempts all fit inside its timeout.
+ */
+export type ToolRetryPolicy = {
+  strategy: "fixed" | "exponential";
+  maxRetries: number;
+  baseDelaySeconds: number;
+  maxDelaySeconds: number;
+  nonRetryableStatusCodes: number[];
+};
+
+/** What turning retries on starts from: a couple of short, fixed retries. */
+export const DEFAULT_TOOL_RETRY_POLICY: ToolRetryPolicy = {
+  strategy: "fixed",
+  maxRetries: 2,
+  baseDelaySeconds: 1,
+  maxDelaySeconds: 10,
+  nonRetryableStatusCodes: [],
 };
 
 export const DEFAULT_FUNCTION: FunctionConfig = {

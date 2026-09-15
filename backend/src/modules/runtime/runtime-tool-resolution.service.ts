@@ -36,6 +36,7 @@ import { assistantSecretAad } from "../assistants/assistant-secret-aad.js";
 import { phoneNumberServerHeaderAad } from "../phone-numbers/phone-number-secret.js";
 import { readStoredPhoneNumberServer } from "../phone-numbers/phone-number-server.schemas.js";
 import { MAX_ASYNC_TOOL_CALL_SECONDS } from "./async-tool-execution.js";
+import type { ToolRetryPolicy } from "./tool-retry.js";
 import {
   toolVersionEnvelopeHash,
   toolVersionHeaderAad,
@@ -84,6 +85,8 @@ export type ResolvedRuntimeTool = {
    * destination. Worker memory only, exactly like `headers` and `credential.secret`.
    */
   signingSecret: string | null;
+  /** The version's retry policy. Absent or null means no retries. */
+  retryPolicy?: ToolRetryPolicy | null;
 };
 
 /** Who a Call's inherited tool-call destinations belong to. */
@@ -606,6 +609,7 @@ export class RuntimeToolResolutionService {
         sharedContext: fn.sharedContext ?? NO_SHARED_CONTEXT,
         destination,
         signingSecret: inherited?.signingSecret ?? null,
+        retryPolicy: fn.retryPolicy ?? null,
       });
     }
 

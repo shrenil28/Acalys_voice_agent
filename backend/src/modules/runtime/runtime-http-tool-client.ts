@@ -40,7 +40,17 @@ export type RuntimeHttpToolRequest = {
 
 export type RuntimeHttpToolResult =
   | { outcome: "ok"; statusCode: number; body: string; truncated: boolean }
-  | { outcome: "error"; reason: string; timedOut?: true };
+  | {
+      outcome: "error";
+      reason: string;
+      timedOut?: true;
+      /**
+       * The request provably never reached the server: the failure happened before a TLS connection
+       * was established (DNS, connect or handshake). Absent means it may have been sent, so a retry
+       * could act twice. Decided from connection state, never inferred from an error message.
+       */
+      notSent?: true;
+    };
 
 export interface RuntimeHttpToolClient {
   send(input: RuntimeHttpToolRequest): Promise<RuntimeHttpToolResult>;
@@ -85,7 +95,8 @@ export class PinnedHttpToolClient implements RuntimeHttpToolClient {
     try {
       resolved = await resolvePublicHttpsAddresses(input.url);
     } catch (error) {
-      return { outcome: "error", reason: `unsafe destination: ${(error as Error).message}` };
+      // Resolution happens before any connection exists, so nothing was sent.
+      return { outcome: "error", reason: `unsafe destination: ${(error as Error).message}`, notSent: true };
     }
 
     const url = new URL(input.url);
@@ -108,6 +119,9 @@ export class PinnedHttpToolClient implements RuntimeHttpToolClient {
       // Set by the deadline or inactivity timer, so a spent budget is reported as such rather than
       // inferred from an error name that also describes a refused connection.
       let timedOut = false;
+      // Whether a TLS connection to the server was established, after which the request may have been
+      // written. A reused keep-alive socket is already connected when it is assigned.
+      let connected = false;
       const finish = (result: RuntimeHttpToolResult): void => {
         if (settled) return;
         settled = true;
@@ -153,6 +167,14 @@ export class PinnedHttpToolClient implements RuntimeHttpToolClient {
 
       // Node's `timeout` is an inactivity timeout, not a wall clock. Without this a peer can
       // dribble one byte at a time and hold the caller's turn open indefinitely.
+      req.on("socket", (socket) => {
+        const tls = socket as typeof socket & { connecting?: boolean; encrypted?: boolean };
+        if (!tls.connecting && socket.readyState === "open") {
+          connected = true;
+          return;
+        }
+        socket.once("secureConnect", () => { connected = true; });
+      });
       deadline = setTimeout(() => {
         timedOut = true;
         req.destroy(new Error("tool call deadline exceeded"));
@@ -167,6 +189,7 @@ export class PinnedHttpToolClient implements RuntimeHttpToolClient {
         outcome: "error",
         reason: `transport error (${error.name || "Error"})`,
         ...(timedOut ? { timedOut: true as const } : {}),
+        ...(connected ? {} : { notSent: true as const }),
       }));
       if (payload) req.write(payload);
       req.end();

@@ -124,7 +124,7 @@ export const HttpHeaderSchema = z.object({
     .refine(isSafeHttpFieldValue, { message: "Header value contains characters that are not valid in an HTTP field value." }),
 }).strict();
 
-const RetryPolicyObject = z.object({
+export const RetryPolicyObject = z.object({
   strategy: z.enum(["fixed", "exponential"]),
   maxRetries: z.number().int().min(0).max(10),
   baseDelaySeconds: z.number().int().min(1).max(60),
@@ -133,7 +133,8 @@ const RetryPolicyObject = z.object({
   nonRetryableStatusCodes: z.array(z.number().int().min(100).max(599)).max(40),
 }).strict();
 
-const RetryPolicySchema = RetryPolicyObject.superRefine((policy, ctx) => {
+/** The retry policy shape, shared with Function Tools (`fn.retryPolicy`): one retry vocabulary for Acalys. */
+export const RetryPolicySchema = RetryPolicyObject.superRefine((policy, ctx) => {
   if (policy.maxDelaySeconds < policy.baseDelaySeconds) {
     ctx.addIssue({
       code: "custom",
