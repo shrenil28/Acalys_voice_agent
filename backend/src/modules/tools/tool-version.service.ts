@@ -1159,6 +1159,7 @@ export class ToolVersionService {
       fn: state.document.fn,
       integration: state.document.integration,
       messages: state.document.messages,
+      ...(state.document.rejectionPlan ? { rejectionPlan: state.document.rejectionPlan } : {}),
       createdAt: tool.createdAt.toISOString(),
     };
   }

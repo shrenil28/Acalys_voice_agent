@@ -22,7 +22,9 @@ import { newId } from "../../common/security/ids.js";
 import { isPublicHttpsUrl, isSafeHttpFieldName, isSafeHttpFieldValue } from "../../common/security/outbound-http.js";
 import { requestHash, validateIdempotencyKey, type IdempotencyInput } from "../idempotency/idempotency.js";
 import { defaultToolDocument, TOOL_SEEDED_DESCRIPTIONS } from "./tool.defaults.js";
-import { toParameterJsonSchema } from "./parameter-schema.js";
+import { isBoundedPattern, toParameterJsonSchema } from "./parameter-schema.js";
+import { conditionLeaves } from "../conditions/condition.schemas.js";
+import { validateTemplate } from "../runtime/runtime-template.js";
 import { aliasExpressionIssue } from "../runtime/response-alias.js";
 import {
   ToolDocumentSchema,
@@ -135,8 +137,12 @@ export function stabilizeDocumentIds(document: ToolDocument, current?: ToolDocum
 }
 
 function mergeDocument(current: ToolDocument, patch: PatchToolInput): ToolDocument {
+  // A plan is replaced whole, and null removes it so the document carries no plan at all.
+  const { rejectionPlan: _currentPlan, ...withoutPlan } = current;
+  const rejectionPlan = patch.rejectionPlan === undefined ? current.rejectionPlan : patch.rejectionPlan ?? undefined;
   return ToolDocumentSchema.parse({
-    ...current,
+    ...withoutPlan,
+    ...(rejectionPlan ? { rejectionPlan } : {}),
     ...(patch.destinations !== undefined ? { destinations: patch.destinations } : {}),
     ...(patch.parameters !== undefined ? { parameters: patch.parameters } : {}),
     voicemail: patch.voicemail ? { ...current.voicemail, ...patch.voicemail } : current.voicemail,
@@ -165,6 +171,10 @@ export function toolHeaderAad(orgId: string, toolId: string, headerId: string): 
 export function toolDraftHeaderAad(orgId: string, toolId: string, draftId: string, headerId: string): string {
   return `acalys:tool-draft-header:${orgId}:${toolId}:${draftId}:${headerId}:value`;
 }
+
+/** The reusable Tool types whose runtime honours a rejection plan. */
+const REJECTION_PLAN_API_TYPES = new Set(["function", "apiRequest", "voicemail"]);
+const MAX_CONDITION_PATTERN_LENGTH = 1000;
 
 export function publishValidation(entity: any): Record<string, string> {
   const issues: Record<string, string> = {};
@@ -242,6 +252,24 @@ export function publishValidation(entity: any): Record<string, string> {
     if (property.name && !isSafeHttpFieldName(property.name)) {
       issues[`sip.headers.properties.${index}.name`] = "SIP header name must be a valid HTTP/SIP token.";
     }
+  }
+  // A rejection plan is policy the runtime must be able to enforce (P5): only on Tools that honour it, with
+  // patterns that stay bounded on a live turn and Liquid that parses.
+  const rejectionPlan = entity.rejectionPlan;
+  if (rejectionPlan?.mode === "on-condition") {
+    if (!REJECTION_PLAN_API_TYPES.has(entity.apiType)) {
+      issues.rejectionPlan = "Rejection plans run on Function, API Request and Voicemail Tools only.";
+    }
+    for (const { condition, path } of conditionLeaves(rejectionPlan.conditions ?? [])) {
+      const key = `rejectionPlan.conditions.${path.join(".")}`;
+      if (condition.kind === "regex" && !isBoundedPattern(condition.pattern, MAX_CONDITION_PATTERN_LENGTH)) {
+        issues[`${key}.pattern`] = "Pattern must be a valid regular expression without backreferences, lookbehind or nested repetition.";
+      }
+      if (condition.kind === "template" && !validateTemplate(condition.expression).valid) {
+        issues[`${key}.expression`] = "Expression is not valid Liquid.";
+      }
+    }
+    if (!validateTemplate(rejectionPlan.message ?? "").valid) issues["rejectionPlan.message"] = "Message is not valid Liquid.";
   }
   if (entity.apiType === "query") {
     entity.query.knowledgeBases.forEach((base: any, index: number) => {
@@ -650,6 +678,8 @@ export class ToolService {
       fn: state.document.fn,
       integration: state.document.integration,
       messages: state.document.messages,
+      // Present only when the Tool has one, so a Tool without a plan reads exactly as before.
+      ...(state.document.rejectionPlan ? { rejectionPlan: state.document.rejectionPlan } : {}),
       createdAt: row.createdAt.toISOString(),
     };
   }

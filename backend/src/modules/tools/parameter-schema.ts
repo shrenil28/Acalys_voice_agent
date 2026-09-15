@@ -48,8 +48,8 @@ const NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]{0,255}$/;
  * -- backreferences, lookbehind, a quantified group that contains a quantifier (`(a+)+`), and a
  * quantified alternation (`(a|ab)+`). The input length cap is the backstop for anything it misses.
  */
-export function isBoundedPattern(pattern: string): boolean {
-  if (!pattern || pattern.length > MAX_PATTERN_LENGTH) return false;
+export function isBoundedPattern(pattern: string, maxLength = MAX_PATTERN_LENGTH): boolean {
+  if (!pattern || pattern.length > maxLength) return false;
   try {
     new RegExp(pattern, "u");
   } catch {

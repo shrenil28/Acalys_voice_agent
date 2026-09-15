@@ -4,6 +4,7 @@ import { CaseSensitive, Info, Lock, Plus } from "lucide-react";
 import { Dropdown } from "../assistants/panel-primitives";
 import { ResponseAliasCard } from "./ResponseAliasCard";
 import { ToolCard } from "./ToolCard";
+import { RejectionPlanCard } from "../conditions/RejectionPlanCard";
 import { useStableRowKeys } from "./stable-row-keys";
 import { SchemaBuilder } from "./SchemaBuilder";
 import { AddButton, LinkButton, ResponseBodyCard, RowDelete } from "./FunctionSections";
@@ -344,6 +345,7 @@ export function ApiRequestSections({
       <ResponseBodyCard fn={fn} set={set} />
 
       <ResponseAliasCard fn={fn} set={set} />
+      <RejectionPlanCard tool={tool} onChange={onChange} />
     </>
   );
 }

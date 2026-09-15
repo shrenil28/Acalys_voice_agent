@@ -28,6 +28,8 @@ export const CALL_ARTIFACT_LOG_EVENT_TYPES = [
   // An async Tool: accepted by the live session, then finished by the tool-execution worker.
   "tool.execution.accepted",
   "tool.execution.timed_out",
+  // A reusable Tool call its rejection plan refused: nothing was sent, accepted or left. Not a failure.
+  "tool.execution.rejected",
   "handoff.started",
   "handoff.completed",
   "handoff.rejected",
@@ -109,6 +111,8 @@ const PAYLOAD_ALLOWLIST: Readonly<Record<CallArtifactLogEventType, readonly stri
   // Sizes and status only. The async result itself is never recorded, like every other result.
   "tool.execution.accepted": ["toolName"],
   "tool.execution.timed_out": ["toolName"],
+  // Which Tool, never which condition matched: the plan is the customer's policy.
+  "tool.execution.rejected": ["toolName"],
   "handoff.started": ["toolName", "fromMember"],
   "handoff.completed": ["toolName", "fromMember", "toMember", "enteredSquad", "handoffNumber"],
   "handoff.rejected": ["toolName", "fromMember", "decision"],

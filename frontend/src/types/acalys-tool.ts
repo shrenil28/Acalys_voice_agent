@@ -438,8 +438,36 @@ export type AcalysTool = {
   fn: FunctionConfig;
   integration: IntegrationConfig;
   messages: ToolMessage[];
+  /**
+   * When a call of this Tool is refused rather than performed. Absent means it never is; an update sends
+   * null to remove one, because an undefined field never reaches the server.
+   */
+  rejectionPlan?: RejectionPlan | null;
   createdAt: string;
 };
+
+/**
+ * Which message a regex tests: any, the first or the most recent, or one by index within its role --
+ * 0 is the first, -1 the most recent.
+ */
+export type ConditionPosition = "any" | "first" | "last" | number;
+
+/** The canonical runtime condition, shared with Squad handoffs. */
+export type RuntimeCondition =
+  | { kind: "regex"; pattern: string; role: "any" | "user" | "assistant" | "system"; position: ConditionPosition; negate: boolean }
+  | { kind: "template"; expression: string; negate: boolean }
+  | { kind: "group"; operator: "and" | "or"; conditions: RuntimeCondition[]; negate: boolean };
+
+export type RejectionPlan = {
+  mode: "never" | "on-condition";
+  conditions: RuntimeCondition[];
+  operator: "and" | "or";
+  message: string;
+};
+
+export const MAX_CONDITION_DEPTH = 4;
+export const MAX_CONDITIONS_PER_GROUP = 20;
+export const MAX_CONDITION_MESSAGE_POSITION = 200;
 
 export const TRANSFER_MODES: { value: TransferMode; label: string; hint: string }[] = [
   {
