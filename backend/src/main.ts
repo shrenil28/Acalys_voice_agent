@@ -10,6 +10,7 @@ import { FastifyAdapter, type NestFastifyApplication } from "@nestjs/platform-fa
 import { AppModule } from "./app.module.js";
 import { ApiExceptionFilter } from "./common/errors/api-exception.filter.js";
 import { configureApiDocs } from "./common/http/api-docs.js";
+import { installCrashOnlyHandlers } from "./common/process/crash-only.js";
 import { CallDispatchOrchestratorService } from "./modules/calls/call-dispatch-orchestrator.service.js";
 import { OutboxPublisherService } from "./modules/webhooks/outbox-publisher.service.js";
 import { RedisService } from "./common/redis/redis.service.js";
@@ -116,4 +117,7 @@ async function bootstrap(): Promise<void> {
   Logger.log(`Acalys API listening on ${config.HOST}:${config.PORT}`, "Bootstrap");
 }
 
+// Crash-only (production readiness R12): installed before anything can fail, so a failed boot and any later
+// unhandled rejection or uncaught exception end the same way -- one redacted line, then exit 1.
+installCrashOnlyHandlers({ component: "api" });
 await bootstrap();

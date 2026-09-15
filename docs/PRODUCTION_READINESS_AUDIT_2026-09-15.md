@@ -436,6 +436,32 @@ These were not examined, and nothing above should be read as clearing them:
 | Mutations R13-M1 to R13-M3, each caught: gate always on; `configureApiDocs` ignoring the gate; `main.ts` mounting Swagger directly | executed-fail as intended (each) |
 | The production image answering 404 on `/docs` when booted | unverified: exercised through the same seam in-process, not against a booted production container |
 
+### R12 — crash-only processes (branch `phase/production-readiness-r12-crash-only`)
+
+- **Before.** No process declared a policy. Node's default already exits on an unhandled rejection, but it prints the raw error and stack, which can carry a credential from an upstream SDK message. An uncaught exception followed the same unstated default.
+- **Policy.** `src/common/process/crash-only.ts`. On an unhandled rejection or an uncaught exception, a process:
+  - writes ONE final structured line: `event: process_crashed`, component, kind, error name, and a message redacted by `sanitizeDiagnosticMessage` and capped at 300 characters;
+  - then exits with 1.
+  - Work resumes from the lease heartbeat after the orchestrator restarts the process.
+- **Once only.** Later failures while the first is being reported are ignored. The process still exits if writing the final line itself throws. Installing twice is a no-op.
+- **Where.** The handlers are installed by:
+  - the API, before boot, so a failed boot goes through the same line; this was proven with a rejected top-level await;
+  - all six worker entry points, inside their "executed directly" guards, so importing a worker from a test installs nothing.
+- **Runtime worker.** Only its supervising process is covered. LiveKit runs each job in a child process that imports the module without passing the guard, so a job process's own failure policy remains LiveKit's.
+- **Not in R12:**
+  - The metric in the owner decision: there is no metrics library yet, so it lands with R7.
+  - Recording the policy in a deployment manifest: there is none in the repository.
+
+| Check | Result |
+| --- | --- |
+| Final line (unit, 2): names component and kind and never carries the credential; describes a non-Error value | executed-pass |
+| Shared handler (unit, 2): logs and exits once however many failures follow; still exits when writing the line throws | executed-pass |
+| Real child processes (4): an unhandled rejection, an uncaught exception, several failures in a row, and a rejected top-level await each end with exit 1, exactly one `process_crashed` line and no credential in the output; the process never outlives the failure | executed-pass |
+| Entry points (8): the API and every `*-worker.ts` install the policy under their own component name; the list covers every worker binary | executed-pass |
+| Backend lint and typecheck | executed-pass |
+| Mutations R12-M1 to R12-M5, each caught: the handler never exits; the message not redacted; the re-entry guard removed (caught by the in-process handler test; the child-process test alone could not see it, because the real exit ends the process first); installing twice; the files worker without the policy | executed-fail as intended (each) |
+| A crash inside a LiveKit job process | unverified: outside this policy (see above) |
+
 ## Proposed order
 
 1. **R1** restores an independent gate; nothing else is provable without it.
