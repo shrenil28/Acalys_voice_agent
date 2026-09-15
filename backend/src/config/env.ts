@@ -7,6 +7,11 @@ const EnvSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   PORT: z.coerce.number().int().min(1).max(65535).default(4100),
   HOST: z.string().default("0.0.0.0"),
+  /**
+   * Swagger UI (`/docs`) and the OpenAPI document (`/openapi.json`). Unset means on in development and test,
+   * and off in production; an explicit value wins in any environment (production readiness R13).
+   */
+  API_DOCS_ENABLED: z.enum(["true", "false"]).optional().transform((v) => (v === undefined ? undefined : v === "true")),
   DATABASE_URL: z.string().min(1),
   REDIS_URL: z.string().min(1).default("redis://localhost:6379"),
   DASHBOARD_ORIGIN: z.string().url(),

@@ -7,9 +7,9 @@ import rateLimit from "@fastify/rate-limit";
 import { Logger } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
 import { FastifyAdapter, type NestFastifyApplication } from "@nestjs/platform-fastify";
-import { SwaggerModule } from "@nestjs/swagger";
 import { AppModule } from "./app.module.js";
 import { ApiExceptionFilter } from "./common/errors/api-exception.filter.js";
+import { configureApiDocs } from "./common/http/api-docs.js";
 import { CallDispatchOrchestratorService } from "./modules/calls/call-dispatch-orchestrator.service.js";
 import { OutboxPublisherService } from "./modules/webhooks/outbox-publisher.service.js";
 import { RedisService } from "./common/redis/redis.service.js";
@@ -24,7 +24,6 @@ import {
 } from "./common/security/rate-limit.js";
 import { securityClientIp } from "./common/security/trusted-client-ip.js";
 import { trustProxyOption } from "./common/security/trusted-proxies.js";
-import { PHASE1_OPENAPI } from "./openapi/phase1-openapi.js";
 
 function requestId(headers: Record<string, string | string[] | undefined>): string {
   const incoming = headers["x-request-id"];
@@ -101,10 +100,7 @@ async function bootstrap(): Promise<void> {
     return payload;
   });
 
-  SwaggerModule.setup("docs", app, PHASE1_OPENAPI, {
-    jsonDocumentUrl: "/openapi.json",
-    swaggerOptions: { persistAuthorization: false },
-  });
+  configureApiDocs(app, config);
 
   await app.listen({ port: config.PORT, host: config.HOST });
 
