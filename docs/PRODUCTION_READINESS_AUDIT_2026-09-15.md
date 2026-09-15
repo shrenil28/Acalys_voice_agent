@@ -30,8 +30,12 @@ Every finding below comes with its evidence. Anything this audit did not examine
 | R5 | **Hide until built.** Screens with no server domain are removed from navigation and routes, and each is restored when its domain exists. |
 | Composer | **Keep for now (16 September 2026).** Composer (`/`) has no server behind it either, but it stays visible and is completed once more of the product is implemented. |
 | R2, R8, R11 | No decision needed. R2 goes first. |
+| R9 | **Short defaults the organization can extend (16 September 2026).** Content artifacts are deleted automatically after a default period unless the organization changes it, with a deletion flow and an audit record that keeps metadata but no content. The exact default periods are confirmed before R9 is built. |
+| R10 | **First release includes M4 (speech pipeline), M5 (transcriber and model fallbacks) and Knowledge Base retrieval at runtime (16 September 2026).** Provider breadth (M7) is not first-release scope. |
+| R12 | **Crash-only (16 September 2026).** On an unhandled rejection or uncaught exception, a process writes one final redacted log line and exits non-zero; the orchestrator restarts it, and work resumes from the lease heartbeat. Recorded in the deployment contract. |
+| R13 | **Off in production by environment (16 September 2026).** Swagger UI and `/openapi.json` are served in development and test, and not in production unless `API_DOCS_ENABLED=true`; disabled paths answer 404. |
 
-Still open: R6 (a staging environment), R9 (retention defaults), R10 (runtime scope), R12 (crash policy) and R13 (API documentation exposure).
+Still open: R6 (a staging environment).
 
 ## Findings, ranked
 
@@ -412,6 +416,25 @@ These were not examined, and nothing above should be read as clearing them:
 | Reporter against a local listener, after the fix | executed-pass: 0 requests; the reporter stops with "Scarf has been disabled via a package.json" |
 | Manifest opt-out (unit, 1) | executed-pass |
 | Mutation R16-M1: setting removed | executed-fail as intended: the unit test fails, and the reporter sends 1 event again |
+
+### R13 — API documentation exposure (branch `phase/production-readiness-r13-api-docs-exposure`)
+
+- **Gate.** `API_DOCS_ENABLED` is optional.
+  - Unset: Swagger UI (`/docs`) and `/openapi.json` are served in development and test, and not in production.
+  - An explicit `true` or `false` wins in any environment, so staging can mirror production.
+- **Off means never registered.** Both paths answer 404, identically to an unknown path, rather than 401 or 403, which would confirm they exist.
+- **One seam.** `configureApiDocs` in `src/common/http/api-docs.ts` is now the only place documentation is mounted, and `main.ts` calls it.
+- **No caller breaks.** Nothing in the product fetches the backend's `/docs` or `/openapi.json`. The dashboard links to the external documentation site. The contract tests read the OpenAPI definition from source, not over HTTP.
+- **Not in R13:** publishing the OpenAPI document as the public API reference. That is a documentation-site concern.
+
+| Check | Result |
+| --- | --- |
+| Gate (unit, 3): on by default in development and test; off by default in production; an explicit value wins either way | executed-pass |
+| Registered routes (unit, 2): with production defaults, `/docs` and `/openapi.json` answer 404 like an unknown path; where enabled, the UI answers 200 HTML and the document 200 JSON | executed-pass |
+| API process wiring (unit, 1): `main.ts` mounts documentation only through the gate | executed-pass |
+| Backend lint and typecheck | executed-pass |
+| Mutations R13-M1 to R13-M3, each caught: gate always on; `configureApiDocs` ignoring the gate; `main.ts` mounting Swagger directly | executed-fail as intended (each) |
+| The production image answering 404 on `/docs` when booted | unverified: exercised through the same seam in-process, not against a booted production container |
 
 ## Proposed order
 
