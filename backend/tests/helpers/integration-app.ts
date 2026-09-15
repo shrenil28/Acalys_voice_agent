@@ -1,6 +1,5 @@
 import "reflect-metadata";
 import cookie from "@fastify/cookie";
-import { NestFactory } from "@nestjs/core";
 import { Test } from "@nestjs/testing";
 import { FastifyAdapter, type NestFastifyApplication } from "@nestjs/platform-fastify";
 import postgres from "postgres";
@@ -9,6 +8,11 @@ import { ApiExceptionFilter } from "../../src/common/errors/api-exception.filter
 import { runMigrations } from "../../src/bin/migrate.js";
 import { configureCampaignCreateBodyLimit } from "../../src/modules/campaigns/campaign-create-body.js";
 import { configureFileUploadBodyParser } from "../../src/modules/files/file-upload-body.js";
+import { env } from "../../src/config/env.js";
+import { StubCallTransportProvider } from "../../src/modules/calls/adapters/stub-call-transport-provider.js";
+import { CALL_TRANSPORT_PROVIDER, type CallTransportProvider } from "../../src/modules/calls/call-transport-provider.js";
+import { LiveKitWebCallTransportProvider } from "../../src/modules/runtime/livekit-web-call-transport.provider.js";
+import { RuntimeProvisioningService } from "../../src/modules/runtime/runtime-provisioning.service.js";
 
 export async function recreateTestDatabase(): Promise<void> {
   const url = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
@@ -27,9 +31,38 @@ export async function recreateTestDatabase(): Promise<void> {
   await runMigrations(url);
 }
 
-export async function createIntegrationApp(): Promise<NestFastifyApplication> {
+/**
+ * The Call transport every integration app starts from: the one `CallModule` builds, able to dial.
+ *
+ * No transport in this build can dial an outbound phone number, so admission refuses outbound phone Calls
+ * (production readiness R4). The Call and Campaign suites test admission, dispatch and reconciliation
+ * mechanics that do not depend on a dialer, so they run against the REAL transport -- dispatch, status and
+ * cancel delegate unchanged -- declared able to dial, standing in for the outbound transport a later round
+ * builds. A suite that tests the refusal overrides this token with a transport that cannot dial.
+ */
+function dialingTransport(runtime: RuntimeProvisioningService): CallTransportProvider {
+  const real: CallTransportProvider = env().RUNTIME_REALTIME_PROVIDER === "livekit"
+    ? new LiveKitWebCallTransportProvider(runtime)
+    : new StubCallTransportProvider();
+  return {
+    capabilities: { ...real.capabilities, outboundPhone: "supported" },
+    dispatch: (input) => real.dispatch(input),
+    getStatus: (input) => real.getStatus(input),
+    cancel: (input) => real.cancel(input),
+  };
+}
+
+async function buildIntegrationApp(overrides: Array<{ token: unknown; value: unknown }>): Promise<NestFastifyApplication> {
+  let builder = Test.createTestingModule({ imports: [AppModule] })
+    .overrideProvider(CALL_TRANSPORT_PROVIDER)
+    .useFactory({ factory: dialingTransport, inject: [RuntimeProvisioningService] });
+  // Applied after the default, so a suite's own transport replaces it: overrides are keyed by token.
+  for (const override of overrides) {
+    builder = builder.overrideProvider(override.token as never).useValue(override.value);
+  }
+  const moduleRef = await builder.compile();
   const adapter = new FastifyAdapter({ logger: false, bodyLimit: 1024 * 1024 });
-  const app = await NestFactory.create<NestFastifyApplication>(AppModule, adapter, { logger: false });
+  const app = moduleRef.createNestApplication<NestFastifyApplication>(adapter, { logger: false });
   // Registered exactly as production does, from the same helper: an upload limit that
   // differed between the tests and the server would make the tests prove nothing.
   configureFileUploadBodyParser(app.getHttpAdapter().getInstance() as never);
@@ -39,6 +72,10 @@ export async function createIntegrationApp(): Promise<NestFastifyApplication> {
   await app.init();
   await app.getHttpAdapter().getInstance().ready();
   return app;
+}
+
+export async function createIntegrationApp(): Promise<NestFastifyApplication> {
+  return buildIntegrationApp([]);
 }
 
 export function sessionCookie(setCookie: string | string[] | undefined): string {
@@ -62,18 +99,5 @@ export function sessionCookie(setCookie: string | string[] | undefined): string 
 export async function createIntegrationAppWith(
   overrides: Array<{ token: unknown; value: unknown }>,
 ): Promise<NestFastifyApplication> {
-  let builder = Test.createTestingModule({ imports: [AppModule] });
-  for (const override of overrides) {
-    builder = builder.overrideProvider(override.token as never).useValue(override.value);
-  }
-  const moduleRef = await builder.compile();
-  const adapter = new FastifyAdapter({ logger: false, bodyLimit: 1024 * 1024 });
-  const app = moduleRef.createNestApplication<NestFastifyApplication>(adapter, { logger: false });
-  configureFileUploadBodyParser(app.getHttpAdapter().getInstance() as never);
-  configureCampaignCreateBodyLimit(app.getHttpAdapter().getInstance() as never);
-  await app.register(cookie as any);
-  app.useGlobalFilters(new ApiExceptionFilter());
-  await app.init();
-  await app.getHttpAdapter().getInstance().ready();
-  return app;
+  return buildIntegrationApp(overrides);
 }

@@ -1,4 +1,5 @@
-import { Injectable, Logger } from "@nestjs/common";
+import { Inject, Injectable, Logger } from "@nestjs/common";
+import { CALL_TRANSPORT_PROVIDER, type CallTransportProvider } from "./call-transport-provider.js";
 import { ARRIVAL_TRUTH_VERSION } from "../runtime/arrivals/arrival-identity.js";
 import { and, asc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { databaseAuthorityNow } from "../../common/db/authority-time.js";
@@ -89,7 +90,13 @@ export class CallService {
     private readonly toolResolution: RuntimeToolResolutionService,
     private readonly structuredOutputScheduling: StructuredOutputSchedulingService,
     private readonly structuredOutputArtifacts: StructuredOutputArtifactService,
+    @Inject(CALL_TRANSPORT_PROVIDER) private readonly transport: CallTransportProvider,
   ) {}
+
+  /** Whether this deployment's Call transport can dial an outbound phone number (production readiness R4). */
+  outboundPhoneAvailable(): boolean {
+    return this.transport.capabilities.outboundPhone === "supported";
+  }
 
   /**
    * Would a Call admitted for this Assistant right now be able to run?
@@ -1069,6 +1076,16 @@ export class CallService {
    * when what makes a number dialable changes.
    */
   async assertPhoneNumberTx(tx: any, orgId: string, phoneNumberId: string): Promise<void> {
+    // Checked first, before any lookup: no number is dialable while the transport cannot dial. Every
+    // outbound phone door -- a Call, a batch, a Campaign's numbers, a contact at dispatch -- asks here.
+    if (!this.outboundPhoneAvailable()) {
+      throw new ApiError(
+        422,
+        "OUTBOUND_PHONE_CALLS_UNAVAILABLE",
+        "This deployment cannot place outbound phone calls yet. Web calls and inbound phone calls are unaffected.",
+        {},
+      );
+    }
     const [row] = await tx.select({ id: phoneNumbers.id, registrationStatus: phoneNumbers.registrationStatus }).from(phoneNumbers).where(and(
       eq(phoneNumbers.id, phoneNumberId),
       eq(phoneNumbers.orgId, orgId),

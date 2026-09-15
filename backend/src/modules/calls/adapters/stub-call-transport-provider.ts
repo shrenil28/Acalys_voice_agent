@@ -4,6 +4,7 @@ import type {
   TransportDispatchInput,
   TransportDispatchResult,
   TransportIdempotencyCapability,
+  TransportOutboundPhoneCapability,
   TransportStatusResult,
 } from "../call-transport-provider.js";
 
@@ -16,7 +17,7 @@ export type StubCancelScript = TransportCancelResult | (() => TransportCancelRes
 // CallDispatchOrchestratorService.start(), which refuses to run against this adapter in
 // production.
 export class StubCallTransportProvider implements CallTransportProvider {
-  readonly capabilities: { idempotentDispatch: TransportIdempotencyCapability };
+  readonly capabilities: { idempotentDispatch: TransportIdempotencyCapability; outboundPhone: TransportOutboundPhoneCapability };
   readonly cancelCalls: Array<{ providerIdempotencyKey: string; providerDispatchId: string | null }> = [];
   readonly dispatchedKeys = new Set<string>();
 
@@ -25,8 +26,12 @@ export class StubCallTransportProvider implements CallTransportProvider {
   private readonly statusCallCounts = new Map<string, number>();
   private readonly cancelScripts = new Map<string, StubCancelScript>();
 
-  constructor(options: { idempotentDispatch?: TransportIdempotencyCapability } = {}) {
-    this.capabilities = { idempotentDispatch: options.idempotentDispatch ?? "guaranteed" };
+  constructor(options: { idempotentDispatch?: TransportIdempotencyCapability; outboundPhone?: TransportOutboundPhoneCapability } = {}) {
+    // A test double pretends to dial so outbound mechanics stay testable; production refuses this adapter.
+    this.capabilities = {
+      idempotentDispatch: options.idempotentDispatch ?? "guaranteed",
+      outboundPhone: options.outboundPhone ?? "supported",
+    };
   }
 
   scriptDispatch(key: string, script: StubDispatchScript): void {
