@@ -24,7 +24,9 @@ afterEach(async () => {
 
 async function createHarness(): Promise<Harness> {
   await recreateTestDatabase();
-  const app = await createIntegrationApp();
+  // The one suite that must see genuinely unverified accounts: everywhere else the helper confirms the
+  // address on signup, so those suites test their own behaviour rather than this gate.
+  const app = await createIntegrationApp({ verifyNewAccounts: false });
   return { app, database: app.get(Database) };
 }
 
