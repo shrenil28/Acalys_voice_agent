@@ -59,6 +59,7 @@ const PREFIX = {
   transactionalEmail: "mail",
   emailVerificationToken: "evt",
   passwordResetToken: "prt",
+  organizationInvitation: "inv",
 } as const;
 
 export type IdKind = keyof typeof PREFIX;

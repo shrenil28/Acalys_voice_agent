@@ -47,10 +47,12 @@ Where the two differ, this program's decisions stand: slice 2 verifies through a
 - A completed reset replaces the password, revokes EVERY session, clears the browser cookie, and confirms the address — an emailed link proves the same mailbox control verification proves.
 - Changing a password requires the current one, keeps the caller signed in, revokes every other session, and is allowed before the address is confirmed.
 
-## Slice 4 — Invitations, roles and members
+## Slice 4 — Invitations, roles and members (delivered)
 
-- Invite by email with one of the five roles; accept, decline, revoke and resend.
-- Member list, role change and removal, with the last owner protected.
+- Invite by address with one of the five roles; accept, decline, withdraw and resend. Re-inviting supersedes the live invitation, so one inbox never holds two redeemable links.
+- An invitation is redeemable only by the account holding the address it was sent to; anything no longer valid answers identically.
+- Member list, role change and removal. Only an owner grants or withdraws ownership, and the last owner can be neither demoted nor removed.
+- Removal ends that organization's sessions through the membership foreign key's cascade, leaving the member's other organizations untouched.
 - Every change is audited.
 
 ## Slice 5 — MFA (TOTP)
