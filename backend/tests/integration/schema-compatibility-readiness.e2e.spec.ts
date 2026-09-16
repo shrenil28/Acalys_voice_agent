@@ -157,8 +157,19 @@ describe.sequential("schema compatibility readiness", () => {
       },
       async () => {
         const body = (await inject({ method: "GET", url: "/readyz" })).body;
+        const parsed = JSON.parse(body) as { schema?: { missing?: unknown } };
+        const missing = Array.isArray(parsed.schema?.missing) ? (parsed.schema.missing as string[]) : [];
+
+        // Migration filenames are disclosed on purpose (see above), and a legitimate one may contain a word
+        // this scan looks for -- `0096_email_verification_tokens.sql` contains "token". They are therefore
+        // checked by SHAPE, so the field cannot become a leak vector, and the substring scan runs across
+        // everything else in the body at full strength.
+        for (const filename of missing) {
+          expect(filename, "the missing list may carry migration filenames and nothing else").toMatch(/^\d{4}_[a-z0-9_]+\.sql$/);
+        }
+        const withoutFilenames = missing.reduce((text, filename) => text.split(filename).join(""), body);
         for (const marker of ["postgres://", "password", "secret", "token", "@"]) {
-          expect(body.toLowerCase()).not.toContain(marker.toLowerCase());
+          expect(withoutFilenames.toLowerCase()).not.toContain(marker.toLowerCase());
         }
       },
     );
