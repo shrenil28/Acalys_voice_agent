@@ -12,6 +12,7 @@ import { ApiExceptionFilter } from "./common/errors/api-exception.filter.js";
 import { configureApiDocs } from "./common/http/api-docs.js";
 import { installCrashOnlyHandlers } from "./common/process/crash-only.js";
 import { CallDispatchOrchestratorService } from "./modules/calls/call-dispatch-orchestrator.service.js";
+import { EmailOutboxPublisherService } from "./modules/email/email-outbox-publisher.service.js";
 import { OutboxPublisherService } from "./modules/webhooks/outbox-publisher.service.js";
 import { RedisService } from "./common/redis/redis.service.js";
 import { env } from "./config/env.js";
@@ -112,6 +113,11 @@ async function bootstrap(): Promise<void> {
   if (config.OUTBOX_PUBLISHER_ENABLED) {
     const publisher = app.get(OutboxPublisherService);
     publisher.start(`outbox-${randomUUID()}`);
+  }
+  if (config.EMAIL_OUTBOX_PUBLISHER_ENABLED) {
+    // Production readiness R3: one process in a deployment delivers the transactional email queue.
+    const emails = app.get(EmailOutboxPublisherService);
+    emails.start(`email-${randomUUID()}`);
   }
 
   Logger.log(`Acalys API listening on ${config.HOST}:${config.PORT}`, "Bootstrap");

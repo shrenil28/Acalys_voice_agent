@@ -462,6 +462,28 @@ These were not examined, and nothing above should be read as clearing them:
 | Mutations R12-M1 to R12-M5, each caught: the handler never exits; the message not redacted; the re-entry guard removed (caught by the in-process handler test; the child-process test alone could not see it, because the real exit ends the process first); installing twice; the files worker without the policy | executed-fail as intended (each) |
 | A crash inside a LiveKit job process | unverified: outside this policy (see above) |
 
+### R3 slice 1 — EmailTransport and the transactional email outbox (branch `phase/production-readiness-r3-email-transport-outbox`)
+
+R3 is a program, not one change. The slices are in `docs/IDENTITY_R3_PROGRAM_PLAN.md`: this one ships the pipe every later slice sends through. No user-facing route changes.
+
+- **Seam.** `EmailTransport` plus an `EMAIL_TRANSPORT` token, modelled on `WEBHOOK_SENDER`. A failure states whether retrying could succeed, so the publisher never has to guess.
+- **Transports.** Generic SMTP (nodemailer, the owner's choice), and a log transport for development that opens no socket. Production refuses to boot with the log transport, because a queued verification that silently reaches nobody locks customers out.
+- **Enqueue in the caller's transaction.** A signup that rolls back sends nothing; a signup that commits cannot lose its verification message. Nothing in the request path talks to a mail server.
+- **Delivery.** One row claimed at a time under a lease, sent, then the outcome written back fenced on `claim_generation`. Exponential backoff with jitter for retryable failures; immediate dead letter for permanent ones; expired leases recovered rather than lost.
+- **No live link outlives delivery.** The body is cleared when a message is sent AND when it is dead-lettered, because a verification or reset link is a credential. The row keeps kind, recipient, state, attempts and timing.
+- **Publishing is off by default** and runs where a deployment turns it on, so API replicas do not all send the same queue.
+- **Not in slice 1:** message templates and any route that sends one; both land with verification in slice 2.
+
+| Check | Result |
+| --- | --- |
+| Transport behaviour (unit, 6): permanent rejections, authentication failures, temporary refusals, timeouts and no-reply connections classified; backoff grows and stays within 30 minutes; the log transport records the message and keeps the body out of the log | executed-pass |
+| Outbox behaviour (integration, 7): delivery clears the body; a rolled-back change sends nothing; a temporary failure keeps its body and waits; a permanent rejection dead-letters at once; a repeated request with the same key is one message; an expired lease is recovered; an expired publisher cannot undo the outcome of the one that took over | executed-pass |
+| Backend typecheck and lint | executed-pass |
+| Mutations R3-M1 to R3-M7, each caught: body not cleared on send; a permanent rejection retried; enqueue ignoring the caller's transaction; the idempotency guard removed; expired leases never recovered; a 5xx treated as retryable; outcome writes not fenced on the claim | executed-fail as intended (each) |
+| Delivery against a real SMTP server | unverified: exercised through the transport seam with a fake, never against a mail server |
+
+**On R3-M7.** The first attempt at that mutation silently failed to apply, so its green run proved nothing and was discarded rather than recorded. Re-run correctly, it showed the fence had no coverage at all, which is why the seventh integration test exists: an expired publisher's stale failure would otherwise send a delivered message back to `pending`, and since the body is cleared on delivery, the retry would deliver an empty message.
+
 ## Proposed order
 
 1. **R1** restores an independent gate; nothing else is provable without it.

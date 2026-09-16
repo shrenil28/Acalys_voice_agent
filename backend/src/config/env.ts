@@ -28,6 +28,22 @@ const EnvSchema = z.object({
   AUTH_LOGIN_FAILURE_LIMIT: z.coerce.number().int().min(5).max(1000).default(20),
   AUTH_LOGIN_FAILURE_WINDOW_SECONDS: z.coerce.number().int().min(60).max(86_400).default(600),
   AUTH_LOGIN_THROTTLE_KEY_SECRET: z.string().default(""),
+  /**
+   * Transactional email (production readiness R3). `log` reaches nobody and is refused in production; `smtp`
+   * is the generic transport the owner chose. The publisher is off by default, so a process only sends mail
+   * when a deployment says it is the one that should.
+   */
+  EMAIL_TRANSPORT: z.enum(["log", "smtp"]).default("log"),
+  EMAIL_OUTBOX_PUBLISHER_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  EMAIL_FROM_ADDRESS: z.string().default(""),
+  EMAIL_FROM_NAME: z.string().max(200).default("Acalys"),
+  EMAIL_SEND_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(15_000),
+  SMTP_HOST: z.string().default(""),
+  SMTP_PORT: z.coerce.number().int().min(1).max(65_535).default(587),
+  /** True for implicit TLS (port 465). False still requires STARTTLS on a non-local server. */
+  SMTP_SECURE: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  SMTP_USERNAME: z.string().default(""),
+  SMTP_PASSWORD: z.string().default(""),
   CREDENTIAL_MASTER_KEY_BASE64: z.string().min(1),
   /**
    * Additional decryption keys as `version:base64key` pairs, comma separated.
@@ -552,6 +568,15 @@ const EnvSchema = z.object({
       code: "custom",
       path: ["DASHBOARD_ORIGIN"],
       message: "Production dashboard origin must use HTTPS.",
+    });
+  }
+  // Production readiness R3: the log transport reaches nobody. A production process that queued a
+  // verification or a password reset and then dropped it would lock customers out silently.
+  if (value.EMAIL_TRANSPORT !== "smtp") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["EMAIL_TRANSPORT"],
+      message: "Production must send transactional email over SMTP. The log transport delivers nothing.",
     });
   }
 });
