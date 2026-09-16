@@ -161,7 +161,7 @@ export const sessions = pgTable(
     check("auth_sessions_token_hash_shape_chk", sql`${table.tokenHash} ~ '^[A-Za-z0-9_-]{43}$'`),
     check("auth_sessions_ip_hash_shape_chk", sql`${table.ipHash} IS NULL OR ${table.ipHash} ~ '^[A-Za-z0-9_-]{43}$'`),
     check("auth_sessions_user_agent_length_chk", sql`${table.userAgent} IS NULL OR char_length(${table.userAgent}) <= 1024`),
-    check("auth_sessions_revocation_state_chk", sql`(${table.state} = 'active' AND ${table.revokedAt} IS NULL AND ${table.revokedReason} IS NULL) OR (${table.state} = 'revoked' AND ${table.revokedAt} IS NOT NULL AND ${table.revokedReason} IN ('logout', 'logout_all', 'user_session_management', 'organization_switch', 'active_session_limit', 'idle_expired', 'absolute_expired', 'legacy'))`),
+    check("auth_sessions_revocation_state_chk", sql`(${table.state} = 'active' AND ${table.revokedAt} IS NULL AND ${table.revokedReason} IS NULL) OR (${table.state} = 'revoked' AND ${table.revokedAt} IS NOT NULL AND ${table.revokedReason} IN ('logout', 'logout_all', 'user_session_management', 'organization_switch', 'active_session_limit', 'idle_expired', 'absolute_expired', 'password_reset', 'password_change', 'legacy'))`),
     check("auth_sessions_expiry_after_creation_chk", sql`${table.expiresAt} > ${table.createdAt}`),
     check("auth_sessions_last_seen_window_chk", sql`${table.lastSeenAt} >= ${table.createdAt} AND ${table.lastSeenAt} <= ${table.expiresAt}`),
     check("auth_sessions_revoked_at_window_chk", sql`${table.revokedAt} IS NULL OR ${table.revokedAt} >= ${table.createdAt}`),
@@ -2065,6 +2065,31 @@ export const emailVerificationTokens = pgTable(
   (table) => [
     uniqueIndex("email_verification_tokens_hash_uidx").on(table.tokenHash),
     index("email_verification_tokens_user_idx").on(table.userId, table.createdAt),
+  ],
+);
+
+/**
+ * Password reset tokens, production readiness R3 slice 3 (migration 0097).
+ *
+ * Same rules as a session token: digest only, single use, short lived -- one hour, because unlike a
+ * verification link this one changes a password. `emailNormalized` binds the token to the address it was
+ * sent to, so a link mailed to a previous address cannot open the account after the address changes.
+ */
+export const passwordResetTokens = pgTable(
+  "password_reset_tokens",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    emailNormalized: text("email_normalized").notNull(),
+    tokenHash: text("token_hash").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true, mode: "date" }),
+    transactionalEmailId: text("transactional_email_id").references(() => transactionalEmails.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("password_reset_tokens_hash_uidx").on(table.tokenHash),
+    index("password_reset_tokens_user_idx").on(table.userId, table.createdAt),
   ],
 );
 

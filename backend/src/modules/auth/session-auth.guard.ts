@@ -33,6 +33,9 @@ const ALLOWED_WHILE_UNVERIFIED = [
   "/dashboard/v1/auth/logout-all",
   "/dashboard/v1/auth/sessions",
   "/dashboard/v1/auth/verify-email",
+  // Changing your own password is account security, not product activity: someone who has not confirmed
+  // their address yet must still be able to take their account back.
+  "/dashboard/v1/auth/password",
   // Switching creates nothing: it rotates the session into an organization this person is ALREADY a member
   // of. Refusing it would strand someone who belongs to several, for no gain. Creating an organization is a
   // different matter -- that is new tenant state, so it stays refused until the address is confirmed.
