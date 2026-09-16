@@ -570,14 +570,24 @@ const EnvSchema = z.object({
       message: "Production dashboard origin must use HTTPS.",
     });
   }
-  // Production readiness R3: the log transport reaches nobody. A production process that queued a
-  // verification or a password reset and then dropped it would lock customers out silently.
-  if (value.EMAIL_TRANSPORT !== "smtp") {
-    ctx.addIssue({
-      code: "custom",
-      path: ["EMAIL_TRANSPORT"],
-      message: "Production must send transactional email over SMTP. The log transport delivers nothing.",
-    });
+  // Production readiness R3: the log transport reaches nobody, so the process that DELIVERS the queue must
+  // have a real one. This is scoped to that process on purpose: workers and API replicas that only enqueue
+  // (or never touch email at all) must still boot on a deployment that has not configured SMTP yet. Mail
+  // then waits in the outbox, visible as pending rows, instead of every process refusing to start.
+  if (value.EMAIL_OUTBOX_PUBLISHER_ENABLED) {
+    if (value.EMAIL_TRANSPORT !== "smtp") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["EMAIL_TRANSPORT"],
+        message: "A production process that publishes the email outbox must send over SMTP. The log transport delivers nothing.",
+      });
+    }
+    if (!value.SMTP_HOST) {
+      ctx.addIssue({ code: "custom", path: ["SMTP_HOST"], message: "SMTP_HOST is required where the email outbox is published." });
+    }
+    if (!value.EMAIL_FROM_ADDRESS) {
+      ctx.addIssue({ code: "custom", path: ["EMAIL_FROM_ADDRESS"], message: "EMAIL_FROM_ADDRESS is required where the email outbox is published." });
+    }
   }
 });
 
