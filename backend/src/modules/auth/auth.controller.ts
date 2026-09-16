@@ -8,8 +8,9 @@ import { securityClientIp } from "../../common/security/trusted-client-ip.js";
 import { parseWith } from "../../common/validation/zod.js";
 import { env } from "../../config/env.js";
 import { clearSessionCookie, setSessionCookie } from "./auth.cookies.js";
-import { CreateOrganizationSchema, LoginSchema, SessionIdSchema, SignupSchema, SwitchOrganizationSchema, VerifyEmailSchema } from "./auth.schemas.js";
+import { CreateOrganizationSchema, LoginSchema, PasswordChangeSchema, PasswordResetConfirmSchema, PasswordResetRequestSchema, SessionIdSchema, SignupSchema, SwitchOrganizationSchema, VerifyEmailSchema } from "./auth.schemas.js";
 import { EmailVerificationService } from "./email-verification.service.js";
+import { PasswordResetService } from "./password-reset.service.js";
 import { AuthService } from "./auth.service.js";
 import { SessionAuthGuard } from "./session-auth.guard.js";
 
@@ -21,6 +22,16 @@ const LOGIN_ROUTE_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1_000;
  */
 const VERIFY_RESEND_RATE_LIMIT_MAX = 5;
 const VERIFY_RESEND_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1_000;
+/**
+ * Asking for a reset mails an address that did not ask for it, so the budget is per hour and modest. It is
+ * also the lever someone would pull to find registered addresses, and a shared budget gives nothing away:
+ * every caller is refused at the same point regardless of which addresses they tried.
+ */
+const PASSWORD_RESET_RATE_LIMIT_MAX = 5;
+const PASSWORD_RESET_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1_000;
+/** Completing a reset is guessing-adjacent: the token is the secret, so attempts are capped tightly. */
+const PASSWORD_RESET_CONFIRM_RATE_LIMIT_MAX = 20;
+const PASSWORD_RESET_CONFIRM_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1_000;
 
 @ApiTags("Dashboard Auth")
 @Controller("dashboard/v1/auth")
@@ -29,6 +40,7 @@ export class AuthController {
   constructor(
     @Inject(AuthService) private readonly auth: AuthService,
     @Inject(EmailVerificationService) private readonly verification: EmailVerificationService,
+    @Inject(PasswordResetService) private readonly passwords: PasswordResetService,
   ) {}
 
   @Post("signup")
@@ -128,6 +140,54 @@ export class AuthController {
     // Accepted either way, and the response never says whether a message was actually queued: an already
     // verified account is not a fact worth exposing on a rate-limited route.
     return { ok: true, alreadyVerified: result.alreadyVerified };
+  }
+
+  @Post("password-reset/request")
+  @HttpCode(202)
+  @RouteConfig({
+    rateLimit: {
+      max: PASSWORD_RESET_RATE_LIMIT_MAX,
+      timeWindow: PASSWORD_RESET_RATE_LIMIT_WINDOW_MS,
+      groupId: "auth-password-reset",
+    },
+  })
+  async requestPasswordReset(@Body() body: unknown, @Req() request: FastifyRequest) {
+    const input = parseWith(PasswordResetRequestSchema, body);
+    await this.passwords.request(input.email, { requestId: request.id });
+    // Accepted, always. Whether that address has an account is not something this route will tell anyone.
+    return { ok: true };
+  }
+
+  @Post("password-reset/confirm")
+  @HttpCode(200)
+  @RouteConfig({
+    rateLimit: {
+      max: PASSWORD_RESET_CONFIRM_RATE_LIMIT_MAX,
+      timeWindow: PASSWORD_RESET_CONFIRM_RATE_LIMIT_WINDOW_MS,
+      groupId: "auth-password-reset-confirm",
+    },
+  })
+  async confirmPasswordReset(@Body() body: unknown, @Req() request: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
+    const input = parseWith(PasswordResetConfirmSchema, body);
+    await this.passwords.confirm(input, { requestId: request.id });
+    // Every session is gone, including any this browser held: the reply clears the cookie rather than
+    // leaving a credential that authenticates nothing.
+    clearSessionCookie(reply);
+    return { ok: true };
+  }
+
+  @Post("password/change")
+  @HttpCode(200)
+  @UseGuards(SessionAuthGuard)
+  async changePassword(
+    @Body() body: unknown,
+    @Req() request: FastifyRequest,
+    @CurrentPrincipal() principal: Principal,
+  ) {
+    const input = parseWith(PasswordChangeSchema, body);
+    await this.passwords.change(principal, input, { requestId: request.id });
+    // The caller's own session survives; every other one is revoked.
+    return { ok: true };
   }
 
   @Post("create-organization")

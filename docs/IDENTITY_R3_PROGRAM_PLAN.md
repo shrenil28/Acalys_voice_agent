@@ -40,11 +40,12 @@ The repository contains `Acalys_IAM/` (gitignored): a production-grade authentic
 
 Where the two differ, this program's decisions stand: slice 2 verifies through a single-use link rather than the emailed OTP code that specification describes.
 
-## Slice 3 — Password reset and change
+## Slice 3 — Password reset and change (delivered)
 
-- Reset request, always answering the same way whether or not the address exists.
-- Hashed, single-use, expiring tokens; every session revoked on a completed reset.
-- Password change for a signed-in user requires the current password.
+- Requesting a link answers the same way for a registered address, an unknown one and a disabled account, and mails only the first.
+- Digest-only, single-use, one-hour tokens bound to the address they were sent to; asking again expires the previous link.
+- A completed reset replaces the password, revokes EVERY session, clears the browser cookie, and confirms the address — an emailed link proves the same mailbox control verification proves.
+- Changing a password requires the current one, keeps the caller signed in, revokes every other session, and is allowed before the address is confirmed.
 
 ## Slice 4 — Invitations, roles and members
 

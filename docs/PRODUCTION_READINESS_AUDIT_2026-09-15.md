@@ -510,6 +510,26 @@ R3 is a program, not one change. The slices are in `docs/IDENTITY_R3_PROGRAM_PLA
 
 **On R3-M13 (recorded as it happened, not as it would read better).** Single use is enforced twice: the read refuses a token already marked consumed, and the consuming `UPDATE` requires it to still be unconsumed. Removing **either** mechanism alone leaves the invariant intact, so R3-M13a survives even against the concurrency test -- the two requests serialise far enough apart that the read check decides. Removing **both** (R3-M13b) fails two tests immediately. The suite therefore proves the property, not the individual mechanism. The fence is kept regardless: it is what holds when two requests genuinely interleave, which a test cannot reliably force without an injection point the production path does not have.
 
+### R3 slice 3 — password reset and change (branch `phase/production-readiness-r3-password-reset`)
+
+- **Asking for a link tells nobody anything.** The response is identical whether or not the address is registered, and identical for a disabled account, which is never mailed. The response is the only signal a caller gets, so it cannot be used to discover who has an account.
+- **The link is a credential, held to session-token rules.** Digest only, single use, ONE hour (a verification link proves an address; this one opens the account), and bound to the address it was sent to -- a link mailed before an address change no longer works. Asking again expires the previous link, so two messages cannot both open the account.
+- **Completing a reset ends every session** and clears the browser cookie. A reset exists because someone may have been in the account; leaving their session alive would defeat it.
+- **Completing a reset also confirms the address.** Using an emailed link proves exactly the mailbox control that verification proves, so a reset does not leave an account able to sign in but not act.
+- **Changing a password requires the current one.** A session alone is weaker proof than knowing the password, and an unattended browser must not be enough to lock the owner out. Every OTHER session is revoked, so a change is how an owner takes back a shared or stolen account; the caller stays signed in.
+  - Allowed before the address is confirmed: account security, not product activity.
+- **Migration 0097** adds the token table AND replaces the session revocation CHECK, which would otherwise reject `password_reset` and `password_change` outright.
+- **Hashing happens outside the transaction**, and an unusable link is refused before any hashing, so the route cannot be used as a free Argon2 machine.
+- **Not in slice 3:** the reset and change screens; invitations (slice 4) and MFA (slice 5).
+
+| Check | Result |
+| --- | --- |
+| Reset behaviour (integration, 9): an unknown address answers exactly like a registered one and mails nobody; a disabled account is never mailed; asking again stops the previous link; a completed reset replaces the password, ends every session and confirms the address; spent, unknown, expired and address-changed links are refused alike; changing a password requires the current one, keeps the caller signed in, ends every other session, and works before the address is confirmed | executed-pass |
+| Backend typecheck and lint | executed-pass |
+| Mutations S3-M1 to S3-M9, each caught: disabled accounts mailed; asking again not superseding; expiry ignored; address binding removed; a completed reset leaving sessions alive; a reset not confirming the address; the current password unchecked; a change signing the owner out; an unknown link answering differently from a spent one | executed-fail as intended (each) |
+| Delivery of the reset message to a real mailbox | unverified: the outbox holds it, and no SMTP server was involved |
+
+
 ## Proposed order
 
 1. **R1** restores an independent gate; nothing else is provable without it.

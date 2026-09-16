@@ -204,6 +204,47 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
         },
       },
     },
+    "/dashboard/v1/auth/password-reset/request": {
+      post: {
+        tags: ["Dashboard Auth"],
+        summary: "Send a password reset link",
+        description: "Always accepted, whether or not the address has an account: the response is the only signal a caller gets, so it cannot be used to discover registered addresses. Issuing a link stops any previous one working. A disabled account is never mailed. Budgeted per hour.",
+        requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["email"], properties: { email: { type: "string", format: "email", maxLength: 320 } } } } } },
+        responses: {
+          "202": { description: "Accepted", content: { "application/json": { schema: { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } } } } },
+          "422": errorResponse("Validation failed"),
+          "429": rateLimitedResponse("Password reset request budget exhausted"),
+        },
+      },
+    },
+    "/dashboard/v1/auth/password-reset/confirm": {
+      post: {
+        tags: ["Dashboard Auth"],
+        summary: "Complete a password reset with the token from its message",
+        description: "Single use, expires in one hour, and bound to the address it was sent to, so a link mailed before an address change cannot open the account. Unknown, expired, already used and address-changed tokens answer identically. Completing a reset revokes EVERY session for that account and clears this browser's cookie, and confirms the address, since using an emailed link proves the same control that verification proves.",
+        requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["token", "password"], properties: { token: { type: "string", minLength: 32, maxLength: 256 }, password: { type: "string", minLength: 12, maxLength: 256, writeOnly: true } } } } } },
+        responses: {
+          "200": { description: "Password replaced and every session revoked", content: { "application/json": { schema: { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } } } } },
+          "422": errorResponse("Reset link invalid or expired, or the password does not meet the policy"),
+          "429": rateLimitedResponse("Password reset confirmation budget exhausted"),
+        },
+      },
+    },
+    "/dashboard/v1/auth/password/change": {
+      post: {
+        tags: ["Dashboard Auth"],
+        summary: "Change the password of the signed-in account",
+        description: "Requires the current password: a session alone is a weaker proof than knowing the password, and an unattended browser must not be enough to lock the owner out. Every OTHER session is revoked, so changing the password is how an owner takes a shared or stolen account back. Allowed before the address is confirmed, because it is account security rather than product activity.",
+        security: dashboardSecurity,
+        requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["currentPassword", "newPassword"], properties: { currentPassword: { type: "string", writeOnly: true }, newPassword: { type: "string", minLength: 12, maxLength: 256, writeOnly: true } } } } } },
+        responses: {
+          "200": { description: "Password changed and other sessions revoked", content: { "application/json": { schema: { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } } } } },
+          "401": errorResponse("Session missing or expired"),
+          "403": errorResponse("Not a dashboard account"),
+          "422": errorResponse("Current password incorrect, or the new password does not meet the policy"),
+        },
+      },
+    },
     "/dashboard/v1/auth/create-organization": {
       post: {
         tags: ["Dashboard Auth"],

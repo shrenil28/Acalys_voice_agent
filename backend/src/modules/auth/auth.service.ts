@@ -21,7 +21,8 @@ import type { LoginInput, SignupInput, SwitchOrganizationInput } from "./auth.sc
 import { EmailVerificationService } from "./email-verification.service.js";
 import { LoginAttemptLimiter } from "./login-attempt-limiter.service.js";
 
-const PASSWORD_OPTIONS: any = {
+/** Shared with the password reset service, so one set of hashing parameters governs every password. */
+export const PASSWORD_OPTIONS: any = {
   type: argon2.argon2id,
   memoryCost: 65_536,
   timeCost: 3,

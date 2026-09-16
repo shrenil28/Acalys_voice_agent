@@ -58,6 +58,7 @@ const PREFIX = {
   modelLifecycleRecord: "mlr",
   transactionalEmail: "mail",
   emailVerificationToken: "evt",
+  passwordResetToken: "prt",
 } as const;
 
 export type IdKind = keyof typeof PREFIX;
