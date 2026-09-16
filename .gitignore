@@ -40,3 +40,7 @@ backend/.fk-*.mts
 # Local object storage for uploaded File content. Never belongs in the repository:
 # these are customer documents, not source.
 backend/.acalys-object-store/
+
+# Reference IAM implementation from another Acalys project (514 MB, kept locally for reference only).
+# Never part of this repository: it carries its own app, node_modules and build output.
+Acalys_IAM/

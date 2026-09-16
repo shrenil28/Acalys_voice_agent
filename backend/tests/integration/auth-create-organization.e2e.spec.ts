@@ -96,9 +96,20 @@ describe.sequential("organization creation session rotation", () => {
     await app?.close();
   });
 
+  /**
+   * A signed-up account whose address is confirmed.
+   *
+   * These tests are about tenancy derivation and session rotation, not about verification. Since production
+   * readiness R3 slice 2, creating an ADDITIONAL organization is refused until the address is confirmed --
+   * new tenant state is exactly what an unverified account may not create, while switching between
+   * memberships it already has stays open. Confirming here keeps each test exercising the property it names
+   * rather than the gate, which has its own tests.
+   */
   async function fresh(prefix: string): Promise<SignupResult> {
     serial += 1;
-    return signup(app, auth, `${prefix}-${serial}@example.com`, `${prefix} ${serial}`);
+    const created = await signup(app, auth, `${prefix}-${serial}@example.com`, `${prefix} ${serial}`);
+    await database.db.update(users).set({ emailVerifiedAt: new Date() }).where(eq(users.id, created.body.user.id));
+    return created;
   }
 
   it("inherits the exact original absolute expiry and invalidates the old credential", async () => {

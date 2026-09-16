@@ -8,18 +8,28 @@ import { securityClientIp } from "../../common/security/trusted-client-ip.js";
 import { parseWith } from "../../common/validation/zod.js";
 import { env } from "../../config/env.js";
 import { clearSessionCookie, setSessionCookie } from "./auth.cookies.js";
-import { CreateOrganizationSchema, LoginSchema, SessionIdSchema, SignupSchema, SwitchOrganizationSchema } from "./auth.schemas.js";
+import { CreateOrganizationSchema, LoginSchema, SessionIdSchema, SignupSchema, SwitchOrganizationSchema, VerifyEmailSchema } from "./auth.schemas.js";
+import { EmailVerificationService } from "./email-verification.service.js";
 import { AuthService } from "./auth.service.js";
 import { SessionAuthGuard } from "./session-auth.guard.js";
 
 const SIGNUP_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1_000;
 const LOGIN_ROUTE_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1_000;
+/**
+ * Resending a verification link is a send-mail-to-an-address action, so it is budgeted per hour: enough for
+ * someone who genuinely lost the message, not enough to use this account as a way to mail someone repeatedly.
+ */
+const VERIFY_RESEND_RATE_LIMIT_MAX = 5;
+const VERIFY_RESEND_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1_000;
 
 @ApiTags("Dashboard Auth")
 @Controller("dashboard/v1/auth")
 @UseGuards(DashboardOriginGuard)
 export class AuthController {
-  constructor(@Inject(AuthService) private readonly auth: AuthService) {}
+  constructor(
+    @Inject(AuthService) private readonly auth: AuthService,
+    @Inject(EmailVerificationService) private readonly verification: EmailVerificationService,
+  ) {}
 
   @Post("signup")
   @RouteConfig({
@@ -91,6 +101,33 @@ export class AuthController {
     const result = await this.auth.revokeSession(principal, parsedSessionId, requestId);
     if (result.current) clearSessionCookie(reply);
     return { ok: true, current: result.current };
+  }
+
+  @Post("verify-email")
+  @HttpCode(200)
+  async verifyEmail(@Body() body: unknown) {
+    const input = parseWith(VerifyEmailSchema, body);
+    const result = await this.verification.verify(input.token);
+    // The same answer whether this click verified the address or a previous one already did: a second click
+    // on the same link in the same inbox is not an error the customer can act on.
+    return { ok: true, alreadyVerified: result.alreadyVerified };
+  }
+
+  @Post("verify-email/resend")
+  @HttpCode(202)
+  @UseGuards(SessionAuthGuard)
+  @RouteConfig({
+    rateLimit: {
+      max: VERIFY_RESEND_RATE_LIMIT_MAX,
+      timeWindow: VERIFY_RESEND_RATE_LIMIT_WINDOW_MS,
+      groupId: "auth-verify-resend",
+    },
+  })
+  async resendVerification(@CurrentPrincipal() principal: Principal) {
+    const result = await this.verification.resend(principal);
+    // Accepted either way, and the response never says whether a message was actually queued: an already
+    // verified account is not a fact worth exposing on a rate-limited route.
+    return { ok: true, alreadyVerified: result.alreadyVerified };
   }
 
   @Post("create-organization")

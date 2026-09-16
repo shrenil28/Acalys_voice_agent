@@ -13,6 +13,14 @@ export type Principal = {
   role?: OrgRole;
   scopes: readonly string[];
   allowedAssistants?: readonly string[];
+  /**
+   * Whether this person has proved the address they signed up with (production readiness R3 slice 2).
+   *
+   * Carried on the principal because the session lookup already joins `users`, so gating costs no extra
+   * query. Absent for API keys: a key is issued from inside an organization by someone who already got in,
+   * and machine callers have no mailbox to prove.
+   */
+  emailVerified?: boolean;
 };
 
 export type AuthenticatedRequest = FastifyRequest & { principal: Principal };
