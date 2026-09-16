@@ -18,6 +18,7 @@ import { hashIp, normalizeEmail, randomToken, sha256 } from "../../common/securi
 import { newId } from "../../common/security/ids.js";
 import { env } from "../../config/env.js";
 import type { LoginInput, SignupInput, SwitchOrganizationInput } from "./auth.schemas.js";
+import { EmailVerificationService } from "./email-verification.service.js";
 import { LoginAttemptLimiter } from "./login-attempt-limiter.service.js";
 
 const PASSWORD_OPTIONS: any = {
@@ -64,7 +65,12 @@ type SessionSummary = {
 };
 
 export type SessionContext = {
-  user: { id: string; email: string; firstName: string; lastName: string };
+  /**
+   * `emailVerified` is part of the session the dashboard reads (production readiness R3 slice 2). The gate is
+   * enforced server-side, but a customer should see "confirm your email" before they try something and are
+   * refused, so the state travels with the session rather than being inferred from a 403.
+   */
+  user: { id: string; email: string; firstName: string; lastName: string; emailVerified: boolean };
   organization: { id: string; name: string; slug: string };
   role: OrgRole;
   permissions: readonly string[];
@@ -118,7 +124,7 @@ function sanitizeUserAgent(value: string | undefined): string | null {
   return normalized || null;
 }
 
-function principalFor(sessionId: string, userId: string, orgId: string, role: OrgRole): Principal {
+function principalFor(sessionId: string, userId: string, orgId: string, role: OrgRole, emailVerified: boolean): Principal {
   return {
     authType: "session",
     actorId: userId,
@@ -127,6 +133,9 @@ function principalFor(sessionId: string, userId: string, orgId: string, role: Or
     orgId,
     role,
     scopes: [],
+    // Stated explicitly at every construction site (production readiness R3 slice 2): defaulting it would
+    // make "unknown" read as "verified", which is the direction that fails open.
+    emailVerified,
   };
 }
 
@@ -135,6 +144,7 @@ export class AuthService {
   constructor(
     @Inject(Database) private readonly database: Database,
     @Inject(LoginAttemptLimiter) private readonly loginAttempts: LoginAttemptLimiter,
+    @Inject(EmailVerificationService) private readonly verification: EmailVerificationService,
   ) {}
 
   async signup(input: SignupInput, meta: RequestMeta): Promise<AuthResult> {
@@ -197,6 +207,11 @@ export class AuthService {
             metadata: { reason: "signup" },
           },
         ]);
+
+        // The verification message is queued in THIS transaction (production readiness R3 slice 2). A signup
+        // that rolls back leaves no token and mails nobody; a signup that commits cannot lose its link. The
+        // outbox delivers it afterwards, so an unreachable mail server never fails or delays a signup.
+        await this.verification.issue({ userId, email: input.email.trim(), emailNormalized, orgId }, tx);
       });
     } catch (error) {
       if (isPostgresConstraint(error, "23505", "users_email_normalized_uidx")) {
@@ -205,12 +220,13 @@ export class AuthService {
       throw error;
     }
 
-    const principal = principalFor(sessionId, userId, orgId, "owner");
+    // A new account has proved nothing yet: it signs in, and acts on nothing until the link is clicked.
+    const principal = principalFor(sessionId, userId, orgId, "owner", false);
     return {
       sessionToken,
       expiresAt,
       principal,
-      user: { id: userId, email: input.email.trim(), firstName: input.firstName, lastName: input.lastName },
+      user: { id: userId, email: input.email.trim(), firstName: input.firstName, lastName: input.lastName, emailVerified: false },
       organization: { id: orgId, name: input.organizationName, slug },
       role: "owner",
       permissions: permissionsForRole("owner"),
@@ -230,6 +246,9 @@ export class AuthService {
         lastName: users.lastName,
         passwordHash: users.passwordHash,
         disabledAt: users.disabledAt,
+        // Production readiness R3 slice 2: the principal states verification explicitly, so it is read here
+        // rather than assumed by whoever constructs it.
+        emailVerifiedAt: users.emailVerifiedAt,
       })
       .from(users)
       .where(eq(users.emailNormalized, emailNormalized))
@@ -347,12 +366,12 @@ export class AuthService {
     }
 
     await this.loginAttempts.clear(emailNormalized);
-    const principal = principalFor(sessionId, row.userId, committed.membership.orgId, committed.membership.role);
+    const principal = principalFor(sessionId, row.userId, committed.membership.orgId, committed.membership.role, row.emailVerifiedAt !== null);
     return {
       sessionToken,
       expiresAt,
       principal,
-      user: { id: row.userId, email: row.email, firstName: row.firstName, lastName: row.lastName },
+      user: { id: row.userId, email: row.email, firstName: row.firstName, lastName: row.lastName, emailVerified: row.emailVerifiedAt !== null },
       organization: {
         id: committed.membership.orgId,
         name: committed.membership.orgName,
@@ -380,6 +399,9 @@ export class AuthService {
         orgId: sessions.orgId,
         role: organizationMemberships.role,
         disabledAt: users.disabledAt,
+        // Production readiness R3 slice 2: the session lookup already joins `users`, so carrying verification
+        // state costs one column rather than a query on every request.
+        emailVerifiedAt: users.emailVerifiedAt,
         orgDeletedAt: organizations.deletedAt,
         expiresAt: sessions.expiresAt,
         lastSeenAt: sessions.lastSeenAt,
@@ -422,7 +444,7 @@ export class AuthService {
         ));
     }
 
-    return principalFor(session.sessionId, session.userId, session.orgId, session.role);
+    return principalFor(session.sessionId, session.userId, session.orgId, session.role, session.emailVerifiedAt !== null);
   }
 
   async logout(rawToken: string | undefined, requestId?: string): Promise<void> {
@@ -584,6 +606,7 @@ export class AuthService {
             firstName: users.firstName,
             lastName: users.lastName,
             disabledAt: users.disabledAt,
+            emailVerifiedAt: users.emailVerifiedAt,
           })
           .from(users)
           .where(eq(users.id, userId))
@@ -707,6 +730,7 @@ export class AuthService {
             email: lockedUser.email,
             firstName: lockedUser.firstName,
             lastName: lockedUser.lastName,
+            emailVerified: lockedUser.emailVerifiedAt !== null,
           },
         };
       });
@@ -717,7 +741,7 @@ export class AuthService {
       throw error;
     }
 
-    const nextPrincipal = principalFor(sessionId, userId, committed.membership.orgId, committed.membership.role);
+    const nextPrincipal = principalFor(sessionId, userId, committed.membership.orgId, committed.membership.role, committed.user.emailVerified);
     return {
       sessionToken,
       expiresAt: committed.expiresAt,
@@ -756,6 +780,7 @@ export class AuthService {
           firstName: users.firstName,
           lastName: users.lastName,
           disabledAt: users.disabledAt,
+          emailVerifiedAt: users.emailVerifiedAt,
         })
         .from(users)
         .where(eq(users.id, userId))
@@ -892,11 +917,12 @@ export class AuthService {
           email: lockedUser.email,
           firstName: lockedUser.firstName,
           lastName: lockedUser.lastName,
+          emailVerified: lockedUser.emailVerifiedAt !== null,
         },
       };
     });
 
-    const nextPrincipal = principalFor(sessionId, userId, orgId, "owner");
+    const nextPrincipal = principalFor(sessionId, userId, orgId, "owner", committed.user.emailVerified);
     return {
       sessionToken,
       expiresAt: committed.expiresAt,
@@ -953,6 +979,7 @@ export class AuthService {
         email: users.email,
         firstName: users.firstName,
         lastName: users.lastName,
+        emailVerifiedAt: users.emailVerifiedAt,
         orgId: organizations.id,
         orgName: organizations.name,
         orgSlug: organizations.slug,
@@ -986,7 +1013,7 @@ export class AuthService {
       .orderBy(organizationMemberships.createdAt, organizations.id);
 
     return {
-      user: { id: row.id, email: row.email, firstName: row.firstName, lastName: row.lastName },
+      user: { id: row.id, email: row.email, firstName: row.firstName, lastName: row.lastName, emailVerified: row.emailVerifiedAt !== null },
       organization: { id: row.orgId, name: row.orgName, slug: row.orgSlug },
       role: row.role,
       permissions: permissionsForRole(row.role),

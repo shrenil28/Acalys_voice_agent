@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { confirmSignupEmails } from "./confirm-email";
 
 /**
  * Real browser, real gateway, real backend, real PostgreSQL, real object storage, and the
@@ -20,7 +21,18 @@ import { expect, test, type Page } from "@playwright/test";
 const PASSWORD = "correct-horse-battery-staple";
 let serial = 0;
 
-async function signup(page: Page, prefix: string): Promise<void> {
+/**
+ * Signing up leaves an account whose address is not yet confirmed, and production readiness R3 slice 2
+ * refuses every change from one. This suite is about the flow it names, so the address is confirmed here --
+ * exactly as clicking the emailed link does -- while the gate stays on for the whole application.
+ */
+async function signup(page: Page, prefix: string): Promise<void>  {
+  const created = await signupUnconfirmed(page, prefix);
+  confirmSignupEmails();
+  return created;
+}
+
+async function signupUnconfirmed(page: Page, prefix: string): Promise<void>  {
   serial += 1;
   const token = `${Date.now()}-${serial}`;
   await page.goto("/signup");

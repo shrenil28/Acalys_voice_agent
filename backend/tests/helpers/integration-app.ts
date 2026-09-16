@@ -13,6 +13,11 @@ import { StubCallTransportProvider } from "../../src/modules/calls/adapters/stub
 import { CALL_TRANSPORT_PROVIDER, type CallTransportProvider } from "../../src/modules/calls/call-transport-provider.js";
 import { LiveKitWebCallTransportProvider } from "../../src/modules/runtime/livekit-web-call-transport.provider.js";
 import { RuntimeProvisioningService } from "../../src/modules/runtime/runtime-provisioning.service.js";
+import { eq, sql } from "drizzle-orm";
+import { Database } from "../../src/common/db/database.js";
+import { users } from "../../src/common/db/schema.js";
+import { EmailVerificationService } from "../../src/modules/auth/email-verification.service.js";
+import { TransactionalEmailService } from "../../src/modules/email/transactional-email.service.js";
 
 export async function recreateTestDatabase(): Promise<void> {
   const url = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
@@ -52,10 +57,54 @@ function dialingTransport(runtime: RuntimeProvisioningService): CallTransportPro
   };
 }
 
-async function buildIntegrationApp(overrides: Array<{ token: unknown; value: unknown }>): Promise<NestFastifyApplication> {
+/**
+ * Signup here produces an account whose address is already confirmed.
+ *
+ * Production readiness R3 slice 2 refuses every mutating request from an unverified account, and a fresh
+ * signup is unverified by definition. Without this, ninety-six suites would be exercising the verification
+ * gate instead of the behaviour they name -- assistants, Calls, Squads, Tools, campaigns and the rest.
+ *
+ * It confirms the address the way a customer's click does: through the real service, in the same transaction
+ * as the signup. The rule itself stays ON for the whole application, and is proven where it belongs -- the
+ * gate's own decision-table unit spec, and the verification suite, which opts out with
+ * `verifyNewAccounts: false` and drives real links end to end.
+ */
+class ConfirmedOnSignupVerificationService extends EmailVerificationService {
+  constructor(private readonly connection: Database, emails: TransactionalEmailService) {
+    super(connection, emails);
+  }
+
+  override async issue(
+    input: Parameters<EmailVerificationService["issue"]>[0],
+    tx?: Parameters<EmailVerificationService["issue"]>[1],
+  ): Promise<ReturnType<EmailVerificationService["issue"]> extends Promise<infer R> ? R : never> {
+    const issued = await super.issue(input, tx);
+    await (tx ?? this.connection.db).update(users)
+      .set({ emailVerifiedAt: sql`clock_timestamp()` })
+      .where(eq(users.id, input.userId));
+    return issued;
+  }
+}
+
+export type IntegrationAppOptions = {
+  /** Default true. Set false to test the verification gate itself against genuinely unverified accounts. */
+  verifyNewAccounts?: boolean;
+};
+
+async function buildIntegrationApp(
+  overrides: Array<{ token: unknown; value: unknown }>,
+  options: IntegrationAppOptions = {},
+): Promise<NestFastifyApplication> {
   let builder = Test.createTestingModule({ imports: [AppModule] })
     .overrideProvider(CALL_TRANSPORT_PROVIDER)
     .useFactory({ factory: dialingTransport, inject: [RuntimeProvisioningService] });
+  if (options.verifyNewAccounts !== false) {
+    builder = builder.overrideProvider(EmailVerificationService).useFactory({
+      factory: (connection: Database, emails: TransactionalEmailService) =>
+        new ConfirmedOnSignupVerificationService(connection, emails),
+      inject: [Database, TransactionalEmailService],
+    });
+  }
   // Applied after the default, so a suite's own transport replaces it: overrides are keyed by token.
   for (const override of overrides) {
     builder = builder.overrideProvider(override.token as never).useValue(override.value);
@@ -74,8 +123,8 @@ async function buildIntegrationApp(overrides: Array<{ token: unknown; value: unk
   return app;
 }
 
-export async function createIntegrationApp(): Promise<NestFastifyApplication> {
-  return buildIntegrationApp([]);
+export async function createIntegrationApp(options: IntegrationAppOptions = {}): Promise<NestFastifyApplication> {
+  return buildIntegrationApp([], options);
 }
 
 export function sessionCookie(setCookie: string | string[] | undefined): string {
@@ -98,6 +147,7 @@ export function sessionCookie(setCookie: string | string[] | undefined): string 
  */
 export async function createIntegrationAppWith(
   overrides: Array<{ token: unknown; value: unknown }>,
+  options: IntegrationAppOptions = {},
 ): Promise<NestFastifyApplication> {
-  return buildIntegrationApp(overrides);
+  return buildIntegrationApp(overrides, options);
 }

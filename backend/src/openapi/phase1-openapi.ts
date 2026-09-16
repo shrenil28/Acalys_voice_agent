@@ -178,6 +178,32 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     "/dashboard/v1/auth/sessions/{sessionId}": {
       delete: { tags: ["Dashboard Auth"], summary: "Revoke one of the current user's browser sessions", security: dashboardSecurity, parameters: [{ name: "sessionId", in: "path", required: true, schema: { type: "string", pattern: "^sess_[0-9a-hjkmnp-tv-z]{26}$" } }], responses: { "200": { description: "Session revoked", content: { "application/json": { schema: { type: "object", required: ["ok", "current"], properties: { ok: { type: "boolean" }, current: { type: "boolean" } } } } } }, "401": errorResponse("Session missing or expired"), "404": errorResponse("Session not found for current user"), "422": errorResponse("Invalid session id") } },
     },
+    "/dashboard/v1/auth/verify-email": {
+      post: {
+        tags: ["Dashboard Auth"],
+        summary: "Verify an email address with the token from its message",
+        description: "Single use, expires in 24 hours, and bound to the address it was issued for. Unknown, expired, already spent and address-changed tokens all answer identically, so the route cannot be used to learn whether a token ever existed. Verifying an address that is already verified succeeds.",
+        requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["token"], properties: { token: { type: "string", minLength: 32, maxLength: 256 } } } } } },
+        responses: {
+          "200": { description: "Address verified", content: { "application/json": { schema: { type: "object", required: ["ok", "alreadyVerified"], properties: { ok: { type: "boolean" }, alreadyVerified: { type: "boolean" } } } } } },
+          "422": errorResponse("Verification link invalid or expired"),
+        },
+      },
+    },
+    "/dashboard/v1/auth/verify-email/resend": {
+      post: {
+        tags: ["Dashboard Auth"],
+        summary: "Send another verification link to the address on the account",
+        description: "Issuing a new link stops the previous one working, so at most one live link exists per account. An already verified account is answered the same way and no message is queued. Budgeted per hour.",
+        security: dashboardSecurity,
+        responses: {
+          "202": { description: "Accepted", content: { "application/json": { schema: { type: "object", required: ["ok", "alreadyVerified"], properties: { ok: { type: "boolean" }, alreadyVerified: { type: "boolean" } } } } } },
+          "401": errorResponse("Session missing or expired"),
+          "403": errorResponse("Not a dashboard account"),
+          "429": rateLimitedResponse("Verification resend budget exhausted"),
+        },
+      },
+    },
     "/dashboard/v1/auth/create-organization": {
       post: {
         tags: ["Dashboard Auth"],
@@ -700,7 +726,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       LoginRequest: { type: "object", additionalProperties: false, required: ["email", "password"], properties: { email: { type: "string", format: "email", maxLength: 320 }, password: { type: "string", minLength: 1, maxLength: 256, writeOnly: true } } },
       CreateOrganizationRequest: { type: "object", additionalProperties: false, required: ["name"], properties: { name: { type: "string", minLength: 1, maxLength: 120, description: "Name for the new organization. User and organization ownership are always derived from the authenticated session; client-supplied identity fields are rejected." } } },
       SwitchOrganizationRequest: { type: "object", additionalProperties: false, required: ["organizationId"], properties: { organizationId: { type: "string", minLength: 1, maxLength: 160 } } },
-      User: { type: "object", additionalProperties: false, required: ["id", "email", "firstName", "lastName"], properties: { id: { type: "string" }, email: { type: "string", format: "email" }, firstName: { type: "string" }, lastName: { type: "string" } } },
+      User: { type: "object", additionalProperties: false, required: ["id", "email", "firstName", "lastName", "emailVerified"], properties: { id: { type: "string" }, email: { type: "string", format: "email" }, firstName: { type: "string" }, lastName: { type: "string" }, emailVerified: { type: "boolean", description: "Whether this person has confirmed the address they signed up with. False means they may sign in and read, and every request that changes something is refused with EMAIL_NOT_VERIFIED until they click the link (production readiness R3). Carried on the session so the dashboard can say so before an action is attempted." } } },
       Organization: { type: "object", additionalProperties: false, required: ["id", "name", "slug"], properties: { id: { type: "string" }, name: { type: "string" }, slug: { type: "string" } } },
       OrganizationMembershipSummary: { type: "object", additionalProperties: false, required: ["id", "name", "slug", "role"], properties: { id: { type: "string" }, name: { type: "string" }, slug: { type: "string" }, role: { $ref: "#/components/schemas/OrgRole" } } },
       SessionIdentity: { type: "object", additionalProperties: false, required: ["id", "expiresAt", "idleExpiresAt"], properties: { id: { type: "string", pattern: "^sess_[0-9a-hjkmnp-tv-z]{26}$" }, expiresAt: { type: "string", format: "date-time" }, idleExpiresAt: { type: "string", format: "date-time" } } },

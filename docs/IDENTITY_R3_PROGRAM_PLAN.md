@@ -26,11 +26,19 @@ The foundation every other slice sends through. No user-facing route changes.
 
 **Out of slice 1:** templates for specific messages, and any route that sends one. Slice 1 ships the pipe and its tests.
 
-## Slice 2 — Email verification
+## Slice 2 — Email verification (delivered)
 
-- Token table with hashed tokens, single use, expiry, and a resend path that is rate limited.
-- A verification email is enqueued on signup, through slice 1.
-- **Gate:** an unverified account signs in and reads, and every mutating route refuses with a named error. The gate is enforced server-side; the dashboard reflects it.
+- Hashed single-use tokens, 24-hour expiry, bound to the address they were issued for, with a rate-limited resend that supersedes any outstanding link.
+- The verification message is enqueued on signup, inside signup's own transaction, through slice 1.
+- **Gate:** an unverified account signs in and reads, and every mutating route refuses with `EMAIL_NOT_VERIFIED`, enforced in `SessionAuthGuard` so later routes are covered by default.
+  - Switching organizations stays allowed: it creates nothing and moves into an existing membership. Creating an organization is refused, being new tenant state.
+- The session response carries `emailVerified`, so the dashboard can show the state rather than letting a customer discover it through a refusal. The banner itself is not in this slice.
+
+## A note on `Acalys_IAM`
+
+The repository contains `Acalys_IAM/` (gitignored): a production-grade authentication specification and a complete Next.js implementation of it, built for a **different** project. Owner direction, 16 September 2026: it is a reference, not a contract — this program continues as designed, and that codebase is consulted only where a pattern is genuinely useful. Its MFA (TOTP with backup codes) and invitation flows are worth reading before slices 4 and 5.
+
+Where the two differ, this program's decisions stand: slice 2 verifies through a single-use link rather than the emailed OTP code that specification describes.
 
 ## Slice 3 — Password reset and change
 

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { confirmSignupEmails } from "./confirm-email";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 
@@ -68,7 +69,18 @@ function endCall(orgId: string, callId: string): void {
   });
 }
 
-async function signup(page: Page, prefix: string) {
+/**
+ * Signing up leaves an account whose address is not yet confirmed, and production readiness R3 slice 2
+ * refuses every change from one. This suite is about the flow it names, so the address is confirmed here --
+ * exactly as clicking the emailed link does -- while the gate stays on for the whole application.
+ */
+async function signup(page: Page, prefix: string)  {
+  const created = await signupUnconfirmed(page, prefix);
+  confirmSignupEmails();
+  return created;
+}
+
+async function signupUnconfirmed(page: Page, prefix: string)  {
   const account = identity(prefix);
   await page.goto("/signup");
   await page.getByLabel("First name").fill("Structured");

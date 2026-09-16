@@ -2042,6 +2042,32 @@ export const transactionalEmails = pgTable(
   ],
 );
 
+/**
+ * Email verification tokens, production readiness R3 slice 2 (migration 0096).
+ *
+ * The token is never stored, only its SHA-256 digest, so a database copy cannot verify anyone's address --
+ * the rule the session table already follows. `emailNormalized` binds a token to the address it was issued
+ * for, so a token issued before an address change cannot verify the new one.
+ */
+export const emailVerificationTokens = pgTable(
+  "email_verification_tokens",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    emailNormalized: text("email_normalized").notNull(),
+    tokenHash: text("token_hash").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true, mode: "date" }),
+    /** The outbox row that carried it, so "was it actually sent?" is answerable. */
+    transactionalEmailId: text("transactional_email_id").references(() => transactionalEmails.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("email_verification_tokens_hash_uidx").on(table.tokenHash),
+    index("email_verification_tokens_user_idx").on(table.userId, table.createdAt),
+  ],
+);
+
 export const webhookDeliveryOutcomeEnum = pgEnum("webhook_delivery_outcome", ["delivered", "failed", "skipped"]);
 
 export const webhookReplayStateEnum = pgEnum("webhook_replay_state", [

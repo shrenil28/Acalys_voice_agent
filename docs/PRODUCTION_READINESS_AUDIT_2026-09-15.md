@@ -486,6 +486,30 @@ R3 is a program, not one change. The slices are in `docs/IDENTITY_R3_PROGRAM_PLA
 
 **On R3-M7.** The first attempt at that mutation silently failed to apply, so its green run proved nothing and was discarded rather than recorded. Re-run correctly, it showed the fence had no coverage at all, which is why the seventh integration test exists: an expired publisher's stale failure would otherwise send a delivered message back to `pending`, and since the body is cleared on delivery, the retry would deliver an empty message.
 
+### R3 slice 2 — email verification (branch `phase/production-readiness-r3-email-verification`)
+
+- **The link.** A random token is emailed; only its SHA-256 digest is stored, so a copy of the database cannot verify anyone's address. Single use, 24 hours, and bound to the address it was issued for: an address changed after the link was sent cannot inherit the old address's proof.
+- **One live link per mailbox.** Issuing supersedes any outstanding link in the same transaction. This is enforced in the service, not by an index: "unconsumed and unexpired" would need `now()` in a partial index, which Postgres will not accept.
+- **Queued with the account.** Signup enqueues the message inside its own transaction, through slice 1's outbox, so a signup that rolls back mails nobody and a signup that commits cannot lose its link.
+- **Every failure answers the same.** Unknown, expired, already spent and address-changed tokens return one code. A distinguishable answer would turn the route into an oracle for whether a token existed, and the customer's next step is the same in every case.
+- **The gate (owner decision, 16 September 2026).** An unverified account signs in and reads; every mutating request is refused with `EMAIL_NOT_VERIFIED`. It lives in `SessionAuthGuard`, which already runs on every session-authenticated route, so a route added later is covered by default rather than by memory.
+  - **Allowed while unverified:** logout, logout-all, session management, the verification routes, and **switching organizations** -- switching creates nothing and moves into a membership the person already has, so refusing it would strand a multi-organization user.
+  - **Refused while unverified:** **creating an organization**, which is new tenant state and exactly what "act on nothing" means. This changed the preconditions of two existing tenancy tests, whose shared helper now confirms the address first; they assert tenancy derivation and token non-exposure, not verification.
+- **Visible before it bites.** The session response carries `emailVerified`, so the dashboard can say "confirm your email" rather than leaving a customer to discover the rule through a 403. The field is additive and documented in the OpenAPI `User` schema.
+- **Not in slice 2:** the dashboard banner itself, password reset (slice 3), invitations (slice 4) and MFA (slice 5).
+
+| Check | Result |
+| --- | --- |
+| Gate decision table (unit, 17): every mutating route refused with a code the dashboard can act on; reads allowed; logout, session management, verification and switching allowed; a look-alike path (`verify-email-other`) still refused; method spelling irrelevant; verified accounts and API keys unaffected | executed-pass |
+| Verification behaviour (integration, 9): signup queues exactly one message and one token, with the raw token absent from the database; a new account reads but cannot change anything; the link verifies and unblocks changes; a second click is refused and indistinguishable from an unknown token; two simultaneous clicks spend it exactly once; an expired link verifies nothing; a link issued for a previous address verifies nothing; a resend supersedes the previous link; an already verified account is mailed nothing | executed-pass |
+| Existing auth suites under the new gate (integration, 32) | executed-pass |
+| Backend typecheck and lint | executed-pass |
+| Mutations R3-M10 to R3-M16, each caught: the gate never refusing; the gate applied to reads as well; allowlist prefix matched without a boundary; issuing no longer superseding outstanding links; expiry ignored; address binding removed | executed-fail as intended (each) |
+| Mutation R3-M13a: the consuming update not fenced on `consumed_at` | **survived** -- see below |
+| Delivery of the message to a real mailbox | unverified: the outbox holds it, and no SMTP server was involved |
+
+**On R3-M13 (recorded as it happened, not as it would read better).** Single use is enforced twice: the read refuses a token already marked consumed, and the consuming `UPDATE` requires it to still be unconsumed. Removing **either** mechanism alone leaves the invariant intact, so R3-M13a survives even against the concurrency test -- the two requests serialise far enough apart that the read check decides. Removing **both** (R3-M13b) fails two tests immediately. The suite therefore proves the property, not the individual mechanism. The fence is kept regardless: it is what holds when two requests genuinely interleave, which a test cannot reliably force without an injection point the production path does not have.
+
 ## Proposed order
 
 1. **R1** restores an independent gate; nothing else is provable without it.
