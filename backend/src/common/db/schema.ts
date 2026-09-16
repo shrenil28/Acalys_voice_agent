@@ -46,6 +46,8 @@ const timestamps = {
 export const orgRoleEnum = pgEnum("org_role", ["owner", "admin", "editor", "viewer", "billing"]);
 export const sessionStateEnum = pgEnum("session_state", ["active", "revoked"]);
 export const outboxStateEnum = pgEnum("outbox_state", ["pending", "processing", "published", "failed"]);
+/** Transactional email delivery, production readiness R3 slice 1. `failed` is the dead letter. */
+export const transactionalEmailStateEnum = pgEnum("transactional_email_state", ["pending", "sending", "sent", "failed"]);
 export const callTypeEnum = pgEnum("call_type", ["webCall", "outboundPhoneCall", "inboundPhoneCall"]);
 export const callStatusEnum = pgEnum("call_status", ["scheduled", "queued", "ringing", "in-progress", "forwarding", "ended"]);
 /**
@@ -1998,6 +2000,46 @@ export const outboxEvents = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
   },
   (table) => [index("outbox_events_pending_idx").on(table.state, table.availableAt)],
+);
+
+/**
+ * Transactional email, production readiness R3 slice 1 (migration 0095).
+ *
+ * Enqueued in the same transaction as the change that justifies it, delivered outside it. `orgId` and `userId`
+ * are nullable because a verification message exists before its organization does, and an invitation is
+ * addressed to someone with no user row yet. The body is cleared once the message reaches the transport, so a
+ * live verification or reset link does not outlive its delivery in the database.
+ */
+export const transactionalEmails = pgTable(
+  "transactional_emails",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").references(() => organizations.id, { onDelete: "cascade" }),
+    userId: text("user_id").references(() => users.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    recipientEmail: text("recipient_email").notNull(),
+    subject: text("subject").notNull(),
+    bodyText: text("body_text"),
+    bodyHtml: text("body_html"),
+    state: transactionalEmailStateEnum("state").notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    claimGeneration: integer("claim_generation").notNull().default(0),
+    availableAt: timestamp("available_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, mode: "date" }),
+    leasedBy: text("leased_by"),
+    sentAt: timestamp("sent_at", { withTimezone: true, mode: "date" }),
+    lastError: text("last_error"),
+    idempotencyKey: text("idempotency_key"),
+    ...timestamps,
+  },
+  (table) => [
+    index("transactional_emails_claim_idx").on(table.availableAt, table.createdAt, table.id)
+      .where(sql`${table.state} = 'pending'`),
+    index("transactional_emails_lease_recovery_idx").on(table.leaseExpiresAt)
+      .where(sql`${table.state} = 'sending'`),
+    uniqueIndex("transactional_emails_idempotency_uidx").on(table.kind, table.recipientEmail, table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} IS NOT NULL`),
+  ],
 );
 
 export const webhookDeliveryOutcomeEnum = pgEnum("webhook_delivery_outcome", ["delivered", "failed", "skipped"]);

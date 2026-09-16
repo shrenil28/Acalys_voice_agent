@@ -24,6 +24,7 @@ import { RuntimeVariableCatalogModule } from "./modules/runtime/runtime-variable
 import { FileModule } from "./modules/files/file.module.js";
 import { KnowledgeBaseModule } from "./modules/knowledge-bases/knowledge-base.module.js";
 import { StructuredOutputModule } from "./modules/structured-outputs/structured-output.module.js";
+import { EmailModule } from "./modules/email/email.module.js";
 
 @Module({
   imports: [
@@ -52,6 +53,7 @@ import { StructuredOutputModule } from "./modules/structured-outputs/structured-
     KnowledgeBaseModule,
     FileModule,
     StructuredOutputModule,
+    EmailModule,
   ],
 })
 export class AppModule {}
