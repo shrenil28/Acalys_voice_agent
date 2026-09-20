@@ -460,6 +460,52 @@ export class OrganizationMembersService {
     return id;
   }
 
+  async listSecurity(orgId: string): Promise<{ requireMfa: boolean }> {
+    const [row] = await this.database.db.select({ requireMfa: organizations.requireMfa })
+      .from(organizations).where(eq(organizations.id, orgId)).limit(1);
+    if (!row) throw Errors.notFound("organization");
+    return { requireMfa: row.requireMfa };
+  }
+
+  /**
+   * Turns the organization's second-factor requirement on or off.
+   *
+   * Owner-only, like ownership itself: it decides what everyone else must do to keep working, and an admin
+   * who could impose it could also lift it. Turning it ON does not sign anyone out — existing sessions keep
+   * reading and are refused only when they try to change something, which is a rule people can act on rather
+   * than a surprise lockout.
+   */
+  async setSecurity(principal: Principal, input: { requireMfa: boolean }, requestId?: string): Promise<{ requireMfa: boolean }> {
+    const actorId = this.requireUser(principal);
+    if (principal.role !== "owner") {
+      throw Errors.forbidden("Only an owner can change the organization's security requirements.");
+    }
+
+    return this.database.db.transaction(async (tx) => {
+      const [before] = await tx.select({ requireMfa: organizations.requireMfa })
+        .from(organizations).where(eq(organizations.id, principal.orgId)).limit(1).for("update");
+      if (!before) throw Errors.notFound("organization");
+      if (before.requireMfa === input.requireMfa) return { requireMfa: input.requireMfa };
+
+      await tx.update(organizations)
+        .set({ requireMfa: input.requireMfa, updatedAt: sql`clock_timestamp()` })
+        .where(eq(organizations.id, principal.orgId));
+
+      await tx.insert(auditEvents).values({
+        id: newId("audit"),
+        orgId: principal.orgId,
+        actorType: "user",
+        actorId,
+        action: "organization.security.mfa_requirement_changed",
+        resourceType: "organization",
+        resourceId: principal.orgId,
+        requestId,
+        metadata: { from: before.requireMfa, to: input.requireMfa },
+      });
+      return { requireMfa: input.requireMfa };
+    });
+  }
+
   private requireUser(principal: Principal): string {
     if (principal.authType !== "session" || !principal.userId) {
       throw Errors.forbidden("Managing members requires a dashboard user identity.");

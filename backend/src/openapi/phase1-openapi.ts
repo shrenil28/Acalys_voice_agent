@@ -160,7 +160,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
         tags: ["Dashboard Auth"], summary: "Create dashboard session",
         description: "Protected by both per-client and distributed per-account throttles. Invalid-account and invalid-password responses are intentionally indistinguishable. Account throttling is keyed by a one-way digest of normalized email and fails closed if its coordination store is unavailable.",
         requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/LoginRequest" } } } },
-        responses: { "200": { description: "Authenticated", content: { "application/json": { schema: { $ref: "#/components/schemas/AuthResponse" } } } }, "401": errorResponse("Invalid credentials"), "403": errorResponse("Account has no active organization membership"), "429": rateLimitedResponse("Login rate limit exceeded"), "503": errorResponse("Authentication throttle dependency unavailable") },
+        responses: { "200": { description: "Authenticated, OR stopped at the second factor. When the account holds one, the body is { mfaRequired: true, challengeToken, expiresAt } and NO session cookie is set: the password alone is not a session. Complete it at /dashboard/v1/auth/mfa/verify.", content: { "application/json": { schema: { oneOf: [{ $ref: "#/components/schemas/AuthResponse" }, { type: "object", additionalProperties: false, required: ["mfaRequired", "challengeToken", "expiresAt"], properties: { mfaRequired: ({ type: "boolean", const: true } as any), challengeToken: { type: "string", writeOnly: true }, expiresAt: { type: "string", format: "date-time" } } }] } } } }, "401": errorResponse("Invalid credentials"), "403": errorResponse("Account has no active organization membership"), "429": rateLimitedResponse("Login rate limit exceeded"), "503": errorResponse("Authentication throttle dependency unavailable") },
       },
     },
     "/dashboard/v1/auth/logout": {
@@ -202,6 +202,61 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
           "403": errorResponse("Not a dashboard account"),
           "429": rateLimitedResponse("Verification resend budget exhausted"),
         },
+      },
+    },
+    "/dashboard/v1/auth/mfa": {
+      get: {
+        tags: ["Dashboard Auth"], summary: "Whether this account holds a second factor",
+        description: "Also reports whether the current organization requires one, so the dashboard can ask before a change is refused.",
+        security: dashboardSecurity,
+        responses: { "200": { description: "Status", content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["enrolled", "verifiedAt", "backupCodesRemaining", "organizationRequiresMfa"], properties: { enrolled: { type: "boolean" }, verifiedAt: ({ type: ["string", "null"], format: "date-time" } as any), backupCodesRemaining: { type: "integer", minimum: 0 }, organizationRequiresMfa: { type: "boolean" } } } } } }, "401": errorResponse("Session missing or expired") },
+      },
+    },
+    "/dashboard/v1/auth/mfa/enroll": {
+      post: {
+        tags: ["Dashboard Auth"], summary: "Begin setting up a second factor",
+        description: "Returns the shared secret ONCE, with the otpauth URI an authenticator app reads. The secret is stored encrypted and no route ever returns it again; a lost phone is recovered with a backup code. Enrolment is not finished until a code is confirmed.",
+        security: dashboardSecurity,
+        responses: { "200": { description: "Secret issued", content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["secret", "otpauthUri"], properties: { secret: { type: "string", writeOnly: true, description: "Base32, shown once." }, otpauthUri: { type: "string", writeOnly: true, description: "Contains the secret; render as a QR code and do not log." } } } } } }, "401": errorResponse("Session missing or expired"), "409": errorResponse("A second factor is already set up") },
+      },
+    },
+    "/dashboard/v1/auth/mfa/enroll/confirm": {
+      post: {
+        tags: ["Dashboard Auth"], summary: "Finish setting up a second factor",
+        description: "Proves the authenticator holds the same secret, and returns recovery codes ONCE. Without this step an account could be protected by a secret nobody scanned, and the next login would lock its owner out.",
+        security: dashboardSecurity,
+        requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["code"], properties: { code: { type: "string", minLength: 6, maxLength: 32 } } } } } },
+        responses: { "200": { description: "Enrolled", content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["backupCodes"], properties: { backupCodes: { type: "array", items: { type: "string" }, writeOnly: true, description: "Shown once. Only digests are stored." } } } } } }, "401": errorResponse("Session missing or expired"), "409": errorResponse("Enrolment not started, or already finished"), "422": errorResponse("Code invalid") },
+      },
+    },
+    "/dashboard/v1/auth/mfa/disable": {
+      post: {
+        tags: ["Dashboard Auth"], summary: "Remove the second factor",
+        description: "Requires a current code or a recovery code: a signed-in session alone is not proof, or an unattended browser could strip the protection the account was given. A recovery code is the path for a lost phone.",
+        security: dashboardSecurity,
+        requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["code"], properties: { code: { type: "string", minLength: 6, maxLength: 32 } } } } } },
+        responses: { "200": { description: "Removed", content: { "application/json": { schema: { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } } } } }, "401": errorResponse("Session missing or expired"), "409": errorResponse("No second factor is set up"), "422": errorResponse("Code invalid") },
+      },
+    },
+    "/dashboard/v1/auth/mfa/verify": {
+      post: {
+        tags: ["Dashboard Auth"], summary: "Finish a login that stopped at the second factor",
+        description: "The challenge from `login` proves the password was accepted; the code proves possession. Only then does a session exist, so there is never a half-authenticated session. Attempts are counted on the challenge itself, and unknown, expired, exhausted and wrong-code answers are identical.",
+        requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["challengeToken", "code"], properties: { challengeToken: { type: "string", minLength: 32, maxLength: 256 }, code: { type: "string", minLength: 6, maxLength: 32, description: "A time code, or a recovery code." } } } } } },
+        responses: { "200": { description: "Signed in", headers: { "Set-Cookie": { description: "Session cookie, as an ordinary login sets.", schema: { type: "string" } } }, content: { "application/json": { schema: { $ref: "#/components/schemas/AuthResponse" } } } }, "401": errorResponse("Account disabled between the password and the code"), "422": errorResponse("Challenge or code invalid"), "429": rateLimitedResponse("Verification budget exhausted") },
+      },
+    },
+    "/dashboard/v1/organization/security": {
+      get: {
+        tags: ["Organization Members"], summary: "Read this organization's security requirements", security: dashboardSecurity,
+        responses: { "200": { description: "Requirements", content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["requireMfa"], properties: { requireMfa: { type: "boolean" } } } } } }, "401": errorResponse("Session missing or expired"), "403": errorResponse("Missing member:read") },
+      },
+      patch: {
+        tags: ["Organization Members"], summary: "Require, or stop requiring, a second factor",
+        description: "Owner-only, like ownership itself: it decides what everyone else must do to keep working. Turning it on signs nobody out — existing sessions keep reading and are refused with MFA_ENROLLMENT_REQUIRED only when they try to change something, so people are asked to enrol rather than locked out.",
+        security: dashboardSecurity,
+        requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["requireMfa"], properties: { requireMfa: { type: "boolean" } } } } } },
+        responses: { "200": { description: "Updated", content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["requireMfa"], properties: { requireMfa: { type: "boolean" } } } } } }, "401": errorResponse("Session missing or expired"), "403": errorResponse("Missing member:write, or not an owner"), "404": errorResponse("Organization not found") },
       },
     },
     "/dashboard/v1/organization/members": {

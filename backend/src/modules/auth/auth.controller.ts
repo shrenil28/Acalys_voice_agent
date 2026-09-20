@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, HttpCode, Inject, Param, Post, Req, Res, UseGuards } from "@nestjs/common";
+import { Body, Controller, Delete, Get, Header, HttpCode, Inject, Param, Post, Req, Res, UseGuards } from "@nestjs/common";
 import { ApiTags } from "@nestjs/swagger";
 import { RouteConfig } from "@nestjs/platform-fastify";
 import type { FastifyReply, FastifyRequest } from "fastify";
@@ -8,14 +8,18 @@ import { securityClientIp } from "../../common/security/trusted-client-ip.js";
 import { parseWith } from "../../common/validation/zod.js";
 import { env } from "../../config/env.js";
 import { clearSessionCookie, setSessionCookie } from "./auth.cookies.js";
-import { CreateOrganizationSchema, LoginSchema, PasswordChangeSchema, PasswordResetConfirmSchema, PasswordResetRequestSchema, SessionIdSchema, SignupSchema, SwitchOrganizationSchema, VerifyEmailSchema } from "./auth.schemas.js";
+import { CreateOrganizationSchema, LoginSchema, PasswordChangeSchema, PasswordResetConfirmSchema, PasswordResetRequestSchema, SessionIdSchema, SignupSchema, SwitchOrganizationSchema, VerifyEmailSchema, MfaCodeSchema, MfaVerifySchema } from "./auth.schemas.js";
 import { EmailVerificationService } from "./email-verification.service.js";
+import { MfaService } from "./mfa/mfa.service.js";
 import { PasswordResetService } from "./password-reset.service.js";
-import { AuthService } from "./auth.service.js";
+import { AuthService, type AuthResult } from "./auth.service.js";
 import { SessionAuthGuard } from "./session-auth.guard.js";
 
 const SIGNUP_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1_000;
 const LOGIN_ROUTE_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1_000;
+/** Attempts are also counted per challenge; this bounds someone cycling fresh challenges. */
+const MFA_VERIFY_RATE_LIMIT_MAX = 20;
+const MFA_VERIFY_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1_000;
 /**
  * Resending a verification link is a send-mail-to-an-address action, so it is budgeted per hour: enough for
  * someone who genuinely lost the message, not enough to use this account as a way to mail someone repeatedly.
@@ -41,6 +45,7 @@ export class AuthController {
     @Inject(AuthService) private readonly auth: AuthService,
     @Inject(EmailVerificationService) private readonly verification: EmailVerificationService,
     @Inject(PasswordResetService) private readonly passwords: PasswordResetService,
+    @Inject(MfaService) private readonly mfa: MfaService,
   ) {}
 
   @Post("signup")
@@ -64,6 +69,11 @@ export class AuthController {
   async login(@Body() body: unknown, @Req() request: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
     const input = parseWith(LoginSchema, body);
     const result = await this.auth.login(input, requestMeta(request));
+    if ("mfaRequired" in result) {
+      // No cookie: the password was right, but this is not a session yet. The challenge is the only thing
+      // that carries forward, and it expires on its own.
+      return { mfaRequired: true, challengeToken: result.challengeToken, expiresAt: result.expiresAt.toISOString() };
+    }
     setSessionCookie(reply, result.sessionToken, result.expiresAt);
     return presentAuth(result);
   }
@@ -190,6 +200,60 @@ export class AuthController {
     return { ok: true };
   }
 
+  @Post("mfa/verify")
+  @HttpCode(200)
+  @RouteConfig({
+    rateLimit: { max: MFA_VERIFY_RATE_LIMIT_MAX, timeWindow: MFA_VERIFY_RATE_LIMIT_WINDOW_MS, groupId: "auth-mfa-verify" },
+  })
+  async verifyMfa(@Body() body: unknown, @Req() request: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
+    const input = parseWith(MfaVerifySchema, body);
+    const result = await this.auth.completeMfaLogin(input.challengeToken, input.code, requestMeta(request));
+    setSessionCookie(reply, result.sessionToken, result.expiresAt);
+    return presentAuth(result);
+  }
+
+  @Get("mfa")
+  @UseGuards(SessionAuthGuard)
+  async mfaStatus(@CurrentPrincipal() principal: Principal) {
+    return this.mfa.status(principal);
+  }
+
+  @Post("mfa/enroll")
+  @HttpCode(200)
+  @Header("Cache-Control", "no-store")
+  @UseGuards(SessionAuthGuard)
+  async beginMfaEnrollment(@CurrentPrincipal() principal: Principal) {
+    // The secret is in this response and nowhere else: no route returns it again.
+    return this.mfa.beginEnrollment(principal);
+  }
+
+  @Post("mfa/enroll/confirm")
+  @HttpCode(200)
+  @Header("Cache-Control", "no-store")
+  @UseGuards(SessionAuthGuard)
+  async confirmMfaEnrollment(
+    @Body() body: unknown,
+    @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string,
+  ) {
+    const input = parseWith(MfaCodeSchema, body);
+    // The recovery codes are shown once, here.
+    return this.mfa.confirmEnrollment(principal, input.code, requestId);
+  }
+
+  @Post("mfa/disable")
+  @HttpCode(200)
+  @UseGuards(SessionAuthGuard)
+  async disableMfa(
+    @Body() body: unknown,
+    @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string,
+  ) {
+    const input = parseWith(MfaCodeSchema, body);
+    await this.mfa.disable(principal, input.code, requestId);
+    return { ok: true };
+  }
+
   @Post("create-organization")
   @HttpCode(200)
   @UseGuards(SessionAuthGuard)
@@ -229,7 +293,8 @@ function requestMeta(request: FastifyRequest) {
   };
 }
 
-function presentAuth(result: Awaited<ReturnType<AuthService["login"]>>) {
+/** Strips everything the browser must not see: the raw token lives in the cookie, never in the body. */
+function presentAuth(result: AuthResult) {
   const { sessionToken: _sessionToken, expiresAt: _expiresAt, principal: _principal, ...safe } = result;
   return safe;
 }

@@ -6,7 +6,7 @@ import { DashboardOriginGuard } from "../../common/security/dashboard-origin.gua
 import { PermissionGuard } from "../../common/security/permission.guard.js";
 import { parseWith } from "../../common/validation/zod.js";
 import { SessionAuthGuard } from "../auth/session-auth.guard.js";
-import { ChangeMemberRoleSchema, InvitationTokenSchema, InviteMemberSchema } from "./organization.schemas.js";
+import { ChangeMemberRoleSchema, InvitationTokenSchema, InviteMemberSchema, OrganizationSecuritySchema } from "./organization.schemas.js";
 import { OrganizationMembersService } from "./organization-members.service.js";
 
 /** Inviting mails an address that did not ask for it, so it is budgeted per hour. */
@@ -49,6 +49,27 @@ export class OrganizationMembersController {
     // How many sessions this ended: removing someone who was signed in is not the same as removing someone
     // who never was.
     return { ok: true, endedSessions: result.endedSessions };
+  }
+}
+
+@ApiTags("Organization Members")
+@Controller("dashboard/v1/organization/security")
+@UseGuards(DashboardOriginGuard, SessionAuthGuard, PermissionGuard)
+export class OrganizationSecurityController {
+  constructor(private readonly members: OrganizationMembersService) {}
+
+  @Get()
+  @RequirePermissions("member:read")
+  async read(@CurrentPrincipal() principal: Principal) {
+    // Reported through the members permission: who must hold a second factor is a fact about membership.
+    return { requireMfa: (await this.members.listSecurity(principal.orgId)).requireMfa };
+  }
+
+  @Patch()
+  @RequirePermissions("member:write")
+  async update(@Body() body: unknown, @CurrentPrincipal() principal: Principal, @CurrentRequestId() requestId: string) {
+    const input = parseWith(OrganizationSecuritySchema, body);
+    return this.members.setSecurity(principal, input, requestId);
   }
 }
 

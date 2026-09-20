@@ -66,6 +66,45 @@ export function refusalForUnverifiedEmail(principal: { authType: string; emailVe
   );
 }
 
+/**
+ * Routes that must stay open to someone who owes their organization a second factor.
+ *
+ * Everything needed to comply, plus the ways out. Blocking enrolment itself would be a rule nobody could
+ * satisfy — signed in, refused everywhere, and unable to fix it.
+ */
+const ALLOWED_WHILE_MFA_MISSING = [
+  "/dashboard/v1/auth/logout",
+  "/dashboard/v1/auth/logout-all",
+  "/dashboard/v1/auth/sessions",
+  "/dashboard/v1/auth/mfa",
+  "/dashboard/v1/auth/password",
+  "/dashboard/v1/auth/verify-email",
+  "/dashboard/v1/auth/switch-organization",
+];
+
+/**
+ * Production readiness R3, slice 5: an organization may require a second factor of everyone who acts in it.
+ *
+ * Someone without one may still sign in and read — being locked out of a product you already paid for is a
+ * worse answer than being asked to enrol — but every change waits until they do. Switching organizations
+ * stays open so a member of several is not trapped in the one that imposed the rule.
+ */
+export function refusalForMissingMfa(
+  principal: { authType: string; mfaEnrollmentRequired?: boolean },
+  method: string,
+  path: string,
+): ApiError | null {
+  if (principal.authType !== "session") return null;
+  if (principal.mfaEnrollmentRequired !== true) return null;
+  if (!MUTATING_METHODS.has(method.toUpperCase())) return null;
+  if (ALLOWED_WHILE_MFA_MISSING.some((allowed) => path === allowed || path.startsWith(`${allowed}/`))) return null;
+  return new ApiError(
+    403,
+    "MFA_ENROLLMENT_REQUIRED",
+    "This organization requires two-factor authentication. Set it up to make changes.",
+  );
+}
+
 @Injectable()
 export class SessionAuthGuard implements CanActivate {
   constructor(@Inject(AuthService) private readonly auth: AuthService) {}
@@ -82,7 +121,8 @@ export class SessionAuthGuard implements CanActivate {
     (request as AuthenticatedRequest).principal = principal;
 
     const path = (request.url ?? "").split("?", 1)[0] ?? "";
-    const refusal = refusalForUnverifiedEmail(principal, request.method ?? "GET", path);
+    const method = request.method ?? "GET";
+    const refusal = refusalForUnverifiedEmail(principal, method, path) ?? refusalForMissingMfa(principal, method, path);
     if (refusal) throw refusal;
     return true;
   }

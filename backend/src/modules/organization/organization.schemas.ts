@@ -17,6 +17,11 @@ export const InvitationTokenSchema = z.object({
   token: z.string().trim().min(32).max(256),
 }).strict();
 
+export const OrganizationSecuritySchema = z.object({
+  requireMfa: z.boolean(),
+}).strict();
+
+export type OrganizationSecurityInput = z.infer<typeof OrganizationSecuritySchema>;
 export type InviteMemberInput = z.infer<typeof InviteMemberSchema>;
 export type ChangeMemberRoleInput = z.infer<typeof ChangeMemberRoleSchema>;
 export type InvitationTokenInput = z.infer<typeof InvitationTokenSchema>;

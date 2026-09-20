@@ -9,6 +9,7 @@ import {
   organizationMemberships,
   organizations,
   sessions,
+  userMfaFactors,
   users,
 } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
@@ -19,6 +20,7 @@ import { newId } from "../../common/security/ids.js";
 import { env } from "../../config/env.js";
 import type { LoginInput, SignupInput, SwitchOrganizationInput } from "./auth.schemas.js";
 import { EmailVerificationService } from "./email-verification.service.js";
+import { MfaService } from "./mfa/mfa.service.js";
 import { LoginAttemptLimiter } from "./login-attempt-limiter.service.js";
 
 /** Shared with the password reset service, so one set of hashing parameters governs every password. */
@@ -83,6 +85,13 @@ export type SessionContext = {
   };
 };
 
+/** A login that stopped at the second factor: no session exists yet, and no cookie is set. */
+export type MfaChallengeIssued = {
+  mfaRequired: true;
+  challengeToken: string;
+  expiresAt: Date;
+};
+
 export type AuthResult = SessionContext & {
   sessionToken: string;
   expiresAt: Date;
@@ -125,7 +134,24 @@ function sanitizeUserAgent(value: string | undefined): string | null {
   return normalized || null;
 }
 
-function principalFor(sessionId: string, userId: string, orgId: string, role: OrgRole, emailVerified: boolean): Principal {
+/** What issuing a session needs to know about the person it is for. */
+type AuthenticatedUserRow = {
+  userId: string;
+  email: string;
+  firstName: string;
+  lastName: string;
+  passwordHash: string;
+  emailVerifiedAt: Date | null;
+};
+
+function principalFor(
+  sessionId: string,
+  userId: string,
+  orgId: string,
+  role: OrgRole,
+  emailVerified: boolean,
+  mfaEnrollmentRequired = false,
+): Principal {
   return {
     authType: "session",
     actorId: userId,
@@ -137,6 +163,9 @@ function principalFor(sessionId: string, userId: string, orgId: string, role: Or
     // Stated explicitly at every construction site (production readiness R3 slice 2): defaulting it would
     // make "unknown" read as "verified", which is the direction that fails open.
     emailVerified,
+    // Resolved per request from the live organization setting, so turning the requirement on takes effect
+    // for sessions that already exist rather than only for new ones.
+    mfaEnrollmentRequired,
   };
 }
 
@@ -146,6 +175,7 @@ export class AuthService {
     @Inject(Database) private readonly database: Database,
     @Inject(LoginAttemptLimiter) private readonly loginAttempts: LoginAttemptLimiter,
     @Inject(EmailVerificationService) private readonly verification: EmailVerificationService,
+    @Inject(MfaService) private readonly mfa: MfaService,
   ) {}
 
   async signup(input: SignupInput, meta: RequestMeta): Promise<AuthResult> {
@@ -236,7 +266,7 @@ export class AuthService {
     };
   }
 
-  async login(input: LoginInput, meta: RequestMeta): Promise<AuthResult> {
+  async login(input: LoginInput, meta: RequestMeta): Promise<AuthResult | MfaChallengeIssued> {
     const emailNormalized = normalizeEmail(input.email);
     const loginBudget = await this.loginAttempts.consume(emailNormalized);
     const [row] = await this.database.db
@@ -272,6 +302,33 @@ export class AuthService {
       ? (await argon2.hash(input.password, PASSWORD_OPTIONS)) as unknown as string
       : undefined;
 
+    // Production readiness R3 slice 5: a password alone is not a session when a second factor exists. The
+    // caller receives a challenge, and a session exists only once a code is verified — so there is never a
+    // half-authenticated session to leak.
+    const challenge = await this.mfa.challengeIfEnrolled(row.userId);
+    if (challenge) {
+      // The password was right, so the attempt budget is cleared: the second factor has its own, counted
+      // per challenge, and one should not exhaust the other.
+      await this.loginAttempts.clear(emailNormalized);
+      return { mfaRequired: true, challengeToken: challenge.token, expiresAt: challenge.expiresAt };
+    }
+
+    return this.issueSessionForAuthenticatedUser(row, meta, emailNormalized, replacementPasswordHash);
+  }
+
+  /**
+   * Issues a session for someone whose identity is already established.
+   *
+   * Extracted so the two ways in — a password alone, and a password followed by a second factor — issue
+   * sessions through the SAME path. A second copy is where the active-session limit, the audit rows or the
+   * organization resolution would quietly diverge.
+   */
+  private async issueSessionForAuthenticatedUser(
+    row: AuthenticatedUserRow,
+    meta: RequestMeta,
+    emailNormalized: string,
+    replacementPasswordHash?: string,
+  ): Promise<AuthResult> {
     const sessionId = newId("session");
     const sessionToken = randomToken(32);
     const now = await databaseAuthorityNow(this.database.db);
@@ -389,6 +446,34 @@ export class AuthService {
     };
   }
 
+  /**
+   * Finishes a login that stopped at the second factor.
+   *
+   * The challenge proves the password was already accepted; the code proves possession of the factor. The
+   * session is issued through the same path an ordinary login uses.
+   */
+  async completeMfaLogin(challengeToken: string, code: string, meta: RequestMeta): Promise<AuthResult> {
+    const { userId } = await this.mfa.consumeChallenge(challengeToken, code);
+    const [row] = await this.database.db
+      .select({
+        userId: users.id,
+        email: users.email,
+        firstName: users.firstName,
+        lastName: users.lastName,
+        passwordHash: users.passwordHash,
+        disabledAt: users.disabledAt,
+        emailVerifiedAt: users.emailVerifiedAt,
+        emailNormalized: users.emailNormalized,
+      })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    // Disabled between the password and the code: the half-finished login grants nothing.
+    if (!row || row.disabledAt) throw new ApiError(401, "INVALID_CREDENTIALS", "Email or password is incorrect.");
+
+    return this.issueSessionForAuthenticatedUser(row, meta, row.emailNormalized);
+  }
+
   async authenticateSession(rawToken: string | undefined): Promise<Principal> {
     if (!rawToken) throw Errors.unauthorized();
     const tokenHash = sha256(rawToken);
@@ -403,6 +488,10 @@ export class AuthService {
         // Production readiness R3 slice 2: the session lookup already joins `users`, so carrying verification
         // state costs one column rather than a query on every request.
         emailVerifiedAt: users.emailVerifiedAt,
+        // Production readiness R3 slice 5: both halves of "must this person hold a second factor, and do
+        // they?" come from joins this lookup already performs.
+        organizationRequiresMfa: organizations.requireMfa,
+        mfaVerifiedAt: userMfaFactors.verifiedAt,
         orgDeletedAt: organizations.deletedAt,
         expiresAt: sessions.expiresAt,
         lastSeenAt: sessions.lastSeenAt,
@@ -418,6 +507,7 @@ export class AuthService {
         ),
       )
       .innerJoin(organizations, eq(organizations.id, sessions.orgId))
+      .leftJoin(userMfaFactors, eq(userMfaFactors.userId, sessions.userId))
       .where(eq(sessions.tokenHash, tokenHash))
       .limit(1);
 
@@ -445,7 +535,14 @@ export class AuthService {
         ));
     }
 
-    return principalFor(session.sessionId, session.userId, session.orgId, session.role, session.emailVerifiedAt !== null);
+    return principalFor(
+      session.sessionId,
+      session.userId,
+      session.orgId,
+      session.role,
+      session.emailVerifiedAt !== null,
+      session.organizationRequiresMfa && session.mfaVerifiedAt === null,
+    );
   }
 
   async logout(rawToken: string | undefined, requestId?: string): Promise<void> {
