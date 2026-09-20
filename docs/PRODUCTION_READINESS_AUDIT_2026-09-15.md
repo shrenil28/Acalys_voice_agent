@@ -529,6 +529,26 @@ R3 is a program, not one change. The slices are in `docs/IDENTITY_R3_PROGRAM_PLA
 | Mutations S3-M1 to S3-M9, each caught: disabled accounts mailed; asking again not superseding; expiry ignored; address binding removed; a completed reset leaving sessions alive; a reset not confirming the address; the current password unchecked; a change signing the owner out; an unknown link answering differently from a spent one | executed-fail as intended (each) |
 | Delivery of the reset message to a real mailbox | unverified: the outbox holds it, and no SMTP server was involved |
 
+### R3 slice 4 — invitations, roles and members (branch `phase/production-readiness-r3-invitations`)
+
+- **Ownership is owner-only.** An admin manages editors, viewers and billing; only an owner may grant or withdraw ownership, which is the authority over billing and every provider credential.
+- **An organization can never lose its last owner.** Demoting or removing the final owner is refused; the route out is to promote a successor first and then step down. Both directions are tested.
+- **An invitation is bound to its mailbox.** Accepting requires the signed-in account to hold the address the invitation was sent to, so a forwarded message hands over nothing. Re-inviting supersedes the live invitation (partial unique index), so one inbox never holds two redeemable links.
+- **Unknown, expired, withdrawn, declined and already-accepted invitations answer identically**, so a stale link cannot be used to learn whether an organization exists or whether someone was once invited.
+- **Answering is not a member action.** Accept and decline require a session and nothing more — the invitee is not a member yet, which is the point. Authorization is the token plus the address.
+- **Joining is not switching.** Accepting does not move the caller's current organization; the session stays where it was and lists both.
+- **Removal ends access through the database, not through application code.** `auth_sessions` references `organization_memberships` on `(org_id, user_id)` with `ON DELETE CASCADE` (migration 0014), so deleting a membership deletes exactly the sessions held in that organization and leaves other organizations untouched.
+  - **A test failure corrected the design here.** The first implementation also revoked those sessions in code and added a `membership_revoked` value to the session revocation CHECK. The revocation found zero rows, because the cascade had already removed them, and the new reason could never be written. All three were removed: the code, the constraint change and the mirrored schema value. What remains counts the active sessions before deletion, so the audit record and the response still report how many were ended.
+- **Not in slice 4:** the members and invitations screens, and MFA (slice 5).
+
+| Check | Result |
+| --- | --- |
+| Invitations and members (integration, 9): one live invitation per address, superseded on re-invite; an existing member cannot be re-invited; only an owner invites an owner; a forwarded link grants nothing; spent, withdrawn and unknown links answer alike; joining does not switch organization; the last owner cannot be demoted or removed; removal ends that organization's sessions and leaves the member's own working; ownership can be handed over and only then stepped down from | executed-pass |
+| Backend typecheck and lint | executed-pass |
+| Mutations S4-M1 to S4-M7, each caught: anyone granting ownership; the last owner being demotable; re-inviting an existing member; re-inviting leaving the previous link alive; an invitation redeemable by any account; an answered invitation reusable; removal reporting no ended sessions | executed-fail as intended (each) |
+| **On S4-M7** | it catches the reported COUNT regressing, not a security failure. Access ending is the foreign key's guarantee, asserted separately by checking the session rows are gone. |
+| Delivery of the invitation to a real mailbox | unverified: the outbox holds it, and no SMTP server was involved |
+
 
 ## Proposed order
 

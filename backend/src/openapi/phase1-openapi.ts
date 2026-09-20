@@ -204,6 +204,76 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
         },
       },
     },
+    "/dashboard/v1/organization/members": {
+      get: {
+        tags: ["Organization Members"], summary: "List the people in this organization", security: dashboardSecurity,
+        responses: { "200": { description: "Members", content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/OrganizationMember" } } } } }, "401": errorResponse("Session missing or expired"), "403": errorResponse("Missing member:read") },
+      },
+    },
+    "/dashboard/v1/organization/members/{userId}": {
+      patch: {
+        tags: ["Organization Members"], summary: "Change a member's role",
+        description: "Only an owner may grant or withdraw ownership; an admin manages every other role. An organization must keep at least one owner, so the last one cannot be demoted.",
+        security: dashboardSecurity,
+        parameters: [{ name: "userId", in: "path", required: true, schema: { type: "string" } }],
+        requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["role"], properties: { role: { $ref: "#/components/schemas/OrgRole" } } } } } },
+        responses: { "200": { description: "Role changed", content: { "application/json": { schema: { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } } } } }, "401": errorResponse("Session missing or expired"), "403": errorResponse("Missing member:write, or ownership requires an owner"), "404": errorResponse("Not a member of this organization"), "409": errorResponse("An organization must keep at least one owner") },
+      },
+      delete: {
+        tags: ["Organization Members"], summary: "Remove a member from this organization",
+        description: "The sessions that member holds IN this organization end with the membership, enforced by the database: auth_sessions references organization_memberships on (org_id, user_id) with ON DELETE CASCADE. Access ends immediately rather than when the cookie expires, and their other organizations are untouched. The last owner cannot be removed.",
+        security: dashboardSecurity,
+        parameters: [{ name: "userId", in: "path", required: true, schema: { type: "string" } }],
+        responses: { "200": { description: "Removed", content: { "application/json": { schema: { type: "object", required: ["ok", "endedSessions"], properties: { ok: { type: "boolean" }, endedSessions: { type: "integer", minimum: 0 } } } } } }, "401": errorResponse("Session missing or expired"), "403": errorResponse("Missing member:write, or removing an owner requires an owner"), "404": errorResponse("Not a member of this organization"), "409": errorResponse("An organization must keep at least one owner") },
+      },
+    },
+    "/dashboard/v1/organization/invitations": {
+      get: {
+        tags: ["Organization Members"], summary: "List invitations for this organization", security: dashboardSecurity,
+        responses: { "200": { description: "Invitations", content: { "application/json": { schema: { type: "array", items: { $ref: "#/components/schemas/OrganizationInvitation" } } } } }, "401": errorResponse("Session missing or expired"), "403": errorResponse("Missing member:read") },
+      },
+      post: {
+        tags: ["Organization Members"], summary: "Invite an address to this organization",
+        description: "Re-inviting an address supersedes the live invitation rather than adding a second, so one inbox never holds two redeemable links. Only an owner may invite an owner. Someone who is already a member is refused.",
+        security: dashboardSecurity,
+        requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["email", "role"], properties: { email: { type: "string", format: "email", maxLength: 320 }, role: { $ref: "#/components/schemas/OrgRole" } } } } } },
+        responses: { "202": { description: "Invitation queued", content: { "application/json": { schema: { type: "object", required: ["id"], properties: { id: { type: "string" } } } } } }, "401": errorResponse("Session missing or expired"), "403": errorResponse("Missing member:write, or inviting an owner requires an owner"), "409": errorResponse("Already a member"), "422": errorResponse("Validation failed"), "429": rateLimitedResponse("Invitation budget exhausted") },
+      },
+    },
+    "/dashboard/v1/organization/invitations/{invitationId}": {
+      delete: {
+        tags: ["Organization Members"], summary: "Withdraw a pending invitation", security: dashboardSecurity,
+        parameters: [{ name: "invitationId", in: "path", required: true, schema: { type: "string" } }],
+        responses: { "200": { description: "Withdrawn", content: { "application/json": { schema: { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } } } } }, "401": errorResponse("Session missing or expired"), "403": errorResponse("Missing member:write"), "404": errorResponse("No such invitation in this organization"), "409": errorResponse("Already answered or withdrawn") },
+      },
+    },
+    "/dashboard/v1/organization/invitations/{invitationId}/resend": {
+      post: {
+        tags: ["Organization Members"], summary: "Send a pending invitation again",
+        description: "Issues a new token and stops the previous one working, so a lost message does not mean a lost invitation and two links never coexist.",
+        security: dashboardSecurity,
+        parameters: [{ name: "invitationId", in: "path", required: true, schema: { type: "string" } }],
+        responses: { "202": { description: "Invitation queued", content: { "application/json": { schema: { type: "object", required: ["id"], properties: { id: { type: "string" } } } } } }, "401": errorResponse("Session missing or expired"), "403": errorResponse("Missing member:write"), "404": errorResponse("No such invitation in this organization"), "409": errorResponse("Already answered or withdrawn"), "429": rateLimitedResponse("Invitation budget exhausted") },
+      },
+    },
+    "/dashboard/v1/invitations/accept": {
+      post: {
+        tags: ["Organization Members"], summary: "Accept an invitation",
+        description: "Requires a session, and nothing more: the invitee is not a member yet, which is the point. Authorization is holding the token AND the address it was sent to, so forwarding the message hands over nothing. Unknown, expired, withdrawn, declined and already-accepted invitations answer identically. Joining does not move the caller's current organization; switching is its own route.",
+        security: dashboardSecurity,
+        requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["token"], properties: { token: { type: "string", minLength: 32, maxLength: 256 } } } } } },
+        responses: { "200": { description: "Joined", content: { "application/json": { schema: { type: "object", required: ["ok", "organization", "role"], properties: { ok: { type: "boolean" }, organization: { $ref: "#/components/schemas/Organization" }, role: { $ref: "#/components/schemas/OrgRole" } } } } } }, "401": errorResponse("Session missing or expired"), "422": errorResponse("Invitation no longer valid, or issued for a different address") },
+      },
+    },
+    "/dashboard/v1/invitations/decline": {
+      post: {
+        tags: ["Organization Members"], summary: "Decline an invitation",
+        description: "Same authorization as accepting, and the same uniform refusal for anything no longer valid.",
+        security: dashboardSecurity,
+        requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["token"], properties: { token: { type: "string", minLength: 32, maxLength: 256 } } } } } },
+        responses: { "200": { description: "Declined", content: { "application/json": { schema: { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } } } } }, "401": errorResponse("Session missing or expired"), "422": errorResponse("Invitation no longer valid, or issued for a different address") },
+      },
+    },
     "/dashboard/v1/auth/password-reset/request": {
       post: {
         tags: ["Dashboard Auth"],
@@ -775,6 +845,8 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       AuthResponse: { $ref: "#/components/schemas/SessionInfo" },
       BrowserSession: { type: "object", additionalProperties: false, required: ["id", "organization", "role", "userAgent", "createdAt", "lastSeenAt", "expiresAt", "idleExpiresAt", "current"], properties: { id: { type: "string" }, organization: { $ref: "#/components/schemas/Organization" }, role: { $ref: "#/components/schemas/OrgRole" }, userAgent: { type: "string", nullable: true }, createdAt: { type: "string", format: "date-time" }, lastSeenAt: { type: "string", format: "date-time" }, expiresAt: { type: "string", format: "date-time" }, idleExpiresAt: { type: "string", format: "date-time" }, current: { type: "boolean" } } },
       OrgRole: { type: "string", enum: ["owner", "admin", "editor", "viewer", "billing"] },
+      OrganizationMember: { type: "object", additionalProperties: false, required: ["userId", "email", "firstName", "lastName", "role", "joinedAt"], properties: { userId: { type: "string" }, email: { type: "string", format: "email" }, firstName: { type: "string" }, lastName: { type: "string" }, role: { $ref: "#/components/schemas/OrgRole" }, joinedAt: { type: "string", format: "date-time" } } },
+      OrganizationInvitation: { type: "object", additionalProperties: false, required: ["id", "email", "role", "state", "invitedByUserId", "expiresAt", "createdAt"], properties: { id: { type: "string" }, email: { type: "string", format: "email" }, role: { $ref: "#/components/schemas/OrgRole" }, state: { type: "string", enum: ["pending", "accepted", "declined", "revoked", "expired"], description: "Derived: an invitation past its expiry reads as expired without being rewritten." }, invitedByUserId: ({ type: ["string", "null"], description: "Null when the inviter's account has since been deleted; the invitation itself survives." } as any), expiresAt: { type: "string", format: "date-time" }, createdAt: { type: "string", format: "date-time" } } },
 
       ApiKey: { type: "object", required: ["id", "name", "prefix", "scopes", "allowedOrigins", "allowedAssistants", "createdAt", "updatedAt"], properties: { id: { type: "string" }, name: { type: "string" }, prefix: { type: "string" }, scopes: { type: "array", items: { type: "string" } }, allowedOrigins: { type: "array", items: { type: "string" } }, allowedAssistants: { type: "array", items: { type: "string" } }, lastUsedAt: { type: "string", format: "date-time", nullable: true }, expiresAt: { type: "string", format: "date-time", nullable: true }, revokedAt: { type: "string", format: "date-time", nullable: true }, createdAt: { type: "string", format: "date-time" }, updatedAt: { type: "string", format: "date-time" } } },
       CreateApiKeyRequest: { type: "object", additionalProperties: false, required: ["name"], properties: { name: { type: "string", minLength: 1, maxLength: 120 }, scopes: { type: "array", minItems: 1, items: { type: "string" }, default: ["assistant:read", "assistant:write"] }, allowedOrigins: { type: "array", items: { type: "string" }, default: [] }, allowedAssistants: { type: "array", items: { type: "string" }, default: [] }, expiresAt: { type: "string", format: "date-time", nullable: true } } },

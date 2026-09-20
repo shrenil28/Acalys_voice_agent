@@ -2093,6 +2093,41 @@ export const passwordResetTokens = pgTable(
   ],
 );
 
+/**
+ * Organization invitations, production readiness R3 slice 4 (migration 0098).
+ *
+ * An invitation grants access to an organization's Calls, recordings and provider credentials, so the token
+ * is digest-only, single use and expiring. `emailNormalized` binds it to the address it was sent to:
+ * accepting requires the signed-in account to hold that address, so forwarding the message hands over
+ * nothing. A partial unique index keeps at most one live invitation per address per organization.
+ */
+export const organizationInvitations = pgTable(
+  "organization_invitations",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    email: text("email").notNull(),
+    emailNormalized: text("email_normalized").notNull(),
+    role: orgRoleEnum("role").notNull(),
+    invitedByUserId: text("invited_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    tokenHash: text("token_hash").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
+    acceptedAt: timestamp("accepted_at", { withTimezone: true, mode: "date" }),
+    acceptedUserId: text("accepted_user_id").references(() => users.id, { onDelete: "set null" }),
+    declinedAt: timestamp("declined_at", { withTimezone: true, mode: "date" }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true, mode: "date" }),
+    revokedByUserId: text("revoked_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    transactionalEmailId: text("transactional_email_id").references(() => transactionalEmails.id, { onDelete: "set null" }),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("organization_invitations_hash_uidx").on(table.tokenHash),
+    index("organization_invitations_org_idx").on(table.orgId, table.createdAt),
+    uniqueIndex("organization_invitations_pending_uidx").on(table.orgId, table.emailNormalized)
+      .where(sql`${table.acceptedAt} IS NULL AND ${table.declinedAt} IS NULL AND ${table.revokedAt} IS NULL`),
+  ],
+);
+
 export const webhookDeliveryOutcomeEnum = pgEnum("webhook_delivery_outcome", ["delivered", "failed", "skipped"]);
 
 export const webhookReplayStateEnum = pgEnum("webhook_replay_state", [
