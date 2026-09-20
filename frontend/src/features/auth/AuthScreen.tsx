@@ -6,6 +6,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useState, type FormEvent, type InputHTMLAttributes } from "react";
 import { Loader2, BookOpen } from "lucide-react";
 import { useAuth } from "./AuthProvider";
+import { isMfaChallenge } from "@/lib/api/auth";
 import { messageOf } from "@/lib/api/client";
 
 function safeNext(value: string | null): string {
@@ -28,6 +29,15 @@ export function AuthScreen({ mode }: { mode: "login" | "signup" }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
+  /**
+   * The second factor step, held only in memory.
+   *
+   * This is a credential in flight: it authenticates the next call and nothing else, so it is never
+   * written to storage and never put in the URL. Leaving the page loses it, which is the right
+   * outcome -- the password prompt starts again.
+   */
+  const [challengeToken, setChallengeToken] = useState<string | null>(null);
+  const [code, setCode] = useState("");
 
   useEffect(() => {
     if (auth.status === "authenticated") router.replace(next);
@@ -41,7 +51,15 @@ export function AuthScreen({ mode }: { mode: "login" | "signup" }) {
     setInfoMessage(null);
     try {
       if (mode === "login") {
-        await auth.login({ email, password });
+        const result = await auth.login({ email, password });
+        if (isMfaChallenge(result)) {
+          // The password was right and no session exists yet. Nothing is navigated: the same card asks
+          // for the code, and the password is dropped now that it has done its work.
+          setChallengeToken(result.challengeToken);
+          setPassword("");
+          setBusy(false);
+          return;
+        }
       } else {
         await auth.signup({
           email,
@@ -67,8 +85,26 @@ export function AuthScreen({ mode }: { mode: "login" | "signup" }) {
     setInfoMessage("SSO sign-in is managed by enterprise SAML. Please sign in with email & password.");
   }
 
-  function handleForgotPasswordClick() {
-    setInfoMessage("Password reset instructions have been sent to your email if registered.");
+  async function submitCode(event: FormEvent) {
+    event.preventDefault();
+    if (busy || !challengeToken) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await auth.completeMfaLogin(challengeToken, code.trim());
+      router.replace(next);
+    } catch (cause) {
+      setError(messageOf(cause));
+      setCode("");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function abandonChallenge() {
+    setChallengeToken(null);
+    setCode("");
+    setError(null);
   }
 
   return (
@@ -86,121 +122,167 @@ export function AuthScreen({ mode }: { mode: "login" | "signup" }) {
           {/* Header */}
           <div className="mb-6 text-center">
             <h1 className="text-2xl font-bold tracking-tight text-white">
-              {mode === "login" ? "Sign into your account" : "Create your account"}
+              {challengeToken
+                ? "Two-step verification"
+                : mode === "login"
+                  ? "Sign into your account"
+                  : "Create your account"}
             </h1>
             <p className="mt-2 text-xs leading-relaxed text-zinc-400">
-              Easily manage your autonomous voice assistants all in one dashboard.
+              {challengeToken
+                ? "Enter the code from your authenticator app. A recovery code works here too."
+                : "Easily manage your autonomous voice assistants all in one dashboard."}
             </p>
           </div>
 
-          {/* Social Logins */}
-          <div className="grid grid-cols-2 gap-3 mb-5">
-            <button
-              type="button"
-              onClick={() => handleSocialLogin("Google")}
-              className="flex h-10 items-center justify-center gap-2.5 rounded-lg border border-zinc-800 bg-[#191a1e] px-3 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 hover:text-white"
-            >
-              <GoogleIcon className="h-4 w-4" />
-              <span>Google</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSocialLogin("GitHub")}
-              className="flex h-10 items-center justify-center gap-2.5 rounded-lg border border-zinc-800 bg-[#191a1e] px-3 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 hover:text-white"
-            >
-              <GitHubIcon className="h-4 w-4 fill-current text-white" />
-              <span>GitHub</span>
-            </button>
-          </div>
-
-          {/* Divider */}
-          <div className="relative mb-5 flex items-center justify-center">
-            <div className="w-full border-t border-zinc-800" />
-            <span className="absolute bg-[#121316] px-3 text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
-              {mode === "login" ? "OR SIGN IN WITH" : "OR SIGN UP WITH"}
-            </span>
-          </div>
-
-          {/* Form */}
-          <form className="space-y-4" onSubmit={submit}>
-            {mode === "signup" ? (
-              <>
-                <div className="grid grid-cols-2 gap-3">
-                  <Field label="First name" placeholder="First name" value={firstName} onChange={setFirstName} autoComplete="given-name" maxLength={80} />
-                  <Field label="Last name" placeholder="Last name" value={lastName} onChange={setLastName} autoComplete="family-name" maxLength={80} />
-                </div>
-                <Field label="Organization" placeholder="Company or Team name" value={organizationName} onChange={setOrganizationName} autoComplete="organization" required maxLength={120} />
-              </>
-            ) : null}
-
-            <Field
-              label={mode === "signup" ? "Work Email" : "Email"}
-              type="email"
-              placeholder="Your email address"
-              value={email}
-              onChange={setEmail}
-              autoComplete="email"
-              required
-              maxLength={320}
-            />
-
-            <Field
-              label="Password"
-              type="password"
-              placeholder="Your password"
-              value={password}
-              onChange={setPassword}
-              autoComplete={mode === "login" ? "current-password" : "new-password"}
-              required
-              minLength={mode === "signup" ? 12 : 1}
-              maxLength={256}
-            />
-
-            {/* Submit Button */}
-            <button
-              type="submit"
-              disabled={busy}
-              className="flex h-10 w-full items-center justify-center rounded-lg bg-[#059669] text-xs font-semibold text-white transition hover:bg-[#047857] active:bg-[#065f46] disabled:opacity-50"
-            >
-              {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
-              {mode === "login" ? "Sign in" : "Sign Up"}
-            </button>
-          </form>
-
-          {/* Links */}
-          <div className="mt-4 space-y-2 text-center text-xs">
-            <div>
+          {challengeToken ? null : (
+            <>
+            {/* Social Logins */}
+            <div className="grid grid-cols-2 gap-3 mb-5">
               <button
                 type="button"
-                onClick={handleSSOClick}
-                className="text-zinc-300 underline underline-offset-2 hover:text-white transition"
+                onClick={() => handleSocialLogin("Google")}
+                className="flex h-10 items-center justify-center gap-2.5 rounded-lg border border-zinc-800 bg-[#191a1e] px-3 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 hover:text-white"
               >
-                Sign in with SSO
+                <GoogleIcon className="h-4 w-4" />
+                <span>Google</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSocialLogin("GitHub")}
+                className="flex h-10 items-center justify-center gap-2.5 rounded-lg border border-zinc-800 bg-[#191a1e] px-3 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 hover:text-white"
+              >
+                <GitHubIcon className="h-4 w-4 fill-current text-white" />
+                <span>GitHub</span>
               </button>
             </div>
 
-            <div className="text-zinc-400 pt-1">
-              {mode === "login" ? "Don't have an account?" : "Already have an account?"}{" "}
-              <Link
-                className="font-medium text-[#10b981] underline underline-offset-2 hover:text-[#34d399] transition"
-                href={`${mode === "login" ? "/signup" : "/login"}${next !== "/" ? `?next=${encodeURIComponent(next)}` : ""}`}
-              >
-                {mode === "login" ? "Sign up" : "Sign in"}
-              </Link>
+            {/* Divider */}
+            <div className="relative mb-5 flex items-center justify-center">
+              <div className="w-full border-t border-zinc-800" />
+              <span className="absolute bg-[#121316] px-3 text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
+                {mode === "login" ? "OR SIGN IN WITH" : "OR SIGN UP WITH"}
+              </span>
             </div>
+            </>
+          )}
 
-            {mode === "login" ? (
+          {/* Form */}
+          {challengeToken ? (
+            <form className="space-y-4" onSubmit={submitCode}>
+              <Field
+                label="Authentication code"
+                placeholder="123456"
+                value={code}
+                onChange={setCode}
+                autoComplete="one-time-code"
+                inputMode="text"
+                autoFocus
+                required
+                minLength={6}
+                maxLength={32}
+              />
+              <button
+                type="submit"
+                disabled={busy}
+                className="flex h-10 w-full items-center justify-center rounded-lg bg-[#059669] text-xs font-semibold text-white transition hover:bg-[#047857] active:bg-[#065f46] disabled:opacity-50"
+              >
+                {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+                Verify
+              </button>
+            </form>
+          ) : (
+            <form className="space-y-4" onSubmit={submit}>
+              {mode === "signup" ? (
+                <>
+                  <div className="grid grid-cols-2 gap-3">
+                    <Field label="First name" placeholder="First name" value={firstName} onChange={setFirstName} autoComplete="given-name" maxLength={80} />
+                    <Field label="Last name" placeholder="Last name" value={lastName} onChange={setLastName} autoComplete="family-name" maxLength={80} />
+                  </div>
+                  <Field label="Organization" placeholder="Company or Team name" value={organizationName} onChange={setOrganizationName} autoComplete="organization" required maxLength={120} />
+                </>
+              ) : null}
+
+              <Field
+                label={mode === "signup" ? "Work Email" : "Email"}
+                type="email"
+                placeholder="Your email address"
+                value={email}
+                onChange={setEmail}
+                autoComplete="email"
+                required
+                maxLength={320}
+              />
+
+              <Field
+                label="Password"
+                type="password"
+                placeholder="Your password"
+                value={password}
+                onChange={setPassword}
+                autoComplete={mode === "login" ? "current-password" : "new-password"}
+                required
+                minLength={mode === "signup" ? 12 : 1}
+                maxLength={256}
+              />
+
+              {/* Submit Button */}
+              <button
+                type="submit"
+                disabled={busy}
+                className="flex h-10 w-full items-center justify-center rounded-lg bg-[#059669] text-xs font-semibold text-white transition hover:bg-[#047857] active:bg-[#065f46] disabled:opacity-50"
+              >
+                {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+                {mode === "login" ? "Sign in" : "Sign Up"}
+              </button>
+            </form>
+          )}
+
+          {/* Links */}
+          {challengeToken ? (
+            <div className="mt-4 text-center text-xs">
+              <button
+                type="button"
+                onClick={abandonChallenge}
+                className="font-medium text-[#10b981] underline underline-offset-2 hover:text-[#34d399] transition"
+              >
+                Back to sign in
+              </button>
+            </div>
+          ) : (
+            <div className="mt-4 space-y-2 text-center text-xs">
               <div>
                 <button
                   type="button"
-                  onClick={handleForgotPasswordClick}
-                  className="font-medium text-[#10b981] underline underline-offset-2 hover:text-[#34d399] transition"
+                  onClick={handleSSOClick}
+                  className="text-zinc-300 underline underline-offset-2 hover:text-white transition"
                 >
-                  Forgot your password?
+                  Sign in with SSO
                 </button>
               </div>
-            ) : null}
-          </div>
+
+              <div className="text-zinc-400 pt-1">
+                {mode === "login" ? "Don't have an account?" : "Already have an account?"}{" "}
+                <Link
+                  className="font-medium text-[#10b981] underline underline-offset-2 hover:text-[#34d399] transition"
+                  href={`${mode === "login" ? "/signup" : "/login"}${next !== "/" ? `?next=${encodeURIComponent(next)}` : ""}`}
+                >
+                  {mode === "login" ? "Sign up" : "Sign in"}
+                </Link>
+              </div>
+
+              {mode === "login" ? (
+                <div>
+                  <Link
+                    href="/forgot-password"
+                    className="font-medium text-[#10b981] underline underline-offset-2 hover:text-[#34d399] transition"
+                  >
+                    Forgot your password?
+                  </Link>
+                </div>
+              ) : null}
+            </div>
+          )}
         </section>
       </div>
 

@@ -63,9 +63,23 @@ Where the two differ, this program's decisions stand: slice 2 verifies through a
 - Optional per person. An organization may require it: an unenrolled member reads but cannot change anything until they enrol, rather than being locked out. Owner-only to turn on.
 - **Known gap:** losing both the phone and every recovery code has no administrative reset path. An organization enforcing MFA should know that before turning it on.
 
+## Slice 6 — the dashboard for account security (delivered)
+
+The screens for a person's own account, which slices 2, 3 and 5 deliberately left out.
+
+- A login that returns a challenge is no longer treated as a session — the defect that arrived with slice 5 and would have made MFA unusable from the dashboard. The same card asks for the code, and accepts a recovery code.
+- Public pages for the emailed links (`/verify-email`, `/reset-password`, `/forgot-password`), exempt from the sign-in redirect because whoever opens them may hold no session.
+- Banners for the two states the session guard refuses on, so neither is first discovered through a failed save.
+- Settings → Security: password change, and enrolment or removal of a second factor. The secret and the recovery codes are shown once and never stored, which a structure rule enforces.
+- **Not included:** a QR code at enrolment. The setup key and `otpauth:` link are offered for manual entry; adding a QR dependency is an owner decision, recorded in the audit.
+
+## Slice 7 — the dashboard for members and invitations (next)
+
+The organization half: the member list with role changes and removal, invitations with resend and withdrawal, the accept and decline page behind `/invitations/accept`, and the owner-only switch that requires a second factor of everyone. `/settings/members` stays hidden as unbacked until that screen is real.
+
 ## R3 status
 
-All five slices are delivered. What remains of R3 is the dashboard: the screens for verification, reset, members and MFA, which were deliberately left out of the backend slices.
+The five backend slices and the account security screens are delivered. What remains of R3 is slice 7.
 
 ## Order and why
 

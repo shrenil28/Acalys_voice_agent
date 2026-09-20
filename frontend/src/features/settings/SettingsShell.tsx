@@ -9,7 +9,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Braces, CreditCard, PanelLeft, SquareDashed, UserCircle, Users, Wrench } from "lucide-react";
+import { Braces, CreditCard, PanelLeft, ShieldCheck, SquareDashed, UserCircle, Users, Wrench } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { ComposerIcon } from "@/components/dashboard/icons";
 import { isUnbackedRoute } from "@/lib/unbacked-routes";
@@ -28,7 +28,10 @@ const GROUPS: { label: string; links: SettingsLink[] }[] = [
   },
   {
     label: "ACCOUNT SETTINGS",
-    links: [{ href: "/settings/profile", label: "Profile", icon: UserCircle }],
+    links: [
+      { href: "/settings/profile", label: "Profile", icon: UserCircle },
+      { href: "/settings/security", label: "Security", icon: ShieldCheck },
+    ],
   },
 ];
 

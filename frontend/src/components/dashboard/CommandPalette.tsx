@@ -303,6 +303,14 @@ const COMMAND_ITEMS: CommandItem[] = [
     href: "/settings/billing",
     icon: Building2,
   },
+  {
+    id: "subtab-security-settings",
+    label: "Security",
+    category: "Settings",
+    section: "All Pages",
+    href: "/settings/security",
+    icon: Building2,
+  },
 ];
 
 type CommandPaletteProps = {

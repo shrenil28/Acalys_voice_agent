@@ -15,6 +15,7 @@ const api = vi.hoisted(() => ({
   createOrganization: vi.fn(),
   listSessions: vi.fn(),
   revokeSession: vi.fn(),
+  completeMfaLogin: vi.fn(),
 }));
 
 vi.mock("@/lib/api/auth", async (importOriginal) => {
@@ -25,7 +26,7 @@ vi.mock("@/lib/api/auth", async (importOriginal) => {
 import { AuthProvider, useAuth } from "@/features/auth/AuthProvider";
 
 const primary: SessionInfo = {
-  user: { id: "usr_1", email: "owner@example.com", firstName: "Owner", lastName: "One" },
+  user: { id: "usr_1", email: "owner@example.com", firstName: "Owner", lastName: "One", emailVerified: true },
   organization: { id: "org_1", name: "Primary", slug: "primary" },
   role: "owner",
   permissions: ["*"],
@@ -130,6 +131,44 @@ describe("AuthProvider", () => {
     await user.click(screen.getByRole("button", { name: "login" }));
     await waitFor(() => expect(screen.getByTestId("org").textContent).toBe("Primary"));
     expect(api.login).toHaveBeenCalledWith({ email: "owner@example.com", password: "password" });
+  });
+
+  it("a login that stops at the second factor installs no session", async () => {
+    // The server set no cookie and issued no session: it answered with a challenge. Storing that as a
+    // session leaves the dashboard "signed in" with no user and no credential -- every read 401s while
+    // the shell refuses to show the sign-in screen.
+    api.session.mockRejectedValueOnce(new AcalysApiError(401, "UNAUTHORIZED", "none"));
+    api.login.mockResolvedValueOnce({ mfaRequired: true, challengeToken: "chal_0123456789abcdef0123456789abcdef", expiresAt: "2030-01-01T00:00:00.000Z" });
+    let current!: ReturnType<typeof useAuth>;
+    renderProvider((value) => { current = value; });
+    await waitFor(() => expect(current.status).toBe("unauthenticated"));
+
+    let result!: Awaited<ReturnType<typeof current.login>>;
+    // Inside act, so any state the provider DID write has been flushed before the assertions read it:
+    // asserting on a stale render would let exactly the defect this pins go unnoticed.
+    await act(async () => {
+      result = await current.login({ email: "owner@example.com", password: "password" });
+    });
+
+    expect(result).toMatchObject({ mfaRequired: true });
+    expect(current.status).toBe("unauthenticated");
+    expect(current.session).toBeNull();
+    expect(screen.getByTestId("status").textContent).toBe("unauthenticated");
+  });
+
+  it("the second step is what authenticates, once a code has been accepted", async () => {
+    api.session.mockRejectedValueOnce(new AcalysApiError(401, "UNAUTHORIZED", "none"));
+    api.completeMfaLogin.mockResolvedValueOnce(primary);
+    let current!: ReturnType<typeof useAuth>;
+    renderProvider((value) => { current = value; });
+    await waitFor(() => expect(current.status).toBe("unauthenticated"));
+
+    await act(async () => {
+      await current.completeMfaLogin("chal_0123456789abcdef0123456789abcdef", "123456");
+    });
+
+    expect(api.completeMfaLogin).toHaveBeenCalledWith({ challengeToken: "chal_0123456789abcdef0123456789abcdef", code: "123456" });
+    await waitFor(() => expect(screen.getByTestId("org").textContent).toBe("Primary"));
   });
 
   it("login error rejects to the caller without inventing authenticated state", async () => {
