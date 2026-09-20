@@ -7,6 +7,7 @@ import { organizationSigningSecretAad } from "../../modules/webhooks/webhook-sig
 import { livekitSipBindingSecretAad } from "../../modules/telephony/livekit-sip-binding-aad.js";
 import { campaignServerHeaderAad } from "../../modules/campaigns/campaign-secret-aad.js";
 import { toolExecutionRequestAad } from "../../modules/runtime/tool-execution-aad.js";
+import { mfaSecretAad } from "../../modules/auth/mfa/mfa-secret-aad.js";
 
 /**
  * Every place this system stores an encrypted value.
@@ -51,6 +52,22 @@ export type EncryptedDomain = {
 const text = (row: Record<string, unknown>, column: string): string => String(row[column] ?? "");
 
 export const ENCRYPTED_DOMAINS: readonly EncryptedDomain[] = [
+  {
+    // Production readiness R3 slice 5. Without this entry a rotation would report zero rows left on the old
+    // key while every second factor still sat on it, and retiring that key would destroy them all.
+    name: "user_mfa_totp_secret",
+    table: "user_mfa_factors",
+    ciphertextColumn: "secret_ciphertext",
+    ivColumn: "secret_iv",
+    tagColumn: "secret_tag",
+    keyVersionColumn: "secret_key_version",
+    identityColumns: ["id"],
+    aadColumns: ["user_id"],
+    // Bound to the person, not the factor row: re-enrolling replaces the row, and binding to its id would
+    // make a replayed ciphertext indistinguishable from a legitimate one.
+    aad: (row) => mfaSecretAad(text(row, "user_id")),
+    nullable: false,
+  },
   {
     name: "phone_number_provider_secret",
     table: "phone_numbers",

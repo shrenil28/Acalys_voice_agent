@@ -549,6 +549,35 @@ R3 is a program, not one change. The slices are in `docs/IDENTITY_R3_PROGRAM_PLA
 | **On S4-M7** | it catches the reported COUNT regressing, not a security failure. Access ending is the foreign key's guarantee, asserted separately by checking the session rows are gone. |
 | Delivery of the invitation to a real mailbox | unverified: the outbox holds it, and no SMTP server was involved |
 
+### R3 slice 5 — multi-factor authentication, TOTP (branch `phase/production-readiness-r3-mfa`)
+
+Owner decision: optional per person, and an organization may require it. Both halves are implemented.
+
+- **The algorithm is proven, not trusted.** RFC 6238 is implemented in-repo (about forty lines) and checked against the RFC's own published test vectors. A second-factor verifier is not somewhere to inherit an unaudited dependency, and "this is TOTP" is now a demonstrated fact.
+- **A password alone is never a session.** With a factor enrolled, `login` returns a challenge and sets **no cookie**; the session is issued only after a code verifies. Both ways in — password alone, and password then code — issue sessions through one extracted path, so the active-session limit, audit rows and organization resolution cannot diverge between them.
+- **Codes cannot be replayed.** Each accepted code records its time step; anything at or before it is refused, so a code read over a shoulder is useless seconds later.
+- **Guessing is bounded**, and unknown, expired, exhausted and wrong all answer identically.
+- **The secret is encrypted** with the same keyring as provider credentials and bound by additional authenticated data to its user, so the database alone cannot mint codes. It is shown once at enrolment and no route returns it again.
+- **Enrolment is not in force until confirmed**, or an account could be "protected" by a secret nobody scanned and its owner locked out at the next login.
+- **Removing a factor requires proof it is still held** — a code or a recovery code. A signed-in session alone is not proof, or an unattended browser could strip the protection.
+- **An organization may require it without locking anyone out.** An unenrolled member still signs in and reads; changes are refused with `MFA_ENROLLMENT_REQUIRED` until they enrol, and enrolment stays open, or the rule would be unsatisfiable. It is read per request, so turning it on applies to existing sessions. Owner-only to change.
+
+**Three real defects were found by existing and new tests, all of which would have shipped looking correct.**
+
+1. **Empty recovery codes.** The generator fed a base64url string to `Buffer.from(value, "hex")`, which parses almost nothing: ten identical empty codes, all hashing alike. Only the unique index on the digest made it visible. The generator now draws from `randomBytes` and lives in its own module with tests pinning length, alphabet, non-emptiness and distinctness across 500 draws.
+2. **Unbounded guessing.** The attempt counter was incremented inside the transaction that then threw, so every increment rolled back and the five-try limit did nothing. It is now written in its own statement after the transaction unwinds.
+3. **The new secret was invisible to key rotation.** `user_mfa_factors.secret_key_version` was not registered in `ENCRYPTED_DOMAINS`, which the repository's completeness gate caught on the first full backend run. A rotation would have reported zero rows left on the old key while every second factor still sat on it, and retiring that key would have destroyed them all. The domain is now registered, with its AAD moved to its own module so re-encryption reproduces exactly the string enrolment used.
+
+| Check | Result |
+| --- | --- |
+| TOTP algorithm (unit, 14): all six RFC 6238 vectors; base32 round-trip including spaced, lower-case input; a 160-bit secret; drift of one step either way and no more; a spent step refused; non-six-digit input refused without consulting the secret; a malformed secret refused rather than thrown; the enrolment URI's contents | executed-pass |
+| Recovery codes (unit, 4): length and alphabet over 200 draws; no repeats over 500; never empty; normalised the way a person types them | executed-pass |
+| MFA behaviour (integration, 10): the secret is handed over once and is not in force until confirmed; a wrong code leaves enrolment unfinished; a password alone sets no cookie and yields no session; a code cannot be used twice; guessing is bounded and every failure answers alike; a spent challenge refuses even a correct code; a recovery code works exactly once; removing the factor needs proof; an organization requirement gates changes while leaving reading and enrolment open; the requirement is owner-only and applies to existing sessions | executed-pass |
+| Backend typecheck and lint | executed-pass |
+| Mutations S5-M1 to S5-M8, each caught: the password alone issuing a session; a spent step accepted again; the attempt counter rolled back (the defect as it shipped in the first draft); the attempt ceiling ignored; a recovery code reusable; an unconfirmed enrolment counting; removing the factor without proof; the organization requirement not gating | executed-fail as intended (each) |
+| **On S5-M4 and S5-M6** | Both initially failed to count. M4 **survived**: the tests only made wrong guesses, which fail with or without a ceiling, so a test was added for what the ceiling exists for — a **correct** code refused once the budget is spent. M6 **never applied** (anchor mismatch) and reported a green run that proved nothing; it was re-run correctly. A mutation that does not apply is not evidence. |
+| Recovery when both the phone and every recovery code are lost | unverified: out of scope here. There is no administrative reset path, which an organization enforcing MFA should know before turning it on. |
+
 
 ## Proposed order
 

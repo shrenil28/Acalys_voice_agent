@@ -5,6 +5,7 @@ import {
   InvitationResponseController,
   OrganizationInvitationsController,
   OrganizationMembersController,
+  OrganizationSecurityController,
 } from "./organization-members.controller.js";
 import { OrganizationMembersService } from "./organization-members.service.js";
 
@@ -14,7 +15,7 @@ import { OrganizationMembersService } from "./organization-members.service.js";
  */
 @Module({
   imports: [AuthModule, EmailModule],
-  controllers: [OrganizationMembersController, OrganizationInvitationsController, InvitationResponseController],
+  controllers: [OrganizationMembersController, OrganizationInvitationsController, OrganizationSecurityController, InvitationResponseController],
   providers: [OrganizationMembersService],
   exports: [OrganizationMembersService],
 })

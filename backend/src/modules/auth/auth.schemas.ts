@@ -21,6 +21,19 @@ export const CreateOrganizationSchema = z.object({
   name: z.string().trim().min(1, "Organization name is required.").max(120),
 }).strict();
 
+/**
+ * A code from an authenticator app, or a recovery code. Both arrive in the same field: which one it is is
+ * the server's business, and asking the customer to classify it would be asking them to debug the login.
+ */
+export const MfaCodeSchema = z.object({
+  code: z.string().trim().min(6).max(32),
+}).strict();
+
+export const MfaVerifySchema = z.object({
+  challengeToken: z.string().trim().min(32).max(256),
+  code: z.string().trim().min(6).max(32),
+}).strict();
+
 export const SessionIdSchema = z.string().regex(/^sess_[0-9a-hjkmnp-tv-z]{26}$/, "Invalid session id.");
 
 /**
@@ -61,3 +74,5 @@ export type CreateOrganizationInput = z.infer<typeof CreateOrganizationSchema>;
 export type PasswordResetRequestInput = z.infer<typeof PasswordResetRequestSchema>;
 export type PasswordResetConfirmInput = z.infer<typeof PasswordResetConfirmSchema>;
 export type PasswordChangeInput = z.infer<typeof PasswordChangeSchema>;
+export type MfaCodeInput = z.infer<typeof MfaCodeSchema>;
+export type MfaVerifyInput = z.infer<typeof MfaVerifySchema>;

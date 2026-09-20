@@ -55,11 +55,17 @@ Where the two differ, this program's decisions stand: slice 2 verifies through a
 - Removal ends that organization's sessions through the membership foreign key's cascade, leaving the member's other organizations untouched.
 - Every change is audited.
 
-## Slice 5 — MFA (TOTP)
+## Slice 5 — MFA (TOTP) (delivered)
 
-- Enrolment with a verified first code, recovery codes shown once and stored hashed.
-- Optional per user; an organization can require it, and a required organization refuses a session without it.
-- Login becomes two-step where MFA is enabled.
+- RFC 6238 implemented in-repo and proven against the RFC's published test vectors, rather than taken from an unaudited dependency. The secret is encrypted with the provider-credential keyring, bound to its user, and shown once.
+- Enrolment is not in force until a code confirms it; recovery codes are issued once and stored as digests.
+- Login is two-step where a factor exists: the password yields a challenge and no cookie, and the session is issued only after a code. Codes cannot be replayed, and guessing is bounded per challenge.
+- Optional per person. An organization may require it: an unenrolled member reads but cannot change anything until they enrol, rather than being locked out. Owner-only to turn on.
+- **Known gap:** losing both the phone and every recovery code has no administrative reset path. An organization enforcing MFA should know that before turning it on.
+
+## R3 status
+
+All five slices are delivered. What remains of R3 is the dashboard: the screens for verification, reset, members and MFA, which were deliberately left out of the backend slices.
 
 ## Order and why
 

@@ -90,6 +90,11 @@ export const organizations = pgTable(
     slug: text("slug").notNull(),
     billingCustomerId: text("billing_customer_id"),
     defaultServerUrl: text("default_server_url").notNull().default(""),
+    /**
+     * Whether everyone acting in this organization must hold a second factor (production readiness R3
+     * slice 5). Default false: turning it on is an owner's decision, not something an upgrade does.
+     */
+    requireMfa: boolean("require_mfa").notNull().default(false),
     webhookSigningSecretCiphertext: text("webhook_signing_secret_ciphertext"),
     webhookSigningSecretIv: text("webhook_signing_secret_iv"),
     webhookSigningSecretTag: text("webhook_signing_secret_tag"),
@@ -2125,6 +2130,67 @@ export const organizationInvitations = pgTable(
     index("organization_invitations_org_idx").on(table.orgId, table.createdAt),
     uniqueIndex("organization_invitations_pending_uidx").on(table.orgId, table.emailNormalized)
       .where(sql`${table.acceptedAt} IS NULL AND ${table.declinedAt} IS NULL AND ${table.revokedAt} IS NULL`),
+  ],
+);
+
+/**
+ * Multi-factor authentication, production readiness R3 slice 5 (migration 0099).
+ *
+ * The shared secret is encrypted with the same keyring as provider credentials and bound by additional
+ * authenticated data to its user, so a secret lifted from one row cannot be replayed as somebody else's.
+ * `lastUsedStep` records the time step a code was accepted for, so the same code cannot be used twice.
+ */
+export const userMfaFactors = pgTable(
+  "user_mfa_factors",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    type: text("type").$type<"totp">().notNull().default("totp"),
+    secretCiphertext: text("secret_ciphertext").notNull(),
+    secretIv: text("secret_iv").notNull(),
+    secretTag: text("secret_tag").notNull(),
+    secretKeyVersion: integer("secret_key_version").notNull(),
+    verifiedAt: timestamp("verified_at", { withTimezone: true, mode: "date" }),
+    lastUsedStep: bigint("last_used_step", { mode: "number" }),
+    ...timestamps,
+  },
+  (table) => [uniqueIndex("user_mfa_factors_user_uidx").on(table.userId)],
+);
+
+/** Recovery codes for a lost phone: digests only, each spendable once. */
+export const userMfaBackupCodes = pgTable(
+  "user_mfa_backup_codes",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    codeHash: text("code_hash").notNull(),
+    usedAt: timestamp("used_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("user_mfa_backup_codes_hash_uidx").on(table.codeHash),
+    index("user_mfa_backup_codes_unused_idx").on(table.userId).where(sql`${table.usedAt} IS NULL`),
+  ],
+);
+
+/**
+ * The half-finished login: a password alone produces this rather than a session when a second factor exists.
+ * Short lived, single use, and counted, so guessing a six-digit code is bounded.
+ */
+export const mfaChallenges = pgTable(
+  "mfa_challenges",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    tokenHash: text("token_hash").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true, mode: "date" }),
+    attempts: integer("attempts").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("mfa_challenges_hash_uidx").on(table.tokenHash),
+    index("mfa_challenges_user_idx").on(table.userId, table.createdAt),
   ],
 );
 

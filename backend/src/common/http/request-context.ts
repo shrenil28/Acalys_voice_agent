@@ -21,6 +21,12 @@ export type Principal = {
    * and machine callers have no mailbox to prove.
    */
   emailVerified?: boolean;
+  /**
+   * True when this organization requires a second factor and this person has none (production readiness R3
+   * slice 5). Like `emailVerified`, it is resolved during session lookup, which already reads both the user
+   * and the organization, so gating costs no extra query. Absent for API keys: a key is not a person.
+   */
+  mfaEnrollmentRequired?: boolean;
 };
 
 export type AuthenticatedRequest = FastifyRequest & { principal: Principal };
