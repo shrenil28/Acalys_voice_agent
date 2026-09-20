@@ -22,20 +22,28 @@ function identity(prefix: string) {
   return { email: `${prefix}-${token}@example.com`, organization: `${prefix} ${token}` };
 }
 
-function query(statement: string, ...params: string[]): string {
+/**
+ * A value safe to place in the statement, checked rather than escaped.
+ *
+ * `psql -c` performs no `:'var'` interpolation, so the value has to be in the text. Everything this
+ * suite looks up is a literal it generated itself -- a message kind or an address it invented -- so the
+ * honest rule is that anything outside that alphabet is a bug in the test, not something to quote past.
+ */
+function literal(value: string): string {
+  if (!/^[A-Za-z0-9._@+-]+$/.test(value)) throw new Error(`refusing to inline an unexpected value: ${value}`);
+  return `'${value}'`;
+}
+
+function query(statement: string): string {
   if (!DATABASE_URL) throw new Error("TEST_DATABASE_URL or DATABASE_URL is required for account security E2E");
-  const args = [DATABASE_URL, "-tA", "-v", "ON_ERROR_STOP=1"];
-  params.forEach((value, index) => args.push("-v", `p${index + 1}=${value}`));
-  args.push("-c", statement);
-  return execFileSync("psql", args, { encoding: "utf8" }).trim();
+  return execFileSync("psql", [DATABASE_URL, "-tA", "-v", "ON_ERROR_STOP=1", "-c", statement], { encoding: "utf8" }).trim();
 }
 
 /** The newest link of one kind sent to one address, read out of the outbox the server writes. */
 function linkFromOutbox(kind: string, email: string): string {
   const body = query(
-    "SELECT body_text FROM transactional_emails WHERE kind = :'p1' AND recipient_email = :'p2' ORDER BY created_at DESC LIMIT 1",
-    kind,
-    email.toLowerCase(),
+    `SELECT body_text FROM transactional_emails WHERE kind = ${literal(kind)}`
+    + ` AND recipient_email = ${literal(email.toLowerCase())} ORDER BY created_at DESC LIMIT 1`,
   );
   expect(body, `no ${kind} message was queued for ${email}`).not.toBe("");
   const match = body.match(/https?:\/\/\S+\?token=[^\s"<]+/);
