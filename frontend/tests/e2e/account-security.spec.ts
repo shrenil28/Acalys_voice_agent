@@ -187,9 +187,9 @@ test.describe("account security", () => {
     await page.getByRole("button", { name: "I have saved them" }).click();
     await expect(page.getByText(/^On\. 10 recovery codes left\./)).toBeVisible();
 
-    // Signing in again stops at the code, and the password alone installs no session.
-    await page.goto("/settings/security");
-    await page.getByRole("button", { name: /Phase Owner|Sign out|Log out/ }).first().click().catch(() => undefined);
+    // Signing in again stops at the code, and the password alone installs no session. The cookie is
+    // dropped rather than signed out through the menu: this test is about the next sign in, not about
+    // which control ends a session.
     await page.context().clearCookies();
     await login(page, account.email);
 
