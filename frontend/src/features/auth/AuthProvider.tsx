@@ -10,7 +10,14 @@ import {
   type ReactNode,
 } from "react";
 import { AcalysApiError } from "@/lib/api/client";
-import { authApi, type LoginInput, type SessionInfo, type SignupInput } from "@/lib/api/auth";
+import {
+  authApi,
+  isMfaChallenge,
+  type LoginInput,
+  type LoginResult,
+  type SessionInfo,
+  type SignupInput,
+} from "@/lib/api/auth";
 import { purgeSecretResidueFromBrowserStorage } from "@/lib/secret-safe-storage";
 
 /**
@@ -32,7 +39,15 @@ type AuthContextValue = {
   session: SessionInfo | null;
   error: string | null;
   refresh: () => Promise<void>;
-  login: (input: LoginInput) => Promise<SessionInfo>;
+  /**
+   * Signing in, which does not always end in a session.
+   *
+   * Where a second factor exists the server answers with a challenge and sets no cookie, so this
+   * returns the result as it came rather than assuming a session: treating a challenge as one would
+   * leave the dashboard "signed in" with no user, no cookie and no way back.
+   */
+  login: (input: LoginInput) => Promise<LoginResult>;
+  completeMfaLogin: (challengeToken: string, code: string) => Promise<SessionInfo>;
   signup: (input: SignupInput) => Promise<SessionInfo>;
   logout: () => Promise<void>;
   logoutAll: () => Promise<number>;
@@ -108,7 +123,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     error,
     refresh,
     login: async (input) => {
-      const next = await authApi.login(input);
+      const result = await authApi.login(input);
+      // A challenge changes nothing here on purpose: no cookie was set, so the status stays whatever it
+      // was, and the screen that asked to sign in owns the second step.
+      if (isMfaChallenge(result)) return result;
+      setSession(result);
+      setError(null);
+      setStatus("authenticated");
+      return result;
+    },
+    completeMfaLogin: async (challengeToken, code) => {
+      const next = await authApi.completeMfaLogin({ challengeToken, code });
       setSession(next);
       setError(null);
       setStatus("authenticated");

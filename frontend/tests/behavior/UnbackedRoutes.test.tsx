@@ -52,16 +52,19 @@ describe("which routes are hidden", () => {
 });
 
 describe("the Settings navigation", () => {
-  it("offers only General Settings, and drops the account group left empty", () => {
+  it("offers the screens with a server behind them, and none of the hidden ones", () => {
+    // The account group came back when Security did (production readiness R3): it is dropped while
+    // empty, not removed, so a backed screen restores it.
     expect(VISIBLE_SETTINGS_GROUPS.map((group) => [group.label, group.links.map((link) => link.label)])).toEqual([
       ["ORGANIZATION SETTINGS", ["General Settings"]],
+      ["ACCOUNT SETTINGS", ["Security"]],
     ]);
 
     render(<SettingsShell><p>content</p></SettingsShell>);
     expect(screen.getByRole("link", { name: /General Settings/ })).toBeTruthy();
+    expect(screen.getByRole("link", { name: /Security/ })).toBeTruthy();
     for (const hidden of [/Billing/, /Members/, /Integrations/, /Profile/]) {
       expect(screen.queryByRole("link", { name: hidden })).toBeNull();
     }
-    expect(screen.queryByText("ACCOUNT SETTINGS")).toBeNull();
   });
 });

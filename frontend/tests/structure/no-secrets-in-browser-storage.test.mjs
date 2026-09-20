@@ -204,3 +204,15 @@ test("every store persisting a secret-named field crosses the boundary", () => {
     assert.ok(boundary.includes(key), `${key} is not purged at bootstrap`);
   }
 });
+
+test("credentials that exist for one request never touch browser storage", () => {
+  // The MFA secret, the recovery codes and the login challenge are each handed over once and cannot be
+  // read back from any route. Persisting one would make it readable by every script on this origin --
+  // and a shared secret in localStorage is not a second factor, it is a second copy of the password.
+  const IN_FLIGHT_CREDENTIAL = /\b(challengeToken|backupCodes|otpauthUri|beginMfaEnrollment)\b/;
+  const offenders = sourceFiles(SOURCE_ROOT)
+    .filter((file) => IN_FLIGHT_CREDENTIAL.test(code(file)))
+    .filter((file) => /\b(localStorage|sessionStorage)\b/.test(code(file)))
+    .map((file) => path.relative(SOURCE_ROOT, file));
+  assert.deepEqual(offenders, [], `single-use credentials alongside browser storage: ${offenders.join(", ")}`);
+});

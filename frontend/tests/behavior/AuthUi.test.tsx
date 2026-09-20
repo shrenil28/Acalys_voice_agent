@@ -2,14 +2,15 @@ import type { ReactNode } from "react";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { SessionInfo } from "@/lib/api/auth";
+import type { LoginResult, SessionInfo } from "@/lib/api/auth";
 
 type AuthState = {
   status: "loading" | "authenticated" | "unauthenticated" | "unavailable";
   session: SessionInfo | null;
   error: string | null;
   refresh: () => Promise<void>;
-  login: (input: { email: string; password: string }) => Promise<SessionInfo>;
+  login: (input: { email: string; password: string }) => Promise<LoginResult>;
+  completeMfaLogin: (challengeToken: string, code: string) => Promise<SessionInfo>;
   signup: (input: { email: string; password: string; firstName: string; lastName: string; organizationName: string }) => Promise<SessionInfo>;
   logout: () => Promise<void>;
   logoutAll: () => Promise<number>;
@@ -45,7 +46,7 @@ import { AuthScreen } from "@/features/auth/AuthScreen";
 import { DashboardLayout } from "@/features/shell/DashboardLayout";
 
 const session: SessionInfo = {
-  user: { id: "usr_1", email: "owner@example.com", firstName: "Owner", lastName: "One" },
+  user: { id: "usr_1", email: "owner@example.com", firstName: "Owner", lastName: "One", emailVerified: true },
   organization: { id: "org_1", name: "Primary", slug: "primary" },
   role: "owner",
   permissions: ["*"],
@@ -60,6 +61,7 @@ function makeAuth(overrides: Partial<AuthState> = {}): AuthState {
     error: null,
     refresh: vi.fn().mockResolvedValue(undefined),
     login: vi.fn().mockResolvedValue(session),
+    completeMfaLogin: vi.fn().mockResolvedValue(session),
     signup: vi.fn().mockResolvedValue(session),
     logout: vi.fn().mockResolvedValue(undefined),
     logoutAll: vi.fn().mockResolvedValue(0),

@@ -50,3 +50,62 @@ test("dashboard gateway authenticates trusted client-address metadata server-to-
   assert.match(envExample, /ACALYS_DASHBOARD_GATEWAY_SHARED_SECRET=/);
   assert.match(envExample, /ACALYS_TRUSTED_CLIENT_IP_SOURCE_HEADER=/);
 });
+
+test("a login that stops at the second factor is never installed as a session", () => {
+  // The server answers such a login with a challenge and NO cookie. Storing it as a session would
+  // leave the dashboard "authenticated" with no user and no credential: every read 401s while the
+  // shell insists someone is signed in, and there is no way back to the sign-in screen.
+  const provider = read("src/features/auth/AuthProvider.tsx");
+  const loginBlock = provider.slice(provider.indexOf("login: async"), provider.indexOf("completeMfaLogin: async"));
+  assert.match(loginBlock, /if \(isMfaChallenge\(result\)\) return result;/);
+  assert.ok(
+    loginBlock.indexOf("isMfaChallenge") < loginBlock.indexOf("setSession"),
+    "the challenge must be recognised before any session state is written",
+  );
+  assert.match(provider, /completeMfaLogin: async/);
+});
+
+test("screens reached from an emailed link render without a session", () => {
+  // Confirming an address and choosing a new password are opened by someone who may have no session in
+  // this browser -- and, after a reset, by someone whose sessions were just ended on purpose. Bouncing
+  // them to sign in would break the only link they were given.
+  const layout = read("src/features/shell/DashboardLayout.tsx");
+  for (const route of ["/verify-email", "/reset-password", "/forgot-password"]) {
+    assert.ok(layout.includes(`"${route}"`), `${route} is not exempt from the sign-in redirect`);
+  }
+  for (const page of ["src/app/verify-email/page.tsx", "src/app/reset-password/page.tsx", "src/app/forgot-password/page.tsx"]) {
+    assert.ok(fs.existsSync(path.join(root, page)), `${page} is missing`);
+  }
+});
+
+test("account recovery is server-backed rather than a reassuring message", () => {
+  // The sign-in screen used to answer "Forgot your password?" with a toast claiming a link had been
+  // sent, while nothing was sent and no route existed. Production readiness R5 removed that class of
+  // fiction; this keeps the reset path real.
+  const screen = read("src/features/auth/AuthScreen.tsx");
+  assert.match(screen, /href="\/forgot-password"/);
+  assert.doesNotMatch(screen, /handleForgotPasswordClick/);
+
+  const client = read("src/lib/api/auth.ts");
+  for (const route of [
+    "/auth/verify-email",
+    "/auth/verify-email/resend",
+    "/auth/password-reset/request",
+    "/auth/password-reset/confirm",
+    "/auth/password/change",
+    "/auth/mfa/verify",
+    "/auth/mfa/enroll",
+    "/auth/mfa/enroll/confirm",
+    "/auth/mfa/disable",
+  ]) {
+    assert.ok(client.includes(`"${route}"`), `${route} is not reachable from the dashboard`);
+  }
+});
+
+test("the account security screen is listed and not hidden as unbacked", () => {
+  const shell = read("src/features/settings/SettingsShell.tsx");
+  assert.match(shell, /href: "\/settings\/security"/);
+  const unbacked = read("src/lib/unbacked-routes.ts");
+  assert.doesNotMatch(unbacked, /prefix: "\/settings\/security"/);
+  assert.ok(fs.existsSync(path.join(root, "src/app/settings/security/page.tsx")));
+});

@@ -6,13 +6,21 @@ import { RotateCcw, ServerCrash } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { CommandPalette } from "@/components/dashboard/CommandPalette";
 import { useAuth } from "@/features/auth/AuthProvider";
+import { AccountBanners } from "./AccountBanners";
 import { Sidebar } from "./Sidebar";
 
 type DashboardLayoutProps = {
   children: React.ReactNode;
 };
 
-const AUTH_ROUTES = new Set(["/login", "/signup"]);
+/**
+ * Routes that render without a session and must never be bounced to the sign-in page.
+ *
+ * Confirming an address and choosing a new password are reached from an emailed link, by someone who
+ * may have no session in this browser at all -- and, in the reset case, by someone whose sessions were
+ * just ended on purpose. Redirecting them to sign in would break the only link they have.
+ */
+const PUBLIC_ROUTES = new Set(["/login", "/signup", "/verify-email", "/forgot-password", "/reset-password"]);
 
 function LoadingScreen() {
   return (
@@ -31,7 +39,7 @@ export function DashboardLayout({ children }: DashboardLayoutProps) {
   const router = useRouter();
   const auth = useAuth();
   const [searchOpen, setSearchOpen] = useState(false);
-  const authRoute = AUTH_ROUTES.has(pathname);
+  const authRoute = PUBLIC_ROUTES.has(pathname);
 
   useEffect(() => {
     if (authRoute || auth.status !== "unauthenticated") return;
@@ -65,6 +73,7 @@ export function DashboardLayout({ children }: DashboardLayoutProps) {
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground animate-page-entry">
       <Sidebar onOpenSearch={() => setSearchOpen(true)} />
       <main className="flex-1 flex flex-col h-full overflow-hidden min-w-0 bg-background">
+        <AccountBanners />
         <div key={pathname} className="flex-1 flex flex-col h-full overflow-hidden min-w-0 animate-page-entry">
           {children}
         </div>
