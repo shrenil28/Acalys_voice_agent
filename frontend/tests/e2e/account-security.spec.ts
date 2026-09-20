@@ -78,6 +78,19 @@ function totpCode(secret: string): string {
   return (binary % 1_000_000).toString().padStart(6, "0");
 }
 
+/**
+ * Waits until the current 30-second step has passed.
+ *
+ * A code is bound to its step and a spent step is refused, so enrolling and then signing in within the
+ * same half-minute would be replaying the same code -- which the server is right to refuse.
+ */
+async function waitForNextStep(): Promise<void> {
+  const step = Math.floor(Date.now() / 1000 / 30);
+  while (Math.floor(Date.now() / 1000 / 30) === step) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+}
+
 /** The path and query of a link, so the browser stays on the base URL this run is using. */
 function relative(link: string): string {
   const url = new URL(link);
@@ -163,6 +176,8 @@ test.describe("account security", () => {
   });
 
   test("a second factor is enrolled once and then asked for at every sign in", async ({ page }) => {
+    // Enrolment and the next sign in cannot share a time step, so this one waits out a step on purpose.
+    test.setTimeout(120_000);
     const account = await signupUnconfirmed(page, "mfa");
     await page.goto(relative(linkFromOutbox("email.verification", account.email)));
     await expect(page.getByRole("heading", { name: "Email confirmed" })).toBeVisible();
@@ -173,7 +188,8 @@ test.describe("account security", () => {
     const secret = (await page.getByText(/^[A-Z2-7]{32}$/).first().textContent())?.trim() ?? "";
     expect(secret).toMatch(/^[A-Z2-7]{32}$/);
 
-    await page.getByLabel("Code from your app").fill(totpCode(secret));
+    const enrolmentCode = totpCode(secret);
+    await page.getByLabel("Code from your app").fill(enrolmentCode);
     await page.getByRole("button", { name: "Turn on" }).click();
 
     await expect(page.getByRole("heading", { name: "Save your recovery codes" })).toBeVisible();
@@ -196,6 +212,14 @@ test.describe("account security", () => {
     await expect(page.getByRole("heading", { name: "Two-step verification" })).toBeVisible();
     expect(new URL(page.url()).pathname).toBe("/login");
 
+    // The code that completed enrolment is spent. Offering it again is refused, which is what stops a
+    // code read over a shoulder from being worth anything seconds later.
+    await page.getByLabel("Authentication code").fill(enrolmentCode);
+    await page.getByRole("button", { name: "Verify" }).click();
+    await expect(page.getByRole("heading", { name: "Two-step verification" })).toBeVisible();
+    expect(new URL(page.url()).pathname).toBe("/login");
+
+    await waitForNextStep();
     await page.getByLabel("Authentication code").fill(totpCode(secret));
     await page.getByRole("button", { name: "Verify" }).click();
     await page.waitForURL((url) => url.pathname !== "/login");
