@@ -562,10 +562,11 @@ Owner decision: optional per person, and an organization may require it. Both ha
 - **Removing a factor requires proof it is still held** — a code or a recovery code. A signed-in session alone is not proof, or an unattended browser could strip the protection.
 - **An organization may require it without locking anyone out.** An unenrolled member still signs in and reads; changes are refused with `MFA_ENROLLMENT_REQUIRED` until they enrol, and enrolment stays open, or the rule would be unsatisfiable. It is read per request, so turning it on applies to existing sessions. Owner-only to change.
 
-**Two real defects were found by these tests, both of which would have shipped looking correct.**
+**Three real defects were found by existing and new tests, all of which would have shipped looking correct.**
 
 1. **Empty recovery codes.** The generator fed a base64url string to `Buffer.from(value, "hex")`, which parses almost nothing: ten identical empty codes, all hashing alike. Only the unique index on the digest made it visible. The generator now draws from `randomBytes` and lives in its own module with tests pinning length, alphabet, non-emptiness and distinctness across 500 draws.
 2. **Unbounded guessing.** The attempt counter was incremented inside the transaction that then threw, so every increment rolled back and the five-try limit did nothing. It is now written in its own statement after the transaction unwinds.
+3. **The new secret was invisible to key rotation.** `user_mfa_factors.secret_key_version` was not registered in `ENCRYPTED_DOMAINS`, which the repository's completeness gate caught on the first full backend run. A rotation would have reported zero rows left on the old key while every second factor still sat on it, and retiring that key would have destroyed them all. The domain is now registered, with its AAD moved to its own module so re-encryption reproduces exactly the string enrolment used.
 
 | Check | Result |
 | --- | --- |

@@ -10,6 +10,7 @@ import { randomToken, sha256 } from "../../../common/security/hashing.js";
 import { newId } from "../../../common/security/ids.js";
 import { env } from "../../../config/env.js";
 import { generateBackupCode, normalizeBackupCode } from "./backup-codes.js";
+import { mfaSecretAad } from "./mfa-secret-aad.js";
 import { generateTotpSecret, otpauthUri, verifyTotp } from "./totp.js";
 
 type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
@@ -19,11 +20,6 @@ const CHALLENGE_TTL_MS = 5 * 60 * 1_000;
 /** A six-digit code has a million values; five tries per challenge keeps guessing hopeless. */
 const CHALLENGE_MAX_ATTEMPTS = 5;
 const BACKUP_CODE_COUNT = 10;
-
-/** Additional authenticated data: a secret decrypts only as the user it was stored for. */
-function secretAad(userId: string): string {
-  return `mfa:totp:${userId}`;
-}
 
 /**
  * Every wrong answer looks the same.
@@ -87,7 +83,7 @@ export class MfaService {
       .from(users).where(eq(users.id, userId)).limit(1);
     if (!account) throw Errors.forbidden("A second factor applies to dashboard accounts.");
     const secret = generateTotpSecret();
-    const encrypted = this.encryption.encrypt(secret, secretAad(userId));
+    const encrypted = this.encryption.encrypt(secret, mfaSecretAad(userId));
 
     await this.database.db.transaction(async (tx) => {
       const [existing] = await tx.select({ verifiedAt: userMfaFactors.verifiedAt })
@@ -285,7 +281,7 @@ export class MfaService {
       iv: factor.secretIv,
       tag: factor.secretTag,
       keyVersion: factor.secretKeyVersion,
-    }, secretAad(userId));
+    }, mfaSecretAad(userId));
   }
 
   private async auditForUser(tx: Transaction, userId: string, action: string, requestId: string | undefined, metadata: Record<string, unknown>): Promise<void> {
