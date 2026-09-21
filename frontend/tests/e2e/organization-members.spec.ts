@@ -152,7 +152,12 @@ test.describe("organization membership", () => {
 
       await page.getByRole("button", { name: `Remove ${member.account.email}` }).click();
       await page.getByRole("dialog", { name: "Remove member" }).getByRole("button", { name: "Remove member" }).click();
-      await expect(page.getByText(member.account.email)).toHaveCount(0);
+      // Off the roster -- the row and everything that acts on it are gone.
+      await expect(page.getByRole("button", { name: `Remove ${member.account.email}` })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: `Role for ${member.account.email}` })).toHaveCount(0);
+      // Still in the invitation history, on purpose: an administrator can see what became of an address
+      // they invited instead of watching the record disappear.
+      await expect(page.getByText("Earlier invitations")).toBeVisible();
 
       // Their session in this organization ended with the membership, so the dashboard sends them to
       // sign in rather than showing an organization they no longer belong to.
