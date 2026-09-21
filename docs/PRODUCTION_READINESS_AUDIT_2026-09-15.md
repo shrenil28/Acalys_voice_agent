@@ -610,6 +610,30 @@ Slices 2, 3 and 5 shipped routes with no screens. This adds the screens for a pe
 | QR code at enrolment | unverified: not implemented, see the known gap above |
 
 
+### R3 slice 7 — the dashboard for members and invitations (branch `phase/production-readiness-r3-dashboard-members`)
+
+The organization half of the R3 dashboard, and the last of R3. `/settings/members` comes off the hidden list R5 put it on.
+
+- **What it replaces was not merely incomplete, it was wrong.** The screen ran on a `localStorage` roster seeded from the browser's own profile: the list was fiction, an invitation "sent" from it was pushed into an array and reached no inbox, and two browsers signed into one organization disagreed about who belonged to it. The settings store no longer has a shape for members or invitations at all, so it cannot return by accident — the same treatment credentials got when they left that store.
+- **The rules shown are the server's, and stay enforced there.** The last owner is neither demoted nor removed; only an owner grants or withdraws ownership, so an admin is never offered a role they could not grant; changing your own role is not offered, because the useful version of that is another owner doing it. A modified page that sends the request anyway is refused by the same code as before.
+- **Removal says what it does before it does it** — their sessions in this organization end with the membership, through the foreign key's cascade, and their other organizations are untouched.
+- **Invitations keep their history.** Accepted, declined, withdrawn and expired stay listed rather than vanishing, so an administrator can see what became of an address they invited. The end-to-end test initially asserted the opposite, which is worth recording: the assertion was wrong, not the screen.
+- **Answering an invitation needs a session and nothing more**, because the invitee is not a member yet — that is the point. Accepting does not move the session: joining and switching are different acts, and the move is offered rather than taken. A refusal is repeated as the server gave it, since it answers an expired link, a withdrawn one and one addressed to somebody else identically.
+- **Requiring a second factor is stated where the people it governs are listed**, owner-only, with the unrecoverable case spelled out before the switch is thrown.
+- **Every action re-reads from the server** instead of editing the local list, because the server decides what an action did — which live invitation was superseded, how many sessions a removal ended, whether the last owner may step down.
+- **A repository rule caught dead hiding code**: the page still called `hideIfUnbacked` for a prefix the registry no longer lists. The registry rule itself asserted a *count* of ten hidden screens, which cannot survive screens being built; it now names them, so removing one is a deliberate edit beside the reason it is safe.
+
+| Check | Result |
+| --- | --- |
+| Members screen (behaviour, 16): the roster comes from the server and reaches no browser storage; a permission refusal explains itself instead of showing an empty organization; a failed read is reported rather than shown as emptiness; a role change goes through the server and the roster is re-read; the last owner has neither a role picker nor a remove control; an admin is not offered ownership; a refusal is surfaced rather than leaving the row looking changed; removal asks first, states that sessions end, and keeps the dialog open on refusal; an invitation is sent and the address named; a refused invitation is never reported as sent; outstanding invitations can be resent or withdrawn; answered ones stay listed without offering actions that no longer apply; the second-factor requirement is an owner's switch and is reported to an admin without one | executed-pass |
+| Answering an invitation (behaviour, 6): the token from the link is sent; the organization joined is named; the session is not moved and the switch is offered; switching happens only when asked; a refusal is repeated without being narrated into something more specific; declining is sent and ends the link; a link with no token explains rather than sending an empty answer | executed-pass |
+| Structure rules: the members screen reads the organization from the server and not from `useSettings`; the store declares no member or invitation shape; every organization route is reachable from the client; `/settings/members` is not hidden; answering an invitation is not a public route; the hidden registry names exactly the screens still waiting | executed-pass |
+| End-to-end across two real browser sessions (Playwright, 4): an invitation is sent, opened from the link the server queued, accepted, and the member appears in the roster as an editor without being moved out of their own organization; the same link opened by another account is refused; a role change and then a removal reach a session that was already open, the first by taking the members screen away from them and the second by ending the session; requiring a second factor puts the banner in front of a member who lacks one | executed-pass |
+| Mutations R3-M25 to R3-M31, each caught: the last owner and yourself become editable; an admin is offered ownership; a permission refusal is shown as a failure; a mutation never re-reads the server; an invitation is claimed sent whatever the server said; an admin is offered the owner-only switch; joining silently moves the session | executed-fail as intended (each) |
+| Full frontend suite: 559 behaviour tests, structure tests, lint, typecheck, build | executed-pass |
+| Self-removal ("leave this organization") | unverified: not offered. The server would allow it, but the screen does not, so a member who wants out asks an owner. Worth revisiting with the profile screen. |
+
+
 ## Proposed order
 
 1. **R1** restores an independent gate; nothing else is provable without it.

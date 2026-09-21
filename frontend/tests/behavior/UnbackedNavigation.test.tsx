@@ -46,10 +46,10 @@ describe("the command palette", () => {
   it("lists backed screens and none of the hidden ones", () => {
     render(<CommandPalette open onOpenChange={vi.fn()} />);
     const dialog = screen.getByRole("dialog", { name: "Search pages" });
-    for (const label of ["Assistants", "Logs", "Structured Outputs", "API Keys"]) {
+    for (const label of ["Assistants", "Logs", "Structured Outputs", "API Keys", "Members", "Security"]) {
       expect(dialog.textContent, label).toContain(label);
     }
-    for (const label of ["Evals", "Voice Library", "Metrics", "Boards", "Notifiers", "Monitors", "Billing", "Members", "Profile", "Integrations"]) {
+    for (const label of ["Evals", "Voice Library", "Metrics", "Boards", "Notifiers", "Monitors", "Billing", "Profile", "Integrations"]) {
       expect(dialog.textContent, label).not.toContain(label);
     }
   });

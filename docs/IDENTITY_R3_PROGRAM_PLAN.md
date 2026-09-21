@@ -73,13 +73,20 @@ The screens for a person's own account, which slices 2, 3 and 5 deliberately lef
 - Settings → Security: password change, and enrolment or removal of a second factor. The secret and the recovery codes are shown once and never stored, which a structure rule enforces.
 - **Not included:** a QR code at enrolment. The setup key and `otpauth:` link are offered for manual entry; adding a QR dependency is an owner decision, recorded in the audit.
 
-## Slice 7 — the dashboard for members and invitations (next)
+## Slice 7 — the dashboard for members and invitations (delivered)
 
-The organization half: the member list with role changes and removal, invitations with resend and withdrawal, the accept and decline page behind `/invitations/accept`, and the owner-only switch that requires a second factor of everyone. `/settings/members` stays hidden as unbacked until that screen is real.
+The organization half, and the end of R3.
+
+- The roster with role changes and removal, showing the server's rules — last owner, ownership, and who may grant what — and enforcing none of them in the browser.
+- Invitations: send, resend, withdraw, and the history of those already answered.
+- `/invitations/accept`, which needs a session and nothing more. Accepting does not move the session; the move is offered.
+- The owner-only switch that requires a second factor of everyone, stated where the members it governs are listed.
+- `/settings/members` leaves the hidden list; the `localStorage` roster and its invitation array are gone from the settings store.
+- **Not included:** leaving an organization yourself. The server would allow it; the screen does not offer it, so a member who wants out asks an owner.
 
 ## R3 status
 
-The five backend slices and the account security screens are delivered. What remains of R3 is slice 7.
+**Delivered.** Five backend slices, the account security screens (slice 6) and the membership screens (slice 7). The open items are recorded in the audit: no administrative reset when both a phone and every recovery code are lost, no QR code at enrolment, and no self-removal.
 
 ## Order and why
 

@@ -27,8 +27,28 @@ function pages(dir) {
 
 const routeOf = (file) => "/" + path.relative(APP, path.dirname(file)).split(path.sep).join("/");
 
-test("the registry lists hidden prefixes", () => {
-  assert.ok(PREFIXES.length >= 10, `expected the audit's hidden screens, found ${PREFIXES.length}`);
+/**
+ * The screens still waiting for a server domain, named rather than counted.
+ *
+ * This list shrinks as screens are built -- `/settings/members` left it when R3 slice 7 gave it a real
+ * organization behind it. It is spelled out because a count could drift down one screen at a time
+ * without anyone noticing that a page had quietly started rendering fixtures again: removing an entry
+ * has to be an edit here as well, next to the reason it is safe.
+ */
+const STILL_HIDDEN = [
+  "/evals",
+  "/monitoring",
+  "/metrics",
+  "/reporting",
+  "/settings/billing",
+  "/settings/integrations",
+  "/settings/profile",
+  "/simulations",
+  "/voice-library",
+];
+
+test("the registry lists exactly the screens still waiting for a server domain", () => {
+  assert.deepEqual([...PREFIXES].sort(), [...STILL_HIDDEN].sort());
 });
 
 test("every page under a hidden prefix hides itself with its own route", () => {

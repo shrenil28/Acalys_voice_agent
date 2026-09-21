@@ -20,7 +20,7 @@ describe("which routes are hidden", () => {
     for (const href of [
       "/evals", "/evals/new", "/evals/eval_1/edit", "/simulations/suites", "/simulations/runs", "/metrics",
       "/reporting/boards", "/monitoring/issues/iss_1", "/voice-library", "/settings/billing", "/settings/integrations",
-      "/settings/members", "/settings/profile",
+      "/settings/profile",
     ]) {
       expect(isUnbackedRoute(href), href).toBe(true);
     }
@@ -30,7 +30,7 @@ describe("which routes are hidden", () => {
   it("keeps every backed screen, and never matches a route that only shares a prefix", () => {
     for (const href of [
       "/", "/assistants", "/squads", "/tools", "/phone-numbers", "/campaigns", "/files", "/logs", "/structured-outputs",
-      "/org/api-keys", "/settings/organization", "/metrics-export", "/evaluations",
+      "/org/api-keys", "/settings/organization", "/settings/members", "/settings/security", "/metrics-export", "/evaluations",
     ]) {
       expect(isUnbackedRoute(href), href).toBe(false);
     }
@@ -56,14 +56,15 @@ describe("the Settings navigation", () => {
     // The account group came back when Security did (production readiness R3): it is dropped while
     // empty, not removed, so a backed screen restores it.
     expect(VISIBLE_SETTINGS_GROUPS.map((group) => [group.label, group.links.map((link) => link.label)])).toEqual([
-      ["ORGANIZATION SETTINGS", ["General Settings"]],
+      ["ORGANIZATION SETTINGS", ["General Settings", "Members"]],
       ["ACCOUNT SETTINGS", ["Security"]],
     ]);
 
     render(<SettingsShell><p>content</p></SettingsShell>);
     expect(screen.getByRole("link", { name: /General Settings/ })).toBeTruthy();
+    expect(screen.getByRole("link", { name: /Members/ })).toBeTruthy();
     expect(screen.getByRole("link", { name: /Security/ })).toBeTruthy();
-    for (const hidden of [/Billing/, /Members/, /Integrations/, /Profile/]) {
+    for (const hidden of [/Billing/, /Integrations/, /Profile/]) {
       expect(screen.queryByRole("link", { name: hidden })).toBeNull();
     }
   });
