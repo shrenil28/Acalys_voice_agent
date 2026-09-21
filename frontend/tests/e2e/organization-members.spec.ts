@@ -73,7 +73,8 @@ async function invite(page: Page, email: string, role: string) {
   await page.goto("/settings/members");
   await page.getByRole("button", { name: "Add Member" }).click();
   await page.getByLabel("Invite Users").fill(email);
-  await page.getByRole("button", { name: "Role" }).click();
+  // Exact: the organization switcher's name starts with the same letter run, and a loose match takes it.
+  await page.getByRole("button", { name: "Role", exact: true }).click();
   await page.getByRole("option", { name: role }).click();
   await page.getByRole("button", { name: "Add invitation" }).click();
   await expect(page.getByText(`Invitation sent to ${email}.`)).toBeVisible();
