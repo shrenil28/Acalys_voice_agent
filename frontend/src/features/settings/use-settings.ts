@@ -36,9 +36,14 @@ export type OrgSettings = {
 
 export type Profile = { firstName: string; lastName: string; email: string };
 
-export type Member = { id: string; email: string; name: string; role: string };
-
-export type Invitation = { id: string; email: string; role: string };
+/**
+ * Members and invitations are NOT stored here either (production readiness R3 slice 7).
+ *
+ * They were: a roster seeded from the browser's own profile, and invitations that were added to an
+ * array and never sent anywhere. Both are now read from the server, which is the only place that knows
+ * who belongs to an organization. The types are gone rather than merely unused, so the browser-local
+ * shape cannot come back by accident.
+ */
 
 /**
  * Credentials are NOT stored here.
@@ -85,20 +90,12 @@ const PERSISTABLE_SETTINGS = persistedObject({
     staticIps: persisted,
   }),
   profile: persistedObject({ firstName: persisted, lastName: persisted, email: persisted }),
-  members: persistedArray(
-    persistedObject({ id: persisted, email: persisted, name: persisted, role: persisted }),
-  ),
-  invitations: persistedArray(
-    persistedObject({ id: persisted, email: persisted, role: persisted }),
-  ),
   hideChannelPrompt: persisted,
 });
 
 export type SettingsState = {
   org: OrgSettings;
   profile: Profile;
-  members: Member[];
-  invitations: Invitation[];
   /** Suppresses the channel-switch confirmation once dismissed. */
   hideChannelPrompt: boolean;
 };
@@ -122,8 +119,6 @@ function defaults(): SettingsState {
       staticIps: false,
     },
     profile: { firstName: "Dhruvil", lastName: "Patel", email },
-    members: [{ id: "owner", email, name: "Dhruvil Patel", role: "admin" }],
-    invitations: [],
     hideChannelPrompt: false,
   };
 }
@@ -252,26 +247,11 @@ export function useSettings() {
     write({ ...read(), hideChannelPrompt: value });
   }, []);
 
-  const invite = useCallback((email: string, role: string) => {
-    const current = read();
-    write({
-      ...current,
-      invitations: [...current.invitations, { id: crypto.randomUUID(), email, role }],
-    });
-  }, []);
-
-  const revokeInvitation = useCallback((id: string) => {
-    const current = read();
-    write({ ...current, invitations: current.invitations.filter((i) => i.id !== id) });
-  }, []);
-
   return {
     settings,
     hydrated,
     patchOrg,
     patchProfile,
     setHideChannelPrompt,
-    invite,
-    revokeInvitation,
   };
 }

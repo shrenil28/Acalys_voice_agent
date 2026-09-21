@@ -109,3 +109,43 @@ test("the account security screen is listed and not hidden as unbacked", () => {
   assert.doesNotMatch(unbacked, /prefix: "\/settings\/security"/);
   assert.ok(fs.existsSync(path.join(root, "src/app/settings/security/page.tsx")));
 });
+
+test("the members screen reads the organization from the server, not from the browser", () => {
+  // What stood here was a localStorage roster seeded from the browser's own profile: the list was
+  // fiction, an invitation added to it reached no inbox, and two browsers signed into one organization
+  // disagreed about who belonged to it (production readiness R5 hid the screen; R3 slice 7 built it).
+  const view = read("src/features/settings/MembersView.tsx");
+  assert.match(view, /use-members/);
+  assert.doesNotMatch(view, /useSettings/);
+
+  const store = read("src/features/settings/use-settings.ts");
+  // Gone rather than unused: the shape cannot be reintroduced by accident if no type describes it.
+  assert.doesNotMatch(store, /members\s*:\s*persistedArray/);
+  assert.doesNotMatch(store, /invitations\s*:\s*persistedArray/);
+  assert.doesNotMatch(store, /export type Member\b/);
+  assert.doesNotMatch(store, /export type Invitation\b/);
+
+  const client = read("src/lib/api/organization.ts");
+  for (const route of [
+    "/organization/members",
+    "/organization/invitations",
+    "/organization/security",
+    "/invitations/accept",
+    "/invitations/decline",
+  ]) {
+    assert.ok(client.includes(`"${route}`), `${route} is not reachable from the dashboard`);
+  }
+
+  const unbacked = read("src/lib/unbacked-routes.ts");
+  assert.doesNotMatch(unbacked, /prefix: "\/settings\/members"/);
+});
+
+test("answering an invitation requires a session", () => {
+  // The invitee is not a member of that organization yet, but they are someone: the server identifies
+  // them by the address their session holds, and the token alone is not authorization. Listing this
+  // route as public would render an accept button for a visitor with no session at all.
+  assert.ok(fs.existsSync(path.join(root, "src/app/invitations/accept/page.tsx")));
+  const layout = read("src/features/shell/DashboardLayout.tsx");
+  const publicRoutes = layout.slice(layout.indexOf("const PUBLIC_ROUTES"), layout.indexOf("function LoadingScreen"));
+  assert.doesNotMatch(publicRoutes, /\/invitations/);
+});

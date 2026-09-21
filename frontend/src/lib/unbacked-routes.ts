@@ -20,7 +20,6 @@ export const UNBACKED_ROUTES: ReadonlyArray<{ readonly prefix: string; readonly 
   { prefix: "/voice-library", reason: "No provider voice synchronization or selection API." },
   { prefix: "/settings/billing", reason: "No billing, usage accounting or payment integration." },
   { prefix: "/settings/integrations", reason: "No integration connections stored on the server." },
-  { prefix: "/settings/members", reason: "No member invitations, roles or removal on the server." },
   { prefix: "/settings/profile", reason: "Profile edits are not persisted by the server." },
 ];
 
