@@ -1207,6 +1207,22 @@ describe.sequential("livekit sip inbound transport", () => {
         SELECT state FROM inbound_call_admissions WHERE provider_call_id = 'CA_live_active'
       `;
       expect(admission!.state).toBe("active");
+      const [terminal] = await sql<Array<{
+        status: string; ended_reason: string | null; active_leases: string; terminal_transitions: string;
+      }>>`
+        SELECT c.status, c.ended_reason,
+          (SELECT count(*)::text FROM inbound_call_capacity_leases l
+            WHERE l.call_id = c.id AND l.released_at IS NULL) AS active_leases,
+          (SELECT count(*)::text FROM call_state_transitions t
+            WHERE t.call_id = c.id AND t.to_status = 'ended') AS terminal_transitions
+        FROM calls c WHERE c.id = ${session!.call_id}
+      `;
+      expect(terminal).toEqual({
+        status: "ended",
+        ended_reason: "runtime_stopped",
+        active_leases: "0",
+        terminal_transitions: "1",
+      });
       // History must not hold a credential hostage.
       const rotated = await bindings.rotateSecret(bindingId);
       expect(rotated.kind).toBe("rotating");

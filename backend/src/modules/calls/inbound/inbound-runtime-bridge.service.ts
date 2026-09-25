@@ -1,8 +1,10 @@
 import { Injectable } from "@nestjs/common";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { Database } from "../../../common/db/database.js";
-import { inboundCallAdmissions, runtimeSessions } from "../../../common/db/schema.js";
+import { calls, inboundCallAdmissions, runtimeSessions } from "../../../common/db/schema.js";
 import { releaseInboundCapacityForAdmissionsTx } from "./inbound-capacity.js";
+import { CallLifecycleService } from "../call-lifecycle.service.js";
+import { runtimeSessionAdmissionKey, lockTextKeys } from "../../../common/db/advisory-lock.js";
 
 /**
  * What happened after the carrier connected the call.
@@ -31,7 +33,10 @@ export type BridgeOutcome = "advanced" | "ignored";
 
 @Injectable()
 export class InboundRuntimeBridgeService {
-  constructor(private readonly database: Database) {}
+  constructor(
+    private readonly database: Database,
+    private readonly lifecycle: CallLifecycleService,
+  ) {}
 
   /**
    * A runtime worker has been dispatched into a SIP room. Bind it to the Call that froze it.
@@ -114,6 +119,9 @@ export class InboundRuntimeBridgeService {
     return this.advance(orgId, callId, ["provisioning"], {
       state: "active",
       updatedAt: sql`clock_timestamp()`,
+    }, {
+      status: "in-progress",
+      reason: "call.inbound.bridge_active",
     });
   }
 
@@ -136,7 +144,12 @@ export class InboundRuntimeBridgeService {
       failureCode: code.slice(0, 128),
       failureMessage: message.slice(0, 512),
       updatedAt: sql`clock_timestamp()`,
-    }, "provisioning_failed");
+    }, {
+      status: "ended",
+      reason: "call.inbound.provisioning_failed",
+      endedReason: "provisioning_failed",
+      releaseReason: "provisioning_failed",
+    });
   }
 
   /**
@@ -152,7 +165,12 @@ export class InboundRuntimeBridgeService {
       failureCode: code.slice(0, 128),
       failureMessage: "The caller hung up before the Assistant was ready.",
       updatedAt: sql`clock_timestamp()`,
-    }, "caller_abandoned");
+    }, {
+      status: "ended",
+      reason: "call.inbound.caller_abandoned",
+      endedReason: "caller_abandoned",
+      releaseReason: "caller_abandoned",
+    });
   }
 
   /**
@@ -167,28 +185,48 @@ export class InboundRuntimeBridgeService {
    * claiming and joining -- or a healthy slow call would be failed while it was succeeding.
    */
   async expireUnbridged(olderThan: Date, limit = 100): Promise<number> {
-    const expired = await this.database.db.transaction(async (tx) => {
-      const rows = await tx.update(inboundCallAdmissions).set({
-        state: "provisioning_failed",
-        failureCode: "bridge_never_completed",
-        failureMessage: "The call was answered but its media and runtime never both arrived.",
-        updatedAt: sql`clock_timestamp()`,
-      }).where(and(
-        inArray(inboundCallAdmissions.state, ["answered", "provisioning"]),
-        sql`${inboundCallAdmissions.answeredAt} < ${olderThan.toISOString()}`,
-        sql`${inboundCallAdmissions.id} IN (
-          SELECT id FROM inbound_call_admissions
-           WHERE state IN ('answered', 'provisioning')
-             AND answered_at < ${olderThan.toISOString()}
-           ORDER BY answered_at
-           LIMIT ${limit}
-        )`,
-      )).returning({ id: inboundCallAdmissions.id });
-      await releaseInboundCapacityForAdmissionsTx(tx, rows.map((row) => row.id), "bridge_never_completed");
-      return rows;
-    });
+    const candidates = await this.database.db.select({
+      id: inboundCallAdmissions.id,
+      orgId: inboundCallAdmissions.orgId,
+      callId: inboundCallAdmissions.callId,
+    }).from(inboundCallAdmissions).where(and(
+      inArray(inboundCallAdmissions.state, ["answered", "provisioning"]),
+      sql`${inboundCallAdmissions.answeredAt} < ${olderThan.toISOString()}`,
+    )).orderBy(asc(inboundCallAdmissions.answeredAt), asc(inboundCallAdmissions.id)).limit(limit);
 
-    return expired.length;
+    let expired = 0;
+    for (const candidate of candidates) {
+      if (!candidate.orgId || !candidate.callId) continue;
+      const changed = await this.database.db.transaction(async (tx) => {
+        await lockTextKeys(tx, [runtimeSessionAdmissionKey(candidate.orgId!, candidate.callId!)]);
+        const rows = await tx.update(inboundCallAdmissions).set({
+          state: "provisioning_failed",
+          failureCode: "bridge_never_completed",
+          failureMessage: "The call was answered but its media and runtime never both arrived.",
+          updatedAt: sql`clock_timestamp()`,
+        }).where(and(
+          eq(inboundCallAdmissions.id, candidate.id),
+          inArray(inboundCallAdmissions.state, ["answered", "provisioning"]),
+          sql`${inboundCallAdmissions.answeredAt} < ${olderThan.toISOString()}`,
+        )).returning({ id: inboundCallAdmissions.id });
+        if (rows.length === 0) return false;
+        await releaseInboundCapacityForAdmissionsTx(tx, [candidate.id], "bridge_never_completed");
+        const [call] = await tx.select({ id: calls.id }).from(calls).where(and(
+          eq(calls.orgId, candidate.orgId!),
+          eq(calls.id, candidate.callId!),
+        )).limit(1).for("update");
+        if (call) {
+          await this.lifecycle.transitionTx(tx, candidate.orgId!, candidate.callId!, "ended", {
+            actorType: "system",
+            reason: "call.inbound.bridge_settlement_expired",
+            endedReason: "bridge_never_completed",
+          });
+        }
+        return true;
+      });
+      if (changed) expired += 1;
+    }
+    return expired;
   }
 
   /**
@@ -204,9 +242,15 @@ export class InboundRuntimeBridgeService {
     callId: string,
     from: readonly ("answered" | "provisioning")[],
     values: Record<string, unknown>,
-    releaseReason?: string,
+    callTransition?: {
+      status: "in-progress" | "ended";
+      reason: string;
+      endedReason?: string;
+      releaseReason?: string;
+    },
   ): Promise<BridgeOutcome> {
     const changed = await this.database.db.transaction(async (tx) => {
+      await lockTextKeys(tx, [runtimeSessionAdmissionKey(orgId, callId)]);
       const rows = await tx.update(inboundCallAdmissions)
         .set(values as never)
         .where(and(
@@ -215,8 +259,15 @@ export class InboundRuntimeBridgeService {
           inArray(inboundCallAdmissions.state, [...from]),
         ))
         .returning({ id: inboundCallAdmissions.id });
-      if (releaseReason) {
-        await releaseInboundCapacityForAdmissionsTx(tx, rows.map((row) => row.id), releaseReason);
+      if (callTransition?.releaseReason) {
+        await releaseInboundCapacityForAdmissionsTx(tx, rows.map((row) => row.id), callTransition.releaseReason);
+      }
+      if (rows.length > 0 && callTransition) {
+        await this.lifecycle.transitionTx(tx, orgId, callId, callTransition.status, {
+          actorType: "system",
+          reason: callTransition.reason,
+          ...(callTransition.endedReason ? { endedReason: callTransition.endedReason } : {}),
+        });
       }
       return rows;
     });

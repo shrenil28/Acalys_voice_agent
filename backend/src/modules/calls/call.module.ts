@@ -31,9 +31,10 @@ import { LiveKitSipInboundTransport } from "../telephony/livekit-sip-inbound.tra
 import { env } from "../../config/env.js";
 import { RuntimeProvisioningService } from "../runtime/runtime-provisioning.service.js";
 import { LiveKitWebCallTransportProvider } from "../runtime/livekit-web-call-transport.provider.js";
+import { CallLifecycleModule } from "./call-lifecycle.module.js";
 
 @Module({
-  imports: [AssistantModule, AuthModule, ApiKeyModule, RuntimeModule, CredentialModule, TelephonyModule, StructuredOutputBindingModule],
+  imports: [AssistantModule, AuthModule, ApiKeyModule, RuntimeModule, CredentialModule, TelephonyModule, StructuredOutputBindingModule, CallLifecycleModule],
   controllers: [
     PublicCallController,
     DashboardCallController,

@@ -444,6 +444,12 @@ describe.sequential("carrier webhook boundary", () => {
       const params = { CallSid: providerCallId, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
       const response = await post(params, sign(params));
       expect(response.statusCode).toBe(200);
+      const [call] = await sql<Array<{ status: string }>>`
+        SELECT c.status FROM calls c
+        JOIN inbound_call_admissions a ON a.call_id = c.id
+        WHERE a.provider = 'twilio' AND a.provider_call_id = ${providerCallId}
+      `;
+      expect(call!.status).toBe("ringing");
       return providerCallId;
     };
 
@@ -451,6 +457,17 @@ describe.sequential("carrier webhook boundary", () => {
       const [row] = await sql<Array<{ state: string; failure_code: string | null; answered_at: Date | null }>>`
         SELECT state, failure_code, answered_at FROM inbound_call_admissions
          WHERE provider = 'twilio' AND provider_call_id = ${providerCallId}
+      `;
+      return row!;
+    };
+
+    const callStateOf = async (providerCallId: string) => {
+      const [row] = await sql<Array<{
+        id: string; status: string; started_at: Date | null; ended_at: Date | null; ended_reason: string | null;
+      }>>`
+        SELECT c.id, c.status, c.started_at, c.ended_at, c.ended_reason
+        FROM calls c JOIN inbound_call_admissions a ON a.call_id = c.id
+        WHERE a.provider = 'twilio' AND a.provider_call_id = ${providerCallId}
       `;
       return row!;
     };
@@ -481,6 +498,9 @@ describe.sequential("carrier webhook boundary", () => {
       const settled = await stateOf(providerCallId);
       expect(settled.state).toBe("answered");
       expect(settled.answered_at).not.toBeNull();
+      const call = await callStateOf(providerCallId);
+      expect(call.status).toBe("in-progress");
+      expect(call.started_at).not.toBeNull();
     });
 
     it("treats a completed call of zero seconds as never connected", async () => {
@@ -496,6 +516,10 @@ describe.sequential("carrier webhook boundary", () => {
       const settled = await stateOf(providerCallId);
       expect(settled.state).toBe("answer_failed");
       expect(settled.failure_code).toBe("carrier_completed_without_connecting");
+      expect(await callStateOf(providerCallId)).toMatchObject({
+        status: "ended",
+        ended_reason: "carrier_completed_without_connecting",
+      });
     });
 
     it("settles to answer_failed when the carrier says it never connected", async () => {
@@ -509,7 +533,42 @@ describe.sequential("carrier webhook boundary", () => {
         const settled = await stateOf(providerCallId);
         expect(settled.state, status).toBe("answer_failed");
         expect(settled.failure_code, status).toBe(code);
+        expect(await callStateOf(providerCallId), status).toMatchObject({
+          status: "ended",
+          ended_reason: code,
+        });
       }
+    });
+
+    it("ends an answered Call exactly once when the carrier reports completion", async () => {
+      const providerCallId = await answerRequested();
+      await postStatus({
+        CallSid: providerCallId, CallStatus: "in-progress",
+        AccountSid: ACCOUNT_SID, To: "+14155551000",
+      });
+      await postStatus({
+        CallSid: providerCallId, CallStatus: "completed", CallDuration: "14",
+        AccountSid: ACCOUNT_SID, To: "+14155551000",
+      });
+      // A carrier retry of the same terminal event is a no-op, not a second transition or job.
+      await postStatus({
+        CallSid: providerCallId, CallStatus: "completed", CallDuration: "14",
+        AccountSid: ACCOUNT_SID, To: "+14155551000",
+      });
+
+      const call = await callStateOf(providerCallId);
+      expect(call).toMatchObject({ status: "ended", ended_reason: "carrier_completed" });
+      expect(call.ended_at).not.toBeNull();
+      const [history] = await sql<Array<{ ended: string; analyses: string; active_leases: string }>>`
+        SELECT
+          (SELECT count(*)::text FROM call_state_transitions
+            WHERE call_id = ${call.id} AND to_status = 'ended') AS ended,
+          (SELECT count(*)::text FROM call_structured_output_analyses
+            WHERE call_id = ${call.id}) AS analyses,
+          (SELECT count(*)::text FROM inbound_call_capacity_leases
+            WHERE call_id = ${call.id} AND released_at IS NULL) AS active_leases
+      `;
+      expect(history).toEqual({ ended: "1", analyses: "1", active_leases: "0" });
     });
 
     it("ignores a status that is not evidence either way", async () => {
@@ -593,6 +652,10 @@ describe.sequential("carrier webhook boundary", () => {
       // connected calls that never happened -- and charge for them.
       expect(settled.state).toBe("answer_failed");
       expect(settled.failure_code).toBe("answer_never_confirmed");
+      expect(await callStateOf(providerCallId)).toMatchObject({
+        status: "ended",
+        ended_reason: "answer_never_confirmed",
+      });
     });
 
     it("leaves a recent answer_requested alone", async () => {

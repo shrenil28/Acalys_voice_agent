@@ -521,17 +521,20 @@ async function execute(ctx: JobContext): Promise<void> {
      * `markProvisioningFailed` is scoped to those two states, so a call that DID reach `active`
      * is untouched by this and ends as the Call's own history records.
      */
+    try {
+      await executions.finish(authority, outcome);
+    } catch {
+      // The thrown value can originate at a provider boundary and may carry a credential,
+      // header or transcript. The durable failure code is recorded by the execution service;
+      // logs intentionally contain only this stable, secret-free signal.
+      Logger.error("Runtime terminal state could not be committed.", undefined, "RuntimeWorker");
+    }
     if (session.sip) {
       /**
-       * The caller leaving and the bridge breaking are different outcomes.
-       *
-       * `participant_left` is a person who hung up; everything else is something on our side
-       * that did not work. Recording the first as a provisioning failure would attribute a
-       * customer's caller's impatience to a defect in Acalys, in exactly the metric an operator
-       * uses to ask how often the bridge actually breaks.
-       *
-       * Both writes are scoped to `answered`/`provisioning`, so a call that reached `active`
-       * is untouched by either and ends as the Call's own history records.
+       * Settle bridge evidence AFTER runtime terminalization. `finish` owns the runtime's
+       * durable failed/ended state and, for inbound Calls, the parent Call's terminal history.
+       * Ending the Call first would cause the Call-end trigger to close the runtime session and
+       * erase the more specific failure before `finish` could record it.
        */
       const settle = outcome.reason === "participant_left"
         ? bridge.markCallerAbandoned(session.sip.orgId, session.sip.callId, "caller_left_during_bridge")
@@ -542,14 +545,6 @@ async function execute(ctx: JobContext): Promise<void> {
             "The runtime worker ended before the call was carried.",
           );
       await settle.catch(() => undefined);
-    }
-    try {
-      await executions.finish(authority, outcome);
-    } catch {
-      // The thrown value can originate at a provider boundary and may carry a credential,
-      // header or transcript. The durable failure code is recorded by the execution service;
-      // logs intentionally contain only this stable, secret-free signal.
-      Logger.error("Runtime terminal state could not be committed.", undefined, "RuntimeWorker");
     }
     // The application context is deliberately NOT closed here: it belongs to the process and
     // is shared by every concurrent job.

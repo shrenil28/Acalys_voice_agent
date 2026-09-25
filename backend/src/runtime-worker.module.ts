@@ -4,6 +4,7 @@ import { RedisModule } from "./common/redis/redis.module.js";
 import { SecurityModule } from "./common/security/security.module.js";
 import { RuntimeModule } from "./modules/runtime/runtime.module.js";
 import { InboundRuntimeBridgeService } from "./modules/calls/inbound/inbound-runtime-bridge.service.js";
+import { CallLifecycleModule } from "./modules/calls/call-lifecycle.module.js";
 
 /**
  * The media worker's container.
@@ -20,7 +21,7 @@ import { InboundRuntimeBridgeService } from "./modules/calls/inbound/inbound-run
  * per request, and this process serves none.
  */
 @Module({
-  imports: [DatabaseModule, RedisModule, SecurityModule, RuntimeModule],
+  imports: [DatabaseModule, RedisModule, SecurityModule, RuntimeModule, CallLifecycleModule],
   providers: [InboundRuntimeBridgeService],
   exports: [InboundRuntimeBridgeService],
 })

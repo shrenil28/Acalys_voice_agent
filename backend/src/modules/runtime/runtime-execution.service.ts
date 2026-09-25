@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, Optional } from "@nestjs/common";
 import { and, eq, isNull } from "drizzle-orm";
 import { runtimeSessionAdmissionKey, lockTextKeys } from "../../common/db/advisory-lock.js";
 import { databaseAuthorityNow } from "../../common/db/authority-time.js";
@@ -22,7 +22,7 @@ import {
 } from "./runtime-execution-fence.js";
 import type { AdmittedAssistantRuntime, RuntimeSessionEnd } from "./runtime-session.js";
 import { readComplianceModeTx } from "../structured-outputs/compliance-policy.service.js";
-import { releaseInboundCapacityForCallTx } from "../calls/inbound/inbound-capacity.js";
+import { CallLifecycleService } from "../calls/call-lifecycle.service.js";
 
 export type { RuntimeExecutionAuthority };
 
@@ -42,6 +42,7 @@ export class RuntimeExecutionService {
   constructor(
     private readonly database: Database,
     private readonly usage: ProviderUsageService,
+    @Optional() private readonly lifecycle?: CallLifecycleService,
   ) {}
 
   async claim(
@@ -241,14 +242,6 @@ export class RuntimeExecutionService {
       }).where(eq(runtimeSessions.id, session.id)).returning();
       if (!terminal) throw new Error("Runtime execution terminal update did not return a row.");
       await this.recordCallDuration(tx, session, now);
-      // Inbound Calls have no dispatcher job, so their shared organization capacity belongs
-      // to the carrier admission. Runtime termination is authoritative evidence that an active
-      // media session no longer consumes that slot. Non-inbound calls have no matching row and
-      // this is an intentional no-op.
-      await releaseInboundCapacityForCallTx(tx, {
-        orgId: session.orgId,
-        callId: session.callId,
-      }, failed ? "runtime_failed" : `runtime_${reason}`);
       if (outcome.reason === "voicemail") {
         // The Assistant's voicemail Tool is a documented way of recognising a machine: the model
         // identified a mailbox from what it heard and left the configured message. That is
@@ -272,6 +265,22 @@ export class RuntimeExecutionService {
         artifactVariableProvenance: outcome.variableProvenance ?? null,
         updatedAt: now,
       }).where(and(eq(calls.orgId, session.orgId), eq(calls.id, session.callId)));
+      const [parentCall] = await tx.select({ type: calls.type }).from(calls).where(and(
+        eq(calls.orgId, session.orgId),
+        eq(calls.id, session.callId),
+      )).limit(1);
+      if (parentCall?.type === "inboundPhoneCall") {
+        if (!this.lifecycle) {
+          throw new Error("Inbound runtime completion requires the Call lifecycle service.");
+        }
+        await this.lifecycle.transitionTx(tx, session.orgId, session.callId, "ended", {
+          actorType: "worker",
+          actorId: authority.workerId,
+          reason: "call.inbound.runtime_terminal",
+          endedReason: failed ? (terminal.failureCode ?? "runtime_failed") : reason,
+          now,
+        });
+      }
       return { state: terminal.state as "ended" | "failed", alreadyTerminal: false };
     });
   }

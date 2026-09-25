@@ -292,6 +292,7 @@ export class InboundIngressService {
 
       const [call] = await tx.select({
         assistantVersionId: callsTable.resolvedAssistantVersionId,
+        status: callsTable.status,
       }).from(callsTable).where(and(
         eq(callsTable.orgId, admission.orgId),
         eq(callsTable.id, admission.callId),
@@ -320,6 +321,12 @@ export class InboundIngressService {
         eq(inboundCallAdmissions.id, admissionId),
         eq(inboundCallAdmissions.state, "admitted"),
       ));
+      if (call.status === "queued") {
+        await this.calls.transitionTx(tx, admission.orgId, admission.callId, "ringing", {
+          actorType: "system",
+          reason: "call.inbound.answer_requested",
+        });
+      }
       return target;
     });
   }

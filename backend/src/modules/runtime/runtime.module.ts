@@ -33,9 +33,10 @@ import { DynamicUniverseFreezeService } from "./arrivals/dynamic-universe-freeze
 import { CanonicalActiveMemberService } from "./effective-member/canonical-active-member.service.js";
 import { RecordingRestatementService } from "./recording/recording-restatement.service.js";
 import { CallArtifactHistoryResolutionService } from "./context-history/call-artifact-history-resolution.service.js";
+import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
 
 @Module({
-  imports: [SquadModule, AssistantModule, DurableJobModule, UsageModule],
+  imports: [SquadModule, AssistantModule, DurableJobModule, UsageModule, CallLifecycleModule],
   providers: [
     {
       provide: RUNTIME_ROOM_ADAPTER,

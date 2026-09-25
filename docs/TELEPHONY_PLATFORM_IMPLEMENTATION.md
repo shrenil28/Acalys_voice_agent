@@ -51,8 +51,8 @@ checkout and preservation of the applicable copyright and license notice.
 - [x] Inbound admissions reserve durable organization capacity atomically.
 - [x] Carrier answer failure, bridge failure, runtime termination, and Call termination release
   inbound capacity idempotently.
-- [ ] Reconcile complete post-answer carrier lifecycle and facts.
-- [ ] Terminalize inbound Call history with the runtime/carrier lifecycle.
+- [x] Reconcile authenticated carrier answer and terminal statuses into monotonic Call history.
+- [x] Terminalize inbound Call history from carrier, bridge recovery, and runtime completion.
 - [ ] Deconfigure carrier and LiveKit resources before phone-number credential erasure.
 - [ ] Make UI provider availability capability-driven.
 

@@ -44,11 +44,10 @@ import { readStoredPhoneNumberServer } from "../phone-numbers/phone-number-serve
 import type { AssistantRuntimeConfiguration } from "../assistants/assistant-runtime.types.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
 import { callExecutionIdempotencyKey } from "./call-dispatch-identity.js";
-import { assertCallTransition } from "./call-state-machine.js";
 import { serializeCall } from "./call.presenter.js";
 import type { CreateCallInput } from "./call.schemas.js";
 import type { CallAnswerKind, CallEntity, CallStatus, SubscriptionLimits } from "./call.types.js";
-import { emitPlatformEvent, emitPlatformEvents } from "../../common/events/outbox-emitter.js";
+import { emitPlatformEvents } from "../../common/events/outbox-emitter.js";
 import {
   assertProviderCompliance,
   handoffOverrideLayers,
@@ -57,6 +56,7 @@ import {
   type ProviderSelections,
 } from "../model-catalog/provider-compliance.js";
 import { readComplianceModeTx } from "../structured-outputs/compliance-policy.service.js";
+import { CallLifecycleService } from "./call-lifecycle.service.js";
 
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60_000;
 const DEFAULT_MAX_DISPATCH_ATTEMPTS = 8;
@@ -90,6 +90,7 @@ export class CallService {
     private readonly toolResolution: RuntimeToolResolutionService,
     private readonly structuredOutputScheduling: StructuredOutputSchedulingService,
     private readonly structuredOutputArtifacts: StructuredOutputArtifactService,
+    private readonly lifecycle: CallLifecycleService,
     @Inject(CALL_TRANSPORT_PROVIDER) private readonly transport: CallTransportProvider,
   ) {}
 
@@ -549,7 +550,7 @@ export class CallService {
     resolvedAssistantVersionId?: string;
     resolvedAssistantVersionLabel?: string;
   }): Promise<CallEntity> {
-    return this.database.db.transaction((tx) => this.transitionTx(tx, orgId, id, toStatus, options));
+    return this.lifecycle.transition(orgId, id, toStatus, options);
   }
 
   /**
@@ -620,86 +621,7 @@ export class CallService {
     resolvedAssistantVersionLabel?: string;
     now?: Date;
   }): Promise<CallEntity> {
-    const [row] = await tx.select().from(calls)
-      .where(and(eq(calls.orgId, orgId), eq(calls.id, id))).limit(1).for("update");
-    if (!row) throw Errors.notFound("call");
-    if (row.status === toStatus) return serializeCall(row, undefined, { squadId: row.squadId });
-    assertCallTransition(row.status, toStatus);
-
-    if ((options.resolvedAssistantVersionId === undefined) !== (options.resolvedAssistantVersionLabel === undefined)) {
-      throw new Error("resolved assistant version id and label must be supplied together");
-    }
-    if (row.resolvedAssistantVersionId && options.resolvedAssistantVersionId && (
-      row.resolvedAssistantVersionId !== options.resolvedAssistantVersionId
-      || row.resolvedAssistantVersionLabel !== options.resolvedAssistantVersionLabel
-    )) {
-      throw new Error("resolved assistant version cannot change after selection");
-    }
-
-    const effectiveResolvedVersionId = row.resolvedAssistantVersionId ?? options.resolvedAssistantVersionId;
-    if (["queued", "ringing", "in-progress", "forwarding"].includes(toStatus) && !effectiveResolvedVersionId) {
-      throw new ApiError(
-        409,
-        "CALL_RUNTIME_VERSION_REQUIRED",
-        "A Call must resolve an exact published Assistant version before it can enter an executable state.",
-        { toStatus },
-      );
-    }
-
-    const now = options.now ?? new Date();
-    const [{ nextSequence = 2 } = { nextSequence: 2 }] = await tx.select({
-      nextSequence: sql<number>`coalesce(max(${callStateTransitions.sequence}), 0)::int + 1`,
-    }).from(callStateTransitions).where(eq(callStateTransitions.callId, id));
-    const [updated] = await tx.update(calls).set({
-      status: toStatus,
-      ...(options.resolvedAssistantVersionId ? {
-        resolvedAssistantVersionId: options.resolvedAssistantVersionId,
-        resolvedAssistantVersionLabel: options.resolvedAssistantVersionLabel!,
-      } : {}),
-      ...(toStatus === "in-progress" && !row.startedAt ? { startedAt: now } : {}),
-      ...(toStatus === "ended"
-        ? { endedAt: now, endedReason: options.endedReason ?? row.endedReason ?? "unknown" }
-        : {}),
-      updatedAt: now,
-    }).where(and(eq(calls.orgId, orgId), eq(calls.id, id))).returning();
-    if (!updated) throw Errors.notFound("call");
-
-    await tx.insert(callStateTransitions).values({
-      id: newId("callTransition"),
-      orgId,
-      callId: id,
-      sequence: nextSequence,
-      fromStatus: row.status,
-      toStatus,
-      reason: options.reason ?? null,
-      actorType: options.actorType,
-      actorId: options.actorId ?? null,
-      metadata: {},
-      createdAt: now,
-    });
-    /**
-     * Post-call analysis is scheduled HERE, in the transaction that makes the Call terminal.
-     *
-     * Same transaction, so a Call cannot reach `ended` without its analysis being scheduled and
-     * an analysis cannot exist for a Call that never ended. It writes one row and does no work:
-     * the Call's terminal state must commit promptly, and this must not be able to slow it down
-     * or fail it. `transitionTx` already returns early when the status is unchanged, and the
-     * insert is keyed by Call, so duplicate terminal events schedule nothing twice.
-     */
-    if (toStatus === "ended") {
-      await this.structuredOutputScheduling.scheduleForCallTx(tx, orgId, id);
-    }
-
-    await emitPlatformEvent(tx, {
-      orgId,
-      type: "call.status.updated",
-      aggregateId: id,
-      // The locked Call row is the authority for which Assistant this Call belongs to.
-      routingAssistantId: row.assistantId,
-      payload: { callId: id, fromStatus: row.status, toStatus },
-      createdAt: now,
-    });
-    return serializeCall(updated, undefined, { squadId: updated.squadId });
+    return this.lifecycle.transitionTx(tx, orgId, id, toStatus, options);
   }
 
   /**

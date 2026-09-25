@@ -1,8 +1,10 @@
 import { Injectable } from "@nestjs/common";
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { Database } from "../../../common/db/database.js";
-import { inboundCallAdmissions } from "../../../common/db/schema.js";
+import { calls, inboundCallAdmissions } from "../../../common/db/schema.js";
 import { releaseInboundCapacityForAdmissionsTx } from "./inbound-capacity.js";
+import { CallLifecycleService } from "../call-lifecycle.service.js";
+import { runtimeSessionAdmissionKey, lockTextKeys } from "../../../common/db/advisory-lock.js";
 
 /**
  * Settling whether the carrier actually answered.
@@ -41,34 +43,71 @@ export function settlementFromTwilioStatus(
   status: string,
   callDurationSeconds: number | null,
 ): AnswerSettlement {
+  return observationFromTwilioStatus(status, callDurationSeconds).settlement;
+}
+
+export type CarrierLifecycleObservation = {
+  readonly settlement: AnswerSettlement;
+  readonly terminal?: {
+    readonly connected: boolean;
+    readonly endedReason: string;
+  };
+};
+
+/** Normalize Twilio status into answer evidence plus optional terminal Call evidence. */
+export function observationFromTwilioStatus(
+  status: string,
+  callDurationSeconds: number | null,
+): CarrierLifecycleObservation {
   switch (status) {
     case "in-progress":
-      return { kind: "answered" };
+      return { settlement: { kind: "answered" } };
     case "completed":
       return (callDurationSeconds ?? 0) > 0
-        ? { kind: "answered" }
-        : { kind: "not_answered", code: "carrier_completed_without_connecting" };
+        ? {
+            settlement: { kind: "answered" },
+            terminal: { connected: true, endedReason: "carrier_completed" },
+          }
+        : {
+            settlement: { kind: "not_answered", code: "carrier_completed_without_connecting" },
+            terminal: { connected: false, endedReason: "carrier_completed_without_connecting" },
+          };
     case "busy":
-      return { kind: "not_answered", code: "carrier_reported_busy" };
+      return {
+        settlement: { kind: "not_answered", code: "carrier_reported_busy" },
+        terminal: { connected: false, endedReason: "carrier_reported_busy" },
+      };
     case "no-answer":
-      return { kind: "not_answered", code: "carrier_reported_no_answer" };
+      return {
+        settlement: { kind: "not_answered", code: "carrier_reported_no_answer" },
+        terminal: { connected: false, endedReason: "carrier_reported_no_answer" },
+      };
     case "canceled":
-      return { kind: "not_answered", code: "carrier_reported_canceled" };
+      return {
+        settlement: { kind: "not_answered", code: "carrier_reported_canceled" },
+        terminal: { connected: false, endedReason: "carrier_reported_canceled" },
+      };
     case "failed":
-      return { kind: "not_answered", code: "carrier_reported_failed" };
+      return {
+        settlement: { kind: "not_answered", code: "carrier_reported_failed" },
+        terminal: { connected: false, endedReason: "carrier_reported_failed" },
+      };
     default:
       // `queued`, `ringing`, and anything Twilio adds later. Silence is the correct response to
       // a status that does not answer the question -- guessing would settle a call on evidence
       // that does not exist.
-      return { kind: "inconclusive" };
+      return { settlement: { kind: "inconclusive" } };
   }
 }
 
-export type ReconciliationOutcome = "settled_answered" | "settled_not_answered" | "ignored";
+export type ReconciliationOutcome = "settled_answered" | "settled_not_answered" | "settled_terminal" | "ignored";
 
 @Injectable()
 export class InboundCallbackService {
-  constructor(private readonly database: Database) {}
+  constructor(
+    private readonly database: Database,
+    private readonly lifecycle: CallLifecycleService,
+  ) {}
 
   /**
    * Apply a settlement, if and only if it moves this admission forward.
@@ -85,41 +124,86 @@ export class InboundCallbackService {
     provider: string;
     providerCallId: string;
     settlement: AnswerSettlement;
+    terminal?: CarrierLifecycleObservation["terminal"];
   }): Promise<ReconciliationOutcome> {
     const settlement = input.settlement;
-    if (settlement.kind === "inconclusive") return "ignored";
+    if (settlement.kind === "inconclusive" && !input.terminal) return "ignored";
 
-    // Narrowed before the update is built, so the failure code cannot be read on a branch that
-    // does not carry one -- the compiler enforcing what the two settlements actually mean.
-    const answered = settlement.kind === "answered";
-    const changed = await this.database.db.transaction(async (tx) => {
-      const rows = await tx.update(inboundCallAdmissions).set(
-        answered
-          ? {
-              state: "answered",
-              answeredAt: sql`clock_timestamp()`,
-              updatedAt: sql`clock_timestamp()`,
-            }
-          : {
-              state: "answer_failed",
-              failureCode: settlement.code,
-              failureMessage: "The carrier reported this call was never connected.",
-              updatedAt: sql`clock_timestamp()`,
-            },
-      ).where(and(
-        eq(inboundCallAdmissions.provider, input.provider),
-        eq(inboundCallAdmissions.providerCallId, input.providerCallId),
-        // The whole guard. Only a call we asked to answer can be settled, and only once.
-        eq(inboundCallAdmissions.state, "answer_requested"),
-      )).returning({ id: inboundCallAdmissions.id });
-      if (!answered) {
-        await releaseInboundCapacityForAdmissionsTx(tx, rows.map((row) => row.id), "answer_failed");
+    const [identity] = await this.database.db.select({
+      id: inboundCallAdmissions.id,
+      orgId: inboundCallAdmissions.orgId,
+      callId: inboundCallAdmissions.callId,
+    }).from(inboundCallAdmissions).where(and(
+      eq(inboundCallAdmissions.provider, input.provider),
+      eq(inboundCallAdmissions.providerCallId, input.providerCallId),
+    )).limit(1);
+    if (!identity) return "ignored";
+
+    return this.database.db.transaction(async (tx) => {
+      if (identity.orgId && identity.callId) {
+        await lockTextKeys(tx, [runtimeSessionAdmissionKey(identity.orgId, identity.callId)]);
       }
-      return rows;
-    });
+      const [admission] = await tx.select().from(inboundCallAdmissions)
+        .where(eq(inboundCallAdmissions.id, identity.id)).limit(1).for("update");
+      if (!admission) return "ignored" as const;
 
-    if (changed.length === 0) return "ignored";
-    return answered ? "settled_answered" : "settled_not_answered";
+      let outcome: ReconciliationOutcome = "ignored";
+      let admissionNow = admission.state;
+      if (admission.state === "answer_requested" && settlement.kind !== "inconclusive") {
+        if (settlement.kind === "answered") {
+          await tx.update(inboundCallAdmissions).set({
+            state: "answered",
+            answeredAt: sql`clock_timestamp()`,
+            updatedAt: sql`clock_timestamp()`,
+          }).where(eq(inboundCallAdmissions.id, admission.id));
+          admissionNow = "answered";
+          outcome = "settled_answered";
+        } else {
+          await tx.update(inboundCallAdmissions).set({
+            state: "answer_failed",
+            failureCode: settlement.code,
+            failureMessage: "The carrier reported this call was never connected.",
+            updatedAt: sql`clock_timestamp()`,
+          }).where(eq(inboundCallAdmissions.id, admission.id));
+          admissionNow = "answer_failed";
+          outcome = "settled_not_answered";
+          await releaseInboundCapacityForAdmissionsTx(tx, [admission.id], "answer_failed");
+        }
+      }
+
+      if (!admission.orgId || !admission.callId) return outcome;
+
+      const [call] = await tx.select({ status: calls.status }).from(calls).where(and(
+        eq(calls.orgId, admission.orgId),
+        eq(calls.id, admission.callId),
+      )).limit(1).for("update");
+      if (!call) return outcome;
+
+      // Connected evidence moves the public Call into progress even when a prior callback was
+      // lost. The lifecycle service makes duplicate evidence a no-op and writes the history.
+      if (settlement.kind === "answered" && (call.status === "queued" || call.status === "ringing")) {
+        await this.lifecycle.transitionTx(tx, admission.orgId, admission.callId, "in-progress", {
+          actorType: "system",
+          reason: "call.inbound.carrier_answered",
+        });
+      }
+
+      if (input.terminal) {
+        // A late busy/no-answer callback must not contradict an admission already proven
+        // answered. Non-connected terminal evidence is authoritative only while answer_failed.
+        const mayEnd = input.terminal.connected || admissionNow === "answer_failed";
+        if (mayEnd) {
+          await this.lifecycle.transitionTx(tx, admission.orgId, admission.callId, "ended", {
+            actorType: "system",
+            reason: "call.inbound.carrier_terminal",
+            endedReason: input.terminal.endedReason,
+          });
+          if (outcome === "ignored") outcome = "settled_terminal";
+        }
+      }
+
+      return outcome;
+    });
   }
 
   /**
@@ -137,27 +221,58 @@ export class InboundCallbackService {
    * way costs a customer money and nothing catches it.
    */
   async expireUnsettled(olderThan: Date, limit = 100): Promise<number> {
-    const expired = await this.database.db.transaction(async (tx) => {
-      const rows = await tx.update(inboundCallAdmissions).set({
-        state: "answer_failed",
-        failureCode: "answer_never_confirmed",
-        failureMessage: "The carrier never confirmed this call connected.",
-        updatedAt: sql`clock_timestamp()`,
-      }).where(and(
-        eq(inboundCallAdmissions.state, "answer_requested"),
-        sql`${inboundCallAdmissions.answerRequestedAt} < ${olderThan.toISOString()}`,
-        sql`${inboundCallAdmissions.id} IN (
-          SELECT id FROM inbound_call_admissions
-           WHERE state = 'answer_requested'
-             AND answer_requested_at < ${olderThan.toISOString()}
-           ORDER BY answer_requested_at
-           LIMIT ${limit}
-        )`,
-      )).returning({ id: inboundCallAdmissions.id });
-      await releaseInboundCapacityForAdmissionsTx(tx, rows.map((row) => row.id), "answer_never_confirmed");
-      return rows;
-    });
+    const candidates = await this.database.db.select({
+      id: inboundCallAdmissions.id,
+      orgId: inboundCallAdmissions.orgId,
+      callId: inboundCallAdmissions.callId,
+    }).from(inboundCallAdmissions).where(and(
+      eq(inboundCallAdmissions.state, "answer_requested"),
+      sql`${inboundCallAdmissions.answerRequestedAt} < ${olderThan.toISOString()}`,
+    )).orderBy(asc(inboundCallAdmissions.answerRequestedAt), asc(inboundCallAdmissions.id)).limit(limit);
 
-    return expired.length;
+    let expired = 0;
+    for (const candidate of candidates) {
+      const changed = await this.database.db.transaction(async (tx) => {
+        if (candidate.orgId && candidate.callId) {
+          await lockTextKeys(tx, [runtimeSessionAdmissionKey(candidate.orgId, candidate.callId)]);
+        }
+        const rows = await tx.update(inboundCallAdmissions).set({
+          state: "answer_failed",
+          failureCode: "answer_never_confirmed",
+          failureMessage: "The carrier never confirmed this call connected.",
+          updatedAt: sql`clock_timestamp()`,
+        }).where(and(
+          eq(inboundCallAdmissions.id, candidate.id),
+          eq(inboundCallAdmissions.state, "answer_requested"),
+          sql`${inboundCallAdmissions.answerRequestedAt} < ${olderThan.toISOString()}`,
+        )).returning({
+          id: inboundCallAdmissions.id,
+          orgId: inboundCallAdmissions.orgId,
+          callId: inboundCallAdmissions.callId,
+        });
+        if (rows.length === 0) return false;
+        await releaseInboundCapacityForAdmissionsTx(tx, rows.map((row) => row.id), "answer_never_confirmed");
+        const row = rows[0]!;
+        if (row.orgId && row.callId) {
+          const [call] = await tx.select({ id: calls.id }).from(calls).where(and(
+            eq(calls.orgId, row.orgId),
+            eq(calls.id, row.callId),
+          )).limit(1).for("update");
+          // Admissions deliberately are not foreign-keyed to Calls so historical recovery and
+          // imports can be settled. An orphan must not roll back the admission cleanup or make
+          // every later candidate in the maintenance tick wait behind it forever.
+          if (call) {
+            await this.lifecycle.transitionTx(tx, row.orgId, row.callId, "ended", {
+              actorType: "system",
+              reason: "call.inbound.answer_settlement_expired",
+              endedReason: "answer_never_confirmed",
+            });
+          }
+        }
+        return true;
+      });
+      if (changed) expired += 1;
+    }
+    return expired;
   }
 }

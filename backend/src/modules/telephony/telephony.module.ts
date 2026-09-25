@@ -10,6 +10,7 @@ import { LiveKitSipBindingService } from "./livekit-sip-binding.service.js";
 import { LiveKitSipInboundTransport } from "./livekit-sip-inbound.transport.js";
 import { TelephonyMaintenanceConsumer } from "./telephony-maintenance.consumer.js";
 import { TelephonyProvisioningService } from "./telephony-provisioning.service.js";
+import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
 
 /**
  * The telephony control plane.
@@ -33,7 +34,7 @@ import { TelephonyProvisioningService } from "./telephony-provisioning.service.j
  * two containers is two objects over one database.
  */
 @Module({
-  imports: [SecurityModule, DurableJobModule],
+  imports: [SecurityModule, DurableJobModule, CallLifecycleModule],
   providers: [
     /**
      * Provided here rather than imported from `RuntimeModule`.

@@ -6,7 +6,7 @@ import { twilioAnswerDocument, twilioRefusalDocument } from "./twilio-inbound.ad
 import {
   INBOUND_TELEPHONY_TRANSPORT, type InboundTelephonyTransport,
 } from "./inbound-telephony-transport.js";
-import { InboundCallbackService, settlementFromTwilioStatus } from "./inbound-callback.service.js";
+import { InboundCallbackService, observationFromTwilioStatus } from "./inbound-callback.service.js";
 
 /**
  * Where a carrier reaches Acalys.
@@ -199,13 +199,14 @@ export class CarrierWebhookController {
     if (authenticated.kind === "rejected") return this.reject(reply);
 
     const duration = Number.parseInt(params.CallDuration ?? "", 10);
+    const observation = observationFromTwilioStatus(
+      params.CallStatus ?? "",
+      Number.isFinite(duration) ? duration : null,
+    );
     await this.callbacks.reconcile({
       provider: "twilio",
       providerCallId: authenticated.providerCallId,
-      settlement: settlementFromTwilioStatus(
-        params.CallStatus ?? "",
-        Number.isFinite(duration) ? duration : null,
-      ),
+      ...observation,
     });
 
     void reply.status(204).send();

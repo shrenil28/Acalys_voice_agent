@@ -298,6 +298,34 @@ describe.sequential("durable web runtime authority", () => {
     expect(ended).toMatchObject({ state: "ended", endedReason: "call_ended:participant_left", executionLeaseTokenHash: null });
   });
 
+  it("does not erase a failed runtime when its parent Call subsequently ends", async () => {
+    const call = await webCall(app, cookie, assistantId);
+    const rooms = new FakeRoomAdapter();
+    const session = await new RuntimeProvisioningService(db, rooms, toolResolution).provision(dispatchInput(call, orgId));
+    const executions = new RuntimeExecutionService(db, new ProviderUsageService(db));
+    const claim = await executions.claim(session.id, "runtime-worker-failed", "livekit-job-failed");
+    await executions.finish({
+      sessionId: session.id,
+      attempt: claim.attempt,
+      workerId: "runtime-worker-failed",
+      jobId: "livekit-job-failed",
+      leaseToken: claim.leaseToken,
+    }, { reason: "failed", error: new Error("upstream media failure") });
+
+    await app.get(CallService).transition(orgId, call.id, "ended", {
+      actorType: "worker",
+      actorId: "runtime-worker-failed",
+      endedReason: "runtime_execution_failed",
+    });
+    const [failed] = await db.db.select().from(runtimeSessions).where(eq(runtimeSessions.id, session.id));
+    expect(failed).toMatchObject({
+      state: "failed",
+      failureCode: "runtime_execution_failed",
+      endedAt: null,
+    });
+    expect(failed!.failureMessage).toBeTruthy();
+  });
+
   it("enforces execution identity, ownership generations, state shape, and durable no-delete in PostgreSQL", async () => {
     const call = await webCall(app, cookie, assistantId);
     const rooms = new FakeRoomAdapter();
