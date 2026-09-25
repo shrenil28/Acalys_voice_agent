@@ -54,6 +54,11 @@ const session: SessionInfo = {
   session: { id: "sess_01abcdefghijklmnopqrstuvwx", expiresAt: "2030-01-01T00:00:00.000Z", idleExpiresAt: "2030-01-01T00:00:00.000Z" },
 };
 
+const unverifiedSession: SessionInfo = {
+  ...session,
+  user: { ...session.user, emailVerified: false },
+};
+
 function makeAuth(overrides: Partial<AuthState> = {}): AuthState {
   return {
     status: "unauthenticated",
@@ -138,6 +143,18 @@ describe("authentication UI behavior", () => {
     await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith("/assistants"));
   });
 
+  it("sends a newly signed-up unverified user to the dedicated verification step", async () => {
+    navigation.search = new URLSearchParams({ next: "/assistants" });
+    authState.current = makeAuth({ signup: vi.fn().mockResolvedValue(unverifiedSession) });
+    const user = userEvent.setup();
+    render(<AuthScreen mode="signup" />);
+    await user.type(screen.getByLabelText("Organization"), "Acalys Test");
+    await user.type(screen.getByLabelText("Work Email"), "ada@example.com");
+    await user.type(screen.getByLabelText("Password"), "correct-horse-battery-staple");
+    await user.click(screen.getByRole("button", { name: "Sign Up" }));
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith("/verify-email?next=%2Fassistants"));
+  });
+
   it("signup failure leaves the form visible and reports the server error", async () => {
     authState.current = makeAuth({ signup: vi.fn().mockRejectedValue(new Error("An account with this email already exists.")) });
     const user = userEvent.setup();
@@ -164,6 +181,16 @@ describe("authentication UI behavior", () => {
     render(<DashboardLayout>{child()}</DashboardLayout>);
     await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith("/login?next=%2Fassistants%3Ffolder%3Dpriority"));
     expect(screen.queryByText("Protected content")).toBeNull();
+  });
+
+  it("keeps an unverified session out of the dashboard and preserves its destination", async () => {
+    authState.current = makeAuth({ status: "authenticated", session: unverifiedSession });
+    navigation.pathname = "/assistants";
+    window.history.replaceState({}, "", "/assistants?folder=priority");
+    render(<DashboardLayout>{child()}</DashboardLayout>);
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith("/verify-email?next=%2Fassistants%3Ffolder%3Dpriority"));
+    expect(screen.queryByText("Protected content")).toBeNull();
+    expect(screen.queryByText("Sidebar")).toBeNull();
   });
 
   it("control-plane unavailable state uses the existing Acalys recovery screen and Retry action", async () => {

@@ -19,12 +19,14 @@ export function AuthCard({
   children,
   error,
   notice,
+  footer,
 }: {
   title: string;
   subtitle: string;
   children: ReactNode;
   error?: string | null;
   notice?: string | null;
+  footer?: ReactNode;
 }) {
   return (
     <main className="relative flex min-h-screen w-full flex-col justify-between bg-[#0b0c0e] px-4 py-8 text-white">
@@ -58,9 +60,11 @@ export function AuthCard({
       </div>
 
       <footer className="mx-auto flex w-full max-w-6xl items-center justify-center px-4 py-3 text-xs text-zinc-500">
-        <Link href="/login" className="text-[#10b981] hover:underline">
-          Back to sign in
-        </Link>
+        {footer === undefined ? (
+          <Link href="/login" className="text-[#10b981] hover:underline">
+            Back to sign in
+          </Link>
+        ) : footer}
       </footer>
     </main>
   );

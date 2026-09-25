@@ -135,6 +135,14 @@ export class AuthController {
     return { ok: true, alreadyVerified: result.alreadyVerified };
   }
 
+  @Post("verify-email/development")
+  @HttpCode(200)
+  @UseGuards(SessionAuthGuard)
+  async verifyEmailForDevelopment(@CurrentPrincipal() principal: Principal) {
+    const result = await this.verification.verifyForDevelopment(principal);
+    return { ok: true, alreadyVerified: result.alreadyVerified };
+  }
+
   @Post("verify-email/resend")
   @HttpCode(202)
   @UseGuards(SessionAuthGuard)

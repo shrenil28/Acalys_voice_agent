@@ -40,15 +40,26 @@ export function DashboardLayout({ children }: DashboardLayoutProps) {
   const auth = useAuth();
   const [searchOpen, setSearchOpen] = useState(false);
   const authRoute = PUBLIC_ROUTES.has(pathname);
+  const needsEmailVerification =
+    auth.status === "authenticated" && auth.session?.user.emailVerified === false;
 
   useEffect(() => {
-    if (authRoute || auth.status !== "unauthenticated") return;
+    if (authRoute) return;
     const next = `${pathname}${typeof window !== "undefined" ? window.location.search : ""}`;
-    router.replace(`/login?next=${encodeURIComponent(next)}`);
-  }, [auth.status, authRoute, pathname, router]);
+    if (auth.status === "unauthenticated") {
+      router.replace(`/login?next=${encodeURIComponent(next)}`);
+      return;
+    }
+    if (needsEmailVerification) {
+      const destination = next === "/" ? "/verify-email" : `/verify-email?next=${encodeURIComponent(next)}`;
+      router.replace(destination);
+    }
+  }, [auth.status, authRoute, needsEmailVerification, pathname, router]);
 
   if (authRoute) return children;
-  if (auth.status === "loading" || auth.status === "unauthenticated") return <LoadingScreen />;
+  if (auth.status === "loading" || auth.status === "unauthenticated" || needsEmailVerification) {
+    return <LoadingScreen />;
+  }
 
   if (auth.status === "unavailable") {
     return (

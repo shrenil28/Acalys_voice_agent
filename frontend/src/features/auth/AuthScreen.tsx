@@ -6,14 +6,19 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useState, type FormEvent, type InputHTMLAttributes } from "react";
 import { Loader2, BookOpen } from "lucide-react";
 import { useAuth } from "./AuthProvider";
-import { isMfaChallenge } from "@/lib/api/auth";
+import { isMfaChallenge, type SessionInfo } from "@/lib/api/auth";
 import { messageOf } from "@/lib/api/client";
 
 function safeNext(value: string | null): string {
-  if (!value || !value.startsWith("/") || value.startsWith("//") || value.startsWith("/login") || value.startsWith("/signup")) {
+  if (!value || !value.startsWith("/") || value.startsWith("//") || value.startsWith("/login") || value.startsWith("/signup") || value.startsWith("/verify-email")) {
     return "/";
   }
   return value;
+}
+
+function destinationFor(session: SessionInfo, next: string): string {
+  if (session.user.emailVerified) return next;
+  return next === "/" ? "/verify-email" : `/verify-email?next=${encodeURIComponent(next)}`;
 }
 
 export function AuthScreen({ mode }: { mode: "login" | "signup" }) {
@@ -40,8 +45,10 @@ export function AuthScreen({ mode }: { mode: "login" | "signup" }) {
   const [code, setCode] = useState("");
 
   useEffect(() => {
-    if (auth.status === "authenticated") router.replace(next);
-  }, [auth.status, next, router]);
+    if (auth.status === "authenticated" && auth.session) {
+      router.replace(destinationFor(auth.session, next));
+    }
+  }, [auth.session, auth.status, next, router]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -50,6 +57,7 @@ export function AuthScreen({ mode }: { mode: "login" | "signup" }) {
     setError(null);
     setInfoMessage(null);
     try {
+      let session: SessionInfo;
       if (mode === "login") {
         const result = await auth.login({ email, password });
         if (isMfaChallenge(result)) {
@@ -60,8 +68,9 @@ export function AuthScreen({ mode }: { mode: "login" | "signup" }) {
           setBusy(false);
           return;
         }
+        session = result;
       } else {
-        await auth.signup({
+        session = await auth.signup({
           email,
           password,
           firstName: firstName || "User",
@@ -69,7 +78,7 @@ export function AuthScreen({ mode }: { mode: "login" | "signup" }) {
           organizationName: organizationName || "My Organization",
         });
       }
-      router.replace(next);
+      router.replace(destinationFor(session, next));
     } catch (cause) {
       setError(messageOf(cause));
     } finally {
@@ -91,8 +100,8 @@ export function AuthScreen({ mode }: { mode: "login" | "signup" }) {
     setBusy(true);
     setError(null);
     try {
-      await auth.completeMfaLogin(challengeToken, code.trim());
-      router.replace(next);
+      const session = await auth.completeMfaLogin(challengeToken, code.trim());
+      router.replace(destinationFor(session, next));
     } catch (cause) {
       setError(messageOf(cause));
       setCode("");
