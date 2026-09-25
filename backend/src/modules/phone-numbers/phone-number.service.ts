@@ -22,8 +22,12 @@ import {
   TELEPHONY_NUMBER_PROVISION_JOB_KIND,
 } from "../telephony/telephony-jobs.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
-import { phoneNumberSecret, type ImportPhoneNumber, type PhoneNumberList, type UpdatePhoneNumber } from "./phone-number.schemas.js";
-import { phoneNumberSecretAad, phoneNumberServerHeaderAad } from "./phone-number-secret.js";
+import { type ImportPhoneNumber, type PhoneNumberList, type UpdatePhoneNumber } from "./phone-number.schemas.js";
+import { phoneNumberServerHeaderAad } from "./phone-number-secret.js";
+import {
+  adoptTelephonyProviderAccount,
+  lockTelephonyProviderAccountForUse,
+} from "../telephony-provider-accounts/telephony-provider-account-store.js";
 import { hasCapability } from "../credentials/credential-policy.js";
 import {
   phoneNumberProviderCapabilities,
@@ -67,7 +71,9 @@ export function presentPhoneNumber(row: Row) {
     fallbackDestination: row.fallbackDestination,
     // Header values are never echoed; the view carries names and order only.
     server: presentPhoneNumberServer(readStoredPhoneNumberServer(row.server), row.serverCredentialId),
-    hasProviderCredentials: row.providerSecretCiphertext !== null,
+    hasProviderCredentials: row.providerSecretCiphertext !== null || row.telephonyProviderAccountId !== null,
+    /** Null only for registrations still holding a legacy per-number envelope. */
+    providerAccountId: row.telephonyProviderAccountId,
     /**
      * Whether the CARRIER will actually deliver this number's calls here.
      *
@@ -151,8 +157,8 @@ export class PhoneNumberService {
           eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.number, input.number), isNull(phoneNumbers.deletedAt),
         ));
         if (existing) throw Errors.conflict("PHONE_NUMBER_EXISTS", "This number is already registered in this organization.");
+        const telephonyProviderAccountId = await this.resolveProviderAccount(tx, orgId, input, context);
         const id = newId("phoneNumber");
-        const encrypted = this.encryption.encrypt(JSON.stringify(phoneNumberSecret(input)), phoneNumberSecretAad(orgId, id));
         const [row] = await tx.insert(phoneNumbers).values({ id, orgId, provider: input.provider,
           number: input.number, name: input.label, smsEnabled: input.provider === "twilio" && input.smsEnabled,
           registrationStatus: "requires_setup",
@@ -165,8 +171,7 @@ export class PhoneNumberService {
            * was serialised.
            */
           carrierProvisioningStatus: "pending",
-          providerSecretCiphertext: encrypted.ciphertext,
-          providerSecretIv: encrypted.iv, providerSecretTag: encrypted.tag, providerSecretKeyVersion: encrypted.keyVersion,
+          telephonyProviderAccountId,
         }).returning();
         const result = presentPhoneNumber(row!);
         // A registered number is one Acalys is now responsible for answering, so the carrier
@@ -198,6 +203,48 @@ export class PhoneNumberService {
       }
       throw error;
     }
+  }
+
+  /**
+   * The carrier account a new registration will authenticate through.
+   *
+   * Registration no longer writes a private credential envelope onto the number: that copy is
+   * what made every number a separate secret to rotate. A named account must be this
+   * organization's, active and of the same provider; inline credentials resolve to the account
+   * already holding exactly them, or a new one, in this same transaction.
+   */
+  private async resolveProviderAccount(
+    tx: Transaction,
+    orgId: string,
+    input: ImportPhoneNumber,
+    context: Context,
+  ): Promise<string> {
+    if (input.provider !== "twilio") {
+      // Only reachable if a provider is certified before it has an account credential schema.
+      throw Errors.conflict(
+        "PHONE_NUMBER_PROVIDER_UNAVAILABLE",
+        "This deployment has not certified phone-number registration for that provider.",
+      );
+    }
+    if (input.providerAccountId !== undefined) {
+      const account = await lockTelephonyProviderAccountForUse(tx, {
+        orgId, accountId: input.providerAccountId, provider: input.provider,
+      });
+      // Also the answer for another organization's id, so ids cannot be probed across tenants.
+      if (!account) throw Errors.notFound("telephony_provider_account");
+      return account.id;
+    }
+    const { accountId } = await adoptTelephonyProviderAccount(tx, this.encryption, {
+      orgId,
+      provider: input.provider,
+      credentials: { accountSid: input.accountSid!, authToken: input.authToken! },
+      actor: context.principal.authType === "session"
+        ? { type: "user", id: context.principal.actorId }
+        : { type: "api_key", id: context.principal.actorId },
+      requestId: context.requestId,
+      origin: "phone_number_registration",
+    });
+    return accountId;
   }
 
   async update(orgId: string, id: string, input: UpdatePhoneNumber, revision: number, context: Context) {

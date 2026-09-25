@@ -8,9 +8,39 @@ const common = {
   label: z.string().trim().max(120).default(""),
 };
 
+/**
+ * A Twilio number authenticates through a telephony provider account: either one named by
+ * `providerAccountId`, or the account holding exactly the inline `accountSid`/`authToken`
+ * (created when none does). Inline credentials are never stored on the number itself.
+ */
+const TwilioImportSchema = z.object({
+  ...common,
+  provider: z.literal("twilio"),
+  smsEnabled: z.boolean().default(false),
+  providerAccountId: z.string().trim().min(1).max(100).optional(),
+  accountSid: z.string().regex(/^AC[0-9a-fA-F]{32}$/).optional(),
+  authToken: SecretSchema.optional(),
+}).strict().superRefine((input, context) => {
+  const inline = input.accountSid !== undefined || input.authToken !== undefined;
+  if (input.providerAccountId !== undefined && inline) {
+    context.addIssue({
+      code: "custom",
+      path: ["providerAccountId"],
+      message: "Provide either providerAccountId or accountSid and authToken, not both.",
+    });
+    return;
+  }
+  if (input.providerAccountId !== undefined) return;
+  if (input.accountSid === undefined) {
+    context.addIssue({ code: "custom", path: ["accountSid"], message: "Provide accountSid or providerAccountId." });
+  }
+  if (input.authToken === undefined) {
+    context.addIssue({ code: "custom", path: ["authToken"], message: "Provide authToken or providerAccountId." });
+  }
+});
+
 export const ImportPhoneNumberSchema = z.discriminatedUnion("provider", [
-  z.object({ ...common, provider: z.literal("twilio"), smsEnabled: z.boolean().default(false),
-    accountSid: z.string().regex(/^AC[0-9a-fA-F]{32}$/), authToken: SecretSchema }).strict(),
+  TwilioImportSchema,
   z.object({ ...common, provider: z.literal("vonage"), apiKey: SecretSchema, apiSecret: SecretSchema }).strict(),
   z.object({ ...common, provider: z.literal("telnyx"), apiKey: SecretSchema }).strict(),
 ]);
@@ -65,11 +95,3 @@ export type InboundTarget = z.infer<typeof InboundTargetSchema>;
 export type ImportPhoneNumber = z.infer<typeof ImportPhoneNumberSchema>;
 export type UpdatePhoneNumber = z.infer<typeof UpdatePhoneNumberSchema>;
 export type PhoneNumberList = z.infer<typeof PhoneNumberListSchema>;
-
-export function phoneNumberSecret(input: ImportPhoneNumber): Record<string, string> {
-  switch (input.provider) {
-    case "twilio": return { accountSid: input.accountSid, authToken: input.authToken };
-    case "vonage": return { apiKey: input.apiKey, apiSecret: input.apiSecret };
-    case "telnyx": return { apiKey: input.apiKey };
-  }
-}

@@ -65,7 +65,15 @@ checkout and preservation of the applicable copyright and license notice.
   encryption-key and carrier-secret versions, database-guarded rotation, secret-free API and
   events, and deletion-time credential erasure. Existing phone numbers are deliberately not
   rebound until the following migration checkpoint.
-- [ ] Safe migration from credentials duplicated per phone number.
+- [x] Safe migration from credentials duplicated per phone number: numbers reference a
+  tenant/provider-bound account through a composite key, with one credential source enforced by
+  the database. Registration resolves inline credentials to the exact-match account instead of
+  copying them. An operator-run, resumable, per-number transactional adoption
+  (`telephony:accounts:migrate`, see `docs/RUNBOOK_TELEPHONY_PROVIDER_ACCOUNT_MIGRATION.md`)
+  moves existing envelopes. Carrier webhook and provisioning read accounts and legacy envelopes
+  through one resolver, and account deletion is refused until referencing numbers finish teardown.
+- [ ] Remove the legacy per-number credential read path once the migration `verify` passes in
+  every environment.
 - [ ] Typed provider registry and capability matrix.
 - [ ] Credential validation adapters.
 - [ ] Provider webhook authentication and normalized event contracts.

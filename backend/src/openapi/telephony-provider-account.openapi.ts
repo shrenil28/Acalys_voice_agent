@@ -34,7 +34,7 @@ export const TELEPHONY_PROVIDER_ACCOUNT_PATHS: Record<string, any> = {
     post: {
       ...common,
       summary: "Create an encrypted telephony provider account",
-      description: "Stores one complete provider-specific credential document encrypted with tenant/account-bound AAD. The secret is never returned. Account storage does not yet migrate or bind existing phone numbers.",
+      description: "Stores one complete provider-specific credential document encrypted with tenant/account-bound AAD. The secret is never returned. Phone numbers reference accounts by providerAccountId.",
       requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/CreateTelephonyProviderAccountRequest" } } } },
       responses: {
         "201": accountResponse("Carrier account created"),
@@ -60,13 +60,14 @@ export const TELEPHONY_PROVIDER_ACCOUNT_PATHS: Record<string, any> = {
     delete: {
       ...common,
       summary: "Delete a telephony provider account and erase its credentials",
-      description: "Soft-deletes the account identity while atomically erasing its encrypted credential envelope. Bound-account refusal is added with phone-number migration in the next checkpoint.",
+      description: "Soft-deletes the account identity while atomically erasing its encrypted credential envelope. Refused with TELEPHONY_PROVIDER_ACCOUNT_IN_USE while any phone number references the account and has not finished carrier teardown, because the account is the only authority able to remove the carrier configuration.",
       parameters: [id],
       responses: {
         "204": { description: "Account tombstoned and credential material erased" },
         "401": error("Authentication required"),
         "403": error("Insufficient permissions"),
         "404": error("Account not found in the current organization"),
+        "409": error("Account still referenced by a phone number"),
       },
     },
   },

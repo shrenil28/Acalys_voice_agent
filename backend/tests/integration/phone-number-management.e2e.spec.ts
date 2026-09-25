@@ -45,8 +45,14 @@ describe("Phone number management with PostgreSQL", () => {
     expect(row).toMatchObject({ status: "requires_setup", hasProviderCredentials: true, revision: 1 });
     expect(response.body).not.toContain(secret);
     const [stored] = await db`SELECT * FROM phone_numbers WHERE id = ${row.id}`;
-    expect(stored!.provider_secret_ciphertext).toBeTruthy();
+    // The credential lives once, on the organization's carrier account, not on the number.
+    expect(stored!.provider_secret_ciphertext).toBeNull();
+    expect(stored!.telephony_provider_account_id).toBe(row.providerAccountId);
+    expect(row.providerAccountId).toMatch(/^telacct_/);
+    const [account] = await db`SELECT * FROM telephony_provider_accounts WHERE id = ${row.providerAccountId}`;
+    expect(account!.secret_ciphertext).toBeTruthy();
     expect(JSON.stringify(stored)).not.toContain(secret);
+    expect(JSON.stringify(account)).not.toContain(secret);
     const events = await db`SELECT * FROM outbox_events WHERE aggregate_id = ${row.id}`;
     expect(events).toHaveLength(1);
     expect(JSON.stringify(events)).not.toContain(secret);
@@ -153,7 +159,8 @@ describe("Phone number management with PostgreSQL", () => {
     expect(row!.deleted_at).not.toBeNull();
     expect(row!.deletion_requested_at).not.toBeNull();
     expect(row!.deprovisioned_at).toBeNull();
-    expect(row!.provider_secret_ciphertext).toBeTruthy();
+    // Teardown authenticates through the account, so the link outlives the soft delete.
+    expect(row!.telephony_provider_account_id).toBe(created.json().providerAccountId);
     const [job] = await db`
       SELECT state FROM durable_jobs
        WHERE kind = 'telephony.number.deprovision' AND payload->>'phoneNumberId' = ${id}
@@ -161,11 +168,12 @@ describe("Phone number management with PostgreSQL", () => {
     expect(job!.state).toBe("pending");
     // The database refuses the erase-first bug even if a future writer bypasses the service.
     await expect(db`
-      UPDATE phone_numbers
-         SET provider_secret_ciphertext = NULL, provider_secret_iv = NULL,
-             provider_secret_tag = NULL, provider_secret_key_version = NULL
-       WHERE id = ${id}
+      UPDATE phone_numbers SET telephony_provider_account_id = NULL WHERE id = ${id}
     `).rejects.toMatchObject({ code: "23514" });
+    // Nor can the account the teardown depends on be deleted underneath it.
+    const accountDelete = await request("DELETE", `/dashboard/v1/telephony/provider-accounts/${created.json().providerAccountId}`);
+    expect(accountDelete.statusCode).toBe(409);
+    expect(accountDelete.json().error.code).toBe("TELEPHONY_PROVIDER_ACCOUNT_IN_USE");
     const replay = await register("+14155550106", key);
     expect(replay.json()).toEqual(created.json());
     expect((await request("GET", `${endpoint}/${id}`)).statusCode).toBe(404);
@@ -175,7 +183,7 @@ describe("Phone number management with PostgreSQL", () => {
   it("database rejects incomplete encryption, spoofed activation and identity edits", async () => {
     const created = await register("+14155550107");
     const id = created.json().id;
-    await expect(db`UPDATE phone_numbers SET provider_secret_key_version = NULL WHERE id = ${id}`).rejects.toMatchObject({ code: "23514" });
+    await expect(db`UPDATE phone_numbers SET provider_secret_key_version = 1 WHERE id = ${id}`).rejects.toMatchObject({ code: "23514" });
     await expect(db`UPDATE phone_numbers SET registration_status = 'legacy' WHERE id = ${id}`).rejects.toMatchObject({ code: "23514" });
     await expect(db`UPDATE phone_numbers SET number = '+14155550999' WHERE id = ${id}`).rejects.toMatchObject({ code: "23514" });
     await expect(db`UPDATE phone_numbers SET name = 'Bypass revision' WHERE id = ${id}`).rejects.toMatchObject({ code: "23514" });

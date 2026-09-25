@@ -1133,10 +1133,27 @@ export const phoneNumbers = pgTable(
     providerSecretIv: text("provider_secret_iv"),
     providerSecretTag: text("provider_secret_tag"),
     providerSecretKeyVersion: integer("provider_secret_key_version"),
+    /**
+     * The carrier account this registration authenticates through (0104). Mutually exclusive
+     * with the legacy `providerSecret*` envelope, written once, and retained after deletion so
+     * teardown still reaches the account that configured the carrier.
+     */
+    telephonyProviderAccountId: text("telephony_provider_account_id"),
     deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
     ...timestamps,
   },
   (table) => [
+    foreignKey({
+      columns: [table.orgId, table.telephonyProviderAccountId, table.provider],
+      foreignColumns: [
+        telephonyProviderAccounts.orgId,
+        telephonyProviderAccounts.id,
+        telephonyProviderAccounts.providerKey,
+      ],
+      name: "phone_numbers_telephony_provider_account_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    index("phone_numbers_telephony_provider_account_idx").on(table.telephonyProviderAccountId)
+      .where(sql`${table.telephonyProviderAccountId} IS NOT NULL`),
     // Tenancy is structural: a composite key cannot be pointed at another organization's
     // Assistant, Squad or credential, and RESTRICT refuses a hard delete rather than
     // silently unrouting a number that is still ringing.

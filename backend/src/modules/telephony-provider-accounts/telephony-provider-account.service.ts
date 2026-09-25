@@ -5,6 +5,7 @@ import { Database } from "../../common/db/database.js";
 import { isPostgresConstraint } from "../../common/db/postgres-error.js";
 import {
   auditEvents,
+  phoneNumbers,
   providerCatalogEntries,
   telephonyProviderAccounts,
 } from "../../common/db/schema.js";
@@ -13,9 +14,8 @@ import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { newId } from "../../common/security/ids.js";
 import { providerSupportsPhoneNumberRegistration } from "../provider-catalog/provider-registry.js";
 import { telephonyProviderAccountSecretAad } from "./telephony-provider-account-aad.js";
+import { decryptTelephonyProviderAccount, insertTelephonyProviderAccount } from "./telephony-provider-account-store.js";
 import {
-  normalizeTelephonyProviderAccountName,
-  parseTelephonyProviderCredentials,
   serializeTelephonyProviderCredentials,
   type CreateTelephonyProviderAccount,
   type RotateTelephonyProviderAccount,
@@ -82,14 +82,9 @@ export class TelephonyProviderAccountService {
     requestId?: string,
   ) {
     if (!userId) throw Errors.unauthorized();
-    const id = newId("telephonyProviderAccount");
-    const encrypted = this.encryption.encrypt(
-      serializeTelephonyProviderCredentials(input),
-      telephonyProviderAccountSecretAad(orgId, id),
-    );
-
+    let id: string;
     try {
-      await this.database.db.transaction(async (tx) => {
+      id = await this.database.db.transaction(async (tx) => {
         const [catalogue] = await tx.select({ enabled: providerCatalogEntries.enabled })
           .from(providerCatalogEntries)
           .where(and(
@@ -102,35 +97,14 @@ export class TelephonyProviderAccountService {
             "This deployment has not certified account operations for that telephony provider.",
           );
         }
-
-        await tx.insert(telephonyProviderAccounts).values({
-          id,
+        return insertTelephonyProviderAccount(tx, this.encryption, {
           orgId,
-          createdByUserId: userId,
-          providerKey: input.provider,
+          provider: input.provider,
           name: input.name,
-          normalizedName: normalizeTelephonyProviderAccountName(input.name),
-          secretCiphertext: encrypted.ciphertext,
-          secretIv: encrypted.iv,
-          secretTag: encrypted.tag,
-          encryptionKeyVersion: encrypted.keyVersion,
-        });
-        await tx.insert(auditEvents).values({
-          id: newId("audit"),
-          orgId,
-          actorType: "user",
-          actorId: userId,
-          action: "telephony_provider_account.created",
-          resourceType: "telephony_provider_account",
-          resourceId: id,
+          credentials: input.credentials,
+          actor: { type: "user", id: userId },
           requestId,
-          metadata: { provider: input.provider, name: input.name, secretVersion: 1 },
-        });
-        await emitPlatformEvent(tx, {
-          orgId,
-          type: "telephony_provider_account.created",
-          aggregateId: id,
-          payload: { id, provider: input.provider, name: input.name, secretVersion: 1 },
+          origin: "api",
         });
       });
     } catch (error) {
@@ -220,6 +194,17 @@ export class TelephonyProviderAccountService {
           isNull(telephonyProviderAccounts.deletedAt),
         )).limit(1).for("update");
       if (!existing) throw accountNotFound();
+      // Referencing numbers take FOR SHARE on this row, so none can be added after this read.
+      const [inUse] = await tx.select({ id: phoneNumbers.id }).from(phoneNumbers).where(and(
+        eq(phoneNumbers.telephonyProviderAccountId, id),
+        isNull(phoneNumbers.deprovisionedAt),
+      )).limit(1);
+      if (inUse) {
+        throw Errors.conflict(
+          "TELEPHONY_PROVIDER_ACCOUNT_IN_USE",
+          "Phone numbers still use this account. Delete them and let carrier teardown finish first.",
+        );
+      }
 
       await tx.update(telephonyProviderAccounts).set({
         deletedAt: sql`clock_timestamp()`,
@@ -263,28 +248,20 @@ export class TelephonyProviderAccountService {
         eq(telephonyProviderAccounts.orgId, orgId),
         isNull(telephonyProviderAccounts.deletedAt),
       )).limit(1);
-    if (!row || !row.secretCiphertext || !row.secretIv || !row.secretTag || row.encryptionKeyVersion === null) {
-      throw accountNotFound();
-    }
+    if (!row) throw accountNotFound();
     if (expectedProvider !== undefined && row.providerKey !== expectedProvider) {
       throw Errors.conflict("TELEPHONY_PROVIDER_ACCOUNT_PROVIDER_MISMATCH", "The account belongs to a different provider.");
     }
     if (expectedSecretVersion !== undefined && row.secretVersion !== expectedSecretVersion) {
       throw Errors.conflict("TELEPHONY_PROVIDER_ACCOUNT_VERSION_CHANGED", "The account credentials have rotated.");
     }
-    const plaintext = this.encryption.decrypt({
-      ciphertext: row.secretCiphertext,
-      iv: row.secretIv,
-      tag: row.secretTag,
-      keyVersion: row.encryptionKeyVersion,
-    }, telephonyProviderAccountSecretAad(orgId, id));
     if (row.providerKey !== "twilio") throw new Error("Unsupported stored telephony provider account.");
     return {
       id: row.id,
       orgId: row.orgId,
       provider: row.providerKey,
       secretVersion: row.secretVersion,
-      credentials: parseTelephonyProviderCredentials(row.providerKey, plaintext),
+      credentials: decryptTelephonyProviderAccount(this.encryption, row),
     };
   }
 }

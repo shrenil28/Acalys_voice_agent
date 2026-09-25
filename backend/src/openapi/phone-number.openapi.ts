@@ -24,7 +24,7 @@ export const PHONE_NUMBER_PATHS: Record<string, any> = {
       },
     } } } } } },
     post: { ...common, summary: "Register provider credentials for a phone number",
-      description: "Stores an organization-owned registration and encrypted credentials only when catalog/providers reports phoneNumberCapabilities.registration.available for that provider. Schema recognition is not deployment availability: a known provider without a certified adapter is refused with PHONE_NUMBER_PROVIDER_UNAVAILABLE, and optional operations such as SMS are refused unless their capability is true. The result remains requires_setup until durable telephony provisioning succeeds. Requires phone_number:write. Replays return the original safe response for 24 hours; secrets are never returned.",
+      description: "Stores an organization-owned registration only when catalog/providers reports phoneNumberCapabilities.registration.available for that provider. Schema recognition is not deployment availability: a known provider without a certified adapter is refused with PHONE_NUMBER_PROVIDER_UNAVAILABLE, and optional operations such as SMS are refused unless their capability is true. A Twilio number authenticates through a telephony provider account: pass providerAccountId, or accountSid and authToken, which resolve to the organization's active account holding exactly those credentials or create one. Credentials are never stored on the number itself. The result remains requires_setup until durable telephony provisioning succeeds. Requires phone_number:write. Replays return the original safe response for 24 hours; secrets are never returned.",
       parameters: [{ name: "Idempotency-Key", in: "header", required: true, schema: { type: "string", minLength: 1, maxLength: 255 } }],
       requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/PhoneNumberRegistrationInput" } } } },
       responses: { ...errors, "201": response("Registered, awaiting provider routing"), "400": error("Missing Idempotency-Key"), "409": error("Duplicate number, unavailable provider operation, or idempotency conflict") },
@@ -55,7 +55,7 @@ export const PHONE_NUMBER_SCHEMAS: Record<string, any> = {
   PhoneNumberRegistration: {
     type: "object", additionalProperties: false,
     required: ["id", "provider", "number", "label", "smsEnabled", "revision", "status", "inboundTarget",
-      "fallbackDestination", "server", "hasProviderCredentials", "createdAt", "updatedAt"],
+      "fallbackDestination", "server", "hasProviderCredentials", "providerAccountId", "createdAt", "updatedAt"],
     properties: {
       id: { type: "string" }, provider: { type: "string" }, number: { type: "string" }, label: { type: "string" },
       smsEnabled: { type: "boolean" }, revision: { type: "integer", minimum: 1 },
@@ -64,6 +64,10 @@ export const PHONE_NUMBER_SCHEMAS: Record<string, any> = {
       fallbackDestination: { type: "string", description: "E.164 address used when the routed target cannot take the call. Empty means the call is refused rather than transferred somewhere nobody chose." },
       server: { $ref: "#/components/schemas/PhoneNumberServer" },
       hasProviderCredentials: { type: "boolean" },
+      providerAccountId: {
+        type: ["string", "null"],
+        description: "Telephony provider account whose credentials authenticate this number. Null only for a registration that still holds legacy per-number credentials awaiting migration.",
+      },
       createdAt: { type: "string", format: "date-time" }, updatedAt: { type: "string", format: "date-time" },
     },
   },

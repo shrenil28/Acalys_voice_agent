@@ -63,6 +63,14 @@ export function phoneNumberTelephonyOperationKey(orgId: string, phoneNumberId: s
   return `acalys:phone-number-telephony:${orgId}:${phoneNumberId}`;
 }
 
+/**
+ * Serializes find-or-create of a carrier account from a credential set, so two registrations
+ * or migration passes presenting the same carrier credentials converge on one account.
+ */
+export function telephonyProviderAccountAdoptionKey(orgId: string, providerKey: string): string {
+  return `acalys:telephony-provider-account-adoption:${orgId}:${providerKey}`;
+}
+
 /** Serializes lifecycle changes for one shared LiveKit SIP binding across number jobs. */
 export function livekitSipBindingOperationKey(bindingId: string): string {
   return `acalys:livekit-sip-binding:${bindingId}`;

@@ -11,11 +11,10 @@ import { and, eq, isNull } from "drizzle-orm";
 import twilioSdk from "twilio";
 
 const { validateRequest } = twilioSdk;
-import { EncryptionService } from "../../../common/crypto/encryption.service.js";
 import { Database } from "../../../common/db/database.js";
 import { phoneNumbers } from "../../../common/db/schema.js";
 import { env } from "../../../config/env.js";
-import { phoneNumberSecretAad } from "../../phone-numbers/phone-number-secret.js";
+import { TelephonyCarrierCredentialResolver } from "../../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
 import { parseTwilioInboundEvent } from "./twilio-inbound.adapter.js";
 
 /**
@@ -47,8 +46,6 @@ export type CarrierAuthenticationResult =
   /** Deliberately one outcome for every failure. The caller learns nothing from which. */
   | { readonly kind: "rejected" };
 
-type TwilioSecret = { accountSid?: string; authToken?: string };
-
 /** This deployment cannot verify carrier signatures at all. Not the caller's failure. */
 export class CarrierIngressNotConfiguredError extends Error {
   constructor() {
@@ -61,7 +58,7 @@ export class CarrierIngressNotConfiguredError extends Error {
 export class CarrierWebhookService {
   constructor(
     private readonly database: Database,
-    private readonly encryption: EncryptionService,
+    private readonly credentials: TelephonyCarrierCredentialResolver,
   ) {}
 
   /**
@@ -105,10 +102,11 @@ export class CarrierWebhookService {
       orgId: phoneNumbers.orgId,
       provider: phoneNumbers.provider,
       number: phoneNumbers.number,
-      ciphertext: phoneNumbers.providerSecretCiphertext,
-      iv: phoneNumbers.providerSecretIv,
-      tag: phoneNumbers.providerSecretTag,
-      keyVersion: phoneNumbers.providerSecretKeyVersion,
+      telephonyProviderAccountId: phoneNumbers.telephonyProviderAccountId,
+      providerSecretCiphertext: phoneNumbers.providerSecretCiphertext,
+      providerSecretIv: phoneNumbers.providerSecretIv,
+      providerSecretTag: phoneNumbers.providerSecretTag,
+      providerSecretKeyVersion: phoneNumbers.providerSecretKeyVersion,
     }).from(phoneNumbers).where(and(
       eq(phoneNumbers.id, input.phoneNumberId),
       isNull(phoneNumbers.deletedAt),
@@ -118,24 +116,12 @@ export class CarrierWebhookService {
     // "bad signature" must be indistinguishable, or the endpoint becomes an oracle for which
     // numbers this deployment serves.
     if (!registration || registration.provider !== "twilio") return { kind: "rejected" };
-    if (!registration.ciphertext || !registration.iv || !registration.tag || registration.keyVersion === null) {
-      return { kind: "rejected" };
-    }
 
-    let secret: TwilioSecret;
-    try {
-      secret = JSON.parse(this.encryption.decrypt({
-        ciphertext: registration.ciphertext,
-        iv: registration.iv,
-        tag: registration.tag,
-        keyVersion: registration.keyVersion,
-      }, phoneNumberSecretAad(registration.orgId, registration.id))) as TwilioSecret;
-    } catch {
-      // No cause carried. A decrypt failure's message can quote ciphertext, and nothing about
-      // this path may reach a log that a carrier request can trigger.
-      return { kind: "rejected" };
-    }
-    if (!secret.authToken) return { kind: "rejected" };
+    // The registration's carrier account, or its legacy envelope until migrated. Resolution
+    // failures carry no cause: nothing about this path may reach a log a carrier can trigger.
+    const resolved = await this.credentials.resolve(registration);
+    if (!resolved) return { kind: "rejected" };
+    const secret = resolved.credentials;
 
     /**
      * Twilio's own validator, over the COMPLETE parameter set.
@@ -171,7 +157,7 @@ export class CarrierWebhookService {
      * else's number and be believed.
      */
     const claimedAccount = input.params.AccountSid ?? "";
-    if (secret.accountSid && claimedAccount !== secret.accountSid) return { kind: "rejected" };
+    if (claimedAccount !== secret.accountSid) return { kind: "rejected" };
 
     // Trust established. Only NOW is the body read as meaning anything.
     const event = parseTwilioInboundEvent(input.params);

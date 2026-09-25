@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ImportPhoneNumberSchema, UpdatePhoneNumberSchema, PhoneNumberListSchema, phoneNumberSecret } from "../../src/modules/phone-numbers/phone-number.schemas.js";
+import { ImportPhoneNumberSchema, UpdatePhoneNumberSchema, PhoneNumberListSchema } from "../../src/modules/phone-numbers/phone-number.schemas.js";
 import { requiredPhoneRevision } from "../../src/modules/phone-numbers/phone-number.controller.js";
 import { presentPhoneNumber } from "../../src/modules/phone-numbers/phone-number.service.js";
 import { phoneNumberSecretAad } from "../../src/modules/phone-numbers/phone-number-secret.js";
@@ -20,6 +20,18 @@ describe("Phone number registration boundary", () => {
     expect(ImportPhoneNumberSchema.safeParse({ ...twilio, authToken: "" }).success).toBe(false);
     expect(ImportPhoneNumberSchema.safeParse({ ...twilio, accountSid: "AC123" }).success).toBe(false);
     expect(ImportPhoneNumberSchema.safeParse({ provider: "telnyx", number: twilio.number, apiKey: "token" }).success).toBe(true);
+  });
+
+  it("takes a Twilio credential source from exactly one of an account reference or inline credentials", () => {
+    const { accountSid, authToken, ...withoutCredentials } = twilio;
+    expect(ImportPhoneNumberSchema.parse({ ...withoutCredentials, providerAccountId: "telacct_1" }))
+      .toMatchObject({ providerAccountId: "telacct_1" });
+    expect(ImportPhoneNumberSchema.safeParse({ ...twilio, providerAccountId: "telacct_1" }).success).toBe(false);
+    expect(ImportPhoneNumberSchema.safeParse({ ...withoutCredentials, providerAccountId: "telacct_1", authToken }).success)
+      .toBe(false);
+    expect(ImportPhoneNumberSchema.safeParse(withoutCredentials).success).toBe(false);
+    expect(ImportPhoneNumberSchema.safeParse({ ...withoutCredentials, accountSid }).success).toBe(false);
+    expect(ImportPhoneNumberSchema.safeParse({ ...withoutCredentials, providerAccountId: "" }).success).toBe(false);
   });
 
   it("rejects spoofed ownership, activation, provider drift and invented provisioning", () => {
@@ -46,7 +58,8 @@ describe("Phone number registration boundary", () => {
 
   it("binds encrypted credentials to the exact tenant and number, with rotation coverage", () => {
     const service = new EncryptionService();
-    const value = JSON.stringify(phoneNumberSecret(ImportPhoneNumberSchema.parse(twilio)));
+    // Legacy envelopes are no longer written, but migration and teardown still read them.
+    const value = JSON.stringify({ accountSid: twilio.accountSid, authToken: twilio.authToken });
     const encrypted = service.encrypt(value, phoneNumberSecretAad("org_a", "pn_a"));
     expect(service.decrypt(encrypted, phoneNumberSecretAad("org_a", "pn_a"))).toBe(value);
     expect(() => service.decrypt(encrypted, phoneNumberSecretAad("org_b", "pn_a"))).toThrow();
@@ -67,6 +80,7 @@ describe("Phone number registration boundary", () => {
       carrierObservedRevision: null, carrierFailureCode: null, carrierReconciledAt: null,
       carrierOwnedVoiceUrl: null, carrierOwnedStatusCallback: null,
       telephonySipBindingId: null, deletionRequestedAt: null, deprovisionedAt: null,
+      telephonyProviderAccountId: null,
       deletedAt: null, createdAt: new Date(0), updatedAt: new Date(0) });
     expect(presented.hasProviderCredentials).toBe(true);
     // Reachability is reported, and it is a different answer from `status`. A number can hold
@@ -76,7 +90,7 @@ describe("Phone number registration boundary", () => {
     // material or tenant identity reaches a response. `inboundTarget` and `fallbackDestination`
     // are configuration the customer wrote and must be able to read back; neither carries a
     // secret, and the header VALUES behind `server` are not presented at all.
-    expect(Object.keys(presented).sort()).toEqual(["createdAt", "fallbackDestination", "hasProviderCredentials", "id", "inboundTarget", "label", "number", "provider", "revision", "server", "smsEnabled", "status", "telephony", "updatedAt"].sort());
+    expect(Object.keys(presented).sort()).toEqual(["createdAt", "fallbackDestination", "hasProviderCredentials", "id", "inboundTarget", "label", "number", "provider", "providerAccountId", "revision", "server", "smsEnabled", "status", "telephony", "updatedAt"].sort());
   });
 
   it("limits credential-bearing registration to owners and admins", () => {

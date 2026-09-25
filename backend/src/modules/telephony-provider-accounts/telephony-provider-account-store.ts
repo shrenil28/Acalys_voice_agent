@@ -1,0 +1,192 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import { and, eq, isNull } from "drizzle-orm";
+import type { EncryptionService } from "../../common/crypto/encryption.service.js";
+import { lockTextKeys, telephonyProviderAccountAdoptionKey } from "../../common/db/advisory-lock.js";
+import type { Database } from "../../common/db/database.js";
+import { isPostgresConstraint } from "../../common/db/postgres-error.js";
+import { auditEvents, telephonyProviderAccounts } from "../../common/db/schema.js";
+import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
+import { newId } from "../../common/security/ids.js";
+import { telephonyProviderAccountSecretAad } from "./telephony-provider-account-aad.js";
+import {
+  normalizeTelephonyProviderAccountName,
+  parseTelephonyProviderCredentials,
+  type TelephonyProviderCredentials,
+} from "./telephony-provider-account.schemas.js";
+
+/**
+ * Transactional primitives shared by the account API, phone-number registration and the
+ * legacy-credential migration. They take the caller's transaction so an account and the number
+ * that references it commit or roll back together.
+ */
+
+export type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
+export type TelephonyProviderAccountRow = typeof telephonyProviderAccounts.$inferSelect;
+export type TelephonyAccountActor =
+  | { readonly type: "user"; readonly id: string }
+  | { readonly type: "api_key"; readonly id: string }
+  | { readonly type: "system" };
+
+const PROVIDER_LABEL: Readonly<Record<string, string>> = { twilio: "Twilio" };
+
+/** Throws on any decrypt or shape failure; callers decide how much of that to reveal. */
+export function decryptTelephonyProviderAccount(
+  encryption: EncryptionService,
+  row: Pick<TelephonyProviderAccountRow,
+    "id" | "orgId" | "providerKey" | "secretCiphertext" | "secretIv" | "secretTag" | "encryptionKeyVersion">,
+): TelephonyProviderCredentials {
+  if (!row.secretCiphertext || !row.secretIv || !row.secretTag || row.encryptionKeyVersion === null) {
+    throw new Error("Telephony provider account has no credential envelope.");
+  }
+  const plaintext = encryption.decrypt({
+    ciphertext: row.secretCiphertext,
+    iv: row.secretIv,
+    tag: row.secretTag,
+    keyVersion: row.encryptionKeyVersion,
+  }, telephonyProviderAccountSecretAad(row.orgId, row.id));
+  return parseTelephonyProviderCredentials(row.providerKey, plaintext);
+}
+
+export async function insertTelephonyProviderAccount(
+  tx: Transaction,
+  encryption: EncryptionService,
+  input: {
+    orgId: string;
+    provider: string;
+    name: string;
+    credentials: TelephonyProviderCredentials;
+    actor: TelephonyAccountActor;
+    requestId?: string;
+    origin: "api" | "phone_number_registration" | "legacy_migration";
+  },
+): Promise<string> {
+  const id = newId("telephonyProviderAccount");
+  const encrypted = encryption.encrypt(
+    JSON.stringify(input.credentials),
+    telephonyProviderAccountSecretAad(input.orgId, id),
+  );
+  await tx.insert(telephonyProviderAccounts).values({
+    id,
+    orgId: input.orgId,
+    createdByUserId: input.actor.type === "user" ? input.actor.id : null,
+    providerKey: input.provider,
+    name: input.name,
+    normalizedName: normalizeTelephonyProviderAccountName(input.name),
+    secretCiphertext: encrypted.ciphertext,
+    secretIv: encrypted.iv,
+    secretTag: encrypted.tag,
+    encryptionKeyVersion: encrypted.keyVersion,
+  });
+  await tx.insert(auditEvents).values({
+    id: newId("audit"),
+    orgId: input.orgId,
+    actorType: input.actor.type,
+    actorId: input.actor.type === "system" ? null : input.actor.id,
+    action: "telephony_provider_account.created",
+    resourceType: "telephony_provider_account",
+    resourceId: id,
+    requestId: input.requestId,
+    metadata: { provider: input.provider, name: input.name, secretVersion: 1, origin: input.origin },
+  });
+  await emitPlatformEvent(tx, {
+    orgId: input.orgId,
+    type: "telephony_provider_account.created",
+    aggregateId: id,
+    payload: { id, provider: input.provider, name: input.name, secretVersion: 1 },
+  });
+  return id;
+}
+
+/**
+ * Lock an active account for a number that is about to reference it.
+ *
+ * FOR SHARE conflicts with the FOR UPDATE taken by rotation and deletion, so an account cannot
+ * be deleted between this check and the referencing write; a deletion that won the race is
+ * re-evaluated against `deleted_at IS NULL` and the account is reported absent.
+ */
+export async function lockTelephonyProviderAccountForUse(
+  tx: Transaction,
+  input: { orgId: string; accountId: string; provider: string },
+): Promise<TelephonyProviderAccountRow | undefined> {
+  const [row] = await tx.select().from(telephonyProviderAccounts).where(and(
+    eq(telephonyProviderAccounts.id, input.accountId),
+    eq(telephonyProviderAccounts.orgId, input.orgId),
+    eq(telephonyProviderAccounts.providerKey, input.provider),
+    isNull(telephonyProviderAccounts.deletedAt),
+  )).limit(1).for("share");
+  return row;
+}
+
+function credentialDigest(credentials: TelephonyProviderCredentials): Buffer {
+  const canonical = JSON.stringify(Object.entries(credentials).sort(([a], [b]) => a.localeCompare(b)));
+  return createHash("sha256").update(canonical).digest();
+}
+
+/**
+ * Find the active account holding EXACTLY these credentials, or create one.
+ *
+ * Exact equality, not "same carrier account identifier": two registrations naming one Twilio
+ * account with different tokens are two different authorities today (one of them may be stale),
+ * and merging them would silently change which token authenticates a live number. Keeping them
+ * apart preserves behaviour; an operator can consolidate by rotating and re-registering.
+ */
+export async function adoptTelephonyProviderAccount(
+  tx: Transaction,
+  encryption: EncryptionService,
+  input: {
+    orgId: string;
+    provider: string;
+    credentials: TelephonyProviderCredentials;
+    actor: TelephonyAccountActor;
+    requestId?: string;
+    origin: "phone_number_registration" | "legacy_migration";
+  },
+): Promise<{ accountId: string; created: boolean }> {
+  await lockTextKeys(tx, [telephonyProviderAccountAdoptionKey(input.orgId, input.provider)]);
+  const wanted = credentialDigest(input.credentials);
+  const active = await tx.select().from(telephonyProviderAccounts).where(and(
+    eq(telephonyProviderAccounts.orgId, input.orgId),
+    eq(telephonyProviderAccounts.providerKey, input.provider),
+    isNull(telephonyProviderAccounts.deletedAt),
+  )).orderBy(telephonyProviderAccounts.createdAt, telephonyProviderAccounts.id);
+
+  for (const account of active) {
+    let held: TelephonyProviderCredentials;
+    try {
+      held = decryptTelephonyProviderAccount(encryption, account);
+    } catch {
+      // An unreadable account cannot be proven equal, so it is never adopted.
+      continue;
+    }
+    if (timingSafeEqual(credentialDigest(held), wanted)) {
+      const locked = await lockTelephonyProviderAccountForUse(tx, {
+        orgId: input.orgId, accountId: account.id, provider: input.provider,
+      });
+      if (locked) return { accountId: account.id, created: false };
+    }
+  }
+
+  // Explicit API creation does not take the adoption lock, so a chosen name can still be taken
+  // concurrently; each attempt runs in a savepoint and moves on to the next free name.
+  const used = new Set(active.map((account) => account.normalizedName));
+  const base = `${PROVIDER_LABEL[input.provider] ?? input.provider} account`;
+  let ordinal = 1;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    let name = ordinal === 1 ? base : `${base} ${ordinal}`;
+    while (used.has(normalizeTelephonyProviderAccountName(name))) {
+      ordinal += 1;
+      name = `${base} ${ordinal}`;
+    }
+    try {
+      const accountId = await tx.transaction((savepoint) => insertTelephonyProviderAccount(savepoint, encryption, {
+        ...input,
+        name,
+      }));
+      return { accountId, created: true };
+    } catch (error) {
+      if (!isPostgresConstraint(error, "23505", "telephony_provider_accounts_org_provider_name_uidx")) throw error;
+      used.add(normalizeTelephonyProviderAccountName(name));
+    }
+  }
+  throw new Error("Could not allocate a telephony provider account name.");
+}

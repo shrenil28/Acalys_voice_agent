@@ -62,6 +62,10 @@ const telephonyProviderAccountsSql = await readFile(
   new URL("../../migrations/0103_telephony_provider_accounts.sql", import.meta.url),
   "utf8",
 );
+const phoneNumberProviderAccountsSql = await readFile(
+  new URL("../../migrations/0104_phone_number_provider_accounts.sql", import.meta.url),
+  "utf8",
+);
 
 describe("foundation migration invariants", () => {
   it.each([
@@ -1097,5 +1101,26 @@ describe("telephony provider accounts migration (0103)", () => {
     expect(telephonyProviderAccountsSql).toContain("encryption_key_version IS DISTINCT FROM OLD.encryption_key_version");
     expect(telephonyProviderAccountsSql).toContain("deleting telephony provider account cannot rotate its secret");
     expect(telephonyProviderAccountsSql).toContain("deleted telephony provider account is immutable");
+  });
+});
+
+describe("phone number provider account migration (0104)", () => {
+  it("references accounts through a tenant- and provider-bound composite key", () => {
+    expect(phoneNumberProviderAccountsSql).toContain("FOREIGN KEY (org_id, telephony_provider_account_id, provider)");
+    expect(phoneNumberProviderAccountsSql).toContain("REFERENCES telephony_provider_accounts (org_id, id, provider_key)");
+  });
+
+  it("allows exactly one credential source and keeps it until teardown completes", () => {
+    expect(phoneNumberProviderAccountsSql).toContain("phone_numbers_single_credential_source_chk");
+    expect(phoneNumberProviderAccountsSql).toMatch(
+      /provider_secret_ciphertext IS NOT NULL\s+OR telephony_provider_account_id IS NOT NULL\s+OR deprovisioned_at IS NOT NULL/,
+    );
+  });
+
+  it("does not move ciphertext in SQL and guards the link and account deletion", () => {
+    // Carrier secrets are application-encrypted; adoption happens in application transactions.
+    expect(phoneNumberProviderAccountsSql).not.toMatch(/UPDATE\s+phone_numbers/i);
+    expect(phoneNumberProviderAccountsSql).toContain("phone number carrier account link is immutable");
+    expect(phoneNumberProviderAccountsSql).toContain("telephony provider account is still referenced by a phone number");
   });
 });

@@ -12,6 +12,7 @@ import { TelephonyMaintenanceConsumer } from "./telephony-maintenance.consumer.j
 import { TelephonyProvisioningService } from "./telephony-provisioning.service.js";
 import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
 import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.service.js";
+import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
 
 /**
  * The telephony control plane.
@@ -49,6 +50,9 @@ import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.servi
      * one database are two objects, not two answers.
      */
     LiveKitProjectResolver,
+    // Same reasoning: a stateless reader over the database and keyring, provided here so the
+    // worker does not import the account module's session-guarded controller.
+    TelephonyCarrierCredentialResolver,
     LiveKitSipAdminFactory,
     LiveKitSipBindingService,
     LiveKitSipInboundTransport,
@@ -60,6 +64,7 @@ import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.servi
     InboundRuntimeBridgeService,
   ],
   exports: [
+    TelephonyCarrierCredentialResolver,
     LiveKitSipBindingService,
     LiveKitSipInboundTransport,
     CarrierNumberProvisioningService,

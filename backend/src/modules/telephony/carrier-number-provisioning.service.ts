@@ -1,10 +1,9 @@
 import { Injectable } from "@nestjs/common";
 import { and, eq, isNull, sql } from "drizzle-orm";
-import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { Database } from "../../common/db/database.js";
 import { phoneNumbers } from "../../common/db/schema.js";
 import { env } from "../../config/env.js";
-import { phoneNumberSecretAad } from "../phone-numbers/phone-number-secret.js";
+import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
 import {
   CarrierNumberGoneError, CarrierPermissionError, CarrierUnavailableError,
   type CarrierNumberAdminPort,
@@ -28,7 +27,7 @@ export type CarrierReleaseOutcome =
   | { readonly kind: "unavailable"; readonly phoneNumberId: string }
   | { readonly kind: "absent"; readonly phoneNumberId: string };
 
-/** Built per number, because the credential is per number. Replaced in tests. */
+/** Built per operation from the number's resolved carrier credentials. Replaced in tests. */
 export type CarrierAdminFactory = (input: {
   provider: string;
   accountSid: string;
@@ -47,9 +46,8 @@ const defaultCarrierAdminFactory: CarrierAdminFactory = ({ accountSid, authToken
  * customer saying their phone does not ring.
  *
  * So the carrier's record is DESIRED and OBSERVED like everything else here, and `ready` is
- * written only after reading the number back. The number's own credential is used -- carrier
- * secrets live in the Phone Number registration domain, which is where the provider registry
- * decided they live, and this service does not introduce a second store for them.
+ * written only after reading the number back. Credentials come from the number's carrier
+ * account, or from its legacy per-number envelope until that has been migrated.
  */
 @Injectable()
 export class CarrierNumberProvisioningService {
@@ -67,7 +65,7 @@ export class CarrierNumberProvisioningService {
 
   constructor(
     private readonly database: Database,
-    private readonly encryption: EncryptionService,
+    private readonly credentials: TelephonyCarrierCredentialResolver,
   ) {}
 
   async provision(orgId: string, phoneNumberId: string): Promise<CarrierProvisionOutcome> {
@@ -99,7 +97,7 @@ export class CarrierNumberProvisioningService {
       return this.record(phoneNumberId, "failed", null, "carrier_adapter_unavailable");
     }
 
-    const credentials = this.decryptCredentials(row);
+    const credentials = (await this.credentials.resolve(row))?.credentials;
     if (!credentials) {
       return this.record(phoneNumberId, "failed", null, "carrier_credentials_undecryptable");
     }
@@ -191,7 +189,7 @@ export class CarrierNumberProvisioningService {
       return { kind: "blocked", phoneNumberId, code: "carrier_adapter_unavailable" };
     }
 
-    const credentials = this.decryptCredentials(row);
+    const credentials = (await this.credentials.resolve(row))?.credentials;
     if (!credentials) {
       return { kind: "blocked", phoneNumberId, code: "carrier_credentials_undecryptable" };
     }
@@ -304,30 +302,5 @@ export class CarrierNumberProvisioningService {
     return status === "requires_setup"
       ? { kind: "requires_setup", phoneNumberId, code }
       : { kind: "failed", phoneNumberId, code };
-  }
-
-  private decryptCredentials(row: typeof phoneNumbers.$inferSelect): {
-    accountSid: string;
-    authToken: string;
-  } | null {
-    if (!row.providerSecretCiphertext || !row.providerSecretIv || !row.providerSecretTag
-      || row.providerSecretKeyVersion === null) {
-      return null;
-    }
-    try {
-      const plaintext = this.encryption.decrypt({
-        ciphertext: row.providerSecretCiphertext,
-        iv: row.providerSecretIv,
-        tag: row.providerSecretTag,
-        keyVersion: row.providerSecretKeyVersion,
-      }, phoneNumberSecretAad(row.orgId, row.id));
-      const parsed = JSON.parse(plaintext) as { accountSid?: unknown; authToken?: unknown };
-      if (typeof parsed.accountSid !== "string" || typeof parsed.authToken !== "string") return null;
-      return { accountSid: parsed.accountSid, authToken: parsed.authToken };
-    } catch {
-      // No cause carried and nothing logged. A decrypt or parse failure's message can quote
-      // ciphertext, and the parsed value here IS an account credential.
-      return null;
-    }
   }
 }
