@@ -22,6 +22,7 @@ import {
 } from "./runtime-execution-fence.js";
 import type { AdmittedAssistantRuntime, RuntimeSessionEnd } from "./runtime-session.js";
 import { readComplianceModeTx } from "../structured-outputs/compliance-policy.service.js";
+import { releaseInboundCapacityForCallTx } from "../calls/inbound/inbound-capacity.js";
 
 export type { RuntimeExecutionAuthority };
 
@@ -240,6 +241,14 @@ export class RuntimeExecutionService {
       }).where(eq(runtimeSessions.id, session.id)).returning();
       if (!terminal) throw new Error("Runtime execution terminal update did not return a row.");
       await this.recordCallDuration(tx, session, now);
+      // Inbound Calls have no dispatcher job, so their shared organization capacity belongs
+      // to the carrier admission. Runtime termination is authoritative evidence that an active
+      // media session no longer consumes that slot. Non-inbound calls have no matching row and
+      // this is an intentional no-op.
+      await releaseInboundCapacityForCallTx(tx, {
+        orgId: session.orgId,
+        callId: session.callId,
+      }, failed ? "runtime_failed" : `runtime_${reason}`);
       if (outcome.reason === "voicemail") {
         // The Assistant's voicemail Tool is a documented way of recognising a machine: the model
         // identified a mailbox from what it heard and left the configured message. That is

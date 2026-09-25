@@ -2,6 +2,7 @@ import { Injectable } from "@nestjs/common";
 import { and, eq, sql } from "drizzle-orm";
 import { Database } from "../../../common/db/database.js";
 import { inboundCallAdmissions } from "../../../common/db/schema.js";
+import { releaseInboundCapacityForAdmissionsTx } from "./inbound-capacity.js";
 
 /**
  * Settling whether the carrier actually answered.
@@ -91,25 +92,31 @@ export class InboundCallbackService {
     // Narrowed before the update is built, so the failure code cannot be read on a branch that
     // does not carry one -- the compiler enforcing what the two settlements actually mean.
     const answered = settlement.kind === "answered";
-    const changed = await this.database.db.update(inboundCallAdmissions).set(
-      answered
-        ? {
-            state: "answered",
-            answeredAt: sql`clock_timestamp()`,
-            updatedAt: sql`clock_timestamp()`,
-          }
-        : {
-            state: "answer_failed",
-            failureCode: settlement.code,
-            failureMessage: "The carrier reported this call was never connected.",
-            updatedAt: sql`clock_timestamp()`,
-          },
-    ).where(and(
-      eq(inboundCallAdmissions.provider, input.provider),
-      eq(inboundCallAdmissions.providerCallId, input.providerCallId),
-      // The whole guard. Only a call we asked to answer can be settled, and only once.
-      eq(inboundCallAdmissions.state, "answer_requested"),
-    )).returning({ id: inboundCallAdmissions.id });
+    const changed = await this.database.db.transaction(async (tx) => {
+      const rows = await tx.update(inboundCallAdmissions).set(
+        answered
+          ? {
+              state: "answered",
+              answeredAt: sql`clock_timestamp()`,
+              updatedAt: sql`clock_timestamp()`,
+            }
+          : {
+              state: "answer_failed",
+              failureCode: settlement.code,
+              failureMessage: "The carrier reported this call was never connected.",
+              updatedAt: sql`clock_timestamp()`,
+            },
+      ).where(and(
+        eq(inboundCallAdmissions.provider, input.provider),
+        eq(inboundCallAdmissions.providerCallId, input.providerCallId),
+        // The whole guard. Only a call we asked to answer can be settled, and only once.
+        eq(inboundCallAdmissions.state, "answer_requested"),
+      )).returning({ id: inboundCallAdmissions.id });
+      if (!answered) {
+        await releaseInboundCapacityForAdmissionsTx(tx, rows.map((row) => row.id), "answer_failed");
+      }
+      return rows;
+    });
 
     if (changed.length === 0) return "ignored";
     return answered ? "settled_answered" : "settled_not_answered";
@@ -130,22 +137,26 @@ export class InboundCallbackService {
    * way costs a customer money and nothing catches it.
    */
   async expireUnsettled(olderThan: Date, limit = 100): Promise<number> {
-    const expired = await this.database.db.update(inboundCallAdmissions).set({
-      state: "answer_failed",
-      failureCode: "answer_never_confirmed",
-      failureMessage: "The carrier never confirmed this call connected.",
-      updatedAt: sql`clock_timestamp()`,
-    }).where(and(
-      eq(inboundCallAdmissions.state, "answer_requested"),
-      sql`${inboundCallAdmissions.answerRequestedAt} < ${olderThan.toISOString()}`,
-      sql`${inboundCallAdmissions.id} IN (
-        SELECT id FROM inbound_call_admissions
-         WHERE state = 'answer_requested'
-           AND answer_requested_at < ${olderThan.toISOString()}
-         ORDER BY answer_requested_at
-         LIMIT ${limit}
-      )`,
-    )).returning({ id: inboundCallAdmissions.id });
+    const expired = await this.database.db.transaction(async (tx) => {
+      const rows = await tx.update(inboundCallAdmissions).set({
+        state: "answer_failed",
+        failureCode: "answer_never_confirmed",
+        failureMessage: "The carrier never confirmed this call connected.",
+        updatedAt: sql`clock_timestamp()`,
+      }).where(and(
+        eq(inboundCallAdmissions.state, "answer_requested"),
+        sql`${inboundCallAdmissions.answerRequestedAt} < ${olderThan.toISOString()}`,
+        sql`${inboundCallAdmissions.id} IN (
+          SELECT id FROM inbound_call_admissions
+           WHERE state = 'answer_requested'
+             AND answer_requested_at < ${olderThan.toISOString()}
+           ORDER BY answer_requested_at
+           LIMIT ${limit}
+        )`,
+      )).returning({ id: inboundCallAdmissions.id });
+      await releaseInboundCapacityForAdmissionsTx(tx, rows.map((row) => row.id), "answer_never_confirmed");
+      return rows;
+    });
 
     return expired.length;
   }

@@ -5,6 +5,7 @@ import {
   assistants, assistantVersions, organizationConcurrencyLimits, phoneNumbers, squads,
 } from "../../common/db/schema.js";
 import { newId } from "../../common/security/ids.js";
+import type { InboundMediaTransaction } from "./inbound/inbound-telephony-transport.js";
 
 /**
  * Deciding whether to answer an inbound carrier call, before answering it.
@@ -88,7 +89,18 @@ export class InboundAdmissionService {
    * concurrency limit would be meaningless as well as wasteful.
    */
   async decide(dialled: string): Promise<InboundAdmissionDecision> {
-    const [number] = await this.database.db.select({
+    return this.database.db.transaction((tx) => this.decideTx(tx, dialled));
+  }
+
+  /**
+   * Decide while holding the caller's transaction.
+   *
+   * Inbound ingress uses this form so the concurrency allocation row stays locked from the
+   * headroom check through creation of the Call and its capacity lease. A standalone decision
+   * still receives the same transaction semantics through `decide` above.
+   */
+  async decideTx(tx: InboundMediaTransaction, dialled: string): Promise<InboundAdmissionDecision> {
+    const [number] = await tx.select({
       id: phoneNumbers.id,
       orgId: phoneNumbers.orgId,
       registrationStatus: phoneNumbers.registrationStatus,
@@ -130,7 +142,7 @@ export class InboundAdmissionService {
      */
     let targetAssistantId: string;
     if (number.inboundSquadId !== null) {
-      const [squad] = await this.database.db.select({ entryAssistantId: squads.entryAssistantId })
+      const [squad] = await tx.select({ entryAssistantId: squads.entryAssistantId })
         .from(squads).where(and(
           eq(squads.orgId, number.orgId),
           eq(squads.id, number.inboundSquadId),
@@ -144,7 +156,7 @@ export class InboundAdmissionService {
       return this.refuse("number_not_routed", number.orgId, number.id);
     }
 
-    const [assistant] = await this.database.db.select({ id: assistants.id })
+    const [assistant] = await tx.select({ id: assistants.id })
       .from(assistants).where(and(
         eq(assistants.orgId, number.orgId),
         eq(assistants.id, targetAssistantId),
@@ -157,7 +169,7 @@ export class InboundAdmissionService {
     // The version an inbound Call would execute. Resolved here rather than at provisioning
     // because "this Assistant has never been published" is knowable now, and discovering it
     // after answering costs a connected leg.
-    const [version] = await this.database.db.select({ id: assistantVersions.id })
+    const [version] = await tx.select({ id: assistantVersions.id })
       .from(assistantVersions).where(and(
         eq(assistantVersions.orgId, number.orgId),
         eq(assistantVersions.assistantId, assistant.id),
@@ -165,7 +177,7 @@ export class InboundAdmissionService {
       )).orderBy(sql`${assistantVersions.publishedAt} DESC`).limit(1);
     if (!version) return this.refuse("route_target_unpublished", number.orgId, number.id);
 
-    const concurrency = await this.concurrencyVerdict(number.orgId);
+    const concurrency = await this.concurrencyVerdictTx(tx, number.orgId);
     if (concurrency !== "headroom") return this.refuse(concurrency, number.orgId, number.id);
 
     return {
@@ -189,14 +201,15 @@ export class InboundAdmissionService {
    * is the same as saying a broken invariant grants unlimited capacity. The failure an operator
    * needs to see is the missing row, not an organization quietly running without a limit.
    */
-  private async concurrencyVerdict(
+  private async concurrencyVerdictTx(
+    tx: InboundMediaTransaction,
     orgId: string,
   ): Promise<"headroom" | "organization_concurrency_exhausted" | "concurrency_invariant_missing"> {
-    const [row] = await this.database.db.select({
+    const [row] = await tx.select({
       limit: organizationConcurrencyLimits.concurrencyLimit,
       active: organizationConcurrencyLimits.activeLeaseCount,
     }).from(organizationConcurrencyLimits)
-      .where(eq(organizationConcurrencyLimits.orgId, orgId)).limit(1);
+      .where(eq(organizationConcurrencyLimits.orgId, orgId)).limit(1).for("update");
     if (!row) return "concurrency_invariant_missing";
     return hasConcurrencyHeadroom(row.limit, row.active)
       ? "headroom"
@@ -223,11 +236,9 @@ export function newInboundAdmissionId(): string {
  * Whether one more concurrent call fits.
  *
  * Exported as a pure comparison because the counter it reads cannot be fabricated: a trigger
- * holds `active_lease_count` equal to the number of unreleased `call_concurrency_leases`, and
- * a lease requires a whole dispatch chain -- a job, an attempt and a Call. Exercising
- * exhaustion end to end would therefore test the dispatcher's fixtures rather than this rule,
- * so the boundary is asserted here directly and the integration suite covers that the gate
- * consults the counter at all.
+ * holds `active_lease_count` equal to the number of unreleased dispatcher and inbound leases.
+ * Exercising the comparison independently still keeps its at-the-boundary rule explicit; the
+ * integration suite proves that real inbound admissions acquire and contend on durable rows.
  *
  * The MISSING-row case is not this function's: it is a verdict, not a comparison, and it fails
  * closed in `concurrencyVerdict`.

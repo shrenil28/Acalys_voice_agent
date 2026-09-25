@@ -2,6 +2,7 @@ import { Injectable } from "@nestjs/common";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { Database } from "../../../common/db/database.js";
 import { inboundCallAdmissions, runtimeSessions } from "../../../common/db/schema.js";
+import { releaseInboundCapacityForAdmissionsTx } from "./inbound-capacity.js";
 
 /**
  * What happened after the carrier connected the call.
@@ -135,7 +136,7 @@ export class InboundRuntimeBridgeService {
       failureCode: code.slice(0, 128),
       failureMessage: message.slice(0, 512),
       updatedAt: sql`clock_timestamp()`,
-    });
+    }, "provisioning_failed");
   }
 
   /**
@@ -151,7 +152,7 @@ export class InboundRuntimeBridgeService {
       failureCode: code.slice(0, 128),
       failureMessage: "The caller hung up before the Assistant was ready.",
       updatedAt: sql`clock_timestamp()`,
-    });
+    }, "caller_abandoned");
   }
 
   /**
@@ -166,22 +167,26 @@ export class InboundRuntimeBridgeService {
    * claiming and joining -- or a healthy slow call would be failed while it was succeeding.
    */
   async expireUnbridged(olderThan: Date, limit = 100): Promise<number> {
-    const expired = await this.database.db.update(inboundCallAdmissions).set({
-      state: "provisioning_failed",
-      failureCode: "bridge_never_completed",
-      failureMessage: "The call was answered but its media and runtime never both arrived.",
-      updatedAt: sql`clock_timestamp()`,
-    }).where(and(
-      inArray(inboundCallAdmissions.state, ["answered", "provisioning"]),
-      sql`${inboundCallAdmissions.answeredAt} < ${olderThan.toISOString()}`,
-      sql`${inboundCallAdmissions.id} IN (
-        SELECT id FROM inbound_call_admissions
-         WHERE state IN ('answered', 'provisioning')
-           AND answered_at < ${olderThan.toISOString()}
-         ORDER BY answered_at
-         LIMIT ${limit}
-      )`,
-    )).returning({ id: inboundCallAdmissions.id });
+    const expired = await this.database.db.transaction(async (tx) => {
+      const rows = await tx.update(inboundCallAdmissions).set({
+        state: "provisioning_failed",
+        failureCode: "bridge_never_completed",
+        failureMessage: "The call was answered but its media and runtime never both arrived.",
+        updatedAt: sql`clock_timestamp()`,
+      }).where(and(
+        inArray(inboundCallAdmissions.state, ["answered", "provisioning"]),
+        sql`${inboundCallAdmissions.answeredAt} < ${olderThan.toISOString()}`,
+        sql`${inboundCallAdmissions.id} IN (
+          SELECT id FROM inbound_call_admissions
+           WHERE state IN ('answered', 'provisioning')
+             AND answered_at < ${olderThan.toISOString()}
+           ORDER BY answered_at
+           LIMIT ${limit}
+        )`,
+      )).returning({ id: inboundCallAdmissions.id });
+      await releaseInboundCapacityForAdmissionsTx(tx, rows.map((row) => row.id), "bridge_never_completed");
+      return rows;
+    });
 
     return expired.length;
   }
@@ -199,15 +204,22 @@ export class InboundRuntimeBridgeService {
     callId: string,
     from: readonly ("answered" | "provisioning")[],
     values: Record<string, unknown>,
+    releaseReason?: string,
   ): Promise<BridgeOutcome> {
-    const changed = await this.database.db.update(inboundCallAdmissions)
-      .set(values as never)
-      .where(and(
-        eq(inboundCallAdmissions.orgId, orgId),
-        eq(inboundCallAdmissions.callId, callId),
-        inArray(inboundCallAdmissions.state, [...from]),
-      ))
-      .returning({ id: inboundCallAdmissions.id });
+    const changed = await this.database.db.transaction(async (tx) => {
+      const rows = await tx.update(inboundCallAdmissions)
+        .set(values as never)
+        .where(and(
+          eq(inboundCallAdmissions.orgId, orgId),
+          eq(inboundCallAdmissions.callId, callId),
+          inArray(inboundCallAdmissions.state, [...from]),
+        ))
+        .returning({ id: inboundCallAdmissions.id });
+      if (releaseReason) {
+        await releaseInboundCapacityForAdmissionsTx(tx, rows.map((row) => row.id), releaseReason);
+      }
+      return rows;
+    });
     return changed.length > 0 ? "advanced" : "ignored";
   }
 }

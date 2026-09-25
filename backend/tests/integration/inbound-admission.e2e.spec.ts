@@ -4,6 +4,7 @@ import postgres from "postgres";
 import { createIntegrationApp, recreateTestDatabase } from "../helpers/integration-app.js";
 import { InboundAdmissionService } from "../../src/modules/calls/inbound-admission.service.js";
 import { InboundIngressService } from "../../src/modules/calls/inbound/inbound-ingress.service.js";
+import { InboundCallbackService } from "../../src/modules/calls/inbound/inbound-callback.service.js";
 import {
   INBOUND_TELEPHONY_TRANSPORT, type InboundTelephonyTransport,
 } from "../../src/modules/calls/inbound/inbound-telephony-transport.js";
@@ -482,6 +483,76 @@ describe.sequential("inbound call admission", () => {
         SELECT count(*)::text AS n FROM calls WHERE id = ${first.callId}
       `;
       expect(count!.n).toBe("1");
+
+      const [capacity] = await sql<{ leases: string; active_lease_count: number }[]>`
+        SELECT
+          (SELECT count(*)::text FROM inbound_call_capacity_leases
+            WHERE call_id = ${first.callId} AND released_at IS NULL) AS leases,
+          active_lease_count
+        FROM organization_concurrency_limits
+        WHERE org_id = ${orgId}
+      `;
+      expect(capacity).toMatchObject({ leases: "1", active_lease_count: 1 });
+    });
+
+    it("serializes simultaneous arrivals at the final organization slot", async () => {
+      await registerNumber("+14155550410", { assistantId });
+      await registerNumber("+14155550411", { assistantId });
+      const [before] = await sql<{ active_lease_count: number }[]>`
+        SELECT active_lease_count FROM organization_concurrency_limits WHERE org_id = ${orgId}
+      `;
+      // Leave exactly one slot above the Calls earlier assertions deliberately left active.
+      await sql`
+        UPDATE organization_concurrency_limits
+        SET concurrency_limit = ${before!.active_lease_count + 1}
+        WHERE org_id = ${orgId}
+      `;
+
+      const outcomes = await Promise.all([
+        deliver(`CA_limit_a${Date.now()}`, "+14155550410"),
+        deliver(`CA_limit_b${Date.now()}`, "+14155550411"),
+      ]);
+
+      expect(outcomes.filter((outcome) => outcome.kind === "answer")).toHaveLength(1);
+      expect(outcomes.filter((outcome) =>
+        outcome.kind === "refuse" && outcome.code === "organization_concurrency_exhausted",
+      )).toHaveLength(1);
+      const [after] = await sql<{ active_lease_count: number }[]>`
+        SELECT active_lease_count FROM organization_concurrency_limits WHERE org_id = ${orgId}
+      `;
+      expect(after!.active_lease_count).toBe(before!.active_lease_count + 1);
+
+      // Restore normal headroom for the remaining replay assertions.
+      await sql`
+        UPDATE organization_concurrency_limits SET concurrency_limit = 10 WHERE org_id = ${orgId}
+      `;
+    });
+
+    it("releases the reserved slot when the carrier proves the call never answered", async () => {
+      await registerNumber("+14155550412", { assistantId });
+      const outcome = await deliver(`CA_release${Date.now()}`, "+14155550412");
+      expect(outcome.kind).toBe("answer");
+      if (outcome.kind !== "answer") return;
+
+      await sql`
+        UPDATE inbound_call_admissions
+        SET state = 'answer_requested', answer_requested_at = now()
+        WHERE id = ${outcome.admissionId}
+      `;
+      await expect(app.get(InboundCallbackService).reconcile({
+        provider: "twilio",
+        providerCallId: (await sql<{ provider_call_id: string }[]>`
+          SELECT provider_call_id FROM inbound_call_admissions WHERE id = ${outcome.admissionId}
+        `)[0]!.provider_call_id,
+        settlement: { kind: "not_answered", code: "carrier_reported_no_answer" },
+      })).resolves.toBe("settled_not_answered");
+
+      const [lease] = await sql<{ released_at: Date | null; release_reason: string | null }[]>`
+        SELECT released_at, release_reason FROM inbound_call_capacity_leases
+        WHERE admission_id = ${outcome.admissionId}
+      `;
+      expect(lease!.released_at).not.toBeNull();
+      expect(lease!.release_reason).toBe("answer_failed");
     });
 
     it("keeps a refusal refused even after an operator fixes the configuration", async () => {

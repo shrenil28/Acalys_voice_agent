@@ -31,6 +31,7 @@ import {
   InboundAdmissionService, type InboundRefusalCode,
 } from "../inbound-admission.service.js";
 import { dispositionForRefusal, type CarrierDisposition } from "./inbound-disposition.js";
+import { reserveInboundCapacityTx } from "./inbound-capacity.js";
 
 /**
  * Turning a carrier webhook into exactly one Acalys Call, or exactly one refusal.
@@ -143,7 +144,7 @@ export class InboundIngressService {
       }
 
       const startedAt = process.hrtime.bigint();
-      const decision = await this.admission.decide(input.dialled);
+      const decision = await this.admission.decideTx(tx, input.dialled);
       const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
 
       if (decision.outcome === "refuse") {
@@ -243,6 +244,16 @@ export class InboundIngressService {
         admissionDurationMs: Math.round(durationMs),
         updatedAt: sql`clock_timestamp()`,
       }).where(eq(inboundCallAdmissions.id, claimed.id));
+
+      // The capacity row is part of admission, not a later best-effort side effect. Its trigger
+      // rechecks the shared organization limit under the same allocation lock and increments
+      // the authoritative counter. If any invariant fails, the Call, runtime resolution,
+      // admission, and lease all roll back together and the carrier can retry cleanly.
+      await reserveInboundCapacityTx(tx, {
+        orgId: decision.orgId,
+        admissionId: claimed.id,
+        callId,
+      });
 
       return {
         kind: "answer" as const,

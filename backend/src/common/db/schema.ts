@@ -2566,6 +2566,30 @@ export const inboundCallAdmissions = pgTable(
   ],
 );
 
+/**
+ * The capacity an admitted inbound call owns until it ends or fails before becoming active.
+ * Separate from dispatcher leases because an already-arrived call has no job/attempt owner.
+ */
+export const inboundCallCapacityLeases = pgTable(
+  "inbound_call_capacity_leases",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    admissionId: text("admission_id").notNull().references(() => inboundCallAdmissions.id, { onDelete: "restrict" }),
+    callId: text("call_id").notNull().references(() => calls.id, { onDelete: "restrict" }),
+    acquiredAt: timestamp("acquired_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    releasedAt: timestamp("released_at", { withTimezone: true, mode: "date" }),
+    releaseReason: text("release_reason"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("inbound_call_capacity_leases_admission_uidx").on(table.admissionId),
+    uniqueIndex("inbound_call_capacity_leases_call_uidx").on(table.callId),
+    index("inbound_call_capacity_leases_org_active_idx").on(table.orgId, table.releasedAt),
+  ],
+);
+
 /* ------------------------------------------------------------------ */
 /* Campaigns                                                          */
 /*                                                                    */

@@ -42,6 +42,7 @@ const PREFIX = {
   knowledgeBase: "kb",
   providerUsageEvent: "usage",
   inboundAdmission: "inadm",
+  inboundCapacityLease: "incl",
   livekitSipBinding: "lksip",
   campaign: "camp",
   campaignContact: "cont",
