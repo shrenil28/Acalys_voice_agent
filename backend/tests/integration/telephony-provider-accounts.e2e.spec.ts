@@ -1,0 +1,205 @@
+import type { InjectOptions } from "fastify";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { NestFastifyApplication } from "@nestjs/platform-fastify";
+import postgres from "postgres";
+import { EncryptionService } from "../../src/common/crypto/encryption.service.js";
+import { TelephonyProviderAccountService } from "../../src/modules/telephony-provider-accounts/telephony-provider-account.service.js";
+import { telephonyProviderAccountSecretAad } from "../../src/modules/telephony-provider-accounts/telephony-provider-account-aad.js";
+import { createIntegrationApp, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
+
+let app: NestFastifyApplication;
+let db: ReturnType<typeof postgres>;
+let cookie: string;
+let otherCookie: string;
+let orgId: string;
+let accountId: string;
+const endpoint = "/dashboard/v1/telephony/provider-accounts";
+const firstToken = "carrier-token-never-returned";
+const secondToken = "replacement-token-never-returned";
+const accountSid = `AC${"b".repeat(32)}`;
+
+function request(
+  method: InjectOptions["method"],
+  url: string,
+  payload?: InjectOptions["payload"],
+  selectedCookie = cookie,
+) {
+  return app.getHttpAdapter().getInstance().inject({
+    method,
+    url,
+    payload,
+    headers: selectedCookie ? { cookie: selectedCookie } : {},
+  });
+}
+
+function createBody(name = "Primary Twilio") {
+  return {
+    provider: "twilio",
+    name,
+    credentials: { accountSid, authToken: firstToken },
+  };
+}
+
+beforeAll(async () => {
+  await recreateTestDatabase();
+  app = await createIntegrationApp();
+  db = postgres(process.env.DATABASE_URL!, { max: 5, prepare: false });
+  for (const index of [1, 2]) {
+    const response = await request("POST", "/dashboard/v1/auth/signup", {
+      email: `telephony-account-${index}@example.test`,
+      password: "correct-horse-battery-staple",
+      organizationName: `Telephony Account Org ${index}`,
+    }, "");
+    expect(response.statusCode, response.body).toBe(201);
+    if (index === 1) {
+      cookie = sessionCookie(response.headers["set-cookie"]);
+      orgId = response.json().organization.id;
+    } else {
+      otherCookie = sessionCookie(response.headers["set-cookie"]);
+    }
+  }
+});
+
+afterAll(async () => {
+  await app?.close();
+  await db?.end({ timeout: 5 });
+});
+
+describe.sequential("versioned encrypted telephony provider accounts", () => {
+  it("creates a tenant account without returning or durably publishing credentials", async () => {
+    const response = await request("POST", endpoint, createBody());
+    expect(response.statusCode, response.body).toBe(201);
+    const presented = response.json();
+    accountId = presented.id;
+    expect(response.headers.location).toBe(`${endpoint}/${accountId}`);
+    expect(response.headers["cache-control"]).toContain("no-store");
+    expect(presented).toMatchObject({
+      provider: "twilio",
+      name: "Primary Twilio",
+      secretVersion: 1,
+      hasCredentials: true,
+    });
+    expect(response.body).not.toContain(firstToken);
+    expect(response.body).not.toContain(accountSid);
+
+    const [stored] = await db<{
+      secret_ciphertext: string;
+      secret_iv: string;
+      secret_tag: string;
+      encryption_key_version: number;
+    }[]>`SELECT secret_ciphertext, secret_iv, secret_tag, encryption_key_version
+         FROM telephony_provider_accounts WHERE id = ${accountId}`;
+    expect(stored?.secret_ciphertext).toBeTruthy();
+    expect(JSON.stringify(stored)).not.toContain(firstToken);
+    const plaintext = app.get(EncryptionService).decrypt({
+      ciphertext: stored!.secret_ciphertext,
+      iv: stored!.secret_iv,
+      tag: stored!.secret_tag,
+      keyVersion: stored!.encryption_key_version,
+    }, telephonyProviderAccountSecretAad(orgId, accountId));
+    expect(JSON.parse(plaintext)).toEqual({ accountSid, authToken: firstToken });
+
+    const durable = await db`SELECT metadata::text AS body FROM audit_events WHERE resource_id = ${accountId}
+      UNION ALL SELECT payload::text AS body FROM outbox_events WHERE aggregate_id = ${accountId}`;
+    expect(durable).toHaveLength(2);
+    expect(JSON.stringify(durable)).not.toContain(firstToken);
+    expect(JSON.stringify(durable)).not.toContain(accountSid);
+  });
+
+  it("lists only the caller tenant and hides foreign ids as not found", async () => {
+    const own = await request("GET", endpoint);
+    expect(own.statusCode).toBe(200);
+    expect(own.json().map((row: any) => row.id)).toEqual([accountId]);
+    expect(own.headers["cache-control"]).toContain("no-store");
+
+    const foreignList = await request("GET", endpoint, undefined, otherCookie);
+    expect(foreignList.statusCode).toBe(200);
+    expect(foreignList.json()).toEqual([]);
+    const foreignGet = await request("GET", `${endpoint}/${accountId}`, undefined, otherCookie);
+    expect(foreignGet.statusCode).toBe(404);
+  });
+
+  it("normalizes active-name uniqueness within a provider", async () => {
+    const duplicate = await request("POST", endpoint, createBody("  primary twilio  "));
+    expect(duplicate.statusCode).toBe(409);
+    expect(duplicate.json().error.code).toBe("TELEPHONY_PROVIDER_ACCOUNT_NAME_EXISTS");
+    expect(duplicate.body).not.toContain(firstToken);
+  });
+
+  it("uses the operator-enabled phone catalogue as a creation gate", async () => {
+    await db`UPDATE provider_catalog_entries SET enabled = false WHERE kind = 'phone' AND provider_key = 'twilio'`;
+    try {
+      const denied = await request("POST", endpoint, createBody("Disabled provider"));
+      expect(denied.statusCode).toBe(409);
+      expect(denied.json().error.code).toBe("TELEPHONY_PROVIDER_ACCOUNT_UNAVAILABLE");
+      expect(denied.body).not.toContain(firstToken);
+      expect(await db`SELECT id FROM telephony_provider_accounts WHERE name = 'Disabled provider'`).toHaveLength(0);
+    } finally {
+      await db`UPDATE provider_catalog_entries SET enabled = true WHERE kind = 'phone' AND provider_key = 'twilio'`;
+    }
+  });
+
+  it("rotates atomically, advances exactly one version, and rejects forged version history", async () => {
+    const rotated = await request("POST", `${endpoint}/${accountId}/rotate`, {
+      provider: "twilio",
+      credentials: { accountSid, authToken: secondToken },
+    });
+    expect(rotated.statusCode, rotated.body).toBe(200);
+    expect(rotated.json().secretVersion).toBe(2);
+    expect(rotated.body).not.toContain(firstToken);
+    expect(rotated.body).not.toContain(secondToken);
+
+    const resolver = app.get(TelephonyProviderAccountService);
+    await expect(resolver.resolve(orgId, accountId, "twilio", 1)).rejects.toMatchObject({
+      code: "TELEPHONY_PROVIDER_ACCOUNT_VERSION_CHANGED",
+    });
+    const resolved = await resolver.resolve(orgId, accountId, "twilio", 2);
+    expect(resolved.credentials).toEqual({ accountSid, authToken: secondToken });
+
+    await expect(db`UPDATE telephony_provider_accounts
+      SET secret_version = secret_version + 1 WHERE id = ${accountId}`).rejects.toMatchObject({ code: "23514" });
+    await expect(db`UPDATE telephony_provider_accounts
+      SET secret_version = 1 WHERE id = ${accountId}`).rejects.toMatchObject({ code: "23514" });
+    await expect(db`UPDATE telephony_provider_accounts
+      SET secret_ciphertext = 'Zm9yZ2Vk' WHERE id = ${accountId}`).rejects.toMatchObject({ code: "23514" });
+    const [unchanged] = await db<{ secret_version: number }[]>`
+      SELECT secret_version FROM telephony_provider_accounts WHERE id = ${accountId}`;
+    expect(unchanged?.secret_version).toBe(2);
+  });
+
+  it("tombstones identity while erasing the entire credential envelope", async () => {
+    const response = await request("DELETE", `${endpoint}/${accountId}`);
+    expect(response.statusCode, response.body).toBe(204);
+    expect((await request("GET", `${endpoint}/${accountId}`)).statusCode).toBe(404);
+    await expect(app.get(TelephonyProviderAccountService).resolve(orgId, accountId))
+      .rejects.toMatchObject({ statusCode: 404, code: "TELEPHONY_PROVIDER_ACCOUNT_NOT_FOUND" });
+
+    const [stored] = await db<{
+      deleted_at: Date | null;
+      secret_ciphertext: string | null;
+      secret_iv: string | null;
+      secret_tag: string | null;
+      encryption_key_version: number | null;
+      secret_version: number;
+    }[]>`SELECT deleted_at, secret_ciphertext, secret_iv, secret_tag,
+              encryption_key_version, secret_version
+         FROM telephony_provider_accounts WHERE id = ${accountId}`;
+    expect(stored).toMatchObject({
+      secret_ciphertext: null,
+      secret_iv: null,
+      secret_tag: null,
+      encryption_key_version: null,
+      secret_version: 2,
+    });
+    expect(stored?.deleted_at).toBeTruthy();
+    await expect(db`UPDATE telephony_provider_accounts
+      SET deleted_at = NULL WHERE id = ${accountId}`).rejects.toMatchObject({ code: "23514" });
+
+    const durable = await db`SELECT metadata::text AS body FROM audit_events WHERE resource_id = ${accountId}
+      UNION ALL SELECT payload::text AS body FROM outbox_events WHERE aggregate_id = ${accountId}`;
+    expect(durable).toHaveLength(6);
+    expect(JSON.stringify(durable)).not.toContain(firstToken);
+    expect(JSON.stringify(durable)).not.toContain(secondToken);
+    expect(JSON.stringify(durable)).not.toContain(accountSid);
+  });
+});

@@ -6,6 +6,10 @@ import { CALL_PATHS, CALL_SCHEMAS } from "./call.openapi.js";
 import { CAMPAIGN_PATHS, CAMPAIGN_SCHEMAS } from "./campaign.openapi.js";
 import { STRUCTURED_OUTPUT_PATHS, STRUCTURED_OUTPUT_SCHEMAS } from "./structured-output.openapi.js";
 import { SQUAD_PATHS, SQUAD_SCHEMAS } from "./squad.openapi.js";
+import {
+  TELEPHONY_PROVIDER_ACCOUNT_PATHS,
+  TELEPHONY_PROVIDER_ACCOUNT_SCHEMAS,
+} from "./telephony-provider-account.openapi.js";
 
 const errorResponse = (description: string) => ({
   description,
@@ -51,6 +55,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     { name: "API Keys" },
     { name: "Credentials" },
     { name: "Phone Numbers" },
+    { name: "Telephony Provider Accounts" },
     { name: "Provider Catalogue" },
     { name: "Tools" },
     { name: "Tool Versions" },
@@ -580,6 +585,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     ...STRUCTURED_OUTPUT_PATHS,
     ...SQUAD_PATHS,
     ...PHONE_NUMBER_PATHS,
+    ...TELEPHONY_PROVIDER_ACCOUNT_PATHS,
     ...FILES_KB_PATHS,
 
     /**
@@ -818,6 +824,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       ...STRUCTURED_OUTPUT_SCHEMAS,
       ...SQUAD_SCHEMAS,
       ...PHONE_NUMBER_SCHEMAS,
+      ...TELEPHONY_PROVIDER_ACCOUNT_SCHEMAS,
       ...FILES_KB_SCHEMAS,
       RuntimeVariableCatalogEntry: { type: "object", additionalProperties: false, required: ["path", "label", "description", "source", "builtIn", "callerValueRequired", "scope", "valueType", "trust", "sensitivity"], description: "One platform-supplied variable the runtime resolves itself. Because callerValueRequired is always false here, a dashboard test-call dialog must not ask an operator to supply any of these.", properties: { path: { type: "string", example: "customer.number", description: "Canonical Liquid path, case-sensitive, as written inside {{ }}." }, label: { type: "string" }, description: { type: "string" }, source: { type: "string", enum: ["built-in"] }, builtIn: ({ type: "boolean", const: true } as any), callerValueRequired: ({ type: "boolean", const: false } as any), scope: { type: "string", enum: ["call"] }, valueType: { type: "string", enum: ["string"] }, trust: { type: "string", enum: ["server"], description: "Server-derived. Model-produced and externally supplied variables never carry this classification." }, sensitivity: { type: "string", enum: ["public", "personal", "identifier"] } } },
       CreatePublicAssistantDraftRequest: {

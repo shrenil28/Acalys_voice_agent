@@ -95,6 +95,15 @@ export type PlatformEventDefinition = {
  * to an external system, so draft events stay internal too.
  */
 export const PLATFORM_EVENTS = [
+  { type: "telephony_provider_account.created", domain: "credentials", aggregateType: "telephony_provider_account",
+    label: "Telephony provider account created", description: "Encrypted carrier account created.",
+    visibility: "internal", routingScope: "organization", webhookDeliverable: false },
+  { type: "telephony_provider_account.rotated", domain: "credentials", aggregateType: "telephony_provider_account",
+    label: "Telephony provider account rotated", description: "Carrier account credentials rotated.",
+    visibility: "internal", routingScope: "organization", webhookDeliverable: false },
+  { type: "telephony_provider_account.deleted", domain: "credentials", aggregateType: "telephony_provider_account",
+    label: "Telephony provider account deleted", description: "Carrier account credentials erased.",
+    visibility: "internal", routingScope: "organization", webhookDeliverable: false },
   { type: "phone_number.registered", domain: "phone_numbers", aggregateType: "phone_number",
     label: "Phone number registered", description: "Phone number registration registered.",
     visibility: "customer", routingScope: "organization", webhookDeliverable: true },

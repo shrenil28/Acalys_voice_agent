@@ -60,7 +60,11 @@ checkout and preservation of the applicable copyright and license notice.
 
 ### T1 — Provider account and capability foundation
 
-- [ ] Versioned encrypted telephony provider accounts.
+- [x] Versioned encrypted telephony provider accounts: tenant/provider identity, complete
+  provider-specific credential documents encrypted with account-bound AAD, independent
+  encryption-key and carrier-secret versions, database-guarded rotation, secret-free API and
+  events, and deletion-time credential erasure. Existing phone numbers are deliberately not
+  rebound until the following migration checkpoint.
 - [ ] Safe migration from credentials duplicated per phone number.
 - [ ] Typed provider registry and capability matrix.
 - [ ] Credential validation adapters.

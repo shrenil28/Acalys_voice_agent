@@ -8,6 +8,7 @@ import { livekitSipBindingSecretAad } from "../../modules/telephony/livekit-sip-
 import { campaignServerHeaderAad } from "../../modules/campaigns/campaign-secret-aad.js";
 import { toolExecutionRequestAad } from "../../modules/runtime/tool-execution-aad.js";
 import { mfaSecretAad } from "../../modules/auth/mfa/mfa-secret-aad.js";
+import { telephonyProviderAccountSecretAad } from "../../modules/telephony-provider-accounts/telephony-provider-account-aad.js";
 
 /**
  * Every place this system stores an encrypted value.
@@ -52,6 +53,19 @@ export type EncryptedDomain = {
 const text = (row: Record<string, unknown>, column: string): string => String(row[column] ?? "");
 
 export const ENCRYPTED_DOMAINS: readonly EncryptedDomain[] = [
+  {
+    name: "telephony_provider_account_secret",
+    table: "telephony_provider_accounts",
+    ciphertextColumn: "secret_ciphertext",
+    ivColumn: "secret_iv",
+    tagColumn: "secret_tag",
+    keyVersionColumn: "encryption_key_version",
+    identityColumns: ["id"],
+    aadColumns: ["org_id"],
+    aad: (row) => telephonyProviderAccountSecretAad(text(row, "org_id"), text(row, "id")),
+    // Tombstones deliberately retain no secret envelope.
+    nullable: true,
+  },
   {
     // Production readiness R3 slice 5. Without this entry a rotation would report zero rows left on the old
     // key while every second factor still sat on it, and retiring that key would destroy them all.

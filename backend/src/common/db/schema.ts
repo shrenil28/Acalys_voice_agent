@@ -275,6 +275,50 @@ export const providerCatalogEntries = pgTable(
 );
 
 /**
+ * Tenant-owned carrier identity and encrypted credentials.
+ *
+ * Phone-number rows intentionally do not reference this table yet. The next checkpoint owns
+ * migration away from their duplicated credential envelopes; landing both concerns in one
+ * migration would make a credential backfill impossible to roll back independently.
+ */
+export const telephonyProviderAccounts = pgTable(
+  "telephony_provider_accounts",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    deletedByUserId: text("deleted_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    providerKey: text("provider_key").notNull(),
+    catalogKind: text("catalog_kind").$type<"phone">().notNull().default("phone"),
+    name: text("name").notNull(),
+    normalizedName: text("normalized_name").notNull(),
+    secretCiphertext: text("secret_ciphertext"),
+    secretIv: text("secret_iv"),
+    secretTag: text("secret_tag"),
+    encryptionKeyVersion: integer("encryption_key_version"),
+    secretVersion: integer("secret_version").notNull().default(1),
+    secretRotatedAt: timestamp("secret_rotated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.catalogKind, table.providerKey],
+      foreignColumns: [providerCatalogEntries.kind, providerCatalogEntries.providerKey],
+      name: "telephony_provider_accounts_catalog_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    unique("telephony_provider_accounts_org_id_id_provider_uidx")
+      .on(table.orgId, table.id, table.providerKey),
+    uniqueIndex("telephony_provider_accounts_org_provider_name_uidx")
+      .on(table.orgId, table.providerKey, table.normalizedName)
+      .where(sql`${table.deletedAt} is null`),
+    index("telephony_provider_accounts_org_created_idx")
+      .on(table.orgId, table.createdAt, table.id)
+      .where(sql`${table.deletedAt} is null`),
+  ],
+);
+
+/**
  * The authoritative model lifecycle registry (migration 0090), append-only.
  *
  * The current state of a (kind, provider, model) is its newest record that has taken effect; no

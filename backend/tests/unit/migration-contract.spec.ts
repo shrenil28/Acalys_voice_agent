@@ -58,6 +58,10 @@ const toolExecutionRetriesSql = await readFile(
   new URL("../../migrations/0093_tool_execution_retries.sql", import.meta.url),
   "utf8",
 );
+const telephonyProviderAccountsSql = await readFile(
+  new URL("../../migrations/0103_telephony_provider_accounts.sql", import.meta.url),
+  "utf8",
+);
 
 describe("foundation migration invariants", () => {
   it.each([
@@ -1063,5 +1067,35 @@ describe("async Tool execution retries migration (0093)", () => {
     expect(toolExecutionRetriesSql).toContain("DROP CONSTRAINT tool_executions_attempts_chk");
     expect(toolExecutionRetriesSql).toContain("CHECK (attempts BETWEEN 0 AND 11)");
     expect(toolExecutionRetriesSql).not.toMatch(/CREATE TABLE|DROP TABLE/i);
+  });
+});
+
+describe("telephony provider accounts migration (0103)", () => {
+  it("creates a tenant/provider-bound account identity for future phone-number foreign keys", () => {
+    expect(telephonyProviderAccountsSql).toContain("CREATE TABLE telephony_provider_accounts");
+    expect(telephonyProviderAccountsSql).toContain("FOREIGN KEY (catalog_kind, provider_key)");
+    expect(telephonyProviderAccountsSql).toContain("UNIQUE (org_id, id, provider_key)");
+    expect(telephonyProviderAccountsSql).toContain("telephony_provider_accounts_org_provider_name_uidx");
+  });
+
+  it("requires a complete encrypted envelope while active and no envelope after deletion", () => {
+    expect(telephonyProviderAccountsSql).toContain("telephony_provider_accounts_secret_lifecycle_chk");
+    expect(telephonyProviderAccountsSql).toContain("deleted_at IS NULL");
+    expect(telephonyProviderAccountsSql).toContain("encryption_key_version > 0");
+    expect(telephonyProviderAccountsSql).toContain("deleted_at IS NOT NULL");
+    expect(telephonyProviderAccountsSql).toContain("secret_ciphertext IS NULL");
+  });
+
+  it("binds secret versions to real rotations without confusing master-key re-encryption", () => {
+    for (const invariant of [
+      "secret_version cannot regress",
+      "secret_version cannot skip",
+      "secret_version advanced without replacing the secret",
+      "secret replaced without advancing secret_version",
+      "secret_rotated_at changed without rotation",
+    ]) expect(telephonyProviderAccountsSql, invariant).toContain(invariant);
+    expect(telephonyProviderAccountsSql).toContain("encryption_key_version IS DISTINCT FROM OLD.encryption_key_version");
+    expect(telephonyProviderAccountsSql).toContain("deleting telephony provider account cannot rotate its secret");
+    expect(telephonyProviderAccountsSql).toContain("deleted telephony provider account is immutable");
   });
 });

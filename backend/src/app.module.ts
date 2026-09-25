@@ -26,6 +26,7 @@ import { KnowledgeBaseModule } from "./modules/knowledge-bases/knowledge-base.mo
 import { StructuredOutputModule } from "./modules/structured-outputs/structured-output.module.js";
 import { EmailModule } from "./modules/email/email.module.js";
 import { OrganizationModule } from "./modules/organization/organization.module.js";
+import { TelephonyProviderAccountModule } from "./modules/telephony-provider-accounts/telephony-provider-account.module.js";
 
 @Module({
   imports: [
@@ -56,6 +57,7 @@ import { OrganizationModule } from "./modules/organization/organization.module.j
     StructuredOutputModule,
     EmailModule,
     OrganizationModule,
+    TelephonyProviderAccountModule,
   ],
 })
 export class AppModule {}
