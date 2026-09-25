@@ -40,6 +40,10 @@ import { formatLogTime } from "../logs/log-cells";
 import { phoneProviderDef } from "./phone-number-providers";
 import { telephonyBanner, type TelephonyBanner } from "./phone-number-telephony";
 import { useInboundTargets } from "./use-inbound-targets";
+import {
+  fetchProviderCatalog,
+  type PhoneNumberProviderCapabilities,
+} from "@/lib/api/catalog";
 import type {
   AcalysPhoneNumber,
   PhoneNumberInboundTarget,
@@ -140,12 +144,30 @@ export function PhoneNumberDetail({
   const [draft, setDraft] = useState<Draft>(() => draftOf(number));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [providerCapabilities, setProviderCapabilities] =
+    useState<PhoneNumberProviderCapabilities | null>(null);
   const credentials = useCredentials();
   const targets = useInboundTargets();
 
   // A save returns the new revision, and the pane must follow it: editing on against a stale
   // revision would fail the next If-Match with nothing on screen explaining why.
   useEffect(() => { setDraft(draftOf(number)); }, [number]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setProviderCapabilities(null);
+    fetchProviderCatalog({ kind: "phone" }, controller.signal).then((rows) => {
+      if (controller.signal.aborted) return;
+      const row = rows.find((candidate) =>
+        candidate.kind === "phone" && candidate.key === number.provider);
+      // Missing, malformed or unavailable catalogue data fails closed. This pane must never
+      // resurrect an operation the registration modal correctly refused to advertise.
+      setProviderCapabilities(row?.phoneNumberCapabilities ?? null);
+    }).catch(() => {
+      if (!controller.signal.aborted) setProviderCapabilities(null);
+    });
+    return () => controller.abort();
+  }, [number.provider]);
 
   const patch = useMemo(() => patchOf(number, draft), [number, draft]);
   const dirty = Object.keys(patch).length > 0;
@@ -279,7 +301,7 @@ export function PhoneNumberDetail({
             />
           </Field>
 
-          {number.provider === "twilio" ? (
+          {number.provider === "twilio" && providerCapabilities?.sms ? (
             <Field
               icon={<Phone className="h-4 w-4" />}
               title="SMS Enabled"
@@ -291,6 +313,12 @@ export function PhoneNumberDetail({
                   onChange={(value) => { if (!disabled) edit({ smsEnabled: value }); }}
                 />
               }
+            />
+          ) : number.provider === "twilio" ? (
+            <Field
+              icon={<Phone className="h-4 w-4" />}
+              title="SMS unavailable"
+              description="Messaging is not certified for this provider in the current deployment."
             />
           ) : null}
         </Section>

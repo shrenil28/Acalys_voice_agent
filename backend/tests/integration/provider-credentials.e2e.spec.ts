@@ -794,6 +794,17 @@ describe("the provider catalogue reports what a deployment can actually do", () 
     }));
     expect(rows.length).toBeGreaterThan(0);
     expect(rows.every((row) => row.acceptsCredential === false)).toBe(true);
+    const byKey = new Map(rows.map((row) => [row.key, row]));
+    expect(byKey.get("twilio")?.phoneNumberCapabilities).toEqual({
+      registration: { available: true, reasonCode: null },
+      inboundVoice: true,
+      outboundVoice: false,
+      sms: false,
+    });
+    for (const provider of ["acalys", "acalys-sip", "vonage", "telnyx", "byo-sip"]) {
+      expect(byKey.get(provider)?.phoneNumberCapabilities.registration, provider)
+        .toMatchObject({ available: false });
+    }
   });
 });
 

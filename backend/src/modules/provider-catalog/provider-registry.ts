@@ -137,6 +137,29 @@ export type ProviderCredentialSupport =
     }
   | { readonly supported: false; readonly reason: string };
 
+export type PhoneNumberRegistrationUnavailableReason =
+  | "managed_number_adapter_unavailable"
+  | "sip_uri_adapter_unavailable"
+  | "carrier_adapter_not_certified"
+  | "sip_trunk_adapter_unavailable"
+  | "provider_not_registered";
+
+export type PhoneNumberProviderCapabilities = {
+  /**
+   * Whether POST /phone-numbers may create a registration for this provider.
+   *
+   * This is adapter certification, not marketing inventory. A provider is unavailable until
+   * its credential shape, carrier administration, webhook authentication and media route have
+   * all passed the telephony acceptance matrix.
+   */
+  readonly registration:
+    | { readonly available: true; readonly reasonCode: null }
+    | { readonly available: false; readonly reasonCode: PhoneNumberRegistrationUnavailableReason };
+  readonly inboundVoice: boolean;
+  readonly outboundVoice: boolean;
+  readonly sms: boolean;
+};
+
 export type ProviderRegistryEntry = {
   readonly providerKey: string;
   readonly displayName: string;
@@ -169,6 +192,12 @@ export type ProviderRegistryEntry = {
    * provider to exist there -- but should no longer be offered as a choice.
    */
   readonly catalogEnabled?: boolean;
+  /**
+   * The phone-number operation matrix. Required exactly for providers catalogued as phone;
+   * unit tests enforce both directions so a new carrier cannot appear without an explicit
+   * availability decision, and a non-phone provider cannot accidentally gain telephony powers.
+   */
+  readonly phoneNumberCapabilities?: PhoneNumberProviderCapabilities;
   /**
    * The platform-owned provider account that backs this provider when the organization brings
    * none, or when it may not bring one at all.
@@ -938,6 +967,12 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     assistantSelectableKinds: ["voice"],
     // Synthesized through Deepgram TTS on Acalys' own account, never the customer's.
     platformAccount: "deepgram",
+    phoneNumberCapabilities: {
+      registration: { available: false, reasonCode: "managed_number_adapter_unavailable" },
+      inboundVoice: false,
+      outboundVoice: false,
+      sms: false,
+    },
     catalogCapabilities: { managed: true },
   },
   {
@@ -947,6 +982,12 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     credential: { supported: false, reason: PLATFORM_MANAGED },
     executableKinds: [],
     assistantSelectableKinds: [],
+    phoneNumberCapabilities: {
+      registration: { available: false, reasonCode: "sip_uri_adapter_unavailable" },
+      inboundVoice: false,
+      outboundVoice: false,
+      sms: false,
+    },
     catalogCapabilities: { sip: true },
   },
   {
@@ -956,6 +997,14 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
     executableKinds: [],
     assistantSelectableKinds: [],
+    phoneNumberCapabilities: {
+      registration: { available: true, reasonCode: null },
+      inboundVoice: true,
+      // These stay false until their own runtime and certification checkpoints land. Merely
+      // storing an SMS flag or accepting an outbound Call shape is not an adapter.
+      outboundVoice: false,
+      sms: false,
+    },
     catalogCapabilities: {},
   },
   {
@@ -965,6 +1014,12 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
     executableKinds: [],
     assistantSelectableKinds: [],
+    phoneNumberCapabilities: {
+      registration: { available: false, reasonCode: "carrier_adapter_not_certified" },
+      inboundVoice: false,
+      outboundVoice: false,
+      sms: false,
+    },
     catalogCapabilities: {},
   },
   {
@@ -974,6 +1029,12 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
     executableKinds: [],
     assistantSelectableKinds: [],
+    phoneNumberCapabilities: {
+      registration: { available: false, reasonCode: "carrier_adapter_not_certified" },
+      inboundVoice: false,
+      outboundVoice: false,
+      sms: false,
+    },
     catalogCapabilities: {},
   },
   {
@@ -983,6 +1044,12 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
     executableKinds: [],
     assistantSelectableKinds: [],
+    phoneNumberCapabilities: {
+      registration: { available: false, reasonCode: "sip_trunk_adapter_unavailable" },
+      inboundVoice: false,
+      outboundVoice: false,
+      sms: false,
+    },
     catalogCapabilities: { sip: true, managed: false },
   },
 ];
@@ -993,6 +1060,16 @@ const BY_KEY: ReadonlyMap<string, ProviderRegistryEntry> = new Map(
 
 export function providerEntry(providerKey: string): ProviderRegistryEntry | undefined {
   return BY_KEY.get(providerKey);
+}
+
+export function phoneNumberProviderCapabilities(
+  providerKey: string,
+): PhoneNumberProviderCapabilities | undefined {
+  return providerEntry(providerKey)?.phoneNumberCapabilities;
+}
+
+export function providerSupportsPhoneNumberRegistration(providerKey: string): boolean {
+  return phoneNumberProviderCapabilities(providerKey)?.registration.available === true;
 }
 
 /** Whether an organization may hold a credential for this provider at all. */

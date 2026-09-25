@@ -55,7 +55,8 @@ checkout and preservation of the applicable copyright and license notice.
 - [x] Terminalize inbound Call history from carrier, bridge recovery, and runtime completion.
 - [x] Deconfigure owned carrier routes and unused LiveKit resources before phone-number
   credential erasure, with durable retries and shared-binding/live-call retention.
-- [ ] Make UI provider availability capability-driven.
+- [x] Make phone-number registration availability capability-driven and fail closed in both
+  the API and UI; only certified provider operations are presented or accepted.
 
 ### T1 — Provider account and capability foundation
 
@@ -105,6 +106,7 @@ checkout and preservation of the applicable copyright and license notice.
 
 - [ ] Telnyx voice certification.
 - [ ] Vonage voice certification.
+- [ ] Exotel India voice and SIP certification, including India PSTN regulatory acceptance.
 - [ ] Plivo based on customer demand.
 - [ ] BYO SIP/Asterisk track.
 - [ ] Capability-driven UI and provider health reporting.

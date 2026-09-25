@@ -105,8 +105,8 @@ function OrganizationPhoneNumbers({ canWrite }: { canWrite: boolean }) {
               <PhoneNumbersIcon className="mb-2 h-20 w-20 text-zinc-600" />
               <h2 className="text-xl font-medium leading-7 text-white">Phone Numbers</h2>
               <p className="mb-4 text-white/40">
-                Provision a free Acalys number or import one you already own from Twilio, Vonage,
-                Telnyx, or your own SIP trunk.
+                Connect a number through a provider whose telephony adapter is available in this
+                deployment. Provider availability is checked when you open the options.
               </p>
               <p className="text-white/80">
                 Click &quot;Create Phone Number&quot; to add your first number.

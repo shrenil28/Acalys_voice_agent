@@ -93,6 +93,11 @@ export class CarrierNumberProvisioningService {
       // nothing Acalys is able to configure.
       return this.record(phoneNumberId, "requires_setup", null, "carrier_credentials_absent");
     }
+    if (row.provider !== "twilio") {
+      // Historical rows can name providers accepted before availability became authoritative.
+      // Never pass those credentials to the Twilio adapter merely because it is the only one.
+      return this.record(phoneNumberId, "failed", null, "carrier_adapter_unavailable");
+    }
 
     const credentials = this.decryptCredentials(row);
     if (!credentials) {
@@ -181,6 +186,9 @@ export class CarrierNumberProvisioningService {
     }
     if (!row.deletedAt || !row.deletionRequestedAt || row.deprovisionedAt) {
       return { kind: "blocked", phoneNumberId, code: "deletion_not_pending" };
+    }
+    if (row.provider !== "twilio") {
+      return { kind: "blocked", phoneNumberId, code: "carrier_adapter_unavailable" };
     }
 
     const credentials = this.decryptCredentials(row);

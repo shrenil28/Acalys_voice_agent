@@ -2,10 +2,13 @@ import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-li
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ImportPhoneNumberModal } from "@/features/phone-numbers/ImportPhoneNumberModal";
 import { usePhoneNumbers } from "@/features/phone-numbers/use-phone-numbers";
+import type { PhoneNumberProviderCapabilities, ProviderCatalogEntry } from "@/lib/api/catalog";
 import type { AcalysPhoneNumber } from "@/types/acalys-phone-number";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), register: vi.fn(), update: vi.fn(), remove: vi.fn() }));
+const catalogMocks = vi.hoisted(() => ({ fetchProviderCatalog: vi.fn() }));
 vi.mock("@/lib/api/phone-numbers", () => ({ phoneNumbersApi: mocks }));
+vi.mock("@/lib/api/catalog", () => ({ fetchProviderCatalog: catalogMocks.fetchProviderCatalog }));
 const row: AcalysPhoneNumber = { id: "pn_server", provider: "twilio", number: "+14155550123", label: "Support",
   smsEnabled: false, revision: 1, status: "requires_setup", hasProviderCredentials: true,
   telephony: { status: "not_provisioned", failureCode: null },
@@ -13,19 +16,55 @@ const row: AcalysPhoneNumber = { id: "pn_server", provider: "twilio", number: "+
   server: { url: "", timeoutSeconds: 20, credentialId: null, headers: [], messages: [], networkPolicy: { staticEgressEnabled: false } },
   createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString() };
 
-beforeEach(() => { mocks.list.mockResolvedValue([]); });
-function fillTwilio() {
+const available: PhoneNumberProviderCapabilities = {
+  registration: { available: true, reasonCode: null },
+  inboundVoice: true,
+  outboundVoice: false,
+  sms: false,
+};
+const unavailable: PhoneNumberProviderCapabilities = {
+  registration: { available: false, reasonCode: "carrier_adapter_not_certified" },
+  inboundVoice: false,
+  outboundVoice: false,
+  sms: false,
+};
+function catalogEntry(key: string, phoneNumberCapabilities: PhoneNumberProviderCapabilities): ProviderCatalogEntry {
+  return {
+    id: `provider_phone_${key}`,
+    kind: "phone",
+    key,
+    name: key,
+    capabilities: {},
+    acceptsCredential: false,
+    credentialFields: [],
+    executable: false,
+    selectable: false,
+    phoneNumberCapabilities,
+  };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mocks.list.mockResolvedValue([]);
+  catalogMocks.fetchProviderCatalog.mockResolvedValue([
+    catalogEntry("twilio", available),
+    catalogEntry("vonage", unavailable),
+    catalogEntry("telnyx", unavailable),
+  ]);
+});
+async function fillTwilio() {
   fireEvent.click(screen.getByRole("button", { name: "Import Twilio" }));
-  fireEvent.change(screen.getByLabelText("Twilio Phone Number"), { target: { value: "+14155550123" } });
+  fireEvent.change(await screen.findByLabelText("Twilio Phone Number"), { target: { value: "+14155550123" } });
   fireEvent.change(screen.getByLabelText("Twilio Account SID"), { target: { value: `AC${"a".repeat(32)}` } });
   fireEvent.change(screen.getByLabelText("Twilio Auth Token"), { target: { value: "provider-secret" } });
 }
 
 describe("Phone number backend integration", () => {
-  it("does not invent a free telephone number", () => {
+  it("does not invent a free telephone number when the server has no capability", async () => {
     const create = vi.fn();
     render(<ImportPhoneNumberModal onClose={vi.fn()} onCreate={create} />);
-    fireEvent.change(screen.getByLabelText("Area Code"), { target: { value: "415" } });
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("not enabled"));
+    expect(screen.queryByLabelText("Area Code")).toBeNull();
     const button = screen.getByRole("button", { name: "Create" }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
     fireEvent.click(button);
@@ -38,7 +77,8 @@ describe("Phone number backend integration", () => {
     const close = vi.fn();
     const storage = vi.spyOn(Storage.prototype, "setItem");
     render(<ImportPhoneNumberModal onClose={close} onCreate={create} />);
-    fillTwilio();
+    await fillTwilio();
+    expect(screen.queryByLabelText("SMS enabled")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Import from Twilio" }));
     await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
     expect(create.mock.calls[0]?.[0]).toMatchObject({ provider: "twilio", authToken: "provider-secret" });
@@ -52,13 +92,43 @@ describe("Phone number backend integration", () => {
     const create = vi.fn().mockRejectedValueOnce(new Error("Connection interrupted")).mockResolvedValueOnce(undefined);
     const close = vi.fn();
     render(<ImportPhoneNumberModal onClose={close} onCreate={create} />);
-    fillTwilio();
+    await fillTwilio();
     fireEvent.click(screen.getByRole("button", { name: "Import from Twilio" }));
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Connection interrupted"));
     expect(close).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Import from Twilio" }));
     await waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(create.mock.calls[0]?.[1]).toBe(create.mock.calls[1]?.[1]);
+  });
+
+  it("hides credential fields for a catalogued carrier that is not certified", async () => {
+    render(<ImportPhoneNumberModal onClose={vi.fn()} onCreate={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Import Vonage" }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("not passed certification"));
+    expect(screen.queryByLabelText("API Key")).toBeNull();
+    expect((screen.getByRole("button", { name: "Import from Vonage" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("renders a carrier form when the server capability changes, without a UI allow-list", async () => {
+    catalogMocks.fetchProviderCatalog.mockResolvedValueOnce([
+      catalogEntry("vonage", { ...available, inboundVoice: false }),
+    ]);
+    render(<ImportPhoneNumberModal onClose={vi.fn()} onCreate={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Import Vonage" }));
+    expect(await screen.findByLabelText("Vonage Phone Number")).toBeTruthy();
+    expect(screen.getByLabelText("API Key")).toBeTruthy();
+  });
+
+  it("fails closed when provider availability cannot be loaded and can retry", async () => {
+    catalogMocks.fetchProviderCatalog
+      .mockRejectedValueOnce(new Error("catalog unavailable"))
+      .mockResolvedValueOnce([catalogEntry("twilio", available)]);
+    render(<ImportPhoneNumberModal onClose={vi.fn()} onCreate={vi.fn()} />);
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Registration is disabled"));
+    fireEvent.click(screen.getByRole("button", { name: "Import Twilio" }));
+    expect(screen.queryByLabelText("Twilio Phone Number")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Retry availability check" }));
+    expect(await screen.findByLabelText("Twilio Phone Number")).toBeTruthy();
   });
 
   it("ignores browser-local records and retains a server row when deletion fails", async () => {

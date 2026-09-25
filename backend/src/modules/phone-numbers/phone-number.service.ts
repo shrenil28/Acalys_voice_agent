@@ -2,7 +2,16 @@ import { Injectable } from "@nestjs/common";
 import { and, desc, eq, isNull, lt, sql, type SQL } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { Database } from "../../common/db/database.js";
-import { assistants, auditEvents, idempotencyKeys, organizationCredentials, phoneNumberServerHeaders, phoneNumbers, squads } from "../../common/db/schema.js";
+import {
+  assistants,
+  auditEvents,
+  idempotencyKeys,
+  organizationCredentials,
+  phoneNumberServerHeaders,
+  phoneNumbers,
+  providerCatalogEntries,
+  squads,
+} from "../../common/db/schema.js";
 import { isPostgresConstraint } from "../../common/db/postgres-error.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
@@ -16,6 +25,10 @@ import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.
 import { phoneNumberSecret, type ImportPhoneNumber, type PhoneNumberList, type UpdatePhoneNumber } from "./phone-number.schemas.js";
 import { phoneNumberSecretAad, phoneNumberServerHeaderAad } from "./phone-number-secret.js";
 import { hasCapability } from "../credentials/credential-policy.js";
+import {
+  phoneNumberProviderCapabilities,
+  providerSupportsPhoneNumberRegistration,
+} from "../provider-catalog/provider-registry.js";
 import {
   DEFAULT_PHONE_NUMBER_SERVER,
   mergePhoneNumberServerPatch,
@@ -116,6 +129,24 @@ export class PhoneNumberService {
           if (prior.requestHash !== hash) throw Errors.conflict("IDEMPOTENCY_KEY_REUSED", "This key was used for a different registration.");
           return prior.responseBody as ReturnType<typeof presentPhoneNumber>;
         }
+        const [catalogue] = await tx.select({ enabled: providerCatalogEntries.enabled })
+          .from(providerCatalogEntries).where(and(
+            eq(providerCatalogEntries.kind, "phone"),
+            eq(providerCatalogEntries.providerKey, input.provider),
+          )).limit(1);
+        if (!providerSupportsPhoneNumberRegistration(input.provider) || catalogue?.enabled !== true) {
+          throw Errors.conflict(
+            "PHONE_NUMBER_PROVIDER_UNAVAILABLE",
+            "This deployment has not certified phone-number registration for that provider.",
+          );
+        }
+        if (input.provider === "twilio" && input.smsEnabled
+          && phoneNumberProviderCapabilities(input.provider)?.sms !== true) {
+          throw Errors.conflict(
+            "PHONE_NUMBER_CAPABILITY_UNAVAILABLE",
+            "SMS is not available for this phone provider in the current deployment.",
+          );
+        }
         const [existing] = await tx.select({ id: phoneNumbers.id }).from(phoneNumbers).where(and(
           eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.number, input.number), isNull(phoneNumbers.deletedAt),
         ));
@@ -174,6 +205,20 @@ export class PhoneNumberService {
       const row = await this.lock(tx, orgId, id, revision);
       if (input.smsEnabled !== undefined && row.provider !== "twilio") {
         throw Errors.validation({ smsEnabled: "SMS configuration is supported only for Twilio registrations." });
+      }
+      if (input.smsEnabled === true) {
+        const [catalogue] = await tx.select({ enabled: providerCatalogEntries.enabled })
+          .from(providerCatalogEntries).where(and(
+            eq(providerCatalogEntries.kind, "phone"),
+            eq(providerCatalogEntries.providerKey, row.provider),
+          )).limit(1);
+        if (phoneNumberProviderCapabilities(row.provider)?.sms !== true
+          || catalogue?.enabled !== true) {
+          throw Errors.conflict(
+            "PHONE_NUMBER_CAPABILITY_UNAVAILABLE",
+            "SMS is not available for this phone provider in the current deployment.",
+          );
+        }
       }
 
       const routing = input.inboundTarget

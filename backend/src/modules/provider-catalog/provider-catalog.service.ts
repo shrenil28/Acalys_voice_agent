@@ -2,7 +2,18 @@ import { Injectable } from "@nestjs/common";
 import { and, asc, eq } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
 import { providerCatalogEntries } from "../../common/db/schema.js";
-import { providerEntry, type ProviderKind } from "./provider-registry.js";
+import {
+  providerEntry,
+  type PhoneNumberProviderCapabilities,
+  type ProviderKind,
+} from "./provider-registry.js";
+
+const UNKNOWN_PHONE_NUMBER_CAPABILITIES: PhoneNumberProviderCapabilities = {
+  registration: { available: false, reasonCode: "provider_not_registered" },
+  inboundVoice: false,
+  outboundVoice: false,
+  sms: false,
+};
 
 @Injectable()
 export class ProviderCatalogService {
@@ -64,6 +75,13 @@ export class ProviderCatalogService {
         executable: entry?.executableKinds.includes(rowKind) ?? false,
         /** Whether an Assistant may currently select it, which is narrower than catalogued. */
         selectable: entry?.assistantSelectableKinds.includes(rowKind) ?? false,
+        /**
+         * Authoritative telephony-operation availability. Null outside the phone catalogue;
+         * an unknown phone row fails closed instead of inheriting a browser default.
+         */
+        phoneNumberCapabilities: rowKind === "phone"
+          ? entry?.phoneNumberCapabilities ?? UNKNOWN_PHONE_NUMBER_CAPABILITIES
+          : null,
       };
     });
   }

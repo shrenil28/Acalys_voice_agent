@@ -703,6 +703,41 @@ describe.sequential("livekit sip provisioning", () => {
   });
 
   describe("the carrier half of readiness", () => {
+    it("never sends a historical unsupported carrier row through the Twilio adapter", async () => {
+      const id = "pn_legacy_carrier_" + Math.random().toString(36).slice(2, 8);
+      const sealed = encryption.encrypt(
+        JSON.stringify({ apiKey: "historical-telnyx-key" }),
+        phoneNumberSecretAad(platformOrgId, id),
+      );
+      await sql`
+        INSERT INTO phone_numbers (
+          id, org_id, provider, number, name, registration_status,
+          provider_secret_ciphertext, provider_secret_iv, provider_secret_tag,
+          provider_secret_key_version
+        ) VALUES (
+          ${id}, ${platformOrgId}, 'telnyx', '+14155551049', 'Historical Telnyx',
+          'requires_setup', ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag},
+          ${sealed.keyVersion}
+        )
+      `;
+      let adapterBuilt = false;
+      const originalAdmins = carriers.admins;
+      carriers.admins = () => {
+        adapterBuilt = true;
+        return carrier.port();
+      };
+      try {
+        expect(await carriers.provision(platformOrgId, id)).toEqual({
+          kind: "failed",
+          phoneNumberId: id,
+          code: "carrier_adapter_unavailable",
+        });
+        expect(adapterBuilt).toBe(false);
+      } finally {
+        carriers.admins = originalAdmins;
+      }
+    });
+
     it("rewrites a number that still points at a previous vendor", async () => {
       const record = carrier.numbers.get("+14155551001")!;
       expect(record.voiceUrl).toContain("carrier.acalys.test/carrier/twilio/voice/");

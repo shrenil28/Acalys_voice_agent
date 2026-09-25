@@ -3,10 +3,10 @@
 /**
  * The "Phone Number Options" dialog.
  *
- * One dialog, six providers: the left rail picks the provider and the right
- * pane swaps in the fields that provider needs. The shell is a fixed height
- * with the footer pinned to the bottom, so switching providers never resizes
- * the dialog under the cursor.
+ * One dialog, six known providers. The server capability catalogue decides which operation is
+ * available; unavailable providers remain visible for an honest product inventory but expose
+ * no credential fields. The shell is fixed-height with its footer pinned to the bottom, so
+ * switching providers never resizes the dialog under the cursor.
  */
 
 import { useEffect, useRef, useState } from "react";
@@ -17,6 +17,12 @@ import { CheckboxField, DocsLink, InfoCard, PhoneField, TextField } from "./phon
 import { COUNTRIES, PHONE_PROVIDERS, phoneProviderDef, type Country } from "./phone-number-providers";
 import type { PhoneNumberImport, PhoneNumberProvider } from "@/types/acalys-phone-number";
 import { acalysDocsUrl } from "@/lib/product-links";
+import {
+  fetchProviderCatalog,
+  type PhoneNumberProviderCapabilities,
+  type PhoneNumberRegistrationUnavailableReason,
+} from "@/lib/api/catalog";
+import { messageOf } from "@/lib/api/client";
 
 /** The SIP domain free Acalys SIP URIs are provisioned under. */
 const SIP_DOMAIN = "sip.acalys.ai";
@@ -56,7 +62,7 @@ function emptyForm(): FormState {
     apiKey: "",
     apiSecret: "",
     label: "",
-    smsEnabled: true,
+    smsEnabled: false,
     allowNonE164: false,
     trunkCredential: "",
   };
@@ -81,13 +87,38 @@ function canSubmit(provider: PhoneNumberProvider, f: FormState): boolean {
   }
 }
 
-function toImport(provider: PhoneNumberProvider, f: FormState): PhoneNumberImport {
+function toImport(
+  provider: PhoneNumberProvider,
+  f: FormState,
+  capabilities: PhoneNumberProviderCapabilities,
+): PhoneNumberImport {
   const common = { number: f.number.trim(), label: f.label.trim() };
   switch (provider) {
-    case "twilio": return { ...common, provider, smsEnabled: f.smsEnabled, accountSid: f.accountSid.trim(), authToken: f.authToken };
+    case "twilio": return {
+      ...common,
+      provider,
+      smsEnabled: capabilities.sms && f.smsEnabled,
+      accountSid: f.accountSid.trim(),
+      authToken: f.authToken,
+    };
     case "vonage": return { ...common, provider, apiKey: f.apiKey, apiSecret: f.apiSecret };
     case "telnyx": return { ...common, provider, apiKey: f.apiKey };
     default: throw new Error("This provider needs a provisioning adapter before it can be connected.");
+  }
+}
+
+function unavailableMessage(reason: PhoneNumberRegistrationUnavailableReason | null | undefined): string {
+  switch (reason) {
+    case "managed_number_adapter_unavailable":
+      return "Managed Acalys numbers are not available in this deployment yet.";
+    case "sip_uri_adapter_unavailable":
+      return "Acalys SIP URI registration is not available in this deployment yet.";
+    case "carrier_adapter_not_certified":
+      return "This carrier is listed for compatibility, but its telephony adapter has not passed certification yet.";
+    case "sip_trunk_adapter_unavailable":
+      return "Bring-your-own SIP trunk registration is not available in this deployment yet.";
+    default:
+      return "This provider is not enabled for phone-number registration in this deployment.";
   }
 }
 
@@ -104,6 +135,11 @@ export function ImportPhoneNumberModal({
   const submitting = useRef(false);
   const [provider, setProvider] = useState<PhoneNumberProvider>("acalys");
   const [form, setForm] = useState<FormState>(emptyForm);
+  const [capabilities, setCapabilities] =
+    useState<Partial<Record<PhoneNumberProvider, PhoneNumberProviderCapabilities>>>({});
+  const [capabilitiesLoaded, setCapabilitiesLoaded] = useState(false);
+  const [capabilitiesError, setCapabilitiesError] = useState<string | null>(null);
+  const [capabilitiesReload, setCapabilitiesReload] = useState(0);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -113,19 +149,42 @@ export function ImportPhoneNumberModal({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    setCapabilitiesLoaded(false);
+    setCapabilitiesError(null);
+    fetchProviderCatalog({ kind: "phone" }, controller.signal).then((rows) => {
+      if (controller.signal.aborted) return;
+      const next: Partial<Record<PhoneNumberProvider, PhoneNumberProviderCapabilities>> = {};
+      for (const definition of PHONE_PROVIDERS) {
+        const row = rows.find((candidate) => candidate.kind === "phone" && candidate.key === definition.id);
+        if (row?.phoneNumberCapabilities) next[definition.id] = row.phoneNumberCapabilities;
+      }
+      setCapabilities(next);
+      setCapabilitiesLoaded(true);
+    }).catch((cause: unknown) => {
+      if (controller.signal.aborted) return;
+      setCapabilities({});
+      setCapabilitiesLoaded(true);
+      setCapabilitiesError(messageOf(cause));
+    });
+    return () => controller.abort();
+  }, [capabilitiesReload]);
+
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) =>
     { if (!busy) { requestKey.current = null; setForm((prev) => ({ ...prev, [key]: value })); } };
 
   const def = phoneProviderDef(provider);
-  const supported = ["twilio", "vonage", "telnyx"].includes(provider);
-  const ready = supported && canSubmit(provider, form) && !busy;
+  const selectedCapabilities = capabilities[provider];
+  const supported = selectedCapabilities?.registration.available === true;
+  const ready = capabilitiesLoaded && !capabilitiesError && supported && canSubmit(provider, form) && !busy;
   const submit = async () => {
-    if (!ready || submitting.current) return;
+    if (!ready || submitting.current || !selectedCapabilities?.registration.available) return;
     submitting.current = true;
     setBusy(true); setError(null);
     requestKey.current ??= crypto.randomUUID();
     try {
-      await onCreate(toImport(provider, form), requestKey.current);
+      await onCreate(toImport(provider, form, selectedCapabilities), requestKey.current);
       setForm(emptyForm()); onClose();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not register this number.");
@@ -149,6 +208,10 @@ export function ImportPhoneNumberModal({
           <nav aria-label="Phone Number Options" className="hide-scrollbar flex min-h-0 flex-col gap-0.5 overflow-y-auto px-3">
             {PHONE_PROVIDERS.map((p) => {
               const active = p.id === provider;
+              const registration = capabilities[p.id]?.registration;
+              const availability = capabilitiesLoaded
+                ? registration?.available === true ? "Available" : "Unavailable"
+                : null;
               return (
                 <button
                   key={p.id}
@@ -168,7 +231,20 @@ export function ImportPhoneNumberModal({
                       : "border-transparent text-white/90 hover:bg-white/5",
                   )}
                 >
-                  {p.navLabel}
+                  <span className="flex items-center justify-between gap-2">
+                    <span>{p.navLabel}</span>
+                    {availability ? (
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "text-[10px] font-medium uppercase tracking-wide",
+                          availability === "Available" ? "text-teal-300" : "text-zinc-500",
+                        )}
+                      >
+                        {availability}
+                      </span>
+                    ) : null}
+                  </span>
                 </button>
               );
             })}
@@ -186,9 +262,40 @@ export function ImportPhoneNumberModal({
           </button>
 
           <div className="hide-scrollbar min-h-0 flex-1 space-y-5 overflow-y-auto px-6 pb-4 pt-6">
-            {!supported ? <p role="status" className="text-sm text-amber-200">This provider cannot be provisioned by this deployment yet.</p> : <p className="text-sm text-zinc-400">Save your provider connection securely. Calling becomes available after provider routing is connected.</p>}
+            {!capabilitiesLoaded ? (
+              <p role="status" className="text-sm text-zinc-400">Checking provider availability…</p>
+            ) : capabilitiesError ? (
+              <div role="alert" className="space-y-2 text-sm text-rose-300">
+                <p>Provider availability could not be loaded. Registration is disabled.</p>
+                <button
+                  type="button"
+                  onClick={() => setCapabilitiesReload((value) => value + 1)}
+                  className="cursor-pointer underline"
+                >
+                  Retry availability check
+                </button>
+              </div>
+            ) : !supported ? (
+              <p role="status" className="text-sm text-amber-200">
+                {unavailableMessage(selectedCapabilities?.registration.reasonCode)}
+              </p>
+            ) : (
+              <p className="text-sm text-zinc-400">
+                Number registration is available. Inbound calling activates after provider
+                routing is verified; outbound calling and messaging remain unavailable.
+              </p>
+            )}
             {error ? <p role="alert" className="text-sm text-rose-300">{error}</p> : null}
-            <fieldset disabled={busy} className="space-y-5"><ProviderForm provider={provider} form={form} set={set} /></fieldset>
+            {supported && selectedCapabilities ? (
+              <fieldset disabled={busy} className="space-y-5">
+                <ProviderForm
+                  provider={provider}
+                  form={form}
+                  capabilities={selectedCapabilities}
+                  set={set}
+                />
+              </fieldset>
+            ) : null}
           </div>
 
           <div className="flex shrink-0 items-center justify-end gap-3 px-6 pb-6 pt-3">
@@ -219,10 +326,12 @@ type SetField = <K extends keyof FormState>(key: K, value: FormState[K]) => void
 function ProviderForm({
   provider,
   form,
+  capabilities,
   set,
 }: {
   provider: PhoneNumberProvider;
   form: FormState;
+  capabilities: PhoneNumberProviderCapabilities;
   set: SetField;
 }) {
   switch (provider) {
@@ -325,13 +434,19 @@ function ProviderForm({
             placeholder="Label for Phone Number"
             onChange={(v) => set("label", v)}
           />
-          <div className="flex items-center justify-between gap-4 rounded-lg border border-zinc-800 bg-white/[0.02] p-4">
-            <div className="min-w-0">
-              <p className="text-sm font-medium text-white">SMS Enabled</p>
-              <p className="mt-1 text-sm text-white/50">Enable SMS messaging for this phone number</p>
+          {capabilities.sms ? (
+            <div className="flex items-center justify-between gap-4 rounded-lg border border-zinc-800 bg-white/[0.02] p-4">
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-white">SMS Enabled</p>
+                <p className="mt-1 text-sm text-white/50">Enable SMS messaging for this phone number</p>
+              </div>
+              <Toggle on={form.smsEnabled} onChange={(v) => set("smsEnabled", v)} label="SMS enabled" />
             </div>
-            <Toggle on={form.smsEnabled} onChange={(v) => set("smsEnabled", v)} label="SMS enabled" />
-          </div>
+          ) : (
+            <InfoCard title="Voice only" tagline="Messaging is not certified">
+              SMS is not available for this provider in the current Acalys deployment.
+            </InfoCard>
+          )}
         </>
       );
 

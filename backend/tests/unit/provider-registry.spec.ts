@@ -4,10 +4,12 @@ import {
   PROVIDER_REGISTRY,
   assistantSelectableProviders,
   credentialBearingProviders,
+  phoneNumberProviderCapabilities,
   projectedCatalogRows,
   providerAcceptsCredential,
   providerEntry,
   providerIsExecutable,
+  providerSupportsPhoneNumberRegistration,
   type ProviderKind,
 } from "../../src/modules/provider-catalog/provider-registry.js";
 import { isPublicHttpsUrl } from "../../src/common/security/outbound-http.js";
@@ -51,6 +53,32 @@ describe("provider registry shape", () => {
     const rows = projectedCatalogRows();
     expect(new Set(rows.map((row) => row.id)).size).toBe(rows.length);
     expect(new Set(rows.map((row) => `${row.kind}:${row.providerKey}`)).size).toBe(rows.length);
+  });
+
+  it("makes every phone provider declare availability and no other provider declare it", () => {
+    for (const entry of PROVIDER_REGISTRY) {
+      const servesPhone = entry.kinds.some(({ kind }) => kind === "phone");
+      expect(entry.phoneNumberCapabilities !== undefined, entry.providerKey).toBe(servesPhone);
+      if (!entry.phoneNumberCapabilities) continue;
+      const registration = entry.phoneNumberCapabilities.registration;
+      if (registration.available) expect(registration.reasonCode, entry.providerKey).toBeNull();
+      else expect(registration.reasonCode.trim().length, entry.providerKey).toBeGreaterThan(0);
+    }
+  });
+
+  it("certifies only the implemented Twilio phone-number registration path", () => {
+    expect(PROVIDER_REGISTRY
+      .filter((entry) => entry.phoneNumberCapabilities?.registration.available)
+      .map((entry) => entry.providerKey)).toEqual(["twilio"]);
+    expect(providerSupportsPhoneNumberRegistration("twilio")).toBe(true);
+    for (const provider of ["acalys", "acalys-sip", "vonage", "telnyx", "byo-sip", "missing"]) {
+      expect(providerSupportsPhoneNumberRegistration(provider), provider).toBe(false);
+    }
+    expect(phoneNumberProviderCapabilities("twilio")).toMatchObject({
+      inboundVoice: true,
+      outboundVoice: false,
+      sms: false,
+    });
   });
 });
 

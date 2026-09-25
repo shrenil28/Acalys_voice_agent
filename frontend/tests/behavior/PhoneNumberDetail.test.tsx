@@ -12,7 +12,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * the platform does not have cannot be switched on from the dashboard.
  */
 
-const api = vi.hoisted(() => ({ listAssistants: vi.fn(), listSquads: vi.fn(), listCredentials: vi.fn() }));
+const api = vi.hoisted(() => ({
+  listAssistants: vi.fn(),
+  listSquads: vi.fn(),
+  listCredentials: vi.fn(),
+  fetchProviderCatalog: vi.fn(),
+}));
 
 vi.mock("@/lib/api/assistants", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api/assistants")>("@/lib/api/assistants");
@@ -26,9 +31,26 @@ vi.mock("@/lib/api/credentials", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api/credentials")>("@/lib/api/credentials");
   return { ...actual, listCredentials: api.listCredentials };
 });
+vi.mock("@/lib/api/catalog", () => ({ fetchProviderCatalog: api.fetchProviderCatalog }));
 
 import { PhoneNumberDetail } from "@/features/phone-numbers/PhoneNumberDetail";
+import type { PhoneNumberProviderCapabilities, ProviderCatalogEntry } from "@/lib/api/catalog";
 import type { AcalysPhoneNumber } from "@/types/acalys-phone-number";
+
+const phoneCatalogEntry = (
+  phoneNumberCapabilities: PhoneNumberProviderCapabilities,
+): ProviderCatalogEntry => ({
+  id: "provider_phone_twilio",
+  kind: "phone",
+  key: "twilio",
+  name: "Twilio",
+  capabilities: {},
+  acceptsCredential: false,
+  credentialFields: [],
+  executable: false,
+  selectable: false,
+  phoneNumberCapabilities,
+});
 
 function numberRow(overrides: Partial<AcalysPhoneNumber> = {}): AcalysPhoneNumber {
   return {
@@ -60,9 +82,16 @@ async function mounted(row = numberRow(), onSave = vi.fn().mockResolvedValue(und
 const save = () => fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
 beforeEach(() => {
+  vi.clearAllMocks();
   api.listAssistants.mockResolvedValue([{ id: "asst_1", name: "Riley" }]);
   api.listSquads.mockResolvedValue([{ id: "squad_1", name: "Front desk" }]);
   api.listCredentials.mockResolvedValue([{ id: "cred_1", name: "Partner API" }]);
+  api.fetchProviderCatalog.mockResolvedValue([phoneCatalogEntry({
+    registration: { available: true, reasonCode: null },
+    inboundVoice: true,
+    outboundVoice: false,
+    sms: false,
+  })]);
 });
 
 describe("Telling a customer whether their number can take a call", () => {
@@ -124,6 +153,25 @@ describe("Telling a customer whether their number can take a call", () => {
 });
 
 describe("Editing a phone number", () => {
+  it("does not advertise SMS while the provider capability is unavailable", async () => {
+    await mounted();
+    await waitFor(() => expect(screen.getByText("SMS unavailable")).toBeTruthy());
+    expect(screen.queryByRole("switch", { name: "SMS enabled" })).toBeNull();
+  });
+
+  it("offers SMS only when the server capability enables it", async () => {
+    api.fetchProviderCatalog.mockResolvedValueOnce([phoneCatalogEntry({
+      registration: { available: true, reasonCode: null },
+      inboundVoice: true,
+      outboundVoice: false,
+      sms: true,
+    })]);
+    const { onSave } = await mounted();
+    fireEvent.click(await screen.findByRole("switch", { name: "SMS enabled" }));
+    save();
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ smsEnabled: true }));
+  });
+
   it("sends only the fields that changed", async () => {
     const { onSave } = await mounted();
 

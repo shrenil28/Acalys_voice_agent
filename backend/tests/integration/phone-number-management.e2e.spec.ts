@@ -53,6 +53,58 @@ describe("Phone number management with PostgreSQL", () => {
     expect((await request("GET", `${endpoint}/${row.id}`)).json()).toEqual(row);
   });
 
+  it("fails closed when a recognized provider has no certified registration adapter", async () => {
+    const response = await request("POST", endpoint, {
+      provider: "telnyx",
+      number: "+14155550109",
+      label: "Unavailable carrier",
+      apiKey: "must-never-be-stored",
+    }, { "idempotency-key": crypto.randomUUID() });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error.code).toBe("PHONE_NUMBER_PROVIDER_UNAVAILABLE");
+    expect(await db`SELECT id FROM phone_numbers WHERE number = '+14155550109'`).toHaveLength(0);
+    expect(response.body).not.toContain("must-never-be-stored");
+  });
+
+  it("uses the enabled catalogue row as an API registration gate", async () => {
+    await db`UPDATE provider_catalog_entries SET enabled = false WHERE kind = 'phone' AND provider_key = 'twilio'`;
+    try {
+      const hidden = await request("GET", "/dashboard/v1/catalog/providers?kind=phone");
+      expect(hidden.statusCode).toBe(200);
+      expect(hidden.json().some((entry: any) => entry.key === "twilio")).toBe(false);
+
+      const response = await request("POST", endpoint, body("+14155550110"), {
+        "idempotency-key": crypto.randomUUID(),
+      });
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error.code).toBe("PHONE_NUMBER_PROVIDER_UNAVAILABLE");
+      expect(await db`SELECT id FROM phone_numbers WHERE number = '+14155550110'`).toHaveLength(0);
+    } finally {
+      await db`UPDATE provider_catalog_entries SET enabled = true WHERE kind = 'phone' AND provider_key = 'twilio'`;
+    }
+  });
+
+  it("does not accept an SMS flag while messaging is not a certified capability", async () => {
+    const response = await request("POST", endpoint, {
+      ...body("+14155550111"),
+      smsEnabled: true,
+    }, { "idempotency-key": crypto.randomUUID() });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error.code).toBe("PHONE_NUMBER_CAPABILITY_UNAVAILABLE");
+    expect(await db`SELECT id FROM phone_numbers WHERE number = '+14155550111'`).toHaveLength(0);
+
+    const created = await request("POST", endpoint, body("+14155550117"), {
+      "idempotency-key": crypto.randomUUID(),
+    });
+    expect(created.statusCode).toBe(201);
+    const update = await request("PATCH", `${endpoint}/${created.json().id}`, {
+      smsEnabled: true,
+    }, { "if-match": '"1"' });
+    expect(update.statusCode).toBe(409);
+    expect(update.json().error.code).toBe("PHONE_NUMBER_CAPABILITY_UNAVAILABLE");
+    expect((await request("GET", `${endpoint}/${created.json().id}`)).json().smsEnabled).toBe(false);
+  });
+
   it("serializes simultaneous idempotent requests and rejects payload drift", async () => {
     const key = crypto.randomUUID();
     const results = await Promise.all(Array.from({ length: 6 }, () => request("POST", endpoint, body("+14155550102"), { "idempotency-key": key })));
