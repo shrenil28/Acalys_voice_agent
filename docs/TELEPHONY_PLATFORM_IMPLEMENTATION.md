@@ -1,0 +1,132 @@
+# Telephony Platform Implementation
+
+Status: active implementation on `phase/telephony-platform`
+
+## Product objective
+
+Build Acalys into a multi-tenant SaaS telephony platform with production-grade inbound and
+outbound PSTN, mobile-number management, SIP trunks, call control, transfers, DTMF, carrier
+events, usage, and operations. Dograh is a provider-behaviour reference; Acalys remains the
+product, control plane, security boundary, tenancy model, and media architecture.
+
+The target is feature depth comparable to or greater than hosted voice-agent platforms, without
+trading away Acalys properties already stronger than the reference implementation: encrypted
+secrets, frozen runtime resolution, durable idempotency, organization isolation, SQL-backed
+state machines, audit/outbox events, and fail-closed admission.
+
+## Non-negotiable architecture
+
+1. LiveKit SIP is the canonical PSTN media plane. Carrier-specific direct audio WebSockets are
+   not introduced as a second runtime.
+2. Every externally visible side effect starts from durable intent and has an idempotent or
+   reconcilable identity.
+3. Provider credentials remain encrypted and are decrypted only at an adapter boundary.
+4. Provider payloads, phone numbers, credentials, TwiML, and transcripts are not emitted into
+   unbounded logs.
+5. Provider capabilities are explicit. The API and UI must not advertise a provider operation
+   until its adapter has passed the certification matrix.
+6. Inbound, outbound, web, and campaign calls consume one organization concurrency allocation.
+7. An organization is always the ownership and billing boundary. Platform-managed credentials
+   are an explicit SaaS policy, never an implicit global fallback.
+
+## Reference provenance
+
+- Upstream repository: `https://github.com/dograh-hq/dograh`
+- Upstream `main` observed at planning start: `4e6cb22b98e11a256b7066773699b0b6f1a5d12f`
+- Local reviewed archive: `/home/shrenil/Downloads/dograh-main`
+- Local archive limitation: it contains no `.git` directory, so its exact revision is unknown.
+- License observed in the archive: BSD 2-Clause, copyright 2025 Zansat Technologies Private
+  Limited.
+
+No source file is to be copied from the unversioned archive. Behaviour adapted from upstream
+must be reimplemented behind Acalys contracts. Any future direct derivation requires a pinned
+checkout and preservation of the applicable copyright and license notice.
+
+## Delivery milestones
+
+### T0 — Safety baseline
+
+- [x] Dedicated implementation branch.
+- [x] Source provenance and architectural guardrails recorded.
+- [x] Inbound admissions reserve durable organization capacity atomically.
+- [x] Carrier answer failure, bridge failure, runtime termination, and Call termination release
+  inbound capacity idempotently.
+- [ ] Reconcile complete post-answer carrier lifecycle and facts.
+- [ ] Terminalize inbound Call history with the runtime/carrier lifecycle.
+- [ ] Deconfigure carrier and LiveKit resources before phone-number credential erasure.
+- [ ] Make UI provider availability capability-driven.
+
+### T1 — Provider account and capability foundation
+
+- [ ] Versioned encrypted telephony provider accounts.
+- [ ] Safe migration from credentials duplicated per phone number.
+- [ ] Typed provider registry and capability matrix.
+- [ ] Credential validation adapters.
+- [ ] Provider webhook authentication and normalized event contracts.
+- [ ] Frozen carrier account, secret version, caller number, and SIP binding on each phone Call.
+
+### T2 — Outbound SIP control plane
+
+- [ ] LiveKit outbound-trunk desired-state specification.
+- [ ] Durable outbound-trunk bindings with ownership metadata and desired revision.
+- [ ] Idempotent create/adopt/repair/rotate/deprovision reconciliation.
+- [ ] Twilio Elastic SIP termination configuration.
+- [ ] Provider-safe timeout, retry, and ambiguous-result handling.
+
+### T3 — Outbound calling
+
+- [ ] Durable outbound attempt state machine.
+- [ ] Runtime/room readiness before dialing.
+- [ ] Deterministic SIP participant identity and duplicate-dial prevention.
+- [ ] Ringing, answer, busy, no-answer, cancellation, hangup, and maximum-duration handling.
+- [ ] Answering-machine evidence and voicemail behaviour.
+- [ ] Per-organization rate, concurrency, destination, and spend controls.
+- [ ] Twilio sandbox and real-PSTN certification.
+
+### T4 — Carrier event ledger and billing facts
+
+- [ ] Signature-first raw-body webhook ingress.
+- [ ] Provider event ID or canonical digest deduplication.
+- [ ] Monotonic status reconciliation for delayed and reordered callbacks.
+- [ ] Duration, SIP response, answered-by, and carrier cost facts.
+- [ ] Redacted forensic retention policy.
+- [ ] Usage and invoice reconciliation.
+
+### T5 — In-call controls
+
+- [ ] Hangup tool.
+- [ ] DTMF tool with validation, pacing, rate limits, and audit policy.
+- [ ] Durable cold-transfer operation using LiveKit SIP transfer.
+- [ ] Warm transfer with a separately dialled human participant and failure recovery.
+- [ ] Transfer policy, destination authorization, and toll-fraud protection.
+
+### T6 — Provider breadth
+
+- [ ] Telnyx voice certification.
+- [ ] Vonage voice certification.
+- [ ] Plivo based on customer demand.
+- [ ] BYO SIP/Asterisk track.
+- [ ] Capability-driven UI and provider health reporting.
+
+### T7 — Messaging and number lifecycle
+
+- [ ] Number search, purchase/import, assignment, release, and porting states.
+- [ ] SMS/MMS send, receive, delivery events, opt-out enforcement, and country compliance.
+- [ ] Fallback destination semantics.
+- [ ] Emergency calling and regulated-number policies explicitly supported or explicitly refused.
+
+### T8 — SaaS operations and production acceptance
+
+- [ ] Organization entitlements and plan limits.
+- [ ] Provider/account/number health dashboards.
+- [ ] Stuck-call, drift, callback-lag, cost, transfer, and duplicate-dial alerts.
+- [ ] Canary flags by provider and organization.
+- [ ] Real-PSTN failure matrix and disaster-recovery runbooks.
+- [ ] Security review, load test, chaos test, and billing reconciliation sign-off.
+
+## Phase acceptance rule
+
+A checkbox means implementation, database invariants, automated tests, and operational evidence
+exist on this branch. It does not mean a provider is production-supported. Production support is
+declared only after sandbox and real-PSTN certification, monitoring, rollback, and runbook gates
+all pass.
