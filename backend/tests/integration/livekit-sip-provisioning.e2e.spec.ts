@@ -21,6 +21,7 @@ import type {
   CarrierNumberDesiredState, CarrierNumberObservation,
 } from "../../src/modules/telephony/carrier-number-spec.js";
 import { TelephonyMaintenanceConsumer } from "../../src/modules/telephony/telephony-maintenance.consumer.js";
+import { TelephonyDeprovisioningService } from "../../src/modules/telephony/telephony-deprovisioning.service.js";
 import { json, signup } from "../helpers/files-kb-fixtures.js";
 
 /**
@@ -170,6 +171,7 @@ describe.sequential("livekit sip provisioning", () => {
   let encryption: EncryptionService;
   let bindings: LiveKitSipBindingService;
   let provisioning: TelephonyProvisioningService;
+  let deprovisioning: TelephonyDeprovisioningService;
   let carriers: CarrierNumberProvisioningService;
 
   /** One fake project per LiveKit server url, so cross-project isolation is observable. */
@@ -179,6 +181,7 @@ describe.sequential("livekit sip provisioning", () => {
 
   let platformOrgId: string;
   let platformNumberId: string;
+  let platformCookie: string;
 
   const projectFor = (url: string): FakeLiveKitProject => {
     const existing = projects.get(url);
@@ -273,6 +276,7 @@ describe.sequential("livekit sip provisioning", () => {
     encryption = app.get(EncryptionService);
     bindings = app.get(LiveKitSipBindingService);
     provisioning = app.get(TelephonyProvisioningService);
+    deprovisioning = app.get(TelephonyDeprovisioningService);
     carriers = app.get(CarrierNumberProvisioningService);
 
     /**
@@ -303,6 +307,7 @@ describe.sequential("livekit sip provisioning", () => {
     const [org] = await sql<{ id: string }[]>`SELECT id FROM organizations ORDER BY created_at LIMIT 1`;
     platformOrgId = org!.id;
     expect(owner.cookie).toBeTruthy();
+    platformCookie = owner.cookie;
     platformNumberId = await registerNumber(platformOrgId, "+14155551001");
   });
 
@@ -808,6 +813,207 @@ describe.sequential("livekit sip provisioning", () => {
         `;
       }
       expect(await carriers.isCarrierReady(platformOrgId, platformNumberId)).toBe(true);
+    });
+  });
+
+  describe("durable teardown before credential erasure", () => {
+    const requestDelete = (cookie: string, phoneNumberId: string) => app.getHttpAdapter().getInstance().inject({
+      method: "DELETE",
+      url: `/dashboard/v1/phone-numbers/${phoneNumberId}`,
+      headers: { cookie, "if-match": '"1"' },
+    });
+
+    it("does not clear a previous vendor when a number is deleted before provisioning", async () => {
+      const numberId = await registerNumber(platformOrgId, "+14155551079");
+      const before = { ...carrier.numbers.get("+14155551079")! };
+      expect((await requestDelete(platformCookie, numberId)).statusCode).toBe(204);
+
+      await app.get(TelephonyMaintenanceConsumer).runOnce("telephony-delete-unprovisioned");
+
+      expect(carrier.numbers.get("+14155551079")).toEqual(before);
+      const [done] = await sql<Array<Record<string, any>>>`
+        SELECT provider_secret_ciphertext, deprovisioned_at FROM phone_numbers WHERE id = ${numberId}
+      `;
+      expect(done!.provider_secret_ciphertext).toBeNull();
+      expect(done!.deprovisioned_at).not.toBeNull();
+    });
+
+    it("uses frozen route ownership after the deployment public URL changes", async () => {
+      const numberId = await registerNumber(platformOrgId, "+14155551083");
+      expect((await provisioning.provisionNumber(platformOrgId, numberId)).ready).toBe(true);
+      const oldVoice = `https://old-deployment.example/carrier/twilio/voice/${numberId}#rp=5xx,ct,rt&rc=2&ct=5000&rt=15000`;
+      const oldStatus = `https://old-deployment.example/carrier/twilio/status/${numberId}#rp=5xx,ct,rt&rc=2&ct=5000&rt=15000`;
+      const observed = carrier.numbers.get("+14155551083")!;
+      carrier.numbers.set("+14155551083", {
+        ...observed,
+        voiceUrl: oldVoice,
+        statusCallback: oldStatus,
+      });
+      // Simulate a number that the previous deployment read back before the configured public
+      // base URL rotated. The exact frozen URLs, not today's environment, prove ownership.
+      await sql`
+        UPDATE phone_numbers
+           SET carrier_owned_voice_url = ${oldVoice},
+               carrier_owned_status_callback = ${oldStatus}
+         WHERE id = ${numberId}
+      `;
+
+      expect((await requestDelete(platformCookie, numberId)).statusCode).toBe(204);
+      await app.get(TelephonyMaintenanceConsumer).runOnce("telephony-delete-old-base-url");
+
+      expect(carrier.numbers.get("+14155551083")).toMatchObject({
+        voiceUrl: "",
+        statusCallback: "",
+      });
+      const [done] = await sql<Array<Record<string, any>>>`
+        SELECT provider_secret_ciphertext, deprovisioned_at FROM phone_numbers WHERE id = ${numberId}
+      `;
+      expect(done).toMatchObject({ provider_secret_ciphertext: null });
+      expect(done!.deprovisioned_at).not.toBeNull();
+    });
+
+    it("clears carrier routing but retains a LiveKit binding another number still uses", async () => {
+      const numberId = await registerNumber(platformOrgId, "+14155551080");
+      expect((await provisioning.provisionNumber(platformOrgId, numberId)).ready).toBe(true);
+      const bindingId = await platformBindingId();
+      const response = await requestDelete(platformCookie, numberId);
+      expect(response.statusCode, response.body).toBe(204);
+
+      const [pending] = await sql<Array<Record<string, any>>>`
+        SELECT provider_secret_ciphertext, deletion_requested_at, deprovisioned_at
+          FROM phone_numbers WHERE id = ${numberId}
+      `;
+      expect(pending!.provider_secret_ciphertext).toBeTruthy();
+      expect(pending!.deletion_requested_at).not.toBeNull();
+      expect(pending!.deprovisioned_at).toBeNull();
+
+      await app.get(TelephonyMaintenanceConsumer).runOnce("telephony-delete-shared");
+
+      const released = carrier.numbers.get("+14155551080")!;
+      expect(released).toMatchObject({ voiceUrl: "", statusCallback: "", voiceApplicationSid: "", trunkSid: "" });
+      const [done] = await sql<Array<Record<string, any>>>`
+        SELECT provider_secret_ciphertext, deprovisioned_at FROM phone_numbers WHERE id = ${numberId}
+      `;
+      expect(done!.provider_secret_ciphertext).toBeNull();
+      expect(done!.deprovisioned_at).not.toBeNull();
+      const binding = await bindingRow(bindingId);
+      expect(binding!.status).toBe("ready");
+      expect(projectFor("wss://platform.livekit.cloud").trunks.size).toBe(1);
+      expect(projectFor("wss://platform.livekit.cloud").rules.size).toBe(1);
+    });
+
+    it("deletes the rule then trunk when the final number leaves an isolated project", async () => {
+      const owner = await signup(app, "sip-delete-last@example.com", "Delete Last Org");
+      const [org] = await sql<{ id: string }[]>`
+        SELECT id FROM organizations WHERE name = 'Delete Last Org' LIMIT 1
+      `;
+      const orgId = org!.id;
+      const projectUrl = "wss://rotate.livekit.cloud";
+      await storeOrganizationProject(orgId, projectUrl);
+      const numberId = await registerNumber(orgId, "+14155551081");
+      const provisioned = await provisioning.provisionNumber(orgId, numberId);
+      expect(provisioned.ready, JSON.stringify(provisioned)).toBe(true);
+      const binding = await liveBindingForOrg(orgId);
+      expect(binding).toBeTruthy();
+
+      const response = await requestDelete(owner.cookie, numberId);
+      expect(response.statusCode, response.body).toBe(204);
+      await app.get(TelephonyMaintenanceConsumer).runOnce("telephony-delete-last");
+
+      expect(projectFor(projectUrl).rules.size).toBe(0);
+      expect(projectFor(projectUrl).trunks.size).toBe(0);
+      const retired = await bindingRow(binding!.id);
+      expect(retired).toMatchObject({ status: "deleted", remote_inbound_trunk_id: null, remote_dispatch_rule_id: null });
+      expect(retired!.retired_at).not.toBeNull();
+      const [number] = await sql<Array<Record<string, any>>>`
+        SELECT provider_secret_ciphertext, deprovisioned_at FROM phone_numbers WHERE id = ${numberId}
+      `;
+      expect(number!.provider_secret_ciphertext).toBeNull();
+      expect(number!.deprovisioned_at).not.toBeNull();
+    });
+
+    it("retires a final binding during a live call and the sweep deletes it after drain", async () => {
+      const owner = await signup(app, "sip-delete-after-drain@example.com", "Delete After Drain Org");
+      const [org] = await sql<{ id: string }[]>`
+        SELECT id FROM organizations WHERE name = 'Delete After Drain Org' LIMIT 1
+      `;
+      const orgId = org!.id;
+      const projectUrl = "wss://crashed.livekit.cloud";
+      await storeOrganizationProject(orgId, projectUrl);
+      const numberId = await registerNumber(orgId, "+14155551084");
+      expect((await provisioning.provisionNumber(orgId, numberId)).ready).toBe(true);
+      const binding = await liveBindingForOrg(orgId);
+      expect(binding).toBeTruthy();
+      await sql`
+        INSERT INTO inbound_call_admissions (
+          id, provider, provider_call_id, state, org_id, phone_number_id, call_id,
+          sip_binding_id, admitted_at
+        )
+        VALUES (
+          'inadm_delete_drain', 'twilio', 'CA_delete_drain', 'admitted',
+          ${orgId}, ${numberId}, 'call_delete_drain', ${binding!.id}, clock_timestamp()
+        )
+      `;
+
+      expect((await requestDelete(owner.cookie, numberId)).statusCode).toBe(204);
+      await app.get(TelephonyMaintenanceConsumer).runOnce("telephony-delete-during-call");
+
+      const retained = await bindingRow(binding!.id);
+      expect(retained).toMatchObject({ status: "delete_pending" });
+      expect(retained!.retired_at).not.toBeNull();
+      expect(projectFor(projectUrl).trunks.size).toBe(1);
+      expect(projectFor(projectUrl).rules.size).toBe(1);
+
+      await sql`
+        UPDATE inbound_call_admissions
+           SET state = 'answer_requested',
+               answer_requested_at = clock_timestamp(),
+               updated_at = clock_timestamp()
+         WHERE id = 'inadm_delete_drain'
+      `;
+      await sql`
+        UPDATE inbound_call_admissions
+           SET state = 'answer_failed',
+               failure_code = 'test_call_drained',
+               updated_at = clock_timestamp()
+         WHERE id = 'inadm_delete_drain'
+      `;
+      await sql`
+        UPDATE livekit_sip_bindings
+           SET last_reconciled_at = NULL
+         WHERE id = ${binding!.id}
+      `;
+      await app.get(TelephonyMaintenanceConsumer).runOnce("telephony-delete-after-call");
+
+      expect(projectFor(projectUrl).rules.size).toBe(0);
+      expect(projectFor(projectUrl).trunks.size).toBe(0);
+      expect(await bindingRow(binding!.id)).toMatchObject({ status: "deleted" });
+    });
+
+    it("retains the credential when the carrier refuses teardown", async () => {
+      const owner = await signup(app, "sip-delete-denied@example.com", "Delete Denied Org");
+      const [org] = await sql<{ id: string }[]>`
+        SELECT id FROM organizations WHERE name = 'Delete Denied Org' LIMIT 1
+      `;
+      const numberId = await registerNumber(org!.id, "+14155551082");
+      expect((await provisioning.provisionNumber(org!.id, numberId)).ready).toBe(true);
+      expect((await requestDelete(owner.cookie, numberId)).statusCode).toBe(204);
+
+      carrier.refuse = "permission";
+      await app.get(TelephonyMaintenanceConsumer).runOnce("telephony-delete-denied");
+      const [blocked] = await sql<Array<Record<string, any>>>`
+        SELECT provider_secret_ciphertext, deprovisioned_at FROM phone_numbers WHERE id = ${numberId}
+      `;
+      expect(blocked!.provider_secret_ciphertext).toBeTruthy();
+      expect(blocked!.deprovisioned_at).toBeNull();
+      const [job] = await sql<Array<Record<string, any>>>`
+        SELECT state, last_error_code FROM durable_jobs
+         WHERE kind = 'telephony.number.deprovision' AND payload->>'phoneNumberId' = ${numberId}
+      `;
+      expect(job).toMatchObject({ state: "dead_letter", last_error_code: "carrier_release_permission_denied" });
+
+      carrier.refuse = "none";
+      expect((await deprovisioning.deprovisionNumber(org!.id, numberId)).kind).toBe("complete");
     });
   });
 

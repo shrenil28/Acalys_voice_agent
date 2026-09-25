@@ -10,7 +10,7 @@ import {
   type CarrierNumberAdminPort,
 } from "./carrier-number-admin.port.js";
 import {
-  carrierNumberDesiredState, carrierNumberMismatches, carrierNumberRevision,
+  carrierNumberDesiredState, carrierNumberMismatches, carrierNumberReleasedState, carrierNumberRevision,
 } from "./carrier-number-spec.js";
 import { TwilioNumberAdminAdapter } from "./twilio-number-admin.adapter.js";
 
@@ -21,6 +21,12 @@ export type CarrierProvisionOutcome =
   /** Retryable. The carrier could not be reached, which says nothing about the number. */
   | { readonly kind: "unavailable"; readonly phoneNumberId: string }
   | { readonly kind: "absent" };
+
+export type CarrierReleaseOutcome =
+  | { readonly kind: "released"; readonly phoneNumberId: string }
+  | { readonly kind: "blocked"; readonly phoneNumberId: string; readonly code: string }
+  | { readonly kind: "unavailable"; readonly phoneNumberId: string }
+  | { readonly kind: "absent"; readonly phoneNumberId: string };
 
 /** Built per number, because the credential is per number. Replaced in tests. */
 export type CarrierAdminFactory = (input: {
@@ -129,6 +135,10 @@ export class CarrierNumberProvisioningService {
         carrierProvisioningStatus: "ready",
         carrierDesiredRevision: revision,
         carrierObservedRevision: revision,
+        // Persist the exact provider identity, not merely its hash. Deployment URLs rotate;
+        // deletion still has to recognize and remove the route the previous deployment wrote.
+        carrierOwnedVoiceUrl: after.voiceUrl,
+        carrierOwnedStatusCallback: after.statusCallback,
         carrierFailureCode: null,
         carrierReconciledAt: sql`clock_timestamp()`,
       }).where(eq(phoneNumbers.id, phoneNumberId));
@@ -151,6 +161,92 @@ export class CarrierNumberProvisioningService {
         return { kind: "unavailable", phoneNumberId };
       }
       return this.record(phoneNumberId, "failed", revision, "carrier_provisioning_failed");
+    }
+  }
+
+  /**
+   * Remove every Acalys routing authority from a deleted registration and read it back.
+   *
+   * The encrypted credential is deliberately still present when this runs. The caller erases
+   * it only after `released`/`absent`; permission and availability failures retain the only
+   * authority capable of retrying or repairing the remote configuration.
+   */
+  async release(orgId: string, phoneNumberId: string): Promise<CarrierReleaseOutcome> {
+    const [row] = await this.database.db.select().from(phoneNumbers).where(and(
+      eq(phoneNumbers.orgId, orgId),
+      eq(phoneNumbers.id, phoneNumberId),
+    )).limit(1);
+    if (!row || row.registrationStatus !== "requires_setup" || !row.number) {
+      return { kind: "absent", phoneNumberId };
+    }
+    if (!row.deletedAt || !row.deletionRequestedAt || row.deprovisionedAt) {
+      return { kind: "blocked", phoneNumberId, code: "deletion_not_pending" };
+    }
+
+    const credentials = this.decryptCredentials(row);
+    if (!credentials) {
+      return { kind: "blocked", phoneNumberId, code: "carrier_credentials_undecryptable" };
+    }
+    const admin = this.admins({
+      provider: row.provider,
+      accountSid: credentials.accountSid,
+      authToken: credentials.authToken,
+    });
+    const desired = carrierNumberReleasedState();
+    try {
+      const before = await admin.observe(row.number);
+      // A number absent from this account cannot still route through its configuration here.
+      if (!before) return { kind: "absent", phoneNumberId };
+      const ownershipCandidates = [];
+      if (row.carrierOwnedVoiceUrl && row.carrierOwnedStatusCallback) {
+        ownershipCandidates.push({
+          ...carrierNumberReleasedState(),
+          voiceUrl: row.carrierOwnedVoiceUrl,
+          statusCallback: row.carrierOwnedStatusCallback,
+        });
+      }
+      const config = env();
+      if (config.TELEPHONY_PUBLIC_BASE_URL !== "") {
+        ownershipCandidates.push(carrierNumberDesiredState({
+          publicBaseUrl: config.TELEPHONY_PUBLIC_BASE_URL,
+          phoneNumberId,
+        }));
+      }
+      const owned = ownershipCandidates.find((candidate) =>
+        before.voiceUrl === candidate.voiceUrl || before.statusCallback === candidate.statusCallback,
+      );
+      if (!owned) {
+        // Imported and deleted before provisioning, or deliberately repointed by its owner.
+        // Clearing that record would destroy somebody else's route, not detach Acalys.
+        return { kind: "released", phoneNumberId };
+      }
+      const ownershipDrift = carrierNumberMismatches(owned, before);
+      if (ownershipDrift.length > 0) {
+        // We own at least one route but no longer own the complete observed configuration.
+        // A whole-record update could erase a concurrent application/trunk or another vendor's
+        // fallback, so retain credentials and require reconciliation rather than guessing.
+        return {
+          kind: "blocked",
+          phoneNumberId,
+          code: `carrier_release_drift:${ownershipDrift[0]}`,
+        };
+      }
+      if (carrierNumberMismatches(desired, before).length > 0) {
+        await admin.apply(before.sid, desired);
+      }
+      const after = await admin.observe(row.number);
+      if (!after) return { kind: "absent", phoneNumberId };
+      const mismatches = carrierNumberMismatches(desired, after);
+      return mismatches.length === 0
+        ? { kind: "released", phoneNumberId }
+        : { kind: "blocked", phoneNumberId, code: `carrier_release_not_applied:${mismatches[0]}` };
+    } catch (error) {
+      if (error instanceof CarrierNumberGoneError) return { kind: "absent", phoneNumberId };
+      if (error instanceof CarrierUnavailableError) return { kind: "unavailable", phoneNumberId };
+      if (error instanceof CarrierPermissionError) {
+        return { kind: "blocked", phoneNumberId, code: "carrier_release_permission_denied" };
+      }
+      return { kind: "blocked", phoneNumberId, code: "carrier_release_failed" };
     }
   }
 

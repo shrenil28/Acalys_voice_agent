@@ -7,3 +7,4 @@
  * them: the whole design of this slice is that provisioning happens on a worker.
  */
 export const TELEPHONY_NUMBER_PROVISION_JOB_KIND = "telephony.number.provision";
+export const TELEPHONY_NUMBER_DEPROVISION_JOB_KIND = "telephony.number.deprovision";

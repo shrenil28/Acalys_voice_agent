@@ -7,6 +7,8 @@ import { InboundRuntimeBridgeService } from "../calls/inbound/inbound-runtime-br
 import {
   TELEPHONY_NUMBER_PROVISION_JOB_KIND, TelephonyProvisioningService,
 } from "./telephony-provisioning.service.js";
+import { TELEPHONY_NUMBER_DEPROVISION_JOB_KIND } from "./telephony-jobs.js";
+import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.service.js";
 
 /**
  * The process that keeps telephony configuration true.
@@ -39,6 +41,7 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
   constructor(
     private readonly jobs: DurableJobService,
     private readonly provisioning: TelephonyProvisioningService,
+    private readonly deprovisioning: TelephonyDeprovisioningService,
     private readonly callbacks: InboundCallbackService,
     private readonly bridge: InboundRuntimeBridgeService,
   ) {}
@@ -92,6 +95,7 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     const config = env();
     await this.jobs.recoverExpired({ limit: 50 });
     await this.consumeProvisioning(workerId);
+    await this.consumeDeprovisioning(workerId);
     await this.reconcileBindings(config.TELEPHONY_SIP_RECONCILE_INTERVAL_MS);
     await this.settleUnanswered(config.TELEPHONY_ANSWER_SETTLE_TIMEOUT_SECONDS);
     await this.settleUnbridged(config.TELEPHONY_BRIDGE_SETTLE_TIMEOUT_SECONDS);
@@ -149,6 +153,46 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
       code: outcome.code ?? `telephony_not_ready:${outcome.sip}:${outcome.carrier}`,
       message: `sip=${outcome.sip} carrier=${outcome.carrier}`,
       retryable: outcome.retryable,
+    });
+  }
+
+  private async consumeDeprovisioning(workerId: string): Promise<void> {
+    const claim = await this.jobs.claimNext(TELEPHONY_NUMBER_DEPROVISION_JOB_KIND, workerId, {
+      leaseMs: 120_000,
+    });
+    if (!claim) return;
+    try {
+      await this.runDeprovisioning(claim);
+    } catch (error) {
+      await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+        code: "worker_fault",
+        message: error instanceof Error ? error.name : "unknown",
+        retryable: true,
+      }).catch(() => {});
+    }
+  }
+
+  private async runDeprovisioning(claim: DurableJobClaim): Promise<void> {
+    const phoneNumberId = typeof claim.payload.phoneNumberId === "string"
+      ? claim.payload.phoneNumberId
+      : null;
+    if (!phoneNumberId) {
+      await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+        code: "invalid_payload",
+        message: "Telephony deprovisioning payload has no phoneNumberId.",
+        retryable: false,
+      });
+      return;
+    }
+    const outcome = await this.deprovisioning.deprovisionNumber(claim.orgId, phoneNumberId);
+    if (outcome.kind === "complete") {
+      await this.jobs.reportSuccess(claim.orgId, claim.jobId, claim.leaseToken, { sip: outcome.sip });
+      return;
+    }
+    await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+      code: outcome.code,
+      message: outcome.code,
+      retryable: outcome.kind === "retry",
     });
   }
 

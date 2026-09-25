@@ -53,7 +53,8 @@ checkout and preservation of the applicable copyright and license notice.
   inbound capacity idempotently.
 - [x] Reconcile authenticated carrier answer and terminal statuses into monotonic Call history.
 - [x] Terminalize inbound Call history from carrier, bridge recovery, and runtime completion.
-- [ ] Deconfigure carrier and LiveKit resources before phone-number credential erasure.
+- [x] Deconfigure owned carrier routes and unused LiveKit resources before phone-number
+  credential erasure, with durable retries and shared-binding/live-call retention.
 - [ ] Make UI provider availability capability-driven.
 
 ### T1 — Provider account and capability foundation

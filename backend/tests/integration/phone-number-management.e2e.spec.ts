@@ -91,7 +91,7 @@ describe("Phone number management with PostgreSQL", () => {
     expect((await request("GET", url)).json().revision).toBe(2);
   });
 
-  it("soft-deletes history, erases credentials and never resurrects on replay", async () => {
+  it("soft-deletes immediately but retains credentials behind a durable deprovision job", async () => {
     const key = crypto.randomUUID();
     const created = await register("+14155550106", key);
     const id = created.json().id;
@@ -99,7 +99,21 @@ describe("Phone number management with PostgreSQL", () => {
     expect((await request("GET", `${endpoint}/${id}`)).statusCode).toBe(404);
     const [row] = await db`SELECT * FROM phone_numbers WHERE id = ${id}`;
     expect(row!.deleted_at).not.toBeNull();
-    expect(row!.provider_secret_ciphertext).toBeNull();
+    expect(row!.deletion_requested_at).not.toBeNull();
+    expect(row!.deprovisioned_at).toBeNull();
+    expect(row!.provider_secret_ciphertext).toBeTruthy();
+    const [job] = await db`
+      SELECT state FROM durable_jobs
+       WHERE kind = 'telephony.number.deprovision' AND payload->>'phoneNumberId' = ${id}
+    `;
+    expect(job!.state).toBe("pending");
+    // The database refuses the erase-first bug even if a future writer bypasses the service.
+    await expect(db`
+      UPDATE phone_numbers
+         SET provider_secret_ciphertext = NULL, provider_secret_iv = NULL,
+             provider_secret_tag = NULL, provider_secret_key_version = NULL
+       WHERE id = ${id}
+    `).rejects.toMatchObject({ code: "23514" });
     const replay = await register("+14155550106", key);
     expect(replay.json()).toEqual(created.json());
     expect((await request("GET", `${endpoint}/${id}`)).statusCode).toBe(404);

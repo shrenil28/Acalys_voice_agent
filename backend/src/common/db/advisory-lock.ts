@@ -58,6 +58,16 @@ export function runtimeSessionAdmissionKey(orgId: string, callId: string): strin
   return `acalys:runtime-session-admission:${orgId}:${callId}`;
 }
 
+/** Serializes carrier/SIP provisioning and teardown for one phone-number registration. */
+export function phoneNumberTelephonyOperationKey(orgId: string, phoneNumberId: string): string {
+  return `acalys:phone-number-telephony:${orgId}:${phoneNumberId}`;
+}
+
+/** Serializes lifecycle changes for one shared LiveKit SIP binding across number jobs. */
+export function livekitSipBindingOperationKey(bindingId: string): string {
+  return `acalys:livekit-sip-binding:${bindingId}`;
+}
+
 /**
  * Serialises recording convergence for one Call.
  *

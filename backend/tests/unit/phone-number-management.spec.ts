@@ -65,6 +65,8 @@ describe("Phone number registration boundary", () => {
       fallbackDestination: "",
       carrierProvisioningStatus: "not_provisioned", carrierDesiredRevision: null,
       carrierObservedRevision: null, carrierFailureCode: null, carrierReconciledAt: null,
+      carrierOwnedVoiceUrl: null, carrierOwnedStatusCallback: null,
+      telephonySipBindingId: null, deletionRequestedAt: null, deprovisionedAt: null,
       deletedAt: null, createdAt: new Date(0), updatedAt: new Date(0) });
     expect(presented.hasProviderCredentials).toBe(true);
     // Reachability is reported, and it is a different answer from `status`. A number can hold

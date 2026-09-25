@@ -104,6 +104,9 @@ export const PLATFORM_EVENTS = [
   { type: "phone_number.deleted", domain: "phone_numbers", aggregateType: "phone_number",
     label: "Phone number deleted", description: "Phone number registration deleted.",
     visibility: "customer", routingScope: "organization", webhookDeliverable: true },
+  { type: "phone_number.deprovisioned", domain: "phone_numbers", aggregateType: "phone_number",
+    label: "Phone number deprovisioned", description: "Remote telephony teardown completed.",
+    visibility: "internal", routingScope: "organization", webhookDeliverable: false },
 
   // --- Assistant folders -------------------------------------------------------------
   {

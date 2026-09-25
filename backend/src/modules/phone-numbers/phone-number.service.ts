@@ -8,7 +8,10 @@ import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import type { Principal } from "../../common/http/request-context.js";
 import { newId } from "../../common/security/ids.js";
-import { TELEPHONY_NUMBER_PROVISION_JOB_KIND } from "../telephony/telephony-jobs.js";
+import {
+  TELEPHONY_NUMBER_DEPROVISION_JOB_KIND,
+  TELEPHONY_NUMBER_PROVISION_JOB_KIND,
+} from "../telephony/telephony-jobs.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
 import { phoneNumberSecret, type ImportPhoneNumber, type PhoneNumberList, type UpdatePhoneNumber } from "./phone-number.schemas.js";
 import { phoneNumberSecretAad, phoneNumberServerHeaderAad } from "./phone-number-secret.js";
@@ -361,23 +364,29 @@ export class PhoneNumberService {
   async remove(orgId: string, id: string, revision: number, context: Context) {
     await this.database.db.transaction(async (tx) => {
       const row = await this.lock(tx, orgId, id, revision);
-      if (row.registrationStatus !== "requires_setup") {
-        throw Errors.conflict("PHONE_NUMBER_RELEASE_REQUIRED", "This existing endpoint must be released through its provider before removal.");
-      }
       // Header values are secret material of the same kind as the carrier credentials, so
       // removal erases them too. A soft delete leaves the row in place, and ON DELETE CASCADE
       // never fires for it -- header ciphertext would otherwise outlive the registration that
       // gave it meaning, with nothing left able to read or rotate it.
       await tx.delete(phoneNumberServerHeaders)
         .where(and(eq(phoneNumberServerHeaders.orgId, orgId), eq(phoneNumberServerHeaders.phoneNumberId, id)));
-      await tx.update(phoneNumbers).set({ deletedAt: sql`clock_timestamp()`, updatedAt: sql`clock_timestamp()`,
-        revision: row.revision + 1, providerSecretCiphertext: null, providerSecretIv: null,
-        providerSecretTag: null, providerSecretKeyVersion: null,
+      await tx.update(phoneNumbers).set({
+        deletedAt: sql`clock_timestamp()`,
+        deletionRequestedAt: sql`clock_timestamp()`,
+        updatedAt: sql`clock_timestamp()`,
+        revision: row.revision + 1,
+        // The carrier credential is intentionally retained. The deprovision worker needs it to
+        // clear and read back the remote route, and migration 0102 refuses erase-first deletion.
+        carrierProvisioningStatus: "pending",
+        carrierFailureCode: null,
         // The configuration is released with the registration: a detached credential can then
         // be deleted, and a removed number stops holding a route to a live Assistant.
         server: DEFAULT_PHONE_NUMBER_SERVER, serverCredentialId: null,
         inboundAssistantId: null, inboundSquadId: null, fallbackDestination: "",
       }).where(and(eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, id)));
+      // Provider outages can outlast an ordinary provisioning retry window. Keep teardown
+      // authority durable for roughly the full bounded-backoff horizon before operator review.
+      await this.enqueueTelephonyJob(tx, orgId, id, TELEPHONY_NUMBER_DEPROVISION_JOB_KIND, 100);
       await this.event(tx, context, orgId, id, "phone_number.deleted");
     });
   }
@@ -394,10 +403,20 @@ export class PhoneNumberService {
    * row this method's transaction commits is the row the response is rendered from.
    */
   private async enqueueTelephonyProvisioning(tx: Transaction, orgId: string, id: string): Promise<void> {
+    await this.enqueueTelephonyJob(tx, orgId, id, TELEPHONY_NUMBER_PROVISION_JOB_KIND);
+  }
+
+  private async enqueueTelephonyJob(
+    tx: Transaction,
+    orgId: string,
+    id: string,
+    kind: string,
+    maxAttempts = 8,
+  ): Promise<void> {
     await tx.execute(sql`
       INSERT INTO durable_jobs (id, org_id, kind, payload, max_attempts)
-      VALUES (${newId("durableJob")}, ${orgId}, ${TELEPHONY_NUMBER_PROVISION_JOB_KIND},
-              ${JSON.stringify({ phoneNumberId: id })}::jsonb, 8)
+      VALUES (${newId("durableJob")}, ${orgId}, ${kind},
+              ${JSON.stringify({ phoneNumberId: id })}::jsonb, ${maxAttempts})
     `);
   }
 

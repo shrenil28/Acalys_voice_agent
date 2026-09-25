@@ -11,6 +11,7 @@ import { LiveKitSipInboundTransport } from "./livekit-sip-inbound.transport.js";
 import { TelephonyMaintenanceConsumer } from "./telephony-maintenance.consumer.js";
 import { TelephonyProvisioningService } from "./telephony-provisioning.service.js";
 import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
+import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.service.js";
 
 /**
  * The telephony control plane.
@@ -53,6 +54,7 @@ import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
     LiveKitSipInboundTransport,
     CarrierNumberProvisioningService,
     TelephonyProvisioningService,
+    TelephonyDeprovisioningService,
     TelephonyMaintenanceConsumer,
     InboundCallbackService,
     InboundRuntimeBridgeService,
@@ -62,6 +64,7 @@ import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
     LiveKitSipInboundTransport,
     CarrierNumberProvisioningService,
     TelephonyProvisioningService,
+    TelephonyDeprovisioningService,
     TelephonyMaintenanceConsumer,
   ],
 })

@@ -63,6 +63,26 @@ export function carrierNumberDesiredState(input: {
   };
 }
 
+/**
+ * A number detached from Acalys without releasing the customer's carrier-owned asset.
+ *
+ * Every routing authority is cleared explicitly. Keeping the HTTP methods at their provider
+ * defaults avoids inventing an invalid empty enum value; with no URL, application, or trunk,
+ * there is nowhere for an inbound call to be delivered.
+ */
+export function carrierNumberReleasedState(): CarrierNumberDesiredState {
+  return {
+    voiceUrl: "",
+    voiceMethod: "POST",
+    voiceFallbackUrl: "",
+    voiceFallbackMethod: "POST",
+    statusCallback: "",
+    statusCallbackMethod: "POST",
+    voiceApplicationSid: "",
+    trunkSid: "",
+  };
+}
+
 export function carrierNumberRevision(desired: CarrierNumberDesiredState): string {
   const canonical = JSON.stringify([
     "carrier-number-config.v1",

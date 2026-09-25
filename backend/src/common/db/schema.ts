@@ -1077,6 +1077,14 @@ export const phoneNumbers = pgTable(
     carrierObservedRevision: text("carrier_observed_revision"),
     carrierFailureCode: text("carrier_failure_code"),
     carrierReconciledAt: timestamp("carrier_reconciled_at", { withTimezone: true, mode: "date" }),
+    /** Exact routes last observed after provisioning; teardown ownership survives base URL rotation. */
+    carrierOwnedVoiceUrl: text("carrier_owned_voice_url"),
+    carrierOwnedStatusCallback: text("carrier_owned_status_callback"),
+    /** Frozen provider identity used by durable teardown; the database owns its FK. */
+    telephonySipBindingId: text("telephony_sip_binding_id"),
+    /** Soft-delete intent. Provider credentials remain until deprovisionedAt is committed. */
+    deletionRequestedAt: timestamp("deletion_requested_at", { withTimezone: true, mode: "date" }),
+    deprovisionedAt: timestamp("deprovisioned_at", { withTimezone: true, mode: "date" }),
     providerSecretCiphertext: text("provider_secret_ciphertext"),
     providerSecretIv: text("provider_secret_iv"),
     providerSecretTag: text("provider_secret_tag"),
@@ -1116,6 +1124,10 @@ export const phoneNumbers = pgTable(
       .where(sql`${table.inboundAssistantId} IS NOT NULL`),
     index("phone_numbers_inbound_squad_idx").on(table.orgId, table.inboundSquadId)
       .where(sql`${table.inboundSquadId} IS NOT NULL`),
+    index("phone_numbers_telephony_sip_binding_idx").on(table.telephonySipBindingId)
+      .where(sql`${table.telephonySipBindingId} IS NOT NULL`),
+    index("phone_numbers_deprovision_pending_idx").on(table.deletionRequestedAt, table.id)
+      .where(sql`${table.deletionRequestedAt} IS NOT NULL AND ${table.deprovisionedAt} IS NULL`),
   ],
 );
 
@@ -1451,7 +1463,7 @@ export const livekitSipBindings = pgTable(
     observedRevision: text("observed_revision"),
 
     status: text("status").$type<
-      "pending" | "provisioning" | "ready" | "degraded" | "delete_pending" | "failed"
+      "pending" | "provisioning" | "ready" | "degraded" | "delete_pending" | "deleted" | "failed"
     >().notNull().default("pending"),
     failureCode: text("failure_code"),
     failureMessage: text("failure_message"),

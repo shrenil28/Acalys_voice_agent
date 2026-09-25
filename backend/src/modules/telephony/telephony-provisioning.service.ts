@@ -1,7 +1,8 @@
 import { Injectable } from "@nestjs/common";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
-import { phoneNumbers } from "../../common/db/schema.js";
+import { livekitSipBindings, phoneNumbers } from "../../common/db/schema.js";
+import { lockTextKeys, phoneNumberTelephonyOperationKey } from "../../common/db/advisory-lock.js";
 import { ApiError } from "../../common/errors/api-error.js";
 import { DurableJobService } from "../durable-jobs/durable-job.service.js";
 import { CarrierNumberProvisioningService } from "./carrier-number-provisioning.service.js";
@@ -63,6 +64,13 @@ export class TelephonyProvisioningService {
    * a failing one.
    */
   async provisionNumber(orgId: string, phoneNumberId: string): Promise<NumberProvisionOutcome> {
+    return this.database.db.transaction(async (tx) => {
+      await lockTextKeys(tx, [phoneNumberTelephonyOperationKey(orgId, phoneNumberId)]);
+      return this.provisionNumberLocked(orgId, phoneNumberId);
+    });
+  }
+
+  private async provisionNumberLocked(orgId: string, phoneNumberId: string): Promise<NumberProvisionOutcome> {
     const [row] = await this.database.db.select({
       id: phoneNumbers.id,
     }).from(phoneNumbers).where(and(
@@ -78,6 +86,18 @@ export class TelephonyProvisioningService {
     try {
       const ensured = await this.bindings.ensureForOrganization(orgId);
       bindingId = ensured.bindingId;
+      const mapped = await this.database.db.update(phoneNumbers).set({
+        telephonySipBindingId: bindingId,
+        updatedAt: sql`clock_timestamp()`,
+      }).where(and(
+        eq(phoneNumbers.orgId, orgId),
+        eq(phoneNumbers.id, phoneNumberId),
+        isNull(phoneNumbers.deletedAt),
+      )).returning({ id: phoneNumbers.id });
+      if (mapped.length === 0) {
+        if (ensured.created) await this.bindings.releaseIfUnused(bindingId);
+        return { phoneNumberId, sip: "absent", carrier: "absent", ready: false, retryable: false };
+      }
     } catch (error) {
       const code = error instanceof ApiError ? error.code.toLowerCase() : "sip_binding_unavailable";
       // A project that cannot be resolved, is not served, or has no known SIP endpoint. None
@@ -128,7 +148,7 @@ export class TelephonyProvisioningService {
          SET last_reconciled_at = clock_timestamp()
        WHERE id IN (
          SELECT id FROM livekit_sip_bindings
-          WHERE retired_at IS NULL
+          WHERE (retired_at IS NULL OR status = 'delete_pending')
             AND (last_reconciled_at IS NULL
                  OR last_reconciled_at < clock_timestamp() - make_interval(secs => ${staleAfterMs / 1000}))
           ORDER BY last_reconciled_at ASC NULLS FIRST
@@ -140,8 +160,16 @@ export class TelephonyProvisioningService {
     return (rows as unknown as Array<{ id: string }>).map((row) => row.id);
   }
 
-  /** Re-apply one binding. Drift is repaired; an unreachable project leaves it degraded. */
+  /** Re-apply a live binding, or finish a retired binding's durable provider teardown. */
   async reconcileBinding(bindingId: string): Promise<void> {
+    const [row] = await this.database.db.select({
+      status: livekitSipBindings.status,
+    }).from(livekitSipBindings).where(eq(livekitSipBindings.id, bindingId)).limit(1);
+    if (!row) return;
+    if (row.status === "delete_pending") {
+      await this.bindings.releaseIfUnused(bindingId);
+      return;
+    }
     await this.bindings.apply(bindingId);
   }
 
