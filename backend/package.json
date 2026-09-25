@@ -36,6 +36,7 @@
     "rotate:key": "tsx --env-file=.env src/bin/rotate-encryption-key.ts",
     "telephony:accounts:migrate": "tsx --env-file=.env src/bin/migrate-telephony-provider-accounts.ts",
     "telephony:accounts:migrate:prod": "node dist/bin/migrate-telephony-provider-accounts.js",
+    "telephony:matrix": "tsx scripts/render-telephony-capability-matrix.ts",
     "test:infra:up": "docker compose --profile test up -d --wait",
     "test:infra:down": "docker compose --profile test down",
     "structured-output:acceptance": "node --env-file=.env dist/bin/structured-output-acceptance.js"

@@ -1,5 +1,5 @@
 import { Injectable } from "@nestjs/common";
-import { and, asc, eq, gt, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { Database } from "../../common/db/database.js";
 import { auditEvents, phoneNumbers } from "../../common/db/schema.js";
@@ -7,10 +7,10 @@ import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import { newId } from "../../common/security/ids.js";
 import { decryptLegacyPhoneNumberSecret } from "./telephony-carrier-credential-resolver.js";
 import { adoptTelephonyProviderAccount } from "./telephony-provider-account-store.js";
-import { TwilioTelephonyCredentialsSchema } from "./telephony-provider-account.schemas.js";
+import { providersSupporting, telephonyCredentialSpec } from "../telephony/providers/telephony-provider-specs.js";
 
 export type LegacyCredentialPreflight = {
-  /** Active Twilio registrations still holding a private envelope. What `migrate` moves. */
+  /** Active registrations of an adoptable provider still holding a private envelope. What `migrate` moves. */
   readonly migratable: number;
   /** Deleted registrations whose teardown still needs their envelope. Left to finish as they are. */
   readonly awaitingTeardown: number;
@@ -42,9 +42,15 @@ export type LegacyCredentialMigrationSummary = {
   skipped: Record<LegacyCredentialSkipReason, number>;
 };
 
+/** Providers that hold carrier accounts AND ever wrote per-number envelopes. */
+function adoptableProviders(): string[] {
+  return providersSupporting("carrierAccount")
+    .filter((provider) => telephonyCredentialSpec(provider)?.legacyPhoneNumberEnvelope !== undefined);
+}
+
 const eligible = (): SQL => and(
   eq(phoneNumbers.registrationStatus, "requires_setup"),
-  eq(phoneNumbers.provider, "twilio"),
+  inArray(phoneNumbers.provider, adoptableProviders()),
   isNull(phoneNumbers.deletedAt),
   isNull(phoneNumbers.telephonyProviderAccountId),
   isNotNull(phoneNumbers.providerSecretCiphertext),
@@ -71,16 +77,20 @@ export class TelephonyProviderAccountMigrationService {
 
   async preflight(orgId?: string): Promise<LegacyCredentialPreflight> {
     const scope = orgId ? sql`AND org_id = ${orgId}` : sql``;
+    const providers = adoptableProviders();
+    const adoptable = providers.length === 0
+      ? sql`false`
+      : sql`provider IN (${sql.join(providers.map((provider) => sql`${provider}`), sql`, `)})`;
     const rows = await this.database.db.execute(sql`
       SELECT
         count(*) FILTER (
-          WHERE provider = 'twilio' AND deleted_at IS NULL AND provider_secret_ciphertext IS NOT NULL
+          WHERE ${adoptable} AND deleted_at IS NULL AND provider_secret_ciphertext IS NOT NULL
         )::int AS "migratable",
         count(*) FILTER (
           WHERE deleted_at IS NOT NULL AND deprovisioned_at IS NULL AND provider_secret_ciphertext IS NOT NULL
         )::int AS "awaitingTeardown",
         count(*) FILTER (
-          WHERE provider <> 'twilio' AND deleted_at IS NULL AND provider_secret_ciphertext IS NOT NULL
+          WHERE NOT ${adoptable} AND deleted_at IS NULL AND provider_secret_ciphertext IS NOT NULL
         )::int AS "unsupportedProvider",
         count(*) FILTER (
           WHERE deleted_at IS NULL AND telephony_provider_account_id IS NOT NULL
@@ -136,7 +146,8 @@ export class TelephonyProviderAccountMigrationService {
       if (!legacy) return { kind: "skipped" as const, phoneNumberId, reason: "credentials_unreadable" as const };
       // The account reader is stricter than the legacy one. Adopting a document it would later
       // refuse would turn a working number into one whose webhook is always rejected.
-      const compatible = TwilioTelephonyCredentialsSchema.safeParse(legacy);
+      const credentialSpec = telephonyCredentialSpec(row.provider)!;
+      const compatible = credentialSpec.versions[credentialSpec.currentVersion]!.safeParse(legacy);
       if (!compatible.success) {
         return { kind: "skipped" as const, phoneNumberId, reason: "credentials_incompatible" as const };
       }

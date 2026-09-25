@@ -74,7 +74,11 @@ checkout and preservation of the applicable copyright and license notice.
   through one resolver, and account deletion is refused until referencing numbers finish teardown.
 - [ ] Remove the legacy per-number credential read path once the migration `verify` passes in
   every environment.
-- [ ] Typed provider registry and capability matrix.
+- [x] Typed telephony provider registry and generated capability matrix: provider credential
+  schemas are explicitly versioned, stored documents retain their historical reader even when
+  new account operations are disabled, SDK adapters are bound by provider, capability
+  dependencies cover imported/purchased PSTN numbers plus SIP URI and trunk paths, and the
+  committed operator matrix is generated from the same registry enforced by services.
 - [ ] Credential validation adapters.
 - [ ] Provider webhook authentication and normalized event contracts.
 - [ ] Frozen carrier account, secret version, caller number, and SIP binding on each phone Call.

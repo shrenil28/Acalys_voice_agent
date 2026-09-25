@@ -11,7 +11,11 @@ import {
 import {
   carrierNumberDesiredState, carrierNumberMismatches, carrierNumberReleasedState, carrierNumberRevision,
 } from "./carrier-number-spec.js";
-import { TwilioNumberAdminAdapter } from "./twilio-number-admin.adapter.js";
+import { carrierNumberAdminFactory } from "./providers/telephony-provider-adapters.js";
+import {
+  telephonySupports,
+  type TelephonyProviderCredentials,
+} from "./providers/telephony-provider-specs.js";
 
 export type CarrierProvisionOutcome =
   | { readonly kind: "ready"; readonly phoneNumberId: string }
@@ -30,12 +34,15 @@ export type CarrierReleaseOutcome =
 /** Built per operation from the number's resolved carrier credentials. Replaced in tests. */
 export type CarrierAdminFactory = (input: {
   provider: string;
-  accountSid: string;
-  authToken: string;
+  credentials: TelephonyProviderCredentials;
 }) => CarrierNumberAdminPort;
 
-const defaultCarrierAdminFactory: CarrierAdminFactory = ({ accountSid, authToken }) =>
-  new TwilioNumberAdminAdapter(accountSid, authToken);
+/** The registry's adapter. Callers check `numberProvisioning` first, so absence is a bug. */
+const defaultCarrierAdminFactory: CarrierAdminFactory = ({ provider, credentials }) => {
+  const factory = carrierNumberAdminFactory(provider);
+  if (!factory) throw new Error(`No carrier number adapter is bound for ${provider}.`);
+  return factory(credentials);
+};
 
 /**
  * Making the carrier point at Acalys, and knowing whether it does.
@@ -91,9 +98,9 @@ export class CarrierNumberProvisioningService {
       // nothing Acalys is able to configure.
       return this.record(phoneNumberId, "requires_setup", null, "carrier_credentials_absent");
     }
-    if (row.provider !== "twilio") {
+    if (!telephonySupports(row.provider, "numberProvisioning")) {
       // Historical rows can name providers accepted before availability became authoritative.
-      // Never pass those credentials to the Twilio adapter merely because it is the only one.
+      // Never pass those credentials to another provider's adapter merely because one exists.
       return this.record(phoneNumberId, "failed", null, "carrier_adapter_unavailable");
     }
 
@@ -108,11 +115,7 @@ export class CarrierNumberProvisioningService {
     });
     const revision = carrierNumberRevision(desired);
 
-    const admin = this.admins({
-      provider: row.provider,
-      accountSid: credentials.accountSid,
-      authToken: credentials.authToken,
-    });
+    const admin = this.admins({ provider: row.provider, credentials });
 
     try {
       const before = await admin.observe(row.number);
@@ -185,7 +188,7 @@ export class CarrierNumberProvisioningService {
     if (!row.deletedAt || !row.deletionRequestedAt || row.deprovisionedAt) {
       return { kind: "blocked", phoneNumberId, code: "deletion_not_pending" };
     }
-    if (row.provider !== "twilio") {
+    if (!telephonySupports(row.provider, "numberProvisioning")) {
       return { kind: "blocked", phoneNumberId, code: "carrier_adapter_unavailable" };
     }
 
@@ -193,11 +196,7 @@ export class CarrierNumberProvisioningService {
     if (!credentials) {
       return { kind: "blocked", phoneNumberId, code: "carrier_credentials_undecryptable" };
     }
-    const admin = this.admins({
-      provider: row.provider,
-      accountSid: credentials.accountSid,
-      authToken: credentials.authToken,
-    });
+    const admin = this.admins({ provider: row.provider, credentials });
     const desired = carrierNumberReleasedState();
     try {
       const before = await admin.observe(row.number);

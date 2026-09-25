@@ -12,7 +12,7 @@ import {
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { newId } from "../../common/security/ids.js";
-import { providerSupportsPhoneNumberRegistration } from "../provider-catalog/provider-registry.js";
+import { telephonyCredentialSpec, telephonySupports } from "../telephony/providers/telephony-provider-specs.js";
 import { telephonyProviderAccountSecretAad } from "./telephony-provider-account-aad.js";
 import { decryptTelephonyProviderAccount, insertTelephonyProviderAccount } from "./telephony-provider-account-store.js";
 import {
@@ -42,7 +42,7 @@ function present(row: typeof telephonyProviderAccounts.$inferSelect) {
 export type ResolvedTelephonyProviderAccount = {
   id: string;
   orgId: string;
-  provider: "twilio";
+  provider: string;
   secretVersion: number;
   credentials: TelephonyProviderCredentials;
 };
@@ -91,7 +91,7 @@ export class TelephonyProviderAccountService {
             eq(providerCatalogEntries.kind, "phone"),
             eq(providerCatalogEntries.providerKey, input.provider),
           )).limit(1);
-        if (!providerSupportsPhoneNumberRegistration(input.provider) || catalogue?.enabled !== true) {
+        if (!telephonySupports(input.provider, "carrierAccount") || catalogue?.enabled !== true) {
           throw Errors.conflict(
             "TELEPHONY_PROVIDER_ACCOUNT_UNAVAILABLE",
             "This deployment has not certified account operations for that telephony provider.",
@@ -142,6 +142,13 @@ export class TelephonyProviderAccountService {
           "A telephony provider account cannot change provider during credential rotation.",
         );
       }
+      const credentialSpec = telephonyCredentialSpec(existing.providerKey);
+      if (!telephonySupports(existing.providerKey, "carrierAccount") || !credentialSpec) {
+        throw Errors.conflict(
+          "TELEPHONY_PROVIDER_ACCOUNT_UNAVAILABLE",
+          "This deployment no longer supports account operations for that telephony provider.",
+        );
+      }
 
       const encrypted = this.encryption.encrypt(
         serializeTelephonyProviderCredentials(input),
@@ -159,6 +166,8 @@ export class TelephonyProviderAccountService {
         secretIv: encrypted.iv,
         secretTag: encrypted.tag,
         encryptionKeyVersion: encrypted.keyVersion,
+        // A rotation is the one moment a stored document may move to the current schema.
+        credentialSchemaVersion: credentialSpec.currentVersion,
         secretVersion: nextVersion,
         secretRotatedAt: rotatedAt,
         updatedAt: sql`clock_timestamp()`,
@@ -255,7 +264,6 @@ export class TelephonyProviderAccountService {
     if (expectedSecretVersion !== undefined && row.secretVersion !== expectedSecretVersion) {
       throw Errors.conflict("TELEPHONY_PROVIDER_ACCOUNT_VERSION_CHANGED", "The account credentials have rotated.");
     }
-    if (row.providerKey !== "twilio") throw new Error("Unsupported stored telephony provider account.");
     return {
       id: row.id,
       orgId: row.orgId,

@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  parseTelephonyCredentials,
+  type TelephonyProviderCredentials,
+} from "../telephony/providers/telephony-provider-specs.js";
+import { TwilioCredentialsV1Schema } from "../telephony/providers/twilio/twilio-credentials.js";
 
 export function normalizeTelephonyProviderAccountName(value: string): string {
   return value.trim().normalize("NFKC").toLowerCase();
@@ -10,17 +15,13 @@ const AccountNameSchema = z.string().trim().min(1).max(120).refine(
   (value) => [...normalizeTelephonyProviderAccountName(value)].length <= 120,
   { message: "Name is too long after normalization." },
 );
-const SecretSchema = z.string().min(1).max(4096);
 
 /**
- * Provider-specific credentials are a closed union rather than an open JSON object. Adding a
- * carrier requires an explicit schema and adapter decision; unknown fields are never encrypted
- * and silently ignored.
+ * Provider-specific credentials are a closed union rather than an open JSON object, and each
+ * arm is the provider's CURRENT credential schema from the typed telephony registry. A test holds
+ * the arms equal to the providers whose `carrierAccount` capability is available.
  */
-export const TwilioTelephonyCredentialsSchema = z.object({
-  accountSid: z.string().regex(/^AC[0-9a-fA-F]{32}$/),
-  authToken: SecretSchema,
-}).strict();
+export const TwilioTelephonyCredentialsSchema = TwilioCredentialsV1Schema;
 
 export const CreateTelephonyProviderAccountSchema = z.discriminatedUnion("provider", [
   z.object({
@@ -40,7 +41,7 @@ export const RotateTelephonyProviderAccountSchema = z.discriminatedUnion("provid
 
 export type CreateTelephonyProviderAccount = z.infer<typeof CreateTelephonyProviderAccountSchema>;
 export type RotateTelephonyProviderAccount = z.infer<typeof RotateTelephonyProviderAccountSchema>;
-export type TelephonyProviderCredentials = z.infer<typeof TwilioTelephonyCredentialsSchema>;
+export type { TelephonyProviderCredentials };
 
 export function serializeTelephonyProviderCredentials(
   input: CreateTelephonyProviderAccount | RotateTelephonyProviderAccount,
@@ -48,8 +49,10 @@ export function serializeTelephonyProviderCredentials(
   return JSON.stringify(input.credentials);
 }
 
+/** Read a stored document with the reader for the schema version it was written under. */
 export function parseTelephonyProviderCredentials(
   provider: string,
+  schemaVersion: number,
   plaintext: string,
 ): TelephonyProviderCredentials {
   let parsed: unknown;
@@ -58,6 +61,5 @@ export function parseTelephonyProviderCredentials(
   } catch {
     throw new Error("Stored telephony provider credentials are not valid JSON.");
   }
-  if (provider === "twilio") return TwilioTelephonyCredentialsSchema.parse(parsed);
-  throw new Error(`No telephony credential schema is registered for provider ${provider}.`);
+  return parseTelephonyCredentials(provider, schemaVersion, parsed);
 }

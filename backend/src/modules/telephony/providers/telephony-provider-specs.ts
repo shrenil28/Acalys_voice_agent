@@ -1,0 +1,193 @@
+import type { z } from "zod";
+import {
+  capabilityAvailable,
+  TELEPHONY_CAPABILITIES,
+  unavailableMatrix,
+  type PhoneNumberRegistrationUnavailableReason,
+  type TelephonyCapability,
+  type TelephonyCapabilityMatrix,
+  type TelephonyCapabilityState,
+} from "./telephony-capabilities.js";
+import {
+  TwilioCredentialsV1Schema,
+  TwilioLegacyEnvelopeSchema,
+  type TwilioCredentials,
+} from "./twilio/twilio-credentials.js";
+
+/**
+ * The typed telephony provider registry: what each carrier is, how its credentials are shaped
+ * and versioned, and exactly which operations this deployment can perform with it.
+ *
+ * Services ask this registry rather than comparing provider keys. Adapters that need an SDK are
+ * bound separately in `telephony-provider-adapters.ts`, and tests hold the two together.
+ */
+
+export type TelephonyProviderCredentials = TwilioCredentials;
+
+export type TelephonyCredentialSpec = {
+  /** The version new and rotated credentials are written under. */
+  readonly currentVersion: number;
+  /** A reader per version ever written. Stored documents are parsed with their own version. */
+  readonly versions: Readonly<Record<number, z.ZodType<TelephonyProviderCredentials>>>;
+  /** Reader for pre-account per-number envelopes, for providers that ever had them. */
+  readonly legacyPhoneNumberEnvelope?: z.ZodType<TelephonyProviderCredentials>;
+  /** The carrier's own account identifier, compared against what a signed webhook claims. */
+  readonly accountIdentifier: (credentials: TelephonyProviderCredentials) => string;
+};
+
+export type TelephonyProviderSpec = {
+  readonly key: string;
+  readonly displayName: string;
+  /** Present exactly when `carrierAccount` is available. */
+  readonly credentials?: TelephonyCredentialSpec;
+  readonly capabilities: TelephonyCapabilityMatrix;
+};
+
+const TWILIO: TelephonyProviderSpec = {
+  key: "twilio",
+  displayName: "Twilio",
+  credentials: {
+    currentVersion: 1,
+    versions: { 1: TwilioCredentialsV1Schema },
+    legacyPhoneNumberEnvelope: TwilioLegacyEnvelopeSchema,
+    accountIdentifier: (credentials) => credentials.accountSid,
+  },
+  capabilities: {
+    carrierAccount: { status: "implemented" },
+    credentialValidation: { status: "unavailable", reasonCode: "not_implemented" },
+    numberImport: { status: "implemented" },
+    numberProvisioning: { status: "implemented" },
+    numberPurchase: { status: "unavailable", reasonCode: "not_implemented" },
+    sipUriRegistration: { status: "unavailable", reasonCode: "not_implemented" },
+    sipTrunkRegistration: { status: "unavailable", reasonCode: "not_implemented" },
+    inboundVoice: { status: "implemented" },
+    // Each of these stays unavailable until its own ledger checkpoint lands its adapter. Storing
+    // an SMS flag or accepting an outbound Call shape is not an adapter.
+    outboundVoice: { status: "unavailable", reasonCode: "not_implemented" },
+    voiceStatusCallbacks: { status: "implemented" },
+    answeringMachineDetection: { status: "unavailable", reasonCode: "not_implemented" },
+    dtmf: { status: "unavailable", reasonCode: "not_implemented" },
+    coldTransfer: { status: "unavailable", reasonCode: "not_implemented" },
+    warmTransfer: { status: "unavailable", reasonCode: "not_implemented" },
+    sms: { status: "unavailable", reasonCode: "not_implemented" },
+  },
+};
+
+export const TELEPHONY_PROVIDERS: readonly TelephonyProviderSpec[] = [
+  { key: "acalys", displayName: "Acalys", capabilities: unavailableMatrix("managed_number_adapter_unavailable") },
+  { key: "acalys-sip", displayName: "Acalys SIP", capabilities: unavailableMatrix("sip_uri_adapter_unavailable") },
+  TWILIO,
+  { key: "vonage", displayName: "Vonage", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
+  { key: "telnyx", displayName: "Telnyx", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
+  { key: "byo-sip", displayName: "Bring Your Own SIP", capabilities: unavailableMatrix("sip_trunk_adapter_unavailable") },
+];
+
+const BY_KEY: ReadonlyMap<string, TelephonyProviderSpec> = new Map(
+  TELEPHONY_PROVIDERS.map((spec) => [spec.key, spec]),
+);
+
+export function telephonyProviderSpec(providerKey: string): TelephonyProviderSpec | undefined {
+  return BY_KEY.get(providerKey);
+}
+
+/** An unknown provider fails closed with the same reason the catalogue already reports. */
+export function telephonyCapability(
+  providerKey: string,
+  capability: TelephonyCapability,
+): TelephonyCapabilityState<string> {
+  return telephonyProviderSpec(providerKey)?.capabilities[capability]
+    ?? { status: "unavailable", reasonCode: "provider_not_registered" };
+}
+
+export function telephonySupports(providerKey: string, capability: TelephonyCapability): boolean {
+  return capabilityAvailable(telephonyCapability(providerKey, capability));
+}
+
+export function providersSupporting(capability: TelephonyCapability): string[] {
+  return TELEPHONY_PROVIDERS.filter((spec) => capabilityAvailable(spec.capabilities[capability])).map((spec) => spec.key);
+}
+
+/**
+ * The persistent credential readers for a provider, independent from CURRENT availability.
+ *
+ * A provider may be disabled for new account operations while existing numbers still need its
+ * historical reader for authenticated callbacks and teardown. Removing readers is therefore a
+ * data-retirement migration, never a capability toggle.
+ */
+export function telephonyCredentialSpec(providerKey: string): TelephonyCredentialSpec | undefined {
+  return telephonyProviderSpec(providerKey)?.credentials;
+}
+
+/**
+ * Parse a stored credential document with the reader for the version it was written under.
+ * Throws for an unknown provider or version: an unreadable document must fail closed, not be
+ * reinterpreted by whichever schema happens to be current.
+ */
+export function parseTelephonyCredentials(
+  providerKey: string,
+  schemaVersion: number,
+  document: unknown,
+): TelephonyProviderCredentials {
+  const reader = telephonyCredentialSpec(providerKey)?.versions[schemaVersion];
+  if (!reader) throw new Error(`No telephony credential reader for ${providerKey} v${schemaVersion}.`);
+  return reader.parse(document);
+}
+
+/** The public catalogue shape, derived here so the two can never disagree. */
+export type PhoneNumberProviderCapabilities = {
+  readonly registration:
+    | { readonly available: true; readonly reasonCode: null }
+    | { readonly available: false; readonly reasonCode: PhoneNumberRegistrationUnavailableReason };
+  readonly inboundVoice: boolean;
+  readonly outboundVoice: boolean;
+  readonly sms: boolean;
+};
+
+export function phoneNumberCapabilitiesFor(providerKey: string): PhoneNumberProviderCapabilities {
+  const spec = telephonyProviderSpec(providerKey);
+  if (!spec) {
+    return {
+      registration: { available: false, reasonCode: "provider_not_registered" },
+      inboundVoice: false,
+      outboundVoice: false,
+      sms: false,
+    };
+  }
+  const numberImport = spec.capabilities.numberImport;
+  return {
+    registration: numberImport.status === "unavailable"
+      ? { available: false, reasonCode: numberImport.reasonCode }
+      : { available: true, reasonCode: null },
+    inboundVoice: capabilityAvailable(spec.capabilities.inboundVoice),
+    outboundVoice: capabilityAvailable(spec.capabilities.outboundVoice),
+    sms: capabilityAvailable(spec.capabilities.sms),
+  };
+}
+
+/** The operator-facing matrix, committed as docs/TELEPHONY_PROVIDER_CAPABILITY_MATRIX.md. */
+export function renderTelephonyCapabilityMatrix(): string {
+  const cell = (state: TelephonyCapabilityState<string>) =>
+    state.status === "unavailable" ? `— \`${state.reasonCode}\`` : state.status;
+  const header = ["Capability", ...TELEPHONY_PROVIDERS.map((spec) => spec.displayName)];
+  const rows = TELEPHONY_CAPABILITIES.map((capability) => [
+    `\`${capability}\``,
+    ...TELEPHONY_PROVIDERS.map((spec) => cell(spec.capabilities[capability])),
+  ]);
+  const line = (cells: readonly string[]) => `| ${cells.join(" | ")} |`;
+  return [
+    "# Telephony provider capability matrix",
+    "",
+    "Generated from `backend/src/modules/telephony/providers/telephony-provider-specs.ts` by",
+    "`npm run telephony:matrix`. Do not edit by hand; a unit test fails when this file drifts.",
+    "",
+    "- `implemented`: an adapter exists and passed this branch's automated acceptance. An operator",
+    "  may enable it. It is **not** a production-support claim.",
+    "- `certified`: sandbox and real-PSTN certification passed; the registry records the evidence.",
+    "- `—`: refused by the API and hidden by the dashboard, with the stable reason code shown.",
+    "",
+    line(header),
+    line(header.map(() => "---")),
+    ...rows.map(line),
+    "",
+  ].join("\n");
+}

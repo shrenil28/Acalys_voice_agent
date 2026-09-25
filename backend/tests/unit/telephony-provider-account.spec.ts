@@ -18,7 +18,7 @@ describe("telephony provider account contracts", () => {
       name: "Primary carrier",
       credentials,
     });
-    expect(parseTelephonyProviderCredentials("twilio", serializeTelephonyProviderCredentials(created)))
+    expect(parseTelephonyProviderCredentials("twilio", 1, serializeTelephonyProviderCredentials(created)))
       .toEqual(credentials);
     expect(() => CreateTelephonyProviderAccountSchema.parse({
       provider: "twilio",

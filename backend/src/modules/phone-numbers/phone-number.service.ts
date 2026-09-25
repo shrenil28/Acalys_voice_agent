@@ -22,17 +22,20 @@ import {
   TELEPHONY_NUMBER_PROVISION_JOB_KIND,
 } from "../telephony/telephony-jobs.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
-import { type ImportPhoneNumber, type PhoneNumberList, type UpdatePhoneNumber } from "./phone-number.schemas.js";
+import {
+  importInlineCredentials,
+  type ImportPhoneNumber,
+  type PhoneNumberList,
+  type UpdatePhoneNumber,
+} from "./phone-number.schemas.js";
+import { telephonySupports } from "../telephony/providers/telephony-provider-specs.js";
 import { phoneNumberServerHeaderAad } from "./phone-number-secret.js";
 import {
   adoptTelephonyProviderAccount,
   lockTelephonyProviderAccountForUse,
 } from "../telephony-provider-accounts/telephony-provider-account-store.js";
 import { hasCapability } from "../credentials/credential-policy.js";
-import {
-  phoneNumberProviderCapabilities,
-  providerSupportsPhoneNumberRegistration,
-} from "../provider-catalog/provider-registry.js";
+import { providerSupportsPhoneNumberRegistration } from "../provider-catalog/provider-registry.js";
 import {
   DEFAULT_PHONE_NUMBER_SERVER,
   mergePhoneNumberServerPatch,
@@ -146,8 +149,8 @@ export class PhoneNumberService {
             "This deployment has not certified phone-number registration for that provider.",
           );
         }
-        if (input.provider === "twilio" && input.smsEnabled
-          && phoneNumberProviderCapabilities(input.provider)?.sms !== true) {
+        const smsRequested = "smsEnabled" in input && input.smsEnabled;
+        if (smsRequested && !telephonySupports(input.provider, "sms")) {
           throw Errors.conflict(
             "PHONE_NUMBER_CAPABILITY_UNAVAILABLE",
             "SMS is not available for this phone provider in the current deployment.",
@@ -160,7 +163,7 @@ export class PhoneNumberService {
         const telephonyProviderAccountId = await this.resolveProviderAccount(tx, orgId, input, context);
         const id = newId("phoneNumber");
         const [row] = await tx.insert(phoneNumbers).values({ id, orgId, provider: input.provider,
-          number: input.number, name: input.label, smsEnabled: input.provider === "twilio" && input.smsEnabled,
+          number: input.number, name: input.label, smsEnabled: smsRequested,
           registrationStatus: "requires_setup",
           /**
            * Written with the row, not after it.
@@ -219,14 +222,14 @@ export class PhoneNumberService {
     input: ImportPhoneNumber,
     context: Context,
   ): Promise<string> {
-    if (input.provider !== "twilio") {
-      // Only reachable if a provider is certified before it has an account credential schema.
+    if (!telephonySupports(input.provider, "carrierAccount")) {
+      // Only reachable if import is enabled for a provider before its carrier accounts are.
       throw Errors.conflict(
         "PHONE_NUMBER_PROVIDER_UNAVAILABLE",
         "This deployment has not certified phone-number registration for that provider.",
       );
     }
-    if (input.providerAccountId !== undefined) {
+    if ("providerAccountId" in input && input.providerAccountId !== undefined) {
       const account = await lockTelephonyProviderAccountForUse(tx, {
         orgId, accountId: input.providerAccountId, provider: input.provider,
       });
@@ -234,10 +237,14 @@ export class PhoneNumberService {
       if (!account) throw Errors.notFound("telephony_provider_account");
       return account.id;
     }
+    const credentials = importInlineCredentials(input);
+    if (!credentials) {
+      throw Errors.validation({ providerAccountId: "Provide providerAccountId or this provider's credentials." });
+    }
     const { accountId } = await adoptTelephonyProviderAccount(tx, this.encryption, {
       orgId,
       provider: input.provider,
-      credentials: { accountSid: input.accountSid!, authToken: input.authToken! },
+      credentials,
       actor: context.principal.authType === "session"
         ? { type: "user", id: context.principal.actorId }
         : { type: "api_key", id: context.principal.actorId },
@@ -250,17 +257,15 @@ export class PhoneNumberService {
   async update(orgId: string, id: string, input: UpdatePhoneNumber, revision: number, context: Context) {
     return this.database.db.transaction(async (tx) => {
       const row = await this.lock(tx, orgId, id, revision);
-      if (input.smsEnabled !== undefined && row.provider !== "twilio") {
-        throw Errors.validation({ smsEnabled: "SMS configuration is supported only for Twilio registrations." });
-      }
+      // Turning SMS off is always a no-op-safe write; turning it on needs the provider's SMS
+      // capability and an operator-enabled catalogue row.
       if (input.smsEnabled === true) {
         const [catalogue] = await tx.select({ enabled: providerCatalogEntries.enabled })
           .from(providerCatalogEntries).where(and(
             eq(providerCatalogEntries.kind, "phone"),
             eq(providerCatalogEntries.providerKey, row.provider),
           )).limit(1);
-        if (phoneNumberProviderCapabilities(row.provider)?.sms !== true
-          || catalogue?.enabled !== true) {
+        if (!telephonySupports(row.provider, "sms") || catalogue?.enabled !== true) {
           throw Errors.conflict(
             "PHONE_NUMBER_CAPABILITY_UNAVAILABLE",
             "SMS is not available for this phone provider in the current deployment.",

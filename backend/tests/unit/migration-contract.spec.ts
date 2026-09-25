@@ -62,6 +62,10 @@ const telephonyProviderAccountsSql = await readFile(
   new URL("../../migrations/0103_telephony_provider_accounts.sql", import.meta.url),
   "utf8",
 );
+const telephonyCredentialSchemaVersionSql = await readFile(
+  new URL("../../migrations/0105_telephony_credential_schema_version.sql", import.meta.url),
+  "utf8",
+);
 const phoneNumberProviderAccountsSql = await readFile(
   new URL("../../migrations/0104_phone_number_provider_accounts.sql", import.meta.url),
   "utf8",
@@ -1101,6 +1105,24 @@ describe("telephony provider accounts migration (0103)", () => {
     expect(telephonyProviderAccountsSql).toContain("encryption_key_version IS DISTINCT FROM OLD.encryption_key_version");
     expect(telephonyProviderAccountsSql).toContain("deleting telephony provider account cannot rotate its secret");
     expect(telephonyProviderAccountsSql).toContain("deleted telephony provider account is immutable");
+  });
+});
+
+describe("telephony credential schema versions migration (0105)", () => {
+  it("versions every encrypted credential document and rejects unversioned readers", () => {
+    expect(telephonyCredentialSchemaVersionSql).toContain("ADD COLUMN credential_schema_version integer NOT NULL DEFAULT 1");
+    expect(telephonyCredentialSchemaVersionSql).toContain("credential_schema_version >= 1");
+  });
+
+  it("changes a document schema only as part of a real carrier-secret rotation", () => {
+    expect(telephonyCredentialSchemaVersionSql)
+      .toContain("telephony credential schema version cannot regress");
+    expect(telephonyCredentialSchemaVersionSql)
+      .toContain("credential schema version changes only with a credential rotation");
+    expect(telephonyCredentialSchemaVersionSql)
+      .toContain("NEW.secret_version IS NOT DISTINCT FROM OLD.secret_version");
+    expect(telephonyCredentialSchemaVersionSql)
+      .toContain("telephony_provider_accounts_schema_version_trigger");
   });
 });
 

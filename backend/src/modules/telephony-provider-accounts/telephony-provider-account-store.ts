@@ -7,6 +7,11 @@ import { isPostgresConstraint } from "../../common/db/postgres-error.js";
 import { auditEvents, telephonyProviderAccounts } from "../../common/db/schema.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import { newId } from "../../common/security/ids.js";
+import {
+  telephonyCredentialSpec,
+  telephonyProviderSpec,
+  telephonySupports,
+} from "../telephony/providers/telephony-provider-specs.js";
 import { telephonyProviderAccountSecretAad } from "./telephony-provider-account-aad.js";
 import {
   normalizeTelephonyProviderAccountName,
@@ -27,13 +32,12 @@ export type TelephonyAccountActor =
   | { readonly type: "api_key"; readonly id: string }
   | { readonly type: "system" };
 
-const PROVIDER_LABEL: Readonly<Record<string, string>> = { twilio: "Twilio" };
-
 /** Throws on any decrypt or shape failure; callers decide how much of that to reveal. */
 export function decryptTelephonyProviderAccount(
   encryption: EncryptionService,
   row: Pick<TelephonyProviderAccountRow,
-    "id" | "orgId" | "providerKey" | "secretCiphertext" | "secretIv" | "secretTag" | "encryptionKeyVersion">,
+    | "id" | "orgId" | "providerKey" | "credentialSchemaVersion"
+    | "secretCiphertext" | "secretIv" | "secretTag" | "encryptionKeyVersion">,
 ): TelephonyProviderCredentials {
   if (!row.secretCiphertext || !row.secretIv || !row.secretTag || row.encryptionKeyVersion === null) {
     throw new Error("Telephony provider account has no credential envelope.");
@@ -44,7 +48,7 @@ export function decryptTelephonyProviderAccount(
     tag: row.secretTag,
     keyVersion: row.encryptionKeyVersion,
   }, telephonyProviderAccountSecretAad(row.orgId, row.id));
-  return parseTelephonyProviderCredentials(row.providerKey, plaintext);
+  return parseTelephonyProviderCredentials(row.providerKey, row.credentialSchemaVersion, plaintext);
 }
 
 export async function insertTelephonyProviderAccount(
@@ -60,6 +64,10 @@ export async function insertTelephonyProviderAccount(
     origin: "api" | "phone_number_registration" | "legacy_migration";
   },
 ): Promise<string> {
+  const credentialSpec = telephonyCredentialSpec(input.provider);
+  if (!telephonySupports(input.provider, "carrierAccount") || !credentialSpec) {
+    throw new Error(`Telephony provider ${input.provider} does not accept new carrier accounts.`);
+  }
   const id = newId("telephonyProviderAccount");
   const encrypted = encryption.encrypt(
     JSON.stringify(input.credentials),
@@ -76,6 +84,7 @@ export async function insertTelephonyProviderAccount(
     secretIv: encrypted.iv,
     secretTag: encrypted.tag,
     encryptionKeyVersion: encrypted.keyVersion,
+    credentialSchemaVersion: credentialSpec.currentVersion,
   });
   await tx.insert(auditEvents).values({
     id: newId("audit"),
@@ -169,7 +178,7 @@ export async function adoptTelephonyProviderAccount(
   // Explicit API creation does not take the adoption lock, so a chosen name can still be taken
   // concurrently; each attempt runs in a savepoint and moves on to the next free name.
   const used = new Set(active.map((account) => account.normalizedName));
-  const base = `${PROVIDER_LABEL[input.provider] ?? input.provider} account`;
+  const base = `${telephonyProviderSpec(input.provider)?.displayName ?? input.provider} account`;
   let ordinal = 1;
   for (let attempt = 0; attempt < 5; attempt += 1) {
     let name = ordinal === 1 ? base : `${base} ${ordinal}`;

@@ -1,4 +1,6 @@
 import { z } from "zod";
+import type { TelephonyProviderCredentials } from "../telephony/providers/telephony-provider-specs.js";
+import { TwilioCredentialsV1Schema } from "../telephony/providers/twilio/twilio-credentials.js";
 import { PhoneNumberServerPatchSchema } from "./phone-number-server.schemas.js";
 
 const NumberSchema = z.string().trim().regex(/^\+[1-9][0-9]{6,14}$/, "Use an E.164 number with its country code.");
@@ -18,8 +20,7 @@ const TwilioImportSchema = z.object({
   provider: z.literal("twilio"),
   smsEnabled: z.boolean().default(false),
   providerAccountId: z.string().trim().min(1).max(100).optional(),
-  accountSid: z.string().regex(/^AC[0-9a-fA-F]{32}$/).optional(),
-  authToken: SecretSchema.optional(),
+  ...TwilioCredentialsV1Schema.partial().shape,
 }).strict().superRefine((input, context) => {
   const inline = input.accountSid !== undefined || input.authToken !== undefined;
   if (input.providerAccountId !== undefined && inline) {
@@ -90,6 +91,15 @@ export const PhoneNumberListSchema = z.object({
   after: z.string().min(1).max(100).regex(/^[a-zA-Z0-9_-]+$/).optional(),
   search: z.string().trim().max(120).optional(),
 }).strict();
+
+/**
+ * The inline carrier credentials a registration carries, in the provider's account shape.
+ * Null for a variant that names an account instead, or whose provider holds no accounts.
+ */
+export function importInlineCredentials(input: ImportPhoneNumber): TelephonyProviderCredentials | null {
+  if (input.provider !== "twilio" || input.providerAccountId !== undefined) return null;
+  return { accountSid: input.accountSid!, authToken: input.authToken! };
+}
 
 export type InboundTarget = z.infer<typeof InboundTargetSchema>;
 export type ImportPhoneNumber = z.infer<typeof ImportPhoneNumberSchema>;

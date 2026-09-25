@@ -1,12 +1,14 @@
 import { Injectable } from "@nestjs/common";
 import { and, eq, isNull } from "drizzle-orm";
-import { z } from "zod";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { Database } from "../../common/db/database.js";
 import { phoneNumbers, telephonyProviderAccounts } from "../../common/db/schema.js";
 import { phoneNumberSecretAad } from "../phone-numbers/phone-number-secret.js";
 import { decryptTelephonyProviderAccount } from "./telephony-provider-account-store.js";
-import type { TelephonyProviderCredentials } from "./telephony-provider-account.schemas.js";
+import {
+  telephonyCredentialSpec,
+  type TelephonyProviderCredentials,
+} from "../telephony/providers/telephony-provider-specs.js";
 
 export type PhoneNumberCredentialSource = Pick<typeof phoneNumbers.$inferSelect,
   | "id" | "orgId" | "provider" | "telephonyProviderAccountId"
@@ -20,15 +22,6 @@ export type ResolvedCarrierCredentials =
       readonly credentials: TelephonyProviderCredentials;
     }
   | { readonly source: "legacy"; readonly credentials: TelephonyProviderCredentials };
-
-/**
- * The shape registration wrote into per-number envelopes. Not the account schema: that one is
- * strict and would start refusing historical rows the carrier paths have always accepted.
- */
-const LegacyTwilioSecretSchema = z.object({
-  accountSid: z.string().min(1),
-  authToken: z.string().min(1),
-});
 
 /**
  * The one place carrier paths turn a phone-number registration into carrier credentials.
@@ -46,9 +39,9 @@ export class TelephonyCarrierCredentialResolver {
   ) {}
 
   async resolve(row: PhoneNumberCredentialSource): Promise<ResolvedCarrierCredentials | null> {
-    // Twilio is the only provider with a certified carrier adapter. Never hand another
-    // provider's secret to a Twilio code path because it happens to parse.
-    if (row.provider !== "twilio") return null;
+    // Only a provider whose registry entry holds carrier accounts has credentials to resolve.
+    // Another provider's secret is never handed to a path because it happens to parse.
+    if (!telephonyCredentialSpec(row.provider)) return null;
     if (row.telephonyProviderAccountId !== null) return this.fromAccount(row, row.telephonyProviderAccountId);
     return this.fromLegacyEnvelope(row);
   }
@@ -88,22 +81,23 @@ export class TelephonyCarrierCredentialResolver {
 export function decryptLegacyPhoneNumberSecret(
   encryption: EncryptionService,
   row: Pick<PhoneNumberCredentialSource,
-    "id" | "orgId" | "providerSecretCiphertext" | "providerSecretIv" | "providerSecretTag" | "providerSecretKeyVersion">,
+    | "id" | "orgId" | "provider"
+    | "providerSecretCiphertext" | "providerSecretIv" | "providerSecretTag" | "providerSecretKeyVersion">,
 ): TelephonyProviderCredentials | null {
+  const reader = telephonyCredentialSpec(row.provider)?.legacyPhoneNumberEnvelope;
+  if (!reader) return null;
   if (!row.providerSecretCiphertext || !row.providerSecretIv || !row.providerSecretTag
     || row.providerSecretKeyVersion === null) {
     return null;
   }
   try {
-    const parsed = LegacyTwilioSecretSchema.safeParse(JSON.parse(encryption.decrypt({
+    const parsed = reader.safeParse(JSON.parse(encryption.decrypt({
       ciphertext: row.providerSecretCiphertext,
       iv: row.providerSecretIv,
       tag: row.providerSecretTag,
       keyVersion: row.providerSecretKeyVersion,
     }, phoneNumberSecretAad(row.orgId, row.id))));
-    return parsed.success
-      ? { accountSid: parsed.data.accountSid, authToken: parsed.data.authToken }
-      : null;
+    return parsed.success ? parsed.data : null;
   } catch {
     return null;
   }

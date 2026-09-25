@@ -87,9 +87,12 @@ describe.sequential("versioned encrypted telephony provider accounts", () => {
       secret_iv: string;
       secret_tag: string;
       encryption_key_version: number;
-    }[]>`SELECT secret_ciphertext, secret_iv, secret_tag, encryption_key_version
+      credential_schema_version: number;
+    }[]>`SELECT secret_ciphertext, secret_iv, secret_tag, encryption_key_version,
+                credential_schema_version
          FROM telephony_provider_accounts WHERE id = ${accountId}`;
     expect(stored?.secret_ciphertext).toBeTruthy();
+    expect(stored?.credential_schema_version).toBe(1);
     expect(JSON.stringify(stored)).not.toContain(firstToken);
     const plaintext = app.get(EncryptionService).decrypt({
       ciphertext: stored!.secret_ciphertext,
@@ -162,6 +165,9 @@ describe.sequential("versioned encrypted telephony provider accounts", () => {
       SET secret_version = 1 WHERE id = ${accountId}`).rejects.toMatchObject({ code: "23514" });
     await expect(db`UPDATE telephony_provider_accounts
       SET secret_ciphertext = 'Zm9yZ2Vk' WHERE id = ${accountId}`).rejects.toMatchObject({ code: "23514" });
+    await expect(db`UPDATE telephony_provider_accounts
+      SET credential_schema_version = credential_schema_version + 1 WHERE id = ${accountId}`)
+      .rejects.toMatchObject({ code: "23514" });
     const [unchanged] = await db<{ secret_version: number }[]>`
       SELECT secret_version FROM telephony_provider_accounts WHERE id = ${accountId}`;
     expect(unchanged?.secret_version).toBe(2);

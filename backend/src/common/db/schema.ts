@@ -297,6 +297,8 @@ export const telephonyProviderAccounts = pgTable(
     secretTag: text("secret_tag"),
     encryptionKeyVersion: integer("encryption_key_version"),
     secretVersion: integer("secret_version").notNull().default(1),
+    /** Provider credential schema version the document was written under (0105). */
+    credentialSchemaVersion: integer("credential_schema_version").notNull().default(1),
     secretRotatedAt: timestamp("secret_rotated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
     deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
     ...timestamps,

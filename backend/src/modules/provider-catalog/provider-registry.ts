@@ -41,6 +41,10 @@
  *   cloud         had 0 of 4       s3, gcp, cloudflare, supabase -- the kind did not exist
  *   observability had 0 of 1       langfuse -- the kind did not exist
  */
+import {
+  phoneNumberCapabilitiesFor,
+  type PhoneNumberProviderCapabilities,
+} from "../telephony/providers/telephony-provider-specs.js";
 
 /**
  * The provider categories.
@@ -137,28 +141,12 @@ export type ProviderCredentialSupport =
     }
   | { readonly supported: false; readonly reason: string };
 
-export type PhoneNumberRegistrationUnavailableReason =
-  | "managed_number_adapter_unavailable"
-  | "sip_uri_adapter_unavailable"
-  | "carrier_adapter_not_certified"
-  | "sip_trunk_adapter_unavailable"
-  | "provider_not_registered";
-
-export type PhoneNumberProviderCapabilities = {
-  /**
-   * Whether POST /phone-numbers may create a registration for this provider.
-   *
-   * This is adapter certification, not marketing inventory. A provider is unavailable until
-   * its credential shape, carrier administration, webhook authentication and media route have
-   * all passed the telephony acceptance matrix.
-   */
-  readonly registration:
-    | { readonly available: true; readonly reasonCode: null }
-    | { readonly available: false; readonly reasonCode: PhoneNumberRegistrationUnavailableReason };
-  readonly inboundVoice: boolean;
-  readonly outboundVoice: boolean;
-  readonly sms: boolean;
-};
+/**
+ * The phone matrix is owned by the typed telephony registry and derived from it below, so the
+ * catalogue and the services that enforce it cannot disagree. Re-exported for existing importers.
+ */
+export type { PhoneNumberRegistrationUnavailableReason } from "../telephony/providers/telephony-capabilities.js";
+export type { PhoneNumberProviderCapabilities } from "../telephony/providers/telephony-provider-specs.js";
 
 export type ProviderRegistryEntry = {
   readonly providerKey: string;
@@ -227,7 +215,7 @@ const NO_PROBE_CONFIRMED =
   "Catalogued so the capability is not missed, but no authenticated, side-effect-free verification endpoint was confirmed from the provider's documentation in Round 1. Enabling it is a probe plus a field list, not a redesign.";
 
 const CARRIER_CREDENTIALS_LIVE_ELSEWHERE =
-  "Carrier credentials belong to the Phone Number registration domain (migration 0053), which already stores them encrypted and organization/number-bound. A second store for the same secret is a divergence waiting to happen, not a feature.";
+  "Carrier credentials belong to telephony provider accounts (migrations 0103/0104), which store them encrypted, versioned and organization/account-bound. A second store for the same secret is a divergence waiting to happen, not a feature.";
 
 const PLATFORM_MANAGED = "Platform-managed by Acalys. There is no customer provider account to hold a key for.";
 
@@ -967,12 +955,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     assistantSelectableKinds: ["voice"],
     // Synthesized through Deepgram TTS on Acalys' own account, never the customer's.
     platformAccount: "deepgram",
-    phoneNumberCapabilities: {
-      registration: { available: false, reasonCode: "managed_number_adapter_unavailable" },
-      inboundVoice: false,
-      outboundVoice: false,
-      sms: false,
-    },
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("acalys"),
     catalogCapabilities: { managed: true },
   },
   {
@@ -982,12 +965,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     credential: { supported: false, reason: PLATFORM_MANAGED },
     executableKinds: [],
     assistantSelectableKinds: [],
-    phoneNumberCapabilities: {
-      registration: { available: false, reasonCode: "sip_uri_adapter_unavailable" },
-      inboundVoice: false,
-      outboundVoice: false,
-      sms: false,
-    },
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("acalys-sip"),
     catalogCapabilities: { sip: true },
   },
   {
@@ -997,14 +975,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
     executableKinds: [],
     assistantSelectableKinds: [],
-    phoneNumberCapabilities: {
-      registration: { available: true, reasonCode: null },
-      inboundVoice: true,
-      // These stay false until their own runtime and certification checkpoints land. Merely
-      // storing an SMS flag or accepting an outbound Call shape is not an adapter.
-      outboundVoice: false,
-      sms: false,
-    },
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("twilio"),
     catalogCapabilities: {},
   },
   {
@@ -1014,12 +985,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
     executableKinds: [],
     assistantSelectableKinds: [],
-    phoneNumberCapabilities: {
-      registration: { available: false, reasonCode: "carrier_adapter_not_certified" },
-      inboundVoice: false,
-      outboundVoice: false,
-      sms: false,
-    },
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("vonage"),
     catalogCapabilities: {},
   },
   {
@@ -1029,12 +995,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
     executableKinds: [],
     assistantSelectableKinds: [],
-    phoneNumberCapabilities: {
-      registration: { available: false, reasonCode: "carrier_adapter_not_certified" },
-      inboundVoice: false,
-      outboundVoice: false,
-      sms: false,
-    },
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("telnyx"),
     catalogCapabilities: {},
   },
   {
@@ -1044,12 +1005,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
     executableKinds: [],
     assistantSelectableKinds: [],
-    phoneNumberCapabilities: {
-      registration: { available: false, reasonCode: "sip_trunk_adapter_unavailable" },
-      inboundVoice: false,
-      outboundVoice: false,
-      sms: false,
-    },
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("byo-sip"),
     catalogCapabilities: { sip: true, managed: false },
   },
 ];
