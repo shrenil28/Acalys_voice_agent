@@ -1181,3 +1181,33 @@ describe("Call telephony snapshot migration (0107)", () => {
     expect(callTelephonySnapshotSql).toContain("IF OLD.telephony_snapshot_version IS NOT NULL THEN");
   });
 });
+
+const outboundTrunkBindingsSql = await readFile(
+  new URL("../../migrations/0108_telephony_outbound_trunk_bindings.sql", import.meta.url),
+  "utf8",
+);
+
+describe("Outbound trunk bindings migration (0108)", () => {
+  it("binds tenant, carrier account and provider structurally, one live binding per account and project", () => {
+    expect(outboundTrunkBindingsSql).toContain("FOREIGN KEY (org_id, telephony_provider_account_id, provider_key)");
+    expect(outboundTrunkBindingsSql).toContain("telephony_outbound_trunk_bindings_live_uidx");
+    expect(outboundTrunkBindingsSql).toContain("telephony_outbound_trunk_bindings_domain_uidx");
+  });
+
+  it("requires provider evidence for ready without NULL comparisons that a CHECK would accept", () => {
+    expect(outboundTrunkBindingsSql).toContain("carrier_secret_generation IS NOT DISTINCT FROM secret_generation");
+    expect(outboundTrunkBindingsSql).toContain("livekit_secret_generation IS NOT DISTINCT FROM secret_generation");
+    expect(outboundTrunkBindingsSql).toContain("sip_password_key_version IS NOT NULL AND sip_password_key_version > 0");
+  });
+
+  it("guards identity, generation monotonicity, deprovision intent and account deletion", () => {
+    for (const invariant of [
+      "outbound trunk binding identity is immutable",
+      "outbound trunk secret generation must advance by exactly one",
+      "outbound trunk rotation must replace the password",
+      "outbound trunk deprovision intent is irreversible",
+      "telephony provider account still owns an outbound trunk binding",
+    ]) expect(outboundTrunkBindingsSql, invariant).toContain(invariant);
+    expect(outboundTrunkBindingsSql).not.toMatch(/auth_token|account_sid/i);
+  });
+});

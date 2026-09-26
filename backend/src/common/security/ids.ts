@@ -45,6 +45,7 @@ const PREFIX = {
   inboundCapacityLease: "incl",
   livekitSipBinding: "lksip",
   telephonyProviderAccount: "telacct",
+  telephonyOutboundTrunkBinding: "lkout",
   campaign: "camp",
   campaignContact: "cont",
   campaignServerHeader: "camph",

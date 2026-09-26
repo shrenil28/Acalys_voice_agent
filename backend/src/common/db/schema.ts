@@ -1583,6 +1583,59 @@ export const livekitSipBindings = pgTable(
   ],
 );
 
+/**
+ * One outbound SIP path: a tenant carrier account joined to one LiveKit project (0108).
+ *
+ * Desired and observed state for the carrier trunk and credential list in the customer's carrier
+ * account and the LiveKit outbound trunk, plus the Acalys-generated SIP credential they share.
+ */
+export const telephonyOutboundTrunkBindings = pgTable(
+  "telephony_outbound_trunk_bindings",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    providerKey: text("provider_key").notNull(),
+    telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
+    projectSource: text("project_source").$type<"platform" | "organization">().notNull(),
+    projectCredentialId: text("project_credential_id"),
+    projectServerUrl: text("project_server_url").notNull(),
+    carrierDomainName: text("carrier_domain_name").notNull(),
+    sipPasswordCiphertext: text("sip_password_ciphertext"),
+    sipPasswordIv: text("sip_password_iv"),
+    sipPasswordTag: text("sip_password_tag"),
+    sipPasswordKeyVersion: integer("sip_password_key_version"),
+    secretGeneration: integer("secret_generation").notNull().default(1),
+    carrierSecretGeneration: integer("carrier_secret_generation"),
+    livekitSecretGeneration: integer("livekit_secret_generation"),
+    desiredRevision: text("desired_revision").notNull(),
+    observedRevision: text("observed_revision"),
+    status: text("status").$type<
+      "pending" | "provisioning" | "ready" | "degraded" | "failed" | "deprovisioning" | "deleted"
+    >().notNull().default("pending"),
+    failureCode: text("failure_code"),
+    carrierTrunkSid: text("carrier_trunk_sid"),
+    carrierCredentialListSid: text("carrier_credential_list_sid"),
+    livekitTrunkId: text("livekit_trunk_id"),
+    lastReconciledAt: timestamp("last_reconciled_at", { withTimezone: true, mode: "date" }),
+    deprovisionRequestedAt: timestamp("deprovision_requested_at", { withTimezone: true, mode: "date" }),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.orgId, table.telephonyProviderAccountId, table.providerKey],
+      foreignColumns: [
+        telephonyProviderAccounts.orgId,
+        telephonyProviderAccounts.id,
+        telephonyProviderAccounts.providerKey,
+      ],
+      name: "telephony_outbound_trunk_bindings_account_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    uniqueIndex("telephony_outbound_trunk_bindings_domain_uidx").on(table.carrierDomainName),
+    index("telephony_outbound_trunk_bindings_org_idx").on(table.orgId, table.createdAt),
+  ],
+);
+
 export const runtimeSessions = pgTable(
   "runtime_sessions",
   {

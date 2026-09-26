@@ -8,6 +8,7 @@ import { livekitSipBindingSecretAad } from "../../modules/telephony/livekit-sip-
 import { campaignServerHeaderAad } from "../../modules/campaigns/campaign-secret-aad.js";
 import { toolExecutionRequestAad } from "../../modules/runtime/tool-execution-aad.js";
 import { mfaSecretAad } from "../../modules/auth/mfa/mfa-secret-aad.js";
+import { outboundTrunkSecretAad } from "../../modules/telephony/outbound/outbound-trunk-aad.js";
 import { telephonyProviderAccountSecretAad } from "../../modules/telephony-provider-accounts/telephony-provider-account-aad.js";
 
 /**
@@ -53,6 +54,19 @@ export type EncryptedDomain = {
 const text = (row: Record<string, unknown>, column: string): string => String(row[column] ?? "");
 
 export const ENCRYPTED_DOMAINS: readonly EncryptedDomain[] = [
+  {
+    name: "telephony_outbound_trunk_sip_password",
+    table: "telephony_outbound_trunk_bindings",
+    ciphertextColumn: "sip_password_ciphertext",
+    ivColumn: "sip_password_iv",
+    tagColumn: "sip_password_tag",
+    keyVersionColumn: "sip_password_key_version",
+    identityColumns: ["id"],
+    aadColumns: ["org_id"],
+    aad: (row) => outboundTrunkSecretAad(text(row, "org_id"), text(row, "id")),
+    // Deleted bindings deliberately retain no credential.
+    nullable: true,
+  },
   {
     name: "telephony_provider_account_secret",
     table: "telephony_provider_accounts",

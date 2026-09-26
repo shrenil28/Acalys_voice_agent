@@ -109,8 +109,20 @@ checkout and preservation of the applicable copyright and license notice.
 
 ### T2 — Outbound SIP control plane
 
-- [ ] LiveKit outbound-trunk desired-state specification.
-- [ ] Durable outbound-trunk bindings with ownership metadata and desired revision.
+- [x] LiveKit outbound-trunk desired-state specification: a pure spec joins one carrier account
+  to one LiveKit project. It names the carrier trunk, a globally unique termination domain, a
+  credential list and generation-specific SIP usernames, and gives the LiveKit trunk exact
+  ownership metadata, its address, transport and caller IDs. The revision covers the credential
+  by generation only. Numbers are never associated with the carrier trunk, because on Twilio
+  that re-routes their inbound calls; digest credentials replace an IP allow-list LiveKit Cloud
+  cannot provide.
+- [x] Durable outbound-trunk bindings with ownership metadata and desired revision: one live
+  binding per carrier account and LiveKit project account. The Acalys-generated SIP password
+  is encrypted with tenant/binding AAD and registered for key rotation. `ready` requires the
+  observed revision and both providers' accepted generation, with NULL-safe checks. Identity is
+  immutable, generations advance one at a time with a fresh password, deprovision intent is
+  irreversible, and deletion erases the credential. A carrier account cannot be deleted while it
+  still owns a live binding.
 - [ ] Idempotent create/adopt/repair/rotate/deprovision reconciliation.
 - [ ] Twilio Elastic SIP termination configuration.
 - [ ] Provider-safe timeout, retry, and ambiguous-result handling.

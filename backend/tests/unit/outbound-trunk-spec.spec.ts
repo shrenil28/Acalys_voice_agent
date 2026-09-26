@@ -1,0 +1,129 @@
+import { describe, expect, it } from "vitest";
+import {
+  carrierCredentialListFriendlyName,
+  carrierTerminationDomain,
+  carrierTrunkFriendlyName,
+  desiredOutboundTrunkSpec,
+  isValidCarrierSipPassword,
+  newOutboundSipPassword,
+  outboundCredentialUsername,
+  outboundTrunkMismatches,
+  outboundTrunkSpecRevision,
+  ownedCredentialGeneration,
+  ownsOutboundTrunkObject,
+  type OutboundTrunkObservation,
+} from "../../src/modules/telephony/outbound/outbound-trunk-spec.js";
+import { outboundTrunkSecretAad } from "../../src/modules/telephony/outbound/outbound-trunk-aad.js";
+import { encryptedDomain } from "../../src/common/crypto/encrypted-domain-registry.js";
+
+const bindingId = "lkout_01k0example0000000000000000";
+const input = { bindingId, provider: "twilio", callerNumbers: ["+14155550102", "+14155550101", "+14155550101"], secretGeneration: 1 };
+
+function converged(spec = desiredOutboundTrunkSpec(input)): OutboundTrunkObservation {
+  return {
+    carrier: {
+      trunk: {
+        sid: "TK1", friendlyName: spec.carrier.trunkFriendlyName, domainName: spec.carrier.domainName,
+        credentialListSids: ["CL1"],
+      },
+      credentialList: {
+        sid: "CL1", friendlyName: spec.carrier.credentialListFriendlyName, usernames: [spec.carrier.credentialUsername],
+      },
+    },
+    livekit: {
+      trunk: {
+        id: "ST_1", name: spec.livekit.name, metadata: spec.livekit.metadata, address: spec.livekit.address,
+        transport: spec.livekit.transport, numbers: [...spec.livekit.numbers], authUsername: spec.livekit.authUsername,
+      },
+    },
+  };
+}
+
+describe("outbound trunk desired state", () => {
+  it("fits every carrier limit and matches the database's domain rule", () => {
+    const longId = `lkout_${"x".repeat(80)}`;
+    expect(carrierTrunkFriendlyName(longId).length).toBeLessThanOrEqual(64);
+    expect(carrierCredentialListFriendlyName(longId).length).toBeLessThanOrEqual(64);
+    expect(carrierTerminationDomain(bindingId)).toMatch(/^acalys-[0-9a-f]{24}\.pstn\.twilio\.com$/);
+    expect(carrierTerminationDomain(bindingId)).toBe(carrierTerminationDomain(bindingId));
+    expect(carrierTerminationDomain(bindingId)).not.toBe(carrierTerminationDomain(`${bindingId}x`));
+    expect(outboundCredentialUsername(bindingId, 999_999_999).length).toBeLessThanOrEqual(32);
+    expect(() => outboundCredentialUsername(bindingId, 0)).toThrow();
+  });
+
+  it("recognises only its own credential generations and its own LiveKit trunk", () => {
+    expect(ownedCredentialGeneration(outboundCredentialUsername(bindingId, 7), bindingId)).toBe(7);
+    expect(ownedCredentialGeneration(outboundCredentialUsername(`${bindingId}x`, 7), bindingId)).toBeNull();
+    expect(ownedCredentialGeneration(`${outboundCredentialUsername(bindingId, 7)}0x`, bindingId)).toBeNull();
+    expect(ownedCredentialGeneration("customer-user", bindingId)).toBeNull();
+    const spec = desiredOutboundTrunkSpec(input);
+    expect(ownsOutboundTrunkObject(spec.livekit.metadata, bindingId)).toBe(true);
+    expect(ownsOutboundTrunkObject(spec.livekit.metadata, `${bindingId}x`)).toBe(false);
+    expect(ownsOutboundTrunkObject(JSON.stringify({ owner: "acalys", purpose: "inbound-telephony", bindingId }), bindingId)).toBe(false);
+    expect(ownsOutboundTrunkObject("not json", bindingId)).toBe(false);
+  });
+
+  it("generates passwords the carrier accepts and never repeats them", () => {
+    const seen = new Set<string>();
+    for (let index = 0; index < 500; index += 1) {
+      const password = newOutboundSipPassword();
+      expect(isValidCarrierSipPassword(password)).toBe(true);
+      seen.add(password);
+    }
+    expect(seen.size).toBe(500);
+    expect(isValidCarrierSipPassword("alllowercase123")).toBe(false);
+    expect(isValidCarrierSipPassword("Short1a")).toBe(false);
+  });
+
+  it("covers generation and caller IDs in the revision, independent of ordering", () => {
+    const base = outboundTrunkSpecRevision(desiredOutboundTrunkSpec(input));
+    expect(outboundTrunkSpecRevision(desiredOutboundTrunkSpec({ ...input, callerNumbers: ["+14155550101", "+14155550102"] })))
+      .toBe(base);
+    expect(outboundTrunkSpecRevision(desiredOutboundTrunkSpec({ ...input, secretGeneration: 2 }))).not.toBe(base);
+    expect(outboundTrunkSpecRevision(desiredOutboundTrunkSpec({ ...input, callerNumbers: ["+14155550101"] }))).not.toBe(base);
+    const spec = desiredOutboundTrunkSpec(input);
+    expect(spec.livekit.numbers).toEqual(["+14155550101", "+14155550102"]);
+    expect(spec.livekit.authUsername).toBe(spec.carrier.credentialUsername);
+    expect(spec.livekit.address).toBe(spec.carrier.domainName);
+  });
+
+  it("reports each drift by name and tolerates superseded credentials awaiting cleanup", () => {
+    const spec = desiredOutboundTrunkSpec(input);
+    expect(outboundTrunkMismatches(spec, converged(spec), bindingId)).toEqual([]);
+    const withOld = converged(spec);
+    expect(outboundTrunkMismatches(spec, {
+      ...withOld,
+      carrier: { ...withOld.carrier, credentialList: { ...withOld.carrier.credentialList!, usernames: [
+        outboundCredentialUsername(bindingId, 0 + 1), "someone-else",
+      ] } },
+    }, bindingId)).toEqual([]);
+
+    const drifted = converged(spec);
+    expect(outboundTrunkMismatches(spec, {
+      carrier: {
+        trunk: { ...drifted.carrier.trunk!, domainName: "other.pstn.twilio.com", credentialListSids: [] },
+        credentialList: { ...drifted.carrier.credentialList!, usernames: [] },
+      },
+      livekit: {
+        trunk: {
+          ...drifted.livekit.trunk!, metadata: "{}", address: "evil.example", transport: "udp",
+          numbers: ["+19999999999"], authUsername: "other",
+        },
+      },
+    }, bindingId).sort()).toEqual([
+      "carrier_credential_absent", "carrier_credential_list_detached", "carrier_domain",
+      "livekit_address", "livekit_auth_username", "livekit_numbers", "livekit_transport", "livekit_trunk_not_owned",
+    ].sort());
+    expect(outboundTrunkMismatches(spec, {
+      carrier: { trunk: null, credentialList: null }, livekit: { trunk: null },
+    }, bindingId)).toEqual(["carrier_trunk_absent", "carrier_credential_list_absent", "livekit_trunk_absent"]);
+  });
+
+  it("registers the SIP password as a tenant- and binding-bound rotation domain", () => {
+    const domain = encryptedDomain("telephony_outbound_trunk_sip_password");
+    expect(domain.table).toBe("telephony_outbound_trunk_bindings");
+    expect(domain.nullable).toBe(true);
+    expect(domain.aad({ org_id: "org_a", id: bindingId })).toBe(outboundTrunkSecretAad("org_a", bindingId));
+    expect(outboundTrunkSecretAad("org_a", bindingId)).not.toBe(outboundTrunkSecretAad("org_b", bindingId));
+  });
+});
