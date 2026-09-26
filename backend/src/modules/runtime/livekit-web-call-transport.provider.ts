@@ -6,6 +6,7 @@ import type {
 import { telephonySupports } from "../telephony/providers/telephony-provider-specs.js";
 import type { OutboundDialService } from "../telephony/outbound/outbound-dial.service.js";
 import { RuntimeProvisioningService } from "./runtime-provisioning.service.js";
+import type { RuntimeMediaReleaseService } from "./runtime-media-release.service.js";
 
 /**
  * The LiveKit transport: a runtime room for every Call, plus -- for outbound phone Calls, when
@@ -16,7 +17,13 @@ export class LiveKitWebCallTransportProvider implements CallTransportProvider {
   constructor(
     private readonly runtime: RuntimeProvisioningService,
     private readonly dials?: OutboundDialService,
+    private readonly media?: RuntimeMediaReleaseService,
   ) {}
+
+  /** Hangs up what ended without its worker hanging it up. */
+  async maintain(): Promise<void> {
+    await this.media?.sweep(50);
+  }
 
   get capabilities() {
     return {

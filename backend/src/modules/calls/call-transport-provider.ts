@@ -52,4 +52,9 @@ export interface CallTransportProvider {
   dispatch(input: TransportDispatchInput): Promise<TransportDispatchResult>;
   getStatus(input: { providerIdempotencyKey: string; providerDispatchId: string | null }): Promise<TransportStatusResult>;
   cancel(input: { providerIdempotencyKey: string; providerDispatchId: string | null }): Promise<TransportCancelResult>;
+  /**
+   * Periodic upkeep the orchestrator runs every tick, where a transport has any: releasing the
+   * media of Calls that ended without it (a crashed worker, a Call ended from the dashboard).
+   */
+  maintain?(): Promise<void>;
 }

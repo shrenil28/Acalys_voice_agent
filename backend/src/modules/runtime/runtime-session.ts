@@ -132,7 +132,9 @@ export type RuntimeSessionEnd = {
     | "customer_did_not_answer" | "customer_busy" | "customer_declined" | "invalid_destination"
     | "dial_failed" | "dial_outcome_unknown"
     /** Automatic voicemail detection concluded a mailbox and finished with it. */
-    | "voicemail_detected";
+    | "voicemail_detected"
+    /** The Assistant said one of its configured end-call phrases. */
+    | "end_call_phrase";
   error?: Error;
   /**
    * What actually refused, when a provider did.
@@ -336,6 +338,8 @@ export class RuntimeSession {
   private responseOrdinal = 0;
   /** Set once a voicemail Tool has decided this call reached a machine. Barge-in is off. */
   private leavingVoicemail = false;
+  /** The Assistant said one of its end-call phrases; the call is ending. */
+  private endCallPhraseHeard = false;
   /** Automatic voicemail detection for an answered outbound phone Call, when configured. */
   private voicemail: VoicemailDetectionController | null = null;
   /** The reply carrying an automatically delivered voicemail message, so a person can stop it. */
@@ -724,6 +728,7 @@ export class RuntimeSession {
     // have to be reconciled. That is what lets a projected context be recorded as references
     // without a lookup -- and it is derived from the ordinal, never the text, because "Okay."
     // is an ordinary thing for a caller to say twice.
+    if (message.role === "assistant" && typeof message.content === "string") this.watchForEndCallPhrase(message.content);
     const ordinal = this.commitOrdinal + 1;
     const logicalMessageId = deriveArtifactMessageId({
       orgId: this.admission.orgId,
@@ -1263,6 +1268,11 @@ export class RuntimeSession {
       if (text && !streaming && !handoffSelected && !afterResultSelected) await this.respond(text, true, controller);
       if (controller.signal.aborted || this.state !== "running") return;
       if (endsCall) {
+        // The Assistant's own goodbye as it hangs up, when it has one. Heard and recorded like any
+        // reply; a caller who talks over it does not keep the call open -- the decision is made.
+        const farewell = renderTemplate(this.active.advanced.endCallMessage ?? "", this.variableBag.snapshot()).trim();
+        if (farewell) await this.respond(farewell, true).catch(() => undefined);
+        if (this.state !== "running") return;
         await this.finish("assistant_ended");
         return;
       }
@@ -2707,6 +2717,26 @@ export class RuntimeSession {
     return parseModelVerdict(response.text);
   }
 
+  /**
+   * Hang up once the Assistant has SAID an end-call phrase.
+   *
+   * Checked on committed assistant text, which is only what the caller actually heard: a reply
+   * cut off before the phrase does not end the call. Deferred past the commit so the turn that
+   * said it completes (its playout is already confirmed) before the call ends.
+   */
+  private watchForEndCallPhrase(heard: string): void {
+    if (this.endCallPhraseHeard || this.state !== "running") return;
+    const phrases = this.active.advanced.endCallPhrases ?? [];
+    if (phrases.length === 0) return;
+    const said = normalizeSpokenText(heard);
+    if (!phrases.some((phrase) => {
+      const wanted = normalizeSpokenText(phrase);
+      return wanted.length > 0 && said.includes(wanted);
+    })) return;
+    this.endCallPhraseHeard = true;
+    void Promise.resolve().then(() => (this.state === "running" ? this.finish("end_call_phrase") : undefined));
+  }
+
   private armMaxDuration(): void {
     this.maxDurationTimer = setTimeout(() => { void this.finish("max_duration"); }, this.admission.snapshot.advanced.maxDurationSeconds * 1_000);
     this.maxDurationTimer.unref?.();
@@ -2808,4 +2838,9 @@ export function parseModelVerdict(text: string): ModelVerdict {
   } catch {
     return { verdict: "unknown", confidence: 0 };
   }
+}
+
+/** Case- and punctuation-insensitive text for phrase matching, with whitespace collapsed. */
+export function normalizeSpokenText(text: string): string {
+  return text.toLowerCase().normalize("NFKC").replace(/[^\p{L}\p{N}\s']+/gu, " ").replace(/\s+/g, " ").trim();
 }

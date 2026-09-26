@@ -27,6 +27,7 @@ import { LogCaptureService } from "../modules/runtime/logging/log-capture.servic
 import { ContextSnapshotService } from "../modules/runtime/context-history/context-snapshot.service.js";
 import { deriveEffectiveLoggingPlan } from "../modules/runtime/logging/log-plan.js";
 import { RuntimeToolResolutionService } from "../modules/runtime/runtime-tool-resolution.service.js";
+import { RuntimeMediaReleaseService } from "../modules/runtime/runtime-media-release.service.js";
 import { ToolExecutionService } from "../modules/runtime/tool-execution.service.js";
 import { PinnedHttpToolClient } from "../modules/runtime/runtime-http-tool-client.js";
 import { parseStaticEgressConfiguration } from "../common/security/static-egress.js";
@@ -256,7 +257,7 @@ async function execute(ctx: JobContext): Promise<void> {
       .resolve(claim.admission.orgId, claim.admission.callId);
     if (
       resolvedTools.unresolvable.length > 0
-      || runtimeToolSetIssues(claim.admission.snapshot, resolvedTools.executable, resolvedTools.voicemail).length > 0
+      || runtimeToolSetIssues(claim.admission.snapshot, resolvedTools.executable, resolvedTools.voicemail, resolvedTools.control).length > 0
     ) {
       throw new Error("The admitted runtime Tool set is no longer executable.");
     }
@@ -299,6 +300,7 @@ async function execute(ctx: JobContext): Promise<void> {
     const toolSet = buildRuntimeToolSet(claim.admission.snapshot, {
       tools: resolvedTools.executable,
       voicemail: resolvedTools.voicemail,
+      control: resolvedTools.control ?? [],
       client: new PinnedHttpToolClient(parseStaticEgressConfiguration({
         proxyUrl: config.OUTBOUND_STATIC_EGRESS_PROXY_URL,
         advertisedPublicAddresses: config.OUTBOUND_STATIC_EGRESS_PUBLIC_ADDRESSES,
@@ -579,6 +581,12 @@ async function execute(ctx: JobContext): Promise<void> {
           );
       await settle.catch(() => undefined);
     }
+    /**
+     * Hang up. Ending the runtime stops the Assistant; only releasing the room ends the caller's
+     * leg (a SIP BYE) and the carrier's billing. Right away, so the caller is not left in silence;
+     * the orchestrator's sweep retries if this process cannot.
+     */
+    await application.get(RuntimeMediaReleaseService).release(authority.sessionId).catch(() => undefined);
     // The application context is deliberately NOT closed here: it belongs to the process and
     // is shared by every concurrent job.
   }

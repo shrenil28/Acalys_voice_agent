@@ -75,7 +75,8 @@ a structural change and is not double-reported as a value change.
 
 | Tool type | Durable control plane | Immutable version | Runtime |
 |---|---:|---:|---|
-| `endCall` | yes | inline Assistant version | executes |
+| `endCall` (inline) | yes | inline Assistant version | executes: speaks the Assistant's `endCallMessage` when set, ends the Call, and releases its media (room deleted, SIP BYE) |
+| `endCall` (reusable) | yes | exact admitted Tool version | executes the same way, with its published lifecycle messages (e.g. a `request-start` line) and rejection plan |
 | `function` | yes | exact admitted Tool version | executes through pinned HTTP adapter |
 | `apiRequest` | yes | exact admitted Tool version | executes through pinned HTTP adapter |
 | `handoff` | yes | exact admitted Tool version | admission-refused pending Squad runtime |

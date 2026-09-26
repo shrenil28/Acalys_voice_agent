@@ -63,8 +63,8 @@ So the import does not decide where a field goes. The Acalys design does, and th
 | `credentials` (inline) | organization credentials, created by the customer | excluded: never imported | acknowledgeable; blocking when referenced |
 | `hooks` | folded into existing homes, hook by hook (section 5) | mixed | section 5 |
 | `voicemailMessage` | `advanced.voicemailMessage`; a message that is only a URL → `advanced.voicemailAudio.url` (section 6) | implemented (a non-public or plain-HTTP URL blocks) | n/a |
-| `endCallMessage` | `speech.endCallMessage` | designed, M4 | blocking |
-| `endCallPhrases` | `speech.endCallPhrases` | designed, M4 | blocking |
+| `endCallMessage` | `advanced.endCallMessage`: spoken as the Assistant hangs up through an End Call Tool | implemented | n/a |
+| `endCallPhrases` | `advanced.endCallPhrases`: the call ends once the Assistant has said one (case-insensitive substring of what was heard) | implemented (a phrase under 2 or over 140 characters, or more than 50, blocks) | n/a |
 | `compliancePlan` | organization compliance mode plus the per-Assistant plans (section 8) | mixed | section 8 |
 | `metadata` | `metadata`: customer key-value data on the Assistant | designed, I2 | acknowledgeable |
 | `backgroundSpeechDenoisingPlan`, `startSpeakingPlan`, `stopSpeakingPlan` | the `speechPipeline.*` homes in M2G | designed, M4 | blocking when not at the default |

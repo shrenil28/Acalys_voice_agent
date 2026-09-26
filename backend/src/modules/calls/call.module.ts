@@ -1,3 +1,4 @@
+import { RuntimeMediaReleaseService } from "../runtime/runtime-media-release.service.js";
 import { OutboundDialService } from "../telephony/outbound/outbound-dial.service.js";
 import { Module } from "@nestjs/common";
 import { AssistantModule } from "../assistants/assistant.module.js";
@@ -72,10 +73,10 @@ import { CallLifecycleModule } from "./call-lifecycle.module.js";
     CallFilterOptionHydrationService,
     {
       provide: CALL_TRANSPORT_PROVIDER,
-      inject: [RuntimeProvisioningService, OutboundDialService],
-      useFactory: (runtime: RuntimeProvisioningService, dials: OutboundDialService) =>
+      inject: [RuntimeProvisioningService, OutboundDialService, RuntimeMediaReleaseService],
+      useFactory: (runtime: RuntimeProvisioningService, dials: OutboundDialService, media: RuntimeMediaReleaseService) =>
         env().RUNTIME_REALTIME_PROVIDER === "livekit"
-          ? new LiveKitWebCallTransportProvider(runtime, dials)
+          ? new LiveKitWebCallTransportProvider(runtime, dials, media)
           : new StubCallTransportProvider(),
     },
     {

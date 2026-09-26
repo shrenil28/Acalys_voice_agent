@@ -156,9 +156,29 @@ export type ResolvedVoicemailTool = {
   rejectionPlan?: RejectionPlan | null;
 };
 
+/**
+ * A published in-call control Tool: an action the runtime performs on the call itself -- ending
+ * it, sending keypad tones, transferring it -- rather than a request to somebody's server.
+ * Carries the version's frozen lifecycle messages, so what the caller hears around it is what
+ * was published.
+ */
+export type ResolvedControlTool = {
+  toolId: string;
+  versionId: string;
+  name: string;
+  description: string;
+  messages: ResolvedToolMessage[];
+  rejectionPlan?: RejectionPlan | null;
+  control: ResolvedControl;
+};
+
+export type ResolvedControl = { kind: "endCall" };
+
 export type RuntimeToolResolution = {
   executable: ResolvedRuntimeTool[];
   voicemail: ResolvedVoicemailTool[];
+  /** In-call control Tools. Absent on resolutions built before they existed: none. */
+  control?: ResolvedControlTool[];
   unresolvable: UnresolvableRuntimeTool[];
 };
 
@@ -218,7 +238,7 @@ export class RuntimeToolResolutionService {
     /** The Call's Assistant and phone number, for Tools whose calls inherit a destination. */
     destinations: ToolCallDestinationContext | null = null,
   ): Promise<RuntimeToolResolution> {
-    if (admitted.length === 0) return { executable: [], voicemail: [], unresolvable: [] };
+    if (admitted.length === 0) return { executable: [], voicemail: [], control: [], unresolvable: [] };
 
     const versionIds = admitted.map((entry) => entry.toolVersionId);
     const rows = await this.database.db.select().from(toolVersions).where(and(
@@ -252,6 +272,7 @@ export class RuntimeToolResolutionService {
 
     const executable: ResolvedRuntimeTool[] = [];
     const voicemail: ResolvedVoicemailTool[] = [];
+    const control: ResolvedControlTool[] = [];
     const unresolvable: UnresolvableRuntimeTool[] = [];
     const modelNames = new Set<string>();
     const destinationCache = new Map<string, Promise<InheritedDestination | string>>();
@@ -306,6 +327,24 @@ export class RuntimeToolResolutionService {
           ...(snapshot.document.voicemail.beepDetection ? { beepDetection: true } : {}),
           // Present only when the version can refuse a call, so a Tool without a plan resolves exactly as before.
           ...(rejectionPlan ? { rejectionPlan } : {}),
+        });
+        continue;
+      }
+
+      if (snapshot.apiType === "endCall") {
+        const lifecycle = freezeToolMessages(snapshot.document.messages);
+        if ("refusal" in lifecycle) {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: lifecycle.refusal });
+          continue;
+        }
+        control.push({
+          toolId: entry.toolId,
+          versionId: row.id,
+          name: snapshot.name,
+          description: snapshot.description,
+          messages: lifecycle.messages,
+          ...(rejectionPlan ? { rejectionPlan } : {}),
+          control: { kind: "endCall" },
         });
         continue;
       }
@@ -644,7 +683,7 @@ export class RuntimeToolResolutionService {
       });
     }
 
-    return { executable, voicemail, unresolvable };
+    return { executable, voicemail, control, unresolvable };
   }
 
   /**

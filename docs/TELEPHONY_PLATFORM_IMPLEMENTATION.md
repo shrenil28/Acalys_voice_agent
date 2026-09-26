@@ -258,7 +258,19 @@ binding, and deprovisioning must retain a binding that live Calls still referenc
 
 ### T5 — In-call controls
 
-- [ ] Hangup tool.
+- [x] Hangup tool:
+  - **Media release (migration 0115).** Ending a Call now hangs up its media. Before this, when
+    the Assistant ended a phone Call, the caller's SIP leg stayed in the LiveKit room, hearing
+    silence and billed, until they hung up; a Call ended from the dashboard was the same. The
+    ending worker deletes the room and agent dispatch at once, which sends the SIP BYE, and
+    `runtime_media_releases` records it. The orchestrator's tick retries anything missed (a
+    crash, a provider error, a Call ended while no worker held it) with backoff, and gives up
+    only after 12 attempts. A failed session awaiting a retry keeps its room.
+  - **Vapi hangup behaviour.** A reusable `endCall` Tool with its published lifecycle messages
+    and rejection plan (the inline one already existed). `advanced.endCallMessage` is spoken as
+    the Assistant hangs up. `advanced.endCallPhrases` ends the Call (`end_call_phrase`) once the
+    Assistant has said one: case- and punctuation-insensitive substring matching on what the
+    caller actually heard. Both are wired in the dashboard and imported from Vapi.
 - [ ] DTMF tool with validation, pacing, rate limits, and audit policy.
 - [ ] Durable cold-transfer operation using LiveKit SIP transfer.
 - [ ] Warm transfer with a separately dialled human participant and failure recovery.

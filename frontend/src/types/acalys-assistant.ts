@@ -128,6 +128,10 @@ export type AdvancedConfig = {
   voicemailDetection?: VoicemailDetection;
   /** A prerecorded WAV or MP3 that detection plays instead of speaking `voicemailMessage`. */
   voicemailAudio?: VoicemailAudio | null;
+  /** Spoken as the Assistant hangs up, when it ends the Call itself. */
+  endCallMessage?: string;
+  /** Phrases that end the Call once the Assistant has said one. */
+  endCallPhrases?: string[];
   serverUrlSecret: string;
 };
 

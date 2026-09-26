@@ -100,6 +100,8 @@ export class CallDispatchOrchestratorService implements OnModuleDestroy {
     await this.dispatcher.recoverExpired({});
     await this.processInFlight();
     await this.claimAndDispatch(workerId);
+    // Upkeep never blocks dispatch: a transport that cannot tidy up this tick tries next tick.
+    await this.transport.maintain?.().catch(() => undefined);
   }
 
   private async processInFlight(): Promise<void> {

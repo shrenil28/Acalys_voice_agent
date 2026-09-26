@@ -141,7 +141,7 @@ export class CallService {
         })),
         { assistantId, phoneNumberId },
       );
-      const nameIssues = runtimeToolSetIssues(runtime.snapshot, tools.executable, tools.voicemail);
+      const nameIssues = runtimeToolSetIssues(runtime.snapshot, tools.executable, tools.voicemail, tools.control);
       if (tools.unresolvable.length > 0 || nameIssues.length > 0) {
         throw new ApiError(
           409,

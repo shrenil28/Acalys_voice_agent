@@ -1327,3 +1327,15 @@ describe("Call carrier facts migration (0114)", () => {
     expect(callCarrierFactsSql).not.toMatch(/\b(real|double precision|float)\b/);
   });
 });
+
+const runtimeMediaReleasesSql = await readFile(new URL("../../migrations/0115_runtime_media_releases.sql", import.meta.url), "utf8");
+
+describe("Runtime media releases migration (0115)", () => {
+  it("records a release beside the immutable session rather than on it, and makes a settled one final", () => {
+    const statements = runtimeMediaReleasesSql.replace(/--.*$/gm, "");
+    expect(statements).not.toMatch(/ALTER TABLE runtime_sessions/);
+    expect(statements).toContain("runtime_session_id text PRIMARY KEY REFERENCES runtime_sessions(id) ON DELETE CASCADE");
+    expect(statements).toContain("a settled runtime media release is final");
+    expect(statements).toContain("state IN ('pending', 'released', 'abandoned')");
+  });
+});

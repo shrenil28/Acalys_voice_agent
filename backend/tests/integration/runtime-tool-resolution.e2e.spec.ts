@@ -202,7 +202,7 @@ describe.sequential("runtime tool resolution", () => {
 
   it("returns nothing for a Call that admitted no Tools", async () => {
     const callId = await callUsing([], "No Tools Assistant");
-    expect(await resolver.resolve(orgId, callId)).toEqual({ executable: [], voicemail: [], unresolvable: [] });
+    expect(await resolver.resolve(orgId, callId)).toEqual({ executable: [], voicemail: [], control: [], unresolvable: [] });
   });
 
   it("resolves the exact version the Call was admitted with", async () => {
@@ -963,7 +963,7 @@ describe.sequential("runtime tool resolution", () => {
 
     // The resolution row is org-scoped, so a foreign reader sees nothing at all rather than
     // another tenant's Tool configuration.
-    expect(await resolver.resolve(foreignOrgId, callId)).toEqual({ executable: [], voicemail: [], unresolvable: [] });
+    expect(await resolver.resolve(foreignOrgId, callId)).toEqual({ executable: [], voicemail: [], control: [], unresolvable: [] });
   });
 
   it("refuses an api type this runtime cannot execute", async () => {
@@ -996,6 +996,23 @@ describe.sequential("runtime tool resolution", () => {
       // Frozen with the admitted version, rendered only when spoken.
       script: "Hi {{name}}, this is Acme.",
     }]);
+  });
+
+  it("resolves a reusable End Call Tool as an in-call control, with its published lifecycle messages", async () => {
+    const hangUp = await publishedTool("hang_up", "endCall", undefined, undefined, {}, {
+      messages: [{
+        trigger: "request-start", option: "custom", variantMode: false, variants: [], waitForSpoken: true,
+        content: "Thanks for calling, goodbye.", aiGenerated: false, endCallAfterSpoken: false, timingMs: 0, conditions: [],
+      }],
+    });
+    const callId = await callUsing([hangUp.id], "Hang Up Assistant");
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.unresolvable).toEqual([]);
+    expect(resolved.executable).toEqual([]);
+    expect(resolved.control).toEqual([expect.objectContaining({
+      toolId: hangUp.id, name: "hang_up", control: { kind: "endCall" },
+      messages: [expect.objectContaining({ trigger: "request-start", content: "Thanks for calling, goodbye." })],
+    })]);
   });
 
   it("resolves a voicemail Tool with beep detection, which the runtime's own audio analysis honours", async () => {

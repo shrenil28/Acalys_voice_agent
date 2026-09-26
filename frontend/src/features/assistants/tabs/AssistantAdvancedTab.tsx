@@ -85,6 +85,21 @@ const SMART_ENDPOINTING = ["Off", "Acalys", "LiveKit"];
 
 const RECORDING_FORMATS = ["WAV", "MP3"];
 
+/** Comma-separated phrases, trimmed, deduplicated, and held to what the server accepts. */
+export function parseEndCallPhrases(text: string): string[] {
+  const seen = new Set<string>();
+  const phrases: string[] = [];
+  for (const raw of text.split(",")) {
+    const phrase = raw.trim().replace(/\s+/g, " ").slice(0, 140);
+    const key = phrase.toLowerCase();
+    if (phrase.length < 2 || seen.has(key)) continue;
+    seen.add(key);
+    phrases.push(phrase);
+    if (phrases.length === 50) break;
+  }
+  return phrases;
+}
+
 const KEYPAD_DELIMITERS = ["#", "*"];
 
 const CLIENT_MESSAGES = [
@@ -1075,8 +1090,10 @@ export function AssistantAdvancedTab({ assistantId, advanced, onUpdateAdvanced }
   // was gone on reload, while the runtime had nothing to speak.
   const voicemailMessage = advanced.voicemailMessage;
   const setVoicemailMessage = (value: string) => onUpdateAdvanced({ voicemailMessage: value });
-  const [endCallMessage, setEndCallMessage] = useState("");
-  const [endCallPhrases, setEndCallPhrases] = useState("goodbye,talk to you soon");
+  // Server state, like the voicemail message: the runtime speaks it as the Assistant hangs up.
+  const endCallMessage = advanced.endCallMessage ?? "";
+  const setEndCallMessage = (value: string) => onUpdateAdvanced({ endCallMessage: value });
+  const endCallPhrases = advanced.endCallPhrases ?? [];
   const [idleMessages, setIdleMessages] = useState<string[]>([]);
   const [maxIdleMessages, setMaxIdleMessages] = useState(3);
   const [idleTimeout, setIdleTimeout] = useState(7.5);
@@ -1849,6 +1866,7 @@ export function AssistantAdvancedTab({ assistantId, advanced, onUpdateAdvanced }
               value={endCallMessage}
               onChange={(e) => setEndCallMessage(e.target.value)}
               rows={2}
+              maxLength={1000}
               aria-label="End Call Message"
               className="w-full resize-y rounded-lg border border-zinc-800 bg-black/40 px-3 py-2.5 text-sm leading-5 text-white outline-none placeholder:text-white/40 focus-visible:border-teal-500"
             />
@@ -1859,9 +1877,15 @@ export function AssistantAdvancedTab({ assistantId, advanced, onUpdateAdvanced }
             title="End Call Phrases"
             description={`Comma-separated phrases that hang up the call when matched as a substring of the bot's transcript. Prefer multi-word phrases (e.g. "have a good day") to avoid false positives on conversational filler, and avoid extra punctuation or whitespace inside phrases — separate with commas only. For richer multi-variant goodbyes, use the End Call Tool.`}
           >
+            {/* A draft saved on blur: parsing each keystroke would swallow a comma being typed. */}
             <textarea
-              value={endCallPhrases}
-              onChange={(e) => setEndCallPhrases(e.target.value)}
+              key={endCallPhrases.join("\u0000")}
+              defaultValue={endCallPhrases.join(", ")}
+              onBlur={(e) => {
+                const next = parseEndCallPhrases(e.currentTarget.value);
+                if (next.join("\u0000") !== endCallPhrases.join("\u0000")) onUpdateAdvanced({ endCallPhrases: next });
+              }}
+              placeholder="goodbye, talk to you soon"
               rows={2}
               aria-label="End Call Phrases"
               className="w-full resize-y rounded-lg border border-zinc-800 bg-black/40 px-3 py-2.5 text-sm leading-5 text-white outline-none placeholder:text-white/40 focus-visible:border-teal-500"

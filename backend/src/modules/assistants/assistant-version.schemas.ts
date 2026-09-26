@@ -9,6 +9,7 @@ import {
   ToolConfigSchema,
   TranscriberConfigSchema,
   VoiceConfigSchema,
+  EndCallPhrasesSchema,
   VoicemailAudioSchema,
   VoicemailDetectionSchema,
   type VoicemailAudio,
@@ -44,7 +45,7 @@ const AssistantVersionSnapshotBaseSchema = z.object({
    */
   advanced: AdvancedConfigSchema.omit({
     serverUrlSecret: true, transcriptPlan: true, loggingEnabled: true, fullMessageHistoryEnabled: true,
-    voicemailMessage: true, voicemailDetection: true, voicemailAudio: true,
+    voicemailMessage: true, voicemailDetection: true, voicemailAudio: true, endCallMessage: true, endCallPhrases: true,
   })
     .extend({
       serverUrl: z.string().max(2_048).optional(),
@@ -78,6 +79,9 @@ const AssistantVersionSnapshotBaseSchema = z.object({
       voicemailDetection: VoicemailDetectionSchema.optional(),
       /** Optional and defaultless for the same integrity reason; absent upcasts to null. */
       voicemailAudio: VoicemailAudioSchema.nullable().optional(),
+      /** Optional and defaultless for the same integrity reason; absent upcasts to "" and []. */
+      endCallMessage: z.string().max(1_000).optional(),
+      endCallPhrases: EndCallPhrasesSchema.optional(),
     }),
   /**
    * The Runtime Server configuration frozen at publish, plus the credential IDENTITY that
@@ -243,12 +247,16 @@ export function liveAdvancedFromSnapshot(
   voicemailMessage: string;
   voicemailDetection: VoicemailDetection;
   voicemailAudio: VoicemailAudio | null;
+  endCallMessage: string;
+  endCallPhrases: string[];
 } {
   return {
     ...advanced,
     voicemailMessage: advanced.voicemailMessage ?? "",
     voicemailDetection: advanced.voicemailDetection ?? "off",
     voicemailAudio: advanced.voicemailAudio ?? null,
+    endCallMessage: advanced.endCallMessage ?? "",
+    endCallPhrases: advanced.endCallPhrases ?? [],
     transcriptPlan: advanced.transcriptPlan ?? { enabled: true, assistantName: "", userName: "" },
     loggingEnabled: advanced.loggingEnabled ?? true,
     // Upcast to the documented default, never to `true`: unlike transcript/logging, a Call run

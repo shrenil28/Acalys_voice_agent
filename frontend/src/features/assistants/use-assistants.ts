@@ -155,6 +155,8 @@ const PERSISTABLE_ASSISTANTS = persistedArray(
         }),
       })),
       voicemailAudio: persistedUnion(persisted, persistedObject({ url: persisted, sha256: persisted })),
+      endCallMessage: persisted,
+      endCallPhrases: persistedArray(persisted),
       fullMessageHistoryEnabled: persisted,
       loggingEnabled: persisted,
       transcriptPlan: persistedObject({ enabled: persisted, assistantName: persisted, userName: persisted }),

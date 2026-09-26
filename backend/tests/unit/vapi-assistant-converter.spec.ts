@@ -218,6 +218,25 @@ describe("converting a Vapi Assistant", () => {
     expect(at(result, "maxDurationSeconds")).toMatchObject({ disposition: "invalid_value", blocking: true });
   });
 
+  describe("hanging up", () => {
+    it("imports the end-call message and phrases the runtime honours", () => {
+      const result = convertVapiAssistant({
+        ...base(), endCallMessage: "Thanks for calling, goodbye!", endCallPhrases: ["have a great day", "goodbye"],
+      }, OFF);
+      expect(result.blockingPaths).toEqual([]);
+      expect(result.assistant.advanced).toMatchObject({
+        endCallMessage: "Thanks for calling, goodbye!", endCallPhrases: ["have a great day", "goodbye"],
+      });
+      expect(at(result, "endCallPhrases")).toMatchObject({ disposition: "converted", home: "advanced.endCallPhrases" });
+      expect(CreateAssistantSchema.safeParse(result.assistant).success).toBe(true);
+    });
+
+    it("blocks a phrase the runtime would refuse instead of dropping it", () => {
+      const result = convertVapiAssistant({ ...base(), endCallPhrases: ["k"] }, OFF);
+      expect(at(result, "endCallPhrases")).toMatchObject({ disposition: "invalid_value", blocking: true });
+    });
+  });
+
   describe("voicemail detection", () => {
     const detection = (result: ReturnType<typeof convertVapiAssistant>) =>
       (result.assistant.advanced as Record<string, unknown> | undefined)?.voicemailDetection;

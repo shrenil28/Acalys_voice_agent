@@ -17,7 +17,7 @@ import { nextRetry, type AttemptFailure } from "./tool-retry.js";
 import { valueMatchesParameterSchema } from "../tools/parameter-schema.js";
 import { renderAliasExpression } from "./response-alias.js";
 import { RUNTIME_SERVER_SIGNATURE_HEADER } from "./tool-call-routing.js";
-import type { ResolvedRuntimeTool, ResolvedVoicemailTool } from "./runtime-tool-resolution.service.js";
+import type { ResolvedControlTool, ResolvedRuntimeTool, ResolvedVoicemailTool } from "./runtime-tool-resolution.service.js";
 import { renderTemplate, renderTemplateStrict, readTemplatePath } from "./runtime-template.js";
 import { planToolLifecycle, type ToolLifecyclePlan } from "./runtime-tool-messages.js";
 import { RuntimeVariableBag } from "./runtime-variable-bag.js";
@@ -192,6 +192,7 @@ export function runtimeToolSetIssues(
   snapshot: AssistantVersionSnapshot,
   reusable: readonly ResolvedRuntimeTool[] = [],
   voicemail: readonly ResolvedVoicemailTool[] = [],
+  control: readonly ResolvedControlTool[] = [],
 ): string[] {
   const issues: string[] = [];
   const names = new Set<string>();
@@ -214,7 +215,7 @@ export function runtimeToolSetIssues(
   if (voicemail.length > 0 && (snapshot.advanced.voicemailDetection ?? "off") !== "off") {
     issues.push("voicemail_strategy_conflict");
   }
-  for (const tool of [...reusable, ...voicemail]) {
+  for (const tool of [...reusable, ...voicemail, ...control]) {
     if (!TOOL_NAME_PATTERN.test(tool.name)) {
       issues.push("invalid_reusable_tool_name");
       continue;
@@ -238,6 +239,8 @@ export function buildRuntimeToolSet(
     tools: readonly ResolvedRuntimeTool[];
     /** Published voicemail Tools. Absent where the caller resolved no reusable Tools. */
     voicemail?: readonly ResolvedVoicemailTool[];
+    /** Published in-call control Tools (end call, keypad tones, transfer). */
+    control?: readonly ResolvedControlTool[];
     client: RuntimeHttpToolClient;
     context?: { callId: string; sessionId: string };
     variableBag?: RuntimeVariableBag;
@@ -247,7 +250,7 @@ export function buildRuntimeToolSet(
     sleep?: (ms: number) => Promise<void>;
   },
 ): RuntimeToolSet {
-  if (runtimeToolSetIssues(snapshot, http?.tools, http?.voicemail).length > 0) {
+  if (runtimeToolSetIssues(snapshot, http?.tools, http?.voicemail, http?.control).length > 0) {
     throw new Error("The admitted runtime Tool set has invalid or ambiguous model names.");
   }
   const byName = new Map<string, AssistantVersionSnapshot["tools"][number]>();
@@ -296,10 +299,22 @@ export function buildRuntimeToolSet(
     });
   }
 
+  const controlByName = new Map<string, ResolvedControlTool>();
+  for (const resolved of http?.control ?? []) {
+    controlByName.set(resolved.name, resolved);
+    definitions.push({
+      name: resolved.name,
+      description: resolved.description.trim() || describe(resolved.control.kind),
+      parameters: NO_ARGUMENTS,
+    });
+  }
+
   return {
     definitions,
     variableBag,
     speechPolicy(name: string): SpeechPolicy | undefined {
+      const control = controlByName.get(name);
+      if (control) return CONTROL_SPEECH_POLICIES[control.control.kind];
       // A reusable HTTP Tool returns external data, and the words beside it may claim what that
       // data decides.
       if (httpByName.has(name)) return "after-result";
@@ -309,6 +324,12 @@ export function buildRuntimeToolSet(
       return tool ? INLINE_TOOL_SPEECH_POLICIES[tool.type] : undefined;
     },
     lifecycle(call: RuntimeToolCall, language: string): ToolLifecyclePlan | null {
+      const control = controlByName.get(call.name);
+      if (control) {
+        return planToolLifecycle(control.messages, {
+          arguments: call.arguments, variables: variableBag.snapshot(), language, async: false,
+        });
+      }
       const remote = httpByName.get(call.name);
       if (!remote) return null;
       return planToolLifecycle(remote.messages, {
@@ -320,7 +341,9 @@ export function buildRuntimeToolSet(
     },
     rejection(call: RuntimeToolCall, context: ConditionContext): RuntimeToolOutcome | null {
       const remote = httpByName.get(call.name);
-      const plan = remote ? remote.rejectionPlan : voicemailByName.get(call.name)?.rejectionPlan;
+      const plan = remote
+        ? remote.rejectionPlan
+        : voicemailByName.get(call.name)?.rejectionPlan ?? controlByName.get(call.name)?.rejectionPlan;
       if (!plan || plan.mode !== "on-condition") return null;
       // Decided on a call that could otherwise run: arguments that miss the published schema, or a static
       // field that cannot resolve, are reported by `execute` as the model's or the configuration's error.
@@ -342,6 +365,8 @@ export function buildRuntimeToolSet(
       }
       const mailbox = voicemailByName.get(call.name);
       if (mailbox) return executeVoicemailTool(mailbox, variableBag, snapshot.advanced.voicemailMessage ?? "");
+      const control = controlByName.get(call.name);
+      if (control?.control.kind === "endCall") return { output: "The call is ending.", endsCall: true };
       const tool = byName.get(call.name);
       // A model can emit a name that was never advertised. That is a model error, not a
       // runtime failure: it is reported back so the model can correct itself, and it must
@@ -358,6 +383,11 @@ export function buildRuntimeToolSet(
     },
   };
 }
+
+/** What the model's words beside a control Tool may do. Ending the call is safe to speak over. */
+const CONTROL_SPEECH_POLICIES: Record<ResolvedControlTool["control"]["kind"], SpeechPolicy> = {
+  endCall: "safe-preamble",
+};
 
 function describe(type: string): string {
   if (type === "endCall") return "End the call once the conversation is complete.";

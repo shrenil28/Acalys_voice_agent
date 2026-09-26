@@ -213,6 +213,8 @@ export type VoicemailDetection = z.infer<typeof VoicemailDetectionSchema>;
  * `voicemailMessage` is spoken instead. `sha256` pins the exact recording: a file that changed
  * at the URL is refused rather than left on somebody's voicemail.
  */
+export const EndCallPhrasesSchema = z.array(z.string().trim().min(2).max(140)).max(50);
+
 export const VoicemailAudioSchema = z.object({
   url: z.string().trim().min(1).max(2_048)
     .refine(isPublicHttpsUrl, "Provide a public https:// URL without credentials or a fragment."),
@@ -263,6 +265,16 @@ export const AdvancedConfigSchema = z.object({
   voicemailDetection: VoicemailDetectionSchema.default("off"),
   /** Defaulted on the LIVE schema only, like `voicemailMessage`. */
   voicemailAudio: VoicemailAudioSchema.nullable().default(null),
+  /**
+   * What the Assistant says as it hangs up, when it ends the Call itself (an End Call Tool).
+   * Rendered with the Call's variables. Empty: it hangs up after whatever it last said.
+   */
+  endCallMessage: z.string().max(1_000).default(""),
+  /**
+   * Phrases that end the Call once the Assistant has SAID one: matched case-insensitively as a
+   * substring of what the caller actually heard, never of text that was generated and cut off.
+   */
+  endCallPhrases: EndCallPhrasesSchema.default([]),
   serverUrlSecret: z.string().max(8_192),
 }).strict();
 

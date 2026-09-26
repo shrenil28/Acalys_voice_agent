@@ -10,6 +10,7 @@ import { CallDispatcherService } from "../../src/modules/calls/call-dispatcher.s
 import { LiveKitWebCallTransportProvider } from "../../src/modules/runtime/livekit-web-call-transport.provider.js";
 import { RuntimeExecutionService } from "../../src/modules/runtime/runtime-execution.service.js";
 import { RuntimeProvisioningService } from "../../src/modules/runtime/runtime-provisioning.service.js";
+import { RuntimeMediaReleaseService } from "../../src/modules/runtime/runtime-media-release.service.js";
 import { RuntimeToolResolutionService } from "../../src/modules/runtime/runtime-tool-resolution.service.js";
 import type {
   EnsureRuntimeAgentDispatchInput, EnsureRuntimeRoomInput, MintRuntimeParticipantInput, RuntimeRoomAdapter,
@@ -46,7 +47,17 @@ class FakeRoomAdapter implements RuntimeRoomAdapter {
     return { participantToken: "signed-token", expiresAt: new Date("2030-01-01T00:05:00.000Z") };
   }
   async deleteAgentDispatch(): Promise<void> {}
-  async deleteRoom(): Promise<void> {}
+  /** Rooms deleted, in order: deleting a room is what hangs a Call's media up. */
+  deleted: string[] = [];
+  /** The next deletion of this room fails, as a provider outage would. */
+  failNextDeleteOf: string | null = null;
+  async deleteRoom(roomName: string): Promise<void> {
+    if (this.failNextDeleteOf === roomName) {
+      this.failNextDeleteOf = null;
+      throw new Error("livekit unavailable");
+    }
+    this.deleted.push(roomName);
+  }
 }
 
 /** A dialer that records every INVITE it is asked to place and answers as scripted. */
@@ -74,6 +85,8 @@ describe.sequential("outbound phone calling", () => {
   let orchestrator: CallDispatchOrchestratorService;
   let executions: RuntimeExecutionService;
   let inner: CallTransportProvider;
+  let rooms: FakeRoomAdapter;
+  let media: RuntimeMediaReleaseService;
   const accountId = "telacct_outbound_calls";
   const phoneNumberId = "pn_outbound_calls";
   const callerNumber = "+14155557000";
@@ -133,10 +146,12 @@ describe.sequential("outbound phone calling", () => {
     dialer = new FakeDialer();
     dials.dialers = async () => dialer;
     dials.reconcilePollMs = 5;
+    rooms = new FakeRoomAdapter();
     const provisioning = new RuntimeProvisioningService(
-      app.get(Database), new FakeRoomAdapter(), app.get(RuntimeToolResolutionService), undefined, dials,
+      app.get(Database), rooms, app.get(RuntimeToolResolutionService), undefined, dials,
     );
-    inner = new LiveKitWebCallTransportProvider(provisioning, dials);
+    media = new RuntimeMediaReleaseService(app.get(Database), provisioning);
+    inner = new LiveKitWebCallTransportProvider(provisioning, dials, media);
     orchestrator = new CallDispatchOrchestratorService(app.get(CallDispatcherService), transport, {
       pollIntervalMs: 1_000, maxClaimsPerTick: 5, maxLocalInFlight: 50, maxConcurrentPerTick: 10,
       claimLeaseMs: 60_000, heartbeatExtensionMs: 60_000, notFoundDefinitiveThreshold: 3, maxUnconfirmedDwellMs: 60_000,
@@ -500,6 +515,57 @@ describe.sequential("outbound phone calling", () => {
                               answer_detection_at = clock_timestamp()
                         WHERE id = ${callId}`).rejects.toMatchObject({ code: "23514" });
       await app.get(CallDispatcherService).cancelCall(orgId, callId, { actorType: "user", reason: "test.cancel" });
+    });
+  });
+
+  describe("hanging up the media", () => {
+    const releaseOf = async (sessionId: string) =>
+      (await sql<Array<Record<string, any>>>`SELECT * FROM runtime_media_releases WHERE runtime_session_id = ${sessionId}`)[0];
+
+    it("deletes an ended call's room, once, so the caller's leg is hung up", async () => {
+      const callId = await placeCall("+14155550301");
+      const authority = await dispatchedAndClaimed(callId);
+      dialer.result = async () => ({ kind: "answered", sipCallId: "SCL_hangup" });
+      await dials.dial(authority);
+      const room = (await sessionFor(callId))!.provider_room_name as string;
+
+      // Not over yet: nothing is hung up while the call runs.
+      expect(await media.release(authority.sessionId)).toBe("not_terminal");
+      expect(await releaseOf(authority.sessionId)).toBeUndefined();
+
+      await executions.finish(authority, { reason: "assistant_ended" });
+      expect(await media.release(authority.sessionId)).toBe("released");
+      expect(rooms.deleted.filter((name) => name === room)).toHaveLength(1);
+      expect(await releaseOf(authority.sessionId)).toMatchObject({ state: "released", attempts: 0 });
+
+      // Idempotent, and final.
+      expect(await media.release(authority.sessionId)).toBe("released");
+      expect(rooms.deleted.filter((name) => name === room)).toHaveLength(1);
+      await expect(sql`UPDATE runtime_media_releases SET state = 'pending', released_at = NULL WHERE runtime_session_id = ${authority.sessionId}`)
+        .rejects.toMatchObject({ code: "23514" });
+      await tick();
+    });
+
+    it("retries a release the provider refused, and hangs up a call ended from the dashboard", async () => {
+      const callId = await placeCall("+14155550302");
+      const authority = await dispatchedAndClaimed(callId);
+      dialer.result = async () => ({ kind: "answered", sipCallId: "SCL_dashboard" });
+      await dials.dial(authority);
+      const room = (await sessionFor(callId))!.provider_room_name as string;
+
+      // Ended by a person while a worker still held it: no worker is going to hang this up.
+      await app.get(CallDispatcherService).cancelCall(orgId, callId, { actorType: "user", reason: "test.hangup" });
+      rooms.failNextDeleteOf = room;
+      const first = await media.sweep(50, 0);
+      expect(first.seeded).toBeGreaterThanOrEqual(1);
+      expect(await releaseOf(authority.sessionId)).toMatchObject({ state: "pending", attempts: 1, failure_code: "provider_error" });
+      expect(rooms.deleted).not.toContain(room);
+
+      await sql`UPDATE runtime_media_releases SET next_attempt_at = clock_timestamp() - interval '1 second'
+                 WHERE runtime_session_id = ${authority.sessionId}`;
+      await media.sweep(50, 0);
+      expect(await releaseOf(authority.sessionId)).toMatchObject({ state: "released", failure_code: null });
+      expect(rooms.deleted).toContain(room);
     });
   });
 

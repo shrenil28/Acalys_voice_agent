@@ -115,7 +115,7 @@ export class RuntimeProvisioningService {
       // discovered mid-conversation, or silently dropped so the model promises a caller
       // something that never happens.
       const tools = await this.toolResolution.resolve(input.orgId, input.callId);
-      const nameIssues = runtimeToolSetIssues(plan.snapshot, tools.executable, tools.voicemail);
+      const nameIssues = runtimeToolSetIssues(plan.snapshot, tools.executable, tools.voicemail, tools.control);
       if (tools.unresolvable.length > 0 || nameIssues.length > 0) {
         throw new ApiError(
           409,

@@ -2780,6 +2780,23 @@ export const inboundCallAdmissions = pgTable(
   ],
 );
 
+/** The durable release of an ended Call's media: its LiveKit room and dispatch (0115). */
+export const runtimeMediaReleases = pgTable(
+  "runtime_media_releases",
+  {
+    runtimeSessionId: text("runtime_session_id").primaryKey().references(() => runtimeSessions.id, { onDelete: "cascade" }),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    state: text("state").$type<"pending" | "released" | "abandoned">().notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true, mode: "date" }),
+    releasedAt: timestamp("released_at", { withTimezone: true, mode: "date" }),
+    failureCode: text("failure_code").$type<"provider_error" | "session_not_terminal">(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+);
+
 /**
  * The carrier event ledger (0113): every AUTHENTICATED carrier webhook, once, with redacted
  * normalized facts, the provider's ordering evidence, and what Acalys did with it.

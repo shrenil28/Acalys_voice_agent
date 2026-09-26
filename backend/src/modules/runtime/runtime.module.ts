@@ -1,3 +1,4 @@
+import { RuntimeMediaReleaseService } from "./runtime-media-release.service.js";
 import { Module } from "@nestjs/common";
 import { AssistantModule } from "../assistants/assistant.module.js";
 import { DurableJobModule } from "../durable-jobs/durable-job.module.js";
@@ -99,6 +100,7 @@ import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
       },
     },
     ToolExecutionService,
+    RuntimeMediaReleaseService,
     {
       // Built by hand: the service takes an interface-typed client, which has no runtime type
       // for the container to resolve.
@@ -127,6 +129,7 @@ import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
     WebRuntimeAdmissionService,
     RuntimeProviderSecretsService,
     RuntimeProvisioningService,
+    RuntimeMediaReleaseService,
     RuntimeExecutionService,
     RuntimeToolResolutionService,
     RuntimeSquadResolutionService,
