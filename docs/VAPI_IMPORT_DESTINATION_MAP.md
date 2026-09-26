@@ -52,7 +52,7 @@ So the import does not decide where a field goes. The Acalys design does, and th
 | `firstMessage` | `model.firstMessage`. The opening line lives beside the prompt it belongs to. | implemented | n/a |
 | `firstMessageMode` | `model.firstMessageMode`. `assistant-waits-for-user` is renamed `user-speaks-first`, which says who acts. | implemented (renamed) | n/a |
 | `firstMessageInterruptionsEnabled` | `speech.firstMessageInterruptible` | designed, M4 | blocking when `true` |
-| `voicemailDetection` | `callDetection.voicemail` (section 6) | designed, AMD round | blocking |
+| `voicemailDetection` | `advanced.voicemailDetection` (section 6) | implemented (Twilio plan converts but blocks) | n/a |
 | `maxDurationSeconds` | `advanced.maxDurationSeconds` | implemented | n/a |
 | `backgroundSound` | `advanced.backgroundSound`: `off` and `office` convert. A custom sound URL goes to `advanced.backgroundSoundUrl`. | implemented; the URL is designed, M4 | the URL is acknowledgeable |
 | `modelOutputInMessagesEnabled` | none needed | excluded | acknowledgeable when `false` |
@@ -216,20 +216,29 @@ So the import does not decide where a field goes. The Acalys design does, and th
 
 ## 6. Voicemail detection (22 fields)
 
-**Acalys design: `callDetection.voicemail`.**
+**Acalys home: `advanced.voicemailDetection`**: `"off"` (default) or a plan. It lives beside
+`advanced.voicemailMessage`, which it delivers.
 
 | Field | Values |
 | --- | --- |
-| `detector` | `runtime` (Acalys speech-based) or `carrier` (the carrier's answering-machine detection) |
-| `beepMaxWaitSeconds` | number |
-| `backoff` | `startAtSeconds`, `frequencySeconds`, `maxRetries` |
+| `detector` | `runtime` (Acalys' own detector, any transport) or `carrier` (the carrier's answering-machine detection) |
+| `type` (runtime) | `audio` (default): words plus audio evidence (beep, greeting length, end-of-greeting silence); `transcript`: words only |
+| `beepMaxWaitSeconds` | 0–60, default 30: the longest wait from answer for the recording cue before the message is left anyway |
+| `backoff` (runtime) | `startAtSeconds` (5), `frequencySeconds` (≥ 2.5, 5), `maxRetries` (6) |
 | `carrier` | `detectionTypes`, `timeoutSeconds`, `speechThresholdMs`, `speechEndThresholdMs`, `silenceTimeoutMs` |
 
 **Mapping:**
-- The Vapi, OpenAI and Google plans → `detector: runtime`. Acalys chooses the model; the reference provider is not carried, because it is Vapi's implementation detail.
-- The Twilio plan → `detector: carrier`.
+- `"off"` → `"off"`.
+- The Vapi, OpenAI and Google plans → `detector: runtime`. The reference provider is not carried,
+  because which model classifies is the platform's implementation detail. `beepMaxAwaitSeconds`
+  becomes `beepMaxWaitSeconds`, and `backoffPlan` becomes `backoff`.
+- The Twilio plan → `detector: carrier`, with `voicemailDetectionTypes` → `carrier.detectionTypes`
+  and `machineDetection*` → `carrier.*`. It converts faithfully but **blocks**: carrier
+  detection is refused at publish, because calls are carried over SIP trunks, which report no
+  answering-machine outcome. A disabled Twilio plan (`enabled: false`) imports as `"off"`.
 
-**Status:** designed, AMD round. The call service already records AMD observations (`carrier-amd`, `runtime-detector`). **If omitted:** blocking.
+**Status:** implemented. Automatic detection and a Voicemail Tool on the same Assistant are
+refused at call admission (`voicemail_strategy_conflict`): they are alternative strategies.
 
 ## 7. Server (`server`, `Server`, `BackoffPlan`)
 

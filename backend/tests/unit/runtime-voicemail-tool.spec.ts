@@ -76,6 +76,23 @@ describe("voicemail Tool admission", () => {
     expect(runtimeToolSetIssues(snapshot(""), [], [mailbox()])).toEqual([]);
   });
 
+  it("refuses a Voicemail Tool alongside automatic voicemail detection", () => {
+    const detecting: AssistantVersionSnapshot = {
+      ...snapshot("We missed you."),
+      advanced: {
+        ...snapshot("We missed you.").advanced,
+        voicemailDetection: {
+          detector: "runtime", type: "audio", beepMaxWaitSeconds: 30,
+          backoff: { startAtSeconds: 5, frequencySeconds: 5, maxRetries: 6 },
+        },
+      },
+    };
+    expect(runtimeToolSetIssues(detecting, [], [mailbox()])).toContain("voicemail_strategy_conflict");
+    // Detection alone, or the Tool alone, is a single strategy.
+    expect(runtimeToolSetIssues(detecting, [], [])).toEqual([]);
+    expect(runtimeToolSetIssues(snapshot("We missed you."), [], [mailbox()])).toEqual([]);
+  });
+
   it("refuses beep detection rather than speaking over the greeting it was meant to wait out", () => {
     expect(voicemailRefusal({ mode: "custom", script: "Hi.", beepDetection: true }))
       .toBe("voicemail_beep_detection_unavailable");

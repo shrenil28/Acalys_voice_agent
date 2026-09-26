@@ -62,7 +62,19 @@ const SQUADS_I3 = "Handoff destinations become an Acalys Squad created by apply 
 const TELEPHONY = "Call transfer is a telephony capability, built with the telephony transfer round.";
 const INTEGRATIONS = "Integration Tools and knowledge servers, built with the integrations round.";
 const STORAGE = "Recording, PCAP and log storage destinations belong to the organization storage round.";
-const AMD = "Answering-machine detection, built with the AMD round (the call service already records detector verdicts).";
+/** Vapi voicemail plan fields and their Acalys names (`provider` becomes the detector). */
+const RUNTIME_VOICEMAIL_FIELDS: Readonly<Record<string, string>> = {
+  provider: "detector", type: "type", beepMaxAwaitSeconds: "beepMaxWaitSeconds", backoffPlan: "backoff",
+};
+const CARRIER_VOICEMAIL_FIELDS: Readonly<Record<string, string>> = {
+  provider: "detector",
+  enabled: "detector",
+  voicemailDetectionTypes: "carrier.detectionTypes",
+  machineDetectionTimeout: "carrier.timeoutSeconds",
+  machineDetectionSpeechThreshold: "carrier.speechThresholdMs",
+  machineDetectionSpeechEndThreshold: "carrier.speechEndThresholdMs",
+  machineDetectionSilenceTimeout: "carrier.silenceTimeoutMs",
+};
 const COMPLIANCE = "Per-Assistant compliance plans, built with the compliance round.";
 const WORKFLOWS = "Acalys covers node-and-edge routing with Squad members, handoff Tools and conditions, and offers no second graph editor (owner decision).";
 const CODE_TOOLS = "Acalys does not run customer code, shells or remote desktops on its infrastructure (security boundary, owner decision).";
@@ -98,7 +110,7 @@ const ASSISTANT_FIELDS: Readonly<Record<string, ImportClassification>> = {
   "CreateAssistantDTO.firstMessage": implemented("model.firstMessage", "The opening line lives beside the prompt it belongs to."),
   "CreateAssistantDTO.firstMessageInterruptionsEnabled": designed("M4", "speech.firstMessageInterruptible", "when-set", SPEECH),
   "CreateAssistantDTO.firstMessageMode": implemented("model.firstMessageMode", "Renamed value: `assistant-waits-for-user` is `user-speaks-first`, which says who acts."),
-  "CreateAssistantDTO.voicemailDetection": designed("AMD", "callDetection.voicemail", "always", AMD),
+  "CreateAssistantDTO.voicemailDetection": implemented("advanced.voicemailDetection", "Vapi, OpenAI and Google plans become the Acalys runtime detector; a Twilio plan becomes the carrier detector."),
   "CreateAssistantDTO.clientMessages": designed("WebClient", "webClient.messages", "never", "What the Acalys web client receives, built with the web client round."),
   "CreateAssistantDTO.serverMessages": implemented("runtimeServer.messages", "Mapped type by type to the Acalys runtime message catalogue; request-response types without a counterpart block."),
   "CreateAssistantDTO.maxDurationSeconds": implemented("advanced.maxDurationSeconds"),
@@ -297,11 +309,16 @@ export const IMPORT_SCHEMA_RULES: readonly SchemaRule[] = [
     classify: (field) => designed("I3", `squad.members[].assistantOverrides.${field}`, "always", SQUADS_I3),
   },
   {
-    schemas: [
-      "GoogleVoicemailDetectionPlan", "OpenAIVoicemailDetectionPlan", "TwilioVoicemailDetectionPlan", "VapiVoicemailDetectionPlan",
-      "VoicemailDetectionBackoffPlan",
-    ],
-    classify: (field) => designed("AMD", `callDetection.voicemail.${field}`, "always", AMD),
+    schemas: ["GoogleVoicemailDetectionPlan", "OpenAIVoicemailDetectionPlan", "VapiVoicemailDetectionPlan"],
+    classify: (field) => implemented(`advanced.voicemailDetection.${RUNTIME_VOICEMAIL_FIELDS[field] ?? field}`),
+  },
+  {
+    schemas: ["VoicemailDetectionBackoffPlan"],
+    classify: (field) => implemented(`advanced.voicemailDetection.backoff.${field}`),
+  },
+  {
+    schemas: ["TwilioVoicemailDetectionPlan"],
+    classify: (field) => implemented(`advanced.voicemailDetection.${CARRIER_VOICEMAIL_FIELDS[field] ?? field}`),
   },
   {
     schemas: ["SystemMessage", "UserMessage", "AssistantMessage", "ToolMessage", "DeveloperMessage", "ToolCall", "ToolCallFunction"],

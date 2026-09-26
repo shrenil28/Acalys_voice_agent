@@ -149,6 +149,61 @@ export const TranscriptPlanSchema = z.object({
   userName: z.string().trim().max(256),
 }).strict();
 
+/** Twilio's answering-machine outcomes, for a carrier detector that reports them. */
+export const CARRIER_VOICEMAIL_DETECTION_TYPES = [
+  "machine_start", "human", "fax", "unknown", "machine_end_beep", "machine_end_silence", "machine_end_other",
+] as const;
+
+const VoicemailDetectionBackoffSchema = z.object({
+  /** Seconds after answer before the first classification. */
+  startAtSeconds: z.number().min(0).max(60).default(5),
+  /** Seconds between classifications. */
+  frequencySeconds: z.number().min(2.5).max(60).default(5),
+  /** Classifications in all; after the last, an undecided call continues as a conversation. */
+  maxRetries: z.number().int().min(1).max(20).default(6),
+}).strict();
+
+/**
+ * Automatic answering-machine detection.
+ *
+ * `"off"` (the default) or a plan. `runtime` is Acalys' own detector, which works on any
+ * transport: `audio` fuses what the callee says with the audio itself (beeps, greeting length,
+ * end-of-greeting silence); `transcript` uses what they say alone. `carrier` asks the carrier to
+ * detect, where a transport offers that; none does today, so it is refused at publish.
+ *
+ * Mutually exclusive with a Voicemail Tool on the same Assistant: two detectors acting on one
+ * call compound each other's false positives.
+ */
+export const VoicemailDetectionSchema = z.union([
+  z.literal("off"),
+  z.discriminatedUnion("detector", [
+    z.object({
+      detector: z.literal("runtime"),
+      type: z.enum(["audio", "transcript"]).default("audio"),
+      /** Longest wait from answer for the recording cue before the message is left anyway. */
+      beepMaxWaitSeconds: z.number().min(0).max(60).default(30),
+      backoff: VoicemailDetectionBackoffSchema.default({ startAtSeconds: 5, frequencySeconds: 5, maxRetries: 6 }),
+    }).strict(),
+    z.object({
+      detector: z.literal("carrier"),
+      beepMaxWaitSeconds: z.number().min(0).max(60).default(30),
+      carrier: z.object({
+        detectionTypes: z.array(z.enum(CARRIER_VOICEMAIL_DETECTION_TYPES)).min(1).max(7)
+          .default(["machine_end_beep", "machine_end_silence"]),
+        timeoutSeconds: z.number().min(3).max(59).default(30),
+        speechThresholdMs: z.number().int().min(1_000).max(6_000).default(2_400),
+        speechEndThresholdMs: z.number().int().min(500).max(5_000).default(1_200),
+        silenceTimeoutMs: z.number().int().min(2_000).max(10_000).default(5_000),
+      }).strict().default({
+        detectionTypes: ["machine_end_beep", "machine_end_silence"],
+        timeoutSeconds: 30, speechThresholdMs: 2_400, speechEndThresholdMs: 1_200, silenceTimeoutMs: 5_000,
+      }),
+    }).strict(),
+  ]),
+]);
+
+export type VoicemailDetection = z.infer<typeof VoicemailDetectionSchema>;
+
 export const AdvancedConfigSchema = z.object({
   silenceTimeoutSeconds: z.number().int().min(1).max(3_600),
   maxDurationSeconds: z.number().int().min(1).max(86_400),
@@ -188,6 +243,8 @@ export const AdvancedConfigSchema = z.object({
    * is: a stored draft written before this field existed is legitimately unset.
    */
   voicemailMessage: z.string().max(1_000).default(""),
+  /** Defaulted on the LIVE schema only, like `voicemailMessage`. */
+  voicemailDetection: VoicemailDetectionSchema.default("off"),
   serverUrlSecret: z.string().max(8_192),
 }).strict();
 

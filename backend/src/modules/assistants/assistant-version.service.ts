@@ -1,3 +1,4 @@
+import { assertVoicemailDetectionPublishable } from "./voicemail-detection-publish.js";
 import { Injectable } from "@nestjs/common";
 import { and, asc, desc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
@@ -684,6 +685,7 @@ export class AssistantVersionService {
       assertModelParametersPublishable(snapshot);
       assertTranscriberPublishable(snapshot);
       assertVoicePublishable(snapshot);
+      assertVoicemailDetectionPublishable(snapshot);
       // A known-retired model cannot be minted into a new version (authoritative registry only).
       await assertModelsNotRetiredTx(tx, [{ snapshot }]);
       const publishMode = await readComplianceModeTx(tx, orgId);
@@ -895,6 +897,7 @@ export class AssistantVersionService {
         assertModelParametersPublishable(selectedSnapshot);
         assertTranscriberPublishable(selectedSnapshot);
         assertVoicePublishable(selectedSnapshot);
+        assertVoicemailDetectionPublishable(selectedSnapshot);
         await assertModelsNotRetiredTx(tx, [{ snapshot: selectedSnapshot }]);
         const firstPublishMode = await readComplianceModeTx(tx, orgId);
         assertProviderCompliance(firstPublishMode, providerComplianceIssues(firstPublishMode, selectedSnapshot));
@@ -1080,6 +1083,7 @@ export class AssistantVersionService {
       assertModelParametersPublishable(restoredSnapshot);
       assertTranscriberPublishable(restoredSnapshot);
       assertVoicePublishable(restoredSnapshot);
+      assertVoicemailDetectionPublishable(restoredSnapshot);
       await assertModelsNotRetiredTx(tx, [{ snapshot: restoredSnapshot }]);
       const restoreMode = await readComplianceModeTx(tx, orgId);
       assertProviderCompliance(restoreMode, providerComplianceIssues(restoreMode, restoredSnapshot));

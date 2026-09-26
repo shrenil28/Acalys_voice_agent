@@ -9,6 +9,8 @@ import {
   ToolConfigSchema,
   TranscriberConfigSchema,
   VoiceConfigSchema,
+  VoicemailDetectionSchema,
+  type VoicemailDetection,
 } from "./assistant.schemas.js";
 
 export const AssistantReusableToolSnapshotSchema = z.object({
@@ -40,7 +42,7 @@ const AssistantVersionSnapshotBaseSchema = z.object({
    */
   advanced: AdvancedConfigSchema.omit({
     serverUrlSecret: true, transcriptPlan: true, loggingEnabled: true, fullMessageHistoryEnabled: true,
-    voicemailMessage: true,
+    voicemailMessage: true, voicemailDetection: true,
   })
     .extend({
       serverUrl: z.string().max(2_048).optional(),
@@ -70,6 +72,8 @@ const AssistantVersionSnapshotBaseSchema = z.object({
        * which is exactly what those Calls ran with -- the field did not exist.
        */
       voicemailMessage: z.string().max(1_000).optional(),
+      /** Optional and defaultless for the same integrity reason; absent upcasts to "off". */
+      voicemailDetection: VoicemailDetectionSchema.optional(),
     }),
   /**
    * The Runtime Server configuration frozen at publish, plus the credential IDENTITY that
@@ -233,10 +237,12 @@ export function liveAdvancedFromSnapshot(
   loggingEnabled: boolean;
   fullMessageHistoryEnabled: boolean;
   voicemailMessage: string;
+  voicemailDetection: VoicemailDetection;
 } {
   return {
     ...advanced,
     voicemailMessage: advanced.voicemailMessage ?? "",
+    voicemailDetection: advanced.voicemailDetection ?? "off",
     transcriptPlan: advanced.transcriptPlan ?? { enabled: true, assistantName: "", userName: "" },
     loggingEnabled: advanced.loggingEnabled ?? true,
     // Upcast to the documented default, never to `true`: unlike transcript/logging, a Call run

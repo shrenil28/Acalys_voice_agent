@@ -457,6 +457,18 @@ export function convertVapiAssistant(source: unknown, context: VapiImportContext
           omit(path, true, "This Assistant requires HIPAA. HIPAA is organization-wide in Acalys; switch the organization to HIPAA mode first.", { home });
         } else written.add(path); // never written: the import does not change the organization's mode
         continue;
+      case "VapiVoicemailDetectionPlan.provider":
+      case "GoogleVoicemailDetectionPlan.provider":
+      case "OpenAIVoicemailDetectionPlan.provider":
+        // Which model the reference ran is its implementation detail; Acalys runs its own detector.
+        write(path, home, "runtime");
+        continue;
+      case "TwilioVoicemailDetectionPlan.provider":
+        write(path, home, "carrier");
+        continue;
+      case "TwilioVoicemailDetectionPlan.enabled":
+        written.add(path); // decided below, with the whole plan in view
+        continue;
       case "BackoffPlan.baseDelaySeconds":
         if (typeof value === "number" && value < 1) invalid(path, true, "Acalys retries after at least 1 second.");
         else write(path, home, value);
@@ -498,6 +510,7 @@ export function convertVapiAssistant(source: unknown, context: VapiImportContext
     if (entry) report({ ...entry, blocking: true, reason: "The server authenticated with these headers, which are never imported. Attach an Acalys credential to the Runtime Server instead." });
   }
 
+  settleVoicemailDetection(source, assistant, entries, report);
   applyImportDefaults(source, assistant, report);
   fillRequired(assistant);
 
@@ -523,6 +536,34 @@ export function convertVapiAssistant(source: unknown, context: VapiImportContext
   }
 
   return finish(assistant, entries);
+}
+
+/**
+ * A disabled carrier plan is simply "off". An enabled one names carrier answering-machine
+ * detection, which no Acalys transport offers, so it converts faithfully but blocks: the
+ * Assistant could not be published with it.
+ */
+function settleVoicemailDetection(
+  source: Json,
+  assistant: Json,
+  entries: Map<string, ImportReportEntry>,
+  report: (entry: ImportReportEntry) => void,
+): void {
+  const plan = source.voicemailDetection;
+  if (!isObject(plan) || plan.provider !== "twilio") return;
+  const entry = entries.get("voicemailDetection.provider");
+  if (plan.enabled === false) {
+    const advanced = (assistant.advanced ??= {}) as Json;
+    advanced.voicemailDetection = "off";
+    return;
+  }
+  if (entry) {
+    report({
+      ...entry,
+      blocking: true,
+      reason: "Carrier answering-machine detection is not available on Acalys transports. Use the vapi, google or openai provider, which become the Acalys runtime detector.",
+    });
+  }
 }
 
 /** Keyed structured data plans become inline structured outputs after the Assistant's own. */

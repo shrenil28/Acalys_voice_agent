@@ -217,4 +217,58 @@ describe("converting a Vapi Assistant", () => {
     const result = convertVapiAssistant({ ...base(), maxDurationSeconds: 90.5 }, OFF);
     expect(at(result, "maxDurationSeconds")).toMatchObject({ disposition: "invalid_value", blocking: true });
   });
+
+  describe("voicemail detection", () => {
+    const detection = (result: ReturnType<typeof convertVapiAssistant>) =>
+      (result.assistant.advanced as Record<string, unknown> | undefined)?.voicemailDetection;
+
+    it("carries off through unchanged", () => {
+      const result = convertVapiAssistant({ ...base(), voicemailDetection: "off" }, OFF);
+      expect(result.blockingPaths).toEqual([]);
+      expect(detection(result)).toBe("off");
+    });
+
+    it.each(["vapi", "google", "openai"])("turns a %s plan into the Acalys runtime detector, field by field", (provider) => {
+      const result = convertVapiAssistant({
+        ...base(),
+        voicemailDetection: {
+          provider, type: "transcript", beepMaxAwaitSeconds: 12,
+          backoffPlan: { startAtSeconds: 2, frequencySeconds: 3, maxRetries: 4 },
+        },
+      }, OFF);
+      expect(result.blockingPaths).toEqual([]);
+      expect(detection(result)).toEqual({
+        detector: "runtime", type: "transcript", beepMaxWaitSeconds: 12,
+        backoff: { startAtSeconds: 2, frequencySeconds: 3, maxRetries: 4 },
+      });
+      expect(at(result, "voicemailDetection.beepMaxAwaitSeconds")).toMatchObject({
+        disposition: "converted", home: "advanced.voicemailDetection.beepMaxWaitSeconds",
+      });
+      expect(CreateAssistantSchema.safeParse(result.assistant).success).toBe(true);
+    });
+
+    it("converts an enabled Twilio plan faithfully but blocks it, since no Acalys transport offers carrier detection", () => {
+      const result = convertVapiAssistant({
+        ...base(),
+        voicemailDetection: {
+          provider: "twilio", voicemailDetectionTypes: ["machine_end_beep"], machineDetectionTimeout: 20,
+          machineDetectionSpeechThreshold: 2_000, machineDetectionSpeechEndThreshold: 1_000, machineDetectionSilenceTimeout: 4_000,
+        },
+      }, OFF);
+      expect(detection(result)).toEqual({
+        detector: "carrier",
+        carrier: {
+          detectionTypes: ["machine_end_beep"], timeoutSeconds: 20,
+          speechThresholdMs: 2_000, speechEndThresholdMs: 1_000, silenceTimeoutMs: 4_000,
+        },
+      });
+      expect(result.blockingPaths).toEqual(["voicemailDetection.provider"]);
+    });
+
+    it("imports a disabled Twilio plan as off, without blocking", () => {
+      const result = convertVapiAssistant({ ...base(), voicemailDetection: { provider: "twilio", enabled: false } }, OFF);
+      expect(detection(result)).toBe("off");
+      expect(result.blockingPaths).toEqual([]);
+    });
+  });
 });

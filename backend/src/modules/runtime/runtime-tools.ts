@@ -208,6 +208,12 @@ export function runtimeToolSetIssues(
   if (voicemail.some((tool) => tool.mode === "assistant") && !snapshot.advanced.voicemailMessage?.trim()) {
     issues.push("voicemail_assistant_message_empty");
   }
+  // Automatic detection and a model-driven Voicemail Tool are alternative strategies. Both on one
+  // call would let two detectors act independently, compounding false positives -- and either
+  // could leave a message the other then talks over.
+  if (voicemail.length > 0 && (snapshot.advanced.voicemailDetection ?? "off") !== "off") {
+    issues.push("voicemail_strategy_conflict");
+  }
   for (const tool of [...reusable, ...voicemail]) {
     if (!TOOL_NAME_PATTERN.test(tool.name)) {
       issues.push("invalid_reusable_tool_name");
