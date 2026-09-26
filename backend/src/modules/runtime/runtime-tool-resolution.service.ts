@@ -147,6 +147,11 @@ export type ResolvedVoicemailTool = {
   /** Liquid, rendered against the call's variable bag at the moment it is spoken. Empty for
    * `assistant`, whose text comes from the snapshot, and for `skip`. */
   script: string;
+  /**
+   * Wait for the mailbox to start recording (a beep, the silence after the greeting, or a bounded
+   * wait) before leaving the message. Absent on resolutions frozen before it existed: off.
+   */
+  beepDetection?: boolean;
   /** The version's rejection plan when it can refuse a call; absent or null never refuses. */
   rejectionPlan?: RejectionPlan | null;
 };
@@ -298,6 +303,7 @@ export class RuntimeToolResolutionService {
           description: snapshot.description,
           mode: snapshot.document.voicemail.mode as ResolvedVoicemailTool["mode"],
           script: snapshot.document.voicemail.script,
+          ...(snapshot.document.voicemail.beepDetection ? { beepDetection: true } : {}),
           // Present only when the version can refuse a call, so a Tool without a plan resolves exactly as before.
           ...(rejectionPlan ? { rejectionPlan } : {}),
         });
@@ -921,10 +927,8 @@ function hasSupportedTemplates(value: string): boolean {
 export function voicemailRefusal(config: { mode: string; script: string; beepDetection: boolean }): string | null {
   // `assistant` mode is judged where its text lives -- on the admitted Assistant snapshot, which
   // this resolution cannot see. `runtimeToolSetIssues` refuses it when no message is authored.
-  // Waiting for the beep needs a carrier signal this deployment does not receive. Speaking
-  // without it clips the start of the message into the greeting -- the exact failure the
-  // customer enabled beep detection to avoid -- so it is refused rather than quietly ignored.
-  if (config.beepDetection) return "voicemail_beep_detection_unavailable";
+  // Beep detection is honoured by the runtime's own audio analysis of the callee's leg
+  // (`RecordingCueWaiter`), so it no longer depends on a carrier signal and is never refused.
   if (config.mode === "skip" || config.mode === "assistant") return null;
   if (config.mode !== "custom") return "voicemail_mode_unsupported";
   if (config.script.trim() === "") return "voicemail_script_empty";

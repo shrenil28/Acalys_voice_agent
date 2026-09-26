@@ -1144,7 +1144,7 @@ describe("target executability", () => {
 
   it("refuses an immediate campaign whose Assistant binds a Tool this runtime cannot run", async () => {
     const tool = await publishedVoicemailTool(alpha.cookie, "vm_from_assistant", {
-      mode: "custom", script: "Hi.", beepDetection: true,
+      mode: "custom", script: "   ", beepDetection: false,
     });
     const assistantId = await assistantBoundTo(alpha.cookie, "Unrunnable campaign assistant", [tool]);
 
@@ -1153,7 +1153,7 @@ describe("target executability", () => {
     expect(json(response)).toMatchObject({
       error: {
         code: "RUNTIME_PIPELINE_UNSUPPORTED",
-        details: { unresolvable: [expect.objectContaining({ toolId: tool, reason: "voicemail_beep_detection_unavailable" })] },
+        details: { unresolvable: [expect.objectContaining({ toolId: tool, reason: "voicemail_script_empty" })] },
       },
     });
     // Nothing half-created: no campaign row, and so no contacts waiting to fail.
@@ -1161,8 +1161,8 @@ describe("target executability", () => {
   });
 
   it("refuses a Squad campaign whose entry member cannot run", async () => {
-    const tool = await publishedVoicemailTool(alpha.cookie, "vm_beep_entry", {
-      mode: "custom", script: "Hi.", beepDetection: true,
+    const tool = await publishedVoicemailTool(alpha.cookie, "vm_blank_entry", {
+      mode: "custom", script: "   ", beepDetection: false,
     });
     const entry = await assistantBoundTo(alpha.cookie, "Unrunnable squad entry", [tool]);
     const squadId = await createSquad(alpha.cookie, "Unrunnable squad", entry);
@@ -1244,7 +1244,7 @@ describe("target executability", () => {
     // Exactly as a scheduled Call is not judged: the contacts resolve their Assistant when they
     // dispatch, and the operator may publish the version that will actually run before then.
     const tool = await publishedVoicemailTool(alpha.cookie, "vm_fix_later", {
-      mode: "custom", script: "Hi.", beepDetection: true,
+      mode: "custom", script: "   ", beepDetection: false,
     });
     const assistantId = await assistantBoundTo(alpha.cookie, "Fixed before launch", [tool]);
     const earliestAt = new Date(Date.now() + 3 * 3_600_000).toISOString();

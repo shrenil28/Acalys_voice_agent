@@ -998,16 +998,27 @@ describe.sequential("runtime tool resolution", () => {
     }]);
   });
 
-  it("refuses a voicemail Tool whose mode this runtime would have to fake", async () => {
+  it("resolves a voicemail Tool with beep detection, which the runtime's own audio analysis honours", async () => {
     const withBeep = await publishedTool("vm_beep", "voicemail", undefined, undefined, {}, {
       voicemail: { mode: "custom", script: "Hi.", beepDetection: true },
     });
-    const callId = await callUsing([withBeep.id], "Unrunnable Voicemail Assistant");
+    const callId = await callUsing([withBeep.id], "Beep Voicemail Assistant");
+
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.unresolvable).toEqual([]);
+    expect(resolved.voicemail).toEqual([expect.objectContaining({ toolId: withBeep.id, beepDetection: true })]);
+  });
+
+  it("refuses a voicemail Tool that has nothing to leave", async () => {
+    const blank = await publishedTool("vm_blank", "voicemail", undefined, undefined, {}, {
+      voicemail: { mode: "custom", script: "   ", beepDetection: false },
+    });
+    const callId = await callUsing([blank.id], "Unrunnable Voicemail Assistant");
 
     const resolved = await resolver.resolve(orgId, callId);
     expect(resolved.voicemail).toEqual([]);
     expect(resolved.unresolvable).toEqual([
-      expect.objectContaining({ toolId: withBeep.id, reason: "voicemail_beep_detection_unavailable" }),
+      expect.objectContaining({ toolId: blank.id, reason: "voicemail_script_empty" }),
     ]);
   });
 

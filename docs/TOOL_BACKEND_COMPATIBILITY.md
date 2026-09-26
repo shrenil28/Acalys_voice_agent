@@ -81,7 +81,7 @@ a structural change and is not double-reported as a value change.
 | `handoff` | yes | exact admitted Tool version | admission-refused pending Squad runtime |
 | `voicemail` (`custom`, `assistant`, `skip`) | yes | exact admitted Tool version | executes: speaks the strictly-rendered message -- the Tool's script, or the admitted Assistant version's `voicemailMessage` in `assistant` mode -- or nothing for `skip`, then ends the Call as `voicemail` and records a `machine` answer when none was observed first |
 | `voicemail` (`assistant` mode with no message authored) | yes | exact admitted Tool version | admission-refused `voicemail_assistant_message_empty`: the Assistant has no message, and reaching a mailbox to record silence is worse than not dialling |
-| `voicemail` (`beepDetection: true`) | yes | exact admitted Tool version | admission-refused `voicemail_beep_detection_unavailable` (no carrier beep signal) |
+| `voicemail` (`beepDetection: true`) | yes | exact admitted Tool version | yes; the runtime analyses the callee's audio and leaves the message at the beep, after 1.5 s of end-of-greeting silence, or after 20 s, with barge-in off while it waits |
 | `transferCall`, `dtmf`, `sms`, `sipRequest` | yes | exact admitted Tool version | admission-refused pending telephony transport |
 | `query` | yes | exact admitted Tool version | admission-refused pending Files/Knowledge Base runtime |
 | `mcp` and provider integrations | yes | exact admitted Tool version | admission-refused pending typed provider adapters |

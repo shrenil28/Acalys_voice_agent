@@ -119,7 +119,7 @@ So the import does not decide where a field goes. The Acalys design does, and th
 | `endCall` | `tools[{type:"endCall"}]` | implemented | n/a |
 | `apiRequest` | reusable Tool `apiRequest`, mapped field by field (below) | implemented | per field |
 | `function` (server-backed) | reusable Tool `function`: `server.url`→`fn.serverUrl`, `function.*`→`parameters`, `async`→`async`, `function.strict`→`strict` | implemented | per field |
-| `voicemail` | reusable Tool `voicemail`: `beepDetectionEnabled`→`voicemail.beepDetection` | implemented; admission refuses beep detection today | blocking when `true` |
+| `voicemail` | reusable Tool `voicemail`: `beepDetectionEnabled`→`voicemail.beepDetection` | implemented; with beep detection the runtime waits for the recording cue (a beep, end-of-greeting silence, or 20 s) before leaving the message | n/a |
 | `transferCall` | reusable Tool `transferCall`, destinations → `destinations[]`, `TransferPlan` → `transferPlan` | designed; the Telephony transfer round makes it executable | blocking |
 | `handoff` | a Squad member's handoff Tool (section 4). Handoffs belong to Squads in Acalys, so an Assistant carrying one imports as a new Squad (owner decision). | designed, I3 | n/a (a Squad is created) |
 | `dtmf`, `sms`, `sipRequest`, `query`, `mcp`, `slack.message.send`, `google.sheets.row.append`, `google.calendar.*`, `gohighlevel.*` | the reusable Tool of the same Acalys `apiType` | designed, Integrations round | blocking |

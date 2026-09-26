@@ -49,7 +49,7 @@ export type RuntimeToolOutcome = {
    * The call reached a machine and a voicemail Tool ran. `message` is spoken by the session
    * before it ends the call; null ends it without leaving one (`skip`). Implies `endsCall`.
    */
-  voicemail?: { message: string | null };
+  voicemail?: { message: string | null; awaitRecordingCue?: boolean };
   /**
    * A line the Tool's server asked to be spoken for this call, in place of the configured
    * complete/failed line. Server-owned and deterministic per call, so it belongs to the trusted lane.
@@ -398,7 +398,11 @@ function executeVoicemailTool(
   if (message === "") {
     return { output: "The voicemail message rendered empty, so it was not left.", isError: true };
   }
-  return { output: "Voicemail message left. The call is ending.", endsCall: true, voicemail: { message } };
+  return {
+    output: "Voicemail message left. The call is ending.",
+    endsCall: true,
+    voicemail: { message, ...(tool.beepDetection ? { awaitRecordingCue: true } : {}) },
+  };
 }
 
 /**

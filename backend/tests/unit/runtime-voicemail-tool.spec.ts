@@ -93,12 +93,10 @@ describe("voicemail Tool admission", () => {
     expect(runtimeToolSetIssues(snapshot("We missed you."), [], [mailbox()])).toEqual([]);
   });
 
-  it("refuses beep detection rather than speaking over the greeting it was meant to wait out", () => {
-    expect(voicemailRefusal({ mode: "custom", script: "Hi.", beepDetection: true }))
-      .toBe("voicemail_beep_detection_unavailable");
-    // Even skip: the customer asked for a behaviour this deployment cannot observe.
-    expect(voicemailRefusal({ mode: "skip", script: "", beepDetection: true }))
-      .toBe("voicemail_beep_detection_unavailable");
+  it("runs beep detection: the runtime hears the beep itself, so it is no longer refused", () => {
+    expect(voicemailRefusal({ mode: "custom", script: "Hi.", beepDetection: true })).toBeNull();
+    expect(voicemailRefusal({ mode: "skip", script: "", beepDetection: true })).toBeNull();
+    expect(voicemailRefusal({ mode: "custom", script: "  ", beepDetection: true })).toBe("voicemail_script_empty");
   });
 
   it("refuses a custom script that is empty or cannot parse", () => {

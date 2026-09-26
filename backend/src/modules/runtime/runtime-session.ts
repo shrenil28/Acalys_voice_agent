@@ -23,7 +23,7 @@ type StreamedReply = {
    */
   readonly release?: Promise<boolean>;
 };
-import { buildRuntimeToolSet, MAX_EFFECTIVE_RUNTIME_TOOLS, type RuntimeToolSet } from "./runtime-tools.js";
+import { buildRuntimeToolSet, MAX_EFFECTIVE_RUNTIME_TOOLS, type RuntimeToolOutcome, type RuntimeToolSet } from "./runtime-tools.js";
 import type { ToolInvocationContext } from "./tool-call-codecs.js";
 import type { ConditionContext } from "./runtime-conditions.js";
 import { applyVariableAliases, planHandoff, resolveContextPlan, type HandoffState } from "./runtime-handoff.js";
@@ -47,6 +47,7 @@ import {
   prepareVoicemailAudio, type PreparedVoicemailAudio, type VoicemailAudioSource,
 } from "./voicemail/voicemail-audio-fetch.js";
 import { VOICEMAIL_AUDIO_OUTPUT_RATE_HZ } from "./voicemail/voicemail-audio-decode.js";
+import { RecordingCueWaiter } from "./voicemail/recording-cue.js";
 import { RuntimeVariableBag, readVariableValues } from "./runtime-variable-bag.js";
 import { projectContext } from "./runtime-context-plan.js";
 import type { RuntimeMessageSink } from "./transcript/runtime-message-sink.js";
@@ -346,6 +347,8 @@ export class RuntimeSession {
   /** The prerecorded message, fetched while detection listens so it is ready at the beep. */
   private voicemailAudio: Promise<PreparedVoicemailAudio> | null = null;
   private readonly voicemailAudioFetch = new AbortController();
+  /** A Voicemail Tool waiting for the mailbox to start recording; fed the callee's audio. */
+  private recordingCue: { waiter: RecordingCueWaiter; settle: (cue: VoicemailDeliveryCue | null) => void } | null = null;
   /**
    * Commit order for this execution attempt.
    *
@@ -677,6 +680,10 @@ export class RuntimeSession {
   private async forwardAudio(frame: Parameters<TranscriberSession["send"]>[0]): Promise<void> {
     if (this.state !== "running" || !this.transcriber) return;
     this.voicemail?.audio(frame);
+    if (this.recordingCue) {
+      const cue = this.recordingCue.waiter.audio(frame, this.elapsedMs());
+      if (cue) this.recordingCue.settle(cue);
+    }
     // Deliberately does NOT touch the silence deadline. A live WebRTC microphone publishes
     // frames continuously -- silence included -- so resetting here reset it every few
     // milliseconds for the whole call, and `silenceTimeoutSeconds` could never fire in the
@@ -1070,7 +1077,7 @@ export class RuntimeSession {
       /** Calls whose configured complete/failed line was spoken in place of a model response. */
       const spokenOutcomes = new Set<string>();
       /** The first voicemail outcome this turn. A mailbox gets one message, however many calls. */
-      let voicemail: { message: string | null } | undefined;
+      let voicemail: RuntimeToolOutcome["voicemail"];
       for (const call of response.toolCalls) {
         // A handoff is not an ordinary tool: it changes who the caller is talking to, so it is
         // decided and applied by the session rather than executed by the tool set.
@@ -1214,8 +1221,17 @@ export class RuntimeSession {
         // A greeting that barged in BEFORE the flag was set has already aborted this turn's
         // controller; speaking on it would silently skip the message. A fresh one is used then.
         if (voicemail.message !== null) {
+          // Beep detection: nothing is said until the mailbox is recording. Barge-in is already
+          // off, so the rest of the greeting or the beep itself cannot cut this short.
+          const cue = voicemail.awaitRecordingCue ? await this.awaitRecordingCue() : null;
+          if (this.state !== "running") return;
           // A voicemail message is left once, on a recording: never served from or written to the cache.
           await this.respond(voicemail.message, true, controller.signal.aborted ? undefined : controller, { noCache: true });
+          if (cue && this.state === "running") {
+            await this.logEvent("voicemail.delivery.completed", `voicemail:tool:${this.responseOrdinal}:completed`, {
+              outcome: "success", payload: { source: "tts", cue },
+            });
+          }
         }
         // Deliberately NOT gated on the turn's abort signal: the tool already established a
         // machine answered, so whatever interrupted, the only correct next step is to hang up.
@@ -2630,6 +2646,33 @@ export class RuntimeSession {
     }
   }
 
+  /**
+   * Resolves with the recording cue (beep, end-of-greeting silence, or the bounded wait), or null
+   * when the call ends first. Audio arrives through `forwardAudio`; a timer covers silence, which
+   * produces no evidence of its own once frames stop.
+   */
+  private awaitRecordingCue(): Promise<VoicemailDeliveryCue | null> {
+    this.recordingCue?.settle(null);
+    return new Promise((resolve) => {
+      const waiter = new RecordingCueWaiter(this.elapsedMs());
+      const timer = setInterval(() => {
+        if (this.state !== "running") return entry.settle(null);
+        const cue = waiter.tick(this.elapsedMs());
+        if (cue) entry.settle(cue);
+      }, 100);
+      timer.unref?.();
+      const entry = {
+        waiter,
+        settle: (cue: VoicemailDeliveryCue | null) => {
+          clearInterval(timer);
+          if (this.recordingCue === entry) this.recordingCue = null;
+          resolve(cue);
+        },
+      };
+      this.recordingCue = entry;
+    });
+  }
+
   /** Plays decoded 24 kHz mono PCM16 in 20 ms frames, and returns once the callee has heard it. */
   private async playVoicemailAudio(samples: Int16Array, controller: AbortController): Promise<void> {
     const frameSamples = (VOICEMAIL_AUDIO_OUTPUT_RATE_HZ * 20) / 1_000;
@@ -2693,6 +2736,7 @@ export class RuntimeSession {
     // Nothing a detector concludes after this point may act on a call that is ending.
     this.voicemail?.stop();
     this.voicemailAudioFetch.abort();
+    this.recordingCue?.settle(null);
     /**
      * The last customer log event, emitted under the FINAL member's policy.
      *
