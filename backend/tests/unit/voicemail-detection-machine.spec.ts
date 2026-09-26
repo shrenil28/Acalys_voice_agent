@@ -147,6 +147,19 @@ describe("voicemail detection state machine", () => {
     expect(machine.state).toBe("machine_suspected");
   });
 
+  it("asks the model at a checkpoint only about words it has not yet classified", () => {
+    const machine = machineFor();
+    machine.finalTranscript("It's the Patel household", 1_000);
+    const first = machine.tick(5_000).filter((command) => command.type === "classify");
+    expect(first).toEqual([expect.objectContaining({ transcript: "It's the Patel household", checkpoint: 0 })]);
+    // Nothing new was said: the next checkpoint does not pay to ask again.
+    expect(machine.tick(10_000).filter((command) => command.type === "classify")).toEqual([]);
+    machine.finalTranscript("We can't get to the phone", 11_000);
+    expect(machine.tick(15_000).filter((command) => command.type === "classify")).toEqual([
+      expect.objectContaining({ transcript: "It's the Patel household We can't get to the phone", checkpoint: 2 }),
+    ]);
+  });
+
   it("asks the model at each checkpoint only when there is something to classify, then gives up as unknown", () => {
     const quiet = machineFor();
     const commands: VoicemailCommand[] = [];
@@ -156,8 +169,10 @@ describe("voicemail detection state machine", () => {
 
     const talking = machineFor({ maxRetries: 3 });
     talking.finalTranscript("umm this is uh the office line", 1_000);
-    const asked = [0, 5_000, 10_000, 15_000, 20_000].flatMap((now) => talking.tick(now))
-      .filter((command) => command.type === "classify");
+    const asked = [0, 5_000, 10_000, 15_000, 20_000].flatMap((now) => {
+      talking.finalTranscript(`and more words at ${now}`, now);
+      return talking.tick(now);
+    }).filter((command) => command.type === "classify");
     expect(asked.map((command) => command.type === "classify" && command.checkpoint)).toEqual([0, 1, 2]);
   });
 

@@ -1252,3 +1252,34 @@ describe("Outbound calling policies migration (0110)", () => {
     expect(outboundCallingPoliciesSql).toContain("outbound_country_codes_valid(allowed_country_codes)");
   });
 });
+
+const voicemailDetectionResultSql = await readFile(
+  new URL("../../migrations/0111_call_voicemail_detection_result.sql", import.meta.url),
+  "utf8",
+);
+
+describe("Call voicemail detection result migration (0111)", () => {
+  it("stores a closed vocabulary beside the answer classification, never detector inputs", () => {
+    expect(voicemailDetectionResultSql).toContain("ADD COLUMN voicemail_detection_reason text");
+    expect(voicemailDetectionResultSql).toContain("ADD COLUMN voicemail_beep_observed boolean");
+    expect(voicemailDetectionResultSql).toContain("ADD COLUMN voicemail_delivery_outcome text");
+    expect(voicemailDetectionResultSql).not.toMatch(/ADD COLUMN \w*(transcript|audio)\w*/);
+    expect(voicemailDetectionResultSql).toContain("'voicemail_left', 'no_message', 'mailbox_full', 'delivery_failed'");
+    // `ended_reason` keeps meaning how the Call ended.
+    expect(voicemailDetectionResultSql).not.toMatch(/ended_reason\s*(=|IN)/);
+  });
+
+  it("binds the result to runtime detection with NULL-safe comparisons and freezes it", () => {
+    expect(voicemailDetectionResultSql).toContain("answer_detection_source IS NOT DISTINCT FROM 'runtime-detector'");
+    expect(voicemailDetectionResultSql).toContain("answer_kind IS NOT DISTINCT FROM 'machine'");
+    const statements = voicemailDetectionResultSql.replace(/--.*$/gm, "");
+    expect(statements).not.toMatch(/answer_detection_source = '/);
+    expect(voicemailDetectionResultSql).toContain("BEFORE UPDATE OF voicemail_detection_reason, voicemail_beep_observed, voicemail_delivery_outcome");
+  });
+
+  it("adds detection as its own usage category without dropping an existing one", () => {
+    expect(voicemailDetectionResultSql).toContain(
+      "resource_kind IN ('call', 'file_ingestion', 'kb_query', 'structured_output_run', 'voicemail_detection')",
+    );
+  });
+});

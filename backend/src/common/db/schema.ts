@@ -1294,6 +1294,10 @@ export const calls = pgTable(
     answerDetectionSource: text("answer_detection_source"),
     answerDetectionConfidence: real("answer_detection_confidence"),
     answerDetectionAt: timestamp("answer_detection_at", { withTimezone: true, mode: "date" }),
+    /** Automatic voicemail detection's facts, recorded with its verdict (0111). */
+    voicemailDetectionReason: text("voicemail_detection_reason"),
+    voicemailBeepObserved: boolean("voicemail_beep_observed"),
+    voicemailDeliveryOutcome: text("voicemail_delivery_outcome"),
     startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }),
     endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),
     ...timestamps,

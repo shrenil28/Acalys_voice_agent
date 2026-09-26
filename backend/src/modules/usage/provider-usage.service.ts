@@ -32,7 +32,7 @@ export type ProviderUsageRecord = {
   readonly unit: "tokens" | "requests" | "seconds";
   readonly quantity: number;
   readonly account: ProviderUsageAccount;
-  readonly resourceKind: "call" | "file_ingestion" | "kb_query" | "structured_output_run";
+  readonly resourceKind: "call" | "file_ingestion" | "kb_query" | "structured_output_run" | "voicemail_detection";
   /** The unit of work. With `providerKey` and `unit`, this is what makes a retry idempotent. */
   readonly resourceId: string;
 };

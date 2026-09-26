@@ -101,6 +101,8 @@ export class VoicemailDetectionMachine {
   private lastSoundEndMs: number | null = null;
   private pendingHumanGreetingAtMs: number | null = null;
   private nextCheckpoint = 0;
+  /** Transcript segments the model has already been asked about; unchanged words are never re-billed. */
+  private classifiedSegments = 0;
   private suspectedReason: VoicemailVerdictReason | null = null;
 
   constructor(private readonly plan: VoicemailDetectionPlan) {}
@@ -171,7 +173,8 @@ export class VoicemailDetectionMachine {
         && nowMs >= this.plan.startAtMs + this.nextCheckpoint * this.plan.frequencyMs) {
         const checkpoint = this.nextCheckpoint;
         this.nextCheckpoint += 1;
-        if (this.transcript.length > 0) {
+        if (this.transcript.length > this.classifiedSegments) {
+          this.classifiedSegments = this.transcript.length;
           commands.push({ type: "classify", transcript: this.transcript.join(" "), checkpoint });
         }
       }

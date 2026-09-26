@@ -417,6 +417,89 @@ describe.sequential("outbound phone calling", () => {
     });
   });
 
+  describe("automatic voicemail detection result", () => {
+    const machine = {
+      answerKind: "machine", reason: "beep", confidence: 0.9, beepObserved: true, deliveryOutcome: "voicemail_left",
+      monitoringSeconds: 12.5, classifications: [{ providerKey: "openai", count: 2 }],
+    } as const;
+
+    it("records the verdict once, fenced by the live lease, and meters detection as its own category", async () => {
+      const callId = await placeCall("+14155550181");
+      const authority = await dispatchedAndClaimed(callId);
+
+      const staleLease = authority.leaseToken.replace(/.$/, (last) => (last === "A" ? "B" : "A"));
+      await expect(executions.recordVoicemailDetection({ ...authority, leaseToken: staleLease }, machine))
+        .rejects.toMatchObject({ code: "RUNTIME_EXECUTION_LEASE_STALE" });
+      expect((await callRow(callId)).answer_kind).toBeNull();
+
+      expect(await executions.recordVoicemailDetection(authority, machine)).toEqual({ recorded: true });
+      const row = await callRow(callId);
+      expect(row).toMatchObject({
+        answer_kind: "machine", answer_detection_source: "runtime-detector", voicemail_detection_reason: "beep",
+        voicemail_beep_observed: true, voicemail_delivery_outcome: "voicemail_left",
+      });
+      expect(row.answer_detection_confidence).toBeCloseTo(0.9);
+      // `ended_reason` is not where a machine answer lives.
+      expect(row.ended_reason).toBeNull();
+
+      const usage = await sql`SELECT provider_key, unit, quantity::float AS quantity, account_kind, resource_id
+                                FROM provider_usage_events
+                               WHERE resource_kind = 'voicemail_detection' AND resource_id = ${callId}
+                               ORDER BY provider_key`;
+      expect(usage).toEqual([
+        { provider_key: "acalys", unit: "seconds", quantity: 12.5, account_kind: "platform", resource_id: callId },
+        { provider_key: "openai", unit: "requests", quantity: 2, account_kind: "platform", resource_id: callId },
+      ]);
+
+      // A second verdict (a retry, a racing path) cannot rewrite the first.
+      expect(await executions.recordVoicemailDetection(authority, {
+        ...machine, answerKind: "human", reason: "human_speech", deliveryOutcome: null,
+        monitoringSeconds: 0, classifications: [],
+      })).toEqual({ recorded: false });
+      expect(await callRow(callId)).toMatchObject({ answer_kind: "machine", voicemail_detection_reason: "beep" });
+      await expect(sql`UPDATE calls SET voicemail_delivery_outcome = 'delivery_failed' WHERE id = ${callId}`)
+        .rejects.toMatchObject({ code: "23514" });
+
+      await executions.finish(authority, { reason: "voicemail_detected" });
+      await tick();
+      expect(await callRow(callId)).toMatchObject({ status: "ended", ended_reason: "runtime_voicemail_detected" });
+    });
+
+    it("never records a delivery on a person, and records a human verdict without one", async () => {
+      const callId = await placeCall("+14155550182");
+      const authority = await dispatchedAndClaimed(callId);
+      expect(await executions.recordVoicemailDetection(authority, {
+        ...machine, answerKind: "human", reason: "human_speech", beepObserved: false, monitoringSeconds: 1.2,
+        classifications: [],
+      })).toEqual({ recorded: true });
+      expect(await callRow(callId)).toMatchObject({
+        answer_kind: "human", voicemail_detection_reason: "human_speech", voicemail_beep_observed: false,
+        voicemail_delivery_outcome: null,
+      });
+      await executions.finish(authority, { reason: "participant_left" });
+      await tick();
+    });
+
+    it("refuses a detector result without detector provenance or a delivery on a non-machine", async () => {
+      const callId = await placeCall("+14155550183");
+      await expect(sql`UPDATE calls SET voicemail_detection_reason = 'beep', voicemail_beep_observed = true
+                        WHERE id = ${callId}`).rejects.toMatchObject({ code: "23514" });
+      await expect(sql`UPDATE calls SET answer_kind = 'unknown', answer_detection_source = 'runtime-detector',
+                              answer_detection_at = clock_timestamp(), voicemail_detection_reason = 'checkpoints_exhausted',
+                              voicemail_beep_observed = false, voicemail_delivery_outcome = 'no_message'
+                        WHERE id = ${callId}`).rejects.toMatchObject({ code: "23514" });
+      await expect(sql`UPDATE calls SET answer_kind = 'machine', answer_detection_source = 'twilio-amd',
+                              answer_detection_at = clock_timestamp(), voicemail_detection_reason = 'beep',
+                              voicemail_beep_observed = true
+                        WHERE id = ${callId}`).rejects.toMatchObject({ code: "23514" });
+      await expect(sql`UPDATE calls SET voicemail_detection_reason = 'raw transcript text', voicemail_beep_observed = true,
+                              answer_kind = 'machine', answer_detection_source = 'runtime-detector',
+                              answer_detection_at = clock_timestamp()
+                        WHERE id = ${callId}`).rejects.toMatchObject({ code: "23514" });
+      await app.get(CallDispatcherService).cancelCall(orgId, callId, { actorType: "user", reason: "test.cancel" });
+    });
+  });
+
   // Last: it leaves the shared binding irreversibly deprovisioning.
   it("keeps a trunk that a live Call still uses", async () => {
     const callId = await placeCall("+14155550171");

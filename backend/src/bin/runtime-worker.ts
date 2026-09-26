@@ -482,7 +482,21 @@ async function execute(ctx: JobContext): Promise<void> {
           assistantVersionId: claim.admission.assistantVersionId,
         },
       }),
-    });
+    },
+    /**
+     * Automatic voicemail detection's verdict, written once under this execution's authority,
+     * with its metering: detector time as Acalys usage, model classifications against the
+     * Call's model provider.
+     */
+    (outcome) => executions.recordVoicemailDetection(authority, {
+      answerKind: outcome.decision.answerKind,
+      reason: outcome.decision.reason,
+      confidence: outcome.decision.confidence,
+      beepObserved: outcome.beepObserved,
+      deliveryOutcome: outcome.deliveryOutcome,
+      monitoringSeconds: outcome.monitoringSeconds,
+      classifications: outcome.classificationsByProvider,
+    }).then(() => undefined));
     await runtime.start();
     /**
      * Converge recording once the media session is live.
