@@ -5,6 +5,12 @@ import { calls, inboundCallAdmissions } from "../../../common/db/schema.js";
 import { releaseInboundCapacityForAdmissionsTx } from "./inbound-capacity.js";
 import { CallLifecycleService } from "../call-lifecycle.service.js";
 import { runtimeSessionAdmissionKey, lockTextKeys } from "../../../common/db/advisory-lock.js";
+import type {
+  AnswerSettlement,
+  CarrierLifecycleObservation,
+} from "../../telephony/providers/carrier-webhook-adapter.js";
+
+export type { AnswerSettlement, CarrierLifecycleObservation };
 
 /**
  * Settling whether the carrier actually answered.
@@ -22,83 +28,6 @@ import { runtimeSessionAdmissionKey, lockTextKeys } from "../../../common/db/adv
  * is a no-op, which makes duplicates and reordering harmless by construction rather than by a
  * sequence number nobody can guarantee.
  */
-
-/** What a carrier's status means for the question we are actually asking. */
-export type AnswerSettlement =
-  /** The carrier connected the call. */
-  | { readonly kind: "answered" }
-  /** The carrier proved it never connected. */
-  | { readonly kind: "not_answered"; readonly code: string }
-  /** Not authoritative either way -- `queued`, `ringing`, or something unrecognised. */
-  | { readonly kind: "inconclusive" };
-
-/**
- * Twilio's call status, read as evidence about connection.
- *
- * `completed` is deliberately conditional on duration. A call that Twilio reports as completed
- * with zero seconds never connected -- treating it as `answered` would record a connected call
- * that nobody was ever on, and on a per-minute product that is a charge for silence.
- */
-export function settlementFromTwilioStatus(
-  status: string,
-  callDurationSeconds: number | null,
-): AnswerSettlement {
-  return observationFromTwilioStatus(status, callDurationSeconds).settlement;
-}
-
-export type CarrierLifecycleObservation = {
-  readonly settlement: AnswerSettlement;
-  readonly terminal?: {
-    readonly connected: boolean;
-    readonly endedReason: string;
-  };
-};
-
-/** Normalize Twilio status into answer evidence plus optional terminal Call evidence. */
-export function observationFromTwilioStatus(
-  status: string,
-  callDurationSeconds: number | null,
-): CarrierLifecycleObservation {
-  switch (status) {
-    case "in-progress":
-      return { settlement: { kind: "answered" } };
-    case "completed":
-      return (callDurationSeconds ?? 0) > 0
-        ? {
-            settlement: { kind: "answered" },
-            terminal: { connected: true, endedReason: "carrier_completed" },
-          }
-        : {
-            settlement: { kind: "not_answered", code: "carrier_completed_without_connecting" },
-            terminal: { connected: false, endedReason: "carrier_completed_without_connecting" },
-          };
-    case "busy":
-      return {
-        settlement: { kind: "not_answered", code: "carrier_reported_busy" },
-        terminal: { connected: false, endedReason: "carrier_reported_busy" },
-      };
-    case "no-answer":
-      return {
-        settlement: { kind: "not_answered", code: "carrier_reported_no_answer" },
-        terminal: { connected: false, endedReason: "carrier_reported_no_answer" },
-      };
-    case "canceled":
-      return {
-        settlement: { kind: "not_answered", code: "carrier_reported_canceled" },
-        terminal: { connected: false, endedReason: "carrier_reported_canceled" },
-      };
-    case "failed":
-      return {
-        settlement: { kind: "not_answered", code: "carrier_reported_failed" },
-        terminal: { connected: false, endedReason: "carrier_reported_failed" },
-      };
-    default:
-      // `queued`, `ringing`, and anything Twilio adds later. Silence is the correct response to
-      // a status that does not answer the question -- guessing would settle a call on evidence
-      // that does not exist.
-      return { settlement: { kind: "inconclusive" } };
-  }
-}
 
 export type ReconciliationOutcome = "settled_answered" | "settled_not_answered" | "settled_terminal" | "ignored";
 

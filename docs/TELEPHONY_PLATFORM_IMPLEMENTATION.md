@@ -88,7 +88,14 @@ checkout and preservation of the applicable copyright and license notice.
   phone-registration retries replay before mutable provider checks, failed accounts cannot be
   newly bound, and existing accounts can still rotate while new onboarding is paused. Tests use
   a network-free verifier, while production refuses that test double.
-- [ ] Provider webhook authentication and normalized event contracts.
+- [x] Provider webhook authentication and normalized event contracts: a capability-bound
+  provider adapter authenticates the canonical configured URL and complete carrier payload,
+  verifies the signed account against the registration's credential account, and only then
+  emits a closed, versioned `inbound_call` or `voice_status` event. Twilio status vocabulary is
+  normalized into carrier-neutral answer/terminal evidence; unknown statuses and malformed
+  duration are inconclusive rather than guessed. Raw provider fields never enter reconciliation,
+  every authentication failure is indistinguishable and write-free, and internal reconciliation
+  failures return retryable 503 responses without call-control instructions.
 - [ ] Frozen carrier account, secret version, caller number, and SIP binding on each phone Call.
 
 ### T2 — Outbound SIP control plane

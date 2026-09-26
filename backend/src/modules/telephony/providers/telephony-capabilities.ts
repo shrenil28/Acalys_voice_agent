@@ -8,6 +8,8 @@ export const TELEPHONY_CAPABILITIES = [
   "carrierAccount",
   /** Live, side-effect-free verification of those credentials against the carrier. */
   "credentialValidation",
+  /** Signed provider webhooks authenticated and parsed into normalized carrier events. */
+  "webhookAuthentication",
   /** Registering a number the customer already holds at the carrier. */
   "numberImport",
   /** Pointing the carrier's number configuration at Acalys, and removing it again. */
@@ -77,6 +79,7 @@ export const TELEPHONY_CAPABILITY_REQUIREMENTS: {
 } = {
   carrierAccount: {},
   credentialValidation: { allOf: ["carrierAccount"] },
+  webhookAuthentication: { allOf: ["carrierAccount"] },
   numberImport: { allOf: ["carrierAccount"] },
   // A managed-number product may purchase under Acalys' platform account, so neither purchase
   // nor the resulting voice path implies a tenant-owned carrier account.
@@ -86,7 +89,10 @@ export const TELEPHONY_CAPABILITY_REQUIREMENTS: {
   sipTrunkRegistration: {},
   inboundVoice: { anyOf: ["numberImport", "numberPurchase", "sipUriRegistration", "sipTrunkRegistration"] },
   outboundVoice: { anyOf: ["numberImport", "numberPurchase", "sipUriRegistration", "sipTrunkRegistration"] },
-  voiceStatusCallbacks: { anyOf: ["inboundVoice", "outboundVoice"] },
+  voiceStatusCallbacks: {
+    allOf: ["webhookAuthentication"],
+    anyOf: ["inboundVoice", "outboundVoice"],
+  },
   answeringMachineDetection: { allOf: ["outboundVoice"] },
   dtmf: { anyOf: ["inboundVoice", "outboundVoice"] },
   coldTransfer: { anyOf: ["inboundVoice", "outboundVoice"] },
@@ -104,6 +110,7 @@ export function unavailableMatrix(numberImportReason: PhoneNumberRegistrationUna
   return {
     carrierAccount: refused,
     credentialValidation: refused,
+    webhookAuthentication: refused,
     numberImport: { status: "unavailable", reasonCode: numberImportReason },
     numberProvisioning: refused,
     numberPurchase: refused,

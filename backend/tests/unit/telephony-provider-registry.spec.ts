@@ -9,8 +9,10 @@ import {
 import {
   carrierNumberAdminFactory,
   carrierCredentialValidationFactory,
+  carrierWebhookAdapterFactory,
   providersWithCredentialValidationAdapter,
   providersWithNumberAdminAdapter,
+  providersWithWebhookAdapter,
 } from "../../src/modules/telephony/providers/telephony-provider-adapters.js";
 import {
   parseTelephonyCredentials,
@@ -126,6 +128,14 @@ describe("the typed telephony provider registry", () => {
       .toEqual(providersSupporting("credentialValidation").sort());
     expect(carrierCredentialValidationFactory("vonage")).toBeUndefined();
     expect(carrierCredentialValidationFactory("constructor")).toBeUndefined();
+  });
+
+  it("binds an authenticator/normalizer for every provider advertising webhook authentication", () => {
+    expect(providersWithWebhookAdapter().sort()).toEqual(providersSupporting("webhookAuthentication").sort());
+    expect(carrierWebhookAdapterFactory("twilio")?.(credentials).eventKinds)
+      .toEqual(["inbound_call", "voice_status"]);
+    expect(carrierWebhookAdapterFactory("vonage")).toBeUndefined();
+    expect(carrierWebhookAdapterFactory("__proto__")).toBeUndefined();
   });
 
   it("accepts account and inline-credential registration only for account-holding providers", () => {

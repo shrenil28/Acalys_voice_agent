@@ -8,6 +8,7 @@ import { phoneNumberSecretAad } from "../../src/modules/phone-numbers/phone-numb
 import { LiveKitSipBindingService } from "../../src/modules/telephony/livekit-sip-binding.service.js";
 import { twilioSignatureBase } from "../../src/modules/calls/inbound/twilio-inbound.adapter.js";
 import { InboundCallbackService } from "../../src/modules/calls/inbound/inbound-callback.service.js";
+import { CarrierWebhookController } from "../../src/modules/calls/inbound/carrier-webhook.controller.js";
 import {
   INBOUND_TELEPHONY_TRANSPORT, UnavailableInboundTelephonyTransport,
   type InboundAnswerPlan, type InboundTelephonyTransport,
@@ -580,6 +581,50 @@ describe.sequential("carrier webhook boundary", () => {
       });
       expect(response.statusCode).toBe(204);
       expect((await stateOf(providerCallId)).state).toBe("answer_requested");
+    });
+
+    it("does not partially parse a malformed terminal duration", async () => {
+      const providerCallId = await answerRequested();
+      const response = await postStatus({
+        CallSid: providerCallId,
+        CallStatus: "completed",
+        CallDuration: "14seconds",
+        AccountSid: ACCOUNT_SID,
+        To: "+14155551000",
+      });
+      expect(response.statusCode).toBe(204);
+      expect((await stateOf(providerCallId)).state).toBe("answer_requested");
+    });
+
+    it("returns unavailable when authenticated reconciliation cannot commit", async () => {
+      const providerCallId = await answerRequested();
+      const controller = app.get(CarrierWebhookController) as unknown as {
+        callbacks: InboundCallbackService;
+      };
+      const callbacks = controller.callbacks;
+      const original = callbacks.reconcile;
+      callbacks.reconcile = async () => { throw new Error("database unavailable"); };
+      try {
+        const response = await postStatus({
+          CallSid: providerCallId,
+          CallStatus: "in-progress",
+          AccountSid: ACCOUNT_SID,
+          To: "+14155551000",
+        });
+        expect(response.statusCode).toBe(503);
+        expect(response.body).toBe("unavailable");
+        expect((await stateOf(providerCallId)).state).toBe("answer_requested");
+      } finally {
+        callbacks.reconcile = original;
+        // Release the fixture's capacity lease so this resilience test cannot poison later
+        // admission cases in the same sequential suite.
+        await original.call(callbacks, {
+          provider: "twilio",
+          providerCallId,
+          settlement: { kind: "not_answered", code: "test_cleanup" },
+          terminal: { connected: false, endedReason: "test_cleanup" },
+        });
+      }
     });
 
     it("is unmoved by duplicate and out-of-order callbacks", async () => {

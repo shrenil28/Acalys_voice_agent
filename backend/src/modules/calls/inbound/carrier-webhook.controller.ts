@@ -6,7 +6,7 @@ import { twilioAnswerDocument, twilioRefusalDocument } from "./twilio-inbound.ad
 import {
   INBOUND_TELEPHONY_TRANSPORT, type InboundTelephonyTransport,
 } from "./inbound-telephony-transport.js";
-import { InboundCallbackService, observationFromTwilioStatus } from "./inbound-callback.service.js";
+import { InboundCallbackService } from "./inbound-callback.service.js";
 
 /**
  * Where a carrier reaches Acalys.
@@ -53,7 +53,9 @@ export class CarrierWebhookController {
 
     let authenticated;
     try {
-      authenticated = await this.carriers.authenticateTwilio({
+      authenticated = await this.carriers.authenticate({
+        provider: "twilio",
+        eventKind: "inbound_call",
         phoneNumberId,
         routePath: `/carrier/twilio/voice/${phoneNumberId}`,
         signature: signature ?? "",
@@ -67,7 +69,10 @@ export class CarrierWebhookController {
     }
     // One response for every authentication failure. A different status or body for "unknown
     // number" would tell an unauthenticated caller which numbers this deployment serves.
-    if (authenticated.kind === "rejected") return this.reject(reply);
+    if (authenticated.kind === "rejected" || authenticated.event.kind !== "inbound_call") {
+      return this.reject(reply);
+    }
+    const event = authenticated.event;
 
     /**
      * Can this deployment carry a call at all?
@@ -96,7 +101,7 @@ export class CarrierWebhookController {
      */
     let sipBindingId: string;
     try {
-      const existing = await this.ingress.existingAdmission("twilio", authenticated.providerCallId);
+      const existing = await this.ingress.existingAdmission(event.provider, event.providerCallId);
       if (existing && existing.state !== "admitting" && existing.sipBindingId) {
         sipBindingId = existing.sipBindingId;
       } else {
@@ -113,10 +118,10 @@ export class CarrierWebhookController {
     let outcome;
     try {
       outcome = await this.ingress.handle({
-        provider: "twilio",
-        providerCallId: authenticated.providerCallId,
-        dialled: authenticated.dialled,
-        caller: authenticated.caller,
+        provider: event.provider,
+        providerCallId: event.providerCallId,
+        dialled: event.to,
+        caller: event.from,
         // Frozen with the admission on a new call, and ignored entirely on a replay -- which
         // answers from what the first delivery committed.
         sipBindingId,
@@ -187,7 +192,9 @@ export class CarrierWebhookController {
 
     let authenticated;
     try {
-      authenticated = await this.carriers.authenticateTwilio({
+      authenticated = await this.carriers.authenticate({
+        provider: "twilio",
+        eventKind: "voice_status",
         phoneNumberId,
         routePath: `/carrier/twilio/status/${phoneNumberId}`,
         signature: signature ?? "",
@@ -196,18 +203,19 @@ export class CarrierWebhookController {
     } catch {
       return this.unavailable(reply);
     }
-    if (authenticated.kind === "rejected") return this.reject(reply);
-
-    const duration = Number.parseInt(params.CallDuration ?? "", 10);
-    const observation = observationFromTwilioStatus(
-      params.CallStatus ?? "",
-      Number.isFinite(duration) ? duration : null,
-    );
-    await this.callbacks.reconcile({
-      provider: "twilio",
-      providerCallId: authenticated.providerCallId,
-      ...observation,
-    });
+    if (authenticated.kind === "rejected" || authenticated.event.kind !== "voice_status") {
+      return this.reject(reply);
+    }
+    const event = authenticated.event;
+    try {
+      await this.callbacks.reconcile({
+        provider: event.provider,
+        providerCallId: event.providerCallId,
+        ...event.observation,
+      });
+    } catch {
+      return this.unavailable(reply);
+    }
 
     void reply.status(204).send();
   }

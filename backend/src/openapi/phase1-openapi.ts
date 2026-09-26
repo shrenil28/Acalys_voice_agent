@@ -608,6 +608,9 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
           + "Reconciliation is monotonic: a callback proposes a settlement and is applied only "
           + "if it moves the admission forward from `answer_requested`. Duplicate and "
           + "out-of-order callbacks are therefore no-ops by construction.\n\n"
+          + "After signature and account-ownership verification, provider fields are converted "
+          + "to the versioned carrier lifecycle contract; raw provider parameters do not enter "
+          + "the reconciliation service.\n\n"
           + "Always answers 204 once authenticated. A carrier is reporting, not asking, and "
           + "reporting whether the callback changed anything would leak the call's state.",
         parameters: [{
@@ -624,7 +627,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
                 properties: {
                   CallSid: { type: "string", description: "Identifies which admission this settles." },
                   CallStatus: { type: "string", description: "`in-progress` and `completed` with a non-zero duration are evidence the call connected; `busy`, `no-answer`, `failed` and `canceled` are evidence it did not. Anything else is not authoritative and changes nothing." },
-                  CallDuration: { type: "string", description: "Seconds. A `completed` call of zero seconds never connected." },
+                  CallDuration: { type: "string", pattern: "^[0-9]+$", description: "Whole seconds. A `completed` call of zero seconds never connected; malformed or absent duration is inconclusive." },
                   AccountSid: { type: "string" },
                   To: { type: "string" },
                 },
@@ -650,6 +653,8 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
           + "`X-Twilio-Signature` over the canonical public URL and the complete form body -- "
           + "never by a session. The registration is identified by the path so credential "
           + "resolution never depends on a field the caller controls.\n\n"
+          + "Only a versioned normalized inbound-call event crosses the provider adapter; "
+          + "unknown carrier fields remain signature-covered but are not forwarded internally.\n\n"
           + "The response is a call-control instruction: a refusal returns TwiML whose only "
           + "element is `<Reject>`, so the call is never answered and never billed. A 503 "
           + "carries no TwiML at all, because an Acalys-side failure is not an instruction.",

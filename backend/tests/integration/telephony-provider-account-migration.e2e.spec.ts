@@ -75,7 +75,14 @@ describe.sequential("migrating per-number carrier credentials onto provider acco
     const signature = createHmac("sha1", token)
       .update(Buffer.from(twilioSignatureBase(webhooks.canonicalUrl(routePath), params), "utf8"))
       .digest("base64");
-    return (await webhooks.authenticateTwilio({ phoneNumberId, routePath, signature, params })).kind;
+    return (await webhooks.authenticate({
+      provider: "twilio",
+      eventKind: "inbound_call",
+      phoneNumberId,
+      routePath,
+      signature,
+      params,
+    })).kind;
   }
 
   async function row(id: string) {

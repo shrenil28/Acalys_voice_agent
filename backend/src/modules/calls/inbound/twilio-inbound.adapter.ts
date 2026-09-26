@@ -54,31 +54,6 @@ export function verifyTwilioSignature(input: {
   return timingSafeEqual(provided, computed);
 }
 
-/** The fields of a Twilio inbound voice webhook this deployment reads. */
-export type TwilioInboundEvent = {
-  /** Twilio's stable identifier for the call. With the provider, this is the idempotency key. */
-  readonly providerCallId: string;
-  /** The number that was dialled, in E.164. */
-  readonly to: string;
-  readonly from: string;
-};
-
-/**
- * Read the event, or refuse to guess.
- *
- * Returns `null` rather than a partly-filled event: a webhook without a `CallSid` or a `To` is
- * not a call this deployment can act on, and inventing a placeholder would create an admission
- * keyed on something that is not a call.
- */
-export function parseTwilioInboundEvent(
-  params: Readonly<Record<string, string>>,
-): TwilioInboundEvent | null {
-  const providerCallId = params.CallSid ?? "";
-  const to = params.To ?? "";
-  if (providerCallId === "" || to === "") return null;
-  return { providerCallId, to, from: params.From ?? "" };
-}
-
 /**
  * The TwiML that refuses a call WITHOUT answering it.
  *

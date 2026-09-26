@@ -1,21 +1,20 @@
 import { Injectable } from "@nestjs/common";
 import { and, eq, isNull } from "drizzle-orm";
-/**
- * Imported as a DEFAULT and destructured, not as a named import.
- *
- * `twilio` is CommonJS. A named import resolves under the test runner's module interop and
- * fails under Node's native ESM in the production build -- `does not provide an export named
- * 'validateRequest'` -- so the built artifact could not boot while every test passed. Reaching
- * through the default export is what both agree on.
- */
-import twilioSdk from "twilio";
-
-const { validateRequest } = twilioSdk;
 import { Database } from "../../../common/db/database.js";
 import { phoneNumbers } from "../../../common/db/schema.js";
 import { env } from "../../../config/env.js";
 import { TelephonyCarrierCredentialResolver } from "../../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
-import { parseTwilioInboundEvent } from "./twilio-inbound.adapter.js";
+import {
+  carrierWebhookAdapterFactory,
+} from "../../telephony/providers/telephony-provider-adapters.js";
+import {
+  telephonyCredentialSpec,
+  telephonySupports,
+} from "../../telephony/providers/telephony-provider-specs.js";
+import type {
+  CarrierWebhookEventKind,
+  NormalizedCarrierWebhookEvent,
+} from "../../telephony/providers/carrier-webhook-adapter.js";
 
 /**
  * The security boundary in front of carrier ingress.
@@ -27,7 +26,7 @@ import { parseTwilioInboundEvent } from "./twilio-inbound.adapter.js";
  *
  * ## The order is the security property
  *
- *   ceilings -> resolve candidate credential -> VERIFY -> parse -> claim -> admit
+ *   ceilings -> resolve candidate credential -> AUTHENTICATE + normalize -> claim -> admit
  *
  * Resolving the credential before verifying is unavoidable -- the signature cannot be checked
  * without the account's token -- so that lookup is held to a strict rule: it reads, it reveals
@@ -35,15 +34,12 @@ import { parseTwilioInboundEvent } from "./twilio-inbound.adapter.js";
  * response for "no such registration" and "bad signature" are the same.
  */
 
-export type CarrierAuthenticationResult =
+export type NormalizedCarrierAuthenticationResult =
   | {
       readonly kind: "authenticated";
       readonly phoneNumberId: string;
-      readonly providerCallId: string;
-      readonly dialled: string;
-      readonly caller: string;
+      readonly event: NormalizedCarrierWebhookEvent;
     }
-  /** Deliberately one outcome for every failure. The caller learns nothing from which. */
   | { readonly kind: "rejected" };
 
 /** This deployment cannot verify carrier signatures at all. Not the caller's failure. */
@@ -85,18 +81,26 @@ export class CarrierWebhookService {
   }
 
   /**
-   * Prove this request came from the Twilio account that owns the dialled registration.
+   * Prove the request came from the provider account that owns the named registration, then
+   * return only the provider-neutral event contract.
    *
    * @param phoneNumberId the registration named by the WEBHOOK PATH, not by the request body.
    *   An opaque identifier Acalys itself wrote into the carrier's configuration, so credential
    *   resolution never depends on a field the caller controls.
    */
-  async authenticateTwilio(input: {
+  async authenticate(input: {
+    provider: string;
+    eventKind: CarrierWebhookEventKind;
     phoneNumberId: string;
     routePath: string;
     signature: string;
     params: Readonly<Record<string, string>>;
-  }): Promise<CarrierAuthenticationResult> {
+  }): Promise<NormalizedCarrierAuthenticationResult> {
+    if (!telephonySupports(input.provider, "webhookAuthentication")) return { kind: "rejected" };
+    const adapterFactory = carrierWebhookAdapterFactory(input.provider);
+    const credentialSpec = telephonyCredentialSpec(input.provider);
+    if (!adapterFactory || !credentialSpec) return { kind: "rejected" };
+
     const [registration] = await this.database.db.select({
       id: phoneNumbers.id,
       orgId: phoneNumbers.orgId,
@@ -115,63 +119,44 @@ export class CarrierWebhookService {
     // Every one of these returns the same thing. "No such registration", "wrong carrier" and
     // "bad signature" must be indistinguishable, or the endpoint becomes an oracle for which
     // numbers this deployment serves.
-    if (!registration || registration.provider !== "twilio") return { kind: "rejected" };
+    if (!registration || registration.provider !== input.provider) return { kind: "rejected" };
 
     // The registration's carrier account, or its legacy envelope until migrated. Resolution
     // failures carry no cause: nothing about this path may reach a log a carrier can trigger.
     const resolved = await this.credentials.resolve(registration);
     if (!resolved) return { kind: "rejected" };
-    const secret = resolved.credentials;
-
-    /**
-     * Twilio's own validator, over the COMPLETE parameter set.
-     *
-     * Not the three fields this deployment happens to parse. Twilio signs everything it sent,
-     * and validating a projection would mean a request whose extra parameters were altered
-     * still verified -- while also breaking outright the day Twilio adds a field.
-     */
-    let valid: boolean;
-    try {
-      valid = validateRequest(
-        secret.authToken,
-        input.signature,
-        this.canonicalUrl(input.routePath),
-        input.params as Record<string, string>,
-      );
-    } catch (error) {
-      // A missing base URL is OUR failure and must reach the controller as one. Everything
-      // else here is hostile input: the validator runs before anything is trusted, and a throw
-      // would be a 500 -- a denial of service on every inbound call, and a signal that
-      // distinguishes malformed input from a merely wrong signature. Those are all "rejected".
-      if (error instanceof CarrierIngressNotConfiguredError) throw error;
-      return { kind: "rejected" };
-    }
-    if (!valid) return { kind: "rejected" };
+    const adapter = adapterFactory(resolved.credentials);
+    if (!adapter.eventKinds.includes(input.eventKind)) return { kind: "rejected" };
+    const authenticated = await adapter.authenticateAndNormalize({
+      eventKind: input.eventKind,
+      canonicalUrl: this.canonicalUrl(input.routePath),
+      signature: input.signature,
+      params: input.params,
+    });
+    if (authenticated.kind === "rejected") return authenticated;
+    const event = authenticated.event;
+    if (event.provider !== input.provider || event.kind !== input.eventKind) return { kind: "rejected" };
 
     /**
      * A valid signature proves an account, not an entitlement.
      *
-     * Twilio account A holding a valid signature must not be able to drive customer B's
+     * Carrier account A holding a valid signature must not be able to drive customer B's
      * registration. The account that signed is compared against the account the registration
      * was imported with -- otherwise any Twilio customer could sign a request naming somebody
      * else's number and be believed.
      */
-    const claimedAccount = input.params.AccountSid ?? "";
-    if (claimedAccount !== secret.accountSid) return { kind: "rejected" };
+    if (event.accountIdentifier !== credentialSpec.accountIdentifier(resolved.credentials)) {
+      return { kind: "rejected" };
+    }
 
-    // Trust established. Only NOW is the body read as meaning anything.
-    const event = parseTwilioInboundEvent(input.params);
-    if (!event) return { kind: "rejected" };
-
-    // The dialled number is taken from the REGISTRATION, not the body: the path already
-    // identified which number this is, and a verified request naming a different `To` should
-    // not be able to route itself somewhere else.
     return {
       kind: "authenticated",
       phoneNumberId: registration.id,
-      providerCallId: event.providerCallId,
-      dialled: registration.number ?? event.to,
-      caller: event.from,
+      // The dialled number is registration authority, not body authority. A signed body naming
+      // another destination cannot route itself there.
+      event: event.kind === "inbound_call"
+        ? { ...event, to: registration.number ?? event.to }
+        : event,
     };
   }
 }

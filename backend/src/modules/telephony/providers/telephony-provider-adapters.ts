@@ -3,6 +3,8 @@ import { TwilioNumberAdminAdapter } from "../twilio-number-admin.adapter.js";
 import type { TelephonyProviderCredentials } from "./telephony-provider-specs.js";
 import type { CarrierCredentialValidationPort } from "./twilio/twilio-credential-validation.adapter.js";
 import { TwilioCredentialValidationAdapter } from "./twilio/twilio-credential-validation.adapter.js";
+import type { CarrierWebhookAdapter } from "./carrier-webhook-adapter.js";
+import { TwilioWebhookAdapter } from "./twilio/twilio-webhook.adapter.js";
 
 /**
  * SDK-backed adapters, bound per provider.
@@ -16,6 +18,9 @@ export type CarrierNumberAdminFactory = (credentials: TelephonyProviderCredentia
 export type CarrierCredentialValidationFactory = (
   credentials: TelephonyProviderCredentials,
 ) => CarrierCredentialValidationPort;
+export type CarrierWebhookAdapterFactory = (
+  credentials: TelephonyProviderCredentials,
+) => CarrierWebhookAdapter;
 
 const NUMBER_ADMIN_ADAPTERS: Readonly<Record<string, CarrierNumberAdminFactory>> = {
   twilio: (credentials) => new TwilioNumberAdminAdapter(credentials.accountSid, credentials.authToken),
@@ -23,6 +28,10 @@ const NUMBER_ADMIN_ADAPTERS: Readonly<Record<string, CarrierNumberAdminFactory>>
 
 const CREDENTIAL_VALIDATION_ADAPTERS: Readonly<Record<string, CarrierCredentialValidationFactory>> = {
   twilio: (credentials) => new TwilioCredentialValidationAdapter(credentials),
+};
+
+const WEBHOOK_ADAPTERS: Readonly<Record<string, CarrierWebhookAdapterFactory>> = {
+  twilio: (credentials) => new TwilioWebhookAdapter(credentials),
 };
 
 export function carrierNumberAdminFactory(providerKey: string): CarrierNumberAdminFactory | undefined {
@@ -43,4 +52,12 @@ export function carrierCredentialValidationFactory(
 
 export function providersWithCredentialValidationAdapter(): string[] {
   return Object.keys(CREDENTIAL_VALIDATION_ADAPTERS);
+}
+
+export function carrierWebhookAdapterFactory(providerKey: string): CarrierWebhookAdapterFactory | undefined {
+  return Object.hasOwn(WEBHOOK_ADAPTERS, providerKey) ? WEBHOOK_ADAPTERS[providerKey] : undefined;
+}
+
+export function providersWithWebhookAdapter(): string[] {
+  return Object.keys(WEBHOOK_ADAPTERS);
 }
