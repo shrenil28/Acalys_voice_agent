@@ -246,7 +246,15 @@ binding, and deprovisioning must retain a binding that live Calls still referenc
   days by default, `CARRIER_EVENT_RETENTION_DAYS`, purged by the worker). Carrier facts are Call
   metadata, kept with the Call per owner decision R9. The per-organization override arrives with
   R9's retention round; the migration path is documented.
-- [ ] Usage and invoice reconciliation.
+- [x] Usage and invoice reconciliation: a read-only operator report,
+  `npm run telephony:carrier:reconcile` (`docs/RUNBOOK_CARRIER_RECONCILIATION.md`).
+  - Each ended phone Call is classified by comparing the carrier's record with Acalys' measured
+    duration (tolerance max(5 s, 5%)), with sample Call ids for anything that needs a look.
+  - The carrier's cost is totalled per organization and currency.
+  - With `--invoice`, each carrier account's priced facts are set beside the carrier's own usage
+    records (Twilio Usage Records: `calls` and trunking) for the same UTC days.
+  - It changes nothing, and never prints a number, name or credential. Which usage categories
+    Acalys traffic lands in is confirmed during certification.
 
 ### T5 — In-call controls
 

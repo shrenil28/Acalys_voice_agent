@@ -6,6 +6,8 @@ import { TwilioCredentialValidationAdapter } from "./twilio/twilio-credential-va
 import type { CarrierWebhookAdapter } from "./carrier-webhook-adapter.js";
 import type { CarrierCallFactsPort } from "./carrier-call-facts.port.js";
 import { TwilioCallFactsAdapter } from "./twilio/twilio-call-facts.adapter.js";
+import type { CarrierUsagePort } from "./carrier-usage.port.js";
+import { TWILIO_VOICE_USAGE_CATEGORIES, TwilioUsageAdapter } from "./twilio/twilio-usage.adapter.js";
 import { TwilioWebhookAdapter } from "./twilio/twilio-webhook.adapter.js";
 import type { CarrierSipTerminationPort } from "../outbound/outbound-trunk.port.js";
 import {
@@ -59,6 +61,23 @@ const CALL_FACTS_ADAPTERS: Readonly<Record<string, CarrierCallFactsFactory>> = {
 
 export function carrierCallFactsFactory(providerKey: string): CarrierCallFactsFactory | undefined {
   return Object.hasOwn(CALL_FACTS_ADAPTERS, providerKey) ? CALL_FACTS_ADAPTERS[providerKey] : undefined;
+}
+
+export type CarrierUsageBinding = {
+  readonly adapter: (credentials: TelephonyProviderCredentials) => CarrierUsagePort;
+  /** The carrier's voice usage categories, compared side by side with Acalys' own facts. */
+  readonly voiceCategories: readonly string[];
+};
+
+const USAGE_ADAPTERS: Readonly<Record<string, CarrierUsageBinding>> = {
+  twilio: {
+    adapter: (credentials) => TwilioUsageAdapter.forCredentials(credentials),
+    voiceCategories: TWILIO_VOICE_USAGE_CATEGORIES,
+  },
+};
+
+export function carrierUsageBinding(providerKey: string): CarrierUsageBinding | undefined {
+  return Object.hasOwn(USAGE_ADAPTERS, providerKey) ? USAGE_ADAPTERS[providerKey] : undefined;
 }
 
 const WEBHOOK_ADAPTERS: Readonly<Record<string, CarrierWebhookAdapterFactory>> = {

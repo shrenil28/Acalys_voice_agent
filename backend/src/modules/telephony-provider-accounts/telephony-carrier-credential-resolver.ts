@@ -46,6 +46,16 @@ export class TelephonyCarrierCredentialResolver {
     return this.fromLegacyEnvelope(row);
   }
 
+  /**
+   * A carrier account's credentials by the account itself, for account-level work (usage and
+   * invoice reconciliation) that no single number stands for. Same rules: tenant- and
+   * provider-bound, never a deleted account, and every failure is `null`.
+   */
+  async resolveAccount(orgId: string, provider: string, accountId: string): Promise<ResolvedCarrierCredentials | null> {
+    if (!telephonyCredentialSpec(provider)) return null;
+    return this.fromAccount({ orgId, provider } as PhoneNumberCredentialSource, accountId);
+  }
+
   private async fromAccount(
     row: PhoneNumberCredentialSource,
     accountId: string,

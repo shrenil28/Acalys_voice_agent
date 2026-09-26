@@ -16,7 +16,8 @@ import type {
 } from "../../src/modules/runtime/runtime-room-adapter.js";
 import { OutboundDialService } from "../../src/modules/telephony/outbound/outbound-dial.service.js";
 import { CarrierCallFactsService } from "../../src/modules/telephony/carrier-call-facts.service.js";
-import { carrierCallFactsFactory } from "../../src/modules/telephony/providers/telephony-provider-adapters.js";
+import { carrierCallFactsFactory, carrierUsageBinding } from "../../src/modules/telephony/providers/telephony-provider-adapters.js";
+import { CarrierReconciliationService } from "../../src/modules/telephony/carrier-reconciliation.service.js";
 import type {
   DialParticipantObservation, LiveKitOutboundDialPort, OutboundDialRequest, OutboundDialResult,
 } from "../../src/modules/telephony/outbound/outbound-dial.port.js";
@@ -549,6 +550,40 @@ describe.sequential("outbound phone calling", () => {
       } finally {
         facts.factsFactory = carrierCallFactsFactory;
         dialer.participant = { kind: "absent" };
+      }
+
+      // Reconciliation over the same day: the priced call, the busy one, and the account's usage.
+      const reconciliation = app.get(CarrierReconciliationService);
+      const categories: string[][] = [];
+      reconciliation.usageBinding = () => ({
+        voiceCategories: ["trunking-termination"],
+        adapter: () => ({
+          totals: async (input) => {
+            categories.push([...input.categories, input.firstDay, input.lastDay]);
+            return { kind: "found", totals: [{ category: "trunking-termination", priceMicros: 9_500, currency: "USD", count: 1, usageMinutes: 1 }] };
+          },
+        }),
+      });
+      try {
+        const today = new Date(`${new Date().toISOString().slice(0, 10)}T00:00:00Z`);
+        const report = await reconciliation.reconcile({
+          from: today, to: new Date(today.getTime() + 86_400_000), orgId, invoice: true,
+        });
+        expect(report.calls.total).toBe(Object.values(report.calls.byClass).reduce((sum, count) => sum + count, 0));
+        expect(report.calls.byClass.not_connected + report.calls.byClass.carrier_unavailable).toBeGreaterThanOrEqual(1);
+        expect(report.totals).toContainEqual(expect.objectContaining({ orgId, currency: "USD", pricedCalls: 1, carrierCostMicros: 9_000 }));
+        expect(report.invoice).toEqual([expect.objectContaining({
+          orgId, provider: "twilio", providerAccountId: accountId, currency: "USD", factsCostMicros: 9_000, pricedCalls: 1,
+          status: "compared", carrier: [expect.objectContaining({ category: "trunking-termination", priceMicros: 9_500 })],
+        })]);
+        const day = today.toISOString().slice(0, 10);
+        expect(categories).toEqual([["trunking-termination", day, day]]);
+        // Nothing in the report identifies a person.
+        expect(JSON.stringify(report)).not.toMatch(/\+1415/);
+        await expect(reconciliation.reconcile({ from: new Date(today.getTime() + 1), to: new Date(today.getTime() + 86_400_000), invoice: true }))
+          .rejects.toThrow(/whole UTC days/);
+      } finally {
+        reconciliation.usageBinding = carrierUsageBinding;
       }
     });
   });

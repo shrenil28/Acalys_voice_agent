@@ -39,6 +39,8 @@
     "telephony:matrix": "tsx scripts/render-telephony-capability-matrix.ts",
     "telephony:outbound:policy": "tsx --env-file=.env src/bin/outbound-calling-policy.ts",
     "telephony:outbound:policy:prod": "node dist/bin/outbound-calling-policy.js",
+    "telephony:carrier:reconcile": "tsx --env-file=.env src/bin/carrier-reconciliation.ts",
+    "telephony:carrier:reconcile:prod": "node dist/bin/carrier-reconciliation.js",
     "test:infra:up": "docker compose --profile test up -d --wait",
     "test:infra:down": "docker compose --profile test down",
     "structured-output:acceptance": "node --env-file=.env dist/bin/structured-output-acceptance.js"
