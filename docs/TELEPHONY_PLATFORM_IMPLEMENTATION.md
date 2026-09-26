@@ -123,9 +123,31 @@ checkout and preservation of the applicable copyright and license notice.
   immutable, generations advance one at a time with a fresh password, deprovision intent is
   irreversible, and deletion erases the credential. A carrier account cannot be deleted while it
   still owns a live binding.
-- [ ] Idempotent create/adopt/repair/rotate/deprovision reconciliation.
-- [ ] Twilio Elastic SIP termination configuration.
-- [ ] Provider-safe timeout, retry, and ambiguous-result handling.
+- [x] Idempotent create/adopt/repair/rotate/deprovision reconciliation: every pass observes both
+  providers before writing and creates only what it has just seen to be absent, so a create
+  whose response was lost is adopted, never duplicated. A converged binding is re-checked
+  without writes. Drift and caller-ID changes are repaired with whole-object updates, and
+  registering or removing a number queues a refresh. Rotation adds the next credential at the
+  carrier, moves LiveKit onto it, and only then removes older generations. Deprovisioning
+  removes LiveKit first, then the carrier trunk and credential list, confirms absence and then
+  erases the credential; the account's last number going triggers it. The worker runs this from
+  durable apply/deprovision jobs plus a periodic sweep, and a carrier account cannot be deleted
+  while it owns a live path.
+- [x] Twilio Elastic SIP termination configuration: termination only (no origination URL or
+  number association), with a globally unique `*.pstn.twilio.com` domain and digest
+  credentials held in an owned credential list. Passwords meet Twilio's rules. Objects are owned
+  by exact friendly name, and two objects claiming one binding stop the pass as ambiguous.
+  Bound in the provider registry as `sipTermination`; LiveKit trunks use TCP. Sandbox and
+  real-PSTN certification are still owed, and TLS/SRTP secure trunking is a later hardening.
+- [x] Provider-safe timeout, retry, and ambiguous-result handling: single-attempt, time-bounded
+  provider requests (SDK auto-retry off). Timeouts, 408, 429 and 5xx are retryable and treated
+  as possibly applied, so the next pass observes before any create. 401/403, 409 and other
+  refusals, and ownership ambiguity, stop the pass and wait for a person. Provider messages
+  and bodies are never carried into failure codes. Deletes treat "already gone" as done, and
+  applied-generation evidence is credited only if no rotation raced the pass.
+
+Before outbound dialing is enabled (T3), each outbound Call must freeze its outbound-trunk
+binding, and deprovisioning must retain a binding that live Calls still reference.
 
 ### T3 — Outbound calling
 

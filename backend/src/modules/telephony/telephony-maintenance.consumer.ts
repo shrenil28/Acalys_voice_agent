@@ -7,7 +7,12 @@ import { InboundRuntimeBridgeService } from "../calls/inbound/inbound-runtime-br
 import {
   TELEPHONY_NUMBER_PROVISION_JOB_KIND, TelephonyProvisioningService,
 } from "./telephony-provisioning.service.js";
-import { TELEPHONY_NUMBER_DEPROVISION_JOB_KIND } from "./telephony-jobs.js";
+import {
+  TELEPHONY_NUMBER_DEPROVISION_JOB_KIND,
+  TELEPHONY_OUTBOUND_TRUNK_APPLY_JOB_KIND,
+  TELEPHONY_OUTBOUND_TRUNK_DEPROVISION_JOB_KIND,
+} from "./telephony-jobs.js";
+import { OutboundTrunkBindingService } from "./outbound/outbound-trunk-binding.service.js";
 import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.service.js";
 
 /**
@@ -44,6 +49,7 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     private readonly deprovisioning: TelephonyDeprovisioningService,
     private readonly callbacks: InboundCallbackService,
     private readonly bridge: InboundRuntimeBridgeService,
+    private readonly outbound: OutboundTrunkBindingService,
   ) {}
 
   onModuleDestroy(): void {
@@ -97,6 +103,9 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     await this.consumeProvisioning(workerId);
     await this.consumeDeprovisioning(workerId);
     await this.reconcileBindings(config.TELEPHONY_SIP_RECONCILE_INTERVAL_MS);
+    await this.consumeOutboundTrunk(workerId, TELEPHONY_OUTBOUND_TRUNK_APPLY_JOB_KIND);
+    await this.consumeOutboundTrunk(workerId, TELEPHONY_OUTBOUND_TRUNK_DEPROVISION_JOB_KIND);
+    await this.reconcileOutboundTrunks(config.TELEPHONY_SIP_RECONCILE_INTERVAL_MS);
     await this.settleUnanswered(config.TELEPHONY_ANSWER_SETTLE_TIMEOUT_SECONDS);
     await this.settleUnbridged(config.TELEPHONY_BRIDGE_SETTLE_TIMEOUT_SECONDS);
   }
@@ -194,6 +203,53 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
       message: outcome.code,
       retryable: outcome.kind === "retry",
     });
+  }
+
+  /**
+   * Apply and deprovision jobs share one handler: the binding's own state decides which pass
+   * runs, so a deprovision requested after an apply was queued is never undone by it.
+   */
+  private async consumeOutboundTrunk(workerId: string, kind: string): Promise<void> {
+    const claim = await this.jobs.claimNext(kind, workerId, { leaseMs: 180_000 });
+    if (!claim) return;
+    try {
+      const bindingId = typeof claim.payload.bindingId === "string" ? claim.payload.bindingId : null;
+      if (!bindingId) {
+        await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+          code: "invalid_payload", message: "Outbound trunk job payload has no bindingId.", retryable: false,
+        });
+        return;
+      }
+      const outcome = await this.outbound.apply(bindingId);
+      if (outcome.kind === "failed") {
+        await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+          code: outcome.code, message: outcome.code, retryable: outcome.retryable,
+        });
+        return;
+      }
+      await this.jobs.reportSuccess(claim.orgId, claim.jobId, claim.leaseToken, {
+        outcome: outcome.kind,
+        ...(outcome.kind === "degraded" ? { code: outcome.code } : {}),
+      });
+    } catch (error) {
+      await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+        code: "worker_fault",
+        message: error instanceof Error ? error.name : "unknown",
+        retryable: true,
+      }).catch(() => {});
+    }
+  }
+
+  private async reconcileOutboundTrunks(staleAfterMs: number): Promise<void> {
+    const bindingIds = await this.outbound.claimForReconciliation(5, staleAfterMs);
+    for (const bindingId of bindingIds) {
+      await this.outbound.apply(bindingId).catch((error) => this.logger.warn({
+        event: "outbound_trunk_reconcile_failed",
+        component: "telephony_maintenance_consumer",
+        bindingId,
+        errorName: error instanceof Error ? error.name : typeof error,
+      }));
+    }
   }
 
   private async reconcileBindings(staleAfterMs: number): Promise<void> {

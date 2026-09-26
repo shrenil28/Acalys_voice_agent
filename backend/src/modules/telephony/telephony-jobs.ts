@@ -8,3 +8,5 @@
  */
 export const TELEPHONY_NUMBER_PROVISION_JOB_KIND = "telephony.number.provision";
 export const TELEPHONY_NUMBER_DEPROVISION_JOB_KIND = "telephony.number.deprovision";
+export const TELEPHONY_OUTBOUND_TRUNK_APPLY_JOB_KIND = "telephony.outbound_trunk.apply";
+export const TELEPHONY_OUTBOUND_TRUNK_DEPROVISION_JOB_KIND = "telephony.outbound_trunk.deprovision";

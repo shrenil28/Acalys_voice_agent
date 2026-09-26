@@ -12,6 +12,7 @@ import { TelephonyMaintenanceConsumer } from "./telephony-maintenance.consumer.j
 import { TelephonyProvisioningService } from "./telephony-provisioning.service.js";
 import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
 import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.service.js";
+import { OutboundTrunkBindingService } from "./outbound/outbound-trunk-binding.service.js";
 import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
 
 /**
@@ -59,6 +60,7 @@ import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accoun
     CarrierNumberProvisioningService,
     TelephonyProvisioningService,
     TelephonyDeprovisioningService,
+    OutboundTrunkBindingService,
     TelephonyMaintenanceConsumer,
     InboundCallbackService,
     InboundRuntimeBridgeService,
@@ -70,6 +72,7 @@ import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accoun
     CarrierNumberProvisioningService,
     TelephonyProvisioningService,
     TelephonyDeprovisioningService,
+    OutboundTrunkBindingService,
     TelephonyMaintenanceConsumer,
   ],
 })

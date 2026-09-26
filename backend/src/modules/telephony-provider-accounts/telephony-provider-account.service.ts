@@ -7,6 +7,7 @@ import {
   auditEvents,
   phoneNumbers,
   providerCatalogEntries,
+  telephonyOutboundTrunkBindings,
   telephonyProviderAccounts,
 } from "../../common/db/schema.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
@@ -400,6 +401,18 @@ export class TelephonyProviderAccountService {
         throw Errors.conflict(
           "TELEPHONY_PROVIDER_ACCOUNT_IN_USE",
           "Phone numbers still use this account. Delete them and let carrier teardown finish first.",
+        );
+      }
+      const [outbound] = await tx.select({ id: telephonyOutboundTrunkBindings.id })
+        .from(telephonyOutboundTrunkBindings).where(and(
+          eq(telephonyOutboundTrunkBindings.telephonyProviderAccountId, id),
+          isNull(telephonyOutboundTrunkBindings.deletedAt),
+        )).limit(1);
+      if (outbound) {
+        // The account's credentials are the only authority able to remove the carrier trunk.
+        throw Errors.conflict(
+          "TELEPHONY_PROVIDER_ACCOUNT_IN_USE",
+          "Outbound SIP configuration for this account is still being removed. Try again shortly.",
         );
       }
 

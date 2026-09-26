@@ -13,6 +13,8 @@ import {
   providersWithCredentialValidationAdapter,
   providersWithNumberAdminAdapter,
   providersWithWebhookAdapter,
+  providersWithSipTerminationAdapter,
+  carrierSipTerminationFactory,
 } from "../../src/modules/telephony/providers/telephony-provider-adapters.js";
 import {
   parseTelephonyCredentials,
@@ -132,6 +134,8 @@ describe("the typed telephony provider registry", () => {
 
   it("binds an authenticator/normalizer for every provider advertising webhook authentication", () => {
     expect(providersWithWebhookAdapter().sort()).toEqual(providersSupporting("webhookAuthentication").sort());
+    expect(providersWithSipTerminationAdapter().sort()).toEqual(providersSupporting("sipTermination").sort());
+    expect(carrierSipTerminationFactory("vonage")).toBeUndefined();
     expect(carrierWebhookAdapterFactory("twilio")?.(credentials).eventKinds)
       .toEqual(["inbound_call", "voice_status"]);
     expect(carrierWebhookAdapterFactory("vonage")).toBeUndefined();

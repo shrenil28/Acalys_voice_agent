@@ -59,6 +59,7 @@ const TWILIO: TelephonyProviderSpec = {
     numberImport: { status: "implemented" },
     numberProvisioning: { status: "implemented" },
     numberPurchase: { status: "unavailable", reasonCode: "not_implemented" },
+    sipTermination: { status: "implemented" },
     sipUriRegistration: { status: "unavailable", reasonCode: "not_implemented" },
     sipTrunkRegistration: { status: "unavailable", reasonCode: "not_implemented" },
     inboundVoice: { status: "implemented" },

@@ -5,6 +5,11 @@ import type { CarrierCredentialValidationPort } from "./twilio/twilio-credential
 import { TwilioCredentialValidationAdapter } from "./twilio/twilio-credential-validation.adapter.js";
 import type { CarrierWebhookAdapter } from "./carrier-webhook-adapter.js";
 import { TwilioWebhookAdapter } from "./twilio/twilio-webhook.adapter.js";
+import type { CarrierSipTerminationPort } from "../outbound/outbound-trunk.port.js";
+import {
+  TwilioSipTerminationAdapter,
+  twilioTerminationClient,
+} from "./twilio/twilio-sip-termination.adapter.js";
 
 /**
  * SDK-backed adapters, bound per provider.
@@ -29,6 +34,20 @@ const NUMBER_ADMIN_ADAPTERS: Readonly<Record<string, CarrierNumberAdminFactory>>
 const CREDENTIAL_VALIDATION_ADAPTERS: Readonly<Record<string, CarrierCredentialValidationFactory>> = {
   twilio: (credentials) => new TwilioCredentialValidationAdapter(credentials),
 };
+
+export type CarrierSipTerminationFactory = (credentials: TelephonyProviderCredentials) => CarrierSipTerminationPort;
+
+const SIP_TERMINATION_ADAPTERS: Readonly<Record<string, CarrierSipTerminationFactory>> = {
+  twilio: (credentials) => new TwilioSipTerminationAdapter(twilioTerminationClient(credentials)),
+};
+
+export function carrierSipTerminationFactory(providerKey: string): CarrierSipTerminationFactory | undefined {
+  return Object.hasOwn(SIP_TERMINATION_ADAPTERS, providerKey) ? SIP_TERMINATION_ADAPTERS[providerKey] : undefined;
+}
+
+export function providersWithSipTerminationAdapter(): string[] {
+  return Object.keys(SIP_TERMINATION_ADAPTERS);
+}
 
 const WEBHOOK_ADAPTERS: Readonly<Record<string, CarrierWebhookAdapterFactory>> = {
   twilio: (credentials) => new TwilioWebhookAdapter(credentials),

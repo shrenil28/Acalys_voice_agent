@@ -71,6 +71,11 @@ export function telephonyProviderAccountAdoptionKey(orgId: string, providerKey: 
   return `acalys:telephony-provider-account-adoption:${orgId}:${providerKey}`;
 }
 
+/** Serializes reconciliation, rotation and teardown of one outbound trunk binding. */
+export function outboundTrunkBindingOperationKey(bindingId: string): string {
+  return `acalys:telephony-outbound-trunk:${bindingId}`;
+}
+
 /** Serializes lifecycle changes for one shared LiveKit SIP binding across number jobs. */
 export function livekitSipBindingOperationKey(bindingId: string): string {
   return `acalys:livekit-sip-binding:${bindingId}`;

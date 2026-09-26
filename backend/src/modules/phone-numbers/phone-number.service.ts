@@ -29,6 +29,7 @@ import {
   type UpdatePhoneNumber,
 } from "./phone-number.schemas.js";
 import { telephonySupports } from "../telephony/providers/telephony-provider-specs.js";
+import { enqueueOutboundTrunkRefreshForAccountTx } from "../telephony/outbound/outbound-trunk-jobs.js";
 import {
   assertCarrierVerifierIsReal,
   CARRIER_CREDENTIAL_VERIFIER,
@@ -259,6 +260,8 @@ export class PhoneNumberService {
         // exist. Enqueued in THIS transaction: a job without the number could not find it, and
         // a number without the job would sit unreachable with nothing scheduled to fix it.
         await this.enqueueTelephonyProvisioning(tx, orgId, id);
+        // A new caller ID for the account's outbound trunks, if it has any.
+        await enqueueOutboundTrunkRefreshForAccountTx(tx, orgId, telephonyProviderAccountId);
         await this.event(tx, context, orgId, id, "phone_number.registered");
         await tx.insert(idempotencyKeys).values({ id: newId("idempotency"), orgId, route, key, requestHash: hash,
           resourceType: "phone_number", resourceId: id, responseStatus: 201, responseBody: result,
@@ -575,6 +578,10 @@ export class PhoneNumberService {
       // Provider outages can outlast an ordinary provisioning retry window. Keep teardown
       // authority durable for roughly the full bounded-backoff horizon before operator review.
       await this.enqueueTelephonyJob(tx, orgId, id, TELEPHONY_NUMBER_DEPROVISION_JOB_KIND, 100);
+      // The number stops being a caller ID; the account's last number tears its trunks down.
+      if (row.telephonyProviderAccountId) {
+        await enqueueOutboundTrunkRefreshForAccountTx(tx, orgId, row.telephonyProviderAccountId);
+      }
       await this.event(tx, context, orgId, id, "phone_number.deleted");
     });
   }

@@ -16,6 +16,11 @@ export const TELEPHONY_CAPABILITIES = [
   "numberProvisioning",
   /** Searching, purchasing and releasing numbers through Acalys. */
   "numberPurchase",
+  /**
+   * Carrier-side SIP termination Acalys can provision in the tenant's carrier account, so a
+   * LiveKit outbound trunk can reach the PSTN. The control plane only; dialing is `outboundVoice`.
+   */
+  "sipTermination",
   /** Registering a provider-hosted SIP URI as a call ingress or egress identity. */
   "sipUriRegistration",
   /** Registering a customer or carrier SIP trunk. */
@@ -85,6 +90,7 @@ export const TELEPHONY_CAPABILITY_REQUIREMENTS: {
   // nor the resulting voice path implies a tenant-owned carrier account.
   numberProvisioning: { anyOf: ["numberImport", "numberPurchase"] },
   numberPurchase: {},
+  sipTermination: { allOf: ["carrierAccount"] },
   sipUriRegistration: {},
   sipTrunkRegistration: {},
   inboundVoice: { anyOf: ["numberImport", "numberPurchase", "sipUriRegistration", "sipTrunkRegistration"] },
@@ -114,6 +120,7 @@ export function unavailableMatrix(numberImportReason: PhoneNumberRegistrationUna
     numberImport: { status: "unavailable", reasonCode: numberImportReason },
     numberProvisioning: refused,
     numberPurchase: refused,
+    sipTermination: refused,
     sipUriRegistration: refused,
     sipTrunkRegistration: refused,
     inboundVoice: refused,
