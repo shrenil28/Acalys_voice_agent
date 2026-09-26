@@ -46,6 +46,7 @@ import { STT_LANGUAGES, STT_MODELS, STT_PROVIDERS } from "../TranscriberSettings
 import { COUNTRIES } from "../countries";
 import { VOICE_MODELS, VOICE_PROVIDERS } from "../VoiceSettingsPanel";
 import { AssistantPlatformWebhook } from "../AssistantPlatformWebhook";
+import { VoicemailDetectionSettings } from "./VoicemailDetectionSettings";
 import { useRuntimeServer } from "../use-runtime-server";
 import { useCredentials } from "../use-credentials";
 import type { RuntimeServerHeader } from "@/lib/api/assistants";
@@ -81,8 +82,6 @@ const FALLBACK_VOICES: Record<string, { id: string; name: string; tags: string[]
 const NO_CREDENTIAL = "";
 
 const SMART_ENDPOINTING = ["Off", "Acalys", "LiveKit"];
-
-const VOICEMAIL_PROVIDERS = ["Off", "Acalys (Recommended)", "Google", "OpenAI", "Twilio"];
 
 const RECORDING_FORMATS = ["WAV", "MP3"];
 
@@ -1035,9 +1034,6 @@ export function AssistantAdvancedTab({ assistantId, advanced, onUpdateAdvanced }
   const [voiceSeconds, setVoiceSeconds] = useState(0.2);
   const [backOffSeconds, setBackOffSeconds] = useState(1);
 
-  // Voicemail Detection
-  const [voicemailProvider, setVoicemailProvider] = useState("Off");
-
   // Call timeout values are part of the Assistant draft and are enforced by runtime-session.
   // Keeping local defaults here previously made the controls look saved while discarding them
   // when the tab unmounted.
@@ -1634,21 +1630,7 @@ export function AssistantAdvancedTab({ assistantId, advanced, onUpdateAdvanced }
         open={isOpen("Voicemail Detection")}
         onToggle={() => toggleSection("Voicemail Detection")}
       >
-        <Field
-          icon={<Voicemail className="h-4 w-4" />}
-          title="Voicemail Detection Provider"
-          description="Acalys uses advanced AI for detection. Google/OpenAI use simpler models. Twilio uses traditional AMD."
-          trailing={
-            <div className="w-[160px] shrink-0">
-              <Dropdown
-                ariaLabel="Voicemail Detection Provider"
-                value={voicemailProvider}
-                options={VOICEMAIL_PROVIDERS.map((v) => ({ value: v, label: v }))}
-                onChange={setVoicemailProvider}
-              />
-            </div>
-          }
-        />
+        <VoicemailDetectionSettings advanced={advanced} onUpdateAdvanced={onUpdateAdvanced} />
       </SectionCard>
 
       <SectionCard

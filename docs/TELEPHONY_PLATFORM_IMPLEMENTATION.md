@@ -174,7 +174,28 @@ binding, and deprovisioning must retain a binding that live Calls still referenc
   while ringing settles its dial as `canceled`, and a late answer cannot overwrite that. Hangup
   ends through the runtime's participant-left path. LiveKit's hard limit is the Assistant's
   maximum duration plus 30s, so the Assistant ends gracefully first.
-- [ ] Answering-machine evidence and voicemail behaviour.
+- [x] Answering-machine evidence and voicemail behaviour: `advanced.voicemailDetection` (`off`
+  by default). It runs only on answered outbound phone Calls, and it conflicts with a Voicemail
+  Tool at admission (`voicemail_strategy_conflict`).
+  - The Acalys runtime detector fuses transcript rules (EN/ES/FR/DE/PT/IT), audio evidence
+    (Goertzel beep detection, greeting length, end-of-greeting silence) and a bounded, tool-less
+    model check at backoff checkpoints. A checkpoint asks again only about new words.
+  - Evidence moves a state machine: monitoring, machine suspected, awaiting the recording cue,
+    leaving the message, ended. A person who speaks up aborts the delivery at once and is
+    answered, and unknown never hangs up.
+  - Replies are held while a mailbox is suspected, and a first message already playing is
+    interrupted.
+  - The message is left at the beep, at end-of-greeting silence or at `beepMaxWaitSeconds`. It
+    is prerecorded `voicemailAudio` (WAV/MP3, fetched by the worker: pinned HTTPS, re-checked
+    redirects, MIME, size, time and duration caps, optional SHA-256) or the strictly rendered
+    `voicemailMessage`.
+  - The verdict, reason, beep and delivery outcome are stored immutably beside the answer
+    classification under the live lease (migration 0111). `ended_reason` is not overloaded.
+  - Detection seconds and model checks are metered as `voicemail_detection` usage, and Call log
+    events are recorded (migration 0112).
+  - Carrier AMD imports faithfully but is refused at publish: SIP trunks report no AMD outcome.
+  - Detector thresholds are tuned on synthetic audio. Accuracy on real carrier mailboxes is part
+    of the certification item below.
 - [x] Per-organization rate, concurrency, destination, and spend controls: operator-set
   policies (migration 0110, `telephony:outbound:policy` CLI, audited; see
   `docs/RUNBOOK_OUTBOUND_CALLING.md`). They are off by default, and `+1`-only by default, with

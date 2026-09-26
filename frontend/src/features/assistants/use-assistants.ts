@@ -26,6 +26,7 @@ import {
   persisted,
   persistedArray,
   persistedObject,
+  persistedUnion,
   sanitizeForStorage,
   sanitizeStoredEntry,
 } from "@/lib/secret-safe-storage";
@@ -140,6 +141,20 @@ const PERSISTABLE_ASSISTANTS = persistedArray(
       // Added to the Assistant type on main after this allowlist was first written (voicemail,
       // transcript and logging primitives). Undeclared, they were silently dropped from the cache.
       voicemailMessage: persisted,
+      voicemailDetection: persistedUnion(persisted, persistedObject({
+        detector: persisted,
+        type: persisted,
+        beepMaxWaitSeconds: persisted,
+        backoff: persistedObject({ startAtSeconds: persisted, frequencySeconds: persisted, maxRetries: persisted }),
+        carrier: persistedObject({
+          detectionTypes: persistedArray(persisted),
+          timeoutSeconds: persisted,
+          speechThresholdMs: persisted,
+          speechEndThresholdMs: persisted,
+          silenceTimeoutMs: persisted,
+        }),
+      })),
+      voicemailAudio: persistedUnion(persisted, persistedObject({ url: persisted, sha256: persisted })),
       fullMessageHistoryEnabled: persisted,
       loggingEnabled: persisted,
       transcriptPlan: persistedObject({ enabled: persisted, assistantName: persisted, userName: persisted }),

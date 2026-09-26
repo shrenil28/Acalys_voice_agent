@@ -124,8 +124,32 @@ export type AdvancedConfig = {
    * than left to reach a mailbox and record silence.
    */
   voicemailMessage: string;
+  /** Automatic answering-machine detection on answered outbound phone Calls. */
+  voicemailDetection?: VoicemailDetection;
+  /** A prerecorded WAV or MP3 that detection plays instead of speaking `voicemailMessage`. */
+  voicemailAudio?: VoicemailAudio | null;
   serverUrlSecret: string;
 };
+
+export type VoicemailBackoff = { startAtSeconds?: number; frequencySeconds?: number; maxRetries?: number };
+
+/** Mirrors the server's `VoicemailDetectionSchema`: `"off"`, Acalys' runtime detector, or an imported carrier plan. */
+export type VoicemailDetection =
+  | "off"
+  | { detector: "runtime"; type?: "audio" | "transcript"; beepMaxWaitSeconds?: number; backoff?: VoicemailBackoff }
+  | {
+    detector: "carrier";
+    beepMaxWaitSeconds?: number;
+    carrier: {
+      detectionTypes?: string[];
+      timeoutSeconds?: number;
+      speechThresholdMs?: number;
+      speechEndThresholdMs?: number;
+      silenceTimeoutMs?: number;
+    };
+  };
+
+export type VoicemailAudio = { url: string; sha256?: string };
 
 export type AssistantCallLog = {
   id: string;
