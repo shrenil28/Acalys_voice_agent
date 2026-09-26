@@ -42,7 +42,11 @@ import {
   voicemailDetectionPlanFrom,
   type VoicemailDetectionOutcome,
 } from "./voicemail/voicemail-detection-controller.js";
-import type { ModelVerdict } from "./voicemail/voicemail-detection-machine.js";
+import type { ModelVerdict, VoicemailDeliveryCue } from "./voicemail/voicemail-detection-machine.js";
+import {
+  prepareVoicemailAudio, type PreparedVoicemailAudio, type VoicemailAudioSource,
+} from "./voicemail/voicemail-audio-fetch.js";
+import { VOICEMAIL_AUDIO_OUTPUT_RATE_HZ } from "./voicemail/voicemail-audio-decode.js";
 import { RuntimeVariableBag, readVariableValues } from "./runtime-variable-bag.js";
 import { projectContext } from "./runtime-context-plan.js";
 import type { RuntimeMessageSink } from "./transcript/runtime-message-sink.js";
@@ -339,6 +343,9 @@ export class RuntimeSession {
   private voicemailSuppressedReply = false;
   /** Classifications asked of each model provider, for metering against the account that paid. */
   private readonly voicemailClassifications = new Map<string, number>();
+  /** The prerecorded message, fetched while detection listens so it is ready at the beep. */
+  private voicemailAudio: Promise<PreparedVoicemailAudio> | null = null;
+  private readonly voicemailAudioFetch = new AbortController();
   /**
    * Commit order for this execution attempt.
    *
@@ -384,6 +391,11 @@ export class RuntimeSession {
        * alone decides whether a chunk may use it (voice setting, compliance, privacy, voicemail).
        */
       ttsCache?: TtsCache;
+      /**
+       * Fetches and decodes an Assistant's prerecorded voicemail audio. Defaults to the pinned,
+       * capped fetcher; injectable so tests never reach the network.
+       */
+      voicemailAudio?: (source: VoicemailAudioSource, signal: AbortSignal) => Promise<PreparedVoicemailAudio>;
     },
     /**
      * The executable tool set. Supplied by the worker after admission is rechecked; omitted,
@@ -812,6 +824,9 @@ export class RuntimeSession {
     // start a reply. What was said is still recorded -- it is what the line said.
     this.voicemail?.finalTranscript(text);
     const held = this.voicemail?.holding ?? false;
+    // A turn answered now answers everything said before it, including anything a hold left
+    // unanswered. Cleared synchronously, before detection's own resume can answer it twice.
+    if (!held) this.voicemailSuppressedReply = false;
     const work = this.inputTail.then(async () => {
       if (this.state !== "running") return;
       await this.commitMessage({ role: "user", content: text });
@@ -2476,8 +2491,19 @@ export class RuntimeSession {
   private createVoicemailDetection(): VoicemailDetectionController | null {
     if (this.admission.call?.type !== "outboundPhoneCall") return null;
     const advanced = this.admission.snapshot.advanced;
-    const plan = voicemailDetectionPlanFrom(advanced.voicemailDetection, Boolean(advanced.voicemailMessage?.trim()));
+    const audio = advanced.voicemailAudio ?? null;
+    const plan = voicemailDetectionPlanFrom(
+      advanced.voicemailDetection,
+      Boolean(advanced.voicemailMessage?.trim()) || audio !== null,
+    );
     if (!plan) return null;
+    if (audio) {
+      const prepare = this.adapters.voicemailAudio ?? ((source, signal) => prepareVoicemailAudio(source, {}, signal));
+      // Fetched once, up front, whatever the verdict: most answered calls are decided in
+      // seconds, and a message that is not ready at the beep is left late or not at all.
+      this.voicemailAudio = prepare(audio, this.voicemailAudioFetch.signal)
+        .catch((): PreparedVoicemailAudio => ({ ok: false, code: "transport" }));
+    }
     return new VoicemailDetectionController(plan, {
       hold: async () => { await this.interrupt(); },
       release: () => undefined,
@@ -2493,7 +2519,7 @@ export class RuntimeSession {
           }
         });
       },
-      deliver: () => this.deliverDetectedVoicemail(),
+      deliver: (cue) => this.deliverDetectedVoicemail(cue),
       abortDelivery: async () => {
         this.leavingVoicemail = false;
         this.voicemailDelivery?.abort();
@@ -2506,6 +2532,15 @@ export class RuntimeSession {
       endCall: async () => { if (this.state === "running") await this.finish("voicemail_detected"); },
       classify: (transcript, signal) => this.classifyAnswer(transcript, signal),
       record: async (outcome) => {
+        await this.logEvent("voicemail.detection.concluded", "voicemail:concluded", {
+          outcome: "success",
+          payload: {
+            answerKind: outcome.decision.answerKind,
+            reason: outcome.decision.reason,
+            beepObserved: outcome.beepObserved,
+            classifications: outcome.classifications,
+          },
+        });
         await this.voicemailRecorder?.({
           ...outcome,
           classificationsByProvider: [...this.voicemailClassifications]
@@ -2519,32 +2554,96 @@ export class RuntimeSession {
   /**
    * Leave the Assistant's message on a mailbox the detector confirmed.
    *
-   * Rendered strictly, exactly as the Voicemail Tool renders it: a message with an unresolved
-   * variable is not recited onto a recording nobody can retract. Barge-in is off while it plays
-   * (the greeting or beep transcribing is not somebody's turn); only the detector's own
-   * live-person escape can stop it.
+   * Prerecorded audio first, when the Assistant has it and it was fetched and decoded safely;
+   * otherwise `voicemailMessage`, spoken. That text is rendered strictly, exactly as the
+   * Voicemail Tool renders it: a message with an unresolved variable is not recited onto a
+   * recording nobody can retract. Barge-in is off while it plays (the greeting or beep
+   * transcribing is not somebody's turn); only the detector's own live-person escape stops it.
    */
-  private async deliverDetectedVoicemail(): Promise<"left" | "failed" | "aborted"> {
+  private async deliverDetectedVoicemail(cue: VoicemailDeliveryCue): Promise<"left" | "failed" | "aborted"> {
     if (this.state !== "running") return "aborted";
     const rendered = renderTemplateStrict(this.admission.snapshot.advanced.voicemailMessage ?? "", this.variableBag.snapshot());
     const message = rendered.ok ? rendered.text.trim() : "";
-    if (!message) return "failed";
+    const audio = await this.readyVoicemailAudio(message !== "");
+    if (this.state !== "running") return "aborted";
+    if (audio && !audio.ok) {
+      await this.logEvent("voicemail.audio.failed", "voicemail:audio:failed", {
+        outcome: "failed", errorCode: normalizeLogErrorCode(audio.code), payload: { fallback: message ? "tts" : "none" },
+      });
+    }
+    const source = audio?.ok ? "audio" : "tts";
+    if (source === "tts" && !message) {
+      await this.logEvent("voicemail.delivery.failed", "voicemail:delivery:failed", {
+        outcome: "failed", errorCode: rendered.ok ? "no_message" : "message_unrenderable", payload: { source },
+      });
+      return "failed";
+    }
+
     this.leavingVoicemail = true;
     await this.interrupt();
     const controller = new AbortController();
     this.voicemailDelivery = controller;
     this.response = controller;
+    const startedAt = Date.now();
+    let result: "left" | "failed" | "aborted";
     try {
-      await this.respond(message, true, controller, { noCache: true });
+      if (audio?.ok) await this.playVoicemailAudio(audio.audio.samples, controller);
+      else await this.respond(message, true, controller, { noCache: true });
+      result = controller.signal.aborted ? "aborted" : this.state === "running" ? "left" : "failed";
     } catch (error) {
-      if (controller.signal.aborted || isAbort(error)) return "aborted";
-      return "failed";
+      result = controller.signal.aborted || isAbort(error) ? "aborted" : "failed";
     } finally {
       if (this.response === controller) this.response = null;
       this.voicemailDelivery = null;
     }
-    if (controller.signal.aborted) return "aborted";
-    return this.state === "running" ? "left" : "failed";
+    if (result === "left") {
+      await this.logEvent("voicemail.delivery.completed", "voicemail:delivery:completed", {
+        outcome: "success", durationMs: Date.now() - startedAt, payload: { source, cue },
+      });
+    } else {
+      await this.logEvent("voicemail.delivery.failed", "voicemail:delivery:failed", {
+        outcome: result === "aborted" ? "aborted" : "failed",
+        errorCode: result === "aborted" ? "person_answered" : "playback_failed",
+        payload: { source },
+      });
+    }
+    return result;
+  }
+
+  /**
+   * The prefetched audio, or null when the Assistant has none. With a spoken fallback available
+   * it waits only briefly -- a mailbox records dead air, and many hang up on it -- then falls
+   * back; with none, it waits for the fetch's own deadline.
+   */
+  private async readyVoicemailAudio(hasFallback: boolean): Promise<PreparedVoicemailAudio | null> {
+    if (!this.voicemailAudio) return null;
+    if (!hasFallback) return this.voicemailAudio;
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<PreparedVoicemailAudio>((resolve) => {
+      timer = setTimeout(() => resolve({ ok: false, code: "timeout" }), VOICEMAIL_AUDIO_READY_WAIT_MS);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([this.voicemailAudio, late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Plays decoded 24 kHz mono PCM16 in 20 ms frames, and returns once the callee has heard it. */
+  private async playVoicemailAudio(samples: Int16Array, controller: AbortController): Promise<void> {
+    const frameSamples = (VOICEMAIL_AUDIO_OUTPUT_RATE_HZ * 20) / 1_000;
+    for (let at = 0; at < samples.length; at += frameSamples) {
+      if (controller.signal.aborted || this.state !== "running") throw new DOMException("Voicemail playback stopped.", "AbortError");
+      const frame = samples.slice(at, at + frameSamples);
+      await this.realtime!.publishAudio({
+        data: new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength),
+        sampleRateHz: VOICEMAIL_AUDIO_OUTPUT_RATE_HZ,
+        channels: 1,
+      }, controller.signal);
+    }
+    const playout = await this.realtime!.awaitPlayout(controller.signal);
+    if (playout !== "played") throw new DOMException("Voicemail playback was cleared.", "AbortError");
   }
 
   /** One bounded, tool-less classification of the call's opening words. */
@@ -2593,6 +2692,7 @@ export class RuntimeSession {
     this.state = "stopping";
     // Nothing a detector concludes after this point may act on a call that is ending.
     this.voicemail?.stop();
+    this.voicemailAudioFetch.abort();
     /**
      * The last customer log event, emitted under the FINAL member's policy.
      *
@@ -2639,6 +2739,9 @@ export class RuntimeSession {
 export type RecordedVoicemailDetection = VoicemailDetectionOutcome & {
   readonly classificationsByProvider: ReadonlyArray<{ readonly providerKey: string; readonly count: number }>;
 };
+
+/** How long delivery waits for prerecorded audio still downloading before speaking the text instead. */
+const VOICEMAIL_AUDIO_READY_WAIT_MS = 2_000;
 
 const VOICEMAIL_CLASSIFIER_PROMPT = [
   "You decide who answered an outbound phone call, from the first words heard on the line.",

@@ -120,7 +120,7 @@ const ASSISTANT_FIELDS: Readonly<Record<string, ImportClassification>> = {
   "CreateAssistantDTO.observabilityPlan": designed("Integrations", "integrations.observability", "never", "Observability integrations are configured once for the organization."),
   "CreateAssistantDTO.credentials": { status: "secret", createIn: "Organization credentials" },
   "CreateAssistantDTO.hooks": perMember("Each hook folds into an existing Acalys home (owner decision); see the hook schemas."),
-  "CreateAssistantDTO.voicemailMessage": implemented("advanced.voicemailMessage"),
+  "CreateAssistantDTO.voicemailMessage": implemented("advanced.voicemailMessage", "A message that is only an audio URL becomes advanced.voicemailAudio."),
   "CreateAssistantDTO.endCallMessage": designed("M4", "speech.endCallMessage", "when-set", SPEECH),
   "CreateAssistantDTO.endCallPhrases": designed("M4", "speech.endCallPhrases", "when-set", SPEECH),
   "CreateAssistantDTO.compliancePlan": perMember("HIPAA is organization-wide; the other plans are per Assistant."),

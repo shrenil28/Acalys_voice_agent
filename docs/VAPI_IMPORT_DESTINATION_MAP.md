@@ -62,7 +62,7 @@ So the import does not decide where a field goes. The Acalys design does, and th
 | `credentialIds` | `credentialIds` naming Acalys organization credentials | designed, M6 (per-Assistant credentials) | blocking (unresolved reference) |
 | `credentials` (inline) | organization credentials, created by the customer | excluded: never imported | acknowledgeable; blocking when referenced |
 | `hooks` | folded into existing homes, hook by hook (section 5) | mixed | section 5 |
-| `voicemailMessage` | `advanced.voicemailMessage` | implemented | n/a |
+| `voicemailMessage` | `advanced.voicemailMessage`; a message that is only a URL → `advanced.voicemailAudio.url` (section 6) | implemented (a non-public or plain-HTTP URL blocks) | n/a |
 | `endCallMessage` | `speech.endCallMessage` | designed, M4 | blocking |
 | `endCallPhrases` | `speech.endCallPhrases` | designed, M4 | blocking |
 | `compliancePlan` | organization compliance mode plus the per-Assistant plans (section 8) | mixed | section 8 |
@@ -236,6 +236,18 @@ So the import does not decide where a field goes. The Acalys design does, and th
   and `machineDetection*` → `carrier.*`. It converts faithfully but **blocks**: carrier
   detection is refused at publish, because calls are carried over SIP trunks, which report no
   answering-machine outcome. A disabled Twilio plan (`enabled: false`) imports as `"off"`.
+
+**Prerecorded message: `advanced.voicemailAudio`**: `null` (default) or `{ url, sha256? }`, a WAV
+or MP3 at a public `https://` URL. The runtime worker (never the API) fetches it when detection
+starts: DNS-pinned HTTPS only, at most 3 redirects each re-checked, an audio Content-Type, 8 MB
+and 8 s caps, format decided by the bytes, at most 120 s decoded, and refused when it does not
+match a pinned `sha256`. It plays at the recording cue in place of `voicemailMessage`; if it
+cannot be used (or is still downloading 2 s after the cue), a non-empty `voicemailMessage` is
+spoken instead.
+
+A Vapi `voicemailMessage` that is only a URL imports as `voicemailAudio.url` with the spoken
+message left empty, so a URL is never read onto a voicemail. A URL the runtime could never fetch
+(plain HTTP, private or credentialed) blocks.
 
 **Status:** implemented. Automatic detection and a Voicemail Tool on the same Assistant are
 refused at call admission (`voicemail_strategy_conflict`): they are alternative strategies.

@@ -50,6 +50,9 @@ export type VoicemailDecision = {
 
 export type VoicemailEndOutcome = "voicemail_left" | "no_message" | "mailbox_full" | "delivery_failed";
 
+/** What told the detector the mailbox was recording. */
+export type VoicemailDeliveryCue = "beep" | "silence" | "timeout" | "immediate";
+
 export type VoicemailCommand =
   /** Stop the Assistant speaking (and interrupt it if it is): it may be talking to a mailbox. */
   | { readonly type: "hold_assistant" }
@@ -58,7 +61,7 @@ export type VoicemailCommand =
   /** Ask the model classifier for a verdict on what has been said so far. */
   | { readonly type: "classify"; readonly transcript: string; readonly checkpoint: number }
   /** Leave the voicemail message now. */
-  | { readonly type: "deliver_voicemail"; readonly cue: "beep" | "silence" | "timeout" | "immediate" }
+  | { readonly type: "deliver_voicemail"; readonly cue: VoicemailDeliveryCue }
   /** Stop leaving the message: a person picked up. */
   | { readonly type: "abort_delivery" }
   /** End the call with this outcome. */

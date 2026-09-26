@@ -265,6 +265,33 @@ describe("converting a Vapi Assistant", () => {
       expect(result.blockingPaths).toEqual(["voicemailDetection.provider"]);
     });
 
+    it("imports a voicemail message that is only a URL as prerecorded audio, never as words to speak", () => {
+      const url = "https://cdn.example.com/voicemail/acme.mp3?v=2";
+      const result = convertVapiAssistant({ ...base(), voicemailMessage: `  ${url} ` }, OFF);
+      expect(result.blockingPaths).toEqual([]);
+      expect(result.assistant.advanced).toMatchObject({ voicemailAudio: { url }, voicemailMessage: "" });
+      expect(at(result, "voicemailMessage")).toMatchObject({ disposition: "converted", home: "advanced.voicemailAudio.url" });
+      expect(CreateAssistantSchema.safeParse(result.assistant).success).toBe(true);
+    });
+
+    it.each([
+      "http://cdn.example.com/acme.mp3",
+      "https://10.0.0.8/acme.wav",
+      "https://user:secret@cdn.example.com/acme.wav",
+    ])("blocks an audio URL the runtime could never fetch: %s", (url) => {
+      const result = convertVapiAssistant({ ...base(), voicemailMessage: url }, OFF);
+      expect(result.blockingPaths).toEqual(["voicemailMessage"]);
+      expect(at(result, "voicemailMessage")).toMatchObject({ disposition: "invalid_value", blocking: true });
+      expect(JSON.stringify(at(result, "voicemailMessage"))).not.toContain("secret");
+    });
+
+    it("keeps a spoken message that merely mentions a URL", () => {
+      const message = "Please call us back or visit https://acme.example.com.";
+      const result = convertVapiAssistant({ ...base(), voicemailMessage: message }, OFF);
+      expect(result.assistant.advanced).toMatchObject({ voicemailMessage: message });
+      expect((result.assistant.advanced as Record<string, unknown>).voicemailAudio).toBeUndefined();
+    });
+
     it("imports a disabled Twilio plan as off, without blocking", () => {
       const result = convertVapiAssistant({ ...base(), voicemailDetection: { provider: "twilio", enabled: false } }, OFF);
       expect(detection(result)).toBe("off");

@@ -5,6 +5,7 @@ import {
   type ModelVerdict,
   type VoicemailCommand,
   type VoicemailDecision,
+  type VoicemailDeliveryCue,
   type VoicemailDetectionPlan,
   type VoicemailEndOutcome,
 } from "./voicemail-detection-machine.js";
@@ -21,7 +22,7 @@ export interface VoicemailDetectionHost {
   /** Detection has concluded without a mailbox; answer whatever was said while held. */
   resume(): Promise<void>;
   /** Leave the voicemail message. Resolves when it has been fully left, failed, or aborted. */
-  deliver(): Promise<"left" | "failed" | "aborted">;
+  deliver(cue: VoicemailDeliveryCue): Promise<"left" | "failed" | "aborted">;
   /** Stop leaving the message: a person picked up. */
   abortDelivery(): Promise<void>;
   /** End the call; the voicemail flow is over. */
@@ -118,6 +119,12 @@ export class VoicemailDetectionController {
       // Flagged synchronously so `holding` answers truthfully before the chain gets to it.
       if (command.type === "hold_assistant") this.held = true;
       if (command.type === "release_assistant") this.held = false;
+      if (command.type === "abort_delivery") {
+        // Never queued: the delivery it stops is the chain step in progress, and queuing the
+        // escape behind it would let a person hear the whole message before it was stopped.
+        void this.host.abortDelivery().catch(() => undefined);
+        continue;
+      }
       this.chain = this.chain.then(() => this.execute(command)).catch(() => undefined);
     }
     if (this.machine.terminal && this.timer) {
@@ -138,13 +145,13 @@ export class VoicemailDetectionController {
         this.startClassification(command.transcript);
         return;
       case "deliver_voicemail": {
-        const result = await this.host.deliver();
+        const result = await this.host.deliver(command.cue);
         if (result === "left") this.run(this.machine.delivered());
         else if (result === "failed") this.run(this.machine.deliveryFailed());
         return;
       }
       case "abort_delivery":
-        await this.host.abortDelivery();
+        // Carried out in `run`, immediately; never reaches the chain.
         return;
       case "end_call":
         await this.record(command.outcome);

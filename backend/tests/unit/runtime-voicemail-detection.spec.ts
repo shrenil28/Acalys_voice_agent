@@ -35,6 +35,14 @@ const speech = (t: number) => {
 const beep = (t: number) => 0.25 * Math.sin(2 * Math.PI * 1_000 * t);
 const silence = () => 0;
 
+type AudioPreparer = NonNullable<ConstructorParameters<typeof RuntimeSession>[1]["voicemailAudio"]>;
+const AUDIO_SOURCE = { url: "https://audio.example.com/message.mp3" };
+/** Two seconds of 24 kHz audio, ready to play. */
+const READY_AUDIO: AudioPreparer = async () => ({
+  ok: true, sha256: "a".repeat(64),
+  audio: { format: "mp3", samples: new Int16Array(48_000).fill(1_000), durationMs: 2_000 },
+});
+
 const PLAN = {
   detector: "runtime" as const, type: "audio" as const, beepMaxWaitSeconds: 30,
   backoff: { startAtSeconds: 5, frequencySeconds: 5, maxRetries: 6 },
@@ -44,6 +52,7 @@ function snapshot(options: {
   message?: string;
   detection?: unknown;
   firstMessageMode?: AssistantVersionSnapshot["model"]["firstMessageMode"];
+  audio?: boolean;
 } = {}): AssistantVersionSnapshot {
   return {
     schemaVersion: 2, name: "Outbound", reusableTools: [], tools: [], files: [],
@@ -58,6 +67,7 @@ function snapshot(options: {
       silenceTimeoutSeconds: 120, maxDurationSeconds: 300, backgroundSound: "off", recordingEnabled: false, privacyMode: false,
       voicemailMessage: options.message ?? "Hi, it's Acme. Please call us back.",
       voicemailDetection: (options.detection ?? PLAN) as never,
+      ...(options.audio ? { voicemailAudio: AUDIO_SOURCE } : {}),
     },
   } as AssistantVersionSnapshot;
 }
@@ -67,6 +77,7 @@ function harness(
   callType: string,
   classify?: (request: RuntimeModelRequest) => string,
   gate?: Promise<void>,
+  voicemailAudio?: AudioPreparer,
 ) {
   let audioHandler: (value: RuntimeAudioFrame) => void | Promise<void> = () => undefined;
   let transcriptHandler: (value: RuntimeTranscript) => void | Promise<void> = () => undefined;
@@ -111,6 +122,7 @@ function harness(
       realtime: { open: vi.fn(async () => realtime) },
       transcriber: { open: vi.fn(async () => transcriber) },
       model, voice,
+      ...(voicemailAudio ? { voicemailAudio } : {}),
     },
     undefined, undefined, undefined, undefined, undefined, 1, undefined, undefined, undefined, undefined, undefined,
     async (outcome) => { recorded.push(outcome); },
@@ -221,6 +233,110 @@ describe("automatic voicemail detection in a live runtime", () => {
     await expect(h.session.waitForEnd()).resolves.toMatchObject({ reason: "voicemail_detected" });
     expect(h.recorded[0]).toMatchObject({
       classifications: 1, classificationsByProvider: [{ providerKey: "openai", count: 1 }], decision: { answerKind: "machine" },
+    });
+  });
+
+  /** A mailbox greeting, its beep, and the recording. */
+  async function reachMailbox(h: ReturnType<typeof harness>) {
+    await h.session.start();
+    await h.play(pcm(speech, 2_500));
+    await h.say("Hi, you've reached John. Please leave a message after the tone.");
+    await h.play(pcm(speech, 2_700, 2.5));
+    await h.play(pcm(silence, 400));
+    await h.play(pcm(beep, 400));
+    await h.play(pcm(silence, 400));
+  }
+
+  describe("prerecorded voicemail audio", () => {
+    it("fetches it once when detection starts and plays it, not the spoken message, at the beep", async () => {
+      const prepare = vi.fn(READY_AUDIO);
+      const h = harness(snapshot({ audio: true }), "outboundPhoneCall", undefined, undefined, prepare);
+      await reachMailbox(h);
+      await expect(h.session.waitForEnd()).resolves.toMatchObject({ reason: "voicemail_detected" });
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect(prepare).toHaveBeenCalledWith(AUDIO_SOURCE, expect.any(AbortSignal));
+      expect(h.spoken).toEqual([]);
+      const frames = vi.mocked(h.realtime.publishAudio).mock.calls.map(([frame]) => frame);
+      expect(frames).toHaveLength(100);
+      expect(frames.every((frame) => frame.sampleRateHz === 24_000 && frame.channels === 1 && frame.data.byteLength === 960)).toBe(true);
+      expect(h.recorded[0]).toMatchObject({ deliveryOutcome: "voicemail_left", beepObserved: true });
+    });
+
+    it("speaks voicemailMessage when the audio cannot be used", async () => {
+      const h = harness(snapshot({ audio: true }), "outboundPhoneCall", undefined, undefined,
+        async () => ({ ok: false, code: "integrity_mismatch" }));
+      await reachMailbox(h);
+      await expect(h.session.waitForEnd()).resolves.toMatchObject({ reason: "voicemail_detected" });
+      expect(h.spoken).toEqual(["Hi, it's Acme. Please call us back."]);
+      expect(h.recorded[0]).toMatchObject({ deliveryOutcome: "voicemail_left" });
+    });
+
+    it("does not leave dead air on the recording while a slow download finishes", async () => {
+      const h = harness(snapshot({ audio: true }), "outboundPhoneCall", undefined, undefined,
+        () => new Promise<never>(() => { /* never settles */ }));
+      await reachMailbox(h);
+      await h.wait(2_100);
+      await expect(h.session.waitForEnd()).resolves.toMatchObject({ reason: "voicemail_detected" });
+      expect(h.spoken).toEqual(["Hi, it's Acme. Please call us back."]);
+    });
+
+    it("records a failed delivery when neither audio nor a message is available", async () => {
+      const h = harness(snapshot({ audio: true, message: "" }), "outboundPhoneCall", undefined, undefined,
+        async () => ({ ok: false, code: "http_status" }));
+      await reachMailbox(h);
+      await expect(h.session.waitForEnd()).resolves.toMatchObject({ reason: "voicemail_detected" });
+      expect(h.spoken).toEqual([]);
+      expect(h.realtime.publishAudio).not.toHaveBeenCalled();
+      expect(h.recorded[0]).toMatchObject({ deliveryOutcome: "delivery_failed" });
+    });
+
+    it("stops a person hearing the recording the moment they speak up", async () => {
+      const long: AudioPreparer = async () => ({
+        ok: true, sha256: "a".repeat(64),
+        audio: { format: "wav", samples: new Int16Array(24_000 * 20).fill(1_000), durationMs: 20_000 },
+      });
+      let playing!: () => void;
+      const started = new Promise<void>((resolve) => { playing = resolve; });
+      const h = harness(snapshot({ audio: true }), "outboundPhoneCall", undefined, undefined, long);
+      vi.mocked(h.realtime.publishAudio).mockImplementation(async () => {
+        playing();
+        await new Promise((resolve) => { setTimeout(resolve, 20); });
+      });
+      // Only the recording's frames: the reply to the person who picked up is published too.
+      const recordingFrames = () => vi.mocked(h.realtime.publishAudio).mock.calls
+        .filter(([frame]) => frame.data.byteLength === 960).length;
+      await reachMailbox(h);
+      await started;
+      const answering = h.say("Hello? Who is this?");
+      await h.wait(100);
+      const played = recordingFrames();
+      await h.wait(2_000);
+      await answering;
+      expect(recordingFrames()).toBe(played);
+      expect(played).toBeLessThan(1_000);
+      expect(h.realtime.clearPublishedAudio).toHaveBeenCalled();
+      // The person is answered, and the call goes on.
+      expect(h.spoken).toEqual(["Thanks for picking up!"]);
+      expect(h.recorded[0]).toMatchObject({ decision: { answerKind: "human" }, deliveryOutcome: null });
+      await h.session.stop();
+    });
+
+    it("cancels the download when the call ends first, and never fetches on an inbound call", async () => {
+      let signal!: AbortSignal;
+      const h = harness(snapshot({ audio: true }), "outboundPhoneCall", undefined, undefined, (_source, abort) => {
+        signal = abort;
+        return new Promise<never>(() => { /* never settles */ });
+      });
+      await h.session.start();
+      expect(signal.aborted).toBe(false);
+      await h.session.stop();
+      expect(signal.aborted).toBe(true);
+
+      const prepare = vi.fn(READY_AUDIO);
+      const inbound = harness(snapshot({ audio: true }), "inboundPhoneCall", undefined, undefined, prepare);
+      await inbound.session.start();
+      await inbound.session.stop();
+      expect(prepare).not.toHaveBeenCalled();
     });
   });
 

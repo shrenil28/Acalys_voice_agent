@@ -204,6 +204,22 @@ export const VoicemailDetectionSchema = z.union([
 
 export type VoicemailDetection = z.infer<typeof VoicemailDetectionSchema>;
 
+/**
+ * A prerecorded message automatic voicemail detection plays instead of speaking
+ * `voicemailMessage`: a WAV or MP3 file at a public HTTPS URL.
+ *
+ * The runtime worker fetches it when detection starts -- never the API -- and plays it only
+ * once it has been fetched safely and decoded. When it cannot be, a non-empty
+ * `voicemailMessage` is spoken instead. `sha256` pins the exact recording: a file that changed
+ * at the URL is refused rather than left on somebody's voicemail.
+ */
+export const VoicemailAudioSchema = z.object({
+  url: z.string().trim().min(1).max(2_048)
+    .refine(isPublicHttpsUrl, "Provide a public https:// URL without credentials or a fragment."),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/, "Provide a lowercase hex SHA-256 digest.").optional(),
+}).strict();
+export type VoicemailAudio = z.infer<typeof VoicemailAudioSchema>;
+
 export const AdvancedConfigSchema = z.object({
   silenceTimeoutSeconds: z.number().int().min(1).max(3_600),
   maxDurationSeconds: z.number().int().min(1).max(86_400),
@@ -245,6 +261,8 @@ export const AdvancedConfigSchema = z.object({
   voicemailMessage: z.string().max(1_000).default(""),
   /** Defaulted on the LIVE schema only, like `voicemailMessage`. */
   voicemailDetection: VoicemailDetectionSchema.default("off"),
+  /** Defaulted on the LIVE schema only, like `voicemailMessage`. */
+  voicemailAudio: VoicemailAudioSchema.nullable().default(null),
   serverUrlSecret: z.string().max(8_192),
 }).strict();
 

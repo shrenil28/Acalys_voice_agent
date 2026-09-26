@@ -1,5 +1,6 @@
 import { DEFAULT_ADVANCED } from "../assistants/assistant.defaults.js";
 import { CreateAssistantSchema } from "../assistants/assistant.schemas.js";
+import { isPublicHttpsUrl } from "../../common/security/outbound-http.js";
 import { REFERENCE_PROVIDER_ALIASES } from "../model-catalog/model-registry.js";
 import { EXTRACTION_MODEL_PROVIDERS } from "../structured-outputs/structured-output.schemas.js";
 import {
@@ -511,6 +512,7 @@ export function convertVapiAssistant(source: unknown, context: VapiImportContext
   }
 
   settleVoicemailDetection(source, assistant, entries, report);
+  settleVoicemailAudio(source, assistant, entries, report);
   applyImportDefaults(source, assistant, report);
   fillRequired(assistant);
 
@@ -564,6 +566,43 @@ function settleVoicemailDetection(
       reason: "Carrier answering-machine detection is not available on Acalys transports. Use the vapi, google or openai provider, which become the Acalys runtime detector.",
     });
   }
+}
+
+/**
+ * A `voicemailMessage` that is nothing but a URL is a recording, not words to speak: reading
+ * "https colon slash slash" onto somebody's voicemail is never what was meant. It becomes the
+ * prerecorded `voicemailAudio`, and the spoken message is left empty. A URL the runtime could
+ * never fetch (plain HTTP, a private or credentialed address) blocks rather than importing as
+ * either a recording that cannot play or a URL read aloud.
+ */
+function settleVoicemailAudio(
+  source: Json,
+  assistant: Json,
+  entries: Map<string, ImportReportEntry>,
+  report: (entry: ImportReportEntry) => void,
+): void {
+  const message = typeof source.voicemailMessage === "string" ? source.voicemailMessage.trim() : "";
+  if (!/^https?:\/\/\S+$/i.test(message)) return;
+  const entry = entries.get("voicemailMessage");
+  if (!entry) return;
+  const advanced = (assistant.advanced ??= {}) as Json;
+  if (!isPublicHttpsUrl(message)) {
+    report({
+      ...entry,
+      disposition: "invalid_value",
+      blocking: true,
+      home: "advanced.voicemailAudio.url",
+      reason: "This voicemail message is an audio URL, and prerecorded voicemail audio must be at a public https:// address.",
+    });
+    return;
+  }
+  advanced.voicemailAudio = { url: message };
+  advanced.voicemailMessage = "";
+  report({
+    ...entry,
+    home: "advanced.voicemailAudio.url",
+    reason: "An audio URL becomes prerecorded voicemail audio, which the runtime fetches, checks and plays when it detects a mailbox.",
+  });
 }
 
 /** Keyed structured data plans become inline structured outputs after the Assistant's own. */
