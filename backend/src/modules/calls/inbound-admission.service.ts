@@ -104,7 +104,8 @@ export class InboundAdmissionService {
       id: phoneNumbers.id,
       orgId: phoneNumbers.orgId,
       registrationStatus: phoneNumbers.registrationStatus,
-      hasCarrierSecret: sql<boolean>`${phoneNumbers.providerSecretCiphertext} IS NOT NULL`,
+      hasCarrierCredential: sql<boolean>`${phoneNumbers.providerSecretCiphertext} IS NOT NULL
+        OR ${phoneNumbers.telephonyProviderAccountId} IS NOT NULL`,
       inboundAssistantId: phoneNumbers.inboundAssistantId,
       inboundSquadId: phoneNumbers.inboundSquadId,
     }).from(phoneNumbers).where(and(
@@ -128,7 +129,7 @@ export class InboundAdmissionService {
     // the CARRIER's side. `legacy` is the historical rows, which carry no credentials at all.
     // Refusing on the label would have refused every correctly registered number and admitted
     // the ones with nothing to authenticate a carrier with.
-    if (!number.hasCarrierSecret) {
+    if (!number.hasCarrierCredential) {
       return this.refuse("number_not_registered", number.orgId, number.id);
     }
 

@@ -210,6 +210,8 @@ describe.sequential("durable Call dispatcher", () => {
     const pinnedCall = await createScheduled(app, cookie, assistantId, phoneNumberId, "+14155552012", earliest, "v1");
     expect(currentCall.resolvedAssistantVersionId).toBeUndefined();
     expect(pinnedCall.resolvedAssistantVersionId).toBeUndefined();
+    const beforeAdmission = await db.db.select().from(calls).where(eq(calls.id, currentCall.id)).limit(1);
+    expect(beforeAdmission[0]?.telephonySnapshotVersion).toBeNull();
 
     await publishV2(app, cookie, assistantId, assistantPublishEtag);
     await rebaseScheduledWindows(db, [currentCall.id, pinnedCall.id]);
@@ -224,6 +226,14 @@ describe.sequential("durable Call dispatcher", () => {
     const resolutions = await db.db.select().from(callRuntimeResolutions).where(eq(callRuntimeResolutions.orgId, orgId));
     expect(resolutions.find((row) => row.callId === currentCall.id)?.assistantVersionLabel).toBe("v2");
     expect(resolutions.find((row) => row.callId === pinnedCall.id)?.assistantVersionLabel).toBe("v1");
+    const admitted = await db.db.select().from(calls).where(eq(calls.id, currentCall.id)).limit(1);
+    expect(admitted[0]).toMatchObject({
+      status: "queued",
+      telephonySnapshotVersion: 1,
+      telephonyProvider: "twilio",
+      telephonyCredentialSource: "legacy_phone_number",
+      callerNumber: "+14155552000",
+    });
     await dispatcher.cancelCall(orgId, currentCall.id, { actorType: "system" });
     await dispatcher.cancelCall(orgId, pinnedCall.id, { actorType: "system" });
   });

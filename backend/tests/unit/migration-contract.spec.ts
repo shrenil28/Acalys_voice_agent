@@ -70,6 +70,10 @@ const phoneNumberProviderAccountsSql = await readFile(
   new URL("../../migrations/0104_phone_number_provider_accounts.sql", import.meta.url),
   "utf8",
 );
+const callTelephonySnapshotSql = await readFile(
+  new URL("../../migrations/0107_call_telephony_snapshot.sql", import.meta.url),
+  "utf8",
+);
 
 describe("foundation migration invariants", () => {
   it.each([
@@ -1144,5 +1148,36 @@ describe("phone number provider account migration (0104)", () => {
     expect(phoneNumberProviderAccountsSql).not.toMatch(/UPDATE\s+phone_numbers/i);
     expect(phoneNumberProviderAccountsSql).toContain("phone number carrier account link is immutable");
     expect(phoneNumberProviderAccountsSql).toContain("telephony provider account is still referenced by a phone number");
+  });
+});
+
+describe("Call telephony snapshot migration (0107)", () => {
+  it("stores only carrier identity and version references, never credential material", () => {
+    for (const column of [
+      "telephony_provider_account_id text",
+      "telephony_provider_secret_version integer",
+      "caller_number text",
+      "telephony_sip_binding_id text",
+    ]) expect(callTelephonySnapshotSql).toContain(column);
+    expect(callTelephonySnapshotSql).not.toMatch(/ADD COLUMN[^\n]*(ciphertext|auth_token|secret_iv|secret_tag)/i);
+  });
+
+  it("binds account tenancy/provider, exact current version, and the SIP binding structurally", () => {
+    expect(callTelephonySnapshotSql).toContain("calls_telephony_provider_account_fk");
+    expect(callTelephonySnapshotSql).toContain("(org_id, telephony_provider_account_id, telephony_provider)");
+    expect(callTelephonySnapshotSql).toContain("calls_telephony_sip_binding_fk");
+    expect(callTelephonySnapshotSql)
+      .toContain("call carrier secret version must equal the active account version at admission");
+    expect(callTelephonySnapshotSql).toContain("FOR SHARE");
+  });
+
+  it("permits one scheduled admission freeze and makes every frozen field immutable afterwards", () => {
+    expect(callTelephonySnapshotSql).toContain("OLD.status = 'scheduled'");
+    expect(callTelephonySnapshotSql).toContain("NEW.status = 'queued'");
+    expect(callTelephonySnapshotSql).toContain("call telephony snapshot is immutable once frozen");
+    expect(callTelephonySnapshotSql).toContain("new executable phone Call requires a telephony snapshot");
+    expect(callTelephonySnapshotSql)
+      .toContain("scheduled phone Call requires a telephony snapshot before execution");
+    expect(callTelephonySnapshotSql).toContain("IF OLD.telephony_snapshot_version IS NOT NULL THEN");
   });
 });

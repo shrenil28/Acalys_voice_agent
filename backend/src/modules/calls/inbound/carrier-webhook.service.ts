@@ -34,10 +34,20 @@ import type {
  * response for "no such registration" and "bad signature" are the same.
  */
 
+export type AuthenticatedCarrierCredential =
+  | {
+      readonly source: "provider_account";
+      readonly providerAccountId: string;
+      readonly secretVersion: number;
+    }
+  | { readonly source: "legacy_phone_number" };
+
 export type NormalizedCarrierAuthenticationResult =
   | {
       readonly kind: "authenticated";
       readonly phoneNumberId: string;
+      /** Exact credential generation that proved this request, never secret material. */
+      readonly credential: AuthenticatedCarrierCredential;
       readonly event: NormalizedCarrierWebhookEvent;
     }
   | { readonly kind: "rejected" };
@@ -152,6 +162,13 @@ export class CarrierWebhookService {
     return {
       kind: "authenticated",
       phoneNumberId: registration.id,
+      credential: resolved.source === "account"
+        ? {
+            source: "provider_account",
+            providerAccountId: resolved.accountId,
+            secretVersion: resolved.secretVersion,
+          }
+        : { source: "legacy_phone_number" },
       // The dialled number is registration authority, not body authority. A signed body naming
       // another destination cannot route itself there.
       event: event.kind === "inbound_call"

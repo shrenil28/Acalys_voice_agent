@@ -32,6 +32,7 @@ import {
 } from "../inbound-admission.service.js";
 import { dispositionForRefusal, type CarrierDisposition } from "./inbound-disposition.js";
 import { reserveInboundCapacityTx } from "./inbound-capacity.js";
+import type { AuthenticatedCarrierCredential } from "./carrier-webhook.service.js";
 
 /**
  * Turning a carrier webhook into exactly one Acalys Call, or exactly one refusal.
@@ -97,6 +98,8 @@ export class InboundIngressService {
      * caller is not a record of an inbound call.
      */
     caller: string;
+    /** Credential generation that authenticated the webhook; no secret material crosses here. */
+    credential: AuthenticatedCarrierCredential;
     /**
      * The media binding this call is being ADMITTED against.
      *
@@ -186,12 +189,19 @@ export class InboundIngressService {
       await tx.execute(sql`
         INSERT INTO calls (
           id, org_id, type, status, assistant_id, created_by_actor_type, customer,
-          phone_number_id, resolved_assistant_version_id, resolved_assistant_version_label
+          phone_number_id, resolved_assistant_version_id, resolved_assistant_version_label,
+          telephony_snapshot_version, telephony_provider, telephony_credential_source,
+          telephony_provider_account_id, telephony_provider_secret_version, caller_number,
+          telephony_sip_binding_id
         )
         VALUES (
           ${callId}, ${decision.orgId}, 'inboundPhoneCall', 'queued', ${decision.assistantId},
           'system', ${JSON.stringify({ number: input.caller })}::jsonb,
-          ${decision.phoneNumberId}, ${runtime.assistantVersionId}, ${runtime.assistantVersion}
+          ${decision.phoneNumberId}, ${runtime.assistantVersionId}, ${runtime.assistantVersion},
+          1, ${input.provider}, ${input.credential.source},
+          ${input.credential.source === "provider_account" ? input.credential.providerAccountId : null},
+          ${input.credential.source === "provider_account" ? input.credential.secretVersion : null},
+          ${input.caller === "" ? null : input.caller}, ${input.sipBindingId}
         )
       `);
       /**

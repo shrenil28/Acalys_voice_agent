@@ -462,7 +462,14 @@ describe.sequential("inbound call admission", () => {
 
   describe("a carrier retry replays the decision rather than re-taking it", () => {
     const deliver = (providerCallId: string, dialled: string) =>
-      ingress.handle({ provider: "twilio", providerCallId, dialled, caller: "+14155559999", sipBindingId });
+      ingress.handle({
+        provider: "twilio",
+        providerCallId,
+        dialled,
+        caller: "+14155559999",
+        credential: { source: "legacy_phone_number" },
+        sipBindingId,
+      });
 
     it("creates exactly one Call for one ringing phone", async () => {
       await registerNumber("+14155550400", { assistantId });

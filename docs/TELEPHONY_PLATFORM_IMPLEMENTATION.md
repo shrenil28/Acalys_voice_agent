@@ -96,7 +96,16 @@ checkout and preservation of the applicable copyright and license notice.
   duration are inconclusive rather than guessed. Raw provider fields never enter reconciliation,
   every authentication failure is indistinguishable and write-free, and internal reconciliation
   failures return retryable 503 responses without call-control instructions.
-- [ ] Frozen carrier account, secret version, caller number, and SIP binding on each phone Call.
+- [x] Frozen carrier account, secret version, caller number, and SIP binding on each phone Call:
+  a versioned, immutable Call snapshot records the credential source (provider account or
+  legacy per-number envelope), the exact carrier-secret generation, the caller identity and the
+  LiveKit SIP binding. Inbound Calls freeze the generation that authenticated the webhook, in
+  the admission transaction, and replays never rewrite it. Immediate outbound Calls freeze at
+  creation, and scheduled Calls freeze once, when they become executable, so a rotation while
+  waiting is honoured. Database triggers enforce phone-number/account/provider agreement,
+  version currency at admission and immutability afterwards. Pre-0107 history stays explicitly
+  unversioned, and a scheduled Call may still end without ever acquiring carrier state.
+  Outbound eligibility is unchanged: registered numbers still cannot dial until T3.
 
 ### T2 — Outbound SIP control plane
 

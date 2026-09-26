@@ -122,6 +122,7 @@ export class CarrierWebhookController {
         providerCallId: event.providerCallId,
         dialled: event.to,
         caller: event.from,
+        credential: authenticated.credential,
         // Frozen with the admission on a new call, and ignored entirely on a replay -- which
         // answers from what the first delivery committed.
         sipBindingId,

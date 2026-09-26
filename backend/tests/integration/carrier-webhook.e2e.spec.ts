@@ -5,6 +5,7 @@ import postgres from "postgres";
 import { createIntegrationApp, recreateTestDatabase } from "../helpers/integration-app.js";
 import { EncryptionService } from "../../src/common/crypto/encryption.service.js";
 import { phoneNumberSecretAad } from "../../src/modules/phone-numbers/phone-number-secret.js";
+import { telephonyProviderAccountSecretAad } from "../../src/modules/telephony-provider-accounts/telephony-provider-account-aad.js";
 import { LiveKitSipBindingService } from "../../src/modules/telephony/livekit-sip-binding.service.js";
 import { twilioSignatureBase } from "../../src/modules/calls/inbound/twilio-inbound.adapter.js";
 import { InboundCallbackService } from "../../src/modules/calls/inbound/inbound-callback.service.js";
@@ -40,6 +41,7 @@ describe.sequential("carrier webhook boundary", () => {
   let orgId: string;
   let assistantId: string;
   let phoneNumberId: string;
+  let telephonyProviderAccountId: string;
   let previousBase: string | undefined;
   /**
    * A media binding for the admission to freeze.
@@ -210,16 +212,25 @@ describe.sequential("carrier webhook boundary", () => {
     containerTransport.kind = readyTransport.kind;
 
     phoneNumberId = `pn_carrier${Date.now()}`;
+    telephonyProviderAccountId = `telacct_carrier${Date.now()}`;
     const sealed = encryption.encrypt(
       JSON.stringify({ accountSid: ACCOUNT_SID, authToken: AUTH_TOKEN }),
-      phoneNumberSecretAad(orgId, phoneNumberId),
+      telephonyProviderAccountSecretAad(orgId, telephonyProviderAccountId),
     );
     await sql`
+      INSERT INTO telephony_provider_accounts (
+        id, org_id, provider_key, name, normalized_name,
+        secret_ciphertext, secret_iv, secret_tag, encryption_key_version
+      ) VALUES (
+        ${telephonyProviderAccountId}, ${orgId}, 'twilio', 'Carrier fixture', 'carrier fixture',
+        ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${sealed.keyVersion}
+      )
+    `;
+    await sql`
       INSERT INTO phone_numbers (id, org_id, provider, number, name, registration_status,
-                                 inbound_assistant_id, provider_secret_ciphertext,
-                                 provider_secret_iv, provider_secret_tag, provider_secret_key_version)
+                                 inbound_assistant_id, telephony_provider_account_id)
       VALUES (${phoneNumberId}, ${orgId}, 'twilio', '+14155551000', 'Carrier line', 'requires_setup',
-              ${assistantId}, ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${sealed.keyVersion})
+              ${assistantId}, ${telephonyProviderAccountId})
     `;
   });
 
@@ -334,15 +345,37 @@ describe.sequential("carrier webhook boundary", () => {
       expect(response.statusCode).toBe(200);
       expect(response.headers["content-type"]).toContain("text/xml");
 
-      const [row] = await sql<Array<{ state: string; call_id: string | null; answer_requested_at: Date | null }>>`
-        SELECT state, call_id, answer_requested_at FROM inbound_call_admissions
-         WHERE provider = 'twilio' AND provider_call_id = ${providerCallId}
+      const [row] = await sql<Array<{
+        state: string;
+        call_id: string | null;
+        answer_requested_at: Date | null;
+        snapshot_version: number | null;
+        carrier_account_id: string | null;
+        carrier_secret_version: number | null;
+        caller_number: string | null;
+        sip_binding_id: string | null;
+      }>>`
+        SELECT a.state, a.call_id, a.answer_requested_at,
+               c.telephony_snapshot_version AS snapshot_version,
+               c.telephony_provider_account_id AS carrier_account_id,
+               c.telephony_provider_secret_version AS carrier_secret_version,
+               c.caller_number, c.telephony_sip_binding_id AS sip_binding_id
+          FROM inbound_call_admissions a
+          JOIN calls c ON c.id = a.call_id
+         WHERE a.provider = 'twilio' AND a.provider_call_id = ${providerCallId}
       `;
       // The commit happened before the body was produced, so by the time a response exists the
       // durable record already says we were about to ask.
       expect(row!.state).toBe("answer_requested");
       expect(row!.answer_requested_at).not.toBeNull();
       expect(row!.call_id).not.toBeNull();
+      expect(row).toMatchObject({
+        snapshot_version: 1,
+        carrier_account_id: telephonyProviderAccountId,
+        carrier_secret_version: 1,
+        caller_number: "+14155559999",
+        sip_binding_id: sipBindingId,
+      });
     });
 
     it("never writes answered", async () => {
@@ -360,7 +393,7 @@ describe.sequential("carrier webhook boundary", () => {
       const providerCallId = `CA_retry${Date.now()}`;
       const first = { CallSid: providerCallId, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
       await post(first, sign(first));
-      const retry = { ...first, RetryCount: "1" };
+      const retry = { ...first, From: "+14155558888", RetryCount: "1" };
       const second = await post(retry, sign(retry), { "i-twilio-idempotency-token": "a-different-token" });
 
       expect(second.statusCode).toBe(200);
@@ -369,6 +402,12 @@ describe.sequential("carrier webhook boundary", () => {
          WHERE provider = 'twilio' AND provider_call_id = ${providerCallId}
       `;
       expect(count!.n).toBe("1");
+      const [frozen] = await sql<Array<{ caller_number: string | null }>>`
+        SELECT c.caller_number FROM calls c
+        JOIN inbound_call_admissions a ON a.call_id = c.id
+        WHERE a.provider = 'twilio' AND a.provider_call_id = ${providerCallId}
+      `;
+      expect(frozen!.caller_number).toBe("+14155559999");
     });
   });
 
@@ -789,6 +828,53 @@ describe.sequential("carrier webhook boundary", () => {
         orgId, callId: "call_never", assistantVersionId: "asstv_never", sipBindingId,
       })).toBeNull();
       expect(() => disabled.buildAnswer(null as never)).toThrow(/cannot be answered/i);
+    });
+  });
+
+  describe("a carrier credential rotation", () => {
+    const ROTATED_TOKEN = "abcdefabcdefabcdefabcdefabcdef01";
+    const snapshotFor = (providerCallId: string) => sql<Array<{ id: string; secret_version: number | null }>>`
+      SELECT c.id, c.telephony_provider_secret_version AS secret_version
+        FROM calls c
+        JOIN inbound_call_admissions a ON a.call_id = c.id
+       WHERE a.provider = 'twilio' AND a.provider_call_id = ${providerCallId}
+    `;
+
+    it("keeps admitted Calls on the generation that authenticated them and freezes new ones at the next", async () => {
+      // Earlier cases in this sequential suite hold capacity; this case is about credentials.
+      await sql`UPDATE organization_concurrency_limits SET concurrency_limit = 50, updated_at = now() WHERE org_id = ${orgId}`;
+      const before = { CallSid: `CA_rot_before${Date.now()}`, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      expect((await post(before, sign(before))).statusCode).toBe(200);
+      const [admitted] = await snapshotFor(before.CallSid);
+      expect(admitted!.secret_version).toBe(1);
+
+      const sealed = encryption.encrypt(
+        JSON.stringify({ accountSid: ACCOUNT_SID, authToken: ROTATED_TOKEN }),
+        telephonyProviderAccountSecretAad(orgId, telephonyProviderAccountId),
+      );
+      await sql`
+        UPDATE telephony_provider_accounts
+           SET secret_ciphertext = ${sealed.ciphertext}, secret_iv = ${sealed.iv}, secret_tag = ${sealed.tag},
+               encryption_key_version = ${sealed.keyVersion}, secret_version = secret_version + 1,
+               secret_rotated_at = clock_timestamp()
+         WHERE id = ${telephonyProviderAccountId}
+      `;
+
+      // Admission-time evidence is not re-judged: a later write to the admitted Call succeeds
+      // and its snapshot still names the generation that actually authenticated it.
+      await sql`UPDATE calls SET updated_at = clock_timestamp() WHERE id = ${admitted!.id}`;
+      const replay = { ...before, RetryCount: "1" };
+      expect((await post(replay, sign(replay, undefined, ROTATED_TOKEN))).statusCode).toBe(200);
+      expect((await snapshotFor(before.CallSid))[0]!.secret_version).toBe(1);
+
+      // The superseded token proves nothing any more, and writes nothing.
+      const stale = { CallSid: `CA_rot_stale${Date.now()}`, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      expect((await post(stale, sign(stale))).statusCode).toBe(403);
+      expect(await snapshotFor(stale.CallSid)).toHaveLength(0);
+
+      const after = { CallSid: `CA_rot_after${Date.now()}`, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+      expect((await post(after, sign(after, undefined, ROTATED_TOKEN))).statusCode).toBe(200);
+      expect((await snapshotFor(after.CallSid))[0]!.secret_version).toBe(2);
     });
   });
 });

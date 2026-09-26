@@ -717,6 +717,7 @@ describe.sequential("livekit sip inbound transport", () => {
         providerCallId: callSid,
         dialled: crashed.number,
         caller: "+14155559999",
+        credential: { source: "legacy_phone_number" },
         sipBindingId: eligible!.bindingId,
       });
       expect(outcome.kind).toBe("answer");

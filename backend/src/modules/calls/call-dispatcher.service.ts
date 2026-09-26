@@ -849,6 +849,15 @@ export class CallDispatcherService {
           const squadGraph = call.squadId
             ? await this.callService.resolveSquadGraphTx(tx, orgId, call.squadId, "outbound", call.assistantId)
             : null;
+          if (!call.phoneNumberId) {
+            throw new Error("A scheduled outbound Call has no phone number to freeze.");
+          }
+          // The carrier credential generation is selected NOW, not when the Call was scheduled.
+          // A rotation while it waited must make the new generation authoritative; naming the
+          // old generation would leave a durable Call that cannot actually be dialled.
+          const telephonySnapshot = await this.callService.assertPhoneNumberTx(
+            tx, orgId, call.phoneNumberId,
+          );
           // Decided here, inside the admission transaction, so the account a Call bills is
           // fixed at the same instant as the Assistant version and the Squad topology. A
           // failure to resolve one throws into the existing catch below and dead-letters
@@ -886,6 +895,7 @@ export class CallDispatcherService {
             reason: "dispatch.execution_eligible",
             resolvedAssistantVersionId: runtime.assistantVersionId,
             resolvedAssistantVersionLabel: runtime.assistantVersion,
+            telephonySnapshot,
             now: admissionAuthorityNow,
           });
           this.injectClaimFault(faultAt, "after_call_transition");

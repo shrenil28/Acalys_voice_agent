@@ -1265,6 +1265,21 @@ export const calls = pgTable(
      */
     runtimeRehydratedAt: timestamp("runtime_rehydrated_at", { withTimezone: true, mode: "date" }),
     phoneNumberId: text("phone_number_id").references(() => phoneNumbers.id, { onDelete: "restrict" }),
+    /**
+     * Versioned carrier/media identity selected once for a phone Call. NULL on web Calls,
+     * pre-0107 history, and an outbound Call that is still waiting in `scheduled`.
+     */
+    telephonySnapshotVersion: integer("telephony_snapshot_version"),
+    telephonyProvider: text("telephony_provider"),
+    telephonyCredentialSource: text("telephony_credential_source")
+      .$type<"provider_account" | "legacy_phone_number">(),
+    telephonyProviderAccountId: text("telephony_provider_account_id"),
+    /** Carrier credential generation at admission; never encryption material or a key version. */
+    telephonyProviderSecretVersion: integer("telephony_provider_secret_version"),
+    /** Carrier-signed From for inbound; registered source number for outbound. */
+    callerNumber: text("caller_number"),
+    /** LiveKit project/binding selected for the call's SIP media path. */
+    telephonySipBindingId: text("telephony_sip_binding_id"),
     customer: jsonb("customer").$type<Record<string, unknown> | null>(),
     assistantOverrides: jsonb("assistant_overrides").$type<Record<string, unknown>>().notNull().default({}),
     artifactVariableValues: jsonb("artifact_variable_values").$type<Record<string, unknown> | null>(),
@@ -1287,6 +1302,19 @@ export const calls = pgTable(
     index("calls_org_created_idx").on(table.orgId, table.createdAt),
     index("calls_org_assistant_created_idx").on(table.orgId, table.assistantId, table.createdAt),
     index("calls_org_status_created_idx").on(table.orgId, table.status, table.createdAt),
+    foreignKey({
+      columns: [table.orgId, table.telephonyProviderAccountId, table.telephonyProvider],
+      foreignColumns: [
+        telephonyProviderAccounts.orgId,
+        telephonyProviderAccounts.id,
+        telephonyProviderAccounts.providerKey,
+      ],
+      name: "calls_telephony_provider_account_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    index("calls_telephony_provider_account_idx").on(table.telephonyProviderAccountId)
+      .where(sql`${table.telephonyProviderAccountId} IS NOT NULL`),
+    index("calls_telephony_sip_binding_idx").on(table.telephonySipBindingId)
+      .where(sql`${table.telephonySipBindingId} IS NOT NULL`),
     check(
       "calls_target_identity_chk",
       sql`(${table.targetKind} = 'assistant' AND ${table.squadId} IS NULL) OR (${table.targetKind} = 'squad' AND ${table.squadId} IS NOT NULL)`,

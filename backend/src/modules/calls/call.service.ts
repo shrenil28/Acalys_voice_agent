@@ -17,6 +17,7 @@ import {
   squadHandoffTools,
   squadMembers,
   squads,
+  telephonyProviderAccounts,
 } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import type { Principal } from "../../common/http/request-context.js";
@@ -46,7 +47,13 @@ import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.
 import { callExecutionIdempotencyKey } from "./call-dispatch-identity.js";
 import { serializeCall } from "./call.presenter.js";
 import type { CreateCallInput } from "./call.schemas.js";
-import type { CallAnswerKind, CallEntity, CallStatus, SubscriptionLimits } from "./call.types.js";
+import type {
+  CallAnswerKind,
+  CallEntity,
+  CallStatus,
+  PhoneCallTelephonySnapshot,
+  SubscriptionLimits,
+} from "./call.types.js";
 import { emitPlatformEvents } from "../../common/events/outbox-emitter.js";
 import {
   assertProviderCompliance,
@@ -56,7 +63,7 @@ import {
   type ProviderSelections,
 } from "../model-catalog/provider-compliance.js";
 import { readComplianceModeTx } from "../structured-outputs/compliance-policy.service.js";
-import { CallLifecycleService } from "./call-lifecycle.service.js";
+import { CallLifecycleService, type CallTransitionOptions } from "./call-lifecycle.service.js";
 
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60_000;
 const DEFAULT_MAX_DISPATCH_ATTEMPTS = 8;
@@ -349,7 +356,9 @@ export class CallService {
     this.assertSupportedTarget(input);
     const isWeb = input.transport?.type === "web";
     const customers = isWeb ? [undefined] : (input.customers ?? [input.customer!]);
-    if (!isWeb) await this.assertPhoneNumberTx(tx, orgId, input.phoneNumberId!);
+    const telephony = isWeb
+      ? null
+      : await this.assertPhoneNumberTx(tx, orgId, input.phoneNumberId!);
     const target = await this.resolveTargetTx(tx, orgId, input, context.principal);
     const assistantId = target.assistantId;
 
@@ -388,6 +397,15 @@ export class CallService {
       resolvedAssistantVersionId: runtime?.assistantVersionId ?? null,
       resolvedAssistantVersionLabel: runtime?.assistantVersion ?? null,
       phoneNumberId: isWeb ? null : input.phoneNumberId!,
+      ...(runtime && telephony ? {
+        telephonySnapshotVersion: telephony.snapshotVersion,
+        telephonyProvider: telephony.provider,
+        telephonyCredentialSource: telephony.credentialSource,
+        telephonyProviderAccountId: telephony.providerAccountId,
+        telephonyProviderSecretVersion: telephony.providerSecretVersion,
+        callerNumber: telephony.callerNumber,
+        telephonySipBindingId: telephony.sipBindingId,
+      } : {}),
       customer: customer ?? null,
       assistantOverrides: input.assistantOverrides,
       scheduleEarliestAt: input.schedulePlan ? new Date(input.schedulePlan.earliestAt) : null,
@@ -542,14 +560,12 @@ export class CallService {
     return serializeCall(row, undefined, { squadId: row.squadId, structuredOutputs });
   }
 
-  async transition(orgId: string, id: string, toStatus: CallStatus, options: {
-    reason?: string;
-    actorType: string;
-    actorId?: string;
-    endedReason?: string;
-    resolvedAssistantVersionId?: string;
-    resolvedAssistantVersionLabel?: string;
-  }): Promise<CallEntity> {
+  async transition(
+    orgId: string,
+    id: string,
+    toStatus: CallStatus,
+    options: CallTransitionOptions,
+  ): Promise<CallEntity> {
     return this.lifecycle.transition(orgId, id, toStatus, options);
   }
 
@@ -612,15 +628,13 @@ export class CallService {
     });
   }
 
-  async transitionTx(tx: any, orgId: string, id: string, toStatus: CallStatus, options: {
-    reason?: string;
-    actorType: string;
-    actorId?: string;
-    endedReason?: string;
-    resolvedAssistantVersionId?: string;
-    resolvedAssistantVersionLabel?: string;
-    now?: Date;
-  }): Promise<CallEntity> {
+  async transitionTx(
+    tx: any,
+    orgId: string,
+    id: string,
+    toStatus: CallStatus,
+    options: CallTransitionOptions,
+  ): Promise<CallEntity> {
     return this.lifecycle.transitionTx(tx, orgId, id, toStatus, options);
   }
 
@@ -997,7 +1011,11 @@ export class CallService {
    * about to use. A second copy of the eligibility rule would be a second thing to update
    * when what makes a number dialable changes.
    */
-  async assertPhoneNumberTx(tx: any, orgId: string, phoneNumberId: string): Promise<void> {
+  async assertPhoneNumberTx(
+    tx: any,
+    orgId: string,
+    phoneNumberId: string,
+  ): Promise<PhoneCallTelephonySnapshot> {
     // Checked first, before any lookup: no number is dialable while the transport cannot dial. Every
     // outbound phone door -- a Call, a batch, a Campaign's numbers, a contact at dispatch -- asks here.
     if (!this.outboundPhoneAvailable()) {
@@ -1008,7 +1026,15 @@ export class CallService {
         {},
       );
     }
-    const [row] = await tx.select({ id: phoneNumbers.id, registrationStatus: phoneNumbers.registrationStatus }).from(phoneNumbers).where(and(
+    const [row] = await tx.select({
+      id: phoneNumbers.id,
+      provider: phoneNumbers.provider,
+      number: phoneNumbers.number,
+      registrationStatus: phoneNumbers.registrationStatus,
+      telephonyProviderAccountId: phoneNumbers.telephonyProviderAccountId,
+      telephonySipBindingId: phoneNumbers.telephonySipBindingId,
+      hasLegacyCredential: sql<boolean>`${phoneNumbers.providerSecretCiphertext} IS NOT NULL`,
+    }).from(phoneNumbers).where(and(
       eq(phoneNumbers.id, phoneNumberId),
       eq(phoneNumbers.orgId, orgId),
       isNull(phoneNumbers.deletedAt),
@@ -1017,6 +1043,42 @@ export class CallService {
     if (row.registrationStatus === "requires_setup") {
       throw Errors.conflict("PHONE_NUMBER_NOT_ACTIVE", "Provider routing must be connected before this number can place calls.");
     }
+    if (row.telephonyProviderAccountId === null) {
+      if (!row.hasLegacyCredential && row.registrationStatus !== "legacy") {
+        throw Errors.conflict("PHONE_NUMBER_NOT_ACTIVE", "The phone number has no carrier credentials.");
+      }
+      return {
+        snapshotVersion: 1,
+        provider: row.provider,
+        credentialSource: "legacy_phone_number",
+        providerAccountId: null,
+        providerSecretVersion: null,
+        callerNumber: row.number,
+        sipBindingId: row.telephonySipBindingId,
+      };
+    }
+
+    const [account] = await tx.select({
+      id: telephonyProviderAccounts.id,
+      secretVersion: telephonyProviderAccounts.secretVersion,
+    }).from(telephonyProviderAccounts).where(and(
+      eq(telephonyProviderAccounts.id, row.telephonyProviderAccountId),
+      eq(telephonyProviderAccounts.orgId, orgId),
+      eq(telephonyProviderAccounts.providerKey, row.provider),
+      isNull(telephonyProviderAccounts.deletedAt),
+    )).limit(1).for("share");
+    if (!account) {
+      throw Errors.conflict("PHONE_NUMBER_NOT_ACTIVE", "The phone number's carrier account is unavailable.");
+    }
+    return {
+      snapshotVersion: 1,
+      provider: row.provider,
+      credentialSource: "provider_account",
+      providerAccountId: account.id,
+      providerSecretVersion: account.secretVersion,
+      callerNumber: row.number,
+      sipBindingId: row.telephonySipBindingId,
+    };
   }
 
   /**

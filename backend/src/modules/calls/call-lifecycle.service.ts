@@ -8,7 +8,7 @@ import { newId } from "../../common/security/ids.js";
 import { StructuredOutputSchedulingService } from "../structured-outputs/structured-output-scheduling.service.js";
 import { serializeCall } from "./call.presenter.js";
 import { assertCallTransition } from "./call-state-machine.js";
-import type { CallEntity, CallStatus } from "./call.types.js";
+import type { CallEntity, CallStatus, PhoneCallTelephonySnapshot } from "./call.types.js";
 
 type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
 
@@ -55,6 +55,12 @@ export class CallLifecycleService {
     )) {
       throw new Error("resolved assistant version cannot change after selection");
     }
+    if (options.telephonySnapshot && row.type === "webCall") {
+      throw new Error("a web Call cannot acquire a telephony snapshot");
+    }
+    if (row.telephonySnapshotVersion !== null && options.telephonySnapshot) {
+      throw new Error("call telephony snapshot cannot change after selection");
+    }
 
     const effectiveResolvedVersionId = row.resolvedAssistantVersionId ?? options.resolvedAssistantVersionId;
     if (["queued", "ringing", "in-progress", "forwarding"].includes(toStatus) && !effectiveResolvedVersionId) {
@@ -75,6 +81,15 @@ export class CallLifecycleService {
       ...(options.resolvedAssistantVersionId ? {
         resolvedAssistantVersionId: options.resolvedAssistantVersionId,
         resolvedAssistantVersionLabel: options.resolvedAssistantVersionLabel!,
+      } : {}),
+      ...(options.telephonySnapshot ? {
+        telephonySnapshotVersion: options.telephonySnapshot.snapshotVersion,
+        telephonyProvider: options.telephonySnapshot.provider,
+        telephonyCredentialSource: options.telephonySnapshot.credentialSource,
+        telephonyProviderAccountId: options.telephonySnapshot.providerAccountId,
+        telephonyProviderSecretVersion: options.telephonySnapshot.providerSecretVersion,
+        callerNumber: options.telephonySnapshot.callerNumber,
+        telephonySipBindingId: options.telephonySnapshot.sipBindingId,
       } : {}),
       ...(toStatus === "in-progress" && !row.startedAt ? { startedAt: now } : {}),
       ...(toStatus === "ended"
@@ -121,5 +136,7 @@ export type CallTransitionOptions = {
   endedReason?: string;
   resolvedAssistantVersionId?: string;
   resolvedAssistantVersionLabel?: string;
+  /** Selected once when a scheduled outbound Call becomes executable. */
+  telephonySnapshot?: PhoneCallTelephonySnapshot;
   now?: Date;
 };

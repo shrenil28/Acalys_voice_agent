@@ -33,16 +33,35 @@ async function createInboundQueuedFixture(harness: DispatcherHarness, tenant: Di
   const runtimeId = `callrr_phase1b21_inbound_${Date.now()}`;
   const version = await publishedAssistantVersion(harness, tenant.assistantId);
   const now = new Date().toISOString();
+  const sipBindingId = `lksip_phase1b21_inbound_${Date.now()}`;
   await harness.sql.begin(async (tx) => {
+    // An inbound Call is admitted against a media binding and freezes its carrier snapshot
+    // (0107), so the fixture carries a complete one rather than a shape the database refuses.
+    await tx`
+      INSERT INTO livekit_sip_bindings (
+        id, org_id, project_source, project_credential_id, project_server_url,
+        sip_endpoint_host, sip_username, sip_password_ciphertext, sip_password_iv,
+        sip_password_tag, sip_password_key_version, desired_revision,
+        remote_inbound_trunk_id, remote_dispatch_rule_id, observed_revision,
+        secret_generation, remote_secret_generation, status
+      ) VALUES (
+        ${sipBindingId}, NULL, 'platform', NULL, ${`wss://${sipBindingId}.livekit.test`},
+        'platform.sip.livekit.test', ${`acalys-inbound-${Date.now()}`}, 'c', 'i', 't', 1,
+        'fixture-revision', 'ST_fixture', 'SDR_fixture', 'fixture-revision', 1, 1, 'ready'
+      )
+    `;
     await tx`
       INSERT INTO calls (
         id, org_id, created_by_actor_type, type, status, assistant_id,
         resolved_assistant_version_id, resolved_assistant_version_label,
-        customer, assistant_overrides, created_at, updated_at
+        customer, assistant_overrides, phone_number_id,
+        telephony_snapshot_version, telephony_provider, telephony_credential_source,
+        caller_number, telephony_sip_binding_id, created_at, updated_at
       ) VALUES (
         ${callId}, ${tenant.orgId}, 'system', 'inboundPhoneCall', 'queued', ${tenant.assistantId},
-        ${version.id}, ${version.label}, ${JSON.stringify({ number: "+14155554000" })}::jsonb,
-        '{}'::jsonb, ${now}, ${now}
+        ${version.id}, ${version.label}, ${tx.json({ number: "+14155554000" })},
+        '{}'::jsonb, ${tenant.phoneNumberId},
+        1, 'twilio', 'legacy_phone_number', '+14155554000', ${sipBindingId}, ${now}, ${now}
       )
     `;
     await tx`
