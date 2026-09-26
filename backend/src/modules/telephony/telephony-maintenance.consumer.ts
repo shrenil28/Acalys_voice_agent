@@ -4,6 +4,7 @@ import { env } from "../../config/env.js";
 import { DurableJobService, type DurableJobClaim } from "../durable-jobs/durable-job.service.js";
 import { InboundCallbackService } from "../calls/inbound/inbound-callback.service.js";
 import { InboundRuntimeBridgeService } from "../calls/inbound/inbound-runtime-bridge.service.js";
+import { CarrierEventLedgerService } from "../calls/inbound/carrier-event-ledger.service.js";
 import {
   TELEPHONY_NUMBER_PROVISION_JOB_KIND, TelephonyProvisioningService,
 } from "./telephony-provisioning.service.js";
@@ -29,6 +30,7 @@ import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.servi
  *    dispatch rule deleted -- is discovered by us rather than by a caller.
  * 3. Settling admissions the carrier never came back about, and calls that were answered and
  *    then never bridged.
+ * 4. Purging carrier ledger events past their retention.
  *
  * ## Why none of this is a `setInterval` in the API
  *
@@ -52,6 +54,7 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     private readonly callbacks: InboundCallbackService,
     private readonly bridge: InboundRuntimeBridgeService,
     private readonly outbound: OutboundTrunkBindingService,
+    private readonly carrierEvents: CarrierEventLedgerService,
   ) {}
 
   onModuleDestroy(): void {
@@ -111,6 +114,15 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     await this.reconcileOutboundTrunks(config.TELEPHONY_SIP_RECONCILE_INTERVAL_MS);
     await this.settleUnanswered(config.TELEPHONY_ANSWER_SETTLE_TIMEOUT_SECONDS);
     await this.settleUnbridged(config.TELEPHONY_BRIDGE_SETTLE_TIMEOUT_SECONDS);
+    await this.purgeCarrierEvents();
+  }
+
+  /** A bounded batch per tick; `SKIP LOCKED` keeps replicas from deleting the same rows. */
+  private async purgeCarrierEvents(): Promise<void> {
+    const purged = await this.carrierEvents.purgeExpired(1_000);
+    if (purged > 0) {
+      this.logger.log({ event: "carrier_events_purged", component: "telephony_maintenance_consumer", purged });
+    }
   }
 
   private async consumeProvisioning(workerId: string): Promise<void> {

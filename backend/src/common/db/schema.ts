@@ -2781,6 +2781,45 @@ export const inboundCallAdmissions = pgTable(
 );
 
 /**
+ * The carrier event ledger (0113): every AUTHENTICATED carrier webhook, once, with redacted
+ * normalized facts, the provider's ordering evidence, and what Acalys did with it.
+ */
+export const carrierWebhookEvents = pgTable(
+  "carrier_webhook_events",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    eventKind: text("event_kind").$type<"inbound_call" | "voice_status">().notNull(),
+    phoneNumberId: text("phone_number_id").notNull(),
+    providerAccountIdentifier: text("provider_account_identifier").notNull(),
+    providerCallId: text("provider_call_id").notNull(),
+    identitySource: text("identity_source").$type<"provider_event_id" | "canonical_digest">().notNull(),
+    identityKey: text("identity_key").notNull(),
+    providerDeliveryId: text("provider_delivery_id"),
+    providerSequence: integer("provider_sequence"),
+    providerOccurredAt: timestamp("provider_occurred_at", { withTimezone: true, mode: "date" }),
+    facts: jsonb("facts").$type<Record<string, unknown>>().notNull(),
+    deliveryCount: integer("delivery_count").notNull().default(1),
+    firstReceivedAt: timestamp("first_received_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    lastReceivedAt: timestamp("last_received_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    processingState: text("processing_state").$type<"received" | "processed">().notNull().default("received"),
+    processedAt: timestamp("processed_at", { withTimezone: true, mode: "date" }),
+    outcome: text("outcome").$type<CarrierWebhookEventOutcome>(),
+    retainUntil: timestamp("retain_until", { withTimezone: true, mode: "date" }).notNull(),
+  },
+  (table) => [
+    uniqueIndex("carrier_webhook_events_identity_uidx").on(table.provider, table.identitySource, table.identityKey),
+    index("carrier_webhook_events_org_received_idx").on(table.orgId, table.firstReceivedAt),
+    index("carrier_webhook_events_retention_idx").on(table.retainUntil),
+  ],
+);
+
+export type CarrierWebhookEventOutcome =
+  | "settled_answered" | "settled_not_answered" | "settled_terminal" | "ignored" | "stale"
+  | "answer_requested" | "refused" | "deferred";
+
+/**
  * The capacity an admitted inbound call owns until it ends or fails before becoming active.
  * Separate from dispatcher leases because an already-arrived call has no job/attempt owner.
  */

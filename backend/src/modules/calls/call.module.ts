@@ -18,6 +18,7 @@ import { CallService } from "./call.service.js";
 import { InboundAdmissionService } from "./inbound-admission.service.js";
 import { InboundIngressService } from "./inbound/inbound-ingress.service.js";
 import { CarrierWebhookService } from "./inbound/carrier-webhook.service.js";
+import { CarrierEventLedgerService } from "./inbound/carrier-event-ledger.service.js";
 import { InboundCallbackService } from "./inbound/inbound-callback.service.js";
 import { InboundRuntimeBridgeService } from "./inbound/inbound-runtime-bridge.service.js";
 import { CarrierWebhookController } from "./inbound/carrier-webhook.controller.js";
@@ -61,6 +62,7 @@ import { CallLifecycleModule } from "./call-lifecycle.module.js";
         selectInboundTelephonyTransport(env().INBOUND_TELEPHONY_TRANSPORT, sip),
     },
     InboundCallbackService,
+    CarrierEventLedgerService,
     InboundRuntimeBridgeService,
     CallSquadUniverseService,
     CallQueryService,

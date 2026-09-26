@@ -3,6 +3,7 @@ import { SecurityModule } from "../../common/security/security.module.js";
 import { DurableJobModule } from "../durable-jobs/durable-job.module.js";
 import { LiveKitProjectResolver } from "../runtime/livekit-project-resolver.service.js";
 import { InboundCallbackService } from "../calls/inbound/inbound-callback.service.js";
+import { CarrierEventLedgerService } from "../calls/inbound/carrier-event-ledger.service.js";
 import { InboundRuntimeBridgeService } from "../calls/inbound/inbound-runtime-bridge.service.js";
 import { CarrierNumberProvisioningService } from "./carrier-number-provisioning.service.js";
 import { LiveKitSipAdminFactory } from "./livekit-sip-admin.factory.js";
@@ -63,6 +64,7 @@ import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accoun
     OutboundTrunkBindingService,
     TelephonyMaintenanceConsumer,
     InboundCallbackService,
+    CarrierEventLedgerService,
     InboundRuntimeBridgeService,
   ],
   exports: [

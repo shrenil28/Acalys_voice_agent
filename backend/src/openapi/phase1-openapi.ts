@@ -611,6 +611,14 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
           + "After signature and account-ownership verification, provider fields are converted "
           + "to the versioned carrier lifecycle contract; raw provider parameters do not enter "
           + "the reconciliation service.\n\n"
+          + "The signature is verified over the exact bytes received: a body with a repeated "
+          + "parameter, invalid form encoding, more than 200 parameters or more than 64 KiB is "
+          + "refused with 403 before anything is written. An authenticated callback is recorded "
+          + "once in the carrier event ledger, keyed by a digest of the signed content, with "
+          + "redacted facts only (status, duration, SIP response code, answered-by) and never a "
+          + "phone number. A redelivery is counted and not applied again, and a callback whose "
+          + "`SequenceNumber` is below one already applied for the same call is recorded as "
+          + "stale and changes nothing.\n\n"
           + "Always answers 204 once authenticated. A carrier is reporting, not asking, and "
           + "reporting whether the callback changed anything would leak the call's state.",
         parameters: [{
@@ -655,6 +663,11 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
           + "resolution never depends on a field the caller controls.\n\n"
           + "Only a versioned normalized inbound-call event crosses the provider adapter; "
           + "unknown carrier fields remain signature-covered but are not forwarded internally.\n\n"
+          + "The signature is verified over the exact bytes received, and a body a carrier "
+          + "would never sign (a repeated parameter, invalid encoding, oversized) is refused. "
+          + "An authenticated delivery is recorded once in the carrier event ledger without the "
+          + "caller's or callee's number; a carrier retry is counted there and answered from the "
+          + "admission the first delivery committed.\n\n"
           + "The response is a call-control instruction: a refusal returns TwiML whose only "
           + "element is `<Reject>`, so the call is never answered and never billed. A 503 "
           + "carries no TwiML at all, because an Acalys-side failure is not an instruction.",

@@ -1,8 +1,12 @@
 /**
  * `twilio` is CommonJS. Default import plus destructuring works in both Vitest and native ESM.
  */
+import { createHash } from "node:crypto";
 import twilioSdk from "twilio";
 import type {
+  CarrierAnsweredBy,
+  CarrierCallStatus,
+  CarrierEventEvidence,
   CarrierLifecycleObservation,
   CarrierWebhookAdapter,
   CarrierWebhookAuthenticationResult,
@@ -61,6 +65,62 @@ function duration(value: string | undefined): number | null {
   return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
+const CALL_STATUSES: ReadonlySet<string> = new Set([
+  "queued", "initiated", "ringing", "in-progress", "completed", "busy", "no-answer", "canceled", "failed",
+]);
+const ANSWERED_BY: ReadonlySet<string> = new Set([
+  "human", "machine_start", "machine_end_beep", "machine_end_silence", "machine_end_other", "fax", "unknown",
+]);
+
+function boundedInteger(value: string | undefined, max: number): number | null {
+  if (!value || !/^[0-9]{1,10}$/.test(value)) return null;
+  const parsed = Number(value);
+  return parsed <= max ? parsed : null;
+}
+
+/**
+ * Twilio signs no per-event id -- its `I-Twilio-Idempotency-Token` is an unsigned header -- so a
+ * redelivery is recognised by a digest of exactly what was signed: the canonical URL and every
+ * parameter. Encoded unambiguously (JSON of sorted pairs), unlike the signature base, whose bare
+ * `key + value` concatenation could make two different bodies collide and drop a real event.
+ */
+export function twilioCanonicalDigest(
+  eventKind: string,
+  canonicalUrl: string,
+  params: Readonly<Record<string, string>>,
+): string {
+  const pairs = Object.keys(params).sort().map((key) => [key, params[key]!]);
+  return createHash("sha256").update(JSON.stringify(["twilio", eventKind, canonicalUrl, pairs]), "utf8").digest("hex");
+}
+
+/** The ledger's view of an authenticated Twilio request: identity, ordering and redacted facts. */
+export function twilioEventEvidence(
+  eventKind: "inbound_call" | "voice_status",
+  canonicalUrl: string,
+  params: Readonly<Record<string, string>>,
+): CarrierEventEvidence {
+  const identity = { source: "canonical_digest" as const, key: twilioCanonicalDigest(eventKind, canonicalUrl, params) };
+  if (eventKind === "inbound_call") {
+    return { identity, sequence: null, occurredAt: null, facts: { schemaVersion: 1, kind: "inbound_call" } };
+  }
+  const timestamp = params.Timestamp ? Date.parse(params.Timestamp) : Number.NaN;
+  const answeredBy = params.AnsweredBy ?? "";
+  const sipResponseCode = boundedInteger(params.SipResponseCode, 699);
+  return {
+    identity,
+    sequence: boundedInteger(params.SequenceNumber, 2_147_483_647),
+    occurredAt: Number.isFinite(timestamp) ? new Date(timestamp) : null,
+    facts: {
+      schemaVersion: 1,
+      kind: "voice_status",
+      status: (CALL_STATUSES.has(params.CallStatus ?? "") ? params.CallStatus : "other") as CarrierCallStatus,
+      durationSeconds: boundedInteger(params.CallDuration, 2_147_483_647),
+      sipResponseCode: sipResponseCode !== null && sipResponseCode >= 100 ? sipResponseCode : null,
+      answeredBy: ANSWERED_BY.has(answeredBy) ? answeredBy as CarrierAnsweredBy : null,
+    },
+  };
+}
+
 /** Signature verification and parsing are one boundary: no unauthenticated body becomes data. */
 export class TwilioWebhookAdapter implements CarrierWebhookAdapter {
   readonly eventKinds = ["inbound_call", "voice_status"] as const;
@@ -90,6 +150,7 @@ export class TwilioWebhookAdapter implements CarrierWebhookAdapter {
       if (to === "") return { kind: "rejected" };
       return {
         kind: "authenticated",
+        evidence: twilioEventEvidence("inbound_call", input.canonicalUrl, input.params),
         event: {
           schemaVersion: 1,
           kind: "inbound_call",
@@ -104,6 +165,7 @@ export class TwilioWebhookAdapter implements CarrierWebhookAdapter {
 
     return {
       kind: "authenticated",
+      evidence: twilioEventEvidence("voice_status", input.canonicalUrl, input.params),
       event: {
         schemaVersion: 1,
         kind: "voice_status",

@@ -1283,3 +1283,29 @@ describe("Call voicemail detection result migration (0111)", () => {
     );
   });
 });
+
+const carrierWebhookEventsSql = await readFile(
+  new URL("../../migrations/0113_carrier_webhook_events.sql", import.meta.url),
+  "utf8",
+);
+
+describe("Carrier webhook event ledger migration (0113)", () => {
+  it("keys an event by a signed identity, never by an unsigned delivery token", () => {
+    expect(carrierWebhookEventsSql).toContain("UNIQUE (provider, identity_source, identity_key)");
+    expect(carrierWebhookEventsSql).toContain("identity_source IN ('provider_event_id', 'canonical_digest')");
+    expect(carrierWebhookEventsSql).not.toMatch(/UNIQUE \([^)]*provider_delivery_id/);
+  });
+
+  it("stores no raw body, number or credential column, and bounds the facts", () => {
+    const statements = carrierWebhookEventsSql.replace(/--.*$/gm, "");
+    expect(statements).not.toMatch(/\b(raw_body|payload|to_number|from_number|caller|signature|auth_token|secret)\b/);
+    expect(statements).toContain("pg_column_size(facts) <= 4096");
+  });
+
+  it("moves processing forward only, freezes what was received, and always sets retention", () => {
+    expect(carrierWebhookEventsSql).toContain("a processed carrier webhook event is final");
+    expect(carrierWebhookEventsSql).toContain("carrier webhook event identity and facts are immutable");
+    expect(carrierWebhookEventsSql).toContain("retain_until timestamptz NOT NULL");
+    expect(carrierWebhookEventsSql).toContain("carrier_webhook_events_retention_idx");
+  });
+});

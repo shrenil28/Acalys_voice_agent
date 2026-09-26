@@ -43,6 +43,7 @@ const PREFIX = {
   providerUsageEvent: "usage",
   inboundAdmission: "inadm",
   inboundCapacityLease: "incl",
+  carrierWebhookEvent: "cwe",
   livekitSipBinding: "lksip",
   telephonyProviderAccount: "telacct",
   telephonyOutboundTrunkBinding: "lkout",

@@ -12,6 +12,7 @@ import {
   telephonySupports,
 } from "../../telephony/providers/telephony-provider-specs.js";
 import type {
+  CarrierEventEvidence,
   CarrierWebhookEventKind,
   NormalizedCarrierWebhookEvent,
 } from "../../telephony/providers/carrier-webhook-adapter.js";
@@ -46,6 +47,10 @@ export type NormalizedCarrierAuthenticationResult =
   | {
       readonly kind: "authenticated";
       readonly phoneNumberId: string;
+      /** The organization that owns the registration: the ledger's tenancy boundary. */
+      readonly orgId: string;
+      /** Identity, ordering and redacted facts for the carrier event ledger. */
+      readonly evidence: CarrierEventEvidence;
       /** Exact credential generation that proved this request, never secret material. */
       readonly credential: AuthenticatedCarrierCredential;
       readonly event: NormalizedCarrierWebhookEvent;
@@ -162,6 +167,8 @@ export class CarrierWebhookService {
     return {
       kind: "authenticated",
       phoneNumberId: registration.id,
+      orgId: registration.orgId,
+      evidence: authenticated.evidence,
       credential: resolved.source === "account"
         ? {
             source: "provider_account",

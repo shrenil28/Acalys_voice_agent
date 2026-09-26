@@ -36,8 +36,54 @@ export type NormalizedCarrierWebhookEvent =
       readonly observation: CarrierLifecycleObservation;
     };
 
+/**
+ * What the carrier event ledger records about an authenticated event: never the raw body.
+ *
+ * `identity` is how a redelivery is recognised as the same event. It is a provider event id
+ * ONLY when the provider SIGNS one; otherwise a digest of the signed content, because an
+ * unsigned id (a header) can be chosen by anyone replaying a signed body.
+ */
+export type CarrierEventEvidence = {
+  readonly identity: {
+    readonly source: "provider_event_id" | "canonical_digest";
+    readonly key: string;
+  };
+  /** The provider's own per-call ordering, when it sends one. */
+  readonly sequence: number | null;
+  /** When the provider says the event happened, when it says so. */
+  readonly occurredAt: Date | null;
+  /**
+   * Provider-neutral, redacted facts: closed vocabularies, counts and codes. No phone number,
+   * name, address, credential or free provider text ever appears here.
+   */
+  readonly facts: CarrierEventFacts;
+};
+
+export type CarrierEventFacts =
+  | { readonly schemaVersion: 1; readonly kind: "inbound_call" }
+  | {
+      readonly schemaVersion: 1;
+      readonly kind: "voice_status";
+      readonly status: CarrierCallStatus;
+      readonly durationSeconds: number | null;
+      readonly sipResponseCode: number | null;
+      readonly answeredBy: CarrierAnsweredBy | null;
+    };
+
+export type CarrierCallStatus =
+  | "queued" | "initiated" | "ringing" | "in-progress" | "completed" | "busy" | "no-answer"
+  | "canceled" | "failed" | "other";
+
+export type CarrierAnsweredBy =
+  | "human" | "machine_start" | "machine_end_beep" | "machine_end_silence" | "machine_end_other"
+  | "fax" | "unknown";
+
 export type CarrierWebhookAuthenticationResult =
-  | { readonly kind: "authenticated"; readonly event: NormalizedCarrierWebhookEvent }
+  | {
+      readonly kind: "authenticated";
+      readonly event: NormalizedCarrierWebhookEvent;
+      readonly evidence: CarrierEventEvidence;
+    }
   | { readonly kind: "rejected" };
 
 export interface CarrierWebhookAdapter {

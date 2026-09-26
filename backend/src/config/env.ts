@@ -105,6 +105,13 @@ const EnvSchema = z.object({
    */
   TELEPHONY_PUBLIC_BASE_URL: z.string().trim().default(""),
   /**
+   * How long an authenticated carrier webhook stays in the event ledger, in days.
+   *
+   * The ledger is forensic evidence (which event arrived, how often, what Acalys did with it),
+   * redacted by construction, so it follows the log retention class: 30 days by default.
+   */
+  CARRIER_EVENT_RETENTION_DAYS: z.coerce.number().int().min(1).max(3650).default(30),
+  /**
    * Whether this deployment can carry an inbound call's media.
    *
    * `disabled` by DEFAULT, and that default is the safety property. Until a SIP bridge exists

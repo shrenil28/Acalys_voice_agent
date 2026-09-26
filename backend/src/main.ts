@@ -18,6 +18,7 @@ import { RedisService } from "./common/redis/redis.service.js";
 import { env } from "./config/env.js";
 import { configureCampaignCreateBodyLimit } from "./modules/campaigns/campaign-create-body.js";
 import { configureFileUploadBodyParser } from "./modules/files/file-upload-body.js";
+import { configureCarrierWebhookBodyParser } from "./modules/calls/inbound/carrier-webhook-body.js";
 import {
   EDGE_RATE_LIMIT_NAMESPACE,
   EDGE_RATE_LIMIT_WINDOW_MS,
@@ -65,6 +66,7 @@ async function bootstrap(): Promise<void> {
   await redis.healthcheck();
 
   configureFileUploadBodyParser(app.getHttpAdapter().getInstance() as never);
+  configureCarrierWebhookBodyParser(app);
   configureCampaignCreateBodyLimit(app.getHttpAdapter().getInstance() as never);
   await app.register(cookie as any);
   await app.register(helmet as any, {

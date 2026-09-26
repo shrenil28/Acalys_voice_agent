@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import postgres from "postgres";
 import { createIntegrationApp, recreateTestDatabase } from "../helpers/integration-app.js";
@@ -10,6 +10,7 @@ import { LiveKitSipBindingService } from "../../src/modules/telephony/livekit-si
 import { twilioSignatureBase } from "../../src/modules/calls/inbound/twilio-inbound.adapter.js";
 import { InboundCallbackService } from "../../src/modules/calls/inbound/inbound-callback.service.js";
 import { CarrierWebhookController } from "../../src/modules/calls/inbound/carrier-webhook.controller.js";
+import { CarrierEventLedgerService } from "../../src/modules/calls/inbound/carrier-event-ledger.service.js";
 import {
   INBOUND_TELEPHONY_TRANSPORT, UnavailableInboundTelephonyTransport,
   type InboundAnswerPlan, type InboundTelephonyTransport,
@@ -685,6 +686,169 @@ describe.sequential("carrier webhook boundary", () => {
       expect(after.state).toBe("answered");
       // Not rewritten: the timestamp from the first settlement stands.
       expect(after.answered_at).toEqual(first.answered_at);
+    });
+
+    describe("the carrier event ledger", () => {
+      // Every call a test answers is ended afterwards, so its capacity lease cannot starve the
+      // admissions later tests in this sequential suite depend on.
+      const opened: string[] = [];
+      const answered = async () => {
+        const providerCallId = await answerRequested();
+        opened.push(providerCallId);
+        return providerCallId;
+      };
+      afterEach(async () => {
+        const callbacks = app.get(InboundCallbackService);
+        for (const providerCallId of opened.splice(0)) {
+          const connected = (await stateOf(providerCallId)).state !== "answer_requested";
+          await callbacks.reconcile({
+            provider: "twilio",
+            providerCallId,
+            settlement: connected ? { kind: "answered" } : { kind: "not_answered", code: "test_cleanup" },
+            terminal: { connected, endedReason: "test_cleanup" },
+          });
+        }
+      });
+
+      const ledgerRows = async (providerCallId: string) => sql<Array<Record<string, any>>>`
+        SELECT event_kind, identity_source, identity_key, provider_delivery_id, provider_sequence, provider_occurred_at,
+               facts, delivery_count, processing_state, outcome, org_id, phone_number_id, retain_until, first_received_at
+          FROM carrier_webhook_events WHERE provider = 'twilio' AND provider_call_id = ${providerCallId}
+         ORDER BY first_received_at, provider_sequence NULLS FIRST`;
+
+      it("records an authenticated callback once, redacted, and counts a redelivery without reapplying it", async () => {
+        const providerCallId = await answered();
+        const params = {
+          CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID, SequenceNumber: "1",
+          Timestamp: "Mon, 16 Aug 2010 03:45:01 +0000", To: "+14155551000", From: "+14155559999", CallerName: "Ada",
+        };
+        const first = await inject({
+          method: "POST", url: statusPath(),
+          headers: {
+            "x-twilio-signature": signFor(statusPath(), params), "content-type": "application/x-www-form-urlencoded",
+            "i-twilio-idempotency-token": "idem-1",
+          },
+          payload: new URLSearchParams(params).toString(),
+        });
+        expect(first.statusCode).toBe(204);
+        const answeredAt = (await stateOf(providerCallId)).answered_at;
+
+        const rows = await ledgerRows(providerCallId);
+        const status = rows.filter((row) => row.event_kind === "voice_status");
+        expect(status).toHaveLength(1);
+        expect(status[0]).toMatchObject({
+          identity_source: "canonical_digest", provider_delivery_id: "idem-1", provider_sequence: 1,
+          provider_occurred_at: new Date("2010-08-16T03:45:01.000Z"), delivery_count: 1,
+          processing_state: "processed", outcome: "settled_answered", org_id: orgId, phone_number_id: phoneNumberId,
+          facts: { schemaVersion: 1, kind: "voice_status", status: "in-progress", durationSeconds: null, sipResponseCode: null, answeredBy: null },
+        });
+        // The ledger never holds who called whom, or their name.
+        const serialized = JSON.stringify(rows);
+        for (const pii of ["+1415555", "Ada"]) expect(serialized).not.toContain(pii);
+        // Retention is set when the row is written: 30 days by default.
+        const days = (status[0]!.retain_until.getTime() - status[0]!.first_received_at.getTime()) / 86_400_000;
+        expect(days).toBeCloseTo(30, 3);
+
+        // The carrier's retry: same signed content. Counted, not applied again.
+        expect((await postStatus(params)).statusCode).toBe(204);
+        const [again] = (await ledgerRows(providerCallId)).filter((row) => row.event_kind === "voice_status");
+        expect(again).toMatchObject({ delivery_count: 2, outcome: "settled_answered", identity_key: status[0]!.identity_key });
+        expect((await stateOf(providerCallId)).answered_at).toEqual(answeredAt);
+      });
+
+      it("records a callback the carrier numbered before one already applied as stale, and applies nothing", async () => {
+        const providerCallId = await answered();
+        const later = { CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID, SequenceNumber: "2" };
+        expect((await postStatus(later)).statusCode).toBe(204);
+        const earlier = { CallSid: providerCallId, CallStatus: "no-answer", AccountSid: ACCOUNT_SID, SequenceNumber: "1" };
+        expect((await postStatus(earlier)).statusCode).toBe(204);
+
+        const status = (await ledgerRows(providerCallId)).filter((row) => row.event_kind === "voice_status");
+        expect(status.map((row) => [row.provider_sequence, row.outcome])).toEqual([[2, "settled_answered"], [1, "stale"]]);
+        expect((await stateOf(providerCallId)).state).toBe("answered");
+      });
+
+      it("records the inbound call it answered, and counts the carrier's retries of it", async () => {
+        const providerCallId = await answered();
+        const [voice] = (await ledgerRows(providerCallId)).filter((row) => row.event_kind === "inbound_call");
+        expect(voice).toMatchObject({
+          delivery_count: 1, processing_state: "processed", outcome: "answer_requested",
+          facts: { schemaVersion: 1, kind: "inbound_call" },
+        });
+        const params = { CallSid: providerCallId, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+        const retry = await post(params, sign(params));
+        expect(retry.statusCode).toBe(200);
+        const [counted] = (await ledgerRows(providerCallId)).filter((row) => row.event_kind === "inbound_call");
+        expect(counted).toMatchObject({ delivery_count: 2, outcome: "answer_requested" });
+      });
+
+      it("writes nothing for a forged callback", async () => {
+        const providerCallId = await answered();
+        const before = await ledgerRows(providerCallId);
+        const forged = await postStatus({ CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID }, "forged");
+        expect(forged.statusCode).toBe(403);
+        expect(await ledgerRows(providerCallId)).toEqual(before);
+      });
+
+      it("verifies the bytes that arrived: a repeated or undecodable parameter is refused before anything is written", async () => {
+        const providerCallId = await answered();
+        const params = { CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID };
+        const before = await ledgerRows(providerCallId);
+        for (const payload of [
+          `${new URLSearchParams(params).toString()}&CallStatus=no-answer`,
+          `${new URLSearchParams(params).toString()}&Bad=%E0%A4%A`,
+        ]) {
+          const response = await inject({
+            method: "POST", url: statusPath(),
+            headers: { "x-twilio-signature": signFor(statusPath(), params), "content-type": "application/x-www-form-urlencoded" },
+            payload,
+          });
+          expect(response.statusCode).toBe(403);
+        }
+        expect(await ledgerRows(providerCallId)).toEqual(before);
+        expect((await stateOf(providerCallId)).state).toBe("answer_requested");
+      });
+
+      it("leaves an event it could not apply unprocessed, so the carrier's retry applies it", async () => {
+        const providerCallId = await answered();
+        const controller = app.get(CarrierWebhookController) as unknown as { callbacks: InboundCallbackService };
+        const original = controller.callbacks.reconcile;
+        controller.callbacks.reconcile = async () => { throw new Error("database unavailable"); };
+        const params = { CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID, SequenceNumber: "1" };
+        try {
+          expect((await postStatus(params)).statusCode).toBe(503);
+        } finally {
+          controller.callbacks.reconcile = original;
+        }
+        const [pending] = (await ledgerRows(providerCallId)).filter((row) => row.event_kind === "voice_status");
+        expect(pending).toMatchObject({ processing_state: "received", outcome: null });
+
+        expect((await postStatus(params)).statusCode).toBe(204);
+        const [applied] = (await ledgerRows(providerCallId)).filter((row) => row.event_kind === "voice_status");
+        expect(applied).toMatchObject({ processing_state: "processed", outcome: "settled_answered", delivery_count: 2 });
+        expect((await stateOf(providerCallId)).state).toBe("answered");
+      });
+
+      it("keeps what was received immutable, a processed outcome final, and purges only what is past retention", async () => {
+        const providerCallId = await answered();
+        await postStatus({ CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID });
+        await expect(sql`UPDATE carrier_webhook_events SET facts = '{"kind":"edited"}'::jsonb WHERE provider_call_id = ${providerCallId}`)
+          .rejects.toMatchObject({ code: "23514" });
+        await expect(sql`UPDATE carrier_webhook_events SET outcome = 'stale' WHERE provider_call_id = ${providerCallId} AND event_kind = 'voice_status'`)
+          .rejects.toMatchObject({ code: "23514" });
+
+        const expiredId = `cwe_expired_${Date.now()}`;
+        await sql`
+          INSERT INTO carrier_webhook_events (id, org_id, provider, event_kind, phone_number_id, provider_account_identifier,
+            provider_call_id, identity_source, identity_key, facts, first_received_at, last_received_at, retain_until)
+          VALUES (${expiredId}, ${orgId}, 'twilio', 'voice_status', ${phoneNumberId}, ${ACCOUNT_SID}, 'CA_old',
+            'canonical_digest', ${"e".repeat(64)}, '{"schemaVersion":1}'::jsonb,
+            clock_timestamp() - interval '40 days', clock_timestamp() - interval '40 days', clock_timestamp() - interval '10 days')`;
+        const purged = await app.get(CarrierEventLedgerService).purgeExpired(1_000);
+        expect(purged).toBeGreaterThanOrEqual(1);
+        expect(await sql`SELECT id FROM carrier_webhook_events WHERE id = ${expiredId}`).toHaveLength(0);
+        expect(await ledgerRows(providerCallId)).not.toHaveLength(0);
+      });
     });
 
     it("never settles a call that was refused before it was ever answered", async () => {

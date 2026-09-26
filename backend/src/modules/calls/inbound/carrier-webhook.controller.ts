@@ -1,5 +1,5 @@
-import { Body, Controller, Headers, HttpCode, Inject, Param, Post, Res } from "@nestjs/common";
-import type { FastifyReply } from "fastify";
+import { Controller, Headers, HttpCode, Inject, Param, Post, Req, Res } from "@nestjs/common";
+import type { FastifyReply, FastifyRequest } from "fastify";
 import { InboundIngressService } from "./inbound-ingress.service.js";
 import { CarrierWebhookService } from "./carrier-webhook.service.js";
 import { twilioAnswerDocument, twilioRefusalDocument } from "./twilio-inbound.adapter.js";
@@ -7,6 +7,8 @@ import {
   INBOUND_TELEPHONY_TRANSPORT, type InboundTelephonyTransport,
 } from "./inbound-telephony-transport.js";
 import { InboundCallbackService } from "./inbound-callback.service.js";
+import { CarrierEventLedgerService } from "./carrier-event-ledger.service.js";
+import { carrierRawBody, parseCarrierForm } from "./carrier-webhook-body.js";
 
 /**
  * Where a carrier reaches Acalys.
@@ -30,6 +32,7 @@ export class CarrierWebhookController {
     private readonly carriers: CarrierWebhookService,
     private readonly ingress: InboundIngressService,
     private readonly callbacks: InboundCallbackService,
+    private readonly ledger: CarrierEventLedgerService,
     @Inject(INBOUND_TELEPHONY_TRANSPORT) private readonly transport: InboundTelephonyTransport,
   ) {}
 
@@ -45,10 +48,11 @@ export class CarrierWebhookController {
   async voice(
     @Param("phoneNumberId") phoneNumberId: string,
     @Headers("x-twilio-signature") signature: string | undefined,
-    @Body() body: unknown,
+    @Headers("i-twilio-idempotency-token") deliveryId: string | undefined,
+    @Req() request: FastifyRequest,
     @Res() reply: FastifyReply,
   ): Promise<void> {
-    const params = readFormParameters(body);
+    const params = parseCarrierForm(carrierRawBody(request));
     if (!params) return this.reject(reply);
 
     let authenticated;
@@ -75,6 +79,29 @@ export class CarrierWebhookController {
     const event = authenticated.event;
 
     /**
+     * Into the ledger first, now that the request is proven. A redelivery of a call already
+     * answered is still answered again below -- the carrier is waiting for an instruction, and
+     * admission replays the one it committed -- so the ledger only counts it.
+     */
+    let recorded;
+    try {
+      recorded = await this.ledger.record({
+        orgId: authenticated.orgId,
+        provider: event.provider,
+        eventKind: "inbound_call",
+        phoneNumberId: authenticated.phoneNumberId,
+        providerAccountIdentifier: event.accountIdentifier,
+        providerCallId: event.providerCallId,
+        evidence: authenticated.evidence,
+        deliveryId: deliveryId ?? null,
+      });
+    } catch {
+      return this.unavailable(reply);
+    }
+    const settle = (outcome: "answer_requested" | "refused" | "deferred") =>
+      this.ledger.markProcessed(recorded.id, outcome).catch(() => undefined);
+
+    /**
      * Can this deployment carry a call at all?
      *
      * Asked BEFORE admission and without touching the database. There is no valid admission
@@ -86,7 +113,10 @@ export class CarrierWebhookController {
      * Deliberately AFTER the signature check. Asked earlier, this endpoint would let an
      * unauthenticated caller probe what a deployment can do.
      */
-    if (!this.transport.isInstalled()) return this.unavailable(reply);
+    if (!this.transport.isInstalled()) {
+      await settle("deferred");
+      return this.unavailable(reply);
+    }
 
     /**
      * A NEW call and a RETRY are answered from different truths, and this is where they part.
@@ -108,7 +138,10 @@ export class CarrierWebhookController {
         const eligible = await this.transport.bindingForNewCall({ phoneNumberId });
         // Nothing has been written, so this is a deferral rather than a decision: the carrier
         // retries, and a later delivery admits the call once a media path exists.
-        if (!eligible) return this.unavailable(reply);
+        if (!eligible) {
+          await settle("deferred");
+          return this.unavailable(reply);
+        }
         sipBindingId = eligible.bindingId;
       }
     } catch {
@@ -135,7 +168,11 @@ export class CarrierWebhookController {
     }
 
     if (outcome.kind === "refuse") {
-      if (outcome.disposition === "temporary_failure") return this.unavailable(reply);
+      if (outcome.disposition === "temporary_failure") {
+        await settle("deferred");
+        return this.unavailable(reply);
+      }
+      await settle("refused");
       return this.twiml(reply, twilioRefusalDocument(outcome.disposition));
     }
 
@@ -163,8 +200,12 @@ export class CarrierWebhookController {
      * deferral rather than a decision: the carrier retries, and the next delivery replays the
      * same admitted Call. Answering anyway would connect a caller we have nowhere to put.
      */
-    if (!media) return this.unavailable(reply);
+    if (!media) {
+      await settle("deferred");
+      return this.unavailable(reply);
+    }
 
+    await settle("answer_requested");
     return this.twiml(reply, twilioAnswerDocument(this.transport.buildAnswer(media)));
   }
 
@@ -185,10 +226,11 @@ export class CarrierWebhookController {
   async status(
     @Param("phoneNumberId") phoneNumberId: string,
     @Headers("x-twilio-signature") signature: string | undefined,
-    @Body() body: unknown,
+    @Headers("i-twilio-idempotency-token") deliveryId: string | undefined,
+    @Req() request: FastifyRequest,
     @Res() reply: FastifyReply,
   ): Promise<void> {
-    const params = readFormParameters(body);
+    const params = parseCarrierForm(carrierRawBody(request));
     if (!params) return this.reject(reply);
 
     let authenticated;
@@ -209,11 +251,30 @@ export class CarrierWebhookController {
     }
     const event = authenticated.event;
     try {
-      await this.callbacks.reconcile({
+      const recorded = await this.ledger.record({
+        orgId: authenticated.orgId,
         provider: event.provider,
+        eventKind: "voice_status",
+        phoneNumberId: authenticated.phoneNumberId,
+        providerAccountIdentifier: event.accountIdentifier,
         providerCallId: event.providerCallId,
-        ...event.observation,
+        evidence: authenticated.evidence,
+        deliveryId: deliveryId ?? null,
       });
+      // A redelivery of an event already applied is counted, never applied twice.
+      if (!recorded.processed) {
+        const superseded = await this.ledger.supersededBy(
+          event.provider, event.providerCallId, authenticated.evidence.sequence,
+        );
+        const outcome = superseded
+          ? "stale" as const
+          : await this.callbacks.reconcile({
+            provider: event.provider,
+            providerCallId: event.providerCallId,
+            ...event.observation,
+          });
+        await this.ledger.markProcessed(recorded.id, outcome);
+      }
     } catch {
       return this.unavailable(reply);
     }
@@ -241,25 +302,4 @@ export class CarrierWebhookController {
   private unavailable(reply: FastifyReply): void {
     void reply.status(503).header("content-type", "text/plain; charset=utf-8").send("unavailable");
   }
-}
-
-/**
- * The form body, or nothing.
- *
- * Every value must be a string: Twilio signs `key + value` concatenations, so a nested object
- * or an array cannot be part of a signature Twilio produced. Rejecting the shape outright is
- * safer than coercing it into one that verifies against something Twilio never sent.
- */
-function readFormParameters(body: unknown): Record<string, string> | null {
-  if (typeof body !== "object" || body === null || Array.isArray(body)) return null;
-  const entries = Object.entries(body as Record<string, unknown>);
-  // A ceiling, so a hostile body cannot make signature validation expensive. Twilio's voice
-  // webhook sends far fewer than this.
-  if (entries.length > 200) return null;
-  const params: Record<string, string> = {};
-  for (const [key, value] of entries) {
-    if (typeof value !== "string") return null;
-    params[key] = value;
-  }
-  return params;
 }

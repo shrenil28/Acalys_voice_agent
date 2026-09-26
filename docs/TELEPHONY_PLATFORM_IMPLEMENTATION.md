@@ -208,9 +208,24 @@ binding, and deprovisioning must retain a binding that live Calls still referenc
 
 ### T4 — Carrier event ledger and billing facts
 
-- [ ] Signature-first raw-body webhook ingress.
-- [ ] Provider event ID or canonical digest deduplication.
-- [ ] Monotonic status reconciliation for delayed and reordered callbacks.
+- [x] Signature-first raw-body webhook ingress: carrier routes keep the exact bytes received
+  (every other route parses as before and retains nothing). They are parsed strictly: a repeated
+  key, invalid encoding, more than 200 parameters or more than 64 KiB is refused with 403 before
+  the signature is checked, and nothing is written for any unauthenticated request.
+- [x] Provider event ID or canonical digest deduplication: the carrier event ledger (migration
+  0113) records every authenticated webhook once per `(provider, identity)`. The identity is a
+  signed provider event id when a provider signs one; for Twilio, which does not, it is a SHA-256
+  over the canonical URL and sorted parameters, unambiguously encoded. Twilio's unsigned
+  `I-Twilio-Idempotency-Token` is kept for forensics only. A redelivery increments
+  `delivery_count` and is not reapplied once processed; an event left unprocessed by a failure
+  is applied by the carrier's retry. Facts are redacted by construction (closed vocabularies,
+  codes and counts; no phone number, name or credential), rows are immutable apart from delivery
+  counting and the single `received → processed` move, and `retain_until` is set at insert
+  (`CARRIER_EVENT_RETENTION_DAYS`, 30 by default) and purged by the telephony worker.
+- [x] Monotonic status reconciliation for delayed and reordered callbacks: reconciliation only
+  moves an admission forward (T0). The ledger adds the provider's own order: a callback whose
+  `SequenceNumber` is below one already applied for the same carrier call is recorded as `stale`
+  and not applied.
 - [ ] Duration, SIP response, answered-by, and carrier cost facts.
 - [ ] Redacted forensic retention policy.
 - [ ] Usage and invoice reconciliation.
