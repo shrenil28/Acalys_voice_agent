@@ -90,6 +90,20 @@ describe("Phone number management with PostgreSQL", () => {
     }
   });
 
+  it("replays a completed idempotent registration before provider checks", async () => {
+    const key = crypto.randomUUID();
+    const first = await request("POST", endpoint, body("+14155550118"), { "idempotency-key": key });
+    expect(first.statusCode, first.body).toBe(201);
+    await db`UPDATE provider_catalog_entries SET enabled = false WHERE kind = 'phone' AND provider_key = 'twilio'`;
+    try {
+      const replay = await request("POST", endpoint, body("+14155550118"), { "idempotency-key": key });
+      expect(replay.statusCode, replay.body).toBe(201);
+      expect(replay.json()).toEqual(first.json());
+    } finally {
+      await db`UPDATE provider_catalog_entries SET enabled = true WHERE kind = 'phone' AND provider_key = 'twilio'`;
+    }
+  });
+
   it("does not accept an SMS flag while messaging is not a certified capability", async () => {
     const response = await request("POST", endpoint, {
       ...body("+14155550111"),

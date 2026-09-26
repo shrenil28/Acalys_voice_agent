@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { Inject, Injectable } from "@nestjs/common";
 import { and, desc, eq, isNull, lt, sql, type SQL } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { Database } from "../../common/db/database.js";
@@ -29,10 +29,17 @@ import {
   type UpdatePhoneNumber,
 } from "./phone-number.schemas.js";
 import { telephonySupports } from "../telephony/providers/telephony-provider-specs.js";
+import {
+  assertCarrierVerifierIsReal,
+  CARRIER_CREDENTIAL_VERIFIER,
+  type CarrierCredentialVerifier,
+  type CarrierCredentialVerificationOutcome,
+} from "../telephony/providers/carrier-credential-verifier.js";
 import { phoneNumberServerHeaderAad } from "./phone-number-secret.js";
 import {
   adoptTelephonyProviderAccount,
   lockTelephonyProviderAccountForUse,
+  recordMatchingTelephonyProviderAccountVerification,
 } from "../telephony-provider-accounts/telephony-provider-account-store.js";
 import { hasCapability } from "../credentials/credential-policy.js";
 import { providerSupportsPhoneNumberRegistration } from "../provider-catalog/provider-registry.js";
@@ -98,7 +105,11 @@ export function presentPhoneNumber(row: Row) {
 
 @Injectable()
 export class PhoneNumberService {
-  constructor(private readonly database: Database, private readonly encryption: EncryptionService) {}
+  constructor(
+    private readonly database: Database,
+    private readonly encryption: EncryptionService,
+    @Inject(CARRIER_CREDENTIAL_VERIFIER) private readonly carrierVerifier: CarrierCredentialVerifier,
+  ) {}
 
   async list(orgId: string, query: PhoneNumberList) {
     const filters: SQL[] = [eq(phoneNumbers.orgId, orgId), isNull(phoneNumbers.deletedAt)];
@@ -127,6 +138,70 @@ export class PhoneNumberService {
     // The digest detects drift without retaining the credential-bearing request body.
     const hash = requestHash(input);
     const route = `POST /dashboard/v1/phone-numbers:${context.principal.actorId}`;
+
+    // Completed retries replay before mutable catalogue state or any outbound carrier call.
+    const [replay] = await this.database.db.select().from(idempotencyKeys).where(and(
+      eq(idempotencyKeys.orgId, orgId),
+      eq(idempotencyKeys.route, route),
+      eq(idempotencyKeys.key, key),
+      sql`${idempotencyKeys.expiresAt} > clock_timestamp()`,
+    )).limit(1);
+    if (replay) {
+      if (replay.requestHash !== hash) {
+        throw Errors.conflict("IDEMPOTENCY_KEY_REUSED", "This key was used for a different registration.");
+      }
+      return replay.responseBody as ReturnType<typeof presentPhoneNumber>;
+    }
+
+    let inlineVerification: CarrierCredentialVerificationOutcome | undefined;
+    const inlineCredentials = importInlineCredentials(input);
+    if (inlineCredentials) {
+      const [catalogue] = await this.database.db.select({ enabled: providerCatalogEntries.enabled })
+        .from(providerCatalogEntries).where(and(
+          eq(providerCatalogEntries.kind, "phone"),
+          eq(providerCatalogEntries.providerKey, input.provider),
+        )).limit(1);
+      if (
+        catalogue?.enabled !== true
+        || !providerSupportsPhoneNumberRegistration(input.provider)
+        || !telephonySupports(input.provider, "credentialValidation")
+      ) {
+        throw Errors.conflict(
+          "PHONE_NUMBER_PROVIDER_UNAVAILABLE",
+          "This deployment has not certified phone-number registration for that provider.",
+        );
+      }
+      assertCarrierVerifierIsReal(this.carrierVerifier);
+      inlineVerification = await this.carrierVerifier.verify({
+        provider: input.provider,
+        credentials: inlineCredentials,
+      });
+      if (inlineVerification.outcome === "rejected") {
+        // Persist the authoritative verdict when these exact credentials already belong to an
+        // account. This commits before the registration itself is refused.
+        await this.database.db.transaction((tx) => recordMatchingTelephonyProviderAccountVerification(
+          tx,
+          this.encryption,
+          {
+            orgId,
+            provider: input.provider,
+            credentials: inlineCredentials,
+            verification: inlineVerification!,
+            actor: context.principal.authType === "session"
+              ? { type: "user", id: context.principal.actorId }
+              : { type: "api_key", id: context.principal.actorId },
+            requestId: context.requestId,
+            origin: "phone_number_registration",
+          },
+        ));
+        throw new ApiError(
+          422,
+          "TELEPHONY_PROVIDER_CREDENTIALS_REJECTED",
+          "The carrier rejected these credentials, so the phone number was not registered.",
+          { failureCode: inlineVerification.failureCode },
+        );
+      }
+    }
     try {
       return await this.database.db.transaction(async (tx) => {
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify([orgId, route, key])}, 0))`);
@@ -160,7 +235,9 @@ export class PhoneNumberService {
           eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.number, input.number), isNull(phoneNumbers.deletedAt),
         ));
         if (existing) throw Errors.conflict("PHONE_NUMBER_EXISTS", "This number is already registered in this organization.");
-        const telephonyProviderAccountId = await this.resolveProviderAccount(tx, orgId, input, context);
+        const telephonyProviderAccountId = await this.resolveProviderAccount(
+          tx, orgId, input, context, inlineVerification,
+        );
         const id = newId("phoneNumber");
         const [row] = await tx.insert(phoneNumbers).values({ id, orgId, provider: input.provider,
           number: input.number, name: input.label, smsEnabled: smsRequested,
@@ -221,6 +298,7 @@ export class PhoneNumberService {
     orgId: string,
     input: ImportPhoneNumber,
     context: Context,
+    verification?: CarrierCredentialVerificationOutcome,
   ): Promise<string> {
     if (!telephonySupports(input.provider, "carrierAccount")) {
       // Only reachable if import is enabled for a provider before its carrier accounts are.
@@ -235,13 +313,19 @@ export class PhoneNumberService {
       });
       // Also the answer for another organization's id, so ids cannot be probed across tenants.
       if (!account) throw Errors.notFound("telephony_provider_account");
+      if (account.verificationStatus === "failed") {
+        throw Errors.conflict(
+          "TELEPHONY_PROVIDER_ACCOUNT_CREDENTIALS_FAILED",
+          "The selected carrier account has failed credential verification. Rotate or verify it before use.",
+        );
+      }
       return account.id;
     }
     const credentials = importInlineCredentials(input);
     if (!credentials) {
       throw Errors.validation({ providerAccountId: "Provide providerAccountId or this provider's credentials." });
     }
-    const { accountId } = await adoptTelephonyProviderAccount(tx, this.encryption, {
+    const { accountId, verificationStatus } = await adoptTelephonyProviderAccount(tx, this.encryption, {
       orgId,
       provider: input.provider,
       credentials,
@@ -250,7 +334,14 @@ export class PhoneNumberService {
         : { type: "api_key", id: context.principal.actorId },
       requestId: context.requestId,
       origin: "phone_number_registration",
+      verification,
     });
+    if (verificationStatus === "failed") {
+      throw Errors.conflict(
+        "TELEPHONY_PROVIDER_ACCOUNT_CREDENTIALS_FAILED",
+        "The matching carrier account has failed credential verification. Rotate or verify it before use.",
+      );
+    }
     return accountId;
   }
 

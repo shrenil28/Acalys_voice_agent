@@ -8,6 +8,8 @@ import {
 } from "../../src/modules/telephony/providers/telephony-capabilities.js";
 import {
   carrierNumberAdminFactory,
+  carrierCredentialValidationFactory,
+  providersWithCredentialValidationAdapter,
   providersWithNumberAdminAdapter,
 } from "../../src/modules/telephony/providers/telephony-provider-adapters.js";
 import {
@@ -117,6 +119,13 @@ describe("the typed telephony provider registry", () => {
     expect(providersWithNumberAdminAdapter().sort()).toEqual(providersSupporting("numberProvisioning").sort());
     expect(carrierNumberAdminFactory("vonage")).toBeUndefined();
     expect(carrierNumberAdminFactory("toString")).toBeUndefined();
+  });
+
+  it("binds a validation adapter for exactly the providers that advertise credential validation", () => {
+    expect(providersWithCredentialValidationAdapter().sort())
+      .toEqual(providersSupporting("credentialValidation").sort());
+    expect(carrierCredentialValidationFactory("vonage")).toBeUndefined();
+    expect(carrierCredentialValidationFactory("constructor")).toBeUndefined();
   });
 
   it("accepts account and inline-credential registration only for account-holding providers", () => {

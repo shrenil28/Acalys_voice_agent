@@ -11,7 +11,7 @@ Generated from `backend/src/modules/telephony/providers/telephony-provider-specs
 | Capability | Acalys | Acalys SIP | Twilio | Vonage | Telnyx | Bring Your Own SIP |
 | --- | --- | --- | --- | --- | --- | --- |
 | `carrierAccount` | — `not_implemented` | — `not_implemented` | implemented | — `not_implemented` | — `not_implemented` | — `not_implemented` |
-| `credentialValidation` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` |
+| `credentialValidation` | — `not_implemented` | — `not_implemented` | implemented | — `not_implemented` | — `not_implemented` | — `not_implemented` |
 | `numberImport` | — `managed_number_adapter_unavailable` | — `sip_uri_adapter_unavailable` | implemented | — `carrier_adapter_not_certified` | — `carrier_adapter_not_certified` | — `sip_trunk_adapter_unavailable` |
 | `numberProvisioning` | — `not_implemented` | — `not_implemented` | implemented | — `not_implemented` | — `not_implemented` | — `not_implemented` |
 | `numberPurchase` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` |

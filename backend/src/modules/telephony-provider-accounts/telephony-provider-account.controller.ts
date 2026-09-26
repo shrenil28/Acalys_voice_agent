@@ -70,6 +70,18 @@ export class TelephonyProviderAccountController {
     );
   }
 
+  @Post(":id/verify")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  @RequirePermissions("phone_number:write")
+  verify(
+    @Param("id") id: string,
+    @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string,
+  ) {
+    return this.accounts.verify(principal.orgId, id, principal.userId, requestId);
+  }
+
   @Delete(":id")
   @HttpCode(204)
   @RequirePermissions("phone_number:write")

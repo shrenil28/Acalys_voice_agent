@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { Inject, Injectable } from "@nestjs/common";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { Database } from "../../common/db/database.js";
@@ -13,6 +13,13 @@ import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { newId } from "../../common/security/ids.js";
 import { telephonyCredentialSpec, telephonySupports } from "../telephony/providers/telephony-provider-specs.js";
+import {
+  assertCarrierVerifierIsReal,
+  CARRIER_CREDENTIAL_VERIFIER,
+  carrierVerificationColumns,
+  type CarrierCredentialVerifier,
+  type CarrierCredentialVerificationOutcome,
+} from "../telephony/providers/carrier-credential-verifier.js";
 import { telephonyProviderAccountSecretAad } from "./telephony-provider-account-aad.js";
 import { decryptTelephonyProviderAccount, insertTelephonyProviderAccount } from "./telephony-provider-account-store.js";
 import {
@@ -33,6 +40,10 @@ function present(row: typeof telephonyProviderAccounts.$inferSelect) {
     name: row.name,
     secretVersion: row.secretVersion,
     hasCredentials: true as const,
+    verificationStatus: row.verificationStatus,
+    verifiedAt: row.verifiedAt?.toISOString() ?? null,
+    verificationCheckedAt: row.verificationCheckedAt?.toISOString() ?? null,
+    verificationFailureCode: row.verificationFailureCode,
     secretRotatedAt: row.secretRotatedAt.toISOString(),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -52,7 +63,63 @@ export class TelephonyProviderAccountService {
   constructor(
     private readonly database: Database,
     private readonly encryption: EncryptionService,
+    @Inject(CARRIER_CREDENTIAL_VERIFIER) private readonly verifier: CarrierCredentialVerifier,
   ) {}
+
+  private assertCredentialValidationSupported(provider: string): void {
+    if (
+      !telephonySupports(provider, "carrierAccount")
+      || !telephonySupports(provider, "credentialValidation")
+      || !telephonyCredentialSpec(provider)
+    ) {
+      throw Errors.conflict(
+        "TELEPHONY_PROVIDER_ACCOUNT_UNAVAILABLE",
+        "This deployment does not support credential operations for that telephony provider.",
+      );
+    }
+  }
+
+  private async assertNewAccountOperationsAvailable(provider: string): Promise<void> {
+    const [catalogue] = await this.database.db.select({ enabled: providerCatalogEntries.enabled })
+      .from(providerCatalogEntries)
+      .where(and(
+        eq(providerCatalogEntries.kind, "phone"),
+        eq(providerCatalogEntries.providerKey, provider),
+      )).limit(1);
+    if (
+      !telephonySupports(provider, "carrierAccount")
+      || !telephonySupports(provider, "credentialValidation")
+      || catalogue?.enabled !== true
+    ) {
+      throw Errors.conflict(
+        "TELEPHONY_PROVIDER_ACCOUNT_UNAVAILABLE",
+        "This deployment has not certified account operations for that telephony provider.",
+      );
+    }
+  }
+
+  private async verifyCredentials(
+    provider: string,
+    credentials: TelephonyProviderCredentials,
+  ): Promise<CarrierCredentialVerificationOutcome> {
+    assertCarrierVerifierIsReal(this.verifier);
+    return this.verifier.verify({ provider, credentials });
+  }
+
+  private rejectAuthoritativeFailure(
+    outcome: CarrierCredentialVerificationOutcome,
+    replacement: boolean,
+  ): void {
+    if (outcome.outcome !== "rejected") return;
+    throw new ApiError(
+      422,
+      "TELEPHONY_PROVIDER_CREDENTIALS_REJECTED",
+      replacement
+        ? "The carrier rejected the replacement credentials, so the current credentials were left in place."
+        : "The carrier rejected these credentials, so no account was created.",
+      { failureCode: outcome.failureCode },
+    );
+  }
 
   async list(orgId: string) {
     const rows = await this.database.db.select().from(telephonyProviderAccounts)
@@ -82,6 +149,9 @@ export class TelephonyProviderAccountService {
     requestId?: string,
   ) {
     if (!userId) throw Errors.unauthorized();
+    await this.assertNewAccountOperationsAvailable(input.provider);
+    const verification = await this.verifyCredentials(input.provider, input.credentials);
+    this.rejectAuthoritativeFailure(verification, false);
     let id: string;
     try {
       id = await this.database.db.transaction(async (tx) => {
@@ -91,7 +161,11 @@ export class TelephonyProviderAccountService {
             eq(providerCatalogEntries.kind, "phone"),
             eq(providerCatalogEntries.providerKey, input.provider),
           )).limit(1);
-        if (!telephonySupports(input.provider, "carrierAccount") || catalogue?.enabled !== true) {
+        if (
+          !telephonySupports(input.provider, "carrierAccount")
+          || !telephonySupports(input.provider, "credentialValidation")
+          || catalogue?.enabled !== true
+        ) {
           throw Errors.conflict(
             "TELEPHONY_PROVIDER_ACCOUNT_UNAVAILABLE",
             "This deployment has not certified account operations for that telephony provider.",
@@ -105,6 +179,7 @@ export class TelephonyProviderAccountService {
           actor: { type: "user", id: userId },
           requestId,
           origin: "api",
+          verification,
         });
       });
     } catch (error) {
@@ -128,6 +203,24 @@ export class TelephonyProviderAccountService {
     requestId?: string,
   ) {
     if (!userId) throw Errors.unauthorized();
+    const [preRead] = await this.database.db.select().from(telephonyProviderAccounts)
+      .where(and(
+        eq(telephonyProviderAccounts.id, id),
+        eq(telephonyProviderAccounts.orgId, orgId),
+        isNull(telephonyProviderAccounts.deletedAt),
+      )).limit(1);
+    if (!preRead) throw accountNotFound();
+    if (input.provider !== preRead.providerKey) {
+      throw Errors.conflict(
+        "TELEPHONY_PROVIDER_ACCOUNT_PROVIDER_MISMATCH",
+        "A telephony provider account cannot change provider during credential rotation.",
+      );
+    }
+    // Existing-account lifecycle operations stay available when an operator pauses NEW
+    // onboarding. Otherwise disabling a carrier would prevent replacement of a leaked token.
+    this.assertCredentialValidationSupported(preRead.providerKey);
+    const verification = await this.verifyCredentials(preRead.providerKey, input.credentials);
+    this.rejectAuthoritativeFailure(verification, true);
     await this.database.db.transaction(async (tx) => {
       const [existing] = await tx.select().from(telephonyProviderAccounts)
         .where(and(
@@ -136,6 +229,12 @@ export class TelephonyProviderAccountService {
           isNull(telephonyProviderAccounts.deletedAt),
         )).limit(1).for("update");
       if (!existing) throw accountNotFound();
+      if (existing.secretVersion !== preRead.secretVersion) {
+        throw Errors.conflict(
+          "TELEPHONY_PROVIDER_ACCOUNT_CHANGED_DURING_ROTATION",
+          "The account credentials changed while the replacement was being checked. Try again.",
+        );
+      }
       if (input.provider !== existing.providerKey) {
         throw Errors.conflict(
           "TELEPHONY_PROVIDER_ACCOUNT_PROVIDER_MISMATCH",
@@ -169,6 +268,8 @@ export class TelephonyProviderAccountService {
         // A rotation is the one moment a stored document may move to the current schema.
         credentialSchemaVersion: credentialSpec.currentVersion,
         secretVersion: nextVersion,
+        ...carrierVerificationColumns(verification),
+        verificationNextAllowedAt: null,
         secretRotatedAt: rotatedAt,
         updatedAt: sql`clock_timestamp()`,
       }).where(eq(telephonyProviderAccounts.id, id));
@@ -181,13 +282,100 @@ export class TelephonyProviderAccountService {
         resourceType: "telephony_provider_account",
         resourceId: id,
         requestId,
-        metadata: { provider: existing.providerKey, secretVersion: nextVersion },
+        metadata: {
+          provider: existing.providerKey,
+          secretVersion: nextVersion,
+          verification: verification.outcome,
+          ...(verification.outcome === "inconclusive"
+            ? { verificationFailureCode: verification.failureCode }
+            : {}),
+        },
       });
       await emitPlatformEvent(tx, {
         orgId,
         type: "telephony_provider_account.rotated",
         aggregateId: id,
         payload: { id, provider: existing.providerKey, secretVersion: nextVersion },
+      });
+    });
+    return this.get(orgId, id);
+  }
+
+  async verify(orgId: string, id: string, userId: string | undefined, requestId?: string) {
+    if (!userId) throw Errors.unauthorized();
+    // Reserve one probe slot under the account lock before making the outbound request. The
+    // durable 30-second window works across API replicas and prevents concurrent fan-out.
+    const preRead = await this.database.db.transaction(async (tx) => {
+      const [existing] = await tx.select().from(telephonyProviderAccounts).where(and(
+        eq(telephonyProviderAccounts.id, id),
+        eq(telephonyProviderAccounts.orgId, orgId),
+        isNull(telephonyProviderAccounts.deletedAt),
+      )).limit(1).for("update");
+      if (!existing) throw accountNotFound();
+      this.assertCredentialValidationSupported(existing.providerKey);
+      const [reserved] = await tx.update(telephonyProviderAccounts).set({
+        verificationNextAllowedAt: sql`clock_timestamp() + interval '30 seconds'`,
+      }).where(and(
+        eq(telephonyProviderAccounts.id, id),
+        sql`(${telephonyProviderAccounts.verificationNextAllowedAt} IS NULL
+          OR ${telephonyProviderAccounts.verificationNextAllowedAt} <= clock_timestamp())`,
+      )).returning({ id: telephonyProviderAccounts.id });
+      if (!reserved) {
+        throw new ApiError(
+          429,
+          "TELEPHONY_PROVIDER_ACCOUNT_VERIFY_RATE_LIMITED",
+          "Wait before checking this carrier account again.",
+          { retryAfterSeconds: 30 },
+        );
+      }
+      return existing;
+    });
+    const credentials = decryptTelephonyProviderAccount(this.encryption, preRead);
+    const verification = await this.verifyCredentials(preRead.providerKey, credentials);
+
+    await this.database.db.transaction(async (tx) => {
+      const [existing] = await tx.select().from(telephonyProviderAccounts).where(and(
+        eq(telephonyProviderAccounts.id, id),
+        eq(telephonyProviderAccounts.orgId, orgId),
+        isNull(telephonyProviderAccounts.deletedAt),
+      )).limit(1).for("update");
+      if (!existing) throw accountNotFound();
+      if (existing.secretVersion !== preRead.secretVersion) {
+        throw Errors.conflict(
+          "TELEPHONY_PROVIDER_ACCOUNT_CHANGED_DURING_VERIFICATION",
+          "The account credentials changed while they were being checked. Try again.",
+        );
+      }
+      // A transient outage is not contrary evidence about a credential version previously
+      // accepted (or rejected) by the carrier. Preserve that authoritative state; the audit
+      // event below still records that this particular re-check was inconclusive.
+      const verificationUpdate = verification.outcome === "inconclusive"
+        && existing.verificationStatus !== "unverified"
+        ? {}
+        : carrierVerificationColumns(verification);
+      await tx.update(telephonyProviderAccounts).set({
+        ...verificationUpdate,
+        updatedAt: sql`clock_timestamp()`,
+      }).where(eq(telephonyProviderAccounts.id, id));
+      await tx.insert(auditEvents).values({
+        id: newId("audit"), orgId, actorType: "user", actorId: userId,
+        action: "telephony_provider_account.verified",
+        resourceType: "telephony_provider_account", resourceId: id, requestId,
+        metadata: {
+          provider: existing.providerKey,
+          secretVersion: existing.secretVersion,
+          verification: verification.outcome,
+          ...(verification.outcome !== "valid" ? { verificationFailureCode: verification.failureCode } : {}),
+        },
+      });
+      await emitPlatformEvent(tx, {
+        orgId,
+        type: "telephony_provider_account.verification_checked",
+        aggregateId: id,
+        payload: {
+          id, provider: existing.providerKey, secretVersion: existing.secretVersion,
+          verification: verification.outcome,
+        },
       });
     });
     return this.get(orgId, id);

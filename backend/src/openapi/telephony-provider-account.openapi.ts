@@ -34,7 +34,7 @@ export const TELEPHONY_PROVIDER_ACCOUNT_PATHS: Record<string, any> = {
     post: {
       ...common,
       summary: "Create an encrypted telephony provider account",
-      description: "Stores one complete provider-specific credential document encrypted with tenant/account-bound AAD. The secret is never returned. Phone numbers reference accounts by providerAccountId.",
+      description: "Checks the credentials with the carrier before storing one complete provider-specific credential document encrypted with tenant/account-bound AAD. Authoritative rejection stores nothing; an unavailable carrier is recorded as unverified. The secret is never returned.",
       requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/CreateTelephonyProviderAccountRequest" } } } },
       responses: {
         "201": accountResponse("Carrier account created"),
@@ -75,7 +75,7 @@ export const TELEPHONY_PROVIDER_ACCOUNT_PATHS: Record<string, any> = {
     post: {
       ...common,
       summary: "Replace a telephony provider account credential set",
-      description: "Atomically replaces the complete encrypted credential document and advances secretVersion exactly once. Superseded ciphertext is not retained.",
+      description: "Checks and atomically replaces the complete encrypted credential document, advancing secretVersion exactly once. Authoritative rejection leaves the current version unchanged. Superseded ciphertext is not retained.",
       parameters: [id],
       requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/RotateTelephonyProviderAccountRequest" } } } },
       responses: {
@@ -83,8 +83,25 @@ export const TELEPHONY_PROVIDER_ACCOUNT_PATHS: Record<string, any> = {
         "401": error("Authentication required"),
         "403": error("Insufficient permissions"),
         "404": error("Account not found in the current organization"),
-        "409": error("Provider mismatch"),
-        "422": error("Invalid provider credential shape"),
+        "409": error("Provider mismatch or concurrent credential change"),
+        "422": error("Invalid shape or carrier rejected replacement credentials"),
+      },
+    },
+  },
+  "/dashboard/v1/telephony/provider-accounts/{id}/verify": {
+    post: {
+      ...common,
+      summary: "Re-check the current carrier credentials",
+      description: "Runs the provider's read-only credential probe and records the verdict only if secretVersion is still the version that was checked. Provider response bodies are never retained.",
+      parameters: [id],
+      responses: {
+        "200": accountResponse("Carrier credential verification state updated"),
+        "401": error("Authentication required"),
+        "403": error("Insufficient permissions"),
+        "404": error("Account not found in the current organization"),
+        "409": error("Provider unavailable or credentials changed during verification"),
+        "429": error("Per-account verification probe rate limit exceeded"),
+        "503": error("Credential verification is not configured"),
       },
     },
   },
@@ -113,13 +130,17 @@ export const TELEPHONY_PROVIDER_ACCOUNT_SCHEMAS: Record<string, any> = {
   TelephonyProviderAccount: {
     type: "object",
     additionalProperties: false,
-    required: ["id", "provider", "name", "secretVersion", "hasCredentials", "secretRotatedAt", "createdAt", "updatedAt"],
+    required: ["id", "provider", "name", "secretVersion", "hasCredentials", "verificationStatus", "verifiedAt", "verificationCheckedAt", "verificationFailureCode", "secretRotatedAt", "createdAt", "updatedAt"],
     properties: {
       id: { type: "string" },
       provider: { type: "string", enum: ["twilio"] },
       name: { type: "string" },
       secretVersion: { type: "integer", minimum: 1 },
       hasCredentials: { type: "boolean", const: true },
+      verificationStatus: { type: "string", enum: ["unverified", "verified", "failed"] },
+      verifiedAt: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+      verificationCheckedAt: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+      verificationFailureCode: { anyOf: [{ type: "string", pattern: "^[a-z][a-z0-9_]{0,62}$" }, { type: "null" }] },
       secretRotatedAt: { type: "string", format: "date-time" },
       createdAt: { type: "string", format: "date-time" },
       updatedAt: { type: "string", format: "date-time" },

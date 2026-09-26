@@ -79,7 +79,15 @@ checkout and preservation of the applicable copyright and license notice.
   new account operations are disabled, SDK adapters are bound by provider, capability
   dependencies cover imported/purchased PSTN numbers plus SIP URI and trunk paths, and the
   committed operator matrix is generated from the same registry enforced by services.
-- [ ] Credential validation adapters.
+- [x] Credential validation adapters: Twilio uses a bounded, read-only account probe behind a
+  typed provider adapter and only the expected active account verifies. Authoritative rejection
+  stores nothing on create, corrects an existing exact-match account, and preserves the previous
+  secret on rotation. Carrier outages stay unverified without erasing an earlier authoritative
+  verdict. State is tied to the current secret version and can be re-checked through a race-safe,
+  durably per-account-rate-limited API; provider response bodies are never retained. Completed
+  phone-registration retries replay before mutable provider checks, failed accounts cannot be
+  newly bound, and existing accounts can still rotate while new onboarding is paused. Tests use
+  a network-free verifier, while production refuses that test double.
 - [ ] Provider webhook authentication and normalized event contracts.
 - [ ] Frozen carrier account, secret version, caller number, and SIP binding on each phone Call.
 

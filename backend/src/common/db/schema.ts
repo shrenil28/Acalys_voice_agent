@@ -299,6 +299,11 @@ export const telephonyProviderAccounts = pgTable(
     secretVersion: integer("secret_version").notNull().default(1),
     /** Provider credential schema version the document was written under (0105). */
     credentialSchemaVersion: integer("credential_schema_version").notNull().default(1),
+    verificationStatus: text("verification_status").$type<"unverified" | "verified" | "failed">().notNull().default("unverified"),
+    verifiedAt: timestamp("verified_at", { withTimezone: true, mode: "date" }),
+    verificationCheckedAt: timestamp("verification_checked_at", { withTimezone: true, mode: "date" }),
+    verificationFailureCode: text("verification_failure_code"),
+    verificationNextAllowedAt: timestamp("verification_next_allowed_at", { withTimezone: true, mode: "date" }),
     secretRotatedAt: timestamp("secret_rotated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
     deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
     ...timestamps,

@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { lockTextKeys, telephonyProviderAccountAdoptionKey } from "../../common/db/advisory-lock.js";
 import type { Database } from "../../common/db/database.js";
@@ -18,6 +18,10 @@ import {
   parseTelephonyProviderCredentials,
   type TelephonyProviderCredentials,
 } from "./telephony-provider-account.schemas.js";
+import {
+  carrierVerificationColumns,
+  type CarrierCredentialVerificationOutcome,
+} from "../telephony/providers/carrier-credential-verifier.js";
 
 /**
  * Transactional primitives shared by the account API, phone-number registration and the
@@ -62,6 +66,7 @@ export async function insertTelephonyProviderAccount(
     actor: TelephonyAccountActor;
     requestId?: string;
     origin: "api" | "phone_number_registration" | "legacy_migration";
+    verification?: CarrierCredentialVerificationOutcome;
   },
 ): Promise<string> {
   const credentialSpec = telephonyCredentialSpec(input.provider);
@@ -85,6 +90,7 @@ export async function insertTelephonyProviderAccount(
     secretTag: encrypted.tag,
     encryptionKeyVersion: encrypted.keyVersion,
     credentialSchemaVersion: credentialSpec.currentVersion,
+    ...(input.verification ? carrierVerificationColumns(input.verification) : {}),
   });
   await tx.insert(auditEvents).values({
     id: newId("audit"),
@@ -95,7 +101,16 @@ export async function insertTelephonyProviderAccount(
     resourceType: "telephony_provider_account",
     resourceId: id,
     requestId: input.requestId,
-    metadata: { provider: input.provider, name: input.name, secretVersion: 1, origin: input.origin },
+    metadata: {
+      provider: input.provider,
+      name: input.name,
+      secretVersion: 1,
+      origin: input.origin,
+      ...(input.verification ? { verification: input.verification.outcome } : {}),
+      ...(input.verification?.outcome === "inconclusive"
+        ? { verificationFailureCode: input.verification.failureCode }
+        : {}),
+    },
   });
   await emitPlatformEvent(tx, {
     orgId: input.orgId,
@@ -131,6 +146,78 @@ function credentialDigest(credentials: TelephonyProviderCredentials): Buffer {
   return createHash("sha256").update(canonical).digest();
 }
 
+/** Persist a probe verdict only when an active account still holds exactly those credentials. */
+export async function recordMatchingTelephonyProviderAccountVerification(
+  tx: Transaction,
+  encryption: EncryptionService,
+  input: {
+    orgId: string;
+    provider: string;
+    credentials: TelephonyProviderCredentials;
+    verification: CarrierCredentialVerificationOutcome;
+    actor: TelephonyAccountActor;
+    requestId?: string;
+    origin: "phone_number_registration";
+  },
+): Promise<string | null> {
+  await lockTextKeys(tx, [telephonyProviderAccountAdoptionKey(input.orgId, input.provider)]);
+  const wanted = credentialDigest(input.credentials);
+  const candidates = await tx.select({ id: telephonyProviderAccounts.id })
+    .from(telephonyProviderAccounts).where(and(
+      eq(telephonyProviderAccounts.orgId, input.orgId),
+      eq(telephonyProviderAccounts.providerKey, input.provider),
+      isNull(telephonyProviderAccounts.deletedAt),
+    )).orderBy(telephonyProviderAccounts.createdAt, telephonyProviderAccounts.id);
+
+  for (const candidate of candidates) {
+    const [locked] = await tx.select().from(telephonyProviderAccounts).where(and(
+      eq(telephonyProviderAccounts.id, candidate.id),
+      isNull(telephonyProviderAccounts.deletedAt),
+    )).limit(1).for("update");
+    if (!locked) continue;
+    try {
+      const held = decryptTelephonyProviderAccount(encryption, locked);
+      if (!timingSafeEqual(credentialDigest(held), wanted)) continue;
+    } catch {
+      continue;
+    }
+    await tx.update(telephonyProviderAccounts).set({
+      ...carrierVerificationColumns(input.verification),
+      updatedAt: sql`clock_timestamp()`,
+    }).where(eq(telephonyProviderAccounts.id, locked.id));
+    await tx.insert(auditEvents).values({
+      id: newId("audit"), orgId: input.orgId,
+      actorType: input.actor.type,
+      actorId: input.actor.type === "system" ? null : input.actor.id,
+      action: "telephony_provider_account.verified",
+      resourceType: "telephony_provider_account", resourceId: locked.id,
+      requestId: input.requestId,
+      metadata: {
+        provider: input.provider,
+        secretVersion: locked.secretVersion,
+        verification: input.verification.outcome,
+        ...(input.verification.outcome !== "valid"
+          ? { verificationFailureCode: input.verification.failureCode }
+          : {}),
+        origin: input.origin,
+      },
+    });
+    await emitPlatformEvent(tx, {
+      orgId: input.orgId,
+      type: "telephony_provider_account.verification_checked",
+      aggregateId: locked.id,
+      payload: {
+        id: locked.id,
+        provider: input.provider,
+        secretVersion: locked.secretVersion,
+        verification: input.verification.outcome,
+      },
+    });
+    return locked.id;
+  }
+  return null;
+}
+
 /**
  * Find the active account holding EXACTLY these credentials, or create one.
  *
@@ -149,8 +236,13 @@ export async function adoptTelephonyProviderAccount(
     actor: TelephonyAccountActor;
     requestId?: string;
     origin: "phone_number_registration" | "legacy_migration";
+    verification?: CarrierCredentialVerificationOutcome;
   },
-): Promise<{ accountId: string; created: boolean }> {
+): Promise<{
+  accountId: string;
+  created: boolean;
+  verificationStatus: "unverified" | "verified" | "failed";
+}> {
   await lockTextKeys(tx, [telephonyProviderAccountAdoptionKey(input.orgId, input.provider)]);
   const wanted = credentialDigest(input.credentials);
   const active = await tx.select().from(telephonyProviderAccounts).where(and(
@@ -168,10 +260,53 @@ export async function adoptTelephonyProviderAccount(
       continue;
     }
     if (timingSafeEqual(credentialDigest(held), wanted)) {
-      const locked = await lockTelephonyProviderAccountForUse(tx, {
-        orgId: input.orgId, accountId: account.id, provider: input.provider,
-      });
-      if (locked) return { accountId: account.id, created: false };
+      const [locked] = await tx.select().from(telephonyProviderAccounts).where(and(
+        eq(telephonyProviderAccounts.id, account.id),
+        eq(telephonyProviderAccounts.orgId, input.orgId),
+        isNull(telephonyProviderAccounts.deletedAt),
+      )).limit(1).for("update");
+      if (locked) {
+        // A successful inline probe can safely upgrade a migrated/previously failed account.
+        // An outage does not downgrade a verdict earned by an earlier successful probe.
+        if (input.verification?.outcome === "valid" && locked.verificationStatus !== "verified") {
+          await tx.update(telephonyProviderAccounts).set({
+            ...carrierVerificationColumns(input.verification),
+            updatedAt: sql`clock_timestamp()`,
+          }).where(eq(telephonyProviderAccounts.id, locked.id));
+          await tx.insert(auditEvents).values({
+            id: newId("audit"), orgId: input.orgId,
+            actorType: input.actor.type,
+            actorId: input.actor.type === "system" ? null : input.actor.id,
+            action: "telephony_provider_account.verified",
+            resourceType: "telephony_provider_account", resourceId: locked.id,
+            requestId: input.requestId,
+            metadata: {
+              provider: input.provider,
+              secretVersion: locked.secretVersion,
+              verification: "valid",
+              origin: input.origin,
+            },
+          });
+          await emitPlatformEvent(tx, {
+            orgId: input.orgId,
+            type: "telephony_provider_account.verification_checked",
+            aggregateId: locked.id,
+            payload: {
+              id: locked.id,
+              provider: input.provider,
+              secretVersion: locked.secretVersion,
+              verification: "valid",
+            },
+          });
+        }
+        return {
+          accountId: account.id,
+          created: false,
+          verificationStatus: input.verification?.outcome === "valid"
+            ? "verified" as const
+            : locked.verificationStatus,
+        };
+      }
     }
   }
 
@@ -191,7 +326,15 @@ export async function adoptTelephonyProviderAccount(
         ...input,
         name,
       }));
-      return { accountId, created: true };
+      return {
+        accountId,
+        created: true,
+        verificationStatus: input.verification?.outcome === "valid"
+          ? "verified" as const
+          : input.verification?.outcome === "rejected"
+            ? "failed" as const
+            : "unverified" as const,
+      };
     } catch (error) {
       if (!isPostgresConstraint(error, "23505", "telephony_provider_accounts_org_provider_name_uidx")) throw error;
       used.add(normalizeTelephonyProviderAccountName(name));

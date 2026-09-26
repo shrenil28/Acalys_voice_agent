@@ -54,7 +54,7 @@ const TWILIO: TelephonyProviderSpec = {
   },
   capabilities: {
     carrierAccount: { status: "implemented" },
-    credentialValidation: { status: "unavailable", reasonCode: "not_implemented" },
+    credentialValidation: { status: "implemented" },
     numberImport: { status: "implemented" },
     numberProvisioning: { status: "implemented" },
     numberPurchase: { status: "unavailable", reasonCode: "not_implemented" },
