@@ -1,11 +1,14 @@
 "use client";
 
-import { Info } from "lucide-react";
 import { ToolCard } from "./ToolCard";
 import { Checkbox, TextArea, TextInput } from "./tool-form";
 import type { AcalysTool } from "@/types/acalys-tool";
 
-/** The single SIP-INFO switch that sits between Settings and Messages. */
+/**
+ * How keypad tones are sent. Acalys presses keys as RTP telephone-events (RFC 4733), which is what
+ * phone menus and carriers expect. SIP INFO is not something its media plane can send, so a Tool
+ * saved with it is refused when a Call starts; the switch is offered only as the way off.
+ */
 export function DtmfSections({
   tool,
   onChange,
@@ -15,17 +18,25 @@ export function DtmfSections({
 }) {
   return (
     <section className="rounded-xl border border-zinc-800 bg-neutral-900 px-5 py-4">
-      <div className="flex items-center gap-1.5">
-        <Checkbox
-          checked={tool.dtmf.sendViaSipInfo}
-          onChange={(v) => onChange({ dtmf: { ...tool.dtmf, sendViaSipInfo: v } })}
-          label="Send DTMF via SIP INFO"
-        />
-        <Info className="h-3.5 w-3.5 text-white/30" />
-      </div>
-      <p className="mt-1.5 pl-6 text-xs text-white/40">
-        Use SIP INFO messages for DTMF signaling instead of RFC 2833 (RTP events)
+      <p className="text-sm font-medium text-white">Keypad tones</p>
+      <p className="mt-1.5 text-xs leading-5 text-white/40">
+        The assistant presses keys (0-9, *, #, A-D, and w for a half-second pause) on phone calls, paced like a
+        person pressing them, as RTP telephone-events (RFC 4733). The call log records how many keys were pressed,
+        never which.
       </p>
+      {tool.dtmf.sendViaSipInfo ? (
+        <div className="mt-3 space-y-2">
+          <Checkbox
+            checked
+            onChange={(v) => onChange({ dtmf: { ...tool.dtmf, sendViaSipInfo: v } })}
+            label="Send DTMF via SIP INFO"
+          />
+          <p role="alert" className="text-xs text-amber-400">
+            SIP INFO is not available, so calls using this tool are refused before they start. Turn it off to
+            send tones as RTP events.
+          </p>
+        </div>
+      ) : null}
     </section>
   );
 }

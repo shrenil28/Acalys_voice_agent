@@ -271,7 +271,20 @@ binding, and deprovisioning must retain a binding that live Calls still referenc
     the Assistant hangs up. `advanced.endCallPhrases` ends the Call (`end_call_phrase`) once the
     Assistant has said one: case- and punctuation-insensitive substring matching on what the
     caller actually heard. Both are wired in the dashboard and imported from Vapi.
-- [ ] DTMF tool with validation, pacing, rate limits, and audit policy.
+- [x] DTMF tool with validation, pacing, rate limits, and audit policy:
+  - **Contract.** A reusable `dtmf` Tool resolves as an in-call control. The model gets one
+    validated `digits` argument (0-9, *, #, A-D, `w` for a half-second pause, 1-32 of them), and
+    a malformed request presses nothing.
+  - **Sending.** The session sends the keys through LiveKit `publishDtmf` as RTP
+    telephone-events (RFC 4733), 250 ms per key, after the Tool's start line and before the model
+    hears the result. Key-pressing is not stopped by barge-in (the other side is usually a
+    talking menu), only by the Call ending.
+  - **Limits.** At most 10 keypad requests a minute and 256 keys per Call. A send failure reports
+    exactly how many keys went out.
+  - **Audit (migration 0116).** `dtmf.sent` and `dtmf.failed` Call log events carry the key
+    count, never the keys.
+  - **Refusals.** SIP INFO cannot be sent by this media plane, so `sendViaSipInfo` is refused at
+    admission (the editor offers it only as a way off). A web Call gets an error.
 - [ ] Durable cold-transfer operation using LiveKit SIP transfer.
 - [ ] Warm transfer with a separately dialled human participant and failure recovery.
 - [ ] Transfer policy, destination authorization, and toll-fraud protection.

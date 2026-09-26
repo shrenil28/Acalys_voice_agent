@@ -340,6 +340,10 @@ export class RuntimeSession {
   private leavingVoicemail = false;
   /** The Assistant said one of its end-call phrases; the call is ending. */
   private endCallPhraseHeard = false;
+  /** When each keypad request of this Call was made, for the per-minute limit. */
+  private readonly keypadRequests: number[] = [];
+  /** Keys pressed on this Call, for the per-Call limit. */
+  private keysPressed = 0;
   /** Automatic voicemail detection for an answered outbound phone Call, when configured. */
   private voicemail: VoicemailDetectionController | null = null;
   /** The reply carrying an automatically delivered voicemail message, so a person can stop it. */
@@ -1164,6 +1168,9 @@ export class RuntimeSession {
         }
         const startFailure = await startSpeech;
         if (startFailure) throw startFailure.error;
+        // Keypad tones go out after the Tool's own start line, never over it, and before the model
+        // hears the result, so what it hears is what was actually pressed.
+        if (outcome.dtmf) outcome = await this.pressKeys(outcome.dtmf.digits);
         // An accepted async Tool has not finished: its terminal event is recorded by the
         // tool-execution worker, not here.
         const toolPhase = outcome.accepted ? "accepted" : outcome.isError ? "failed" : "completed";
@@ -2718,6 +2725,70 @@ export class RuntimeSession {
   }
 
   /**
+   * Press keys on the caller's leg for a DTMF Tool.
+   *
+   * Paced like a person pressing them, so an automated menu registers each one, with `w` a
+   * half-second pause. Deliberately NOT stopped by barge-in: the other side of a keypad request is
+   * usually a phone menu, which talks over everything, and abandoning half an account number would
+   * be worse than finishing it. Only the Call ending stops it.
+   *
+   * Bounded per Call (keys, and requests per minute) so a model in a loop cannot flood a menu.
+   * Audited by count, never by value: keypad input is exactly where PINs and card numbers go.
+   */
+  private async pressKeys(digits: string): Promise<Awaited<ReturnType<RuntimeToolSet["execute"]>>> {
+    const refuse = async (output: string, errorCode: string) => {
+      await this.logEvent("dtmf.failed", `dtmf:${this.keypadRequests.length}:failed`, {
+        outcome: "failed", errorCode, payload: { digitCount: countKeys(digits) },
+      });
+      return { output, isError: true };
+    };
+    const phone = this.admission.call?.type === "inboundPhoneCall" || this.admission.call?.type === "outboundPhoneCall";
+    if (!phone || !this.realtime?.publishDtmf) {
+      return refuse("Keypad tones can only be sent on a phone call; nothing was pressed.", "dtmf_not_phone_call");
+    }
+    const now = Date.now();
+    while (this.keypadRequests.length > 0 && now - this.keypadRequests[0]! > 60_000) this.keypadRequests.shift();
+    if (this.keypadRequests.length >= MAX_KEYPAD_REQUESTS_PER_MINUTE) {
+      return refuse("Too many keypad requests in the last minute; nothing was pressed. Wait before pressing more keys.", "dtmf_rate_limited");
+    }
+    const keys = countKeys(digits);
+    if (this.keysPressed + keys > MAX_KEYS_PER_CALL) {
+      return refuse("This call has pressed as many keys as it may; nothing was pressed.", "dtmf_call_limit");
+    }
+    this.keypadRequests.push(now);
+    let pressed = 0;
+    const startedAt = Date.now();
+    try {
+      for (const key of digits) {
+        if (this.state !== "running") break;
+        if (key === "w") {
+          await new Promise<void>((resolve) => { setTimeout(resolve, DTMF_PAUSE_MS); });
+          continue;
+        }
+        await this.realtime.publishDtmf(key);
+        pressed += 1;
+        this.keysPressed += 1;
+        await new Promise<void>((resolve) => { setTimeout(resolve, DTMF_INTER_KEY_MS); });
+      }
+    } catch {
+      await this.logEvent("dtmf.failed", `dtmf:${this.keypadRequests.length}:failed`, {
+        outcome: "failed", errorCode: "dtmf_send_failed", durationMs: Date.now() - startedAt, payload: { digitCount: pressed },
+      });
+      return {
+        output: pressed === 0
+          ? "The keypad tones could not be sent; nothing was pressed."
+          : `The keypad tones failed after ${pressed} of ${keys} keys; the rest were not pressed.`,
+        isError: true,
+      };
+    }
+    await this.logEvent("dtmf.sent", `dtmf:${this.keypadRequests.length}:sent`, {
+      outcome: "success", durationMs: Date.now() - startedAt, payload: { digitCount: pressed },
+    });
+    if (pressed < keys) return { output: `The call ended after ${pressed} of ${keys} keys.`, isError: true };
+    return { output: `Pressed ${pressed} key${pressed === 1 ? "" : "s"}.` };
+  }
+
+  /**
    * Hang up once the Assistant has SAID an end-call phrase.
    *
    * Checked on committed assistant text, which is only what the caller actually heard: a reply
@@ -2843,4 +2914,14 @@ export function parseModelVerdict(text: string): ModelVerdict {
 /** Case- and punctuation-insensitive text for phrase matching, with whitespace collapsed. */
 export function normalizeSpokenText(text: string): string {
   return text.toLowerCase().normalize("NFKC").replace(/[^\p{L}\p{N}\s']+/gu, " ").replace(/\s+/g, " ").trim();
+}
+
+/** Keypad pacing: long enough for an automated menu to register each key, like a person pressing it. */
+const DTMF_INTER_KEY_MS = 250;
+const DTMF_PAUSE_MS = 500;
+const MAX_KEYPAD_REQUESTS_PER_MINUTE = 10;
+const MAX_KEYS_PER_CALL = 256;
+
+function countKeys(digits: string): number {
+  return [...digits].filter((key) => key !== "w").length;
 }

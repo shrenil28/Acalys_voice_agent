@@ -172,7 +172,10 @@ export type ResolvedControlTool = {
   control: ResolvedControl;
 };
 
-export type ResolvedControl = { kind: "endCall" };
+export type ResolvedControl =
+  | { kind: "endCall" }
+  /** Keypad tones on the caller's leg, sent as RTP telephone-events (RFC 4733). */
+  | { kind: "dtmf" };
 
 export type RuntimeToolResolution = {
   executable: ResolvedRuntimeTool[];
@@ -331,7 +334,13 @@ export class RuntimeToolResolutionService {
         continue;
       }
 
-      if (snapshot.apiType === "endCall") {
+      if (snapshot.apiType === "endCall" || snapshot.apiType === "dtmf") {
+        // LiveKit carries keypad tones as RTP telephone-events. SIP INFO is not something this
+        // media plane can send, and a menu waiting for INFO would silently never hear the digits.
+        if (snapshot.apiType === "dtmf" && snapshot.document.dtmf.sendViaSipInfo) {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "dtmf_sip_info_unsupported" });
+          continue;
+        }
         const lifecycle = freezeToolMessages(snapshot.document.messages);
         if ("refusal" in lifecycle) {
           unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: lifecycle.refusal });
@@ -344,7 +353,7 @@ export class RuntimeToolResolutionService {
           description: snapshot.description,
           messages: lifecycle.messages,
           ...(rejectionPlan ? { rejectionPlan } : {}),
-          control: { kind: "endCall" },
+          control: { kind: snapshot.apiType },
         });
         continue;
       }

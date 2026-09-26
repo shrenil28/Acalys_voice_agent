@@ -3,7 +3,7 @@ import {
   AudioFrame, AudioSource, AudioStream, LocalAudioTrack, RemoteAudioTrack, RoomEvent, TrackPublishOptions, TrackSource,
   type RemoteParticipant, type RemoteTrack, type RemoteTrackPublication,
 } from "@livekit/rtc-node";
-import type { RealtimeAdapter, RealtimeSession, RuntimeAudioFrame } from "../runtime-adapters.js";
+import { DTMF_EVENT_CODES, type RealtimeAdapter, type RealtimeSession, type RuntimeAudioFrame } from "../runtime-adapters.js";
 import { PlayoutTracker } from "./playout-tracker.js";
 
 const OUTPUT_SAMPLE_RATE = 24_000;
@@ -98,6 +98,15 @@ class LiveKitRealtimeSession implements RealtimeSession {
   }
 
   async clearPublishedAudio(): Promise<void> { this.playout.clear(); }
+
+  async publishDtmf(digit: string): Promise<void> {
+    const code = DTMF_EVENT_CODES[digit];
+    if (this.closed || code === undefined || !this.context.room.localParticipant) {
+      throw new Error("Keypad tone could not be sent.");
+    }
+    // LiveKit SIP turns this into an RTP telephone-event on the caller's leg.
+    await this.context.room.localParticipant.publishDtmf(code, digit);
+  }
 
   async awaitPlayout(signal: AbortSignal): Promise<"played" | "cleared"> {
     if (this.closed) return "cleared";

@@ -51,6 +51,11 @@ export type RuntimeToolOutcome = {
    */
   voicemail?: { message: string | null; awaitRecordingCue?: boolean };
   /**
+   * Keypad tones for the session to send on the caller's leg, already validated. The session
+   * sends them and reports to the model what actually went out.
+   */
+  dtmf?: { digits: string };
+  /**
    * A line the Tool's server asked to be spoken for this call, in place of the configured
    * complete/failed line. Server-owned and deterministic per call, so it belongs to the trusted lane.
    */
@@ -305,7 +310,7 @@ export function buildRuntimeToolSet(
     definitions.push({
       name: resolved.name,
       description: resolved.description.trim() || describe(resolved.control.kind),
-      parameters: NO_ARGUMENTS,
+      parameters: resolved.control.kind === "dtmf" ? DTMF_ARGUMENTS : NO_ARGUMENTS,
     });
   }
 
@@ -367,6 +372,7 @@ export function buildRuntimeToolSet(
       if (mailbox) return executeVoicemailTool(mailbox, variableBag, snapshot.advanced.voicemailMessage ?? "");
       const control = controlByName.get(call.name);
       if (control?.control.kind === "endCall") return { output: "The call is ending.", endsCall: true };
+      if (control?.control.kind === "dtmf") return prepareDtmf(call.arguments);
       const tool = byName.get(call.name);
       // A model can emit a name that was never advertised. That is a model error, not a
       // runtime failure: it is reported back so the model can correct itself, and it must
@@ -387,10 +393,47 @@ export function buildRuntimeToolSet(
 /** What the model's words beside a control Tool may do. Ending the call is safe to speak over. */
 const CONTROL_SPEECH_POLICIES: Record<ResolvedControlTool["control"]["kind"], SpeechPolicy> = {
   endCall: "safe-preamble",
+  // The words beside a keypad press may promise what the menu does next; they wait for the result.
+  dtmf: "after-result",
 };
+
+/** Digits a keypad can send, and `w` for a half-second pause. */
+export const DTMF_PATTERN = /^[0-9*#A-Dw]{1,32}$/;
+
+const DTMF_ARGUMENTS = {
+  type: "object",
+  properties: {
+    digits: {
+      type: "string",
+      pattern: "^[0-9*#A-Dw]{1,32}$",
+      description: "The keys to press, in order: 0-9, *, #, A-D. Use w for a half-second pause, e.g. \"1w2\". At most 32.",
+    },
+  },
+  required: ["digits"],
+  additionalProperties: false,
+} as const;
+
+/** Validates the model's keypad request. Nothing is sent here; the session sends it. */
+function prepareDtmf(rawArguments: string): RuntimeToolOutcome {
+  let digits: unknown;
+  try {
+    digits = (JSON.parse(rawArguments || "{}") as { digits?: unknown }).digits;
+  } catch {
+    return { output: "The keypad request was not valid JSON; nothing was pressed.", isError: true };
+  }
+  if (typeof digits !== "string" || !DTMF_PATTERN.test(digits)) {
+    return {
+      output: "Keys must be 1-32 of 0-9, *, #, A-D, with w for a half-second pause; nothing was pressed.",
+      isError: true,
+    };
+  }
+  if (!/[^w]/.test(digits)) return { output: "Only pauses were requested; nothing was pressed.", isError: true };
+  return { output: "", dtmf: { digits } };
+}
 
 function describe(type: string): string {
   if (type === "endCall") return "End the call once the conversation is complete.";
+  if (type === "dtmf") return "Press keys on the phone keypad, for example to navigate an automated phone menu.";
   if (type === "voicemail") return "Leave a voicemail message when you determine the call reached voicemail.";
   return `Perform the ${type} action.`;
 }

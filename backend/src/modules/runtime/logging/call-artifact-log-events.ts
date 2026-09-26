@@ -45,6 +45,9 @@ export const CALL_ARTIFACT_LOG_EVENT_TYPES = [
   "voicemail.audio.failed",
   "voicemail.delivery.completed",
   "voicemail.delivery.failed",
+  // A DTMF Tool pressing keys on the caller's leg.
+  "dtmf.sent",
+  "dtmf.failed",
 ] as const;
 
 export type CallArtifactLogEventType = (typeof CALL_ARTIFACT_LOG_EVENT_TYPES)[number];
@@ -136,6 +139,9 @@ const PAYLOAD_ALLOWLIST: Readonly<Record<CallArtifactLogEventType, readonly stri
   "voicemail.audio.failed": ["fallback"],
   "voicemail.delivery.completed": ["source", "cue"],
   "voicemail.delivery.failed": ["source"],
+  // How many keys, never which: keypad input is where PINs and card numbers go.
+  "dtmf.sent": ["digitCount"],
+  "dtmf.failed": ["digitCount"],
 };
 
 const MAX_STRING_LENGTH = 256;

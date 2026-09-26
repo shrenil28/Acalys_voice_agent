@@ -83,7 +83,8 @@ a structural change and is not double-reported as a value change.
 | `voicemail` (`custom`, `assistant`, `skip`) | yes | exact admitted Tool version | executes: speaks the strictly-rendered message -- the Tool's script, or the admitted Assistant version's `voicemailMessage` in `assistant` mode -- or nothing for `skip`, then ends the Call as `voicemail` and records a `machine` answer when none was observed first |
 | `voicemail` (`assistant` mode with no message authored) | yes | exact admitted Tool version | admission-refused `voicemail_assistant_message_empty`: the Assistant has no message, and reaching a mailbox to record silence is worse than not dialling |
 | `voicemail` (`beepDetection: true`) | yes | exact admitted Tool version | yes; the runtime analyses the callee's audio and leaves the message at the beep, after 1.5 s of end-of-greeting silence, or after 20 s, with barge-in off while it waits |
-| `transferCall`, `dtmf`, `sms`, `sipRequest` | yes | exact admitted Tool version | admission-refused pending telephony transport |
+| `dtmf` | yes | exact admitted Tool version | executes on phone Calls: one validated `digits` argument (0-9, *, #, A-D, `w` = 0.5 s pause, at most 32), sent as RTP telephone-events (RFC 4733) at 250 ms per key, after the Tool's start line and before the model hears the result; not stopped by barge-in; at most 10 requests a minute and 256 keys a Call; logged by count, never by value. Refused on web Calls at runtime; `sendViaSipInfo: true` is admission-refused (`dtmf_sip_info_unsupported`) |
+| `transferCall`, `sms`, `sipRequest` | yes | exact admitted Tool version | admission-refused pending telephony transport |
 | `query` | yes | exact admitted Tool version | admission-refused pending Files/Knowledge Base runtime |
 | `mcp` and provider integrations | yes | exact admitted Tool version | admission-refused pending typed provider adapters |
 

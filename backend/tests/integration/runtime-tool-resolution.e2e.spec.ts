@@ -1015,6 +1015,17 @@ describe.sequential("runtime tool resolution", () => {
     })]);
   });
 
+  it("resolves a DTMF Tool, and refuses one that asks for SIP INFO the media plane cannot send", async () => {
+    const keypad = await publishedTool("press_keys", "dtmf", undefined, undefined, {}, { dtmf: { sendViaSipInfo: false } });
+    const info = await publishedTool("press_keys_info", "dtmf", undefined, undefined, {}, { dtmf: { sendViaSipInfo: true } });
+    const callId = await callUsing([keypad.id, info.id], "Keypad Assistant");
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.control).toEqual([expect.objectContaining({ toolId: keypad.id, name: "press_keys", control: { kind: "dtmf" } })]);
+    expect(resolved.unresolvable).toEqual([
+      expect.objectContaining({ toolId: info.id, reason: "dtmf_sip_info_unsupported" }),
+    ]);
+  });
+
   it("resolves a voicemail Tool with beep detection, which the runtime's own audio analysis honours", async () => {
     const withBeep = await publishedTool("vm_beep", "voicemail", undefined, undefined, {}, {
       voicemail: { mode: "custom", script: "Hi.", beepDetection: true },
