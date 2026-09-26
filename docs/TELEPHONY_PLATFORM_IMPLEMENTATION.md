@@ -175,7 +175,14 @@ binding, and deprovisioning must retain a binding that live Calls still referenc
   ends through the runtime's participant-left path. LiveKit's hard limit is the Assistant's
   maximum duration plus 30s, so the Assistant ends gracefully first.
 - [ ] Answering-machine evidence and voicemail behaviour.
-- [ ] Per-organization rate, concurrency, destination, and spend controls.
+- [x] Per-organization rate, concurrency, destination, and spend controls: operator-set
+  policies (migration 0110, `telephony:outbound:policy` CLI, audited; see
+  `docs/RUNBOOK_OUTBOUND_CALLING.md`). They are off by default, and `+1`-only by default, with
+  premium-rate and satellite ranges always refused. A calls-per-minute rate holds excess dials
+  for retry. A daily outbound-minutes budget reserves each dial's maximum duration and settles
+  to connected minutes when the Call ends. Admission refuses early without echoing the number,
+  and the dial re-checks authoritatively under a per-organization row lock. Concurrency remains
+  the shared organization allocation.
 - [ ] Twilio sandbox and real-PSTN certification.
 
 ### T4 — Carrier event ledger and billing facts

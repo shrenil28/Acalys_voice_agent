@@ -1237,3 +1237,18 @@ describe("Outbound dial attempts migration (0109)", () => {
     expect(outboundDialAttemptsSql).toContain("parent_type NOT IN ('webCall', 'outboundPhoneCall')");
   });
 });
+
+const outboundCallingPoliciesSql = await readFile(
+  new URL("../../migrations/0110_organization_outbound_calling_policies.sql", import.meta.url),
+  "utf8",
+);
+
+describe("Outbound calling policies migration (0110)", () => {
+  it("defaults to disabled, +1 only, with bounded rate and daily minutes", () => {
+    expect(outboundCallingPoliciesSql).toContain("enabled boolean NOT NULL DEFAULT false");
+    expect(outboundCallingPoliciesSql).toContain("allowed_country_codes text[] NOT NULL DEFAULT ARRAY['1']");
+    expect(outboundCallingPoliciesSql).toContain("calls_per_minute BETWEEN 1 AND 1000");
+    expect(outboundCallingPoliciesSql).toContain("daily_minutes_cap BETWEEN 1 AND 1000000");
+    expect(outboundCallingPoliciesSql).toContain("outbound_country_codes_valid(allowed_country_codes)");
+  });
+});

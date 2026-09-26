@@ -1,0 +1,170 @@
+import { and, eq, sql } from "drizzle-orm";
+import type { Database } from "../../../common/db/database.js";
+import { organizationOutboundCallingPolicies } from "../../../common/db/schema.js";
+import { ApiError } from "../../../common/errors/api-error.js";
+
+/**
+ * Per-organization outbound calling controls (migration 0110).
+ *
+ * Checked twice. Admission refuses early with a clear reason; the dial checks again,
+ * authoritatively, under a row lock on the organization's policy -- a Call scheduled last week
+ * is dialed under the policy in force now, and two dials racing each other cannot both fit into
+ * the last minute of a budget.
+ */
+
+type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
+type Policy = typeof organizationOutboundCallingPolicies.$inferSelect;
+
+/**
+ * Destinations refused regardless of an organization's allowlist: premium-rate and satellite or
+ * international-network ranges, the classic toll-fraud targets. Country calling codes are
+ * prefix-free, so a prefix match is exact.
+ */
+export const BLOCKED_DESTINATION_PREFIXES: readonly string[] = [
+  "+1900", // NANP premium rate
+  "+1976", // NANP historic premium exchange
+  "+870", // Inmarsat
+  "+881", // Global Mobile Satellite System
+  "+882", // International networks
+  "+883", // International networks
+  "+888", // Telecommunications for disaster relief (OCHA)
+  "+979", // International premium rate service
+];
+
+const E164 = /^\+[1-9][0-9]{6,14}$/;
+
+export type DestinationRefusal = "not_e164" | "blocked_range" | "country_not_allowed";
+
+export function destinationRefusal(destination: string, allowedCountryCodes: readonly string[]): DestinationRefusal | null {
+  if (!E164.test(destination)) return "not_e164";
+  if (BLOCKED_DESTINATION_PREFIXES.some((prefix) => destination.startsWith(prefix))) return "blocked_range";
+  if (!allowedCountryCodes.some((code) => destination.startsWith(`+${code}`))) return "country_not_allowed";
+  return null;
+}
+
+async function readPolicyTx(tx: Transaction, orgId: string, lock: boolean): Promise<Policy | undefined> {
+  const query = tx.select().from(organizationOutboundCallingPolicies)
+    .where(eq(organizationOutboundCallingPolicies.orgId, orgId)).limit(1);
+  const [policy] = lock ? await query.for("update") : await query;
+  return policy;
+}
+
+function notEnabled(): ApiError {
+  return new ApiError(
+    403,
+    "OUTBOUND_CALLING_NOT_ENABLED",
+    "Outbound phone calling is not enabled for this organization.",
+  );
+}
+
+/** The reason (and which customer), never the number: that is already in the caller's request. */
+function refused(reason: DestinationRefusal, index?: number): ApiError {
+  return new ApiError(
+    422,
+    "OUTBOUND_DESTINATION_NOT_ALLOWED",
+    "This destination cannot be dialed under the organization's outbound calling policy.",
+    index === undefined ? { reason } : { reason, index },
+  );
+}
+
+/** Admission: the organization may dial, and every destination is allowed. */
+export async function assertOutboundAdmissionTx(tx: Transaction, orgId: string, destinations: readonly string[]): Promise<void> {
+  const policy = await readPolicyTx(tx, orgId, false);
+  if (!policy?.enabled) throw notEnabled();
+  destinations.forEach((destination, index) => {
+    const reason = destinationRefusal(destination, policy.allowedCountryCodes);
+    if (reason) throw refused(reason, index);
+  });
+}
+
+/**
+ * The authoritative check at dial time, reserving the dial's maximum duration against today's
+ * budget. Serialized per organization by the policy row lock, held until the caller's
+ * transaction (which inserts the dial attempt) commits.
+ */
+export async function reserveOutboundDialTx(tx: Transaction, input: {
+  orgId: string;
+  destination: string;
+  maxCallDurationSeconds: number;
+}): Promise<void> {
+  const policy = await readPolicyTx(tx, input.orgId, true);
+  if (!policy?.enabled) throw notEnabled();
+  const reason = destinationRefusal(input.destination, policy.allowedCountryCodes);
+  if (reason) throw refused(reason);
+
+  const [usage] = await tx.execute(sql`
+    SELECT
+      count(*) FILTER (WHERE attempt.created_at > clock_timestamp() - interval '1 minute')::int AS "lastMinute",
+      COALESCE(sum(
+        CASE
+          WHEN attempt.state IN ('awaiting_runtime', 'dialing')
+            THEN ceil(attempt.max_call_duration_seconds / 60.0)
+          WHEN attempt.state = 'answered' AND call.ended_at IS NOT NULL
+            THEN ceil(GREATEST(extract(epoch FROM call.ended_at - attempt.answered_at), 0) / 60.0)
+          WHEN attempt.state = 'answered'
+            THEN ceil(attempt.max_call_duration_seconds / 60.0)
+          ELSE 0
+        END
+      ) FILTER (WHERE attempt.created_at >= date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 0)::int
+        AS "minutesToday"
+    FROM call_outbound_dial_attempts attempt
+    JOIN calls call ON call.org_id = attempt.org_id AND call.id = attempt.call_id
+    WHERE attempt.org_id = ${input.orgId}
+      AND attempt.created_at >= LEAST(
+        clock_timestamp() - interval '1 minute',
+        date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+      )
+  `) as unknown as Array<{ lastMinute: number; minutesToday: number }>;
+
+  if ((usage?.lastMinute ?? 0) >= policy.callsPerMinute) {
+    throw new ApiError(
+      429,
+      "OUTBOUND_RATE_LIMITED",
+      "The organization's outbound dial rate was reached; the Call will be retried.",
+      {},
+      true,
+    );
+  }
+  const reserving = Math.ceil(input.maxCallDurationSeconds / 60);
+  if ((usage?.minutesToday ?? 0) + reserving > policy.dailyMinutesCap) {
+    throw new ApiError(
+      422,
+      "OUTBOUND_DAILY_MINUTES_EXHAUSTED",
+      "The organization's daily outbound minutes are used up.",
+      { dailyMinutesCap: policy.dailyMinutesCap },
+    );
+  }
+}
+
+/** Operator write, used by the policy CLI. */
+export async function upsertOutboundCallingPolicy(db: Database["db"], input: {
+  orgId: string;
+  updatedBy: string;
+  enabled?: boolean;
+  allowedCountryCodes?: string[];
+  callsPerMinute?: number;
+  dailyMinutesCap?: number;
+}): Promise<Policy> {
+  const values = {
+    ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+    ...(input.allowedCountryCodes ? { allowedCountryCodes: input.allowedCountryCodes } : {}),
+    ...(input.callsPerMinute !== undefined ? { callsPerMinute: input.callsPerMinute } : {}),
+    ...(input.dailyMinutesCap !== undefined ? { dailyMinutesCap: input.dailyMinutesCap } : {}),
+  };
+  const [row] = await db.insert(organizationOutboundCallingPolicies).values({
+    orgId: input.orgId,
+    updatedBy: input.updatedBy,
+    allowedCountryCodes: input.allowedCountryCodes ?? ["1"],
+    ...values,
+  }).onConflictDoUpdate({
+    target: organizationOutboundCallingPolicies.orgId,
+    set: { ...values, updatedBy: input.updatedBy, updatedAt: sql`clock_timestamp()` },
+  }).returning();
+  return row!;
+}
+
+export async function readOutboundCallingPolicy(db: Database["db"], orgId: string): Promise<Policy | undefined> {
+  const [row] = await db.select().from(organizationOutboundCallingPolicies)
+    .where(and(eq(organizationOutboundCallingPolicies.orgId, orgId))).limit(1);
+  return row;
+}

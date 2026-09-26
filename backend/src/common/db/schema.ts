@@ -1688,6 +1688,17 @@ export const runtimeSessions = pgTable(
   ],
 );
 
+/** Operator-set outbound calling policy per organization (0110). Absent or disabled refuses. */
+export const organizationOutboundCallingPolicies = pgTable("organization_outbound_calling_policies", {
+  orgId: text("org_id").primaryKey().references(() => organizations.id, { onDelete: "cascade" }),
+  enabled: boolean("enabled").notNull().default(false),
+  allowedCountryCodes: text("allowed_country_codes").array().notNull(),
+  callsPerMinute: integer("calls_per_minute").notNull().default(10),
+  dailyMinutesCap: integer("daily_minutes_cap").notNull().default(60),
+  updatedBy: text("updated_by").notNull(),
+  ...timestamps,
+});
+
 /**
  * At most one PSTN dial per outbound Call (0109): frozen trunk, caller ID, destination and
  * deterministic participant identity, with intent committed before the provider is asked.

@@ -19,6 +19,7 @@ import {
   type OutboundDialOutcome,
 } from "./outbound-dial.port.js";
 import { enqueueOutboundTrunkEnsureTx } from "./outbound-trunk-jobs.js";
+import { reserveOutboundDialTx } from "./outbound-calling-policy.js";
 
 type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
 type Attempt = typeof callOutboundDialAttempts.$inferSelect;
@@ -132,6 +133,10 @@ export class OutboundDialService {
     )).limit(1).for("share");
     if (!binding?.livekitTrunkId) throw new OutboundTrunkNotReadyError(input.orgId, call.telephonyProviderAccountId);
 
+    const maxCallDurationSeconds = Math.min(86_400, input.maxDurationSeconds + MAX_DURATION_GRACE_SECONDS);
+    // Policy in force NOW, with this dial's worst case reserved against today's budget.
+    await reserveOutboundDialTx(tx, { orgId: input.orgId, destination, maxCallDurationSeconds });
+
     const [created] = await tx.insert(callOutboundDialAttempts).values({
       id: newId("callOutboundDialAttempt"),
       orgId: input.orgId,
@@ -143,7 +148,7 @@ export class OutboundDialService {
       callerNumber: call.callerNumber,
       participantIdentity: `acalys-dial-${input.callId}`,
       ringingTimeoutSeconds: env().TELEPHONY_OUTBOUND_RINGING_TIMEOUT_SECONDS,
-      maxCallDurationSeconds: Math.min(86_400, input.maxDurationSeconds + MAX_DURATION_GRACE_SECONDS),
+      maxCallDurationSeconds,
     }).returning();
     return created!;
   }

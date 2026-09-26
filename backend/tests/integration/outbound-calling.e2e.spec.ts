@@ -169,6 +169,12 @@ describe.sequential("outbound phone calling", () => {
       INSERT INTO phone_numbers (id, org_id, provider, number, name, registration_status, telephony_provider_account_id)
       VALUES (${phoneNumberId}, ${orgId}, 'twilio', ${callerNumber}, 'Outbound line', 'requires_setup', ${accountId})
     `;
+    // The operator's enablement, generous enough that only the policy cases below meet a limit.
+    await sql`
+      INSERT INTO organization_outbound_calling_policies
+        (org_id, enabled, allowed_country_codes, calls_per_minute, daily_minutes_cap, updated_by)
+      VALUES (${orgId}, true, ARRAY['1'], 1000, 100000, 'integration-operator')
+    `;
     bindingId = "lkout_outbound_calls";
     const revision = outboundTrunkSpecRevision(desiredOutboundTrunkSpec({
       bindingId, provider: "twilio", callerNumbers: [callerNumber], secretGeneration: 1,
@@ -329,6 +335,89 @@ describe.sequential("outbound phone calling", () => {
     }
   });
 
+
+  describe("organization policy", () => {
+    const setPolicy = (values: { enabled?: boolean; callsPerMinute?: number; dailyMinutesCap?: number }) => sql`
+      UPDATE organization_outbound_calling_policies
+         SET enabled = ${values.enabled ?? true},
+             calls_per_minute = ${values.callsPerMinute ?? 1000},
+             daily_minutes_cap = ${values.dailyMinutesCap ?? 100000},
+             updated_at = clock_timestamp()
+       WHERE org_id = ${orgId}`;
+
+    const refusedAtAdmission = async (destination: string) => {
+      const response = await inject({
+        method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+        payload: { assistantId, phoneNumberId, customer: { number: destination } },
+      });
+      return { status: response.statusCode, error: response.json().error };
+    };
+
+    it("refuses an organization that has not been enabled", async () => {
+      await setPolicy({ enabled: false });
+      try {
+        expect(await refusedAtAdmission("+14155550201")).toMatchObject({
+          status: 403, error: { code: "OUTBOUND_CALLING_NOT_ENABLED" },
+        });
+      } finally {
+        await setPolicy({});
+      }
+    });
+
+    it("refuses countries outside the allowlist and blocked ranges inside it, without echoing the number", async () => {
+      const foreign = await refusedAtAdmission("+447700900123");
+      expect(foreign).toMatchObject({ status: 422, error: { code: "OUTBOUND_DESTINATION_NOT_ALLOWED", details: { reason: "country_not_allowed", index: 0 } } });
+      expect(JSON.stringify(foreign)).not.toContain("447700900123");
+      expect(await refusedAtAdmission("+19005550123")).toMatchObject({
+        status: 422, error: { details: { reason: "blocked_range" } },
+      });
+    });
+
+    it("re-checks at dial time: a policy withdrawn after admission stops the dial", async () => {
+      const callId = await placeCall("+14155550211");
+      await setPolicy({ enabled: false });
+      try {
+        await tick();
+        expect(await attemptRow(callId)).toBeUndefined();
+        expect(await sessionFor(callId)).toBeUndefined();
+        const [attempt] = await sql`SELECT failure_code FROM call_dispatch_attempts WHERE call_id = ${callId}`;
+        expect(attempt!.failure_code).toBe("OUTBOUND_CALLING_NOT_ENABLED");
+      } finally {
+        await setPolicy({});
+      }
+    });
+
+    it("holds dials beyond the per-minute rate for retry", async () => {
+      const [recent] = await sql`SELECT count(*)::int AS n FROM call_outbound_dial_attempts
+                                  WHERE org_id = ${orgId} AND created_at > clock_timestamp() - interval '1 minute'`;
+      await setPolicy({ callsPerMinute: Math.max(1, recent!.n) });
+      try {
+        const callId = await placeCall("+14155550221");
+        await tick();
+        expect(await attemptRow(callId)).toBeUndefined();
+        const [job] = await sql`SELECT state FROM call_dispatch_jobs WHERE call_id = ${callId}`;
+        expect(job!.state).toBe("retry_wait");
+      } finally {
+        await setPolicy({});
+      }
+    });
+
+    it("refuses a dial whose worst case no longer fits today's minutes", async () => {
+      // Each dial reserves its maximum (600s + 30s grace = 11 minutes) until its Call settles.
+      await setPolicy({ dailyMinutesCap: 1 });
+      try {
+        const callId = await placeCall("+14155550231");
+        await tick();
+        expect(await attemptRow(callId)).toBeUndefined();
+        const [attempt] = await sql`SELECT failure_code FROM call_dispatch_attempts WHERE call_id = ${callId}`;
+        expect(attempt!.failure_code).toBe("OUTBOUND_DAILY_MINUTES_EXHAUSTED");
+      } finally {
+        await setPolicy({});
+      }
+    });
+  });
+
+  // Last: it leaves the shared binding irreversibly deprovisioning.
   it("keeps a trunk that a live Call still uses", async () => {
     const callId = await placeCall("+14155550171");
     await dispatchedAndClaimed(callId);

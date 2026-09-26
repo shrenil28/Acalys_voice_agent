@@ -1,5 +1,6 @@
 import { Inject, Injectable, Logger } from "@nestjs/common";
 import { telephonySupports } from "../telephony/providers/telephony-provider-specs.js";
+import { assertOutboundAdmissionTx } from "../telephony/outbound/outbound-calling-policy.js";
 import { CALL_TRANSPORT_PROVIDER, type CallTransportProvider } from "./call-transport-provider.js";
 import { ARRIVAL_TRUTH_VERSION } from "../runtime/arrivals/arrival-identity.js";
 import { and, asc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
@@ -360,6 +361,10 @@ export class CallService {
     const telephony = isWeb
       ? null
       : await this.assertPhoneNumberTx(tx, orgId, input.phoneNumberId!);
+    if (!isWeb && this.transport.capabilities.outboundPhoneCallerSource === "carrier_account") {
+      // Early and legible; the dial re-checks authoritatively under the policy in force then.
+      await assertOutboundAdmissionTx(tx, orgId, customers.map((customer) => customer?.number ?? ""));
+    }
     const target = await this.resolveTargetTx(tx, orgId, input, context.principal);
     const assistantId = target.assistantId;
 
