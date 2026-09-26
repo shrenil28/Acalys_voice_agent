@@ -63,9 +63,11 @@ const TWILIO: TelephonyProviderSpec = {
     sipUriRegistration: { status: "unavailable", reasonCode: "not_implemented" },
     sipTrunkRegistration: { status: "unavailable", reasonCode: "not_implemented" },
     inboundVoice: { status: "implemented" },
+    // Placed through the outbound trunk (T2) by the durable dial (T3). Deployments still switch it on
+    // with TELEPHONY_OUTBOUND_ENABLED; real-PSTN certification is recorded separately.
+    outboundVoice: { status: "implemented" },
     // Each of these stays unavailable until its own ledger checkpoint lands its adapter. Storing
-    // an SMS flag or accepting an outbound Call shape is not an adapter.
-    outboundVoice: { status: "unavailable", reasonCode: "not_implemented" },
+    // an SMS flag is not an adapter.
     voiceStatusCallbacks: { status: "implemented" },
     answeringMachineDetection: { status: "unavailable", reasonCode: "not_implemented" },
     dtmf: { status: "unavailable", reasonCode: "not_implemented" },

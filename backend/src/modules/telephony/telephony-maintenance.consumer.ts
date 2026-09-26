@@ -11,7 +11,9 @@ import {
   TELEPHONY_NUMBER_DEPROVISION_JOB_KIND,
   TELEPHONY_OUTBOUND_TRUNK_APPLY_JOB_KIND,
   TELEPHONY_OUTBOUND_TRUNK_DEPROVISION_JOB_KIND,
+  TELEPHONY_OUTBOUND_TRUNK_ENSURE_JOB_KIND,
 } from "./telephony-jobs.js";
+import { ApiError } from "../../common/errors/api-error.js";
 import { OutboundTrunkBindingService } from "./outbound/outbound-trunk-binding.service.js";
 import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.service.js";
 
@@ -105,6 +107,7 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     await this.reconcileBindings(config.TELEPHONY_SIP_RECONCILE_INTERVAL_MS);
     await this.consumeOutboundTrunk(workerId, TELEPHONY_OUTBOUND_TRUNK_APPLY_JOB_KIND);
     await this.consumeOutboundTrunk(workerId, TELEPHONY_OUTBOUND_TRUNK_DEPROVISION_JOB_KIND);
+    await this.consumeOutboundTrunkEnsure(workerId);
     await this.reconcileOutboundTrunks(config.TELEPHONY_SIP_RECONCILE_INTERVAL_MS);
     await this.settleUnanswered(config.TELEPHONY_ANSWER_SETTLE_TIMEOUT_SECONDS);
     await this.settleUnbridged(config.TELEPHONY_BRIDGE_SETTLE_TIMEOUT_SECONDS);
@@ -236,6 +239,31 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
         code: "worker_fault",
         message: error instanceof Error ? error.name : "unknown",
         retryable: true,
+      }).catch(() => {});
+    }
+  }
+
+  /** A Call needed an outbound path that did not exist yet; create it, then apply it. */
+  private async consumeOutboundTrunkEnsure(workerId: string): Promise<void> {
+    const claim = await this.jobs.claimNext(TELEPHONY_OUTBOUND_TRUNK_ENSURE_JOB_KIND, workerId, { leaseMs: 60_000 });
+    if (!claim) return;
+    try {
+      const accountId = typeof claim.payload.accountId === "string" ? claim.payload.accountId : null;
+      if (!accountId) {
+        await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+          code: "invalid_payload", message: "Outbound trunk ensure payload has no accountId.", retryable: false,
+        });
+        return;
+      }
+      const { bindingId } = await this.outbound.ensureForAccount(claim.orgId, accountId);
+      await this.jobs.reportSuccess(claim.orgId, claim.jobId, claim.leaseToken, { bindingId });
+    } catch (error) {
+      // A refusal (no caller number, provider unavailable, account gone) will not change on retry.
+      const refusal = error instanceof ApiError && !error.retryable && error.statusCode < 500;
+      await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+        code: error instanceof ApiError ? error.code.toLowerCase() : "worker_fault",
+        message: error instanceof Error ? error.name : "unknown",
+        retryable: !refusal,
       }).catch(() => {});
     }
   }

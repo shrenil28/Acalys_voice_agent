@@ -50,7 +50,10 @@ function dialingTransport(runtime: RuntimeProvisioningService): CallTransportPro
     ? new LiveKitWebCallTransportProvider(runtime)
     : new StubCallTransportProvider();
   return {
-    capabilities: { ...real.capabilities, outboundPhone: "supported" },
+    // Deliberately not spread: the real transport now also names where a caller ID must come
+    // from, and these suites stand in for a dialer that accepts any registered number. The
+    // outbound suite builds the real dialing transport itself.
+    capabilities: { idempotentDispatch: real.capabilities.idempotentDispatch, outboundPhone: "supported" },
     dispatch: (input) => real.dispatch(input),
     getStatus: (input) => real.getStatus(input),
     cancel: (input) => real.cancel(input),

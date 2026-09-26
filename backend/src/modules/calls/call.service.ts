@@ -1,4 +1,5 @@
 import { Inject, Injectable, Logger } from "@nestjs/common";
+import { telephonySupports } from "../telephony/providers/telephony-provider-specs.js";
 import { CALL_TRANSPORT_PROVIDER, type CallTransportProvider } from "./call-transport-provider.js";
 import { ARRIVAL_TRUTH_VERSION } from "../runtime/arrivals/arrival-identity.js";
 import { and, asc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
@@ -1040,7 +1041,19 @@ export class CallService {
       isNull(phoneNumbers.deletedAt),
     )).limit(1).for("share");
     if (!row) throw Errors.notFound("phone_number");
-    if (row.registrationStatus === "requires_setup") {
+    if (this.transport.capabilities.outboundPhoneCallerSource === "carrier_account") {
+      /**
+       * A transport that dials through a SIP trunk authenticates with the number's carrier
+       * account, so only a registered, account-backed number of a provider whose outbound
+       * adapter exists can place a call. A legacy registration holds no credentials at all.
+       */
+      if (row.registrationStatus !== "requires_setup" || row.telephonyProviderAccountId === null) {
+        throw Errors.conflict("PHONE_NUMBER_NOT_DIALABLE", "This number is not backed by a carrier account that can place calls.");
+      }
+      if (!telephonySupports(row.provider, "outboundVoice")) {
+        throw Errors.conflict("PHONE_NUMBER_NOT_DIALABLE", "Outbound calling is not available for this number's provider.");
+      }
+    } else if (row.registrationStatus === "requires_setup") {
       throw Errors.conflict("PHONE_NUMBER_NOT_ACTIVE", "Provider routing must be connected before this number can place calls.");
     }
     if (row.telephonyProviderAccountId === null) {

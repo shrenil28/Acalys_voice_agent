@@ -1211,3 +1211,29 @@ describe("Outbound trunk bindings migration (0108)", () => {
     expect(outboundTrunkBindingsSql).not.toMatch(/auth_token|account_sid/i);
   });
 });
+
+const outboundDialAttemptsSql = await readFile(
+  new URL("../../migrations/0109_call_outbound_dial_attempts.sql", import.meta.url),
+  "utf8",
+);
+
+describe("Outbound dial attempts migration (0109)", () => {
+  it("allows at most one dial per Call and one participant identity per dial", () => {
+    expect(outboundDialAttemptsSql).toContain("call_outbound_dial_attempts_call_uidx ON call_outbound_dial_attempts (call_id)");
+    expect(outboundDialAttemptsSql).toContain("call_outbound_dial_attempts_identity_uidx");
+  });
+
+  it("moves forward only, freezes identity, and settles a Call-ended dial as canceled", () => {
+    expect(outboundDialAttemptsSql).toContain("illegal outbound dial transition");
+    expect(outboundDialAttemptsSql).toContain("outbound dial attempt identity is frozen");
+    expect(outboundDialAttemptsSql).toContain("settled outbound dial attempt is immutable");
+    expect(outboundDialAttemptsSql).toContain("SET state = 'canceled'");
+    // No path back to a new dial from an ambiguous one.
+    expect(outboundDialAttemptsSql).not.toMatch(/"outcome_unknown":\s*\[/);
+  });
+
+  it("keeps trunks carrying live Calls and admits outbound phone Calls to runtime sessions", () => {
+    expect(outboundDialAttemptsSql).toContain("outbound trunk binding still carries a live Call");
+    expect(outboundDialAttemptsSql).toContain("parent_type NOT IN ('webCall', 'outboundPhoneCall')");
+  });
+});

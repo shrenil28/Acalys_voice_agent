@@ -74,9 +74,11 @@ describe("provider registry shape", () => {
     for (const provider of ["acalys", "acalys-sip", "vonage", "telnyx", "byo-sip", "missing"]) {
       expect(providerSupportsPhoneNumberRegistration(provider), provider).toBe(false);
     }
+    // The registry says the outbound adapter exists; whether this deployment advertises it is
+    // the catalogue's decision (TELEPHONY_OUTBOUND_ENABLED), asserted in the catalogue suite.
     expect(phoneNumberProviderCapabilities("twilio")).toMatchObject({
       inboundVoice: true,
-      outboundVoice: false,
+      outboundVoice: true,
       sms: false,
     });
   });

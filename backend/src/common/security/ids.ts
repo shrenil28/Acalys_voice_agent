@@ -46,6 +46,7 @@ const PREFIX = {
   livekitSipBinding: "lksip",
   telephonyProviderAccount: "telacct",
   telephonyOutboundTrunkBinding: "lkout",
+  callOutboundDialAttempt: "dial",
   campaign: "camp",
   campaignContact: "cont",
   campaignServerHeader: "camph",

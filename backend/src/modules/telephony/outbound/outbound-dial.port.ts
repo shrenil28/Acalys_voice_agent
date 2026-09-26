@@ -1,0 +1,55 @@
+/**
+ * Placing one PSTN dial into a LiveKit room, and observing what became of it.
+ *
+ * The distinction this port exists to keep is between an outcome the provider REPORTED and one
+ * nobody knows. A SIP status is evidence (the far end answered, was busy, rejected); a timeout
+ * or transport error is not -- the INVITE may be ringing a real phone right now -- so it is
+ * returned as `ambiguous` and resolved only by observing the room for the dial's deterministic
+ * participant identity. Nothing here ever dials twice.
+ */
+
+export type OutboundDialRequest = {
+  readonly trunkId: string;
+  readonly destination: string;
+  readonly roomName: string;
+  readonly participantIdentity: string;
+  readonly callerNumber: string;
+  readonly ringingTimeoutSeconds: number;
+  readonly maxCallDurationSeconds: number;
+};
+
+export type OutboundDialResult =
+  /** The callee picked up; the SIP participant is in the room. */
+  | { readonly kind: "answered"; readonly sipCallId: string | null }
+  /** The far end returned a final SIP status without answering. */
+  | { readonly kind: "rejected"; readonly sipStatusCode: number }
+  /** LiveKit refused the request itself; nothing was dialed. */
+  | { readonly kind: "refused"; readonly code: string }
+  /** No evidence either way. The dial may be in progress. */
+  | { readonly kind: "ambiguous" };
+
+export type DialParticipantObservation =
+  | { readonly kind: "absent" }
+  | { readonly kind: "present"; readonly callStatus: string; readonly carrierCallId: string | null }
+  | { readonly kind: "unknown" };
+
+export interface LiveKitOutboundDialPort {
+  dial(request: OutboundDialRequest): Promise<OutboundDialResult>;
+  observeParticipant(roomName: string, participantIdentity: string): Promise<DialParticipantObservation>;
+}
+
+export type OutboundDialOutcome =
+  | "answered" | "no_answer" | "busy" | "declined" | "invalid_destination" | "failed";
+
+/**
+ * Final SIP responses by what they say about the callee, not by class alone: a 486 is a person
+ * on another call, a 603 is a person who pressed decline, and a 404 is a number that does not
+ * exist -- three different stories for a customer's call log.
+ */
+export function outcomeForSipStatus(sipStatusCode: number): OutboundDialOutcome {
+  if (sipStatusCode === 486 || sipStatusCode === 600) return "busy";
+  if (sipStatusCode === 603 || sipStatusCode === 607) return "declined";
+  if ([408, 480, 487].includes(sipStatusCode)) return "no_answer";
+  if ([404, 410, 484, 485, 604].includes(sipStatusCode)) return "invalid_destination";
+  return "failed";
+}

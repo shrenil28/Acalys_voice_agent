@@ -1,0 +1,343 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { NestFastifyApplication } from "@nestjs/platform-fastify";
+import postgres from "postgres";
+import { createIntegrationAppWith, recreateTestDatabase, sessionCookie } from "../helpers/integration-app.js";
+import { EncryptionService } from "../../src/common/crypto/encryption.service.js";
+import { Database } from "../../src/common/db/database.js";
+import { CALL_TRANSPORT_PROVIDER, type CallTransportProvider } from "../../src/modules/calls/call-transport-provider.js";
+import { CallDispatchOrchestratorService } from "../../src/modules/calls/call-dispatch-orchestrator.service.js";
+import { CallDispatcherService } from "../../src/modules/calls/call-dispatcher.service.js";
+import { LiveKitWebCallTransportProvider } from "../../src/modules/runtime/livekit-web-call-transport.provider.js";
+import { RuntimeExecutionService } from "../../src/modules/runtime/runtime-execution.service.js";
+import { RuntimeProvisioningService } from "../../src/modules/runtime/runtime-provisioning.service.js";
+import { RuntimeToolResolutionService } from "../../src/modules/runtime/runtime-tool-resolution.service.js";
+import type {
+  EnsureRuntimeAgentDispatchInput, EnsureRuntimeRoomInput, MintRuntimeParticipantInput, RuntimeRoomAdapter,
+} from "../../src/modules/runtime/runtime-room-adapter.js";
+import { OutboundDialService } from "../../src/modules/telephony/outbound/outbound-dial.service.js";
+import type {
+  DialParticipantObservation, LiveKitOutboundDialPort, OutboundDialRequest, OutboundDialResult,
+} from "../../src/modules/telephony/outbound/outbound-dial.port.js";
+import { outboundTrunkSecretAad } from "../../src/modules/telephony/outbound/outbound-trunk-aad.js";
+import {
+  carrierTerminationDomain, desiredOutboundTrunkSpec, newOutboundSipPassword, outboundTrunkSpecRevision,
+} from "../../src/modules/telephony/outbound/outbound-trunk-spec.js";
+import { telephonyProviderAccountSecretAad } from "../../src/modules/telephony-provider-accounts/telephony-provider-account-aad.js";
+
+// Outbound calling is a deployment switch; this suite is the deployment that has it on. Hoisted
+// above the imports, because configuration is read (and cached) as the application loads.
+vi.hoisted(() => { process.env.TELEPHONY_OUTBOUND_ENABLED = "true"; });
+
+const RUNTIME_SERVER = "wss://outbound-runtime.test.invalid";
+
+class FakeRoomAdapter implements RuntimeRoomAdapter {
+  readonly provider = "livekit" as const;
+  readonly serverUrl = RUNTIME_SERVER;
+  private dispatches = 0;
+  async ensureRoom(_input: EnsureRuntimeRoomInput): Promise<void> {}
+  async ensureAgentDispatch(_input: EnsureRuntimeAgentDispatchInput): Promise<{ dispatchId: string }> {
+    this.dispatches += 1;
+    return { dispatchId: `AD_outbound_${this.dispatches}` };
+  }
+  async mintParticipant(_input: MintRuntimeParticipantInput) {
+    return { participantToken: "signed-token", expiresAt: new Date("2030-01-01T00:05:00.000Z") };
+  }
+  async deleteAgentDispatch(): Promise<void> {}
+  async deleteRoom(): Promise<void> {}
+}
+
+/** A dialer that records every INVITE it is asked to place and answers as scripted. */
+class FakeDialer implements LiveKitOutboundDialPort {
+  dials: OutboundDialRequest[] = [];
+  result: () => Promise<OutboundDialResult> = async () => ({ kind: "answered", sipCallId: "SCL_answered" });
+  participant: DialParticipantObservation = { kind: "absent" };
+  async dial(request: OutboundDialRequest): Promise<OutboundDialResult> {
+    this.dials.push(request);
+    return this.result();
+  }
+  async observeParticipant(): Promise<DialParticipantObservation> {
+    return this.participant;
+  }
+}
+
+describe.sequential("outbound phone calling", () => {
+  let app: NestFastifyApplication;
+  let sql: ReturnType<typeof postgres>;
+  let cookie: string;
+  let orgId: string;
+  let assistantId: string;
+  let dials: OutboundDialService;
+  let dialer: FakeDialer;
+  let orchestrator: CallDispatchOrchestratorService;
+  let executions: RuntimeExecutionService;
+  let inner: CallTransportProvider;
+  const accountId = "telacct_outbound_calls";
+  const phoneNumberId = "pn_outbound_calls";
+  const callerNumber = "+14155557000";
+  let bindingId: string;
+
+  // Admission reads capabilities through the container's transport; delegate to the real one
+  // built below, once the services it needs exist.
+  const transport: CallTransportProvider = {
+    get capabilities() { return inner.capabilities; },
+    dispatch: (input) => inner.dispatch(input),
+    getStatus: (input) => inner.getStatus(input),
+    cancel: (input) => inner.cancel(input),
+  };
+
+  const inject = (options: any) => app.getHttpAdapter().getInstance().inject(options);
+  const tick = () => orchestrator.runOnce("outbound-orchestrator");
+
+  async function callRow(callId: string) {
+    return (await sql<Array<Record<string, any>>>`SELECT * FROM calls WHERE id = ${callId}`)[0]!;
+  }
+  async function attemptRow(callId: string) {
+    return (await sql<Array<Record<string, any>>>`SELECT * FROM call_outbound_dial_attempts WHERE call_id = ${callId}`)[0];
+  }
+  async function sessionFor(callId: string) {
+    return (await sql<Array<Record<string, any>>>`SELECT * FROM runtime_sessions WHERE call_id = ${callId}`)[0];
+  }
+
+  async function placeCall(destination: string, number = phoneNumberId): Promise<string> {
+    const response = await inject({
+      method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+      payload: { assistantId, phoneNumberId: number, customer: { number: destination } },
+    });
+    expect(response.statusCode, response.body).toBe(201);
+    return response.json().id;
+  }
+
+  /** Dispatch the Call and have a media worker claim its runtime, as the real worker would. */
+  async function dispatchedAndClaimed(callId: string) {
+    await tick();
+    const session = await sessionFor(callId);
+    expect(session?.state).toBe("ready");
+    const claim = await executions.claim(session!.id, "outbound-worker", `job-${callId}`);
+    return {
+      sessionId: session!.id,
+      attempt: claim.attempt,
+      workerId: "outbound-worker",
+      jobId: `job-${callId}`,
+      leaseToken: claim.leaseToken,
+    };
+  }
+
+  beforeAll(async () => {
+    await recreateTestDatabase();
+    app = await createIntegrationAppWith([{ token: CALL_TRANSPORT_PROVIDER, value: transport }]);
+    sql = postgres(process.env.DATABASE_URL!, { max: 4, prepare: false });
+    dials = app.get(OutboundDialService);
+    dialer = new FakeDialer();
+    dials.dialers = async () => dialer;
+    dials.reconcilePollMs = 5;
+    const provisioning = new RuntimeProvisioningService(
+      app.get(Database), new FakeRoomAdapter(), app.get(RuntimeToolResolutionService), undefined, dials,
+    );
+    inner = new LiveKitWebCallTransportProvider(provisioning, dials);
+    orchestrator = new CallDispatchOrchestratorService(app.get(CallDispatcherService), transport, {
+      pollIntervalMs: 1_000, maxClaimsPerTick: 5, maxLocalInFlight: 50, maxConcurrentPerTick: 10,
+      claimLeaseMs: 60_000, heartbeatExtensionMs: 60_000, notFoundDefinitiveThreshold: 3, maxUnconfirmedDwellMs: 60_000,
+    });
+    executions = app.get(RuntimeExecutionService);
+
+    const signup = await inject({
+      method: "POST", url: "/dashboard/v1/auth/signup",
+      payload: { email: "outbound-calls@example.test", password: "correct-horse-battery-staple", organizationName: "Outbound Calls" },
+    });
+    cookie = sessionCookie(signup.headers["set-cookie"]);
+    orgId = signup.json().organization.id;
+    const created = await inject({ method: "POST", url: "/dashboard/v1/assistants", headers: { cookie }, payload: { name: "Outbound" } });
+    assistantId = created.json().id;
+    const published = await inject({
+      method: "POST", url: `/dashboard/v1/assistants/${assistantId}/publish`,
+      headers: { cookie, "if-match": created.headers.etag as string }, payload: {},
+    });
+    expect(published.statusCode).toBe(200);
+
+    const encryption = app.get(EncryptionService);
+    const accountSeal = encryption.encrypt(
+      JSON.stringify({ accountSid: `AC${"f".repeat(32)}`, authToken: "carrier-token" }),
+      telephonyProviderAccountSecretAad(orgId, accountId),
+    );
+    await sql`
+      INSERT INTO telephony_provider_accounts (id, org_id, provider_key, name, normalized_name,
+        secret_ciphertext, secret_iv, secret_tag, encryption_key_version)
+      VALUES (${accountId}, ${orgId}, 'twilio', 'Outbound', 'outbound',
+        ${accountSeal.ciphertext}, ${accountSeal.iv}, ${accountSeal.tag}, ${accountSeal.keyVersion})
+    `;
+    await sql`
+      INSERT INTO phone_numbers (id, org_id, provider, number, name, registration_status, telephony_provider_account_id)
+      VALUES (${phoneNumberId}, ${orgId}, 'twilio', ${callerNumber}, 'Outbound line', 'requires_setup', ${accountId})
+    `;
+    bindingId = "lkout_outbound_calls";
+    const revision = outboundTrunkSpecRevision(desiredOutboundTrunkSpec({
+      bindingId, provider: "twilio", callerNumbers: [callerNumber], secretGeneration: 1,
+    }));
+    const password = encryption.encrypt(newOutboundSipPassword(), outboundTrunkSecretAad(orgId, bindingId));
+    await sql`
+      INSERT INTO telephony_outbound_trunk_bindings (
+        id, org_id, provider_key, telephony_provider_account_id, project_source, project_credential_id,
+        project_server_url, carrier_domain_name, sip_password_ciphertext, sip_password_iv, sip_password_tag,
+        sip_password_key_version, secret_generation, carrier_secret_generation, livekit_secret_generation,
+        desired_revision, observed_revision, status, carrier_trunk_sid, carrier_credential_list_sid, livekit_trunk_id
+      ) VALUES (
+        ${bindingId}, ${orgId}, 'twilio', ${accountId}, 'platform', NULL, ${RUNTIME_SERVER},
+        ${carrierTerminationDomain(bindingId)}, ${password.ciphertext}, ${password.iv}, ${password.tag},
+        ${password.keyVersion}, 1, 1, 1, ${revision}, ${revision}, 'ready', 'TK1', 'CL1', 'ST_outbound'
+      )
+    `;
+  }, 180_000);
+
+  afterAll(async () => {
+    await sql?.end({ timeout: 5 });
+    await app?.close();
+  });
+
+  it("refuses a number no carrier account backs", async () => {
+    await sql`INSERT INTO phone_numbers (id, org_id, provider, number, name)
+              VALUES ('pn_outbound_legacy', ${orgId}, 'twilio', '+14155557001', 'Legacy line')`;
+    const response = await inject({
+      method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+      payload: { assistantId, phoneNumberId: "pn_outbound_legacy", customer: { number: "+14155550199" } },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error.code).toBe("PHONE_NUMBER_NOT_DIALABLE");
+  });
+
+  it("freezes the dial with the runtime, rings only after the agent is in, and answers once", async () => {
+    const callId = await placeCall("+14155550101");
+    expect(await callRow(callId)).toMatchObject({
+      status: "queued", telephony_credential_source: "provider_account", caller_number: callerNumber,
+    });
+
+    const authority = await dispatchedAndClaimed(callId);
+    expect(await attemptRow(callId)).toMatchObject({
+      state: "awaiting_runtime", outbound_trunk_binding_id: bindingId, livekit_trunk_id: "ST_outbound",
+      destination_number: "+14155550101", caller_number: callerNumber, participant_identity: `acalys-dial-${callId}`,
+      ringing_timeout_seconds: 30,
+      // The Assistant's own limit (600s default) plus grace, so LiveKit's hard stop never
+      // pre-empts the Assistant's graceful end.
+      max_call_duration_seconds: 630,
+    });
+    // The agent is not in the room yet from the dial's point of view: nothing was dialed.
+    expect(dialer.dials).toHaveLength(0);
+    await tick();
+    expect((await callRow(callId)).status).toBe("queued");
+
+    let answer!: () => void;
+    dialer.result = () => new Promise((resolve) => { answer = () => resolve({ kind: "answered", sipCallId: "SCL_1" }); });
+    const dialing = dials.dial(authority);
+    await expect.poll(async () => (await attemptRow(callId))?.state).toBe("dialing");
+    await tick();
+    expect((await callRow(callId)).status).toBe("ringing");
+
+    answer();
+    expect(await dialing).toEqual({ kind: "answered", participantIdentity: `acalys-dial-${callId}` });
+    expect(dialer.dials).toHaveLength(1);
+    expect(dialer.dials[0]).toMatchObject({
+      trunkId: "ST_outbound", destination: "+14155550101", callerNumber, participantIdentity: `acalys-dial-${callId}`,
+      roomName: (await sessionFor(callId))!.provider_room_name,
+    });
+    await tick();
+    expect((await callRow(callId)).status).toBe("in-progress");
+
+    // A re-claimed worker (crash, restart) never dials again.
+    expect(await dials.dial(authority)).toMatchObject({ kind: "answered" });
+    expect(dialer.dials).toHaveLength(1);
+
+    await executions.finish(authority, { reason: "participant_left" });
+    await tick();
+    expect(await callRow(callId)).toMatchObject({ status: "ended", ended_reason: "runtime_participant_left" });
+    expect(await attemptRow(callId)).toMatchObject({ state: "answered", livekit_sip_call_id: "SCL_1" });
+  });
+
+  it.each([
+    [486, "busy", "customer_busy"],
+    [480, "no_answer", "customer_did_not_answer"],
+    [603, "declined", "customer_declined"],
+    [404, "invalid_destination", "invalid_destination"],
+  ] as const)("settles SIP %s as %s and ends the Call without the Assistant speaking", async (status, state, reason) => {
+    const callId = await placeCall(`+1415555${String(status).padStart(4, "0")}`);
+    const authority = await dispatchedAndClaimed(callId);
+    dialer.result = async () => ({ kind: "rejected", sipStatusCode: status });
+    expect(await dials.dial(authority)).toEqual({ kind: "not_connected", state });
+    expect(await attemptRow(callId)).toMatchObject({ state, sip_status_code: status });
+    await executions.finish(authority, { reason });
+    await tick();
+    expect(await callRow(callId)).toMatchObject({ status: "ended", ended_reason: `runtime_${reason}` });
+  });
+
+  it("resolves a lost dial response from the room, and never redials it", async () => {
+    const answered = await placeCall("+14155550131");
+    const first = await dispatchedAndClaimed(answered);
+    const before = dialer.dials.length;
+    dialer.result = async () => ({ kind: "ambiguous" });
+    dialer.participant = { kind: "present", callStatus: "active", carrierCallId: "CA_twilio" };
+    expect(await dials.dial(first)).toMatchObject({ kind: "answered" });
+    expect(await attemptRow(answered)).toMatchObject({ state: "answered", carrier_call_id: "CA_twilio" });
+
+    const unknown = await placeCall("+14155550132");
+    const second = await dispatchedAndClaimed(unknown);
+    dialer.participant = { kind: "absent" };
+    expect(await dials.dial(second)).toEqual({ kind: "not_connected", state: "outcome_unknown" });
+    expect(await attemptRow(unknown)).toMatchObject({ state: "outcome_unknown", failure_code: "dial_outcome_unknown" });
+    expect(dialer.dials.length - before).toBe(2);
+    // Asking again settles on what is recorded; it does not place a second INVITE.
+    expect(await dials.dial(second).catch(() => "authority")).toEqual({ kind: "not_connected", state: "outcome_unknown" });
+    expect(dialer.dials.length - before).toBe(2);
+  });
+
+  it("recovers a dial whose worker died mid-ring by observing, not dialing", async () => {
+    const callId = await placeCall("+14155550141");
+    const authority = await dispatchedAndClaimed(callId);
+    // The worker committed intent and died before hearing back.
+    await sql`UPDATE call_outbound_dial_attempts SET state = 'dialing', dial_requested_at = clock_timestamp()
+               WHERE call_id = ${callId}`;
+    const before = dialer.dials.length;
+    dialer.participant = { kind: "present", callStatus: "active", carrierCallId: null };
+    expect(await dials.dial(authority)).toMatchObject({ kind: "answered" });
+    expect(dialer.dials.length).toBe(before);
+  });
+
+  it("settles a dial as canceled when its Call is cancelled while ringing", async () => {
+    const callId = await placeCall("+14155550151");
+    const authority = await dispatchedAndClaimed(callId);
+    let answer!: () => void;
+    dialer.result = () => new Promise((resolve) => { answer = () => resolve({ kind: "answered", sipCallId: "SCL_late" }); });
+    const dialing = dials.dial(authority);
+    await expect.poll(async () => (await attemptRow(callId))?.state).toBe("dialing");
+    await app.get(CallDispatcherService).cancelCall(orgId, callId, { actorType: "user", reason: "test.cancel" });
+    expect(await attemptRow(callId)).toMatchObject({ state: "canceled" });
+    answer();
+    // The late answer cannot overwrite the cancellation.
+    expect(await dialing).toEqual({ kind: "not_connected", state: "canceled" });
+  });
+
+  it("asks for the outbound path when it is not ready, without losing that request to the rollback", async () => {
+    await sql`UPDATE telephony_outbound_trunk_bindings SET status = 'provisioning' WHERE id = ${bindingId}`;
+    try {
+      const callId = await placeCall("+14155550161");
+      await tick();
+      expect(await sessionFor(callId)).toBeUndefined();
+      expect(await attemptRow(callId)).toBeUndefined();
+      const jobs = await sql`SELECT count(*)::int AS n FROM durable_jobs
+                              WHERE kind = 'telephony.outbound_trunk.ensure' AND payload->>'accountId' = ${accountId}
+                                AND state IN ('pending', 'leased', 'retry_wait')`;
+      expect(jobs[0]!.n).toBe(1);
+    } finally {
+      await sql`UPDATE telephony_outbound_trunk_bindings SET status = 'ready' WHERE id = ${bindingId}`;
+    }
+  });
+
+  it("keeps a trunk that a live Call still uses", async () => {
+    const callId = await placeCall("+14155550171");
+    await dispatchedAndClaimed(callId);
+    await sql`UPDATE telephony_outbound_trunk_bindings
+                 SET deprovision_requested_at = clock_timestamp(), status = 'deprovisioning' WHERE id = ${bindingId}`;
+    await expect(sql`
+      UPDATE telephony_outbound_trunk_bindings
+         SET status = 'deleted', deleted_at = clock_timestamp(), sip_password_ciphertext = NULL,
+             sip_password_iv = NULL, sip_password_tag = NULL, sip_password_key_version = NULL
+       WHERE id = ${bindingId}`).rejects.toMatchObject({ code: "23503" });
+  });
+});

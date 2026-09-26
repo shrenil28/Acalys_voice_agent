@@ -41,6 +41,7 @@ import { RuntimeDynamicDestinationService } from "../modules/runtime/runtime-dyn
 import { RuntimeSession, type RuntimeSessionEnd } from "../modules/runtime/runtime-session.js";
 import { RuntimeWorkerModule } from "../runtime-worker.module.js";
 import { InboundRuntimeBridgeService } from "../modules/calls/inbound/inbound-runtime-bridge.service.js";
+import { OutboundDialService, type OutboundDialDecision } from "../modules/telephony/outbound/outbound-dial.service.js";
 import { isFrozenRoom, isSipParticipant } from "../modules/calls/inbound/sip-participant.js";
 
 const JobMetadataSchema = z.object({
@@ -260,7 +261,23 @@ async function execute(ctx: JobContext): Promise<void> {
       throw new Error("The admitted runtime Tool set is no longer executable.");
     }
     await ctx.connect(undefined, AutoSubscribe.AUDIO_ONLY);
-    const caller = await waitForCaller(ctx, config.RUNTIME_PARTICIPANT_WAIT_SECONDS * 1_000);
+    /**
+     * An outbound phone Call dials only NOW: the agent is in the room, so the first thing the
+     * callee hears is the Assistant rather than silence. The dial blocks until the callee
+     * answers or the carrier gives a final answer, and the conversation is bound to exactly the
+     * participant that dial created -- never to the first participant that happens to appear,
+     * which during ringing would be a SIP leg nobody has picked up.
+     */
+    let dialedIdentity: string | undefined;
+    if (claim.admission.call?.type === "outboundPhoneCall") {
+      const decision = await application.get(OutboundDialService).dial({
+        sessionId: authority.sessionId,
+        leaseToken: authority.leaseToken,
+      });
+      if (decision.kind !== "answered") throw new DialNotConnected({ reason: DIAL_END_REASONS[decision.state] });
+      dialedIdentity = decision.participantIdentity;
+    }
+    const caller = await waitForCaller(ctx, config.RUNTIME_PARTICIPANT_WAIT_SECONDS * 1_000, dialedIdentity);
     /**
      * `active` means BOTH halves of the bridge are in the room Acalys froze.
      *
@@ -483,7 +500,9 @@ async function execute(ctx: JobContext): Promise<void> {
     }
     outcome = await runtime.waitForEnd();
   } catch (error) {
-    outcome = { reason: "failed", error: error instanceof Error ? error : new Error("Runtime worker execution failed.") };
+    outcome = error instanceof DialNotConnected
+      ? error.end
+      : { reason: "failed", error: error instanceof Error ? error : new Error("Runtime worker execution failed.") };
   } finally {
     /**
      * Converge recording BEFORE terminalizing the execution, while the lease this worker holds
@@ -551,11 +570,34 @@ async function execute(ctx: JobContext): Promise<void> {
   }
 }
 
-async function waitForCaller(ctx: JobContext, timeoutMs: number): Promise<Awaited<ReturnType<JobContext["waitForParticipant"]>>> {
+/** A dial that ended without an answer: the runtime ends with this reason and never speaks. */
+class DialNotConnected extends Error {
+  constructor(readonly end: RuntimeSessionEnd) {
+    super("The outbound dial ended without an answer.");
+    this.name = "DialNotConnected";
+  }
+}
+
+const DIAL_END_REASONS: Record<Exclude<OutboundDialDecision, { kind: "answered" }>["state"], RuntimeSessionEnd["reason"]> = {
+  no_answer: "customer_did_not_answer",
+  busy: "customer_busy",
+  declined: "customer_declined",
+  invalid_destination: "invalid_destination",
+  failed: "dial_failed",
+  outcome_unknown: "dial_outcome_unknown",
+  // Cancelled while ringing: the Call already ended through its own history.
+  canceled: "stopped",
+};
+
+async function waitForCaller(
+  ctx: JobContext,
+  timeoutMs: number,
+  identity?: string,
+): Promise<Awaited<ReturnType<JobContext["waitForParticipant"]>>> {
   let timer: NodeJS.Timeout | null = null;
   try {
     return await Promise.race([
-      ctx.waitForParticipant(),
+      ctx.waitForParticipant(identity),
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => reject(new Error("No caller joined the runtime before the admission deadline.")), timeoutMs);
         timer.unref?.();

@@ -1689,6 +1689,44 @@ export const runtimeSessions = pgTable(
 );
 
 /**
+ * At most one PSTN dial per outbound Call (0109): frozen trunk, caller ID, destination and
+ * deterministic participant identity, with intent committed before the provider is asked.
+ */
+export const callOutboundDialAttempts = pgTable(
+  "call_outbound_dial_attempts",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    runtimeSessionId: text("runtime_session_id").notNull().references(() => runtimeSessions.id, { onDelete: "cascade" }),
+    outboundTrunkBindingId: text("outbound_trunk_binding_id").notNull()
+      .references(() => telephonyOutboundTrunkBindings.id, { onDelete: "restrict" }),
+    livekitTrunkId: text("livekit_trunk_id").notNull(),
+    destinationNumber: text("destination_number").notNull(),
+    callerNumber: text("caller_number").notNull(),
+    participantIdentity: text("participant_identity").notNull(),
+    ringingTimeoutSeconds: integer("ringing_timeout_seconds").notNull(),
+    maxCallDurationSeconds: integer("max_call_duration_seconds").notNull(),
+    state: text("state").$type<
+      | "awaiting_runtime" | "dialing" | "answered"
+      | "no_answer" | "busy" | "declined" | "invalid_destination" | "failed" | "canceled" | "outcome_unknown"
+    >().notNull().default("awaiting_runtime"),
+    sipStatusCode: integer("sip_status_code"),
+    failureCode: text("failure_code"),
+    livekitSipCallId: text("livekit_sip_call_id"),
+    carrierCallId: text("carrier_call_id"),
+    dialRequestedAt: timestamp("dial_requested_at", { withTimezone: true, mode: "date" }),
+    answeredAt: timestamp("answered_at", { withTimezone: true, mode: "date" }),
+    settledAt: timestamp("settled_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("call_outbound_dial_attempts_call_uidx").on(table.callId),
+    uniqueIndex("call_outbound_dial_attempts_identity_uidx").on(table.participantIdentity),
+  ],
+);
+
+/**
  * Durable per-Call artifact truth.
  *
  * `desiredCapture` is derived ONCE from the admitted (frozen) Assistant policy and is then

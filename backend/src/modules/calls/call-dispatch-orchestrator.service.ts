@@ -149,6 +149,13 @@ export class CallDispatchOrchestratorService implements OnModuleDestroy {
         entry.consecutiveNotFoundDefinitive = 0;
         return;
       }
+      if (status.status === "ringing") {
+        await this.dispatcher.acknowledgeDispatched(entry.orgId, entry.jobId, entry.leaseToken, entry.providerDispatchId ?? undefined);
+        await this.dispatcher.reportRinging(entry.orgId, entry.jobId, entry.leaseToken);
+        entry.confirmed = true;
+        entry.consecutiveNotFoundDefinitive = 0;
+        return;
+      }
       if (status.status === "failed") {
         await this.dispatcher.reportFailure(entry.orgId, entry.jobId, entry.leaseToken, {
           code: status.code, message: status.message, retryable: status.retryable,
@@ -185,6 +192,11 @@ export class CallDispatchOrchestratorService implements OnModuleDestroy {
     try {
       if (status.status === "in_progress") {
         await this.dispatcher.reportInProgress(entry.orgId, entry.jobId, entry.leaseToken);
+        entry.consecutiveNotFoundDefinitive = 0;
+        return;
+      }
+      if (status.status === "ringing") {
+        await this.dispatcher.reportRinging(entry.orgId, entry.jobId, entry.leaseToken);
         entry.consecutiveNotFoundDefinitive = 0;
         return;
       }
@@ -244,7 +256,7 @@ export class CallDispatchOrchestratorService implements OnModuleDestroy {
 
     if (requiresStatusPrecheckBeforeRedispatch(capability, preceding)) {
       const precheck = await this.transport.getStatus({ providerIdempotencyKey: claim.providerIdempotencyKey, providerDispatchId: null });
-      if (precheck.status === "in_progress" || precheck.status === "completed") {
+      if (precheck.status === "in_progress" || precheck.status === "ringing" || precheck.status === "completed") {
         this.trackUnconfirmed(claim);
         return;
       }

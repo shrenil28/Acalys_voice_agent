@@ -2,6 +2,7 @@ import { Injectable } from "@nestjs/common";
 import { and, asc, eq } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
 import { providerCatalogEntries } from "../../common/db/schema.js";
+import { env } from "../../config/env.js";
 import {
   providerEntry,
   type PhoneNumberProviderCapabilities,
@@ -80,9 +81,17 @@ export class ProviderCatalogService {
          * an unknown phone row fails closed instead of inheriting a browser default.
          */
         phoneNumberCapabilities: rowKind === "phone"
-          ? entry?.phoneNumberCapabilities ?? UNKNOWN_PHONE_NUMBER_CAPABILITIES
+          ? deploymentPhoneCapabilities(entry?.phoneNumberCapabilities ?? UNKNOWN_PHONE_NUMBER_CAPABILITIES)
           : null,
       };
     });
   }
+}
+
+/**
+ * The registry says which adapters exist; the catalogue says what THIS deployment will do.
+ * Outbound calling is advertised only while the deployment has it switched on.
+ */
+function deploymentPhoneCapabilities(capabilities: PhoneNumberProviderCapabilities): PhoneNumberProviderCapabilities {
+  return { ...capabilities, outboundVoice: capabilities.outboundVoice && env().TELEPHONY_OUTBOUND_ENABLED };
 }

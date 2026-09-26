@@ -151,10 +151,29 @@ binding, and deprovisioning must retain a binding that live Calls still referenc
 
 ### T3 — Outbound calling
 
-- [ ] Durable outbound attempt state machine.
-- [ ] Runtime/room readiness before dialing.
-- [ ] Deterministic SIP participant identity and duplicate-dial prevention.
-- [ ] Ringing, answer, busy, no-answer, cancellation, hangup, and maximum-duration handling.
+- [x] Durable outbound attempt state machine: at most one dial per Call (migration 0109). It is
+  created with the runtime at dispatch, freezing the outbound trunk binding and its LiveKit trunk
+  id, the caller ID, the destination, the ringing window and the maximum duration. It moves
+  forward only (`awaiting_runtime → dialing →` answered or a named non-answer), with evidence
+  checked per state and settled attempts immutable. A trunk binding carrying a live Call cannot
+  be torn down. Outbound calling needs `TELEPHONY_OUTBOUND_ENABLED` (default off) and an
+  account-backed registered number.
+- [x] Runtime/room readiness before dialing: the media worker dials only after it has claimed
+  the runtime and joined the room, then binds the conversation to exactly the dialed participant
+  once it answers. The Assistant never speaks into an unanswered ringing leg. A missing
+  outbound path fails dispatch as retryable and queues an ensure job that survives the rollback.
+- [x] Deterministic SIP participant identity and duplicate-dial prevention: each dial's
+  identity is `acalys-dial-<callId>`, and `dialing` is committed before LiveKit is asked. A lost
+  response, crash or re-claim is resolved by observing the room for that identity, and anything
+  unresolvable ends as `outcome_unknown`. It is never redialed, and redispatch reuses the same
+  runtime and dial.
+- [x] Ringing, answer, busy, no-answer, cancellation, hangup, and maximum-duration handling: the
+  Call moves to `ringing` while dialing and to `in-progress` only on answer. Final SIP statuses
+  map to busy (486/600), declined (603/607), no answer (408/480/487), invalid destination
+  (404/410/484/485/604) or failed, and end the Call without the Assistant speaking. A Call ended
+  while ringing settles its dial as `canceled`, and a late answer cannot overwrite that. Hangup
+  ends through the runtime's participant-left path. LiveKit's hard limit is the Assistant's
+  maximum duration plus 30s, so the Assistant ends gracefully first.
 - [ ] Answering-machine evidence and voicemail behaviour.
 - [ ] Per-organization rate, concurrency, destination, and spend controls.
 - [ ] Twilio sandbox and real-PSTN certification.

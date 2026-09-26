@@ -13,6 +13,7 @@ import { RuntimeExecutionService } from "./runtime-execution.service.js";
 import { UsageModule } from "../usage/usage.module.js";
 import { LiveKitProjectResolver } from "./livekit-project-resolver.service.js";
 import { LiveKitRoomAdapterFactory } from "./livekit-room-adapter.factory.js";
+import { OutboundDialService } from "../telephony/outbound/outbound-dial.service.js";
 import { RuntimeToolResolutionService } from "./runtime-tool-resolution.service.js";
 import { RuntimeSquadResolutionService } from "./runtime-squad-resolution.service.js";
 import { RuntimeDynamicDestinationService } from "./runtime-dynamic-destination.service.js";
@@ -82,6 +83,7 @@ import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
     RuntimeProvisioningService,
     LiveKitProjectResolver,
     LiveKitRoomAdapterFactory,
+    OutboundDialService,
     RuntimeExecutionService,
     RuntimeToolResolutionService,
     RuntimeSquadResolutionService,
@@ -107,6 +109,7 @@ import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
     },
   ],
   exports: [
+    OutboundDialService,
     RUNTIME_ROOM_ADAPTER,
     RECORDING_STORAGE,
     RUNTIME_RECORDING_PROVIDER,

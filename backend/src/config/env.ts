@@ -171,6 +171,13 @@ const EnvSchema = z.object({
    * `campaign-create-body.ts` for why the global limit is not raised instead.
    */
   CAMPAIGN_MAX_CREATE_BODY_BYTES: z.coerce.number().int().min(1_048_576).max(67_108_864).default(16_777_216),
+  /**
+   * Deployment switch for outbound PSTN calling (T3). Off by default: with it off, outbound phone
+   * Calls are refused at admission exactly as before. Each organization must also be enabled.
+   */
+  TELEPHONY_OUTBOUND_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  /** How long an outbound dial may ring before it is settled as not answered. */
+  TELEPHONY_OUTBOUND_RINGING_TIMEOUT_SECONDS: z.coerce.number().int().min(5).max(120).default(30),
   /** How stale a SIP binding's last observation may get before it is checked again. */
   TELEPHONY_SIP_RECONCILE_INTERVAL_MS: z.coerce.number().int().min(30_000).max(3_600_000).default(300_000),
   /**

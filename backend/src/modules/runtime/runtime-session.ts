@@ -115,7 +115,11 @@ export type AdmittedAssistantRuntime = {
 };
 
 export type RuntimeSessionEnd = {
-  reason: "participant_left" | "stopped" | "failed" | "max_duration" | "silence_timeout" | "assistant_ended" | "voicemail";
+  reason:
+    | "participant_left" | "stopped" | "failed" | "max_duration" | "silence_timeout" | "assistant_ended" | "voicemail"
+    /** Outbound phone Calls whose dial ended without an answer; the runtime never spoke. */
+    | "customer_did_not_answer" | "customer_busy" | "customer_declined" | "invalid_destination"
+    | "dial_failed" | "dial_outcome_unknown";
   error?: Error;
   /**
    * What actually refused, when a provider did.
