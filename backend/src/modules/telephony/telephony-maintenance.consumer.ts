@@ -5,6 +5,7 @@ import { DurableJobService, type DurableJobClaim } from "../durable-jobs/durable
 import { InboundCallbackService } from "../calls/inbound/inbound-callback.service.js";
 import { InboundRuntimeBridgeService } from "../calls/inbound/inbound-runtime-bridge.service.js";
 import { CarrierEventLedgerService } from "../calls/inbound/carrier-event-ledger.service.js";
+import { CarrierCallFactsService } from "./carrier-call-facts.service.js";
 import {
   TELEPHONY_NUMBER_PROVISION_JOB_KIND, TelephonyProvisioningService,
 } from "./telephony-provisioning.service.js";
@@ -31,6 +32,7 @@ import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.servi
  * 3. Settling admissions the carrier never came back about, and calls that were answered and
  *    then never bridged.
  * 4. Purging carrier ledger events past their retention.
+ * 5. Reading ended phone Calls' carrier records: final duration, answered-by and price.
  *
  * ## Why none of this is a `setInterval` in the API
  *
@@ -55,6 +57,7 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     private readonly bridge: InboundRuntimeBridgeService,
     private readonly outbound: OutboundTrunkBindingService,
     private readonly carrierEvents: CarrierEventLedgerService,
+    private readonly carrierFacts: CarrierCallFactsService,
   ) {}
 
   onModuleDestroy(): void {
@@ -115,6 +118,14 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     await this.settleUnanswered(config.TELEPHONY_ANSWER_SETTLE_TIMEOUT_SECONDS);
     await this.settleUnbridged(config.TELEPHONY_BRIDGE_SETTLE_TIMEOUT_SECONDS);
     await this.purgeCarrierEvents();
+    await this.collectCarrierFacts();
+  }
+
+  private async collectCarrierFacts(): Promise<void> {
+    const swept = await this.carrierFacts.sweep(50);
+    if (swept.seeded + swept.looked > 0) {
+      this.logger.log({ event: "carrier_call_facts_swept", component: "telephony_maintenance_consumer", ...swept });
+    }
   }
 
   /** A bounded batch per tick; `SKIP LOCKED` keeps replicas from deleting the same rows. */

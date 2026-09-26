@@ -8,6 +8,7 @@ import {
 } from "./inbound-telephony-transport.js";
 import { InboundCallbackService } from "./inbound-callback.service.js";
 import { CarrierEventLedgerService } from "./carrier-event-ledger.service.js";
+import { CarrierCallFactsService } from "../../telephony/carrier-call-facts.service.js";
 import { carrierRawBody, parseCarrierForm } from "./carrier-webhook-body.js";
 
 /**
@@ -33,6 +34,7 @@ export class CarrierWebhookController {
     private readonly ingress: InboundIngressService,
     private readonly callbacks: InboundCallbackService,
     private readonly ledger: CarrierEventLedgerService,
+    private readonly facts: CarrierCallFactsService,
     @Inject(INBOUND_TELEPHONY_TRANSPORT) private readonly transport: InboundTelephonyTransport,
   ) {}
 
@@ -273,6 +275,9 @@ export class CarrierWebhookController {
             providerCallId: event.providerCallId,
             ...event.observation,
           });
+        // What the callback says about the call (duration, SIP code, answered-by) -- unless a
+        // later event already superseded it.
+        if (!superseded) await this.facts.recordCallback(event.provider, event.providerCallId, authenticated.evidence.facts);
         await this.ledger.markProcessed(recorded.id, outcome);
       }
     } catch {

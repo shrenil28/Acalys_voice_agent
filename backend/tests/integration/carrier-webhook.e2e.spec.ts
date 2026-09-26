@@ -11,6 +11,9 @@ import { twilioSignatureBase } from "../../src/modules/calls/inbound/twilio-inbo
 import { InboundCallbackService } from "../../src/modules/calls/inbound/inbound-callback.service.js";
 import { CarrierWebhookController } from "../../src/modules/calls/inbound/carrier-webhook.controller.js";
 import { CarrierEventLedgerService } from "../../src/modules/calls/inbound/carrier-event-ledger.service.js";
+import { CarrierCallFactsService } from "../../src/modules/telephony/carrier-call-facts.service.js";
+import { carrierCallFactsFactory } from "../../src/modules/telephony/providers/telephony-provider-adapters.js";
+import type { CarrierCallLookup } from "../../src/modules/telephony/providers/carrier-call-facts.port.js";
 import {
   INBOUND_TELEPHONY_TRANSPORT, UnavailableInboundTelephonyTransport,
   type InboundAnswerPlan, type InboundTelephonyTransport,
@@ -848,6 +851,137 @@ describe.sequential("carrier webhook boundary", () => {
         expect(purged).toBeGreaterThanOrEqual(1);
         expect(await sql`SELECT id FROM carrier_webhook_events WHERE id = ${expiredId}`).toHaveLength(0);
         expect(await ledgerRows(providerCallId)).not.toHaveLength(0);
+      });
+    });
+
+    describe("carrier call facts", () => {
+      const opened: string[] = [];
+      const answered = async () => {
+        const providerCallId = await answerRequested();
+        opened.push(providerCallId);
+        return providerCallId;
+      };
+      afterEach(async () => {
+        const callbacks = app.get(InboundCallbackService);
+        for (const providerCallId of opened.splice(0)) {
+          const connected = (await stateOf(providerCallId)).state !== "answer_requested";
+          await callbacks.reconcile({
+            provider: "twilio", providerCallId,
+            settlement: connected ? { kind: "answered" } : { kind: "not_answered", code: "test_cleanup" },
+            terminal: { connected, endedReason: "test_cleanup" },
+          });
+        }
+        app.get(CarrierCallFactsService).factsFactory = carrierCallFactsFactory;
+      });
+
+      const factsOf = async (providerCallId: string) => (await sql<Array<Record<string, any>>>`
+        SELECT f.* FROM call_carrier_facts f
+          JOIN inbound_call_admissions a ON a.call_id = f.call_id
+         WHERE a.provider = 'twilio' AND a.provider_call_id = ${providerCallId}`)[0];
+      /** Make a pending row due now, as if its schedule had come round. */
+      const due = (providerCallId: string) => sql`
+        UPDATE call_carrier_facts SET next_fetch_at = clock_timestamp() - interval '1 second'
+         WHERE provider_call_id = ${providerCallId} AND cost_state = 'pending'`;
+      const carrier = (lookup: (sid: string) => Promise<CarrierCallLookup>) => {
+        const asked: string[] = [];
+        app.get(CarrierCallFactsService).factsFactory = () => () => ({
+          lookup: async (sid: string) => { asked.push(sid); return lookup(sid); },
+        });
+        return asked;
+      };
+      const completed = (providerCallId: string, extra: Record<string, string> = {}) => postStatus({
+        CallSid: providerCallId, CallStatus: "completed", CallDuration: "47", SipResponseCode: "200",
+        AnsweredBy: "human", AccountSid: ACCOUNT_SID, SequenceNumber: "5", ...extra,
+      });
+
+      it("records what a callback carried: final status, duration, SIP code and answered-by, never a number", async () => {
+        const providerCallId = await answered();
+        await postStatus({ CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID, SequenceNumber: "1" });
+        expect((await completed(providerCallId, { To: "+14155551000" })).statusCode).toBe(204);
+        const facts = await factsOf(providerCallId);
+        expect(facts).toMatchObject({
+          provider: "twilio", direction: "inbound", provider_call_id: providerCallId, final_status: "completed",
+          duration_seconds: 47, sip_response_code: 200, answered_by: "human", facts_source: "callback",
+          cost_state: "pending", cost_micros: null, org_id: orgId,
+        });
+        expect(JSON.stringify(facts)).not.toContain("+1415");
+      });
+
+      it("reads the carrier's record once the call ended, and a priced cost is final", async () => {
+        const providerCallId = await answered();
+        await postStatus({ CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID, SequenceNumber: "1" });
+        await completed(providerCallId);
+        const asked = carrier(async () => ({
+          kind: "found",
+          record: { status: "completed", durationSeconds: 48, answeredBy: "human", price: { micros: 13_000, currency: "USD" } },
+        }));
+        await due(providerCallId);
+        const swept = await app.get(CarrierCallFactsService).sweep(50);
+        expect(swept.priced).toBeGreaterThanOrEqual(1);
+        expect(asked).toContain(providerCallId);
+        expect(await factsOf(providerCallId)).toMatchObject({
+          // bigint arrives from the driver as a string: exact, never a float.
+          cost_state: "priced", cost_micros: "13000", cost_currency: "USD", duration_seconds: 48,
+          facts_source: "fetch", next_fetch_at: null, fetch_attempts: 1,
+        });
+
+        // The fetched record is authoritative: a late callback does not overwrite it.
+        await completed(providerCallId, { CallDuration: "99", SequenceNumber: "6" });
+        expect((await factsOf(providerCallId))!.duration_seconds).toBe(48);
+        await expect(sql`UPDATE call_carrier_facts SET cost_micros = 1 WHERE provider_call_id = ${providerCallId}`)
+          .rejects.toMatchObject({ code: "23514" });
+      });
+
+      it("keeps asking on a schedule while the carrier has not priced the call", async () => {
+        const providerCallId = await answered();
+        await postStatus({ CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID, SequenceNumber: "1" });
+        await completed(providerCallId);
+        carrier(async () => ({ kind: "found", record: { status: "completed", durationSeconds: 47, answeredBy: null, price: null } }));
+        await due(providerCallId);
+        await app.get(CarrierCallFactsService).sweep(50);
+        const pending = await factsOf(providerCallId);
+        expect(pending).toMatchObject({ cost_state: "pending", fetch_attempts: 1, facts_source: "fetch" });
+        expect(pending!.next_fetch_at.getTime()).toBeGreaterThan(Date.now() + 60_000);
+
+        // Not due yet: a second pass leaves it alone.
+        const asked = carrier(async () => ({ kind: "not_found" }));
+        await app.get(CarrierCallFactsService).sweep(50);
+        expect(asked).not.toContain(providerCallId);
+      });
+
+      it("settles as unavailable, with a reason, when the carrier has no such call", async () => {
+        const providerCallId = await answered();
+        await postStatus({ CallSid: providerCallId, CallStatus: "in-progress", AccountSid: ACCOUNT_SID, SequenceNumber: "1" });
+        await completed(providerCallId);
+        carrier(async () => ({ kind: "not_found" }));
+        await due(providerCallId);
+        await app.get(CarrierCallFactsService).sweep(50);
+        expect(await factsOf(providerCallId)).toMatchObject({
+          cost_state: "unavailable", cost_unavailable_reason: "not_found", cost_micros: null, next_fetch_at: null,
+        });
+      });
+
+      it("seeds an ended phone call no callback described, and never looks up a call still in progress", async () => {
+        // One call at a time: the organization's capacity is shared by every call in this suite.
+        const ended = await answered();
+        await app.get(InboundCallbackService).reconcile({
+          provider: "twilio", providerCallId: ended,
+          settlement: { kind: "not_answered", code: "test" }, terminal: { connected: false, endedReason: "test" },
+        });
+        expect(await factsOf(ended)).toBeUndefined();
+        const live = await answered();
+        await postStatus({ CallSid: live, CallStatus: "in-progress", AccountSid: ACCOUNT_SID, SequenceNumber: "1" });
+        // The live call's callback described it, but nothing about it is final yet.
+        expect(await factsOf(live)).toMatchObject({ final_status: null, cost_state: "pending" });
+        await due(live);
+        const asked = carrier(async () => ({ kind: "not_found" }));
+        await app.get(CarrierCallFactsService).sweep(50);
+        expect(await factsOf(ended)).toMatchObject({ direction: "inbound", provider_call_id: ended, cost_state: "pending" });
+        // Its first look waits for the carrier's record to settle...
+        expect(asked).not.toContain(ended);
+        // ...and a call still in progress is never looked up, however due its row is.
+        expect(asked).not.toContain(live);
+        expect(await factsOf(live)).toMatchObject({ cost_state: "pending", fetch_attempts: 0 });
       });
     });
 

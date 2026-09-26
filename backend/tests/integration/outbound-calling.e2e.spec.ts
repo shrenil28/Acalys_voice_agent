@@ -15,6 +15,8 @@ import type {
   EnsureRuntimeAgentDispatchInput, EnsureRuntimeRoomInput, MintRuntimeParticipantInput, RuntimeRoomAdapter,
 } from "../../src/modules/runtime/runtime-room-adapter.js";
 import { OutboundDialService } from "../../src/modules/telephony/outbound/outbound-dial.service.js";
+import { CarrierCallFactsService } from "../../src/modules/telephony/carrier-call-facts.service.js";
+import { carrierCallFactsFactory } from "../../src/modules/telephony/providers/telephony-provider-adapters.js";
 import type {
   DialParticipantObservation, LiveKitOutboundDialPort, OutboundDialRequest, OutboundDialResult,
 } from "../../src/modules/telephony/outbound/outbound-dial.port.js";
@@ -497,6 +499,57 @@ describe.sequential("outbound phone calling", () => {
                               answer_detection_at = clock_timestamp()
                         WHERE id = ${callId}`).rejects.toMatchObject({ code: "23514" });
       await app.get(CallDispatcherService).cancelCall(orgId, callId, { actorType: "user", reason: "test.cancel" });
+    });
+  });
+
+  describe("carrier call facts", () => {
+    const factsFor = async (callId: string) =>
+      (await sql<Array<Record<string, any>>>`SELECT * FROM call_carrier_facts WHERE call_id = ${callId}`)[0];
+
+    it("seeds an ended outbound call from its dial: the carrier leg's id, or why there is none", async () => {
+      const answeredCall = await placeCall("+14155550191");
+      const authority = await dispatchedAndClaimed(answeredCall);
+      dialer.result = async () => ({ kind: "answered", sipCallId: "SCL_facts" });
+      dialer.participant = { kind: "present", callStatus: "active", carrierCallId: "CA_facts_outbound" };
+      expect(await dials.dial(authority)).toMatchObject({ kind: "answered" });
+      await executions.finish(authority, { reason: "participant_left" });
+      await tick();
+
+      const busyCall = await placeCall("+14155550192");
+      const busyAuthority = await dispatchedAndClaimed(busyCall);
+      dialer.result = async () => ({ kind: "rejected", sipStatusCode: 486 });
+      await dials.dial(busyAuthority);
+      await executions.finish(busyAuthority, { reason: "customer_busy" });
+      await tick();
+
+      const facts = app.get(CarrierCallFactsService);
+      const asked: string[] = [];
+      facts.factsFactory = () => () => ({
+        lookup: async (sid: string) => {
+          asked.push(sid);
+          return { kind: "found", record: { status: "completed", durationSeconds: 12, answeredBy: null, price: { micros: 9_000, currency: "USD" } } };
+        },
+      });
+      try {
+        await facts.sweep(50);
+        expect(await factsFor(answeredCall)).toMatchObject({
+          direction: "outbound", provider: "twilio", provider_call_id: "CA_facts_outbound", cost_state: "pending",
+        });
+        expect(await factsFor(busyCall)).toMatchObject({
+          direction: "outbound", provider_call_id: null, sip_response_code: 486,
+          cost_state: "unavailable", cost_unavailable_reason: "no_carrier_call_id",
+        });
+
+        await sql`UPDATE call_carrier_facts SET next_fetch_at = clock_timestamp() - interval '1 second' WHERE call_id = ${answeredCall}`;
+        await facts.sweep(50);
+        expect(asked).toEqual(["CA_facts_outbound"]);
+        expect(await factsFor(answeredCall)).toMatchObject({
+          cost_state: "priced", cost_micros: "9000", cost_currency: "USD", duration_seconds: 12, final_status: "completed",
+        });
+      } finally {
+        facts.factsFactory = carrierCallFactsFactory;
+        dialer.participant = { kind: "absent" };
+      }
     });
   });
 

@@ -2815,6 +2815,39 @@ export const carrierWebhookEvents = pgTable(
   ],
 );
 
+/**
+ * What the carrier says about one phone Call (0114): final status, duration, SIP code,
+ * answered-by and the carrier's price, from callbacks and a post-call fetch.
+ */
+export const callCarrierFacts = pgTable(
+  "call_carrier_facts",
+  {
+    callId: text("call_id").primaryKey().references(() => calls.id, { onDelete: "cascade" }),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    direction: text("direction").$type<"inbound" | "outbound">().notNull(),
+    providerCallId: text("provider_call_id"),
+    finalStatus: text("final_status"),
+    durationSeconds: integer("duration_seconds"),
+    sipResponseCode: integer("sip_response_code"),
+    answeredBy: text("answered_by"),
+    factsSource: text("facts_source").$type<"callback" | "fetch">(),
+    costState: text("cost_state").$type<"pending" | "priced" | "unavailable">().notNull().default("pending"),
+    costMicros: bigint("cost_micros", { mode: "number" }),
+    costCurrency: text("cost_currency"),
+    costUnavailableReason: text("cost_unavailable_reason").$type<CarrierCostUnavailableReason>(),
+    pricedAt: timestamp("priced_at", { withTimezone: true, mode: "date" }),
+    fetchAttempts: integer("fetch_attempts").notNull().default(0),
+    nextFetchAt: timestamp("next_fetch_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+);
+
+export type CarrierCostUnavailableReason =
+  | "no_carrier_call_id" | "not_found" | "credentials_unavailable" | "carrier_unreachable" | "price_never_published"
+  | "provider_unsupported";
+
 export type CarrierWebhookEventOutcome =
   | "settled_answered" | "settled_not_answered" | "settled_terminal" | "ignored" | "stale"
   | "answer_requested" | "refused" | "deferred";

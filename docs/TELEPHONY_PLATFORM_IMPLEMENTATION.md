@@ -226,7 +226,19 @@ binding, and deprovisioning must retain a binding that live Calls still referenc
   moves an admission forward (T0). The ledger adds the provider's own order: a callback whose
   `SequenceNumber` is below one already applied for the same carrier call is recorded as `stale`
   and not applied.
-- [ ] Duration, SIP response, answered-by, and carrier cost facts.
+- [x] Duration, SIP response, answered-by, and carrier cost facts: `call_carrier_facts`
+  (migration 0114) holds one row per phone Call, beside Acalys' own `duration_ms` and
+  `cost_micros` and never over them. Authenticated inbound status callbacks record final status,
+  duration, SIP response code and answered-by as they are applied (a superseded one does not).
+  Once a phone Call has ended, the telephony worker seeds its row: the inbound CallSid, or the
+  outbound leg's carrier id and SIP status from the dial (an outbound leg the carrier never
+  identified settles as `unavailable: no_carrier_call_id`). It then reads the carrier's record
+  (Twilio Calls API) in claimed, leased batches, first after a 60 s settling delay and then on a
+  backoff schedule. The fetched record is authoritative, and a late callback does not overwrite
+  it. The price is parsed exactly into positive micro-units and is final once `priced`; past a
+  24 h deadline, or on a missing call, the cost settles as `unavailable` with a closed-vocabulary
+  reason. Real Twilio pricing latency and trunk-leg records are verified under the
+  certification item.
 - [ ] Redacted forensic retention policy.
 - [ ] Usage and invoice reconciliation.
 

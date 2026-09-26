@@ -1309,3 +1309,21 @@ describe("Carrier webhook event ledger migration (0113)", () => {
     expect(carrierWebhookEventsSql).toContain("carrier_webhook_events_retention_idx");
   });
 });
+
+const callCarrierFactsSql = await readFile(new URL("../../migrations/0114_call_carrier_facts.sql", import.meta.url), "utf8");
+
+describe("Call carrier facts migration (0114)", () => {
+  it("keeps the carrier's facts beside Acalys' own measurements, never over them", () => {
+    const statements = callCarrierFactsSql.replace(/--.*$/gm, "");
+    expect(statements).not.toMatch(/ALTER TABLE calls|UPDATE calls/);
+    expect(statements).not.toMatch(/\b(to_number|from_number|caller_number|customer_phone|auth_token|secret)\b/);
+  });
+
+  it("makes a settled cost final and its shape exact, in exact integer money", () => {
+    expect(callCarrierFactsSql).toContain("a settled carrier cost is final");
+    expect(callCarrierFactsSql).toContain("cost_micros bigint");
+    expect(callCarrierFactsSql).toContain("cost_currency ~ '^[A-Z]{3}$'");
+    expect(callCarrierFactsSql).toContain("CONSTRAINT call_carrier_facts_cost_shape_chk");
+    expect(callCarrierFactsSql).not.toMatch(/\b(real|double precision|float)\b/);
+  });
+});
