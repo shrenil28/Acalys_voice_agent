@@ -239,7 +239,13 @@ binding, and deprovisioning must retain a binding that live Calls still referenc
   24 h deadline, or on a missing call, the cost settles as `unavailable` with a closed-vocabulary
   reason. Real Twilio pricing latency and trunk-leg records are verified under the
   certification item.
-- [ ] Redacted forensic retention policy.
+- [x] Redacted forensic retention policy: `docs/TELEPHONY_CARRIER_DATA_RETENTION.md`. Raw bodies
+  are never retained, and the ledger and facts hold closed vocabularies only: no number, name,
+  location, digits or credential. The carrier ingress and facts paths have no logger, which a
+  structural test enforces along with the facts' allowed keys. The ledger is the logs class (30
+  days by default, `CARRIER_EVENT_RETENTION_DAYS`, purged by the worker). Carrier facts are Call
+  metadata, kept with the Call per owner decision R9. The per-organization override arrives with
+  R9's retention round; the migration path is documented.
 - [ ] Usage and invoice reconciliation.
 
 ### T5 — In-call controls
