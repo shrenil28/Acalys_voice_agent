@@ -1,6 +1,6 @@
 import { request as httpsRequest } from "node:https";
 import { Injectable } from "@nestjs/common";
-import { resolvePublicHttpsAddresses } from "../../common/security/outbound-http.js";
+import { resolvePublicHttpsAddresses, pinnedLookup } from "../../common/security/outbound-http.js";
 import { StaticEgressHttpsAgent } from "../../common/security/static-egress.js";
 import { parseStaticEgressConfiguration } from "../../common/security/static-egress.js";
 import { env } from "../../config/env.js";
@@ -137,7 +137,7 @@ export class HttpPredialClient implements PredialClient {
         // Pin the TCP connection to the address that was just validated. Node's default would
         // resolve again here, which is precisely the DNS-rebinding window the validation exists
         // to close.
-        lookup: (_hostname, _options, callback) => { callback(null, pinned.address, pinned.family); },
+        lookup: pinnedLookup(pinned.address, pinned.family),
         headers: {
           ...input.headers,
           "content-type": "application/json",

@@ -1,10 +1,13 @@
 import dns from "node:dns";
+import { createServer, request as httpRequest } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   isForbiddenLiteralHost,
   isPublicHttpsUrl,
   isSafeHttpFieldName,
   isSafeHttpFieldValue,
+  pinnedLookup,
   resolvePublicHttpsAddresses,
 } from "../../src/common/security/outbound-http.js";
 
@@ -92,5 +95,39 @@ describe("resolvePublicHttpsAddresses", () => {
     const resolved = await resolvePublicHttpsAddresses("https://[2606:4700:4700::1111]/hook");
     expect(resolved.hostname).toBe("2606:4700:4700::1111");
     expect(spy).toHaveBeenCalledWith("2606:4700:4700::1111", { all: true, verbatim: true });
+  });
+});
+
+describe("pinnedLookup", () => {
+  it("connects a named host to the pinned address under Node's all-addresses lookup", async () => {
+    const server = createServer((_req, res) => { res.end("pinned"); });
+    await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); });
+    const { port } = server.address() as AddressInfo;
+    try {
+      // A hostname, not an IP literal: net.connect only consults `lookup` for names, and since
+      // Node 20 it asks with `{ all: true }`. The single-address answer failed right here.
+      const body = await new Promise<string>((resolve, reject) => {
+        const req = httpRequest({ hostname: "pinned.example.com", port, path: "/", lookup: pinnedLookup("127.0.0.1", 4) }, (res) => {
+          let text = "";
+          res.on("data", (chunk: Buffer) => { text += chunk.toString("utf8"); });
+          res.on("end", () => resolve(text));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      expect(body).toBe("pinned");
+    } finally {
+      await new Promise((resolve) => { server.close(resolve); });
+    }
+  });
+
+  it("answers both callback forms with only the pinned address", () => {
+    const lookup = pinnedLookup("203.0.113.7", 4);
+    const single = vi.fn();
+    const all = vi.fn();
+    lookup("anything.example", { family: 0 }, single);
+    lookup("anything.example", { all: true }, all);
+    expect(single).toHaveBeenCalledWith(null, "203.0.113.7", 4);
+    expect(all).toHaveBeenCalledWith(null, [{ address: "203.0.113.7", family: 4 }]);
   });
 });

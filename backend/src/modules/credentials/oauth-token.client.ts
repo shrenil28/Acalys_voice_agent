@@ -1,6 +1,6 @@
 import { request as httpsRequest } from "node:https";
 import { Injectable } from "@nestjs/common";
-import { resolvePublicHttpsAddresses } from "../../common/security/outbound-http.js";
+import { resolvePublicHttpsAddresses, pinnedLookup } from "../../common/security/outbound-http.js";
 
 const MAX_TOKEN_RESPONSE_BYTES = 64 * 1024;
 
@@ -45,7 +45,7 @@ export class HttpOAuthTokenClient implements OAuthTokenClient {
         port: url.port ? Number(url.port) : 443,
         path: `${url.pathname}${url.search}`,
         method: "POST",
-        lookup: (_hostname, _options, callback) => callback(null, pinned.address, pinned.family),
+        lookup: pinnedLookup(pinned.address, pinned.family),
         headers: {
           accept: "application/json",
           authorization: `Basic ${basic}`,

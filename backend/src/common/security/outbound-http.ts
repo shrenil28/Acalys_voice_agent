@@ -1,5 +1,27 @@
 import dns from "node:dns";
-import { isIP } from "node:net";
+import { isIP, type LookupFunction } from "node:net";
+
+/**
+ * A `lookup` for `http(s).request` that answers with the one address already validated, so the
+ * connection goes exactly where the public-destination check looked -- never to whatever a
+ * second DNS query returns a moment later (rebinding).
+ *
+ * Both callback forms are answered. Since Node 20, `net.connect` asks with `{ all: true }`
+ * (happy-eyeballs `autoSelectFamily`) and then requires an ARRAY of addresses; answering that
+ * with the single-address form fails every connection with ERR_INVALID_IP_ADDRESS before a byte
+ * is sent. The array still holds only the pinned address.
+ */
+export function pinnedLookup(address: string, family: 4 | 6): LookupFunction {
+  return (_hostname, options, callback) => {
+    if (typeof options === "object" && options !== null && options.all) {
+      (callback as unknown as (error: null, addresses: Array<{ address: string; family: 4 | 6 }>) => void)(
+        null, [{ address, family }],
+      );
+      return;
+    }
+    callback(null, address, family);
+  };
+}
 
 /** RFC 9110 `token`, used for HTTP field names. */
 const HTTP_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;

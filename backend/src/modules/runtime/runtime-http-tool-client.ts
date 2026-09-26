@@ -1,5 +1,5 @@
 import { request as httpsRequest } from "node:https";
-import { resolvePublicHttpsAddresses, isSafeHttpFieldName, isSafeHttpFieldValue } from "../../common/security/outbound-http.js";
+import { resolvePublicHttpsAddresses, isSafeHttpFieldName, isSafeHttpFieldValue, pinnedLookup } from "../../common/security/outbound-http.js";
 import { StaticEgressHttpsAgent, type StaticEgressConfiguration } from "../../common/security/static-egress.js";
 
 /**
@@ -140,11 +140,7 @@ export class PinnedHttpToolClient implements RuntimeHttpToolClient {
         ...(staticAgent
           ? { agent: staticAgent }
           : {
-              lookup: (
-                _hostname: string,
-                _options: unknown,
-                callback: (error: null, address: string, family: 4 | 6) => void,
-              ) => { callback(null, pinned.address, pinned.family); },
+              lookup: pinnedLookup(pinned.address, pinned.family),
             }),
         headers: {
           ...input.headers,
