@@ -60,6 +60,15 @@ export interface LiveKitOutboundDialPort {
   observeParticipant(roomName: string, participantIdentity: string): Promise<DialParticipantObservation>;
   /** Present where the transport can hand a SIP leg over; absent, `refer` transfers are refused. */
   refer?(request: ReferRequest): Promise<ReferResult>;
+  /**
+   * Put a participant on hold (it hears nothing in the room) or take it off. Present where the
+   * transport can do so; absent, warm transfers are refused.
+   */
+  hold?(roomName: string, participantIdentity: string, held: boolean): Promise<void>;
+  /** Whether `subscriber` hears `publisher`'s audio in the room. */
+  setAudioSubscription?(roomName: string, subscriber: string, publisher: string, subscribe: boolean): Promise<void>;
+  /** Hang up one participant's leg. */
+  removeParticipant?(roomName: string, participantIdentity: string): Promise<void>;
 }
 
 export type OutboundDialOutcome =

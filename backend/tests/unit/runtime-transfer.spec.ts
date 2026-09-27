@@ -27,7 +27,7 @@ function destination(overrides: Partial<ResolvedTransferDestination> = {}): Reso
   return {
     id: "sales", kind: "phone", target: "+14155550100", extension: "", callerId: null,
     messageToCustomer: "Putting you through to sales.", description: "Sales", mode: "blind-transfer",
-    verb: "refer", fallbackMessage: "", endCallIfTransferFails: false, ...overrides,
+    verb: "refer", fallbackMessage: "", endCallIfTransferFails: false, briefing: "", ...overrides,
   };
 }
 
@@ -36,6 +36,8 @@ function harness(options: {
   destinations?: ResolvedTransferDestination[];
   result?: TransferResult;
   chosen?: string;
+  handOver?: TransferResult;
+  onBrief?: (text: string, leave: (identity: string) => void | Promise<void>) => void;
 }) {
   const destinations = options.destinations ?? [destination()];
   const tool: ResolvedControlTool = {
@@ -61,6 +63,9 @@ function harness(options: {
   let asked = false;
   const model = {
     generate: vi.fn(async (request: RuntimeModelRequest): Promise<RuntimeModelResponse> => {
+      if (request.systemPrompt.includes("handing a phone call over")) {
+        return { text: "Ada is calling about a late order and wants a refund.", toolCalls: [] };
+      }
       const last = request.messages.at(-1) as { role: string; content: string } | undefined;
       if (last?.role === "tool") {
         toolResults.push(last.content);
@@ -75,10 +80,17 @@ function harness(options: {
     }),
   };
   const spoken: string[] = [];
-  const voice = { synthesize: vi.fn(async function* (request: RuntimeVoiceRequest) { spoken.push(request.text); yield { data: new Uint8Array(2), sampleRateHz: 24_000, channels: 1 as const }; }) };
+  const voice = { synthesize: vi.fn(async function* (request: RuntimeVoiceRequest) {
+    spoken.push(request.text);
+    options.onBrief?.(request.text, (identity) => otherLeft(identity));
+    yield { data: new Uint8Array(2), sampleRateHz: 24_000, channels: 1 as const };
+  }) };
   const transfer = vi.fn(async () => options.result ?? { kind: "referred", transferId: "xfer_1" } as TransferResult);
   const completeTransfer = vi.fn(async () => undefined);
-  const controls: RuntimeCallControls = { transfer, completeTransfer };
+  const handOverTransfer = vi.fn(async (): Promise<TransferResult> =>
+    options.handOver ?? { kind: "bridged", transferId: "xfer_w", participantIdentity: "acalys-xfer-xfer_w" });
+  const abandonTransfer = vi.fn(async () => undefined);
+  const controls: RuntimeCallControls = { transfer, completeTransfer, handOverTransfer, abandonTransfer };
   const admission = {
     orgId: "org", callId: "call", sessionId: "session", assistantVersionId: "version", snapshot: version,
     call: { type: options.callType ?? "inboundPhoneCall", status: "in-progress", assistantId: "a" },
@@ -90,7 +102,7 @@ function harness(options: {
     realtime: { open: vi.fn(async () => realtime) }, transcriber: { open: vi.fn(async () => transcriber) }, model, voice,
   }, tools, undefined, undefined, undefined, undefined, 1, undefined, undefined, undefined, undefined, undefined, undefined, controls);
   return {
-    session, spoken, toolResults, transfer, completeTransfer, model, tools,
+    session, spoken, toolResults, transfer, completeTransfer, handOverTransfer, abandonTransfer, model, tools,
     say: (text: string) => transcriptHandler({ text, isFinal: true }),
     destinationLeaves: (identity: string) => otherLeft(identity),
   };
@@ -164,6 +176,54 @@ describe("a transferCall Tool", () => {
     expect(h.transfer).not.toHaveBeenCalled();
     expect(h.toolResults[0]).toMatch(/not one of this tool's destinations/);
     await h.session.stop();
+  });
+
+  describe("warm", () => {
+    const consulting: TransferResult = { kind: "consulting", transferId: "xfer_w", participantIdentity: "acalys-xfer-xfer_w" };
+
+    it("briefs the destination while the caller holds, then hands the caller over and steps back", async () => {
+      const h = harness({
+        destinations: [destination({ mode: "warm-transfer", verb: "dial", briefing: "A customer needs help with an order." })],
+        result: consulting,
+      });
+      await h.session.start();
+      await h.say("I want a person");
+      await new Promise((resolve) => { setTimeout(resolve, 20); });
+      expect(h.spoken).toEqual(["Putting you through to sales.", "A customer needs help with an order."]);
+      expect(h.handOverTransfer).toHaveBeenCalledWith("xfer_w", "sip-caller");
+      expect(h.abandonTransfer).not.toHaveBeenCalled();
+      await h.destinationLeaves("acalys-xfer-xfer_w");
+      await expect(h.session.waitForEnd()).resolves.toMatchObject({ reason: "transferred" });
+    });
+
+    it("tells the destination a summary of the call in the summary mode", async () => {
+      const h = harness({
+        destinations: [destination({ mode: "warm-transfer-with-summary", verb: "dial" })],
+        result: consulting,
+      });
+      await h.session.start();
+      await h.say("My order is late and I want a refund");
+      await new Promise((resolve) => { setTimeout(resolve, 20); });
+      expect(h.spoken[1]).toBe("Ada is calling about a late order and wants a refund.");
+      expect(h.handOverTransfer).toHaveBeenCalled();
+      await h.session.stop();
+    });
+
+    it("takes the caller back when the destination hangs up during the briefing", async () => {
+      const h = harness({
+        destinations: [destination({ mode: "warm-transfer", verb: "dial", fallbackMessage: "They just stepped away, sorry." })],
+        result: consulting,
+        onBrief: (text, leave) => { if (text.startsWith("Hi, I have a caller")) void leave("acalys-xfer-xfer_w"); },
+      });
+      await h.session.start();
+      await h.say("Transfer me");
+      await new Promise((resolve) => { setTimeout(resolve, 30); });
+      expect(h.abandonTransfer).toHaveBeenCalledWith("xfer_w", "sip-caller", "transfer_destination_left");
+      expect(h.handOverTransfer).not.toHaveBeenCalled();
+      expect(h.spoken).toContain("They just stepped away, sorry.");
+      expect(h.toolResults[0]).toMatch(/did not go through/);
+      await h.session.stop();
+    });
   });
 
   it("refuses on a web call", async () => {

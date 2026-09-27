@@ -41,6 +41,11 @@ export type TransferResult =
   | { readonly kind: "referred"; readonly transferId: string }
   /** The destination answered and is in the room with the caller. */
   | { readonly kind: "bridged"; readonly transferId: string; readonly participantIdentity: string }
+  /**
+   * Warm: the destination answered and hears only the Assistant; the caller is on hold. The
+   * session briefs the destination, then calls `handOver` -- or `abandon` if it cannot.
+   */
+  | { readonly kind: "consulting"; readonly transferId: string; readonly participantIdentity: string }
   /** Nothing was transferred; the caller is still with the Assistant. */
   | { readonly kind: "failed"; readonly transferId: string | null; readonly code: string; readonly sipStatusCode?: number };
 
@@ -134,7 +139,104 @@ export class CallTransferService {
         : this.settle(transfer, "failed", { failureCode: "transfer_outcome_unknown" });
     }
 
+    const warm = destination.mode !== "blind-transfer";
+    if (warm && (!port.hold || !port.setAudioSubscription)) {
+      return this.settle(transfer, "failed", { failureCode: "transfer_warm_unsupported" });
+    }
     await this.advance(transfer, "dialing");
+    if (warm) {
+      // On hold before anything rings: the caller hears neither the dialling nor the briefing.
+      try {
+        await port.hold!(session.providerRoomName, request.callerParticipantIdentity, true);
+      } catch {
+        return this.settle(transfer, "failed", { failureCode: "transfer_hold_failed" });
+      }
+    }
+    const result = await this.dialLeg(port, session, transfer, destination);
+    if (!warm || result.kind !== "bridged") {
+      if (warm) await port.hold!(session.providerRoomName, request.callerParticipantIdentity, false).catch(() => undefined);
+      return result;
+    }
+    // The destination must not hear the caller before the briefing is over.
+    try {
+      await port.setAudioSubscription!(session.providerRoomName, transfer.participantIdentity!, request.callerParticipantIdentity, false);
+    } catch {
+      await this.abandon(null, result.transferId, request.callerParticipantIdentity, "transfer_isolation_failed");
+      return { kind: "failed", transferId: result.transferId, code: "transfer_isolation_failed" };
+    }
+    return { kind: "consulting", transferId: result.transferId, participantIdentity: result.participantIdentity };
+  }
+
+  /** Warm: the briefing is over; the caller and the destination now hear each other. */
+  async handOver(authority: TransferAuthority, transferId: string, callerParticipantIdentity: string): Promise<TransferResult> {
+    const loaded = await this.load(transferId, authority);
+    if (!loaded || loaded.transfer.state !== "consulting") return { kind: "failed", transferId, code: "transfer_canceled" };
+    const { transfer, session, port } = loaded;
+    try {
+      await port.setAudioSubscription!(session.providerRoomName, transfer.participantIdentity!, callerParticipantIdentity, true);
+      await port.hold!(session.providerRoomName, callerParticipantIdentity, false);
+    } catch {
+      await this.abandon(null, transferId, callerParticipantIdentity, "transfer_handover_failed");
+      return { kind: "failed", transferId, code: "transfer_handover_failed" };
+    }
+    const [bridged] = await this.database.db.update(callTransfers).set({
+      state: "bridged", settledAt: sql`clock_timestamp()`, updatedAt: sql`clock_timestamp()`,
+    }).where(and(eq(callTransfers.id, transferId), eq(callTransfers.state, "consulting"))).returning();
+    return bridged
+      ? { kind: "bridged", transferId, participantIdentity: transfer.participantIdentity! }
+      : { kind: "failed", transferId, code: "transfer_canceled" };
+  }
+
+  /**
+   * Warm: the transfer cannot complete (the destination hung up during the briefing, or the
+   * handover failed). The caller comes off hold and the destination's leg is hung up.
+   */
+  async abandon(
+    authority: TransferAuthority | null,
+    transferId: string,
+    callerParticipantIdentity: string,
+    failureCode: string,
+  ): Promise<void> {
+    const loaded = await this.load(transferId, authority);
+    if (!loaded) return;
+    const { transfer, session, port } = loaded;
+    await port.hold?.(session.providerRoomName, callerParticipantIdentity, false).catch(() => undefined);
+    if (transfer.participantIdentity) {
+      await port.removeParticipant?.(session.providerRoomName, transfer.participantIdentity).catch(() => undefined);
+    }
+    await this.database.db.update(callTransfers).set({
+      state: "failed", failureCode: failureCode.slice(0, 64), settledAt: sql`clock_timestamp()`, updatedAt: sql`clock_timestamp()`,
+    }).where(and(eq(callTransfers.id, transferId), inArray(callTransfers.state, ["dialing", "consulting"])));
+  }
+
+  /**
+   * The transfer and its session, for the worker that owns it. `null` authority is the service's
+   * own recovery (abandoning after a failure it just observed), never a caller's.
+   */
+  private async load(
+    transferId: string,
+    authority: TransferAuthority | null,
+  ): Promise<{ transfer: Transfer; session: Session; port: LiveKitOutboundDialPort } | null> {
+    const [transfer] = await this.database.db.select().from(callTransfers).where(eq(callTransfers.id, transferId)).limit(1);
+    if (!transfer) return null;
+    const [session] = await this.database.db.select().from(runtimeSessions)
+      .where(eq(runtimeSessions.id, transfer.runtimeSessionId)).limit(1);
+    if (!session) return null;
+    if (authority && (session.id !== authority.sessionId || session.state !== "active"
+      || session.executionLeaseTokenHash !== sha256(authority.leaseToken))) {
+      throw new ApiError(409, "TRANSFER_AUTHORITY_LOST", "This worker no longer owns the Call it would transfer.");
+    }
+    return { transfer, session, port: await this.ports(session) };
+  }
+
+  /** Dial the destination into the room; answered is `bridged` here, which a warm transfer refines. */
+  private async dialLeg(
+    port: LiveKitOutboundDialPort,
+    session: Session,
+    transfer: Transfer,
+    destination: ResolvedTransferDestination,
+  ): Promise<TransferResult> {
+    const warm = destination.mode !== "blind-transfer";
     const result = await port.dial({
       trunkId: transfer.livekitTrunkId!,
       destination: destination.target,
@@ -145,7 +247,7 @@ export class CallTransferService {
       maxCallDurationSeconds: transfer.maxCallDurationSeconds!,
       ...(destination.extension ? { dtmf: destination.extension } : {}),
     });
-    if (result.kind === "answered") return this.settle(transfer, "bridged", {});
+    if (result.kind === "answered") return this.settle(transfer, warm ? "consulting" : "bridged", {});
     if (result.kind === "rejected") {
       return this.settle(transfer, "failed", {
         sipStatusCode: result.sipStatusCode, failureCode: `transfer_${outcomeForSipStatus(result.sipStatusCode)}`,
@@ -154,7 +256,7 @@ export class CallTransferService {
     if (result.kind === "refused") return this.settle(transfer, "failed", { failureCode: "transfer_refused" });
     const leg = await port.observeParticipant(session.providerRoomName, transfer.participantIdentity!);
     return leg.kind === "present" && (leg.callStatus === "active" || leg.callStatus === "automation")
-      ? this.settle(transfer, "bridged", {})
+      ? this.settle(transfer, warm ? "consulting" : "bridged", {})
       : this.settle(transfer, "failed", { failureCode: "transfer_outcome_unknown" });
   }
 
@@ -212,7 +314,7 @@ export class CallTransferService {
       state: "canceled", settledAt: sql`clock_timestamp()`, updatedAt: sql`clock_timestamp()`,
     }).where(and(
       eq(callTransfers.runtimeSessionId, sessionId),
-      inArray(callTransfers.state, ["requested", "referring", "dialing"]),
+      inArray(callTransfers.state, ["requested", "referring", "dialing", "consulting"]),
     ));
   }
 
@@ -233,7 +335,7 @@ export class CallTransferService {
 
       const [live] = await tx.select({ id: callTransfers.id }).from(callTransfers).where(and(
         eq(callTransfers.callId, call.id),
-        inArray(callTransfers.state, ["requested", "referring", "dialing", "bridged"]),
+        inArray(callTransfers.state, ["requested", "referring", "dialing", "consulting", "bridged"]),
       )).limit(1);
       if (live) throw new TransferRefused("transfer_in_progress");
       const [attempts] = await tx.select({ n: count() }).from(callTransfers).where(eq(callTransfers.callId, call.id));
@@ -345,13 +447,13 @@ export class CallTransferService {
   /** Record the outcome, scoped to the in-flight states: a transfer the Call's end canceled stays canceled. */
   private async settle(
     transfer: Transfer,
-    state: "referred" | "bridged" | "failed",
+    state: "referred" | "bridged" | "consulting" | "failed",
     evidence: { sipStatusCode?: number; failureCode?: string },
   ): Promise<TransferResult> {
     const [settled] = await this.database.db.update(callTransfers).set({
       state,
-      settledAt: sql`clock_timestamp()`,
-      ...(state === "bridged" ? { answeredAt: sql`clock_timestamp()` } : {}),
+      ...(state === "consulting" ? {} : { settledAt: sql`clock_timestamp()` }),
+      ...(state === "bridged" || state === "consulting" ? { answeredAt: sql`clock_timestamp()` } : {}),
       ...(evidence.sipStatusCode !== undefined ? { sipStatusCode: evidence.sipStatusCode } : {}),
       ...(state === "failed" ? { failureCode: (evidence.failureCode ?? "transfer_failed").slice(0, 64) } : {}),
       updatedAt: sql`clock_timestamp()`,
@@ -361,7 +463,9 @@ export class CallTransferService {
     )).returning();
     if (!settled) return { kind: "failed", transferId: transfer.id, code: "transfer_canceled" };
     if (state === "referred") return { kind: "referred", transferId: transfer.id };
-    if (state === "bridged") return { kind: "bridged", transferId: transfer.id, participantIdentity: transfer.participantIdentity! };
+    if (state === "bridged" || state === "consulting") {
+      return { kind: "bridged", transferId: transfer.id, participantIdentity: transfer.participantIdentity! };
+    }
     return {
       kind: "failed",
       transferId: transfer.id,

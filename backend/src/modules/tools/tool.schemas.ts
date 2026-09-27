@@ -33,6 +33,11 @@ export const TransferPlanSchema = z.object({
   sipVerb: z.enum(["refer", "dial", "bye"]),
   fallbackMessage: z.string().max(4000),
   endCallIfTransferFails: z.boolean(),
+  /**
+   * Warm transfer: what the Assistant tells the destination before handing the caller over.
+   * Optional with no default, so every version published before it keeps its snapshot hash.
+   */
+  message: z.string().max(4000).optional(),
 }).strict();
 
 export const ToolDestinationInputSchema = z.object({

@@ -26,9 +26,6 @@ import { freezeToolMessages, type ResolvedToolMessage } from "./runtime-tool-mes
 import {
   resolveTransferDestination, type ResolvedTransferDestination,
 } from "../telephony/transfer/transfer-destination.js";
-
-/** Warm transfer (hold, brief the destination, then hand over) lands in its own slice. */
-const WARM_TRANSFER_AVAILABLE = false;
 import { NO_SHARED_CONTEXT, type SharedToolContext, type ToolCallProtocol } from "./tool-call-codecs.js";
 import {
   MAX_SYNCHRONOUS_TOOL_CALL_SECONDS,
@@ -354,7 +351,6 @@ export class RuntimeToolResolutionService {
           if (refusal) break;
           const resolved = resolveTransferDestination(stored, index);
           if (typeof resolved === "string") refusal = resolved;
-          else if (resolved.mode !== "blind-transfer" && !WARM_TRANSFER_AVAILABLE) refusal = "transfer_warm_mode_unavailable";
           else if (destinations.some((existing) => existing.target === resolved.target)) refusal = "transfer_duplicate_destination";
           else destinations.push(resolved);
         }

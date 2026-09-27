@@ -1339,3 +1339,14 @@ describe("Runtime media releases migration (0115)", () => {
     expect(statements).toContain("state IN ('pending', 'released', 'abandoned')");
   });
 });
+
+const callTransferConsultingSql = await readFile(new URL("../../migrations/0118_call_transfer_consulting.sql", import.meta.url), "utf8");
+
+describe("Call transfer consulting migration (0118)", () => {
+  it("keeps a consulting transfer live and unsettled, and lets only a warm transfer consult", () => {
+    expect(callTransferConsultingSql).toContain("WHERE state IN ('requested', 'referring', 'dialing', 'consulting', 'bridged')");
+    expect(callTransferConsultingSql).toContain("(state IN ('requested', 'referring', 'dialing', 'consulting') AND settled_at IS NULL)");
+    expect(callTransferConsultingSql).toContain("(OLD.state = 'consulting' AND NEW.state IN ('bridged', 'failed', 'canceled'))");
+    expect(callTransferConsultingSql).toContain("only a warm transfer consults the destination");
+  });
+});

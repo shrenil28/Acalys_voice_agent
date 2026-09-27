@@ -2812,7 +2812,7 @@ export const callTransfers = pgTable(
 );
 
 export type CallTransferState =
-  | "requested" | "referring" | "dialing" | "referred" | "bridged" | "completed" | "failed" | "canceled";
+  | "requested" | "referring" | "dialing" | "consulting" | "referred" | "bridged" | "completed" | "failed" | "canceled";
 
 /** The durable release of an ended Call's media: its LiveKit room and dispatch (0115). */
 export const runtimeMediaReleases = pgTable(

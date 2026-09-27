@@ -80,6 +80,17 @@ class FakeDialer implements LiveKitOutboundDialPort {
     this.refers.push(request);
     return this.referResult();
   }
+  /** Room control calls, in order: hold, subscription changes and hang-ups. */
+  controls: string[] = [];
+  async hold(_room: string, identity: string, held: boolean): Promise<void> {
+    this.controls.push(`hold:${identity}:${held}`);
+  }
+  async setAudioSubscription(_room: string, subscriber: string, publisher: string, subscribe: boolean): Promise<void> {
+    this.controls.push(`hear:${subscriber}<-${publisher}:${subscribe}`);
+  }
+  async removeParticipant(_room: string, identity: string): Promise<void> {
+    this.controls.push(`remove:${identity}`);
+  }
 }
 
 describe.sequential("outbound phone calling", () => {
@@ -530,7 +541,7 @@ describe.sequential("outbound phone calling", () => {
     let transfers: CallTransferService;
     const destination = (overrides: Partial<ResolvedTransferDestination> = {}): ResolvedTransferDestination => ({
       id: "sales", kind: "phone", target: "+14155550400", extension: "", callerId: null, messageToCustomer: "",
-      description: "", mode: "blind-transfer", verb: "dial", fallbackMessage: "", endCallIfTransferFails: false, ...overrides,
+      description: "", mode: "blind-transfer", verb: "dial", fallbackMessage: "", endCallIfTransferFails: false, briefing: "", ...overrides,
     });
     const transferRow = async (id: string) =>
       (await sql<Array<Record<string, any>>>`SELECT * FROM call_transfers WHERE id = ${id}`)[0]!;
@@ -626,6 +637,54 @@ describe.sequential("outbound phone calling", () => {
       expect(await transfers.transfer(authority, request(destination()))).toMatchObject({ kind: "failed", code: "transfer_limit_reached" });
       await expect(transfers.transfer({ ...authority, leaseToken: authority.leaseToken.replace(/.$/, (c) => (c === "A" ? "B" : "A")) }, request(destination())))
         .rejects.toMatchObject({ code: "TRANSFER_AUTHORITY_LOST" });
+      await executions.finish(authority, { reason: "participant_left" });
+      await tick();
+    });
+
+    it("warm: holds the caller before ringing, isolates the destination, then hands over", async () => {
+      const { authority } = await liveCall("+14155550408");
+      dialer.controls.length = 0;
+      dialer.result = async () => {
+        dialer.controls.push("dial");
+        return { kind: "answered", sipCallId: "SCL_warm" };
+      };
+      const consulting = await transfers.transfer(authority, request(destination({ mode: "warm-transfer" })));
+      expect(consulting).toMatchObject({ kind: "consulting" });
+      const { transferId, participantIdentity } = consulting as { transferId: string; participantIdentity: string };
+      expect(dialer.controls).toEqual(["hold:caller-leg:true", "dial", `hear:${participantIdentity}<-caller-leg:false`]);
+      expect(await transferRow(transferId)).toMatchObject({ state: "consulting", settled_at: null });
+      expect((await transferRow(transferId)).answered_at).not.toBeNull();
+
+      dialer.controls.length = 0;
+      expect(await transfers.handOver(authority, transferId, "caller-leg")).toMatchObject({ kind: "bridged", transferId });
+      expect(dialer.controls).toEqual([`hear:${participantIdentity}<-caller-leg:true`, "hold:caller-leg:false"]);
+      expect(await transferRow(transferId)).toMatchObject({ state: "bridged" });
+      await transfers.closeForSession(authority.sessionId);
+      await executions.finish(authority, { reason: "transferred" });
+      await tick();
+    });
+
+    it("warm: a destination that is not reached never hears the caller, and the caller comes off hold", async () => {
+      const { authority } = await liveCall("+14155550409");
+      dialer.controls.length = 0;
+      dialer.result = async () => ({ kind: "rejected", sipStatusCode: 480 });
+      expect(await transfers.transfer(authority, request(destination({ mode: "warm-transfer" }))))
+        .toMatchObject({ kind: "failed", code: "transfer_no_answer" });
+      expect(dialer.controls).toEqual(["hold:caller-leg:true", "hold:caller-leg:false"]);
+
+      dialer.result = async () => ({ kind: "answered", sipCallId: "SCL_warm2" });
+      const consulting = await transfers.transfer(authority, request(destination({ mode: "warm-transfer" })));
+      const { transferId, participantIdentity } = consulting as { transferId: string; participantIdentity: string };
+      dialer.controls.length = 0;
+      await transfers.abandon(authority, transferId, "caller-leg", "transfer_destination_left");
+      expect(dialer.controls).toEqual(["hold:caller-leg:false", `remove:${participantIdentity}`]);
+      expect(await transferRow(transferId)).toMatchObject({ state: "failed", failure_code: "transfer_destination_left" });
+
+      // Consulting is for warm transfers only; the database refuses anything else.
+      dialer.result = async () => ({ kind: "rejected", sipStatusCode: 486 });
+      const blind = await transfers.transfer(authority, request(destination()));
+      await expect(sql`UPDATE call_transfers SET state = 'consulting' WHERE id = ${(blind as { transferId: string }).transferId}`)
+        .rejects.toMatchObject({ code: "23514" });
       await executions.finish(authority, { reason: "participant_left" });
       await tick();
     });

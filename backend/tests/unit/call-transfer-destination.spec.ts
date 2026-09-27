@@ -19,8 +19,15 @@ describe("transfer destinations", () => {
     expect(resolveTransferDestination(stored(), 0)).toEqual({
       id: "dest-1", kind: "phone", target: "+14155550100", extension: "", callerId: null,
       messageToCustomer: "Connecting you now.", description: "Sales team",
-      mode: "blind-transfer", verb: "refer", fallbackMessage: "", endCallIfTransferFails: true,
+      mode: "blind-transfer", verb: "refer", fallbackMessage: "", endCallIfTransferFails: true, briefing: "",
     });
+  });
+
+  it("resolves a warm destination with its briefing, and only over dial", () => {
+    expect(resolveTransferDestination(stored({}, { mode: "warm-transfer", sipVerb: "dial", message: " Caller {{name}} needs help. " }), 0))
+      .toMatchObject({ mode: "warm-transfer", verb: "dial", briefing: "Caller {{name}} needs help." });
+    expect(resolveTransferDestination(stored({}, { mode: "warm-transfer-with-summary", sipVerb: "refer" }), 0))
+      .toBe("transfer_warm_requires_dial");
   });
 
   it("normalises a national NANP number only when E.164 is not enforced", () => {

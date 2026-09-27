@@ -30,9 +30,12 @@ export type ResolvedTransferDestination = {
   readonly verb: TransferVerb;
   readonly fallbackMessage: string;
   readonly endCallIfTransferFails: boolean;
+  /** Warm: what the destination hears before the caller is handed over (Liquid). */
+  readonly briefing: string;
 };
 
 export type TransferDestinationRefusal =
+  | "transfer_warm_requires_dial"
   | "transfer_destination_invalid_number"
   | "transfer_destination_blocked_range"
   | "transfer_destination_invalid_sip_uri"
@@ -58,6 +61,7 @@ export type StoredTransferDestination = {
     sipVerb: "refer" | "dial" | "bye";
     fallbackMessage: string;
     endCallIfTransferFails: boolean;
+    message?: string | undefined;
   };
 };
 
@@ -100,6 +104,8 @@ export function resolveTransferDestination(
   const plan = stored.transferPlan;
   if (plan.sipVerb === "bye") return "transfer_verb_bye_unsupported";
   const verb: TransferVerb = plan.sipVerb;
+  // Briefing the destination needs Acalys on both legs; a REFER hands the caller away first.
+  if (plan.mode !== "blind-transfer" && verb !== "dial") return "transfer_warm_requires_dial";
   const extension = stored.extension.trim();
   const callerIdRaw = stored.callerId.trim();
   let callerId: string | null = null;
@@ -138,5 +144,6 @@ export function resolveTransferDestination(
     verb,
     fallbackMessage: plan.fallbackMessage.trim(),
     endCallIfTransferFails: plan.endCallIfTransferFails,
+    briefing: plan.message?.trim() ?? "",
   };
 }

@@ -1,4 +1,4 @@
-import { RoomServiceClient, ServerError, SipCallError, SipClient } from "livekit-server-sdk";
+import { RoomServiceClient, ServerError, SipCallError, SipClient, TrackType } from "livekit-server-sdk";
 import type { AppEnv } from "../../../config/env.js";
 import type {
   DialParticipantObservation,
@@ -77,6 +77,41 @@ export class LiveKitOutboundDialAdapter implements LiveKitOutboundDialPort {
         return { kind: "refused", code: `livekit_transfer_refused_${error.status}` };
       }
       return { kind: "ambiguous" };
+    }
+  }
+
+  /**
+   * Hold: the participant stops receiving the room. Permissions are replaced whole, so the
+   * current ones are read and only `canSubscribe` changes.
+   */
+  async hold(roomName: string, participantIdentity: string, held: boolean): Promise<void> {
+    const participant = await this.rooms.getParticipant(roomName, participantIdentity);
+    const current = participant.permission;
+    await this.rooms.updateParticipant(roomName, participantIdentity, {
+      permission: {
+        canSubscribe: !held,
+        canPublish: current?.canPublish ?? true,
+        canPublishData: current?.canPublishData ?? false,
+        canPublishSources: current?.canPublishSources ?? [],
+        hidden: current?.hidden ?? false,
+        canUpdateMetadata: current?.canUpdateMetadata ?? false,
+      },
+    });
+  }
+
+  async setAudioSubscription(roomName: string, subscriber: string, publisher: string, subscribe: boolean): Promise<void> {
+    const source = await this.rooms.getParticipant(roomName, publisher);
+    const audio = (source.tracks ?? []).filter((track) => track.type === TrackType.AUDIO).map((track) => track.sid);
+    if (audio.length === 0) return;
+    await this.rooms.updateSubscriptions(roomName, subscriber, audio, subscribe);
+  }
+
+  async removeParticipant(roomName: string, participantIdentity: string): Promise<void> {
+    try {
+      await this.rooms.removeParticipant(roomName, participantIdentity);
+    } catch (error) {
+      if (error instanceof ServerError && error.status === 404) return;
+      throw error;
     }
   }
 

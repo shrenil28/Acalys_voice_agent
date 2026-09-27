@@ -2784,11 +2784,14 @@ export class RuntimeSession {
         callerParticipantIdentity: this.realtime.callerIdentity(),
         remainingSeconds: Math.max(1, this.active.advanced.maxDurationSeconds - this.elapsedMs() / 1_000),
       });
+      if (result.kind === "consulting") result = await this.briefAndHandOver(result, destination, turn);
     } catch {
       result = { kind: "failed", transferId: null, code: "transfer_failed" };
     } finally {
       this.transferInFlight = false;
     }
+    // A consultation is always briefed and settled above; one that somehow is not is a failure.
+    if (result.kind === "consulting") result = { kind: "failed", transferId: result.transferId, code: "transfer_failed" };
 
     if (result.kind === "referred") {
       await this.logEvent("transfer.completed", `${key}:completed`, { outcome: "success", payload: { ...described, outcome: "referred" } });
@@ -2816,6 +2819,65 @@ export class RuntimeSession {
       output: `The transfer did not go through (${describeTransferFailure(result.code)}). The caller is still here: tell them, and keep helping.`,
       isError: true,
     };
+  }
+
+  /**
+   * Warm transfer: the caller is on hold and the destination has answered, hearing only the
+   * Assistant. The Assistant briefs them -- the authored message, or for the summary mode a short
+   * summary of the call so far -- then hands the caller over. A destination that hangs up during
+   * the briefing, or a handover that cannot be made, abandons the transfer: the caller comes off
+   * hold and the destination's leg is hung up.
+   */
+  private async briefAndHandOver(
+    consulting: { transferId: string; participantIdentity: string },
+    destination: ResolvedTransferDestination,
+    turn: AbortController,
+  ): Promise<TransferResult> {
+    const controls = this.callControls!;
+    const caller = this.realtime!.callerIdentity!();
+    let destinationLeft = false;
+    this.realtime?.onOtherParticipantLeft?.((identity) => {
+      if (identity === consulting.participantIdentity) destinationLeft = true;
+    });
+    const variables = this.variableBag.snapshot();
+    let briefing = renderTemplate(destination.briefing, variables).trim();
+    if (destination.mode === "warm-transfer-with-summary") {
+      const summary = await this.summarizeForTransfer().catch(() => "");
+      briefing = summary || briefing;
+    }
+    // Only the destination hears this: the caller is on hold. Spoken as part of the turn.
+    await this.respond(briefing || DEFAULT_TRANSFER_BRIEFING, false, turn.signal.aborted ? undefined : turn)
+      .catch(() => undefined);
+    if (destinationLeft || this.state !== "running") {
+      await controls.abandonTransfer?.(consulting.transferId, caller, "transfer_destination_left").catch(() => undefined);
+      return { kind: "failed", transferId: consulting.transferId, code: "transfer_destination_left" };
+    }
+    return controls.handOverTransfer
+      ? controls.handOverTransfer(consulting.transferId, caller)
+      : { kind: "failed", transferId: consulting.transferId, code: "transfer_warm_unsupported" };
+  }
+
+  /** A few sentences about the call for the person it is handed to; bounded, tool-less. */
+  private async summarizeForTransfer(): Promise<string> {
+    const { model } = this.active;
+    const transcript = this.messages
+      .map((entry) => entry.message)
+      .filter((message) => (message.role === "user" || message.role === "assistant") && typeof message.content === "string")
+      .slice(-30)
+      .map((message) => `${message.role === "user" ? "Caller" : "Assistant"}: ${message.content as string}`)
+      .join("\n")
+      .slice(-6_000);
+    if (!transcript) return "";
+    const signal = AbortSignal.timeout(6_000);
+    const response = await this.modelAdapterFor(model.provider).generate({
+      systemPrompt: TRANSFER_SUMMARY_PROMPT,
+      messages: [{ role: "user", content: `The conversation so far, verbatim:\n"""${transcript}"""` }],
+      model: model.model,
+      temperature: 0,
+      maxTokens: 120,
+      tools: [],
+    }, signal);
+    return response.text.trim().slice(0, 600);
   }
 
   /**
@@ -3042,7 +3104,19 @@ function countKeys(digits: string): number {
 export type RuntimeCallControls = {
   transfer?(request: TransferRequest): Promise<TransferResult>;
   completeTransfer?(transferId: string): Promise<void>;
+  /** Warm: connect the held caller to the briefed destination. */
+  handOverTransfer?(transferId: string, callerParticipantIdentity: string): Promise<TransferResult>;
+  /** Warm: take the caller off hold and hang up the destination. */
+  abandonTransfer?(transferId: string, callerParticipantIdentity: string, failureCode: string): Promise<void>;
 };
+
+/** What the Assistant tells a warm-transfer destination when the Tool authored nothing. */
+const DEFAULT_TRANSFER_BRIEFING = "Hi, I have a caller on the line for you. I'm connecting you now.";
+const TRANSFER_SUMMARY_PROMPT = [
+  "You are handing a phone call over to a person. In at most three short sentences, tell them who is calling",
+  "(if known) and what the caller needs, from the conversation below. Speak directly to that person. Do not",
+  "greet the caller, do not invent details, and do not include payment card numbers, passwords or codes.",
+].join(" ");
 
 /** A transfer failure code in words the model can relay. */
 function describeTransferFailure(code: string): string {

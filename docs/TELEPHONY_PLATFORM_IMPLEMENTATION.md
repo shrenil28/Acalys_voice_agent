@@ -309,7 +309,29 @@ binding, and deprovisioning must retain a binding that live Calls still referenc
     `transfer.completed` and `transfer.failed` Call log events carry mode, verb, destination kind
     and SIP status, never the destination. `bye` is refused. Real carrier REFER behaviour is
     verified under the certification item.
-- [ ] Warm transfer with a separately dialled human participant and failure recovery.
+- [x] Warm transfer with a separately dialled human participant and failure recovery
+  (`warm-transfer`, `warm-transfer-with-summary`; they need the `dial` verb, and warm with
+  `refer` is refused):
+  - **Hold.** The destination's message plays to the caller, who is then put on hold before
+    anything rings: they stop receiving the room.
+  - **Dial and isolate.** The destination is dialled into the room and, once it answers, is
+    unsubscribed from the caller's audio. The transfer is `consulting` (migration 0118): live,
+    unsettled, and possible only for a warm transfer.
+  - **Briefing.** The Assistant speaks it to the destination alone: the plan's new optional
+    `message` ("Message to Destination", with variables), or a bounded, tool-less AI summary of
+    the call, falling back to that message.
+  - **Handover.** Subscriptions are restored both ways, the caller comes off hold, the transfer
+    is `bridged`, and the Assistant steps back as in a blind `dial` transfer.
+  - **Failure recovery.** If the destination is not reached, the caller comes off hold. If the
+    destination hangs up during the briefing, or isolation or handover fails, the transfer is
+    abandoned: the caller comes off hold, the destination's leg is hung up, the transfer is
+    `failed`, and the fallback plays. Hand-over and abandon are fenced by the worker's lease.
+  - **Known limit.** Between the destination answering and the unsubscribe, a sub-second
+    fragment of the caller can reach the destination (the organization's own staff); LiveKit
+    offers no pre-join subscription control. Verified on real carriers under certification.
+  - **Dashboard.** The editor adds Message to Destination for warm modes and moves a REFER plan
+    to DIAL when a warm mode is chosen. It no longer offers BYE, and it names every refused
+    combination (warm with REFER, SIP with DIAL, extension with REFER).
 - [x] Transfer policy, destination authorization, and toll-fraud protection:
   - **At resolution.**
     - Destinations are normalised: E.164, or national NANP only when E.164 is not enforced.

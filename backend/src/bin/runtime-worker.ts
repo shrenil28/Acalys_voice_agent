@@ -507,6 +507,9 @@ async function execute(ctx: JobContext): Promise<void> {
     {
       transfer: (request) => application.get(CallTransferService).transfer(authority, request),
       completeTransfer: (transferId) => application.get(CallTransferService).complete(transferId),
+      handOverTransfer: (transferId, caller) => application.get(CallTransferService).handOver(authority, transferId, caller),
+      abandonTransfer: (transferId, caller, code) =>
+        application.get(CallTransferService).abandon(authority, transferId, caller, code),
     });
     await runtime.start();
     /**
