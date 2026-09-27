@@ -49,6 +49,7 @@ class LiveKitRealtimeSession implements RealtimeSession {
   private audioHandler: (frame: RuntimeAudioFrame) => void | Promise<void> = NOOP_AUDIO_HANDLER;
   private speechHandler: () => void | Promise<void> = () => undefined;
   private leftHandler: () => void | Promise<void> = () => undefined;
+  private otherLeftHandler: (identity: string) => void | Promise<void> = () => undefined;
   private errorHandler: (error: Error) => void | Promise<void> = NOOP_ERROR_HANDLER;
   private closed = false;
   private callerSpeaking = false;
@@ -74,6 +75,14 @@ class LiveKitRealtimeSession implements RealtimeSession {
     this.startPump();
   }
   onParticipantSpeechStart(handler: () => void | Promise<void>): void { this.speechHandler = handler; }
+  callerIdentity(): string {
+    return this.caller.identity;
+  }
+
+  onOtherParticipantLeft(handler: (identity: string) => void | Promise<void>): void {
+    this.otherLeftHandler = handler;
+  }
+
   onParticipantLeft(handler: () => void | Promise<void>): void {
     this.leftHandler = handler;
     if (this.callerAlreadyLeft) void Promise.resolve(handler()).catch((error) => this.emitError(error));
@@ -136,7 +145,9 @@ class LiveKitRealtimeSession implements RealtimeSession {
     if (participant.identity === this.caller.identity) {
       this.callerAlreadyLeft = true;
       void Promise.resolve(this.leftHandler()).catch((error) => this.emitError(error));
+      return;
     }
+    void Promise.resolve(this.otherLeftHandler(participant.identity)).catch((error) => this.emitError(error));
   };
 
   private readonly onActiveSpeakersChanged = (speakers: Array<{ identity: string }>): void => {

@@ -18,6 +18,7 @@ import { valueMatchesParameterSchema } from "../tools/parameter-schema.js";
 import { renderAliasExpression } from "./response-alias.js";
 import { RUNTIME_SERVER_SIGNATURE_HEADER } from "./tool-call-routing.js";
 import type { ResolvedControlTool, ResolvedRuntimeTool, ResolvedVoicemailTool } from "./runtime-tool-resolution.service.js";
+import type { ResolvedTransferDestination } from "../telephony/transfer/transfer-destination.js";
 import { renderTemplate, renderTemplateStrict, readTemplatePath } from "./runtime-template.js";
 import { planToolLifecycle, type ToolLifecyclePlan } from "./runtime-tool-messages.js";
 import { RuntimeVariableBag } from "./runtime-variable-bag.js";
@@ -55,6 +56,8 @@ export type RuntimeToolOutcome = {
    * sends them and reports to the model what actually went out.
    */
   dtmf?: { digits: string };
+  /** A transfer for the session to carry out to this published destination. */
+  transfer?: { destination: ResolvedTransferDestination; toolId: string; toolVersionId: string };
   /**
    * A line the Tool's server asked to be spoken for this call, in place of the configured
    * complete/failed line. Server-owned and deterministic per call, so it belongs to the trusted lane.
@@ -310,7 +313,9 @@ export function buildRuntimeToolSet(
     definitions.push({
       name: resolved.name,
       description: resolved.description.trim() || describe(resolved.control.kind),
-      parameters: resolved.control.kind === "dtmf" ? DTMF_ARGUMENTS : NO_ARGUMENTS,
+      parameters: resolved.control.kind === "dtmf"
+        ? DTMF_ARGUMENTS
+        : resolved.control.kind === "transferCall" ? transferArguments(resolved.control.destinations) : NO_ARGUMENTS,
     });
   }
 
@@ -332,7 +337,7 @@ export function buildRuntimeToolSet(
       const control = controlByName.get(call.name);
       if (control) {
         return planToolLifecycle(control.messages, {
-          arguments: call.arguments, variables: variableBag.snapshot(), language, async: false,
+          arguments: call.arguments, variables: variableBag.snapshot(), language, async: false, defaultFiller: false,
         });
       }
       const remote = httpByName.get(call.name);
@@ -373,6 +378,12 @@ export function buildRuntimeToolSet(
       const control = controlByName.get(call.name);
       if (control?.control.kind === "endCall") return { output: "The call is ending.", endsCall: true };
       if (control?.control.kind === "dtmf") return prepareDtmf(call.arguments);
+      if (control?.control.kind === "transferCall") {
+        const prepared = prepareTransfer(call.arguments, control.control.destinations);
+        return prepared.transfer
+          ? { ...prepared, transfer: { ...prepared.transfer, toolId: control.toolId, toolVersionId: control.versionId } }
+          : prepared;
+      }
       const tool = byName.get(call.name);
       // A model can emit a name that was never advertised. That is a model error, not a
       // runtime failure: it is reported back so the model can correct itself, and it must
@@ -395,7 +406,49 @@ const CONTROL_SPEECH_POLICIES: Record<ResolvedControlTool["control"]["kind"], Sp
   endCall: "safe-preamble",
   // The words beside a keypad press may promise what the menu does next; they wait for the result.
   dtmf: "after-result",
+  // "I'll put you through to sales" is false if the transfer fails: the model answers the result.
+  transferCall: "after-result",
 };
+
+/** The model chooses a destination by its target; with one destination it need not choose. */
+function transferArguments(destinations: readonly ResolvedTransferDestination[]) {
+  const described = destinations
+    .map((destination) => `${destination.target}${destination.description ? ` -- ${destination.description}` : ""}`)
+    .join("; ");
+  return {
+    type: "object",
+    properties: {
+      destination: {
+        type: "string",
+        enum: destinations.map((destination) => destination.target),
+        description: `Where to transfer the caller. One of: ${described}.`,
+      },
+    },
+    required: destinations.length > 1 ? ["destination"] : [],
+    additionalProperties: false,
+  };
+}
+
+/** The destination the model chose, validated against the published list. Nothing is dialled here. */
+function prepareTransfer(rawArguments: string, destinations: readonly ResolvedTransferDestination[]): RuntimeToolOutcome {
+  let chosen: unknown;
+  try {
+    chosen = (JSON.parse(rawArguments || "{}") as { destination?: unknown }).destination;
+  } catch {
+    return { output: "The transfer request was not valid JSON; the call was not transferred.", isError: true };
+  }
+  if (chosen === undefined && destinations.length === 1) {
+    return { output: "", transfer: { destination: destinations[0]!, toolId: "", toolVersionId: "" } };
+  }
+  const destination = destinations.find((candidate) => candidate.target === chosen);
+  if (!destination) {
+    return {
+      output: `That is not one of this tool's destinations; the call was not transferred. Choose one of: ${destinations.map((d) => d.target).join(", ")}.`,
+      isError: true,
+    };
+  }
+  return { output: "", transfer: { destination, toolId: "", toolVersionId: "" } };
+}
 
 /** Digits a keypad can send, and `w` for a half-second pause. */
 export const DTMF_PATTERN = /^[0-9*#A-Dw]{1,32}$/;
@@ -434,6 +487,7 @@ function prepareDtmf(rawArguments: string): RuntimeToolOutcome {
 function describe(type: string): string {
   if (type === "endCall") return "End the call once the conversation is complete.";
   if (type === "dtmf") return "Press keys on the phone keypad, for example to navigate an automated phone menu.";
+  if (type === "transferCall") return "Transfer the caller to a person or team when they ask for one or the conversation needs one.";
   if (type === "voicemail") return "Leave a voicemail message when you determine the call reached voicemail.";
   return `Perform the ${type} action.`;
 }

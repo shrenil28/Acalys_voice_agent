@@ -92,29 +92,7 @@ export async function reserveOutboundDialTx(tx: Transaction, input: {
   const reason = destinationRefusal(input.destination, policy.allowedCountryCodes);
   if (reason) throw refused(reason);
 
-  const [usage] = await tx.execute(sql`
-    SELECT
-      count(*) FILTER (WHERE attempt.created_at > clock_timestamp() - interval '1 minute')::int AS "lastMinute",
-      COALESCE(sum(
-        CASE
-          WHEN attempt.state IN ('awaiting_runtime', 'dialing')
-            THEN ceil(attempt.max_call_duration_seconds / 60.0)
-          WHEN attempt.state = 'answered' AND call.ended_at IS NOT NULL
-            THEN ceil(GREATEST(extract(epoch FROM call.ended_at - attempt.answered_at), 0) / 60.0)
-          WHEN attempt.state = 'answered'
-            THEN ceil(attempt.max_call_duration_seconds / 60.0)
-          ELSE 0
-        END
-      ) FILTER (WHERE attempt.created_at >= date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 0)::int
-        AS "minutesToday"
-    FROM call_outbound_dial_attempts attempt
-    JOIN calls call ON call.org_id = attempt.org_id AND call.id = attempt.call_id
-    WHERE attempt.org_id = ${input.orgId}
-      AND attempt.created_at >= LEAST(
-        clock_timestamp() - interval '1 minute',
-        date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
-      )
-  `) as unknown as Array<{ lastMinute: number; minutesToday: number }>;
+  const usage = await usageTx(tx, input.orgId);
 
   if ((usage?.lastMinute ?? 0) >= policy.callsPerMinute) {
     throw new ApiError(
@@ -126,6 +104,90 @@ export async function reserveOutboundDialTx(tx: Transaction, input: {
     );
   }
   const reserving = Math.ceil(input.maxCallDurationSeconds / 60);
+  if ((usage?.minutesToday ?? 0) + reserving > policy.dailyMinutesCap) {
+    throw new ApiError(
+      422,
+      "OUTBOUND_DAILY_MINUTES_EXHAUSTED",
+      "The organization's daily outbound minutes are used up.",
+      { dailyMinutesCap: policy.dailyMinutesCap },
+    );
+  }
+}
+
+/**
+ * The organization's outbound usage that the rate and the daily budget count: dials placed, and
+ * transfer legs -- a transfer to a phone number is an outbound call the customer pays for too.
+ * A leg still ringing or live counts at its worst case; a finished one at what it actually ran.
+ */
+async function usageTx(tx: Transaction, orgId: string): Promise<{ lastMinute: number; minutesToday: number } | undefined> {
+  const [usage] = await tx.execute(sql`
+    WITH window_start AS (
+      SELECT LEAST(
+        clock_timestamp() - interval '1 minute',
+        date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+      ) AS since,
+      date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS today
+    ),
+    legs AS (
+      SELECT attempt.created_at,
+        CASE
+          WHEN attempt.state IN ('awaiting_runtime', 'dialing')
+            THEN ceil(attempt.max_call_duration_seconds / 60.0)
+          WHEN attempt.state = 'answered' AND call.ended_at IS NOT NULL
+            THEN ceil(GREATEST(extract(epoch FROM call.ended_at - attempt.answered_at), 0) / 60.0)
+          WHEN attempt.state = 'answered'
+            THEN ceil(attempt.max_call_duration_seconds / 60.0)
+          ELSE 0
+        END AS minutes
+      FROM call_outbound_dial_attempts attempt
+      JOIN calls call ON call.org_id = attempt.org_id AND call.id = attempt.call_id, window_start
+      WHERE attempt.org_id = ${orgId} AND attempt.created_at >= window_start.since
+      UNION ALL
+      SELECT transfer.created_at,
+        CASE
+          WHEN transfer.verb <> 'dial' THEN 0
+          WHEN transfer.state IN ('requested', 'dialing', 'bridged')
+            THEN ceil(COALESCE(transfer.max_call_duration_seconds, 0) / 60.0)
+          WHEN transfer.state = 'completed'
+            THEN ceil(GREATEST(extract(epoch FROM transfer.completed_at - transfer.answered_at), 0) / 60.0)
+          ELSE 0
+        END AS minutes
+      FROM call_transfers transfer, window_start
+      WHERE transfer.org_id = ${orgId} AND transfer.created_at >= window_start.since
+    )
+    SELECT
+      count(*) FILTER (WHERE legs.created_at > clock_timestamp() - interval '1 minute')::int AS "lastMinute",
+      COALESCE(sum(legs.minutes) FILTER (WHERE legs.created_at >= window_start.today), 0)::int AS "minutesToday"
+    FROM legs, window_start
+  `) as unknown as Array<{ lastMinute: number; minutesToday: number }>;
+  return usage;
+}
+
+/**
+ * The authoritative check before a transfer leaves Acalys, under the same policy row lock as a
+ * dial. A transfer is outbound calling: the organization must be enabled for it, a phone
+ * destination must be allowed (the premium and satellite blocks apply whatever the allowlist
+ * says), and the leg counts against the per-minute rate and -- when Acalys dials it -- today's
+ * minutes, reserved at its worst case.
+ */
+export async function reserveTransferTx(tx: Transaction, input: {
+  orgId: string;
+  destinationKind: "phone" | "sip";
+  target: string;
+  verb: "refer" | "dial";
+  maxCallDurationSeconds: number;
+}): Promise<void> {
+  const policy = await readPolicyTx(tx, input.orgId, true);
+  if (!policy?.enabled) throw notEnabled();
+  if (input.destinationKind === "phone") {
+    const reason = destinationRefusal(input.target, policy.allowedCountryCodes);
+    if (reason) throw refused(reason);
+  }
+  const usage = await usageTx(tx, input.orgId);
+  if ((usage?.lastMinute ?? 0) >= policy.callsPerMinute) {
+    throw new ApiError(429, "OUTBOUND_RATE_LIMITED", "The organization's outbound call rate was reached.", {}, true);
+  }
+  const reserving = input.verb === "dial" ? Math.ceil(input.maxCallDurationSeconds / 60) : 0;
   if ((usage?.minutesToday ?? 0) + reserving > policy.dailyMinutesCap) {
     throw new ApiError(
       422,

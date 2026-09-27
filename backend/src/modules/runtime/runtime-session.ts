@@ -48,6 +48,8 @@ import {
 } from "./voicemail/voicemail-audio-fetch.js";
 import { VOICEMAIL_AUDIO_OUTPUT_RATE_HZ } from "./voicemail/voicemail-audio-decode.js";
 import { RecordingCueWaiter } from "./voicemail/recording-cue.js";
+import type { ResolvedTransferDestination } from "../telephony/transfer/transfer-destination.js";
+import type { TransferRequest, TransferResult } from "../telephony/transfer/call-transfer.service.js";
 import { RuntimeVariableBag, readVariableValues } from "./runtime-variable-bag.js";
 import { projectContext } from "./runtime-context-plan.js";
 import type { RuntimeMessageSink } from "./transcript/runtime-message-sink.js";
@@ -134,7 +136,11 @@ export type RuntimeSessionEnd = {
     /** Automatic voicemail detection concluded a mailbox and finished with it. */
     | "voicemail_detected"
     /** The Assistant said one of its configured end-call phrases. */
-    | "end_call_phrase";
+    | "end_call_phrase"
+    /** A transferCall Tool handed the caller on (and, when bridged, that conversation ended). */
+    | "transferred"
+    /** A transfer failed and its destination's plan says to end the call. */
+    | "transfer_failed";
   error?: Error;
   /**
    * What actually refused, when a provider did.
@@ -344,6 +350,10 @@ export class RuntimeSession {
   private readonly keypadRequests: number[] = [];
   /** Keys pressed on this Call, for the per-Call limit. */
   private keysPressed = 0;
+  /** A transfer is being placed: the caller's words are recorded but not answered. */
+  private transferInFlight = false;
+  /** The caller is talking to a transfer destination in this room: the Assistant only watches. */
+  private bridged = false;
   /** Automatic voicemail detection for an answered outbound phone Call, when configured. */
   private voicemail: VoicemailDetectionController | null = null;
   /** The reply carrying an automatically delivered voicemail message, so a person can stop it. */
@@ -474,6 +484,8 @@ export class RuntimeSession {
      * assert it; detection still runs and acts without it.
      */
     private readonly voicemailRecorder?: (outcome: RecordedVoicemailDetection) => Promise<void>,
+    /** Actions on the call itself that need durable, fenced work: transfers. Absent: refused. */
+    private readonly callControls?: RuntimeCallControls,
   ) {
     // A session that retains anything must agree with its producers about which attempt it is.
     // Defaulting silently here would mint logical identities under attempt 1 while the sink
@@ -687,6 +699,8 @@ export class RuntimeSession {
 
   private async forwardAudio(frame: Parameters<TranscriberSession["send"]>[0]): Promise<void> {
     if (this.state !== "running" || !this.transcriber) return;
+    // Bridged, the conversation is between two people: nothing is transcribed or billed for it.
+    if (this.bridged) return;
     this.voicemail?.audio(frame);
     if (this.recordingCue) {
       const cue = this.recordingCue.waiter.audio(frame, this.elapsedMs());
@@ -839,7 +853,7 @@ export class RuntimeSession {
     // Evidence first, synchronously: a greeting recognised as a mailbox this instant must not
     // start a reply. What was said is still recorded -- it is what the line said.
     this.voicemail?.finalTranscript(text);
-    const held = this.voicemail?.holding ?? false;
+    const held = (this.voicemail?.holding ?? false) || this.transferInFlight || this.bridged;
     // A turn answered now answers everything said before it, including anything a hold left
     // unanswered. Cleared synchronously, before detection's own resume can answer it twice.
     if (!held) this.voicemailSuppressedReply = false;
@@ -1171,6 +1185,7 @@ export class RuntimeSession {
         // Keypad tones go out after the Tool's own start line, never over it, and before the model
         // hears the result, so what it hears is what was actually pressed.
         if (outcome.dtmf) outcome = await this.pressKeys(outcome.dtmf.digits);
+        if (outcome.transfer) outcome = await this.carryOutTransfer(outcome.transfer, controller);
         // An accepted async Tool has not finished: its terminal event is recorded by the
         // tool-execution worker, not here.
         const toolPhase = outcome.accepted ? "accepted" : outcome.isError ? "failed" : "completed";
@@ -1204,6 +1219,8 @@ export class RuntimeSession {
           ...(outcome.isError ? { isError: true } : {}),
         });
         endsCall = endsCall || outcome.endsCall === true;
+        // A transfer that bridged or handed the caller on ends the Assistant's part: no reply follows.
+        if (this.bridged || this.state !== "running") return;
 
         /**
          * A configured complete/failed line is an exclusive choice with the model's response: it is
@@ -2725,6 +2742,99 @@ export class RuntimeSession {
   }
 
   /**
+   * Hand the caller to a published transfer destination.
+   *
+   * The destination's message to the caller plays first. While the transfer is placed the
+   * caller's words are recorded but not answered -- the Assistant does not talk over ringing. A
+   * REFER that the carrier accepts ends this session: the caller has left. A dialled destination
+   * that answers is bridged: the Assistant stops listening and speaking and stays in the room only
+   * to end the call when either side hangs up. A transfer that fails plays the destination's
+   * fallback message, then ends the call or lets the model carry on, as its plan says.
+   */
+  private async carryOutTransfer(
+    request: { destination: ResolvedTransferDestination; toolId: string; toolVersionId: string },
+    turn: AbortController,
+  ): Promise<Awaited<ReturnType<RuntimeToolSet["execute"]>>> {
+    // Spoken as part of the turn, so the model can answer after a failed transfer; a caller who
+    // already talked over this turn gets the line on a fresh reply instead of losing it.
+    const speak = (text: string) => this.respond(text, true, turn.signal.aborted ? undefined : turn).catch(() => undefined);
+    const { destination } = request;
+    const described = { mode: destination.mode, verb: destination.verb, destinationKind: destination.kind };
+    const phone = this.admission.call?.type === "inboundPhoneCall" || this.admission.call?.type === "outboundPhoneCall";
+    if (!phone || !this.callControls?.transfer || !this.realtime?.callerIdentity) {
+      await this.logEvent("transfer.failed", `transfer:${this.responseOrdinal}:refused`, {
+        outcome: "failed", errorCode: "transfer_not_phone_call", payload: described,
+      });
+      return { output: "Calls can only be transferred on a phone call; the caller was not transferred.", isError: true };
+    }
+
+    const message = renderTemplate(destination.messageToCustomer, this.variableBag.snapshot()).trim();
+    if (message) await speak(message);
+    if (this.state !== "running") return { output: "The call ended before the transfer.", isError: true };
+
+    this.transferInFlight = true;
+    const key = `transfer:${this.responseOrdinal}`;
+    await this.logEvent("transfer.started", `${key}:started`, { payload: described });
+    let result: TransferResult;
+    try {
+      result = await this.callControls.transfer({
+        toolId: request.toolId,
+        toolVersionId: request.toolVersionId,
+        destination,
+        callerParticipantIdentity: this.realtime.callerIdentity(),
+        remainingSeconds: Math.max(1, this.active.advanced.maxDurationSeconds - this.elapsedMs() / 1_000),
+      });
+    } catch {
+      result = { kind: "failed", transferId: null, code: "transfer_failed" };
+    } finally {
+      this.transferInFlight = false;
+    }
+
+    if (result.kind === "referred") {
+      await this.logEvent("transfer.completed", `${key}:completed`, { outcome: "success", payload: { ...described, outcome: "referred" } });
+      void Promise.resolve().then(() => (this.state === "running" ? this.finish("transferred") : undefined));
+      return { output: "The caller was transferred." };
+    }
+    if (result.kind === "bridged") {
+      await this.logEvent("transfer.completed", `${key}:completed`, { outcome: "success", payload: { ...described, outcome: "bridged" } });
+      this.enterBridge(result.transferId, result.participantIdentity);
+      return { output: "The caller is now talking to the transfer destination." };
+    }
+
+    await this.logEvent("transfer.failed", `${key}:failed`, {
+      outcome: "failed",
+      errorCode: normalizeLogErrorCode(result.code),
+      payload: { ...described, ...(result.sipStatusCode !== undefined ? { sipStatusCode: result.sipStatusCode } : {}) },
+    });
+    const fallback = renderTemplate(destination.fallbackMessage, this.variableBag.snapshot()).trim();
+    if (fallback) await speak(fallback);
+    if (destination.endCallIfTransferFails) {
+      void Promise.resolve().then(() => (this.state === "running" ? this.finish("transfer_failed") : undefined));
+      return { output: "The transfer did not go through, and the call is ending.", isError: true };
+    }
+    return {
+      output: `The transfer did not go through (${describeTransferFailure(result.code)}). The caller is still here: tell them, and keep helping.`,
+      isError: true,
+    };
+  }
+
+  /**
+   * The Assistant steps back: the caller and the destination talk in this room. No transcription,
+   * no replies, no silence timeout; the Call's maximum duration still applies. The call ends when
+   * the destination hangs up (the caller leaving already ends it as `participant_left`).
+   */
+  private enterBridge(transferId: string, participantIdentity: string): void {
+    this.bridged = true;
+    this.clearSilenceTimer();
+    void this.interrupt();
+    this.realtime?.onOtherParticipantLeft?.((identity) => {
+      if (identity !== participantIdentity || this.state !== "running") return;
+      void this.callControls?.completeTransfer?.(transferId).catch(() => undefined);
+      void this.finish("transferred");
+    });
+  }
+
+  /**
    * Press keys on the caller's leg for a DTMF Tool.
    *
    * Paced like a person pressing them, so an automated menu registers each one, with `w` a
@@ -2815,6 +2925,8 @@ export class RuntimeSession {
 
   private armSilenceTimeout(): void {
     this.clearSilenceTimer();
+    // Two people talking to each other are not the Assistant's silence to time out.
+    if (this.bridged) return;
     this.silenceTimer = setTimeout(() => { void this.finish("silence_timeout"); }, this.active.advanced.silenceTimeoutSeconds * 1_000);
     this.silenceTimer.unref?.();
   }
@@ -2924,4 +3036,27 @@ const MAX_KEYS_PER_CALL = 256;
 
 function countKeys(digits: string): number {
   return [...digits].filter((key) => key !== "w").length;
+}
+
+/** Actions on the live call that need durable, fenced work outside the session. */
+export type RuntimeCallControls = {
+  transfer?(request: TransferRequest): Promise<TransferResult>;
+  completeTransfer?(transferId: string): Promise<void>;
+};
+
+/** A transfer failure code in words the model can relay. */
+function describeTransferFailure(code: string): string {
+  const reasons: Record<string, string> = {
+    transfer_busy: "the line was busy",
+    transfer_no_answer: "nobody answered",
+    transfer_declined: "the call was declined",
+    transfer_invalid_destination: "the number could not be reached",
+    transfer_in_progress: "a transfer is already in progress",
+    transfer_limit_reached: "this call has been transferred too many times",
+    transfer_not_enabled: "transfers are not enabled for this organization",
+    transfer_destination_not_allowed: "that destination is not allowed",
+    transfer_rate_limited: "too many calls are being placed right now",
+    transfer_minutes_exhausted: "today's calling minutes are used up",
+  };
+  return reasons[code] ?? "it could not be completed";
 }

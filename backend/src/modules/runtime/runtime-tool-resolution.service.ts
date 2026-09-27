@@ -23,6 +23,12 @@ import { hasCapability, type CredentialKind } from "../credentials/credential-po
 import { MAX_TOOL_REQUEST_BYTES } from "./runtime-http-tool-client.js";
 import { validateTemplate } from "./runtime-template.js";
 import { freezeToolMessages, type ResolvedToolMessage } from "./runtime-tool-messages.js";
+import {
+  resolveTransferDestination, type ResolvedTransferDestination,
+} from "../telephony/transfer/transfer-destination.js";
+
+/** Warm transfer (hold, brief the destination, then hand over) lands in its own slice. */
+const WARM_TRANSFER_AVAILABLE = false;
 import { NO_SHARED_CONTEXT, type SharedToolContext, type ToolCallProtocol } from "./tool-call-codecs.js";
 import {
   MAX_SYNCHRONOUS_TOOL_CALL_SECONDS,
@@ -175,7 +181,9 @@ export type ResolvedControlTool = {
 export type ResolvedControl =
   | { kind: "endCall" }
   /** Keypad tones on the caller's leg, sent as RTP telephone-events (RFC 4733). */
-  | { kind: "dtmf" };
+  | { kind: "dtmf" }
+  /** Hand the caller to one of the published destinations. */
+  | { kind: "transferCall"; destinations: ResolvedTransferDestination[] };
 
 export type RuntimeToolResolution = {
   executable: ResolvedRuntimeTool[];
@@ -330,6 +338,38 @@ export class RuntimeToolResolutionService {
           ...(snapshot.document.voicemail.beepDetection ? { beepDetection: true } : {}),
           // Present only when the version can refuse a call, so a Tool without a plan resolves exactly as before.
           ...(rejectionPlan ? { rejectionPlan } : {}),
+        });
+        continue;
+      }
+
+      if (snapshot.apiType === "transferCall") {
+        const lifecycle = freezeToolMessages(snapshot.document.messages);
+        if ("refusal" in lifecycle) {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: lifecycle.refusal });
+          continue;
+        }
+        const destinations: ResolvedTransferDestination[] = [];
+        let refusal: string | null = snapshot.document.destinations.length === 0 ? "transfer_no_destinations" : null;
+        for (const [index, stored] of snapshot.document.destinations.entries()) {
+          if (refusal) break;
+          const resolved = resolveTransferDestination(stored, index);
+          if (typeof resolved === "string") refusal = resolved;
+          else if (resolved.mode !== "blind-transfer" && !WARM_TRANSFER_AVAILABLE) refusal = "transfer_warm_mode_unavailable";
+          else if (destinations.some((existing) => existing.target === resolved.target)) refusal = "transfer_duplicate_destination";
+          else destinations.push(resolved);
+        }
+        if (refusal) {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: refusal });
+          continue;
+        }
+        control.push({
+          toolId: entry.toolId,
+          versionId: row.id,
+          name: snapshot.name,
+          description: snapshot.description,
+          messages: lifecycle.messages,
+          ...(rejectionPlan ? { rejectionPlan } : {}),
+          control: { kind: "transferCall", destinations },
         });
         continue;
       }

@@ -95,13 +95,13 @@ export function twilioCanonicalDigest(
 
 /** The ledger's view of an authenticated Twilio request: identity, ordering and redacted facts. */
 export function twilioEventEvidence(
-  eventKind: "inbound_call" | "voice_status",
+  eventKind: "inbound_call" | "voice_status" | "call_refer",
   canonicalUrl: string,
   params: Readonly<Record<string, string>>,
 ): CarrierEventEvidence {
   const identity = { source: "canonical_digest" as const, key: twilioCanonicalDigest(eventKind, canonicalUrl, params) };
-  if (eventKind === "inbound_call") {
-    return { identity, sequence: null, occurredAt: null, facts: { schemaVersion: 1, kind: "inbound_call" } };
+  if (eventKind === "inbound_call" || eventKind === "call_refer") {
+    return { identity, sequence: null, occurredAt: null, facts: { schemaVersion: 1, kind: eventKind } };
   }
   const timestamp = params.Timestamp ? Date.parse(params.Timestamp) : Number.NaN;
   const answeredBy = params.AnsweredBy ?? "";
@@ -123,7 +123,7 @@ export function twilioEventEvidence(
 
 /** Signature verification and parsing are one boundary: no unauthenticated body becomes data. */
 export class TwilioWebhookAdapter implements CarrierWebhookAdapter {
-  readonly eventKinds = ["inbound_call", "voice_status"] as const;
+  readonly eventKinds = ["inbound_call", "voice_status", "call_refer"] as const;
 
   constructor(private readonly credentials: TwilioCredentials) {}
 
@@ -144,6 +144,24 @@ export class TwilioWebhookAdapter implements CarrierWebhookAdapter {
     const accountIdentifier = input.params.AccountSid ?? "";
     const providerCallId = input.params.CallSid ?? "";
     if (accountIdentifier === "" || providerCallId === "") return { kind: "rejected" };
+
+    if (input.eventKind === "call_refer") {
+      const target = input.params.ReferTransferTarget ?? "";
+      if (target === "") return { kind: "rejected" };
+      return {
+        kind: "authenticated",
+        evidence: twilioEventEvidence("call_refer", input.canonicalUrl, input.params),
+        event: {
+          schemaVersion: 1,
+          kind: "call_refer",
+          provider: "twilio",
+          accountIdentifier,
+          providerCallId,
+          parentProviderCallId: input.params.ParentCallSid || null,
+          target,
+        },
+      };
+    }
 
     if (input.eventKind === "inbound_call") {
       const to = input.params.To ?? "";

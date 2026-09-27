@@ -79,7 +79,7 @@ export function twilioRefusalDocument(disposition: Exclude<CarrierDisposition, "
  * decided here. There is deliberately no version of this that produces a document without a
  * destination: an answer with nothing behind it is dead air a customer pays for.
  */
-export function twilioAnswerDocument(plan: InboundAnswerPlan): string {
+export function twilioAnswerDocument(plan: InboundAnswerPlan, options: { referUrl?: string } = {}): string {
   const headers = Object.entries(plan.headers)
     .map(([name, value]) => `${encodeURIComponent(name)}=${encodeURIComponent(value)}`)
     .join("&");
@@ -99,8 +99,24 @@ export function twilioAnswerDocument(plan: InboundAnswerPlan): string {
   const credentials = plan.username === ""
     ? ""
     : ` username="${escapeXml(plan.username)}" password="${escapeXml(plan.password)}"`;
+  // Where Twilio asks what to do when the media leg sends a SIP REFER (a transferCall Tool).
+  // Without it Twilio refuses every REFER on the leg, and a transfer could only be bridged.
+  const refer = options.referUrl ? ` referUrl="${escapeXml(options.referUrl)}" referMethod="POST"` : "";
   return '<?xml version="1.0" encoding="UTF-8"?>'
-    + `<Response><Dial><Sip${credentials}>${escapeXml(target)}</Sip></Dial></Response>`;
+    + `<Response><Dial><Sip${credentials}${refer}>${escapeXml(target)}</Sip></Dial></Response>`;
+}
+
+/**
+ * The answer to a REFER Acalys asked for: connect the caller to the transfer's destination.
+ * The caller keeps the caller ID they arrived with; `answerOnBridge` keeps them hearing ringing,
+ * not silence, until the destination picks up.
+ */
+export function twilioTransferDocument(destination: { kind: "phone" | "sip"; target: string }): string {
+  const noun = destination.kind === "phone"
+    ? `<Number>${escapeXml(destination.target)}</Number>`
+    : `<Sip>${escapeXml(destination.target)}</Sip>`;
+  return '<?xml version="1.0" encoding="UTF-8"?>'
+    + `<Response><Dial answerOnBridge="true" timeout="30">${noun}</Dial></Response>`;
 }
 
 /** Only the five predefined entities; a SIP URI carries `&` and `=` routinely. */

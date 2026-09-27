@@ -17,8 +17,9 @@ const PAGE_SIZE = 1000;
  * can be proven without a network. `twilioTerminationClient` binds it to the real SDK.
  */
 export interface TwilioTerminationClient {
-  listTrunks(): Promise<Array<{ sid: string; friendlyName: string; domainName: string }>>;
-  createTrunk(input: { friendlyName: string; domainName: string }): Promise<{ sid: string }>;
+  listTrunks(): Promise<Array<{ sid: string; friendlyName: string; domainName: string; transferMode: string }>>;
+  createTrunk(input: { friendlyName: string; domainName: string; transferMode: string }): Promise<{ sid: string }>;
+  updateTrunkTransferMode(trunkSid: string, transferMode: string): Promise<void>;
   removeTrunk(trunkSid: string): Promise<void>;
   listTrunkCredentialLists(trunkSid: string): Promise<Array<{ sid: string }>>;
   attachCredentialList(trunkSid: string, credentialListSid: string): Promise<void>;
@@ -43,8 +44,17 @@ export function twilioTerminationClient(credentials: TwilioCredentials): TwilioT
   const lists = client.api.v2010.account.sip.credentialLists;
   return {
     listTrunks: async () => (await trunks.list({ pageSize: PAGE_SIZE }))
-      .map((trunk) => ({ sid: trunk.sid, friendlyName: trunk.friendlyName ?? "", domainName: trunk.domainName ?? "" })),
-    createTrunk: async (input) => ({ sid: (await trunks.create(input)).sid }),
+      .map((trunk) => ({
+        sid: trunk.sid, friendlyName: trunk.friendlyName ?? "", domainName: trunk.domainName ?? "",
+        transferMode: trunk.transferMode ?? "disable-all",
+      })),
+    // A transferred caller presents the number they were already showing, not the trunk's.
+    createTrunk: async (input) => ({
+      sid: (await trunks.create({ ...input, transferMode: input.transferMode as never, transferCallerId: "from-transferee" as never })).sid,
+    }),
+    updateTrunkTransferMode: async (trunkSid, transferMode) => {
+      await trunks(trunkSid).update({ transferMode: transferMode as never, transferCallerId: "from-transferee" as never });
+    },
     removeTrunk: async (trunkSid) => { await trunks(trunkSid).remove(); },
     listTrunkCredentialLists: async (trunkSid) => (await trunks(trunkSid).credentialsLists.list({ pageSize: PAGE_SIZE }))
       .map((list) => ({ sid: list.sid })),
@@ -104,6 +114,7 @@ export class TwilioSipTerminationAdapter implements CarrierSipTerminationPort {
             friendlyName: trunk.friendlyName,
             domainName: trunk.domainName,
             credentialListSids: attached.map((entry) => entry.sid),
+            transferMode: trunk.transferMode,
           }
         : null,
       credentialList: list
@@ -112,8 +123,12 @@ export class TwilioSipTerminationAdapter implements CarrierSipTerminationPort {
     };
   }
 
-  createTrunk(input: { friendlyName: string; domainName: string }): Promise<{ sid: string }> {
+  createTrunk(input: { friendlyName: string; domainName: string; transferMode: string }): Promise<{ sid: string }> {
     return this.call(() => this.client.createTrunk(input), "carrier_trunk_create_refused");
+  }
+
+  setTrunkTransferMode(trunkSid: string, transferMode: string): Promise<void> {
+    return this.call(() => this.client.updateTrunkTransferMode(trunkSid, transferMode), "carrier_trunk_update_refused");
   }
 
   createCredentialList(friendlyName: string): Promise<{ sid: string }> {

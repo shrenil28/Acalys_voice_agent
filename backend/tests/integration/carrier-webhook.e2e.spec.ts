@@ -985,6 +985,47 @@ describe.sequential("carrier webhook boundary", () => {
       });
     });
 
+    describe("a REFER from the media leg", () => {
+      const referPath = () => `/carrier/twilio/refer/${phoneNumberId}`;
+      const postRefer = (params: Record<string, string>, signature?: string) => inject({
+        method: "POST", url: referPath(),
+        headers: {
+          "x-twilio-signature": signature ?? signFor(referPath(), params),
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        payload: new URLSearchParams(params).toString(),
+      });
+      const referEvents = (callSid: string) => sql<Array<{ outcome: string | null; facts: unknown }>>`
+        SELECT outcome, facts FROM carrier_webhook_events WHERE event_kind = 'call_refer' AND provider_call_id = ${callSid}`;
+
+      it("offers the REFER route when it answers a call", async () => {
+        const params = { CallSid: `CA_referurl${Date.now()}`, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };
+        const response = await post(params, sign(params));
+        expect(response.statusCode).toBe(200);
+        expect(response.body).toContain(`referUrl="${BASE_URL}/carrier/twilio/refer/${phoneNumberId}" referMethod="POST"`);
+        await app.get(InboundCallbackService).reconcile({
+          provider: "twilio", providerCallId: params.CallSid,
+          settlement: { kind: "not_answered", code: "test_cleanup" }, terminal: { connected: false, endedReason: "test_cleanup" },
+        });
+      });
+
+      it("declines a REFER Acalys did not ask for, with no instruction, and records that it did", async () => {
+        const callSid = `CA_refer${Date.now()}`;
+        const params = { CallSid: callSid, AccountSid: ACCOUNT_SID, ReferTransferTarget: "<sip:+19005550000@evil.example.com>" };
+        const response = await postRefer(params);
+        expect(response.statusCode).toBe(403);
+        expect(response.body).not.toContain("<Dial>");
+        expect(await referEvents(callSid)).toEqual([{ outcome: "transfer_declined", facts: { schemaVersion: 1, kind: "call_refer" } }]);
+      });
+
+      it("writes nothing for a forged REFER", async () => {
+        const callSid = `CA_referforged${Date.now()}`;
+        const response = await postRefer({ CallSid: callSid, AccountSid: ACCOUNT_SID, ReferTransferTarget: "tel:+14155550100" }, "forged");
+        expect(response.statusCode).toBe(403);
+        expect(await referEvents(callSid)).toEqual([]);
+      });
+    });
+
     it("never settles a call that was refused before it was ever answered", async () => {
       // A callback naming an admission that never reached `answer_requested` must not resurrect
       // it. `refused` is terminal, and the update is scoped so nothing else can be touched.

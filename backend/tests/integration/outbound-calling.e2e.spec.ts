@@ -20,8 +20,10 @@ import { CarrierCallFactsService } from "../../src/modules/telephony/carrier-cal
 import { carrierCallFactsFactory, carrierUsageBinding } from "../../src/modules/telephony/providers/telephony-provider-adapters.js";
 import { CarrierReconciliationService } from "../../src/modules/telephony/carrier-reconciliation.service.js";
 import type {
-  DialParticipantObservation, LiveKitOutboundDialPort, OutboundDialRequest, OutboundDialResult,
+  DialParticipantObservation, LiveKitOutboundDialPort, OutboundDialRequest, OutboundDialResult, ReferRequest, ReferResult,
 } from "../../src/modules/telephony/outbound/outbound-dial.port.js";
+import { CallTransferService } from "../../src/modules/telephony/transfer/call-transfer.service.js";
+import type { ResolvedTransferDestination } from "../../src/modules/telephony/transfer/transfer-destination.js";
 import { outboundTrunkSecretAad } from "../../src/modules/telephony/outbound/outbound-trunk-aad.js";
 import {
   carrierTerminationDomain, desiredOutboundTrunkSpec, newOutboundSipPassword, outboundTrunkSpecRevision,
@@ -71,6 +73,12 @@ class FakeDialer implements LiveKitOutboundDialPort {
   }
   async observeParticipant(): Promise<DialParticipantObservation> {
     return this.participant;
+  }
+  refers: ReferRequest[] = [];
+  referResult: () => Promise<ReferResult> = async () => ({ kind: "transferred" });
+  async refer(request: ReferRequest): Promise<ReferResult> {
+    this.refers.push(request);
+    return this.referResult();
   }
 }
 
@@ -515,6 +523,148 @@ describe.sequential("outbound phone calling", () => {
                               answer_detection_at = clock_timestamp()
                         WHERE id = ${callId}`).rejects.toMatchObject({ code: "23514" });
       await app.get(CallDispatcherService).cancelCall(orgId, callId, { actorType: "user", reason: "test.cancel" });
+    });
+  });
+
+  describe("transferring a live call", () => {
+    let transfers: CallTransferService;
+    const destination = (overrides: Partial<ResolvedTransferDestination> = {}): ResolvedTransferDestination => ({
+      id: "sales", kind: "phone", target: "+14155550400", extension: "", callerId: null, messageToCustomer: "",
+      description: "", mode: "blind-transfer", verb: "dial", fallbackMessage: "", endCallIfTransferFails: false, ...overrides,
+    });
+    const transferRow = async (id: string) =>
+      (await sql<Array<Record<string, any>>>`SELECT * FROM call_transfers WHERE id = ${id}`)[0]!;
+    const liveCall = async (destinationNumber: string) => {
+      const callId = await placeCall(destinationNumber);
+      const authority = await dispatchedAndClaimed(callId);
+      dialer.result = async () => ({ kind: "answered", sipCallId: `SCL_${destinationNumber}` });
+      expect(await dials.dial(authority)).toMatchObject({ kind: "answered" });
+      return { callId, authority };
+    };
+    const request = (dest: ResolvedTransferDestination) => ({
+      toolId: "tool_xfer", toolVersionId: "tv_xfer", destination: dest, callerParticipantIdentity: "caller-leg", remainingSeconds: 300,
+    });
+
+    beforeAll(() => {
+      transfers = app.get(CallTransferService);
+      transfers.ports = async () => dialer;
+    });
+
+    it("bridges a dialled destination into the room, once, presenting the organization's own number", async () => {
+      const { authority } = await liveCall("+14155550401");
+      const before = dialer.dials.length;
+      dialer.result = async () => ({ kind: "answered", sipCallId: "SCL_xfer" });
+      const result = await transfers.transfer(authority, request(destination({ extension: "12w3" })));
+      expect(result).toMatchObject({ kind: "bridged" });
+      const id = (result as { transferId: string }).transferId;
+      const leg = dialer.dials.slice(before)[0]!;
+      expect(leg).toMatchObject({
+        trunkId: "ST_outbound", destination: "+14155550400", callerNumber, participantIdentity: `acalys-xfer-${id}`,
+        dtmf: "12w3", maxCallDurationSeconds: 330,
+      });
+      expect(await transferRow(id)).toMatchObject({ state: "bridged", verb: "dial", caller_id: callerNumber });
+
+      // One live transfer per call: a second request while bridged is refused, not queued.
+      expect(await transfers.transfer(authority, request(destination()))).toEqual({
+        kind: "failed", transferId: null, code: "transfer_in_progress",
+      });
+      await transfers.closeForSession(authority.sessionId);
+      expect(await transferRow(id)).toMatchObject({ state: "completed" });
+      await executions.finish(authority, { reason: "participant_left" });
+      await tick();
+    });
+
+    it("hands the caller over with a REFER, and reports a refusal by its SIP status", async () => {
+      const { authority } = await liveCall("+14155550402");
+      dialer.referResult = async () => ({ kind: "rejected", sipStatusCode: 486 });
+      const busy = await transfers.transfer(authority, request(destination({ verb: "refer" })));
+      expect(busy).toMatchObject({ kind: "failed", code: "transfer_busy", sipStatusCode: 486 });
+      expect(dialer.refers.at(-1)).toMatchObject({ participantIdentity: "caller-leg", transferTo: "tel:+14155550400" });
+
+      dialer.referResult = async () => ({ kind: "transferred" });
+      const referred = await transfers.transfer(authority, request(destination({ verb: "refer", target: "+14155550403" })));
+      expect(referred).toMatchObject({ kind: "referred" });
+      expect(await transferRow((referred as { transferId: string }).transferId)).toMatchObject({ state: "referred", verb: "refer" });
+      await executions.finish(authority, { reason: "transferred" });
+      await tick();
+    });
+
+    it("refuses what the organization's policy refuses, and a caller ID it does not own", async () => {
+      const { authority } = await liveCall("+14155550404");
+      const before = dialer.dials.length;
+      expect(await transfers.transfer(authority, request(destination({ target: "+442071234567" }))))
+        .toMatchObject({ kind: "failed", code: "transfer_destination_not_allowed" });
+      expect(await transfers.transfer(authority, request(destination({ callerId: "+14155559999" }))))
+        .toMatchObject({ kind: "failed", code: "transfer_caller_id_not_owned" });
+      await sql`UPDATE organization_outbound_calling_policies SET daily_minutes_cap = 1 WHERE org_id = ${orgId}`;
+      try {
+        expect(await transfers.transfer(authority, request(destination())))
+          .toMatchObject({ kind: "failed", code: "transfer_minutes_exhausted" });
+      } finally {
+        await sql`UPDATE organization_outbound_calling_policies SET daily_minutes_cap = 100000 WHERE org_id = ${orgId}`;
+      }
+      await sql`UPDATE organization_outbound_calling_policies SET enabled = false WHERE org_id = ${orgId}`;
+      try {
+        expect(await transfers.transfer(authority, request(destination())))
+          .toMatchObject({ kind: "failed", code: "transfer_not_enabled" });
+      } finally {
+        await sql`UPDATE organization_outbound_calling_policies SET enabled = true WHERE org_id = ${orgId}`;
+      }
+      // Nothing refused ever reached the carrier or left a row.
+      expect(dialer.dials.length).toBe(before);
+      expect(await sql`SELECT id FROM call_transfers WHERE runtime_session_id = ${authority.sessionId}`).toHaveLength(0);
+      await executions.finish(authority, { reason: "participant_left" });
+      await tick();
+    });
+
+    it("stops after three attempts on one call, and never acts for a worker that lost the call", async () => {
+      const { authority } = await liveCall("+14155550405");
+      dialer.result = async () => ({ kind: "rejected", sipStatusCode: 480 });
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        expect(await transfers.transfer(authority, request(destination()))).toMatchObject({ kind: "failed", code: "transfer_no_answer" });
+      }
+      expect(await transfers.transfer(authority, request(destination()))).toMatchObject({ kind: "failed", code: "transfer_limit_reached" });
+      await expect(transfers.transfer({ ...authority, leaseToken: authority.leaseToken.replace(/.$/, (c) => (c === "A" ? "B" : "A")) }, request(destination())))
+        .rejects.toMatchObject({ code: "TRANSFER_AUTHORITY_LOST" });
+      await executions.finish(authority, { reason: "participant_left" });
+      await tick();
+    });
+
+    it("tells the carrier to connect a REFER only while Acalys is sending it, and only to its own target", async () => {
+      const { callId, authority } = await liveCall("+14155550407");
+      // The carrier knows this call by its own id; an inbound admission is what maps it back.
+      await sql`INSERT INTO inbound_call_admissions (id, provider, provider_call_id, org_id, phone_number_id, call_id, state, failure_code)
+                VALUES (${`inadm_refer_${Date.now()}`}, 'twilio', 'CA_refer_parent', ${orgId}, ${phoneNumberId}, ${callId}, 'caller_abandoned', 'test_fixture')`;
+      const ask = (target: string) => transfers.referInstruction({
+        provider: "twilio", providerCallIds: ["CA_refer_child", "CA_refer_parent"], target,
+      });
+      expect(await ask("<sip:+14155550400@x.sip.twilio.com>")).toBeNull();
+
+      let accept!: (result: ReferResult) => void;
+      dialer.referResult = () => new Promise((resolve) => { accept = resolve; });
+      const referring = transfers.transfer(authority, request(destination({ verb: "refer" })));
+      await expect.poll(async () => (await sql`SELECT state FROM call_transfers WHERE call_id = ${callId}`)[0]?.state).toBe("referring");
+      expect(await ask("<sip:+14155550400@x.sip.twilio.com>")).toEqual({ kind: "phone", target: "+14155550400" });
+      expect(await ask("tel:+19005550000")).toBeNull();
+      expect(await transfers.referInstruction({ provider: "twilio", providerCallIds: ["CA_unknown"], target: "tel:+14155550400" })).toBeNull();
+
+      accept({ kind: "transferred" });
+      expect(await referring).toMatchObject({ kind: "referred" });
+      expect(await ask("tel:+14155550400")).toBeNull();
+      dialer.referResult = async () => ({ kind: "transferred" });
+      await executions.finish(authority, { reason: "transferred" });
+      await tick();
+    });
+
+    it("keeps a settled transfer final and one live transfer per call in the database itself", async () => {
+      const { authority } = await liveCall("+14155550406");
+      dialer.result = async () => ({ kind: "rejected", sipStatusCode: 486 });
+      const failed = await transfers.transfer(authority, request(destination()));
+      const id = (failed as { transferId: string }).transferId;
+      await expect(sql`UPDATE call_transfers SET state = 'bridged' WHERE id = ${id}`).rejects.toMatchObject({ code: "23514" });
+      await expect(sql`UPDATE call_transfers SET target = '+14155550999' WHERE id = ${id}`).rejects.toMatchObject({ code: "23514" });
+      await executions.finish(authority, { reason: "participant_left" });
+      await tick();
     });
   });
 

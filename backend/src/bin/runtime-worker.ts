@@ -28,6 +28,7 @@ import { ContextSnapshotService } from "../modules/runtime/context-history/conte
 import { deriveEffectiveLoggingPlan } from "../modules/runtime/logging/log-plan.js";
 import { RuntimeToolResolutionService } from "../modules/runtime/runtime-tool-resolution.service.js";
 import { RuntimeMediaReleaseService } from "../modules/runtime/runtime-media-release.service.js";
+import { CallTransferService } from "../modules/telephony/transfer/call-transfer.service.js";
 import { ToolExecutionService } from "../modules/runtime/tool-execution.service.js";
 import { PinnedHttpToolClient } from "../modules/runtime/runtime-http-tool-client.js";
 import { parseStaticEgressConfiguration } from "../common/security/static-egress.js";
@@ -498,7 +499,15 @@ async function execute(ctx: JobContext): Promise<void> {
       deliveryOutcome: outcome.deliveryOutcome,
       monitoringSeconds: outcome.monitoringSeconds,
       classifications: outcome.classificationsByProvider,
-    }).then(() => undefined));
+    }).then(() => undefined),
+    /**
+     * Transfers, fenced by this execution's lease like every other durable write: a worker that
+     * lost the Call cannot hand its caller anywhere.
+     */
+    {
+      transfer: (request) => application.get(CallTransferService).transfer(authority, request),
+      completeTransfer: (transferId) => application.get(CallTransferService).complete(transferId),
+    });
     await runtime.start();
     /**
      * Converge recording once the media session is live.
@@ -586,6 +595,8 @@ async function execute(ctx: JobContext): Promise<void> {
      * leg (a SIP BYE) and the carrier's billing. Right away, so the caller is not left in silence;
      * the orchestrator's sweep retries if this process cannot.
      */
+    // A bridged transfer is complete once the session is; one still being placed is canceled.
+    await application.get(CallTransferService).closeForSession(authority.sessionId).catch(() => undefined);
     await application.get(RuntimeMediaReleaseService).release(authority.sessionId).catch(() => undefined);
     // The application context is deliberately NOT closed here: it belongs to the process and
     // is shared by every concurrent job.

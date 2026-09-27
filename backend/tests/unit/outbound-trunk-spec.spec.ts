@@ -24,7 +24,7 @@ function converged(spec = desiredOutboundTrunkSpec(input)): OutboundTrunkObserva
     carrier: {
       trunk: {
         sid: "TK1", friendlyName: spec.carrier.trunkFriendlyName, domainName: spec.carrier.domainName,
-        credentialListSids: ["CL1"],
+        credentialListSids: ["CL1"], transferMode: "enable-all",
       },
       credentialList: {
         sid: "CL1", friendlyName: spec.carrier.credentialListFriendlyName, usernames: [spec.carrier.credentialUsername],
@@ -101,7 +101,7 @@ describe("outbound trunk desired state", () => {
     const drifted = converged(spec);
     expect(outboundTrunkMismatches(spec, {
       carrier: {
-        trunk: { ...drifted.carrier.trunk!, domainName: "other.pstn.twilio.com", credentialListSids: [] },
+        trunk: { ...drifted.carrier.trunk!, domainName: "other.pstn.twilio.com", credentialListSids: [], transferMode: "disable-all" },
         credentialList: { ...drifted.carrier.credentialList!, usernames: [] },
       },
       livekit: {
@@ -111,7 +111,7 @@ describe("outbound trunk desired state", () => {
         },
       },
     }, bindingId).sort()).toEqual([
-      "carrier_credential_absent", "carrier_credential_list_detached", "carrier_domain",
+      "carrier_credential_absent", "carrier_credential_list_detached", "carrier_domain", "carrier_transfer_mode",
       "livekit_address", "livekit_auth_username", "livekit_numbers", "livekit_transport", "livekit_trunk_not_owned",
     ].sort());
     expect(outboundTrunkMismatches(spec, {

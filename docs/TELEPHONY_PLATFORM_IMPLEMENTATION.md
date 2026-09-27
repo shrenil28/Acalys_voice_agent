@@ -285,9 +285,48 @@ binding, and deprovisioning must retain a binding that live Calls still referenc
     count, never the keys.
   - **Refusals.** SIP INFO cannot be sent by this media plane, so `sendViaSipInfo` is refused at
     admission (the editor offers it only as a way off). A web Call gets an error.
-- [ ] Durable cold-transfer operation using LiveKit SIP transfer.
+- [x] Durable cold-transfer operation using LiveKit SIP transfer:
+  - **The operation (migration 0117).** A transferCall Tool resolves as an in-call control; the
+    model chooses only among its published destinations. `call_transfers` commits intent under
+    the worker's live lease before any provider request, with a deterministic participant
+    identity. States move forward only (`requested → referring|dialing →
+    referred|bridged|failed`, then `completed`); there is one live transfer per Call and it is
+    immutable once settled. A lost response is resolved by observing the room, never by
+    transferring twice.
+  - **`refer`.** LiveKit `transferSipParticipant` sends the REFER.
+    - Outbound Calls: the Twilio Elastic SIP trunk's transfer mode is reconciled to
+      `enable-all`, and a transferred caller keeps their own caller ID.
+    - Inbound Calls: the answer's `<Sip referUrl>` points at a signed, ledgered route that
+      returns a `<Dial>` only for a transfer Acalys committed for that Call, is sending now, and
+      whose destination is exactly the reported target. Anything else gets no TwiML, so Twilio
+      declines and the caller stays.
+  - **`dial`.** The destination is dialled into the room over the Call's carrier-account trunk,
+    with any extension pressed on answer. Bridged, the Assistant stops transcribing, replying and
+    timing out on silence, and stays only to end the Call when either side hangs up. The bridged
+    conversation runs within the Call's maximum duration.
+  - **Around it.** The destination's message plays first. A failure plays the fallback message,
+    then ends the Call or lets the model continue, per the plan. `transfer.started`,
+    `transfer.completed` and `transfer.failed` Call log events carry mode, verb, destination kind
+    and SIP status, never the destination. `bye` is refused. Real carrier REFER behaviour is
+    verified under the certification item.
 - [ ] Warm transfer with a separately dialled human participant and failure recovery.
-- [ ] Transfer policy, destination authorization, and toll-fraud protection.
+- [x] Transfer policy, destination authorization, and toll-fraud protection:
+  - **At resolution.**
+    - Destinations are normalised: E.164, or national NANP only when E.164 is not enforced.
+      Premium and satellite ranges are refused.
+    - A SIP URI must be `sip:`/`sips:` with a public host, and no credentials, parameters,
+      headers or private address.
+    - Refused: `dial` to a SIP URI, extensions with `refer`, and duplicate destinations.
+  - **At transfer time, authoritatively, under the organization's policy row lock.**
+    - Transfers are outbound calling: they need the per-organization opt-in and the allowed
+      countries.
+    - Every leg counts against the per-minute rate, which is now shared with outbound dials.
+    - A dialled leg reserves its worst case against today's minutes, sized to what is left of
+      the Call's maximum duration.
+    - The presented caller ID must be one of the organization's own registered numbers,
+      defaulting to the Call's own number and never the caller's.
+    - One live transfer and at most three attempts per Call.
+  - **Authority.** A worker that lost its lease cannot transfer.
 
 ### T6 — Provider breadth
 

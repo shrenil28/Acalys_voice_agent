@@ -11,7 +11,7 @@ export type CarrierLifecycleObservation = {
   };
 };
 
-export type CarrierWebhookEventKind = "inbound_call" | "voice_status";
+export type CarrierWebhookEventKind = "inbound_call" | "voice_status" | "call_refer";
 
 /**
  * Provider-neutral, versioned facts emitted only after carrier authentication succeeds.
@@ -34,6 +34,18 @@ export type NormalizedCarrierWebhookEvent =
       readonly accountIdentifier: string;
       readonly providerCallId: string;
       readonly observation: CarrierLifecycleObservation;
+    }
+  | {
+      readonly schemaVersion: 1;
+      /** The carrier asking what to do with a SIP REFER sent on a call's media leg. */
+      readonly kind: "call_refer";
+      readonly provider: string;
+      readonly accountIdentifier: string;
+      readonly providerCallId: string;
+      /** The call the referred leg belongs to, when the carrier names it separately. */
+      readonly parentProviderCallId: string | null;
+      /** The REFER's target, as the carrier reports it. Matched, never trusted. */
+      readonly target: string;
     };
 
 /**
@@ -61,6 +73,7 @@ export type CarrierEventEvidence = {
 
 export type CarrierEventFacts =
   | { readonly schemaVersion: 1; readonly kind: "inbound_call" }
+  | { readonly schemaVersion: 1; readonly kind: "call_refer" }
   | {
       readonly schemaVersion: 1;
       readonly kind: "voice_status";

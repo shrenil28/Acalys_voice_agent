@@ -311,6 +311,7 @@ export class OutboundTrunkBindingService {
         const { sid } = await carrier.createTrunk({
           friendlyName: spec.carrier.trunkFriendlyName,
           domainName: spec.carrier.domainName,
+          transferMode: spec.carrier.transferMode,
         });
         await this.update(row.id, { carrierTrunkSid: sid });
       }
@@ -327,6 +328,8 @@ export class OutboundTrunkBindingService {
       }
       await this.recordGeneration(row.id, "carrierSecretGeneration", row.secretGeneration);
       if (!trunk.credentialListSids.includes(list.sid)) await carrier.attachCredentialList(trunk.sid, list.sid);
+      // A trunk made before transfers existed (or edited in the console) is brought back to it.
+      if (trunk.transferMode !== spec.carrier.transferMode) await carrier.setTrunkTransferMode(trunk.sid, spec.carrier.transferMode);
       await this.update(row.id, { carrierTrunkSid: trunk.sid, carrierCredentialListSid: list.sid });
 
       // -- LiveKit half, only once the carrier accepts the credential it will present. ---------

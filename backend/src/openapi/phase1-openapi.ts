@@ -598,6 +598,49 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
      * is the only endpoint that can write `answered`. Unauthenticated, anyone could forge a
      * connected call and walk past the state machine the voice path exists to protect.
      */
+    "/carrier/twilio/refer/{phoneNumberId}": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Twilio REFER instruction",
+        description:
+          "Twilio asks, through the `<Sip referUrl>` Acalys answers inbound calls with, what to do "
+          + "with a SIP REFER that the call's media leg sent: a transferCall Tool handing the caller "
+          + "to a destination.\n\n"
+          + "Authenticated like the other carrier routes, over the exact bytes received, and "
+          + "recorded once in the carrier event ledger. A dial instruction is returned only when "
+          + "Acalys committed a transfer for this very call, is sending the REFER now, and the "
+          + "reported target is exactly that transfer's destination. Otherwise there is no TwiML: "
+          + "Twilio declines the REFER and the caller stays on the call.",
+        parameters: [{
+          name: "phoneNumberId", in: "path", required: true,
+          schema: { type: "string" },
+          description: "The registration Acalys wrote into the carrier's configuration.",
+        }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/x-www-form-urlencoded": {
+              schema: {
+                type: "object",
+                properties: {
+                  CallSid: { type: "string" },
+                  ParentCallSid: { type: "string" },
+                  AccountSid: { type: "string" },
+                  ReferTransferTarget: { type: "string", description: "The REFER's target, matched against the committed transfer; never trusted on its own." },
+                },
+                required: ["CallSid", "AccountSid", "ReferTransferTarget"],
+              },
+            },
+          },
+        },
+        responses: {
+          "200": { description: "TwiML that dials the committed transfer's destination.", content: { "text/xml": { schema: { type: "string" } } } },
+          "403": { description: "Not proven to come from the owning carrier account, or not a REFER Acalys asked for." },
+          "503": { description: "Acalys could not verify or decide." },
+        },
+      },
+    },
+
     "/carrier/twilio/status/{phoneNumberId}": {
       post: {
         tags: ["Telephony"],

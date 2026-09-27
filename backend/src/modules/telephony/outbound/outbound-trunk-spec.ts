@@ -32,6 +32,7 @@ const CARRIER_FRIENDLY_NAME_MAX = 64;
 const CARRIER_USERNAME_MAX = 32;
 
 export type OutboundTrunkTransport = "tcp";
+export type OutboundTrunkTransferMode = "enable-all" | "sip-only" | "disable-all";
 
 export type OutboundTrunkDesiredSpec = {
   readonly carrier: {
@@ -43,6 +44,13 @@ export type OutboundTrunkDesiredSpec = {
     readonly credentialListFriendlyName: string;
     /** The credential the CURRENT generation authenticates with. */
     readonly credentialUsername: string;
+    /**
+     * Whether the carrier honours a SIP REFER from this trunk's calls: a transferCall Tool with
+     * the `refer` verb hands the caller over this way. `enable-all` allows PSTN and SIP targets;
+     * which targets a Call may actually reach is Acalys' transfer policy, decided before any
+     * REFER is sent.
+     */
+    readonly transferMode: OutboundTrunkTransferMode;
   };
   readonly livekit: {
     readonly name: string;
@@ -154,6 +162,7 @@ export function desiredOutboundTrunkSpec(input: OutboundTrunkSpecInput): Outboun
       domainName,
       credentialListFriendlyName: carrierCredentialListFriendlyName(input.bindingId),
       credentialUsername: username,
+      transferMode: "enable-all",
     },
     livekit: {
       name: livekitOutboundTrunkName(input.bindingId),
@@ -176,6 +185,7 @@ export function outboundTrunkSpecRevision(spec: OutboundTrunkDesiredSpec): strin
     spec.carrier.domainName,
     spec.carrier.credentialListFriendlyName,
     spec.carrier.credentialUsername,
+    spec.carrier.transferMode,
     spec.livekit.name,
     spec.livekit.metadata,
     spec.livekit.address,
@@ -196,6 +206,7 @@ export type OutboundTrunkObservation = {
       readonly domainName: string;
       /** Credential lists attached to the trunk, by sid. */
       readonly credentialListSids: readonly string[];
+      readonly transferMode: string;
     } | null;
     readonly credentialList: {
       readonly sid: string;
@@ -220,6 +231,7 @@ export type OutboundTrunkMismatch =
   | "carrier_trunk_absent"
   | "carrier_trunk_name"
   | "carrier_domain"
+  | "carrier_transfer_mode"
   | "carrier_credential_list_absent"
   | "carrier_credential_list_name"
   | "carrier_credential_list_detached"
@@ -250,6 +262,7 @@ export function outboundTrunkMismatches(
   } else {
     if (trunk.friendlyName !== spec.carrier.trunkFriendlyName) problems.push("carrier_trunk_name");
     if (trunk.domainName !== spec.carrier.domainName) problems.push("carrier_domain");
+    if (trunk.transferMode !== spec.carrier.transferMode) problems.push("carrier_transfer_mode");
   }
   if (!list) {
     problems.push("carrier_credential_list_absent");

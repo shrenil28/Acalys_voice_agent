@@ -1,3 +1,4 @@
+import { CallTransferService } from "../telephony/transfer/call-transfer.service.js";
 import { RuntimeMediaReleaseService } from "./runtime-media-release.service.js";
 import { Module } from "@nestjs/common";
 import { AssistantModule } from "../assistants/assistant.module.js";
@@ -101,6 +102,7 @@ import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
     },
     ToolExecutionService,
     RuntimeMediaReleaseService,
+    CallTransferService,
     {
       // Built by hand: the service takes an interface-typed client, which has no runtime type
       // for the container to resolve.
@@ -130,6 +132,7 @@ import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
     RuntimeProviderSecretsService,
     RuntimeProvisioningService,
     RuntimeMediaReleaseService,
+    CallTransferService,
     RuntimeExecutionService,
     RuntimeToolResolutionService,
     RuntimeSquadResolutionService,

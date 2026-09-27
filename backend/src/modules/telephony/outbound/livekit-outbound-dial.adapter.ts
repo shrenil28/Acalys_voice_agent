@@ -5,6 +5,8 @@ import type {
   LiveKitOutboundDialPort,
   OutboundDialRequest,
   OutboundDialResult,
+  ReferRequest,
+  ReferResult,
 } from "./outbound-dial.port.js";
 
 /** Headroom beyond the ringing window for LiveKit to report the answer before we stop waiting. */
@@ -41,6 +43,7 @@ export class LiveKitOutboundDialAdapter implements LiveKitOutboundDialPort {
         // The callee's number stays out of participant identity and attributes LiveKit exposes.
         hidePhoneNumber: true,
         playDialtone: false,
+        ...(request.dtmf ? { dtmf: request.dtmf } : {}),
       });
       return { kind: "answered", sipCallId: info.sipCallId || null };
     } catch (error) {
@@ -52,6 +55,26 @@ export class LiveKitOutboundDialAdapter implements LiveKitOutboundDialPort {
       if (error instanceof ServerError && error.status >= 400 && error.status < 500
         && error.status !== 408 && error.status !== 429) {
         return { kind: "refused", code: `livekit_dial_refused_${error.status}` };
+      }
+      return { kind: "ambiguous" };
+    }
+  }
+
+  async refer(request: ReferRequest): Promise<ReferResult> {
+    try {
+      await this.sip.transferSipParticipant(request.roomName, request.participantIdentity, request.transferTo, {
+        playDialtone: false,
+        ringingTimeout: request.ringingTimeoutSeconds,
+        timeout: request.ringingTimeoutSeconds + ANSWER_REPORT_GRACE_SECONDS,
+      });
+      return { kind: "transferred" };
+    } catch (error) {
+      if (error instanceof SipCallError && typeof error.sipStatusCode === "number") {
+        return { kind: "rejected", sipStatusCode: error.sipStatusCode };
+      }
+      if (error instanceof ServerError && error.status >= 400 && error.status < 500
+        && error.status !== 408 && error.status !== 429) {
+        return { kind: "refused", code: `livekit_transfer_refused_${error.status}` };
       }
       return { kind: "ambiguous" };
     }

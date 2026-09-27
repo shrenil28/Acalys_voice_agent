@@ -48,6 +48,10 @@ export const CALL_ARTIFACT_LOG_EVENT_TYPES = [
   // A DTMF Tool pressing keys on the caller's leg.
   "dtmf.sent",
   "dtmf.failed",
+  // A transferCall Tool handing the caller to a destination.
+  "transfer.started",
+  "transfer.completed",
+  "transfer.failed",
 ] as const;
 
 export type CallArtifactLogEventType = (typeof CALL_ARTIFACT_LOG_EVENT_TYPES)[number];
@@ -142,6 +146,10 @@ const PAYLOAD_ALLOWLIST: Readonly<Record<CallArtifactLogEventType, readonly stri
   // How many keys, never which: keypad input is where PINs and card numbers go.
   "dtmf.sent": ["digitCount"],
   "dtmf.failed": ["digitCount"],
+  // How the transfer ran, never where it went.
+  "transfer.started": ["mode", "verb", "destinationKind"],
+  "transfer.completed": ["mode", "verb", "destinationKind", "outcome"],
+  "transfer.failed": ["mode", "verb", "destinationKind", "sipStatusCode"],
 };
 
 const MAX_STRING_LENGTH = 256;

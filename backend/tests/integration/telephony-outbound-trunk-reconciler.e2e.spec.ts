@@ -21,7 +21,7 @@ import { TelephonyMaintenanceConsumer } from "../../src/modules/telephony/teleph
 
 /** An in-memory carrier account with fault injection and a write log. */
 class FakeCarrier implements CarrierSipTerminationPort {
-  trunks: Array<{ sid: string; friendlyName: string; domainName: string; lists: string[] }> = [];
+  trunks: Array<{ sid: string; friendlyName: string; domainName: string; transferMode: string; lists: string[] }> = [];
   lists: Array<{ sid: string; friendlyName: string; credentials: Array<{ username: string; password: string }> }> = [];
   log: string[] = [];
   /** Apply the write, then throw: the response was lost. */
@@ -42,14 +42,24 @@ class FakeCarrier implements CarrierSipTerminationPort {
     const trunk = this.trunks.find((entry) => entry.friendlyName === names.trunkFriendlyName);
     const list = this.lists.find((entry) => entry.friendlyName === names.credentialListFriendlyName);
     return {
-      trunk: trunk ? { sid: trunk.sid, friendlyName: trunk.friendlyName, domainName: trunk.domainName, credentialListSids: [...trunk.lists] } : null,
+      trunk: trunk
+        ? {
+          sid: trunk.sid, friendlyName: trunk.friendlyName, domainName: trunk.domainName,
+          credentialListSids: [...trunk.lists], transferMode: trunk.transferMode,
+        }
+        : null,
       credentialList: list
         ? { sid: list.sid, friendlyName: list.friendlyName, usernames: list.credentials.map((entry) => entry.username) }
         : null,
     };
   }
 
-  async createTrunk(input: { friendlyName: string; domainName: string }) {
+  async setTrunkTransferMode(trunkSid: string, transferMode: string) {
+    this.write("setTrunkTransferMode");
+    this.trunks.find((entry) => entry.sid === trunkSid)!.transferMode = transferMode;
+  }
+
+  async createTrunk(input: { friendlyName: string; domainName: string; transferMode: string }) {
     this.write("createTrunk");
     const sid = `TK${++this.next}`;
     this.trunks.push({ sid, ...input, lists: [] });
@@ -258,6 +268,16 @@ describe.sequential("outbound trunk reconciliation", () => {
     expect(await service.apply(bindingId)).toEqual({ kind: "ready", bindingId });
     expect(livekit.trunks[0]).toMatchObject({ numbers: ["+14155553001", "+14155553002"] });
     expect(livekit.trunks[0]!.address).toBe((await binding()).carrier_domain_name);
+  });
+
+  it("lets the carrier honour a transfer's REFER, and restores that if the trunk is changed", async () => {
+    expect(carrier.trunks[0]!.transferMode).toBe("enable-all");
+    carrier.trunks[0]!.transferMode = "disable-all";
+    carrier.log.length = 0;
+    expect(await service.apply(bindingId)).toEqual({ kind: "ready", bindingId });
+    expect(carrier.log).toContain("setTrunkTransferMode");
+    expect(carrier.log.filter((entry) => entry.startsWith("create"))).toEqual([]);
+    expect(carrier.trunks[0]!.transferMode).toBe("enable-all");
   });
 
   it("rotates without a moment where LiveKit presents a credential the carrier has forgotten", async () => {

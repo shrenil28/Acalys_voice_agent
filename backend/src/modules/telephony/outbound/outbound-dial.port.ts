@@ -16,7 +16,29 @@ export type OutboundDialRequest = {
   readonly callerNumber: string;
   readonly ringingTimeoutSeconds: number;
   readonly maxCallDurationSeconds: number;
+  /** Keys pressed once the destination answers (`w` = half-second pause), e.g. an extension. */
+  readonly dtmf?: string;
 };
+
+/** Handing a caller's SIP leg to another destination with a SIP REFER. */
+export type ReferRequest = {
+  readonly roomName: string;
+  /** The caller's SIP participant: the leg that is handed over. */
+  readonly participantIdentity: string;
+  /** `tel:+E164` or a `sip:` URI. */
+  readonly transferTo: string;
+  readonly ringingTimeoutSeconds: number;
+};
+
+export type ReferResult =
+  /** The destination answered and the carrier took the caller over. */
+  | { readonly kind: "transferred" }
+  /** The carrier or destination refused with a final SIP status. */
+  | { readonly kind: "rejected"; readonly sipStatusCode: number }
+  /** LiveKit refused the request itself; nothing was sent. */
+  | { readonly kind: "refused"; readonly code: string }
+  /** No evidence either way. */
+  | { readonly kind: "ambiguous" };
 
 export type OutboundDialResult =
   /** The callee picked up; the SIP participant is in the room. */
@@ -36,6 +58,8 @@ export type DialParticipantObservation =
 export interface LiveKitOutboundDialPort {
   dial(request: OutboundDialRequest): Promise<OutboundDialResult>;
   observeParticipant(roomName: string, participantIdentity: string): Promise<DialParticipantObservation>;
+  /** Present where the transport can hand a SIP leg over; absent, `refer` transfers are refused. */
+  refer?(request: ReferRequest): Promise<ReferResult>;
 }
 
 export type OutboundDialOutcome =

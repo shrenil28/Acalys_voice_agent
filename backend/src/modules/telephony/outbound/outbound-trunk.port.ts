@@ -13,7 +13,8 @@ export interface CarrierSipTerminationPort {
     trunkFriendlyName: string;
     credentialListFriendlyName: string;
   }): Promise<OutboundTrunkObservation["carrier"]>;
-  createTrunk(input: { friendlyName: string; domainName: string }): Promise<{ sid: string }>;
+  createTrunk(input: { friendlyName: string; domainName: string; transferMode: string }): Promise<{ sid: string }>;
+  setTrunkTransferMode(trunkSid: string, transferMode: string): Promise<void>;
   createCredentialList(friendlyName: string): Promise<{ sid: string }>;
   addCredential(credentialListSid: string, username: string, password: string): Promise<void>;
   removeCredential(credentialListSid: string, username: string): Promise<void>;

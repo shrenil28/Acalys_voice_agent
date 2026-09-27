@@ -137,7 +137,7 @@ describe("the typed telephony provider registry", () => {
     expect(providersWithSipTerminationAdapter().sort()).toEqual(providersSupporting("sipTermination").sort());
     expect(carrierSipTerminationFactory("vonage")).toBeUndefined();
     expect(carrierWebhookAdapterFactory("twilio")?.(credentials).eventKinds)
-      .toEqual(["inbound_call", "voice_status"]);
+      .toEqual(["inbound_call", "voice_status", "call_refer"]);
     expect(carrierWebhookAdapterFactory("vonage")).toBeUndefined();
     expect(carrierWebhookAdapterFactory("__proto__")).toBeUndefined();
   });

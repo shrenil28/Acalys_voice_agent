@@ -105,6 +105,10 @@ export interface RealtimeSession {
    * keypad, such as a web Call: the DTMF Tool then reports that nothing was pressed.
    */
   publishDtmf?(digit: string): Promise<void>;
+  /** The caller's participant identity in the room: the leg a SIP REFER hands over. */
+  callerIdentity?(): string;
+  /** Any participant other than the caller leaving, e.g. a transfer destination hanging up. */
+  onOtherParticipantLeft?(handler: (identity: string) => void | Promise<void>): void;
   close(): Promise<void>;
 }
 

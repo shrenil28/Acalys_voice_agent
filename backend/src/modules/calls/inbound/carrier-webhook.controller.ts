@@ -2,13 +2,14 @@ import { Controller, Headers, HttpCode, Inject, Param, Post, Req, Res } from "@n
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { InboundIngressService } from "./inbound-ingress.service.js";
 import { CarrierWebhookService } from "./carrier-webhook.service.js";
-import { twilioAnswerDocument, twilioRefusalDocument } from "./twilio-inbound.adapter.js";
+import { twilioAnswerDocument, twilioRefusalDocument, twilioTransferDocument } from "./twilio-inbound.adapter.js";
 import {
   INBOUND_TELEPHONY_TRANSPORT, type InboundTelephonyTransport,
 } from "./inbound-telephony-transport.js";
 import { InboundCallbackService } from "./inbound-callback.service.js";
 import { CarrierEventLedgerService } from "./carrier-event-ledger.service.js";
 import { CarrierCallFactsService } from "../../telephony/carrier-call-facts.service.js";
+import { CallTransferService } from "../../telephony/transfer/call-transfer.service.js";
 import { carrierRawBody, parseCarrierForm } from "./carrier-webhook-body.js";
 
 /**
@@ -35,6 +36,7 @@ export class CarrierWebhookController {
     private readonly callbacks: InboundCallbackService,
     private readonly ledger: CarrierEventLedgerService,
     private readonly facts: CarrierCallFactsService,
+    private readonly transfers: CallTransferService,
     @Inject(INBOUND_TELEPHONY_TRANSPORT) private readonly transport: InboundTelephonyTransport,
   ) {}
 
@@ -208,7 +210,9 @@ export class CarrierWebhookController {
     }
 
     await settle("answer_requested");
-    return this.twiml(reply, twilioAnswerDocument(this.transport.buildAnswer(media)));
+    return this.twiml(reply, twilioAnswerDocument(this.transport.buildAnswer(media), {
+      referUrl: this.carriers.canonicalUrl(`/carrier/twilio/refer/${phoneNumberId}`),
+    }));
   }
 
   /**
@@ -285,6 +289,66 @@ export class CarrierWebhookController {
     }
 
     void reply.status(204).send();
+  }
+
+  /**
+   * Twilio asking what to do with a SIP REFER sent on an inbound call's media leg.
+   *
+   * Held to the same signature standard as the other routes. A destination is returned only for
+   * a transfer Acalys committed for that very call and is placing now, whose destination is
+   * exactly the REFER's target; for anything else there is no TwiML at all, so Twilio declines
+   * the REFER and the caller stays where they are. Returning a document for an unrecognised
+   * REFER would let whoever can make the media leg send one route the caller anywhere.
+   */
+  @Post("refer/:phoneNumberId")
+  @HttpCode(200)
+  async refer(
+    @Param("phoneNumberId") phoneNumberId: string,
+    @Headers("x-twilio-signature") signature: string | undefined,
+    @Headers("i-twilio-idempotency-token") deliveryId: string | undefined,
+    @Req() request: FastifyRequest,
+    @Res() reply: FastifyReply,
+  ): Promise<void> {
+    const params = parseCarrierForm(carrierRawBody(request));
+    if (!params) return this.reject(reply);
+    let authenticated;
+    try {
+      authenticated = await this.carriers.authenticate({
+        provider: "twilio",
+        eventKind: "call_refer",
+        phoneNumberId,
+        routePath: `/carrier/twilio/refer/${phoneNumberId}`,
+        signature: signature ?? "",
+        params,
+      });
+    } catch {
+      return this.unavailable(reply);
+    }
+    if (authenticated.kind === "rejected" || authenticated.event.kind !== "call_refer") return this.reject(reply);
+    const event = authenticated.event;
+    let destination;
+    try {
+      const recorded = await this.ledger.record({
+        orgId: authenticated.orgId,
+        provider: event.provider,
+        eventKind: "call_refer",
+        phoneNumberId: authenticated.phoneNumberId,
+        providerAccountIdentifier: event.accountIdentifier,
+        providerCallId: event.providerCallId,
+        evidence: authenticated.evidence,
+        deliveryId: deliveryId ?? null,
+      });
+      destination = await this.transfers.referInstruction({
+        provider: event.provider,
+        providerCallIds: [event.providerCallId, ...(event.parentProviderCallId ? [event.parentProviderCallId] : [])],
+        target: event.target,
+      });
+      await this.ledger.markProcessed(recorded.id, destination ? "transfer_accepted" : "transfer_declined");
+    } catch {
+      return this.unavailable(reply);
+    }
+    if (!destination) return this.reject(reply);
+    return this.twiml(reply, twilioTransferDocument(destination));
   }
 
   private twiml(reply: FastifyReply, document: string): void {

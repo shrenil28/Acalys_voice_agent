@@ -118,6 +118,12 @@ export function planToolLifecycle(
     language: string;
     async: boolean;
     random?: () => number;
+    /**
+     * Whether a Tool with no `request-start` message says a filler. Off for in-call controls:
+     * "one moment" before a hang-up, a keypad press or a transfer is noise the caller did not ask
+     * for. An explicitly configured `default` start line still says one.
+     */
+    defaultFiller?: boolean;
   },
 ): ToolLifecyclePlan {
   const random = input.random ?? Math.random;
@@ -138,7 +144,7 @@ export function planToolLifecycle(
     const configured = messages.some((message) => message.trigger === "request-start");
     const message = applicable("request-start")[0];
     if (!configured) {
-      const text = filler();
+      const text = input.defaultFiller === false ? null : filler();
       start = text ? { text, blocking: false } : null;
     } else if (message) {
       const chosen = message.variantMode

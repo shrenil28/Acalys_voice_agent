@@ -44,6 +44,7 @@ const PREFIX = {
   inboundAdmission: "inadm",
   inboundCapacityLease: "incl",
   carrierWebhookEvent: "cwe",
+  callTransfer: "xfer",
   livekitSipBinding: "lksip",
   telephonyProviderAccount: "telacct",
   telephonyOutboundTrunkBinding: "lkout",

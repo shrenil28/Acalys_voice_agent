@@ -2780,6 +2780,40 @@ export const inboundCallAdmissions = pgTable(
   ],
 );
 
+/** One transfer of a live Call's caller to a published destination (0117). */
+export const callTransfers = pgTable(
+  "call_transfers",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    runtimeSessionId: text("runtime_session_id").notNull().references(() => runtimeSessions.id, { onDelete: "cascade" }),
+    toolId: text("tool_id").notNull(),
+    toolVersionId: text("tool_version_id").notNull(),
+    destinationId: text("destination_id").notNull(),
+    destinationKind: text("destination_kind").$type<"phone" | "sip">().notNull(),
+    target: text("target").notNull(),
+    mode: text("mode").$type<"blind-transfer" | "warm-transfer" | "warm-transfer-with-summary">().notNull(),
+    verb: text("verb").$type<"refer" | "dial">().notNull(),
+    callerId: text("caller_id"),
+    participantIdentity: text("participant_identity"),
+    livekitTrunkId: text("livekit_trunk_id"),
+    maxCallDurationSeconds: integer("max_call_duration_seconds"),
+    state: text("state").$type<CallTransferState>().notNull().default("requested"),
+    sipStatusCode: integer("sip_status_code"),
+    failureCode: text("failure_code"),
+    requestedAt: timestamp("requested_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    answeredAt: timestamp("answered_at", { withTimezone: true, mode: "date" }),
+    settledAt: timestamp("settled_at", { withTimezone: true, mode: "date" }),
+    completedAt: timestamp("completed_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+);
+
+export type CallTransferState =
+  | "requested" | "referring" | "dialing" | "referred" | "bridged" | "completed" | "failed" | "canceled";
+
 /** The durable release of an ended Call's media: its LiveKit room and dispatch (0115). */
 export const runtimeMediaReleases = pgTable(
   "runtime_media_releases",
@@ -2807,7 +2841,7 @@ export const carrierWebhookEvents = pgTable(
     id: text("id").primaryKey(),
     orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
     provider: text("provider").notNull(),
-    eventKind: text("event_kind").$type<"inbound_call" | "voice_status">().notNull(),
+    eventKind: text("event_kind").$type<"inbound_call" | "voice_status" | "call_refer">().notNull(),
     phoneNumberId: text("phone_number_id").notNull(),
     providerAccountIdentifier: text("provider_account_identifier").notNull(),
     providerCallId: text("provider_call_id").notNull(),
@@ -2867,7 +2901,8 @@ export type CarrierCostUnavailableReason =
 
 export type CarrierWebhookEventOutcome =
   | "settled_answered" | "settled_not_answered" | "settled_terminal" | "ignored" | "stale"
-  | "answer_requested" | "refused" | "deferred";
+  | "answer_requested" | "refused" | "deferred"
+  | "transfer_accepted" | "transfer_declined";
 
 /**
  * The capacity an admitted inbound call owns until it ends or fails before becoming active.

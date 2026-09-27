@@ -20,10 +20,11 @@ function httpError(status: number): Error {
 function fakeClient(overrides: Partial<TwilioTerminationClient> = {}): TwilioTerminationClient {
   return {
     listTrunks: async () => [
-      { sid: "TK1", friendlyName: names.trunkFriendlyName, domainName: "acalys-x.pstn.twilio.com" },
-      { sid: "TKother", friendlyName: "customer trunk", domainName: "customer.pstn.twilio.com" },
+      { sid: "TK1", friendlyName: names.trunkFriendlyName, domainName: "acalys-x.pstn.twilio.com", transferMode: "enable-all" },
+      { sid: "TKother", friendlyName: "customer trunk", domainName: "customer.pstn.twilio.com", transferMode: "enable-all" },
     ],
     createTrunk: async () => ({ sid: "TKnew" }),
+    updateTrunkTransferMode: async () => undefined,
     removeTrunk: async () => undefined,
     listTrunkCredentialLists: async () => [{ sid: "CL1" }],
     attachCredentialList: async () => undefined,
@@ -46,7 +47,7 @@ describe("Twilio SIP termination adapter", () => {
     expect(observed).toEqual({
       trunk: {
         sid: "TK1", friendlyName: names.trunkFriendlyName, domainName: "acalys-x.pstn.twilio.com",
-        credentialListSids: ["CL1"],
+        credentialListSids: ["CL1"], transferMode: "enable-all",
       },
       credentialList: { sid: "CL1", friendlyName: names.credentialListFriendlyName, usernames: ["acx-abc-g1", "acx-abc-g2"] },
     });
@@ -59,8 +60,8 @@ describe("Twilio SIP termination adapter", () => {
   it("refuses to pick a winner between two objects claiming one binding", async () => {
     const duplicateTrunks = fakeClient({
       listTrunks: async () => [
-        { sid: "TK1", friendlyName: names.trunkFriendlyName, domainName: "a.pstn.twilio.com" },
-        { sid: "TK2", friendlyName: names.trunkFriendlyName, domainName: "b.pstn.twilio.com" },
+        { sid: "TK1", friendlyName: names.trunkFriendlyName, domainName: "a.pstn.twilio.com", transferMode: "enable-all" },
+        { sid: "TK2", friendlyName: names.trunkFriendlyName, domainName: "b.pstn.twilio.com", transferMode: "enable-all" },
       ],
     });
     await expect(new TwilioSipTerminationAdapter(duplicateTrunks).observe(names)).rejects.toBeInstanceOf(OutboundTrunkAmbiguityError);
@@ -88,7 +89,7 @@ describe("Twilio SIP termination adapter", () => {
 
   it("never carries provider text and classifies by what someone would have to do", async () => {
     const refused = new TwilioSipTerminationAdapter(fakeClient({ createTrunk: async () => { throw httpError(403); } }));
-    const error = await refused.createTrunk({ friendlyName: "x", domainName: "y" }).catch((caught: unknown) => caught);
+    const error = await refused.createTrunk({ friendlyName: "x", domainName: "y", transferMode: "enable-all" }).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(OutboundTrunkRefusedError);
     expect((error as Error).message).not.toContain("provider said");
     const timedOut = new TwilioSipTerminationAdapter(fakeClient({ createCredentialList: async () => { throw new Error("socket hang up"); } }));
