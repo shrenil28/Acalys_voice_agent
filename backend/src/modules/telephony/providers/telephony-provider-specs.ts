@@ -66,13 +66,15 @@ const TWILIO: TelephonyProviderSpec = {
     // Placed through the outbound trunk (T2) by the durable dial (T3). Deployments still switch it on
     // with TELEPHONY_OUTBOUND_ENABLED; real-PSTN certification is recorded separately.
     outboundVoice: { status: "implemented" },
+    voiceStatusCallbacks: { status: "implemented" },
     // Each of these stays unavailable until its own ledger checkpoint lands its adapter. Storing
     // an SMS flag is not an adapter.
-    voiceStatusCallbacks: { status: "implemented" },
     answeringMachineDetection: { status: "unavailable", reasonCode: "not_implemented" },
-    dtmf: { status: "unavailable", reasonCode: "not_implemented" },
-    coldTransfer: { status: "unavailable", reasonCode: "not_implemented" },
-    warmTransfer: { status: "unavailable", reasonCode: "not_implemented" },
+    // T5: in-band keypresses over the LiveKit leg; blind transfer by REFER (trunk transfer mode
+    // reconciled, inbound REFERs answered by the signed refer route) or by dial; warm by dial.
+    dtmf: { status: "implemented" },
+    coldTransfer: { status: "implemented" },
+    warmTransfer: { status: "implemented" },
     sms: { status: "unavailable", reasonCode: "not_implemented" },
   },
 };

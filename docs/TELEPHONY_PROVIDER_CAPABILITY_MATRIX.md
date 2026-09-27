@@ -23,7 +23,7 @@ Generated from `backend/src/modules/telephony/providers/telephony-provider-specs
 | `outboundVoice` | — `not_implemented` | — `not_implemented` | implemented | — `not_implemented` | — `not_implemented` | — `not_implemented` |
 | `voiceStatusCallbacks` | — `not_implemented` | — `not_implemented` | implemented | — `not_implemented` | — `not_implemented` | — `not_implemented` |
 | `answeringMachineDetection` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` |
-| `dtmf` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` |
-| `coldTransfer` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` |
-| `warmTransfer` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` |
+| `dtmf` | — `not_implemented` | — `not_implemented` | implemented | — `not_implemented` | — `not_implemented` | — `not_implemented` |
+| `coldTransfer` | — `not_implemented` | — `not_implemented` | implemented | — `not_implemented` | — `not_implemented` | — `not_implemented` |
+| `warmTransfer` | — `not_implemented` | — `not_implemented` | implemented | — `not_implemented` | — `not_implemented` | — `not_implemented` |
 | `sms` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` | — `not_implemented` |
