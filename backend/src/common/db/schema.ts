@@ -1130,6 +1130,7 @@ export const phoneNumbers = pgTable(
     carrierReconciledAt: timestamp("carrier_reconciled_at", { withTimezone: true, mode: "date" }),
     /** Exact routes last observed after provisioning; teardown ownership survives base URL rotation. */
     carrierOwnedVoiceUrl: text("carrier_owned_voice_url"),
+    carrierOwnedConnectionId: text("carrier_owned_connection_id"),
     carrierOwnedStatusCallback: text("carrier_owned_status_callback"),
     /** Frozen provider identity used by durable teardown; the database owns its FK. */
     telephonySipBindingId: text("telephony_sip_binding_id"),
@@ -1637,6 +1638,38 @@ export const telephonyOutboundTrunkBindings = pgTable(
     }).onUpdate("restrict").onDelete("restrict"),
     uniqueIndex("telephony_outbound_trunk_bindings_domain_uidx").on(table.carrierDomainName),
     index("telephony_outbound_trunk_bindings_org_idx").on(table.orgId, table.createdAt),
+  ],
+);
+
+export const telephonyCarrierApplications = pgTable(
+  "telephony_carrier_applications",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    providerKey: text("provider_key").$type<"telnyx">().notNull(),
+    telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
+    desiredRevision: text("desired_revision").notNull(),
+    observedRevision: text("observed_revision"),
+    status: text("status").$type<
+      "pending" | "provisioning" | "ready" | "degraded" | "failed" | "deprovisioning" | "deleted"
+    >().notNull().default("pending"),
+    failureCode: text("failure_code"),
+    remoteApplicationId: text("remote_application_id"),
+    lastReconciledAt: timestamp("last_reconciled_at", { withTimezone: true, mode: "date" }),
+    deprovisionRequestedAt: timestamp("deprovision_requested_at", { withTimezone: true, mode: "date" }),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.orgId, table.telephonyProviderAccountId, table.providerKey],
+      foreignColumns: [
+        telephonyProviderAccounts.orgId,
+        telephonyProviderAccounts.id,
+        telephonyProviderAccounts.providerKey,
+      ],
+      name: "telephony_carrier_applications_account_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
   ],
 );
 

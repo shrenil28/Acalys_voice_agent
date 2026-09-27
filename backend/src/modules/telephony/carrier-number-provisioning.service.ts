@@ -1,7 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
-import { phoneNumbers } from "../../common/db/schema.js";
+import { phoneNumbers, telephonyCarrierApplications } from "../../common/db/schema.js";
 import { env } from "../../config/env.js";
 import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
 import {
@@ -11,7 +11,15 @@ import {
 import {
   carrierNumberDesiredState, carrierNumberMismatches, carrierNumberReleasedState, carrierNumberRevision,
 } from "./carrier-number-spec.js";
-import { carrierNumberAdminFactory } from "./providers/telephony-provider-adapters.js";
+import {
+  applicationRoutedNumberAdminFactory,
+  carrierApplicationBinding,
+  carrierNumberAdminFactory,
+  type ApplicationRoutedNumberAdmin,
+} from "./providers/telephony-provider-adapters.js";
+import { telnyxNumberMismatches, telnyxNumberRevision } from "./providers/telnyx/telnyx-number-admin.adapter.js";
+import { CarrierApplicationService } from "./carrier-application/carrier-application.service.js";
+import { carrierApplicationRevision, carrierApplicationSpec } from "./carrier-application/carrier-application.port.js";
 import {
   telephonySupports,
   type TelephonyProviderCredentials,
@@ -19,6 +27,8 @@ import {
 
 export type CarrierProvisionOutcome =
   | { readonly kind: "ready"; readonly phoneNumberId: string }
+  /** Retryable. The carrier path the number routes through is still being built. */
+  | { readonly kind: "pending"; readonly phoneNumberId: string; readonly code: string }
   | { readonly kind: "requires_setup"; readonly phoneNumberId: string; readonly code: string }
   | { readonly kind: "failed"; readonly phoneNumberId: string; readonly code: string }
   /** Retryable. The carrier could not be reached, which says nothing about the number. */
@@ -70,9 +80,18 @@ export class CarrierNumberProvisioningService {
    */
   admins: CarrierAdminFactory = defaultCarrierAdminFactory;
 
+  /** For carriers whose numbers route by naming an application (Telnyx). Replaced in tests. */
+  applicationNumbers: (input: { provider: string; credentials: TelephonyProviderCredentials }) => ApplicationRoutedNumberAdmin =
+    ({ provider, credentials }) => {
+      const factory = applicationRoutedNumberAdminFactory(provider);
+      if (!factory) throw new Error(`No application-routed number adapter is bound for ${provider}.`);
+      return factory(credentials);
+    };
+
   constructor(
     private readonly database: Database,
     private readonly credentials: TelephonyCarrierCredentialResolver,
+    private readonly applications: CarrierApplicationService,
   ) {}
 
   async provision(orgId: string, phoneNumberId: string): Promise<CarrierProvisionOutcome> {
@@ -108,6 +127,7 @@ export class CarrierNumberProvisioningService {
     if (!credentials) {
       return this.record(phoneNumberId, "failed", null, "carrier_credentials_undecryptable");
     }
+    if (carrierApplicationBinding(row.provider)) return this.provisionThroughApplication(row, credentials);
 
     const desired = carrierNumberDesiredState({
       publicBaseUrl: config.TELEPHONY_PUBLIC_BASE_URL,
@@ -196,6 +216,7 @@ export class CarrierNumberProvisioningService {
     if (!credentials) {
       return { kind: "blocked", phoneNumberId, code: "carrier_credentials_undecryptable" };
     }
+    if (carrierApplicationBinding(row.provider)) return this.releaseFromApplication(row, credentials);
     const admin = this.admins({ provider: row.provider, credentials });
     const desired = carrierNumberReleasedState();
     try {
@@ -265,6 +286,8 @@ export class CarrierNumberProvisioningService {
       status: phoneNumbers.carrierProvisioningStatus,
       desired: phoneNumbers.carrierDesiredRevision,
       observed: phoneNumbers.carrierObservedRevision,
+      provider: phoneNumbers.provider,
+      accountId: phoneNumbers.telephonyProviderAccountId,
     }).from(phoneNumbers).where(and(
       eq(phoneNumbers.orgId, orgId),
       eq(phoneNumbers.id, phoneNumberId),
@@ -273,6 +296,14 @@ export class CarrierNumberProvisioningService {
     if (!row) return false;
     const config = env();
     if (config.TELEPHONY_PUBLIC_BASE_URL === "") return false;
+    if (carrierApplicationBinding(row.provider)) {
+      // Ready only while the application the number names is itself ready against THIS
+      // deployment's events URL, recomputed rather than trusted, like the Twilio voice URL.
+      const connectionId = row.accountId ? await this.readyApplicationId(row.provider, row.accountId) : null;
+      if (!connectionId) return false;
+      const expected = telnyxNumberRevision({ connectionId });
+      return row.status === "ready" && row.observed === expected && row.desired === expected;
+    }
     // Recomputed rather than trusted. A deployment whose public base URL changed has numbers
     // still marked ready against the OLD webhook, and the carrier is now calling an address
     // this deployment no longer claims.
@@ -281,6 +312,138 @@ export class CarrierNumberProvisioningService {
       phoneNumberId,
     }));
     return row.status === "ready" && row.observed === expected && row.desired === expected;
+  }
+
+  /**
+   * A number that reaches Acalys through the account's application: its `connection_id` names
+   * the application, and nothing on the number diverts calls first. The application comes
+   * first -- a number pointed at an application that does not exist yet rings nowhere.
+   */
+  private async provisionThroughApplication(
+    row: typeof phoneNumbers.$inferSelect,
+    credentials: TelephonyProviderCredentials,
+  ): Promise<CarrierProvisionOutcome> {
+    const phoneNumberId = row.id;
+    if (!row.telephonyProviderAccountId || !row.number) {
+      return this.record(phoneNumberId, "failed", null, "carrier_account_required");
+    }
+    const application = await this.liveApplication(row.telephonyProviderAccountId);
+    if (!application) {
+      await this.applications.ensureForAccount(row.orgId, row.telephonyProviderAccountId);
+      return this.pending(phoneNumberId, "carrier_application_pending");
+    }
+    if (application.status === "failed" || application.status === "degraded") {
+      // The application needs a person (a refused key, a setting it cannot change); the number
+      // cannot be ready before it is, and retrying the number fixes neither.
+      return this.record(phoneNumberId, "requires_setup", null, `carrier_application_${application.status}`);
+    }
+    const connectionId = await this.readyApplicationId(row.provider, row.telephonyProviderAccountId);
+    if (!connectionId) return this.pending(phoneNumberId, "carrier_application_pending");
+
+    const desired = { connectionId };
+    const revision = telnyxNumberRevision(desired);
+    const admin = this.applicationNumbers({ provider: row.provider, credentials });
+    try {
+      const before = await admin.observe(row.number);
+      if (!before) return this.record(phoneNumberId, "failed", revision, "carrier_number_absent");
+      if (telnyxNumberMismatches(desired, before).some((code) => code !== "number_status")) {
+        await admin.apply(before, desired);
+      }
+      // Read back rather than trusting the writes.
+      const after = await admin.observe(row.number);
+      if (!after) return this.record(phoneNumberId, "failed", revision, "carrier_number_absent");
+      const mismatches = telnyxNumberMismatches(desired, after);
+      if (mismatches.length > 0) {
+        return this.record(phoneNumberId, "requires_setup", revision, `carrier_config_not_applied:${mismatches[0]}`);
+      }
+      await this.database.db.update(phoneNumbers).set({
+        carrierProvisioningStatus: "ready",
+        carrierDesiredRevision: revision,
+        carrierObservedRevision: revision,
+        carrierOwnedConnectionId: connectionId,
+        carrierFailureCode: null,
+        carrierReconciledAt: sql`clock_timestamp()`,
+      }).where(eq(phoneNumbers.id, phoneNumberId));
+      return { kind: "ready", phoneNumberId };
+    } catch (error) {
+      if (error instanceof CarrierPermissionError) return this.record(phoneNumberId, "requires_setup", revision, "carrier_permission_denied");
+      if (error instanceof CarrierNumberGoneError) return this.record(phoneNumberId, "failed", revision, "carrier_number_absent");
+      if (error instanceof CarrierUnavailableError) {
+        await this.database.db.update(phoneNumbers).set({ carrierReconciledAt: sql`clock_timestamp()` })
+          .where(eq(phoneNumbers.id, phoneNumberId));
+        return { kind: "unavailable", phoneNumberId };
+      }
+      return this.record(phoneNumberId, "failed", revision, "carrier_provisioning_failed");
+    }
+  }
+
+  /**
+   * Detach a deleted number from Acalys' application -- only if it still names it. A number
+   * its owner has pointed elsewhere since is somebody else's route, and is left alone.
+   */
+  private async releaseFromApplication(
+    row: typeof phoneNumbers.$inferSelect,
+    credentials: TelephonyProviderCredentials,
+  ): Promise<CarrierReleaseOutcome> {
+    const phoneNumberId = row.id;
+    const admin = this.applicationNumbers({ provider: row.provider, credentials });
+    const owned = new Set([row.carrierOwnedConnectionId].filter((id): id is string => !!id));
+    if (row.telephonyProviderAccountId) {
+      const application = await this.liveApplication(row.telephonyProviderAccountId);
+      if (application?.remoteApplicationId) owned.add(application.remoteApplicationId);
+    }
+    try {
+      const before = await admin.observe(row.number!);
+      if (!before) return { kind: "absent", phoneNumberId };
+      if (!owned.has(before.connectionId)) return { kind: "released", phoneNumberId };
+      await admin.apply(before, { connectionId: "" });
+      const after = await admin.observe(row.number!);
+      if (!after) return { kind: "absent", phoneNumberId };
+      return after.connectionId === ""
+        ? { kind: "released", phoneNumberId }
+        : { kind: "blocked", phoneNumberId, code: "carrier_release_not_applied:connection_id" };
+    } catch (error) {
+      if (error instanceof CarrierNumberGoneError) return { kind: "absent", phoneNumberId };
+      if (error instanceof CarrierUnavailableError) return { kind: "unavailable", phoneNumberId };
+      if (error instanceof CarrierPermissionError) return { kind: "blocked", phoneNumberId, code: "carrier_release_permission_denied" };
+      return { kind: "blocked", phoneNumberId, code: "carrier_release_failed" };
+    }
+  }
+
+  private async liveApplication(accountId: string) {
+    const [application] = await this.database.db.select().from(telephonyCarrierApplications).where(and(
+      eq(telephonyCarrierApplications.telephonyProviderAccountId, accountId),
+      isNull(telephonyCarrierApplications.deletedAt),
+      isNull(telephonyCarrierApplications.deprovisionRequestedAt),
+    )).limit(1);
+    return application;
+  }
+
+  /**
+   * The carrier id of the account's application when it is ready for THIS deployment: its
+   * observed revision must be the one the current events URL and settings produce.
+   */
+  private async readyApplicationId(provider: string, accountId: string): Promise<string | null> {
+    const binding = carrierApplicationBinding(provider);
+    const application = await this.liveApplication(accountId);
+    const base = env().TELEPHONY_PUBLIC_BASE_URL;
+    if (!binding || !application || application.status !== "ready" || !application.remoteApplicationId || base === "") {
+      return null;
+    }
+    const expected = carrierApplicationRevision(provider, binding.settingsVersion, carrierApplicationSpec({
+      applicationId: application.id, provider, publicBaseUrl: base,
+    }));
+    return application.observedRevision === expected ? application.remoteApplicationId : null;
+  }
+
+  private async pending(phoneNumberId: string, code: string): Promise<CarrierProvisionOutcome> {
+    await this.database.db.update(phoneNumbers).set({
+      carrierProvisioningStatus: "pending",
+      carrierObservedRevision: null,
+      carrierFailureCode: code,
+      carrierReconciledAt: sql`clock_timestamp()`,
+    }).where(eq(phoneNumbers.id, phoneNumberId));
+    return { kind: "pending", phoneNumberId, code };
   }
 
   private async record(

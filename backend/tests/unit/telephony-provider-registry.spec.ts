@@ -15,6 +15,9 @@ import {
   providersWithWebhookAdapter,
   providersWithSipTerminationAdapter,
   carrierSipTerminationFactory,
+  providersWithNumberRoutingAdapter,
+  applicationRoutedNumberAdminFactory,
+  carrierApplicationBinding,
 } from "../../src/modules/telephony/providers/telephony-provider-adapters.js";
 import {
   parseTelephonyCredentials,
@@ -120,7 +123,12 @@ describe("the typed telephony provider registry", () => {
   });
 
   it("binds an SDK adapter for exactly the providers that can provision numbers", () => {
-    expect(providersWithNumberAdminAdapter().sort()).toEqual(providersSupporting("numberProvisioning").sort());
+    expect(providersWithNumberRoutingAdapter().sort()).toEqual(providersSupporting("numberProvisioning").sort());
+    expect(providersWithNumberAdminAdapter()).toEqual(["twilio"]);
+    expect(applicationRoutedNumberAdminFactory("telnyx")).toBeDefined();
+    expect(applicationRoutedNumberAdminFactory("twilio")).toBeUndefined();
+    // A carrier routing numbers through an application must also own one.
+    expect(carrierApplicationBinding("telnyx")).toBeDefined();
     expect(carrierNumberAdminFactory("vonage")).toBeUndefined();
     expect(carrierNumberAdminFactory("toString")).toBeUndefined();
   });
@@ -151,8 +159,11 @@ describe("the typed telephony provider registry", () => {
     expect(importInlineCredentials(inline)).toEqual(credentials);
     const referenced = ImportPhoneNumberSchema.parse({ provider: "twilio", number: "+14155550123", providerAccountId: "telacct_1" });
     expect(importInlineCredentials(referenced)).toBeNull();
+    const telnyx = { apiKey: `KEY${"b".repeat(40)}`, publicKey: Buffer.alloc(32, 9).toString("base64") };
+    expect(importInlineCredentials(ImportPhoneNumberSchema.parse({ provider: "telnyx", number: "+14155550123", ...telnyx })))
+      .toEqual(telnyx);
     expect(importInlineCredentials(ImportPhoneNumberSchema.parse({
-      provider: "telnyx", number: "+14155550123", apiKey: "k",
+      provider: "telnyx", number: "+14155550123", providerAccountId: "telacct_2",
     }))).toBeNull();
   });
 

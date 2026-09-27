@@ -384,15 +384,74 @@ Telnyx differences the design absorbs:
     key. A read-only balance probe verifies the API key; the public key cannot be probed. A
     bounded HTTP client (no redirects, no provider text carried out) serves every Telnyx
     adapter. `carrierAccount` and `credentialValidation` are implemented.
-  - [ ] Slice 2: Ed25519 webhook authentication (replay window, signed event id as ledger
-    identity) behind a carrier webhook interface that is no longer Twilio-shaped.
-  - [ ] Slice 3: the Call Control application per account (owned, observed and adopted like
-    the outbound trunk binding), and number import/provisioning (`connection_id`).
-  - [ ] Slice 4: inbound admission by command (`reject`/`transfer` with `command_id`),
-    `call.hangup` reconciliation.
+  - [x] Slice 2: Ed25519 webhook authentication behind a carrier webhook interface that is no
+    longer Twilio-shaped.
+    - **Request forms.** Adapters take one of two forms: Twilio's `form` (URL-signed, one route
+      per kind) or `signed_body` (exact bytes plus headers). Each adapter refuses the other.
+    - **Verification.** Telnyx verifies `timestamp|rawBody` against the account key before any
+      parse, and refuses a timestamp more than 300 s either side of receipt.
+    - **Ledger identity.** The signed `data.id` is the event identity (`provider_event_id`).
+    - **Normalization.** Incoming `call.initiated` becomes `inbound_call`; `call.bridged` and
+      `call.answered` mean answered; `call.hangup` causes map onto the Twilio vocabulary.
+      `normal_clearing` counts as connected only for ending the call, never as proof of answer;
+      an unknown cause cannot end an answered call.
+    - **Ignored events.** Legs Acalys placed and progress events are `authenticated_ignored`.
+      Events carry `carrierApplicationId`, to be checked against the owned application.
+    - **Raw bytes.** Carrier routes now keep raw JSON bytes too. Parsing stays Fastify's default
+      JSON parser, with the instance's poisoning settings, for every route.
+  - [x] Slice 3: the Call Control application, and number import and provisioning.
+    - **Application table (migration 0119).** `telephony_carrier_applications` holds one live
+      application per carrier account. `ready` requires the observed revision and the carrier
+      id. Identity is immutable; an adopted carrier id may be lost, never swapped; the account
+      cannot be deleted while it owns an application.
+    - **Application convergence.** Every pass observes first: by adopted id, then by the owned
+      name `acalys-<id>`. A lost create response is adopted on the next pass; two applications
+      with the owned name are ambiguity, not a guess. An application deleted at the carrier is
+      recreated. Enforced settings (`telnyx-ccapp.v1`, versioned into the revision): events URL
+      `/carrier/telnyx/events/<id>`, webhook v2, no failover URL, 30 s `first_command_timeout`,
+      DTMF log redaction, no cost events. Drift is repaired and read back; drift that cannot be
+      repaired is `degraded`.
+    - **Numbers.** A Telnyx number is routed by `connection_id`, with call forwarding off and
+      `translated_number` empty (both would divert calls before Acalys). A missing application
+      is created and the number is `pending` (retried). A failed or degraded application makes
+      the number `requires_setup`. A non-active number (porting) is never ready.
+    - **Readiness and release.** Readiness is recomputed against the current public URL for both
+      the number and its application. Release detaches the number only while it still names
+      Acalys' application (migration 0120, `carrier_owned_connection_id`).
+    - **Twilio untouched.** Its provisioning path is unchanged; Telnyx is dispatched through a
+      separate application-routed adapter.
+  - [x] Slice 4: inbound calls.
+    - **Shared decision.** `InboundIngressService.decide` is now the single carrier-neutral
+      decision (transport, frozen or current binding, admission, room plus `answer_requested`).
+      The Twilio voice route uses it unchanged in behaviour.
+    - **Route.** `POST /carrier/telnyx/events/:applicationId` authenticates against the
+      application's account and requires the event to name this application. The dialled
+      number must be a registration of this account.
+    - **Commands.** Admission commits first, then a `transfer` to the frozen room: TCP, the
+      binding's SIP credential, and `command_id` `acalys-answer-<admission>`. Refusals are
+      `reject` with the matching SIP cause: rejected 603, busy 486, deferral 480, unknown
+      number 404. Every authenticated event is acknowledged 200, because Telnyx never retries.
+    - **Recovery.** A maintenance sweep re-sends the connect command for Telnyx admissions still
+      `answer_requested` 3–35 s after the request (within the first-command timeout).
+    - **Settlement.** `call.bridged` and `call.answered` settle answered; `call.hangup` settles
+      the end. Both legs are tagged with `client_state` naming the caller's leg, so connection
+      evidence reported on the leg Acalys placed is credited to the caller's call.
+    - **Failed transfer.** If the placed leg fails before it connects (busy, rejected, no
+      answer), the caller's call is settled as never connected and the caller's leg is hung up
+      (idempotent `hangup`). Telnyx would otherwise keep that leg up in silence. The placed
+      leg's normal end is ignored; the caller's own leg reports its end.
+    - **Dashboard.** Telnyx import takes the API key (as a password field) and the public key.
+    - **Matrix.** Telnyx `numberImport`, `numberProvisioning`, `inboundVoice` and
+      `voiceStatusCallbacks` are implemented.
+    - **Certification questions (real Telnyx account):**
+      - `transfer` on a parked, unanswered inbound call connects without `answer` first.
+      - A SIP-URI transfer needs no outbound voice profile on the application.
+      - `connection_id: ""` detaches a number.
+      - Which leg `call.bridged` arrives on (both are handled).
+      - Whether ending the LiveKit leg ends the caller's leg (for Acalys-initiated hangup).
   - [ ] Slice 5: outbound (credential connection + outbound voice profile + LiveKit trunk with
     `X-Telnyx-Username`), call facts and usage.
-  - [ ] Slice 6: dashboard import and capability-driven UI.
+  - [ ] Slice 6: capability-driven UI beyond import (account management, health).
   - [ ] Sandbox and real-PSTN certification.
 - [ ] Vonage voice certification.
 - [ ] Exotel India voice and SIP certification, including India PSTN regulatory acceptance.

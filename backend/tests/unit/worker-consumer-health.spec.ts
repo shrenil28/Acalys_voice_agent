@@ -18,7 +18,7 @@ type Consumer = {
 
 const consumers: Array<[string, () => Consumer, () => number]> = [
   ["telephony", () => new TelephonyMaintenanceConsumer(
-    {} as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never,
+    {} as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never,
   ), () => env().TELEPHONY_WORKER_POLL_INTERVAL_MS],
   ["files", () => new FileIngestionConsumer({} as never, {} as never), () => env().FILE_INGESTION_POLL_INTERVAL_MS],
 ];

@@ -16,6 +16,8 @@ import { TelephonyProvisioningService } from "./telephony-provisioning.service.j
 import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
 import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.service.js";
 import { OutboundTrunkBindingService } from "./outbound/outbound-trunk-binding.service.js";
+import { CarrierApplicationService } from "./carrier-application/carrier-application.service.js";
+import { TelnyxCallControlService } from "./telnyx-call-control.service.js";
 import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
 
 /**
@@ -64,6 +66,8 @@ import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accoun
     TelephonyProvisioningService,
     TelephonyDeprovisioningService,
     OutboundTrunkBindingService,
+    CarrierApplicationService,
+    TelnyxCallControlService,
     TelephonyMaintenanceConsumer,
     InboundCallbackService,
     CarrierEventLedgerService,
@@ -79,6 +83,8 @@ import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accoun
     TelephonyProvisioningService,
     TelephonyDeprovisioningService,
     OutboundTrunkBindingService,
+    CarrierApplicationService,
+    TelnyxCallControlService,
     TelephonyMaintenanceConsumer,
   ],
 })

@@ -451,4 +451,74 @@ export class InboundIngressService {
         };
     }
   }
+
+  /**
+   * The whole inbound decision for one authenticated carrier call, in the order that is the
+   * safety property: can this deployment carry a call at all, which binding (the frozen one for
+   * a retry, the current one for a new call), admit, then freeze the room and commit
+   * `answer_requested`. How the answer is expressed -- a TwiML response, a Telnyx command -- is
+   * the carrier route's business; WHAT is decided is the same for every carrier.
+   *
+   * - `answer`: `answer_requested` is committed; the carrier must now be told to connect.
+   * - `refuse`: a durable decision the carrier should hear (never `temporary_failure`).
+   * - `defer`: nothing was decided; the carrier should try again or be told to (`recordable`
+   *   tells the route whether the ledger may record it as deferred).
+   */
+  async decide(input: {
+    provider: string;
+    providerCallId: string;
+    phoneNumberId: string;
+    dialled: string;
+    caller: string;
+    credential: AuthenticatedCarrierCredential;
+  }): Promise<
+    | { readonly kind: "answer"; readonly admissionId: string; readonly media: FrozenSipMediaTarget }
+    | { readonly kind: "refuse"; readonly disposition: Exclude<CarrierDisposition, "temporary_failure"> }
+    | { readonly kind: "defer"; readonly recordable: boolean }
+  > {
+    // Asked after the signature verified, never before: an unauthenticated caller must not be
+    // able to learn what this deployment can do.
+    if (!this.transport.isInstalled()) return { kind: "defer", recordable: true };
+
+    let sipBindingId: string;
+    try {
+      const existing = await this.existingAdmission(input.provider, input.providerCallId);
+      if (existing && existing.state !== "admitting" && existing.sipBindingId) {
+        sipBindingId = existing.sipBindingId;
+      } else {
+        const eligible = await this.transport.bindingForNewCall({ phoneNumberId: input.phoneNumberId });
+        if (!eligible) return { kind: "defer", recordable: true };
+        sipBindingId = eligible.bindingId;
+      }
+    } catch {
+      return { kind: "defer", recordable: false };
+    }
+
+    let outcome: InboundIngressOutcome;
+    try {
+      outcome = await this.handle({
+        provider: input.provider,
+        providerCallId: input.providerCallId,
+        dialled: input.dialled,
+        caller: input.caller,
+        credential: input.credential,
+        sipBindingId,
+      });
+    } catch {
+      return { kind: "defer", recordable: false };
+    }
+    if (outcome.kind === "refuse") {
+      return outcome.disposition === "temporary_failure"
+        ? { kind: "defer", recordable: true }
+        : { kind: "refuse", disposition: outcome.disposition };
+    }
+
+    let media: FrozenSipMediaTarget | null;
+    try {
+      media = await this.prepareAnswer(outcome.admissionId);
+    } catch {
+      return { kind: "defer", recordable: false };
+    }
+    return media ? { kind: "answer", admissionId: outcome.admissionId, media } : { kind: "defer", recordable: true };
+  }
 }

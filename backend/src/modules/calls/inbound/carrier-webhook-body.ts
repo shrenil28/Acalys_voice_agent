@@ -33,12 +33,28 @@ export function carrierRawBody(request: unknown): Buffer | undefined {
  * ingress as production.
  */
 export function configureCarrierWebhookBodyParser(app: NestFastifyApplication): void {
-  const { bodyLimit } = app.getHttpAdapter().getInstance().initialConfig;
+  const instance = app.getHttpAdapter().getInstance();
+  const { bodyLimit, onProtoPoisoning, onConstructorPoisoning } = instance.initialConfig;
   app.useBodyParser("application/x-www-form-urlencoded", { bodyLimit }, (request, body, done) => {
     if ((request.url ?? "").startsWith(CARRIER_ROUTE_PREFIX)) {
       (request as unknown as RequestWithCarrierBody).carrierRawBody = body;
     }
     done(null, { ...parseQueryString(body.toString("utf8")) });
+  });
+  /**
+   * JSON too, for carriers that sign a JSON body byte for byte (Telnyx).
+   *
+   * Parsing is Fastify's own default JSON parser with the instance's own poisoning settings --
+   * the exact parser Nest would otherwise register -- so no route parses differently. The only
+   * change is that a carrier route also keeps the bytes that arrived.
+   */
+  const parseJson = instance.getDefaultJsonParser(onProtoPoisoning ?? "error", onConstructorPoisoning ?? "error");
+  instance.removeContentTypeParser("application/json");
+  app.useBodyParser("application/json", { bodyLimit }, (request, body, done) => {
+    if ((request.url ?? "").startsWith(CARRIER_ROUTE_PREFIX)) {
+      (request as unknown as RequestWithCarrierBody).carrierRawBody = body;
+    }
+    parseJson(request as never, body.toString("utf8"), done);
   });
 }
 

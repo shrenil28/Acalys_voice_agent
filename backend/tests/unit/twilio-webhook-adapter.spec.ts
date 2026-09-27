@@ -28,7 +28,7 @@ describe("Twilio normalized webhook adapter", () => {
       From: "+14155550999",
       FutureCarrierField: "covered-by-signature-but-not-forwarded",
     };
-    expect(adapter.authenticateAndNormalize({
+    expect(adapter.authenticateAndNormalize({ form: "form",
       eventKind: "inbound_call",
       canonicalUrl: URL,
       signature: sign(params),
@@ -58,7 +58,7 @@ describe("Twilio normalized webhook adapter", () => {
     const complete: Record<string, string> = {
       AccountSid: credentials.accountSid, CallSid: "CA123", To: "+14155550100",
     };
-    expect(adapter.authenticateAndNormalize({
+    expect(adapter.authenticateAndNormalize({ form: "form",
       eventKind: "inbound_call", canonicalUrl: URL,
       signature: "forged", params: complete,
     })).toEqual({ kind: "rejected" });
@@ -66,7 +66,7 @@ describe("Twilio normalized webhook adapter", () => {
     for (const missing of ["AccountSid", "CallSid", "To"] as const) {
       const params = { ...complete };
       delete params[missing];
-      expect(adapter.authenticateAndNormalize({
+      expect(adapter.authenticateAndNormalize({ form: "form",
         eventKind: "inbound_call", canonicalUrl: URL,
         signature: sign(params), params,
       }), missing).toEqual({ kind: "rejected" });
@@ -82,7 +82,7 @@ describe("Twilio normalized webhook adapter", () => {
       CallDuration: "14",
       SipResponseCode: "200",
     };
-    expect(adapter.authenticateAndNormalize({
+    expect(adapter.authenticateAndNormalize({ form: "form",
       eventKind: "voice_status", canonicalUrl: url,
       signature: sign(params, url), params,
     })).toEqual({

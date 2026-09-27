@@ -6,6 +6,17 @@ import {
   type TelephonyProviderCredentials,
 } from "./telephony-provider-specs.js";
 import { TelnyxCredentialValidationAdapter } from "./telnyx/telnyx-credential-validation.adapter.js";
+import { TelnyxWebhookAdapter } from "./telnyx/telnyx-webhook.adapter.js";
+import type { CarrierApplicationPort } from "../carrier-application/carrier-application.port.js";
+import {
+  TelnyxNumberAdminAdapter,
+  type TelnyxNumberDesired,
+  type TelnyxNumberRecord,
+} from "./telnyx/telnyx-number-admin.adapter.js";
+import {
+  TELNYX_APPLICATION_SETTINGS_VERSION,
+  TelnyxCallControlApplicationAdapter,
+} from "./telnyx/telnyx-call-control-application.adapter.js";
 import type { CarrierCredentialValidationPort } from "./twilio/twilio-credential-validation.adapter.js";
 import { TwilioCredentialValidationAdapter } from "./twilio/twilio-credential-validation.adapter.js";
 import type { CarrierWebhookAdapter } from "./carrier-webhook-adapter.js";
@@ -89,8 +100,48 @@ export function carrierUsageBinding(providerKey: string): CarrierUsageBinding | 
   return Object.hasOwn(USAGE_ADAPTERS, providerKey) ? USAGE_ADAPTERS[providerKey] : undefined;
 }
 
+export type CarrierApplicationBinding = {
+  readonly adapter: (credentials: TelephonyProviderCredentials) => CarrierApplicationPort;
+  /** Versions the adapter's constant settings, so changing them re-applies every application. */
+  readonly settingsVersion: string;
+};
+
+/** Carriers that deliver a number's calls through an application Acalys owns. */
+const APPLICATION_ADAPTERS: Readonly<Record<string, CarrierApplicationBinding>> = {
+  telnyx: {
+    adapter: (credentials) => new TelnyxCallControlApplicationAdapter(telnyxCredentials(credentials).apiKey),
+    settingsVersion: TELNYX_APPLICATION_SETTINGS_VERSION,
+  },
+};
+
+export function carrierApplicationBinding(providerKey: string): CarrierApplicationBinding | undefined {
+  return Object.hasOwn(APPLICATION_ADAPTERS, providerKey) ? APPLICATION_ADAPTERS[providerKey] : undefined;
+}
+
+/** A number routed by naming the owned application (Telnyx `connection_id`), not by URLs. */
+export interface ApplicationRoutedNumberAdmin {
+  observe(number: string): Promise<TelnyxNumberRecord | null>;
+  apply(record: TelnyxNumberRecord, desired: TelnyxNumberDesired): Promise<void>;
+}
+
+export type ApplicationRoutedNumberAdminFactory = (credentials: TelephonyProviderCredentials) => ApplicationRoutedNumberAdmin;
+
+const APPLICATION_NUMBER_ADAPTERS: Readonly<Record<string, ApplicationRoutedNumberAdminFactory>> = {
+  telnyx: (credentials) => new TelnyxNumberAdminAdapter(telnyxCredentials(credentials).apiKey),
+};
+
+export function applicationRoutedNumberAdminFactory(providerKey: string): ApplicationRoutedNumberAdminFactory | undefined {
+  return Object.hasOwn(APPLICATION_NUMBER_ADAPTERS, providerKey) ? APPLICATION_NUMBER_ADAPTERS[providerKey] : undefined;
+}
+
+/** Every provider whose numbers Acalys can route, by either mechanism. */
+export function providersWithNumberRoutingAdapter(): string[] {
+  return [...Object.keys(NUMBER_ADMIN_ADAPTERS), ...Object.keys(APPLICATION_NUMBER_ADAPTERS)];
+}
+
 const WEBHOOK_ADAPTERS: Readonly<Record<string, CarrierWebhookAdapterFactory>> = {
   twilio: (credentials) => new TwilioWebhookAdapter(twilioCredentials(credentials)),
+  telnyx: (credentials) => new TelnyxWebhookAdapter(telnyxCredentials(credentials)),
 };
 
 export function carrierNumberAdminFactory(providerKey: string): CarrierNumberAdminFactory | undefined {

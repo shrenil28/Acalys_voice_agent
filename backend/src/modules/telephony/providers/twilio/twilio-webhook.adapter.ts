@@ -10,6 +10,7 @@ import type {
   CarrierLifecycleObservation,
   CarrierWebhookAdapter,
   CarrierWebhookAuthenticationResult,
+  CarrierWebhookRequest,
 } from "../carrier-webhook-adapter.js";
 import type { TwilioCredentials } from "./twilio-credentials.js";
 
@@ -127,7 +128,10 @@ export class TwilioWebhookAdapter implements CarrierWebhookAdapter {
 
   constructor(private readonly credentials: TwilioCredentials) {}
 
-  authenticateAndNormalize(input: Parameters<CarrierWebhookAdapter["authenticateAndNormalize"]>[0]): CarrierWebhookAuthenticationResult {
+  authenticateAndNormalize(request: CarrierWebhookRequest): CarrierWebhookAuthenticationResult {
+    // Twilio signs a form together with its URL; a signed-body request is not Twilio's.
+    if (request.form !== "form") return { kind: "rejected" };
+    const input = request;
     let valid = false;
     try {
       valid = validateRequest(

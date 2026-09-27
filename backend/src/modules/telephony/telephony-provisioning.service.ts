@@ -14,7 +14,7 @@ export { TELEPHONY_NUMBER_PROVISION_JOB_KIND } from "./telephony-jobs.js";
 export type NumberProvisionOutcome = {
   readonly phoneNumberId: string;
   readonly sip: "ready" | "degraded" | "failed" | "absent";
-  readonly carrier: "ready" | "requires_setup" | "failed" | "unavailable" | "absent";
+  readonly carrier: "ready" | "pending" | "requires_setup" | "failed" | "unavailable" | "absent";
   /** True only when BOTH halves are ready. Nothing else may be reported as telephony-ready. */
   readonly ready: boolean;
   readonly code?: string;
@@ -127,10 +127,11 @@ export class TelephonyProvisioningService {
       sip: "ready",
       carrier: carrier.kind,
       ready: carrier.kind === "ready",
-      ...(carrier.kind === "requires_setup" || carrier.kind === "failed" ? { code: carrier.code } : {}),
+      ...(carrier.kind === "requires_setup" || carrier.kind === "failed" || carrier.kind === "pending"
+        ? { code: carrier.code } : {}),
       // `requires_setup` needs a person, `failed` needs Acalys to change something; neither is
-      // helped by a retry. Only an unreachable carrier is.
-      retryable: carrier.kind === "unavailable",
+      // helped by a retry. An unreachable carrier is, and so is a carrier path still being built.
+      retryable: carrier.kind === "unavailable" || carrier.kind === "pending",
     };
   }
 

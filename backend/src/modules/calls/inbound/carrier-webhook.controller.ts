@@ -106,111 +106,31 @@ export class CarrierWebhookController {
       this.ledger.markProcessed(recorded.id, outcome).catch(() => undefined);
 
     /**
-     * Can this deployment carry a call at all?
+     * The decision itself -- transport, binding (frozen for a retry, current for a new call),
+     * admission, and the room committed with `answer_requested` -- is carrier-neutral and lives
+     * in the ingress service; what Twilio needs is how each outcome is said back.
      *
-     * Asked BEFORE admission and without touching the database. There is no valid admission
-     * decision to take when Acalys cannot serve the call: writing a `refused` row would blame
-     * the customer's configuration, and `busy` would blame their capacity, when in fact the
-     * media transport is not installed. Nothing is created -- no admission, no Call, no
-     * `answer_requested` -- and the carrier applies its retry policy.
-     *
-     * Deliberately AFTER the signature check. Asked earlier, this endpoint would let an
-     * unauthenticated caller probe what a deployment can do.
+     * A deferral answers 503 with no TwiML, so Twilio applies the retry policy configured on
+     * the number: nothing was decided, and a later delivery replays whatever was committed.
      */
-    if (!this.transport.isInstalled()) {
-      await settle("deferred");
+    const decision = await this.ingress.decide({
+      provider: event.provider,
+      providerCallId: event.providerCallId,
+      phoneNumberId,
+      dialled: event.to,
+      caller: event.from,
+      credential: authenticated.credential,
+    });
+    if (decision.kind === "defer") {
+      if (decision.recordable) await settle("deferred");
       return this.unavailable(reply);
     }
-
-    /**
-     * A NEW call and a RETRY are answered from different truths, and this is where they part.
-     *
-     * A new call may consult the organization's CURRENT project: nothing has been decided yet,
-     * so current configuration is the right configuration. A retry may not. Its call was
-     * admitted against a binding that is already frozen, and re-asking whether the
-     * organization's project is ready would strand a call that was admitted perfectly well
-     * against the previous one -- or, worse, carry it through a project it never chose.
-     *
-     * One indexed read on the carrier's own identity, which is the same key the claim uses.
-     */
-    let sipBindingId: string;
-    try {
-      const existing = await this.ingress.existingAdmission(event.provider, event.providerCallId);
-      if (existing && existing.state !== "admitting" && existing.sipBindingId) {
-        sipBindingId = existing.sipBindingId;
-      } else {
-        const eligible = await this.transport.bindingForNewCall({ phoneNumberId });
-        // Nothing has been written, so this is a deferral rather than a decision: the carrier
-        // retries, and a later delivery admits the call once a media path exists.
-        if (!eligible) {
-          await settle("deferred");
-          return this.unavailable(reply);
-        }
-        sipBindingId = eligible.bindingId;
-      }
-    } catch {
-      return this.unavailable(reply);
-    }
-
-    let outcome;
-    try {
-      outcome = await this.ingress.handle({
-        provider: event.provider,
-        providerCallId: event.providerCallId,
-        dialled: event.to,
-        caller: event.from,
-        credential: authenticated.credential,
-        // Frozen with the admission on a new call, and ignored entirely on a replay -- which
-        // answers from what the first delivery committed.
-        sipBindingId,
-      });
-    } catch {
-      // Acalys could not decide. That is NOT a refusal -- refusing would tell the customer
-      // their configuration is wrong when our database was unreachable -- so no call-control
-      // instruction is returned at all and the carrier applies its retry policy.
-      return this.unavailable(reply);
-    }
-
-    if (outcome.kind === "refuse") {
-      if (outcome.disposition === "temporary_failure") {
-        await settle("deferred");
-        return this.unavailable(reply);
-      }
+    if (decision.kind === "refuse") {
       await settle("refused");
-      return this.twiml(reply, twilioRefusalDocument(outcome.disposition));
+      return this.twiml(reply, twilioRefusalDocument(decision.disposition));
     }
-
-    /**
-     * Committed BEFORE the answering instruction is produced.
-     *
-     * The commit and the delivery of this response are not atomic. Writing `answered` here
-     * would assert that the carrier connected the call, which this process cannot know: it may
-     * crash before the bytes leave. `answer_requested` says only what is true -- that we are
-     * about to ask -- and the carrier's own callback settles whether it happened.
-     *
-     * The room this call will be carried in is committed in the SAME transaction, so the
-     * answer we are about to send names a room that durably exists on our side.
-     */
-    let media;
-    try {
-      media = await this.ingress.prepareAnswer(outcome.admissionId);
-    } catch {
-      return this.unavailable(reply);
-    }
-    /**
-     * Ready a moment ago, and not by the time the room had to be committed.
-     *
-     * Nothing has been told to the carrier and the admission is still `admitted`, so this is a
-     * deferral rather than a decision: the carrier retries, and the next delivery replays the
-     * same admitted Call. Answering anyway would connect a caller we have nowhere to put.
-     */
-    if (!media) {
-      await settle("deferred");
-      return this.unavailable(reply);
-    }
-
     await settle("answer_requested");
-    return this.twiml(reply, twilioAnswerDocument(this.transport.buildAnswer(media), {
+    return this.twiml(reply, twilioAnswerDocument(this.transport.buildAnswer(decision.media), {
       referUrl: this.carriers.canonicalUrl(`/carrier/twilio/refer/${phoneNumberId}`),
     }));
   }

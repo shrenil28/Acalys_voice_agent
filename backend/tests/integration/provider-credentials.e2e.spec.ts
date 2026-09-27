@@ -801,7 +801,14 @@ describe("the provider catalogue reports what a deployment can actually do", () 
       outboundVoice: false,
       sms: false,
     });
-    for (const provider of ["acalys", "acalys-sip", "vonage", "telnyx", "byo-sip"]) {
+    // Telnyx takes numbers and answers their calls; it does not place calls yet.
+    expect(byKey.get("telnyx")?.phoneNumberCapabilities).toEqual({
+      registration: { available: true, reasonCode: null },
+      inboundVoice: true,
+      outboundVoice: false,
+      sms: false,
+    });
+    for (const provider of ["acalys", "acalys-sip", "vonage", "byo-sip"]) {
       expect(byKey.get(provider)?.phoneNumberCapabilities.registration, provider)
         .toMatchObject({ available: false });
     }

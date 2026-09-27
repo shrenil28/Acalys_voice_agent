@@ -112,6 +112,13 @@ const TELNYX: TelephonyProviderSpec = {
     ...unavailableMatrix("carrier_adapter_not_certified"),
     carrierAccount: { status: "implemented" },
     credentialValidation: { status: "implemented" },
+    webhookAuthentication: { status: "implemented" },
+    // Imported numbers are routed to the account's Call Control application; calls are admitted
+    // from its signed events and connected by command. Real-PSTN certification is separate.
+    numberImport: { status: "implemented" },
+    numberProvisioning: { status: "implemented" },
+    inboundVoice: { status: "implemented" },
+    voiceStatusCallbacks: { status: "implemented" },
   },
 };
 

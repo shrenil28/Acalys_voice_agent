@@ -1,15 +1,17 @@
 import { Injectable } from "@nestjs/common";
 import { and, eq, isNull } from "drizzle-orm";
 import { Database } from "../../../common/db/database.js";
-import { phoneNumbers } from "../../../common/db/schema.js";
+import { inboundCallAdmissions, phoneNumbers, telephonyCarrierApplications } from "../../../common/db/schema.js";
 import { env } from "../../../config/env.js";
 import { TelephonyCarrierCredentialResolver } from "../../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
 import {
+  carrierApplicationBinding,
   carrierWebhookAdapterFactory,
 } from "../../telephony/providers/telephony-provider-adapters.js";
 import {
   telephonyCredentialSpec,
   telephonySupports,
+  type TelephonyProviderCredentials,
 } from "../../telephony/providers/telephony-provider-specs.js";
 import type {
   CarrierEventEvidence,
@@ -55,6 +57,23 @@ export type NormalizedCarrierAuthenticationResult =
       readonly credential: AuthenticatedCarrierCredential;
       readonly event: NormalizedCarrierWebhookEvent;
     }
+  | { readonly kind: "rejected" };
+
+export type ApplicationEventAuthenticationResult =
+  | {
+      readonly kind: "authenticated";
+      readonly orgId: string;
+      readonly accountId: string;
+      /** The registration the event is about, when there is one. */
+      readonly phoneNumberId: string | null;
+      readonly evidence: CarrierEventEvidence;
+      readonly credential: AuthenticatedCarrierCredential;
+      /** The account's credentials, for the commands the route sends back. Never logged. */
+      readonly credentials: TelephonyProviderCredentials;
+      readonly event: NormalizedCarrierWebhookEvent;
+    }
+  /** Genuine, and about nothing Acalys acts on. Acknowledged; nothing recorded. */
+  | { readonly kind: "ignored" }
   | { readonly kind: "rejected" };
 
 /** This deployment cannot verify carrier signatures at all. Not the caller's failure. */
@@ -143,12 +162,13 @@ export class CarrierWebhookService {
     const adapter = adapterFactory(resolved.credentials);
     if (!adapter.eventKinds.includes(input.eventKind)) return { kind: "rejected" };
     const authenticated = await adapter.authenticateAndNormalize({
+      form: "form",
       eventKind: input.eventKind,
       canonicalUrl: this.canonicalUrl(input.routePath),
       signature: input.signature,
       params: input.params,
     });
-    if (authenticated.kind === "rejected") return authenticated;
+    if (authenticated.kind !== "authenticated") return { kind: "rejected" };
     const event = authenticated.event;
     if (event.provider !== input.provider || event.kind !== input.eventKind) return { kind: "rejected" };
 
@@ -181,6 +201,95 @@ export class CarrierWebhookService {
       event: event.kind === "inbound_call"
         ? { ...event, to: registration.number ?? event.to }
         : event,
+    };
+  }
+
+  /**
+   * The same boundary for a carrier that sends every event of an application to one URL
+   * (Telnyx): the route names the APPLICATION Acalys owns, which names exactly one carrier
+   * account, so which key verifies the request still never depends on the body.
+   *
+   * Then two ownership checks the signature alone cannot make. The account key signs events for
+   * every application in the account, so an event must also name THIS application; and the
+   * number it rang must be a registration on THIS account -- the dialled number is registration
+   * authority, never body authority.
+   */
+  async authenticateApplicationEvent(input: {
+    provider: string;
+    applicationId: string;
+    rawBody: Buffer;
+    headers: Readonly<Record<string, string | undefined>>;
+    receivedAt: Date;
+  }): Promise<ApplicationEventAuthenticationResult> {
+    if (!telephonySupports(input.provider, "webhookAuthentication")) return { kind: "rejected" };
+    const adapterFactory = carrierWebhookAdapterFactory(input.provider);
+    const credentialSpec = telephonyCredentialSpec(input.provider);
+    if (!adapterFactory || !credentialSpec || !carrierApplicationBinding(input.provider)) return { kind: "rejected" };
+
+    // A retiring application still hears about the calls already on it; a deleted one does not.
+    const [application] = await this.database.db.select({
+      orgId: telephonyCarrierApplications.orgId,
+      provider: telephonyCarrierApplications.providerKey,
+      accountId: telephonyCarrierApplications.telephonyProviderAccountId,
+      remoteApplicationId: telephonyCarrierApplications.remoteApplicationId,
+    }).from(telephonyCarrierApplications).where(and(
+      eq(telephonyCarrierApplications.id, input.applicationId),
+      isNull(telephonyCarrierApplications.deletedAt),
+    )).limit(1);
+    if (!application || application.provider !== input.provider || !application.remoteApplicationId) {
+      return { kind: "rejected" };
+    }
+    const resolved = await this.credentials.resolveAccount(application.orgId, input.provider, application.accountId);
+    if (!resolved || resolved.source !== "account") return { kind: "rejected" };
+
+    const authenticated = await adapterFactory(resolved.credentials).authenticateAndNormalize({
+      form: "signed_body",
+      rawBody: input.rawBody,
+      headers: input.headers,
+      receivedAt: input.receivedAt,
+    });
+    if (authenticated.kind === "rejected") return { kind: "rejected" };
+    if (authenticated.kind === "authenticated_ignored") return { kind: "ignored" };
+    const event = authenticated.event;
+    if (event.provider !== input.provider
+      || event.kind === "call_refer"
+      || event.accountIdentifier !== credentialSpec.accountIdentifier(resolved.credentials)
+      || event.carrierApplicationId !== application.remoteApplicationId) {
+      return { kind: "rejected" };
+    }
+
+    let phoneNumberId: string | null = null;
+    let routed = event;
+    if (event.kind === "inbound_call") {
+      const [registration] = await this.database.db.select({ id: phoneNumbers.id, number: phoneNumbers.number })
+        .from(phoneNumbers).where(and(
+          eq(phoneNumbers.orgId, application.orgId),
+          eq(phoneNumbers.provider, input.provider),
+          eq(phoneNumbers.telephonyProviderAccountId, application.accountId),
+          eq(phoneNumbers.number, event.to),
+          isNull(phoneNumbers.deletedAt),
+        )).limit(1);
+      phoneNumberId = registration?.id ?? null;
+      if (registration?.number) routed = { ...event, to: registration.number };
+    } else {
+      const [admission] = await this.database.db.select({ phoneNumberId: inboundCallAdmissions.phoneNumberId })
+        .from(inboundCallAdmissions).where(and(
+          eq(inboundCallAdmissions.provider, input.provider),
+          eq(inboundCallAdmissions.providerCallId, event.providerCallId),
+          eq(inboundCallAdmissions.orgId, application.orgId),
+        )).limit(1);
+      phoneNumberId = admission?.phoneNumberId ?? null;
+    }
+
+    return {
+      kind: "authenticated",
+      orgId: application.orgId,
+      accountId: application.accountId,
+      phoneNumberId,
+      evidence: authenticated.evidence,
+      credential: { source: "provider_account", providerAccountId: resolved.accountId, secretVersion: resolved.secretVersion },
+      credentials: resolved.credentials,
+      event: routed,
     };
   }
 }

@@ -704,37 +704,46 @@ describe.sequential("livekit sip provisioning", () => {
 
   describe("the carrier half of readiness", () => {
     it("never sends a historical unsupported carrier row through the Twilio adapter", async () => {
-      const id = "pn_legacy_carrier_" + Math.random().toString(36).slice(2, 8);
-      const sealed = encryption.encrypt(
-        JSON.stringify({ apiKey: "historical-telnyx-key" }),
-        phoneNumberSecretAad(platformOrgId, id),
-      );
-      await sql`
-        INSERT INTO phone_numbers (
-          id, org_id, provider, number, name, registration_status,
-          provider_secret_ciphertext, provider_secret_iv, provider_secret_tag,
-          provider_secret_key_version
-        ) VALUES (
-          ${id}, ${platformOrgId}, 'telnyx', '+14155551049', 'Historical Telnyx',
-          'requires_setup', ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag},
-          ${sealed.keyVersion}
-        )
-      `;
-      let adapterBuilt = false;
-      const originalAdmins = carriers.admins;
-      carriers.admins = () => {
-        adapterBuilt = true;
-        return carrier.port();
-      };
-      try {
-        expect(await carriers.provision(platformOrgId, id)).toEqual({
-          kind: "failed",
-          phoneNumberId: id,
-          code: "carrier_adapter_unavailable",
-        });
-        expect(adapterBuilt).toBe(false);
-      } finally {
-        carriers.admins = originalAdmins;
+      // Vonage: no adapter at all. Telnyx: supported now, but only through a carrier account --
+      // a legacy per-number envelope has no reader, so it cannot be used for anything.
+      for (const [provider, number, code] of [
+        ["vonage", "+14155551049", "carrier_adapter_unavailable"],
+        ["telnyx", "+14155551048", "carrier_credentials_undecryptable"],
+      ] as const) {
+        const id = "pn_legacy_carrier_" + Math.random().toString(36).slice(2, 8);
+        const sealed = encryption.encrypt(
+          JSON.stringify({ apiKey: `historical-${provider}-key` }),
+          phoneNumberSecretAad(platformOrgId, id),
+        );
+        await sql`
+          INSERT INTO phone_numbers (
+            id, org_id, provider, number, name, registration_status,
+            provider_secret_ciphertext, provider_secret_iv, provider_secret_tag,
+            provider_secret_key_version
+          ) VALUES (
+            ${id}, ${platformOrgId}, ${provider}, ${number}, 'Historical carrier',
+            'requires_setup', ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag},
+            ${sealed.keyVersion}
+          )
+        `;
+        let adapterBuilt = false;
+        const originalAdmins = carriers.admins;
+        const originalApplicationNumbers = carriers.applicationNumbers;
+        carriers.admins = () => {
+          adapterBuilt = true;
+          return carrier.port();
+        };
+        carriers.applicationNumbers = () => {
+          adapterBuilt = true;
+          throw new Error("no adapter may be built for an unreadable credential");
+        };
+        try {
+          expect(await carriers.provision(platformOrgId, id), provider).toEqual({ kind: "failed", phoneNumberId: id, code });
+          expect(adapterBuilt, provider).toBe(false);
+        } finally {
+          carriers.admins = originalAdmins;
+          carriers.applicationNumbers = originalApplicationNumbers;
+        }
       }
     });
 

@@ -101,6 +101,30 @@ describe("Phone number backend integration", () => {
     expect(create.mock.calls[0]?.[1]).toBe(create.mock.calls[1]?.[1]);
   });
 
+  it("imports a Telnyx number with both its API key and its signing public key", async () => {
+    catalogMocks.fetchProviderCatalog.mockResolvedValueOnce([catalogEntry("telnyx", available)]);
+    const create = vi.fn<(input: unknown, key: string) => Promise<void>>(async () => undefined);
+    render(<ImportPhoneNumberModal onClose={vi.fn()} onCreate={create} />);
+    fireEvent.click(screen.getByRole("button", { name: "Import Telnyx" }));
+    fireEvent.change(await screen.findByLabelText("Telnyx Phone Number"), { target: { value: "+14155550123" } });
+    fireEvent.change(screen.getByLabelText("API Key"), { target: { value: " KEY0123456789abcdefghij " } });
+    const submit = screen.getByRole("button", { name: "Import from Telnyx" }) as HTMLButtonElement;
+    // Without the public key Acalys could never verify the number's call events.
+    expect(submit.disabled).toBe(true);
+    expect((screen.getByLabelText("API Key") as HTMLInputElement).type).toBe("password");
+    fireEvent.change(screen.getByLabelText("Public Key"), { target: { value: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" } });
+    expect(submit.disabled).toBe(false);
+    fireEvent.click(submit);
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(create.mock.calls[0]?.[0]).toMatchObject({
+      provider: "telnyx",
+      number: "+14155550123",
+      apiKey: "KEY0123456789abcdefghij",
+      publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      smsEnabled: false,
+    });
+  });
+
   it("hides credential fields for a catalogued carrier that is not certified", async () => {
     render(<ImportPhoneNumberModal onClose={vi.fn()} onCreate={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Import Vonage" }));

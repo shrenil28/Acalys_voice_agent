@@ -641,6 +641,69 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       },
     },
 
+    "/carrier/telnyx/events/{applicationId}": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Telnyx Call Control events",
+        description:
+          "Every event of the Telnyx Call Control application Acalys owns in a customer's account. "
+          + "Telnyx sends them all to this one URL.\n\n"
+          + "The path names the application, which names exactly one carrier account. The body "
+          + "is verified as the exact bytes received: `telnyx-timestamp|body` must carry that "
+          + "account's Ed25519 signature (`telnyx-signature-ed25519`), with the timestamp within "
+          + "300 seconds of receipt. The event must also name this application. Anything else is "
+          + "refused with 403 before anything is written.\n\n"
+          + "An incoming `call.initiated` for a number registered on this account is admitted, and "
+          + "`answer_requested` is committed with the call's frozen room. Then Telnyx is commanded "
+          + "to connect the call to that room, or to reject it. Every command carries a "
+          + "`command_id`, so a redelivered event, or the recovery sweep re-sending it, reaches the "
+          + "call once. `call.bridged` and `call.hangup` settle the call like Twilio's status "
+          + "callbacks. Events are recorded once in the carrier event ledger, keyed by the signed "
+          + "event id, with redacted facts only.\n\n"
+          + "Answers 200 once authenticated, whatever the command's fate. Telnyx does not retry a "
+          + "failed delivery, so recovery is Acalys' own. Genuine events Acalys does not act on "
+          + "(legs it placed, progress events) are acknowledged and not recorded.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true,
+          schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The application Acalys created in the carrier account and named as its events URL.",
+        }, {
+          name: "telnyx-signature-ed25519", in: "header", required: true, schema: { type: "string" },
+        }, {
+          name: "telnyx-timestamp", in: "header", required: true, schema: { type: "string", pattern: "^[0-9]+$" },
+        }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  data: {
+                    type: "object",
+                    properties: {
+                      record_type: { type: "string", enum: ["event"] },
+                      id: { type: "string", description: "Signed event id; the ledger identity." },
+                      event_type: { type: "string", description: "`call.initiated`, `call.bridged`, `call.answered` and `call.hangup` are acted on." },
+                      occurred_at: { type: "string", format: "date-time" },
+                      payload: { type: "object", additionalProperties: true },
+                    },
+                    required: ["record_type", "id", "event_type", "payload"],
+                  },
+                },
+                required: ["data"],
+              },
+            },
+          },
+        },
+        responses: {
+          "200": { description: "Authenticated and handled, or authenticated and deliberately ignored." },
+          "403": { description: "Not proven to come from the account that owns this application, or not about this application." },
+          "503": { description: "Acalys could not verify or record the event." },
+        },
+      },
+    },
+
     "/carrier/twilio/status/{phoneNumberId}": {
       post: {
         tags: ["Telephony"],

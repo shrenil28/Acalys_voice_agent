@@ -14,6 +14,33 @@ export type CarrierLifecycleObservation = {
 export type CarrierWebhookEventKind = "inbound_call" | "voice_status" | "call_refer";
 
 /**
+ * A carrier request as it arrived, in the one of two forms carriers use.
+ *
+ * - `form`: one URL per event kind, a form body the carrier signs together with the URL
+ *   (Twilio). The route names the kind; the controller parses the body strictly first.
+ * - `signed_body`: one URL for every event, a JSON body signed byte for byte (Telnyx). The body
+ *   names the kind, and the adapter must see the exact bytes, so it parses them itself.
+ *
+ * Each adapter accepts the form its carrier uses and rejects the other.
+ */
+export type CarrierWebhookRequest =
+  | {
+      readonly form: "form";
+      readonly eventKind: CarrierWebhookEventKind;
+      readonly canonicalUrl: string;
+      readonly signature: string;
+      readonly params: Readonly<Record<string, string>>;
+    }
+  | {
+      readonly form: "signed_body";
+      readonly rawBody: Buffer;
+      /** Header names lower-cased. */
+      readonly headers: Readonly<Record<string, string | undefined>>;
+      /** When Acalys received it: the replay window is measured from here. */
+      readonly receivedAt: Date;
+    };
+
+/**
  * Provider-neutral, versioned facts emitted only after carrier authentication succeeds.
  * Raw provider bodies never cross this boundary.
  */
@@ -26,6 +53,11 @@ export type NormalizedCarrierWebhookEvent =
       readonly providerCallId: string;
       readonly to: string;
       readonly from: string;
+      /**
+       * The carrier-side application the call arrived through, for carriers that route by one
+       * (a Telnyx Call Control application). Compared against the application Acalys owns.
+       */
+      readonly carrierApplicationId?: string;
     }
   | {
       readonly schemaVersion: 1;
@@ -34,6 +66,7 @@ export type NormalizedCarrierWebhookEvent =
       readonly accountIdentifier: string;
       readonly providerCallId: string;
       readonly observation: CarrierLifecycleObservation;
+      readonly carrierApplicationId?: string;
     }
   | {
       readonly schemaVersion: 1;
@@ -97,14 +130,16 @@ export type CarrierWebhookAuthenticationResult =
       readonly event: NormalizedCarrierWebhookEvent;
       readonly evidence: CarrierEventEvidence;
     }
+  /**
+   * Genuine, and about nothing Acalys acts on (a leg Acalys placed, a progress event it does not
+   * use). Acknowledged, never recorded as a call fact.
+   */
+  | { readonly kind: "authenticated_ignored"; readonly identity: CarrierEventEvidence["identity"] }
   | { readonly kind: "rejected" };
 
 export interface CarrierWebhookAdapter {
   readonly eventKinds: readonly CarrierWebhookEventKind[];
-  authenticateAndNormalize(input: {
-    eventKind: CarrierWebhookEventKind;
-    canonicalUrl: string;
-    signature: string;
-    params: Readonly<Record<string, string>>;
-  }): CarrierWebhookAuthenticationResult | Promise<CarrierWebhookAuthenticationResult>;
+  authenticateAndNormalize(
+    input: CarrierWebhookRequest,
+  ): CarrierWebhookAuthenticationResult | Promise<CarrierWebhookAuthenticationResult>;
 }

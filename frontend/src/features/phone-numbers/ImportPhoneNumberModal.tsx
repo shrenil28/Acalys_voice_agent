@@ -43,6 +43,7 @@ type FormState = {
   authToken: string;
   apiKey: string;
   apiSecret: string;
+  publicKey: string;
   label: string;
   smsEnabled: boolean;
   allowNonE164: boolean;
@@ -61,6 +62,7 @@ function emptyForm(): FormState {
     authToken: "",
     apiKey: "",
     apiSecret: "",
+    publicKey: "",
     label: "",
     smsEnabled: false,
     allowNonE164: false,
@@ -81,7 +83,7 @@ function canSubmit(provider: PhoneNumberProvider, f: FormState): boolean {
     case "vonage":
       return filled(f.number) && filled(f.apiKey) && filled(f.apiSecret);
     case "telnyx":
-      return filled(f.number) && filled(f.apiKey);
+      return filled(f.number) && filled(f.apiKey) && filled(f.publicKey);
     case "byo-sip":
       return filled(f.number) && filled(f.trunkCredential);
   }
@@ -102,7 +104,13 @@ function toImport(
       authToken: f.authToken,
     };
     case "vonage": return { ...common, provider, apiKey: f.apiKey, apiSecret: f.apiSecret };
-    case "telnyx": return { ...common, provider, apiKey: f.apiKey };
+    case "telnyx": return {
+      ...common,
+      provider,
+      smsEnabled: false,
+      apiKey: f.apiKey.trim(),
+      publicKey: f.publicKey.trim(),
+    };
     default: throw new Error("This provider needs a provisioning adapter before it can be connected.");
   }
 }
@@ -502,9 +510,19 @@ function ProviderForm({
           <TextField
             id="telnyx-key"
             label="API Key"
+            type="password"
             value={form.apiKey}
-            placeholder="Enter API Key"
+            placeholder="KEY..."
+            hint="A Telnyx API v2 key. Acalys uses it to route this number's calls to a Call Control application it creates in your account."
             onChange={(v) => set("apiKey", v)}
+          />
+          <TextField
+            id="telnyx-public-key"
+            label="Public Key"
+            value={form.publicKey}
+            placeholder="Base64 public key"
+            hint="From the Telnyx portal: Keys & Credentials, Public Key. It proves call events come from your account."
+            onChange={(v) => set("publicKey", v)}
           />
           <TextField
             id="telnyx-label"

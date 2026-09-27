@@ -19,7 +19,13 @@ describe("Phone number registration boundary", () => {
     }
     expect(ImportPhoneNumberSchema.safeParse({ ...twilio, authToken: "" }).success).toBe(false);
     expect(ImportPhoneNumberSchema.safeParse({ ...twilio, accountSid: "AC123" }).success).toBe(false);
-    expect(ImportPhoneNumberSchema.safeParse({ provider: "telnyx", number: twilio.number, apiKey: "token" }).success).toBe(true);
+    // Telnyx needs its signing public key too, or the number's events could never be verified.
+    const publicKey = Buffer.alloc(32, 7).toString("base64");
+    const apiKey = `KEY${"a".repeat(40)}`;
+    expect(ImportPhoneNumberSchema.safeParse({ provider: "telnyx", number: twilio.number, apiKey, publicKey }).success).toBe(true);
+    expect(ImportPhoneNumberSchema.safeParse({ provider: "telnyx", number: twilio.number, apiKey }).success).toBe(false);
+    expect(ImportPhoneNumberSchema.safeParse({ provider: "telnyx", number: twilio.number, providerAccountId: "telacct_1" }).success).toBe(true);
+    expect(ImportPhoneNumberSchema.safeParse({ provider: "telnyx", number: twilio.number, apiKey: "token", publicKey }).success).toBe(false);
   });
 
   it("takes a Twilio credential source from exactly one of an account reference or inline credentials", () => {
@@ -78,7 +84,7 @@ describe("Phone number registration boundary", () => {
       fallbackDestination: "",
       carrierProvisioningStatus: "not_provisioned", carrierDesiredRevision: null,
       carrierObservedRevision: null, carrierFailureCode: null, carrierReconciledAt: null,
-      carrierOwnedVoiceUrl: null, carrierOwnedStatusCallback: null,
+      carrierOwnedVoiceUrl: null, carrierOwnedStatusCallback: null, carrierOwnedConnectionId: null,
       telephonySipBindingId: null, deletionRequestedAt: null, deprovisionedAt: null,
       telephonyProviderAccountId: null,
       deletedAt: null, createdAt: new Date(0), updatedAt: new Date(0) });

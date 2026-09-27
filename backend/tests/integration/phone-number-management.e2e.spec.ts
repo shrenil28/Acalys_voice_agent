@@ -61,10 +61,11 @@ describe("Phone number management with PostgreSQL", () => {
 
   it("fails closed when a recognized provider has no certified registration adapter", async () => {
     const response = await request("POST", endpoint, {
-      provider: "telnyx",
+      provider: "vonage",
       number: "+14155550109",
       label: "Unavailable carrier",
       apiKey: "must-never-be-stored",
+      apiSecret: "must-never-be-stored-either",
     }, { "idempotency-key": crypto.randomUUID() });
     expect(response.statusCode).toBe(409);
     expect(response.json().error.code).toBe("PHONE_NUMBER_PROVIDER_UNAVAILABLE");

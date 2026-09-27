@@ -66,12 +66,15 @@ describe("provider registry shape", () => {
     }
   });
 
-  it("certifies only the implemented Twilio phone-number registration path", () => {
+  it("offers registration only on the implemented Twilio and Telnyx paths", () => {
     expect(PROVIDER_REGISTRY
       .filter((entry) => entry.phoneNumberCapabilities?.registration.available)
-      .map((entry) => entry.providerKey)).toEqual(["twilio"]);
+      .map((entry) => entry.providerKey).sort()).toEqual(["telnyx", "twilio"]);
     expect(providerSupportsPhoneNumberRegistration("twilio")).toBe(true);
-    for (const provider of ["acalys", "acalys-sip", "vonage", "telnyx", "byo-sip", "missing"]) {
+    expect(providerSupportsPhoneNumberRegistration("telnyx")).toBe(true);
+    // Telnyx answers inbound calls; its outbound path is a later slice.
+    expect(phoneNumberProviderCapabilities("telnyx")).toMatchObject({ inboundVoice: true, outboundVoice: false, sms: false });
+    for (const provider of ["acalys", "acalys-sip", "vonage", "byo-sip", "missing"]) {
       expect(providerSupportsPhoneNumberRegistration(provider), provider).toBe(false);
     }
     // The registry says the outbound adapter exists; whether this deployment advertises it is

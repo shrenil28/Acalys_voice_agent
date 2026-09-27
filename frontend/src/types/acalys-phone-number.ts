@@ -105,4 +105,4 @@ export type PhoneNumberPatch = {
 export type PhoneNumberImport =
   | { provider: "twilio"; number: string; label: string; smsEnabled: boolean; accountSid: string; authToken: string }
   | { provider: "vonage"; number: string; label: string; apiKey: string; apiSecret: string }
-  | { provider: "telnyx"; number: string; label: string; apiKey: string };
+  | { provider: "telnyx"; number: string; label: string; smsEnabled: boolean; apiKey: string; publicKey: string };

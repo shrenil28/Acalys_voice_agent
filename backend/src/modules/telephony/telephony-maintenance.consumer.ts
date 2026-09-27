@@ -14,7 +14,11 @@ import {
   TELEPHONY_OUTBOUND_TRUNK_APPLY_JOB_KIND,
   TELEPHONY_OUTBOUND_TRUNK_DEPROVISION_JOB_KIND,
   TELEPHONY_OUTBOUND_TRUNK_ENSURE_JOB_KIND,
+  TELEPHONY_CARRIER_APPLICATION_APPLY_JOB_KIND,
+  TELEPHONY_CARRIER_APPLICATION_DEPROVISION_JOB_KIND,
 } from "./telephony-jobs.js";
+import { CarrierApplicationService } from "./carrier-application/carrier-application.service.js";
+import { TelnyxCallControlService } from "./telnyx-call-control.service.js";
 import { ApiError } from "../../common/errors/api-error.js";
 import { OutboundTrunkBindingService } from "./outbound/outbound-trunk-binding.service.js";
 import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.service.js";
@@ -58,6 +62,8 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     private readonly outbound: OutboundTrunkBindingService,
     private readonly carrierEvents: CarrierEventLedgerService,
     private readonly carrierFacts: CarrierCallFactsService,
+    private readonly applications: CarrierApplicationService,
+    private readonly telnyx: TelnyxCallControlService,
   ) {}
 
   onModuleDestroy(): void {
@@ -115,6 +121,10 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     await this.consumeOutboundTrunk(workerId, TELEPHONY_OUTBOUND_TRUNK_DEPROVISION_JOB_KIND);
     await this.consumeOutboundTrunkEnsure(workerId);
     await this.reconcileOutboundTrunks(config.TELEPHONY_SIP_RECONCILE_INTERVAL_MS);
+    await this.consumeCarrierApplication(workerId, TELEPHONY_CARRIER_APPLICATION_APPLY_JOB_KIND);
+    await this.consumeCarrierApplication(workerId, TELEPHONY_CARRIER_APPLICATION_DEPROVISION_JOB_KIND);
+    await this.reconcileCarrierApplications(config.TELEPHONY_SIP_RECONCILE_INTERVAL_MS);
+    await this.telnyx.resendPendingAnswers();
     await this.settleUnanswered(config.TELEPHONY_ANSWER_SETTLE_TIMEOUT_SECONDS);
     await this.settleUnbridged(config.TELEPHONY_BRIDGE_SETTLE_TIMEOUT_SECONDS);
     await this.purgeCarrierEvents();
@@ -298,6 +308,50 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
         event: "outbound_trunk_reconcile_failed",
         component: "telephony_maintenance_consumer",
         bindingId,
+        errorName: error instanceof Error ? error.name : typeof error,
+      }));
+    }
+  }
+
+  /** Apply and deprovision share one handler: the row's own state decides which pass runs. */
+  private async consumeCarrierApplication(workerId: string, kind: string): Promise<void> {
+    const claim = await this.jobs.claimNext(kind, workerId, { leaseMs: 120_000 });
+    if (!claim) return;
+    try {
+      const applicationId = typeof claim.payload.applicationId === "string" ? claim.payload.applicationId : null;
+      if (!applicationId) {
+        await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+          code: "invalid_payload", message: "Carrier application job payload has no applicationId.", retryable: false,
+        });
+        return;
+      }
+      const outcome = await this.applications.apply(applicationId);
+      if (outcome.kind === "failed") {
+        await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+          code: outcome.code, message: outcome.code, retryable: outcome.retryable,
+        });
+        return;
+      }
+      await this.jobs.reportSuccess(claim.orgId, claim.jobId, claim.leaseToken, {
+        outcome: outcome.kind,
+        ...(outcome.kind === "degraded" ? { code: outcome.code } : {}),
+      });
+    } catch (error) {
+      await this.jobs.reportFailure(claim.orgId, claim.jobId, claim.leaseToken, {
+        code: "worker_fault",
+        message: error instanceof Error ? error.name : "unknown",
+        retryable: true,
+      }).catch(() => {});
+    }
+  }
+
+  private async reconcileCarrierApplications(staleAfterMs: number): Promise<void> {
+    const applicationIds = await this.applications.claimForReconciliation(5, staleAfterMs);
+    for (const applicationId of applicationIds) {
+      await this.applications.apply(applicationId).catch((error) => this.logger.warn({
+        event: "carrier_application_reconcile_failed",
+        component: "telephony_maintenance_consumer",
+        applicationId,
         errorName: error instanceof Error ? error.name : typeof error,
       }));
     }

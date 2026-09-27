@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { TelephonyProviderCredentials } from "../telephony/providers/telephony-provider-specs.js";
 import { TwilioCredentialsV1Schema } from "../telephony/providers/twilio/twilio-credentials.js";
+import { TelnyxCredentialsV1Schema } from "../telephony/providers/telnyx/telnyx-credentials.js";
 import { PhoneNumberServerPatchSchema } from "./phone-number-server.schemas.js";
 
 const NumberSchema = z.string().trim().regex(/^\+[1-9][0-9]{6,14}$/, "Use an E.164 number with its country code.");
@@ -40,10 +41,36 @@ const TwilioImportSchema = z.object({
   }
 });
 
+/**
+ * A Telnyx number, the same way: a named account, or the account holding exactly this API key
+ * and signing public key. Both halves are needed -- the key lets Acalys configure the number,
+ * the public key is the only proof that the number's call events come from this account.
+ */
+const TelnyxImportSchema = z.object({
+  ...common,
+  provider: z.literal("telnyx"),
+  smsEnabled: z.boolean().default(false),
+  providerAccountId: z.string().trim().min(1).max(100).optional(),
+  ...TelnyxCredentialsV1Schema.partial().shape,
+}).strict().superRefine((input, context) => {
+  const inline = input.apiKey !== undefined || input.publicKey !== undefined;
+  if (input.providerAccountId !== undefined && inline) {
+    context.addIssue({
+      code: "custom",
+      path: ["providerAccountId"],
+      message: "Provide either providerAccountId or apiKey and publicKey, not both.",
+    });
+    return;
+  }
+  if (input.providerAccountId !== undefined) return;
+  if (input.apiKey === undefined) context.addIssue({ code: "custom", path: ["apiKey"], message: "Provide apiKey or providerAccountId." });
+  if (input.publicKey === undefined) context.addIssue({ code: "custom", path: ["publicKey"], message: "Provide publicKey or providerAccountId." });
+});
+
 export const ImportPhoneNumberSchema = z.discriminatedUnion("provider", [
   TwilioImportSchema,
   z.object({ ...common, provider: z.literal("vonage"), apiKey: SecretSchema, apiSecret: SecretSchema }).strict(),
-  z.object({ ...common, provider: z.literal("telnyx"), apiKey: SecretSchema }).strict(),
+  TelnyxImportSchema,
 ]);
 
 /**
@@ -97,8 +124,13 @@ export const PhoneNumberListSchema = z.object({
  * Null for a variant that names an account instead, or whose provider holds no accounts.
  */
 export function importInlineCredentials(input: ImportPhoneNumber): TelephonyProviderCredentials | null {
-  if (input.provider !== "twilio" || input.providerAccountId !== undefined) return null;
-  return { accountSid: input.accountSid!, authToken: input.authToken! };
+  if (input.provider === "twilio" && input.providerAccountId === undefined) {
+    return { accountSid: input.accountSid!, authToken: input.authToken! };
+  }
+  if (input.provider === "telnyx" && input.providerAccountId === undefined) {
+    return { apiKey: input.apiKey!, publicKey: input.publicKey! };
+  }
+  return null;
 }
 
 export type InboundTarget = z.infer<typeof InboundTargetSchema>;
