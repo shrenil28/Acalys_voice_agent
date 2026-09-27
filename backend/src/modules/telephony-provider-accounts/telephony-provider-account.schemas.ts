@@ -4,6 +4,7 @@ import {
   type TelephonyProviderCredentials,
 } from "../telephony/providers/telephony-provider-specs.js";
 import { TwilioCredentialsV1Schema } from "../telephony/providers/twilio/twilio-credentials.js";
+import { TelnyxCredentialsV1Schema } from "../telephony/providers/telnyx/telnyx-credentials.js";
 
 export function normalizeTelephonyProviderAccountName(value: string): string {
   return value.trim().normalize("NFKC").toLowerCase();
@@ -22,12 +23,18 @@ const AccountNameSchema = z.string().trim().min(1).max(120).refine(
  * the arms equal to the providers whose `carrierAccount` capability is available.
  */
 export const TwilioTelephonyCredentialsSchema = TwilioCredentialsV1Schema;
+export const TelnyxTelephonyCredentialsSchema = TelnyxCredentialsV1Schema;
 
 export const CreateTelephonyProviderAccountSchema = z.discriminatedUnion("provider", [
   z.object({
     provider: z.literal("twilio"),
     name: AccountNameSchema,
     credentials: TwilioTelephonyCredentialsSchema,
+  }).strict(),
+  z.object({
+    provider: z.literal("telnyx"),
+    name: AccountNameSchema,
+    credentials: TelnyxTelephonyCredentialsSchema,
   }).strict(),
 ]);
 
@@ -36,6 +43,10 @@ export const RotateTelephonyProviderAccountSchema = z.discriminatedUnion("provid
   z.object({
     provider: z.literal("twilio"),
     credentials: TwilioTelephonyCredentialsSchema,
+  }).strict(),
+  z.object({
+    provider: z.literal("telnyx"),
+    credentials: TelnyxTelephonyCredentialsSchema,
   }).strict(),
 ]);
 

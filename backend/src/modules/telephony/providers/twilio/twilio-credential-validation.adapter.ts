@@ -1,5 +1,8 @@
 import twilioSdk from "twilio";
-import type { CarrierCredentialVerificationOutcome } from "../carrier-credential-verifier.js";
+import {
+  classifyCredentialProbeStatus,
+  type CarrierCredentialVerificationOutcome,
+} from "../credential-probe.js";
 import type { TwilioCredentials } from "./twilio-credentials.js";
 
 const { Twilio } = twilioSdk;
@@ -10,15 +13,7 @@ export interface CarrierCredentialValidationPort {
 }
 
 /** Only an authoritative authentication refusal marks a secret failed. */
-export function classifyTwilioCredentialProbeStatus(status: unknown): CarrierCredentialVerificationOutcome {
-  if (status === 401) return { outcome: "rejected", failureCode: "provider_rejected_credentials" };
-  if (status === 403) return { outcome: "inconclusive", failureCode: "provider_permission_denied" };
-  if (status === 429) return { outcome: "inconclusive", failureCode: "provider_rate_limited" };
-  if (typeof status === "number" && status >= 500) {
-    return { outcome: "inconclusive", failureCode: "provider_unavailable" };
-  }
-  return { outcome: "inconclusive", failureCode: "provider_unreachable" };
-}
+export const classifyTwilioCredentialProbeStatus = classifyCredentialProbeStatus;
 
 export function classifyTwilioAccountProbe(
   account: { sid?: unknown; status?: unknown },

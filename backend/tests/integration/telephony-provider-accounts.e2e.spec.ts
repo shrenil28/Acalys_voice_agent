@@ -1,4 +1,5 @@
 import type { InjectOptions } from "fastify";
+import { generateKeyPairSync } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import postgres from "postgres";
@@ -207,5 +208,40 @@ describe.sequential("versioned encrypted telephony provider accounts", () => {
     expect(JSON.stringify(durable)).not.toContain(firstToken);
     expect(JSON.stringify(durable)).not.toContain(secondToken);
     expect(JSON.stringify(durable)).not.toContain(accountSid);
+  });
+
+  it("holds a Telnyx account: API key and public key encrypted together, neither ever returned", async () => {
+    const telnyxKey = `KEY${"7".repeat(40)}_never_returned`;
+    const der = generateKeyPairSync("ed25519").publicKey.export({ format: "der", type: "spki" });
+    const publicKey = der.subarray(der.length - 32).toString("base64");
+    const created = await request("POST", endpoint, {
+      provider: "telnyx", name: "Primary Telnyx", credentials: { apiKey: telnyxKey, publicKey },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    expect(created.json()).toMatchObject({ provider: "telnyx", name: "Primary Telnyx", secretVersion: 1, hasCredentials: true });
+    expect(created.body).not.toContain(telnyxKey);
+    expect(created.body).not.toContain(publicKey);
+    const id = created.json().id as string;
+    const durable = await db`SELECT metadata::text AS body FROM audit_events WHERE resource_id = ${id}
+      UNION ALL SELECT payload::text AS body FROM outbox_events WHERE aggregate_id = ${id}`;
+    expect(JSON.stringify(durable)).not.toContain(telnyxKey);
+
+    const resolver = app.get(TelephonyProviderAccountService);
+    expect((await resolver.resolve(orgId, id, "telnyx", 1)).credentials).toEqual({ apiKey: telnyxKey, publicKey });
+
+    // A Twilio-shaped rotation cannot land on a Telnyx account, and a malformed key is refused.
+    const crossed = await request("POST", `${endpoint}/${id}/rotate`, { provider: "twilio", credentials: { accountSid, authToken: secondToken } });
+    expect(crossed.statusCode).toBeGreaterThanOrEqual(400);
+    const malformed = await request("POST", endpoint, {
+      provider: "telnyx", name: "Bad Telnyx", credentials: { apiKey: telnyxKey, publicKey: "not-a-key" },
+    });
+    expect(malformed.statusCode).toBe(422);
+    expect(malformed.body).not.toContain(telnyxKey);
+
+    const rotatedKey = `KEY${"8".repeat(40)}_rotated`;
+    const rotated = await request("POST", `${endpoint}/${id}/rotate`, { provider: "telnyx", credentials: { apiKey: rotatedKey, publicKey } });
+    expect(rotated.statusCode, rotated.body).toBe(200);
+    expect(rotated.json().secretVersion).toBe(2);
+    expect((await resolver.resolve(orgId, id, "telnyx", 2)).credentials).toEqual({ apiKey: rotatedKey, publicKey });
   });
 });

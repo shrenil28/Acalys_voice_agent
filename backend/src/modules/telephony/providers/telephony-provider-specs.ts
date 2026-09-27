@@ -13,6 +13,11 @@ import {
   TwilioLegacyEnvelopeSchema,
   type TwilioCredentials,
 } from "./twilio/twilio-credentials.js";
+import {
+  telnyxAccountIdentifier,
+  TelnyxCredentialsV1Schema,
+  type TelnyxCredentials,
+} from "./telnyx/telnyx-credentials.js";
 
 /**
  * The typed telephony provider registry: what each carrier is, how its credentials are shaped
@@ -22,7 +27,18 @@ import {
  * bound separately in `telephony-provider-adapters.ts`, and tests hold the two together.
  */
 
-export type TelephonyProviderCredentials = TwilioCredentials;
+export type TelephonyProviderCredentials = TwilioCredentials | TelnyxCredentials;
+
+/** Narrow a provider's credentials to its own shape; a mismatch is a wiring bug, so it throws. */
+export function twilioCredentials(credentials: TelephonyProviderCredentials): TwilioCredentials {
+  if (!("accountSid" in credentials)) throw new Error("Expected Twilio credentials.");
+  return credentials;
+}
+
+export function telnyxCredentials(credentials: TelephonyProviderCredentials): TelnyxCredentials {
+  if (!("publicKey" in credentials)) throw new Error("Expected Telnyx credentials.");
+  return credentials;
+}
 
 export type TelephonyCredentialSpec = {
   /** The version new and rotated credentials are written under. */
@@ -50,7 +66,7 @@ const TWILIO: TelephonyProviderSpec = {
     currentVersion: 1,
     versions: { 1: TwilioCredentialsV1Schema },
     legacyPhoneNumberEnvelope: TwilioLegacyEnvelopeSchema,
-    accountIdentifier: (credentials) => credentials.accountSid,
+    accountIdentifier: (credentials) => twilioCredentials(credentials).accountSid,
   },
   capabilities: {
     carrierAccount: { status: "implemented" },
@@ -79,12 +95,32 @@ const TWILIO: TelephonyProviderSpec = {
   },
 };
 
+/**
+ * Telnyx, through a Call Control application Acalys configures in the customer's account (the
+ * way Vapi's native import works); a customer-built SIP trunk is the separate BYO SIP track.
+ * Capabilities turn on slice by slice as their adapters land.
+ */
+const TELNYX: TelephonyProviderSpec = {
+  key: "telnyx",
+  displayName: "Telnyx",
+  credentials: {
+    currentVersion: 1,
+    versions: { 1: TelnyxCredentialsV1Schema },
+    accountIdentifier: (credentials) => telnyxAccountIdentifier(telnyxCredentials(credentials)),
+  },
+  capabilities: {
+    ...unavailableMatrix("carrier_adapter_not_certified"),
+    carrierAccount: { status: "implemented" },
+    credentialValidation: { status: "implemented" },
+  },
+};
+
 export const TELEPHONY_PROVIDERS: readonly TelephonyProviderSpec[] = [
   { key: "acalys", displayName: "Acalys", capabilities: unavailableMatrix("managed_number_adapter_unavailable") },
   { key: "acalys-sip", displayName: "Acalys SIP", capabilities: unavailableMatrix("sip_uri_adapter_unavailable") },
   TWILIO,
   { key: "vonage", displayName: "Vonage", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
-  { key: "telnyx", displayName: "Telnyx", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
+  TELNYX,
   { key: "byo-sip", displayName: "Bring Your Own SIP", capabilities: unavailableMatrix("sip_trunk_adapter_unavailable") },
 ];
 

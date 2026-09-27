@@ -231,7 +231,7 @@ describe.sequential("migrating per-number carrier credentials onto provider acco
   it("provisions the carrier with the account's current credentials", async () => {
     const carriers = app.get(CarrierNumberProvisioningService);
     const original = carriers.admins;
-    const seen: Array<{ accountSid: string; authToken: string }> = [];
+    const seen: unknown[] = [];
     carriers.admins = ({ credentials }) => {
       seen.push(credentials);
       return { observe: async () => null, apply: async () => undefined } as any;

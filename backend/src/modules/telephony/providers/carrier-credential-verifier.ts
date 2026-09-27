@@ -4,13 +4,11 @@ import { env } from "../../../config/env.js";
 import { ApiError } from "../../../common/errors/api-error.js";
 import type { TelephonyProviderCredentials } from "./telephony-provider-specs.js";
 import { carrierCredentialValidationFactory } from "./telephony-provider-adapters.js";
+import type { CarrierCredentialVerificationOutcome } from "./credential-probe.js";
 
 export const CARRIER_CREDENTIAL_VERIFIER = Symbol("CARRIER_CREDENTIAL_VERIFIER");
 
-export type CarrierCredentialVerificationOutcome =
-  | { readonly outcome: "valid" }
-  | { readonly outcome: "rejected"; readonly failureCode: string }
-  | { readonly outcome: "inconclusive"; readonly failureCode: string };
+export type { CarrierCredentialVerificationOutcome };
 
 export interface CarrierCredentialVerifier {
   verify(input: {

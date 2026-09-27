@@ -1,6 +1,11 @@
 import type { CarrierNumberAdminPort } from "../carrier-number-admin.port.js";
 import { TwilioNumberAdminAdapter } from "../twilio-number-admin.adapter.js";
-import type { TelephonyProviderCredentials } from "./telephony-provider-specs.js";
+import {
+  telnyxCredentials,
+  twilioCredentials,
+  type TelephonyProviderCredentials,
+} from "./telephony-provider-specs.js";
+import { TelnyxCredentialValidationAdapter } from "./telnyx/telnyx-credential-validation.adapter.js";
 import type { CarrierCredentialValidationPort } from "./twilio/twilio-credential-validation.adapter.js";
 import { TwilioCredentialValidationAdapter } from "./twilio/twilio-credential-validation.adapter.js";
 import type { CarrierWebhookAdapter } from "./carrier-webhook-adapter.js";
@@ -32,17 +37,21 @@ export type CarrierWebhookAdapterFactory = (
 ) => CarrierWebhookAdapter;
 
 const NUMBER_ADMIN_ADAPTERS: Readonly<Record<string, CarrierNumberAdminFactory>> = {
-  twilio: (credentials) => new TwilioNumberAdminAdapter(credentials.accountSid, credentials.authToken),
+  twilio: (credentials) => {
+    const twilio = twilioCredentials(credentials);
+    return new TwilioNumberAdminAdapter(twilio.accountSid, twilio.authToken);
+  },
 };
 
 const CREDENTIAL_VALIDATION_ADAPTERS: Readonly<Record<string, CarrierCredentialValidationFactory>> = {
-  twilio: (credentials) => new TwilioCredentialValidationAdapter(credentials),
+  twilio: (credentials) => new TwilioCredentialValidationAdapter(twilioCredentials(credentials)),
+  telnyx: (credentials) => new TelnyxCredentialValidationAdapter(telnyxCredentials(credentials)),
 };
 
 export type CarrierSipTerminationFactory = (credentials: TelephonyProviderCredentials) => CarrierSipTerminationPort;
 
 const SIP_TERMINATION_ADAPTERS: Readonly<Record<string, CarrierSipTerminationFactory>> = {
-  twilio: (credentials) => new TwilioSipTerminationAdapter(twilioTerminationClient(credentials)),
+  twilio: (credentials) => new TwilioSipTerminationAdapter(twilioTerminationClient(twilioCredentials(credentials))),
 };
 
 export function carrierSipTerminationFactory(providerKey: string): CarrierSipTerminationFactory | undefined {
@@ -56,7 +65,7 @@ export function providersWithSipTerminationAdapter(): string[] {
 export type CarrierCallFactsFactory = (credentials: TelephonyProviderCredentials) => CarrierCallFactsPort;
 
 const CALL_FACTS_ADAPTERS: Readonly<Record<string, CarrierCallFactsFactory>> = {
-  twilio: (credentials) => TwilioCallFactsAdapter.forCredentials(credentials),
+  twilio: (credentials) => TwilioCallFactsAdapter.forCredentials(twilioCredentials(credentials)),
 };
 
 export function carrierCallFactsFactory(providerKey: string): CarrierCallFactsFactory | undefined {
@@ -71,7 +80,7 @@ export type CarrierUsageBinding = {
 
 const USAGE_ADAPTERS: Readonly<Record<string, CarrierUsageBinding>> = {
   twilio: {
-    adapter: (credentials) => TwilioUsageAdapter.forCredentials(credentials),
+    adapter: (credentials) => TwilioUsageAdapter.forCredentials(twilioCredentials(credentials)),
     voiceCategories: TWILIO_VOICE_USAGE_CATEGORIES,
   },
 };
@@ -81,7 +90,7 @@ export function carrierUsageBinding(providerKey: string): CarrierUsageBinding | 
 }
 
 const WEBHOOK_ADAPTERS: Readonly<Record<string, CarrierWebhookAdapterFactory>> = {
-  twilio: (credentials) => new TwilioWebhookAdapter(credentials),
+  twilio: (credentials) => new TwilioWebhookAdapter(twilioCredentials(credentials)),
 };
 
 export function carrierNumberAdminFactory(providerKey: string): CarrierNumberAdminFactory | undefined {

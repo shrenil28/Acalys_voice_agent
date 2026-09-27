@@ -352,7 +352,48 @@ binding, and deprovisioning must retain a binding that live Calls still referenc
 
 ### T6 — Provider breadth
 
-- [ ] Telnyx voice certification.
+**Telnyx integration decision (2026-09-27).** Researched how others connect Telnyx:
+- Retell, ElevenLabs and LiveKit's own guide: the customer builds a Telnyx FQDN SIP trunk that
+  points straight at the platform, with no webhooks.
+- Vapi: two modes. A native import (API key plus number; Vapi configures a connection in the
+  customer's account) and a SIP-trunk fallback.
+
+Acalys mirrors Vapi's two modes:
+- **Native Telnyx:** a **Call Control application** Acalys configures through the customer's
+  API key. It is the only Telnyx surface that keeps the inbound guarantees the Twilio path has:
+  events are Ed25519-signed JSON with event ids; a call is refused (`reject`, before answer, so
+  unbilled) or connected (`transfer` to the frozen LiveKit room) by commands made idempotent with
+  `command_id`; admission and `answer_requested` are committed first.
+- **Customer-built FQDN trunk:** the **BYO SIP** item below.
+- **TeXML rejected:** Telnyx does not clearly document whether its form-encoded TeXML requests
+  are signed, and our ingress security rests on that.
+
+Telnyx differences the design absorbs:
+- Events carry no account id. The account is proven by the signature verifying under the
+  account's Ed25519 public key, which no Telnyx API returns, so the credential is
+  `{apiKey, publicKey}`.
+- A non-200 answer goes to the failover URL and is not retried, so Twilio's "answer 503 and
+  the carrier retries" does not carry over. Telnyx ingress verifies, stores the event, answers
+  200, and a durable job decides and commands the call. A call Acalys never commands is ended by
+  the application's `first_command_timeout`.
+- The application's `webhook_api_version` defaults to "1" and is forced to "2".
+
+- [ ] Telnyx voice, in slices:
+  - [x] Slice 1: credentials v1 `{apiKey, publicKey}`, strict (an API v2 `KEY…` key; a
+    canonical base64 32-byte Ed25519 key). The account identity is a fingerprint of the public
+    key. A read-only balance probe verifies the API key; the public key cannot be probed. A
+    bounded HTTP client (no redirects, no provider text carried out) serves every Telnyx
+    adapter. `carrierAccount` and `credentialValidation` are implemented.
+  - [ ] Slice 2: Ed25519 webhook authentication (replay window, signed event id as ledger
+    identity) behind a carrier webhook interface that is no longer Twilio-shaped.
+  - [ ] Slice 3: the Call Control application per account (owned, observed and adopted like
+    the outbound trunk binding), and number import/provisioning (`connection_id`).
+  - [ ] Slice 4: inbound admission by command (`reject`/`transfer` with `command_id`),
+    `call.hangup` reconciliation.
+  - [ ] Slice 5: outbound (credential connection + outbound voice profile + LiveKit trunk with
+    `X-Telnyx-Username`), call facts and usage.
+  - [ ] Slice 6: dashboard import and capability-driven UI.
+  - [ ] Sandbox and real-PSTN certification.
 - [ ] Vonage voice certification.
 - [ ] Exotel India voice and SIP certification, including India PSTN regulatory acceptance.
 - [ ] Plivo based on customer demand.
