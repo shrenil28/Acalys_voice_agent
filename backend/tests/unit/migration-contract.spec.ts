@@ -1390,3 +1390,14 @@ describe("Provider breadth migrations (0124-0126)", () => {
     expect(plivoTrunkSql).toContain("(provider_key = 'twilio' AND carrier_domain_name ~ '^acalys-[0-9a-f]{24}\\.pstn\\.twilio\\.com$')");
   });
 });
+
+const ipTrunksSql = await readMigration("0127_livekit_sip_ip_trunks.sql");
+
+describe("Address-trusted LiveKit trunks migration (0127)", () => {
+  it("keeps one live trunk per binding and trust key, ready only on evidence, and final once retired", () => {
+    expect(ipTrunksSql).toContain("ON livekit_sip_ip_trunks (sip_binding_id, trust_key) WHERE retired_at IS NULL");
+    expect(ipTrunksSql).toContain("trust_key ~ '^carrier:[a-z][a-z0-9-]{0,31}$'");
+    expect(ipTrunksSql).toContain("AND remote_trunk_id IS NOT NULL AND remote_dispatch_rule_id IS NOT NULL AND failure_code IS NULL");
+    expect(ipTrunksSql).toContain("a retired address trunk is immutable");
+  });
+});

@@ -19,6 +19,7 @@ import {
 } from "./telephony-jobs.js";
 import { CarrierApplicationService } from "./carrier-application/carrier-application.service.js";
 import { TelnyxCallControlService } from "./telnyx-call-control.service.js";
+import { LiveKitSipIpTrunkService } from "./livekit-sip-ip-trunk.service.js";
 import { ApiError } from "../../common/errors/api-error.js";
 import { OutboundTrunkBindingService } from "./outbound/outbound-trunk-binding.service.js";
 import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.service.js";
@@ -64,6 +65,7 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     private readonly carrierFacts: CarrierCallFactsService,
     private readonly applications: CarrierApplicationService,
     private readonly telnyx: TelnyxCallControlService,
+    private readonly ipTrunks: LiveKitSipIpTrunkService,
   ) {}
 
   onModuleDestroy(): void {
@@ -125,6 +127,7 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     await this.consumeCarrierApplication(workerId, TELEPHONY_CARRIER_APPLICATION_DEPROVISION_JOB_KIND);
     await this.reconcileCarrierApplications(config.TELEPHONY_SIP_RECONCILE_INTERVAL_MS);
     await this.telnyx.resendPendingAnswers();
+    await this.reconcileIpTrunks(config.TELEPHONY_SIP_RECONCILE_INTERVAL_MS);
     await this.settleUnanswered(config.TELEPHONY_ANSWER_SETTLE_TIMEOUT_SECONDS);
     await this.settleUnbridged(config.TELEPHONY_BRIDGE_SETTLE_TIMEOUT_SECONDS);
     await this.purgeCarrierEvents();
@@ -342,6 +345,18 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
         message: error instanceof Error ? error.name : "unknown",
         retryable: true,
       }).catch(() => {});
+    }
+  }
+
+  /** Address-trusted LiveKit trunks drift like any other remote object; one failure never stops the rest. */
+  private async reconcileIpTrunks(staleAfterMs: number): Promise<void> {
+    for (const ipTrunkId of await this.ipTrunks.claimForReconciliation(5, staleAfterMs)) {
+      await this.ipTrunks.apply(ipTrunkId).catch((error) => this.logger.warn({
+        event: "ip_trunk_reconcile_failed",
+        component: "telephony_maintenance_consumer",
+        ipTrunkId,
+        errorName: error instanceof Error ? error.name : typeof error,
+      }));
     }
   }
 

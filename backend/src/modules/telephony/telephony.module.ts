@@ -18,6 +18,7 @@ import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.servi
 import { OutboundTrunkBindingService } from "./outbound/outbound-trunk-binding.service.js";
 import { CarrierApplicationService } from "./carrier-application/carrier-application.service.js";
 import { TelnyxCallControlService } from "./telnyx-call-control.service.js";
+import { LiveKitSipIpTrunkService } from "./livekit-sip-ip-trunk.service.js";
 import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
 
 /**
@@ -68,6 +69,7 @@ import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accoun
     OutboundTrunkBindingService,
     CarrierApplicationService,
     TelnyxCallControlService,
+    LiveKitSipIpTrunkService,
     TelephonyMaintenanceConsumer,
     InboundCallbackService,
     CarrierEventLedgerService,
@@ -85,6 +87,7 @@ import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accoun
     OutboundTrunkBindingService,
     CarrierApplicationService,
     TelnyxCallControlService,
+    LiveKitSipIpTrunkService,
     TelephonyMaintenanceConsumer,
   ],
 })

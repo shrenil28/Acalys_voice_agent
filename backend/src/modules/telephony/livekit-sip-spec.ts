@@ -172,6 +172,28 @@ export function desiredSipSpec(input: LiveKitSipSpecInput): LiveKitSipDesiredSpe
 }
 
 /**
+ * An address-trusted inbound trunk: the same shape as a binding's trunk and rule (a wildcard
+ * trunk, a callee rule into the per-call rooms), with NO digest credential and the trusted
+ * addresses as its allow-list. Its ownership claim is its own row id, so the binding's own
+ * observation never mistakes it for a duplicate of the binding's trunk.
+ */
+export function desiredIpTrunkSpec(input: {
+  ipTrunkId: string;
+  allowedAddresses: readonly string[];
+  agentName: string;
+  agentDeployment: string;
+}): LiveKitSipDesiredSpec {
+  const base = desiredSipSpec({
+    bindingId: input.ipTrunkId,
+    allowedAddresses: input.allowedAddresses,
+    agentName: input.agentName,
+    agentDeployment: input.agentDeployment,
+    secretGeneration: 1,
+  });
+  return { ...base, trunk: { ...base.trunk, authUsername: "" } };
+}
+
+/**
  * What Acalys BELIEVES is on the provider, as a hash.
  *
  * Excludes the trunk id the rule is scoped to, on purpose: the id is assigned by LiveKit and is

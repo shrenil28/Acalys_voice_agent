@@ -96,3 +96,7 @@ export function livekitSipBindingOperationKey(bindingId: string): string {
 export function callRecordingConvergenceKey(orgId: string, callId: string): string {
   return `acalys:call-recording-convergence:${orgId}:${callId}`;
 }
+
+export function livekitSipIpTrunkOperationKey(ipTrunkId: string): string {
+  return `acalys:livekit-sip-ip-trunk:${ipTrunkId}`;
+}

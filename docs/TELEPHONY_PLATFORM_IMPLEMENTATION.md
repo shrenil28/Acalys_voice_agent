@@ -570,6 +570,23 @@ applies some form of this rule.
       Acalys' own country policy still applies to every dial.
     - **Transfers.** REFER is refused on Plivo calls (no `coldTransfer`); dial transfers work.
     - **Matrix.** Plivo `sipTermination` and `outboundVoice` are implemented.
+- [x] Address-trusted LiveKit inbound trunks, for carriers that cannot authenticate to LiveKit
+  with a digest credential (migration 0127, `LiveKitSipIpTrunkService`).
+  - **Why.** Vobiz's `<Dial><User>` has no SIP auth, and customer PBXs authenticate by address.
+  - **Shape.** Per (SIP binding, trust key): a password-less wildcard trunk whose allow-list is
+    the carrier's published signalling addresses, recorded with source and date in the
+    registry (`inboundSignalling`). It has its own callee dispatch rule into the same per-call
+    rooms.
+  - **Ownership.** The trunk's claim is its own row id, so the binding's digest trunk is never
+    confused with it.
+  - **Isolation.** Kept apart from the binding so it can never make digest-carrier calls
+    unanswerable.
+  - **Convergence.** Observe first, adopt, repair widened allow-lists, replace re-scoped rules,
+    read back; periodic sweep.
+  - **Capability.** The per-call room token (a random UUID) is the capability. A worker in a
+    room no call froze refuses the job.
+  - **Hardening owed.** End a stray SIP participant in such a room promptly.
+  - **Certification.** Confirm LiveKit prefers the address trunk for the carrier's source IPs.
 - [ ] Vobiz voice (Plivo-shaped API at api.vobiz.ai, `X-Auth-ID`/`X-Auth-Token`). Its V3
   signature covers only the URL and a nonce, never the body, so a callback is a signal
   confirmed through the Call API before it is trusted.

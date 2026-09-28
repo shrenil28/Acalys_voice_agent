@@ -57,9 +57,22 @@ export type TelephonyCredentialSpec = {
   readonly accountIdentifier: (credentials: TelephonyProviderCredentials) => string;
 };
 
+/**
+ * The addresses a carrier sends SIP from, for carriers that cannot authenticate to LiveKit with
+ * a digest credential. Published by the carrier and changed by it over time, so each list names
+ * its source and the date it was read; certification re-checks it.
+ */
+export type CarrierSignallingAddresses = {
+  readonly addresses: readonly string[];
+  readonly source: string;
+  readonly asOf: string;
+};
+
 export type TelephonyProviderSpec = {
   readonly key: string;
   readonly displayName: string;
+  /** Present for carriers whose calls reach LiveKit trusted by address (no digest credential). */
+  readonly inboundSignalling?: CarrierSignallingAddresses;
   /** Present exactly when `carrierAccount` is available. */
   readonly credentials?: TelephonyCredentialSpec;
   readonly capabilities: TelephonyCapabilityMatrix;
@@ -166,7 +179,20 @@ export const TELEPHONY_PROVIDERS: readonly TelephonyProviderSpec[] = [
   TWILIO,
   { key: "vonage", displayName: "Vonage", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
   { key: "exotel", displayName: "Exotel", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
-  { key: "vobiz", displayName: "Vobiz", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
+  {
+    key: "vobiz",
+    displayName: "Vobiz",
+    capabilities: unavailableMatrix("carrier_adapter_not_certified"),
+    // Vobiz's `<Dial><User>` cannot present SIP credentials, so LiveKit trusts these addresses.
+    inboundSignalling: {
+      addresses: [
+        "13.203.7.132", "65.2.100.211", "13.126.98.234", "13.235.11.131", "13.233.44.61",
+        "3.111.255.163", "3.111.128.110", "43.204.64.203", "15.207.232.91", "35.154.133.28",
+      ],
+      source: "https://www.vobiz.ai/docs/concepts/ip-whitelisting",
+      asOf: "2026-09-28",
+    },
+  },
   { key: "cloudonix", displayName: "Cloudonix", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
   { key: "asterisk", displayName: "Asterisk (ARI)", capabilities: unavailableMatrix("sip_trunk_adapter_unavailable") },
   TELNYX,

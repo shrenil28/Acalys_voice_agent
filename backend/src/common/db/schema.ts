@@ -1588,6 +1588,22 @@ export const livekitSipBindings = pgTable(
   ],
 );
 
+/** An additional inbound trunk trusting a carrier by source address; see migration 0127. */
+export const livekitSipIpTrunks = pgTable("livekit_sip_ip_trunks", {
+  id: text("id").primaryKey(),
+  sipBindingId: text("sip_binding_id").notNull().references(() => livekitSipBindings.id, { onDelete: "restrict" }),
+  trustKey: text("trust_key").notNull(),
+  desiredRevision: text("desired_revision").notNull(),
+  observedRevision: text("observed_revision"),
+  status: text("status").$type<"pending" | "provisioning" | "ready" | "degraded" | "failed" | "retired">().notNull().default("pending"),
+  failureCode: text("failure_code"),
+  remoteTrunkId: text("remote_trunk_id"),
+  remoteDispatchRuleId: text("remote_dispatch_rule_id"),
+  lastReconciledAt: timestamp("last_reconciled_at", { withTimezone: true, mode: "date" }),
+  retiredAt: timestamp("retired_at", { withTimezone: true, mode: "date" }),
+  ...timestamps,
+});
+
 /**
  * One outbound SIP path: a tenant carrier account joined to one LiveKit project (0108).
  *

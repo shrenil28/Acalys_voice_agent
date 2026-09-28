@@ -46,6 +46,7 @@ const PREFIX = {
   carrierWebhookEvent: "cwe",
   callTransfer: "xfer",
   livekitSipBinding: "lksip",
+  livekitSipIpTrunk: "lkip",
   telephonyProviderAccount: "telacct",
   telephonyOutboundTrunkBinding: "lkout",
   telephonyCarrierApplication: "tcapp",
