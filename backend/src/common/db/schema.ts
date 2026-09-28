@@ -1605,6 +1605,26 @@ export const livekitSipIpTrunks = pgTable("livekit_sip_ip_trunks", {
 });
 
 /**
+ * A caller ringing in a trunk-first LiveKit room, recorded by the runtime worker and decided by
+ * the control plane's admitter (0130). A request, never evidence: the admitter re-reads the SIP
+ * participant from LiveKit before deciding.
+ */
+export const sipTrunkFirstArrivals = pgTable("sip_trunk_first_arrivals", {
+  id: text("id").primaryKey(),
+  ipTrunkId: text("ip_trunk_id").notNull().references(() => livekitSipIpTrunks.id, { onDelete: "restrict" }),
+  roomName: text("room_name").notNull(),
+  jobId: text("job_id").notNull(),
+  state: text("state").$type<"pending" | "admitting" | "admitted" | "refused">().notNull().default("pending"),
+  outcomeCode: text("outcome_code"),
+  admissionId: text("admission_id"),
+  attempts: integer("attempts").notNull().default(0),
+  leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, mode: "date" }),
+  receivedAt: timestamp("received_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  settledAt: timestamp("settled_at", { withTimezone: true, mode: "date" }),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+}, (table) => [uniqueIndex("sip_trunk_first_arrivals_room_uidx").on(table.roomName)]);
+
+/**
  * Single-use callback nonces for carriers whose signature does not cover the body (0128).
  * Each nonce is bound to a digest of the first request that carried it; no body is kept.
  */
@@ -1731,6 +1751,12 @@ export const runtimeSessions = pgTable(
      */
     sipBindingId: text("sip_binding_id")
       .references(() => livekitSipBindings.id, { onDelete: "restrict", onUpdate: "restrict" }),
+    /**
+     * How a SIP call reached its room (0130): `room_token`, a room Acalys froze before the
+     * carrier answered, or `trunk_first`, the room LiveKit's trunk-first rule made, admitted
+     * while the caller was still ringing. NULL exactly when `sipBindingId` is.
+     */
+    sipCarriage: text("sip_carriage").$type<"room_token" | "trunk_first">(),
     providerAgentDispatchId: text("provider_agent_dispatch_id"),
     state: runtimeSessionStateEnum("state").notNull(),
     provisionAttempt: integer("provision_attempt").notNull().default(1),

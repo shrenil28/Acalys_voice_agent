@@ -44,9 +44,10 @@ export class FakeSip implements LiveKitSipAdminPort {
     this.log.push("createRule");
     const id = `SDR_${++this.next}`;
     this.rules.push({
-      id, name: spec.dispatchRule.name, metadata: spec.dispatchRule.metadata, type: "callee", roomPrefix: "",
-      randomize: false, trunkIds: [trunkId], hidePhoneNumber: spec.dispatchRule.hidePhoneNumber,
+      id, name: spec.dispatchRule.name, metadata: spec.dispatchRule.metadata, type: "callee", roomPrefix: spec.dispatchRule.roomPrefix,
+      randomize: spec.dispatchRule.randomize, trunkIds: [trunkId], hidePhoneNumber: spec.dispatchRule.hidePhoneNumber,
       agentName: spec.dispatchRule.agentName, agentDeployment: spec.dispatchRule.agentDeployment,
+      agentMetadata: spec.dispatchRule.agentMetadata,
     });
     return { dispatchRuleId: id };
   }

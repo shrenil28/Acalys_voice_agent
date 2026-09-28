@@ -12,6 +12,7 @@ import { ApiExceptionFilter } from "./common/errors/api-exception.filter.js";
 import { configureApiDocs } from "./common/http/api-docs.js";
 import { installCrashOnlyHandlers } from "./common/process/crash-only.js";
 import { CallDispatchOrchestratorService } from "./modules/calls/call-dispatch-orchestrator.service.js";
+import { TrunkFirstAdmissionService } from "./modules/calls/inbound/trunk-first-admission.service.js";
 import { EmailOutboxPublisherService } from "./modules/email/email-outbox-publisher.service.js";
 import { OutboxPublisherService } from "./modules/webhooks/outbox-publisher.service.js";
 import { RedisService } from "./common/redis/redis.service.js";
@@ -111,6 +112,9 @@ async function bootstrap(): Promise<void> {
   if (config.DISPATCH_ORCHESTRATOR_ENABLED) {
     const orchestrator = app.get(CallDispatchOrchestratorService);
     orchestrator.start(`orchestrator-${randomUUID()}`);
+  }
+  if (config.TRUNK_FIRST_ADMISSION_ENABLED) {
+    app.get(TrunkFirstAdmissionService).start();
   }
   if (config.OUTBOX_PUBLISHER_ENABLED) {
     const publisher = app.get(OutboxPublisherService);

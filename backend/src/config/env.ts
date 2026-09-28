@@ -61,6 +61,13 @@ const EnvSchema = z.object({
   /** Which version new ciphertext is written under. Must be present in the keyring. */
   CREDENTIAL_ACTIVE_KEY_VERSION: z.coerce.number().int().min(1).max(99_999).default(1),
   DISPATCH_ORCHESTRATOR_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  /**
+   * Whether this process decides trunk-first SIP arrivals (Exotel, later a customer's PBX). One
+   * or more API processes run it; claims are `SKIP LOCKED`, so several never decide one caller.
+   */
+  TRUNK_FIRST_ADMISSION_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  /** A caller rings while this waits, so it is short. */
+  TRUNK_FIRST_ADMISSION_POLL_INTERVAL_MS: z.coerce.number().int().min(50).max(5_000).default(200),
   DISPATCH_ORCHESTRATOR_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60_000).default(2_000),
   DISPATCH_ORCHESTRATOR_MAX_CLAIMS_PER_TICK: z.coerce.number().int().min(1).max(200).default(10),
   DISPATCH_ORCHESTRATOR_MAX_LOCAL_IN_FLIGHT: z.coerce.number().int().min(1).max(10_000).default(200),

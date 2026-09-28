@@ -294,7 +294,7 @@ export class InboundIngressService {
    * been told to the carrier, the admission stays `admitted`, and a retry will try again. The
    * caller answers 503 rather than connecting a call it cannot carry.
    */
-  async prepareAnswer(admissionId: string): Promise<FrozenSipMediaTarget | null> {
+  async prepareAnswer(admissionId: string, trunkFirstRoomName?: string): Promise<FrozenSipMediaTarget | null> {
     return this.database.db.transaction(async (tx) => {
       const [admission] = await tx.select().from(inboundCallAdmissions)
         .where(eq(inboundCallAdmissions.id, admissionId)).limit(1).for("update");
@@ -320,6 +320,7 @@ export class InboundIngressService {
         callId: admission.callId,
         assistantVersionId: call.assistantVersionId,
         sipBindingId: admission.sipBindingId,
+        ...(trunkFirstRoomName === undefined ? {} : { trunkFirstRoomName }),
       });
       if (!target) return null;
 
@@ -471,6 +472,8 @@ export class InboundIngressService {
     dialled: string;
     caller: string;
     credential: AuthenticatedCarrierCredential;
+    /** The room a trunk-first caller is already ringing in; see `InboundMediaFreezeInput`. */
+    trunkFirstRoomName?: string;
   }): Promise<
     | { readonly kind: "answer"; readonly admissionId: string; readonly media: FrozenSipMediaTarget }
     | { readonly kind: "refuse"; readonly disposition: Exclude<CarrierDisposition, "temporary_failure"> }
@@ -515,7 +518,7 @@ export class InboundIngressService {
 
     let media: FrozenSipMediaTarget | null;
     try {
-      media = await this.prepareAnswer(outcome.admissionId);
+      media = await this.prepareAnswer(outcome.admissionId, input.trunkFirstRoomName);
     } catch {
       return { kind: "defer", recordable: false };
     }

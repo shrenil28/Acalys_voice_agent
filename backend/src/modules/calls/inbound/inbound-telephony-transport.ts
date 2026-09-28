@@ -88,6 +88,15 @@ export type InboundMediaFreezeInput = {
    * project, carrying a call admitted under one project's configuration through another's.
    */
   readonly sipBindingId: string;
+  /**
+   * The room LiveKit already placed this caller in, for a call admitted trunk-first.
+   *
+   * Absent for every carrier Acalys answers by webhook: those get a fresh room token, frozen
+   * before the carrier is told where to send the caller. Present only when the caller arrived
+   * first and is ringing in a room LiveKit's trunk-first rule named -- the room is then a fact
+   * to record, not a choice to make, and a retry that names any other room is refused.
+   */
+  readonly trunkFirstRoomName?: string;
 };
 
 export interface InboundTelephonyTransport {

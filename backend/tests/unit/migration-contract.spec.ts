@@ -1424,3 +1424,25 @@ describe("Vobiz outbound trunk migration (0129)", () => {
     expect(vobizTrunkSql).toContain("(provider_key = 'twilio' AND carrier_domain_name ~ '^acalys-[0-9a-f]{24}\\.pstn\\.twilio\\.com$')");
   });
 });
+
+const trunkFirstSql = await readMigration("0130_trunk_first_sip_carriage.sql");
+
+describe("Trunk-first SIP carriage migration (0130)", () => {
+  it("labels every SIP session with an immutable carriage and keeps the room-token rule for the rest", () => {
+    expect(trunkFirstSql).toContain("UPDATE runtime_sessions SET sip_carriage = 'room_token' WHERE sip_binding_id IS NOT NULL");
+    expect(trunkFirstSql).toContain("(sip_binding_id IS NULL AND sip_carriage IS NULL)");
+    expect(trunkFirstSql).toContain("THEN provider_room_name ~ '^acalys-tf-[A-Za-z0-9+._-]{1,120}$'");
+    expect(trunkFirstSql).toContain(
+      "ELSE provider_room_name ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'",
+    );
+    expect(trunkFirstSql).toContain("runtime session SIP carriage is immutable");
+  });
+
+  it("keeps one arrival per room, a closed transition graph, and no caller data", () => {
+    expect(trunkFirstSql).toContain("ON sip_trunk_first_arrivals (room_name)");
+    expect(trunkFirstSql).toContain(`"pending":   ["admitting", "refused"]`);
+    expect(trunkFirstSql).toContain("trunk-first arrival identity is immutable");
+    expect(trunkFirstSql).toContain("(state = 'admitted' AND lease_expires_at IS NULL AND settled_at IS NOT NULL AND admission_id IS NOT NULL");
+    expect(trunkFirstSql).not.toMatch(/\b(caller|phone|number|attributes)\b\s+(text|jsonb)/);
+  });
+});

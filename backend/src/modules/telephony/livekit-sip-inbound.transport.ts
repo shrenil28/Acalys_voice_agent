@@ -101,6 +101,11 @@ export class LiveKitSipInboundTransport implements InboundTelephonyTransport {
       // transactions, and a disagreement would mean one of them was re-pointed -- so it is
       // treated as unanswerable rather than resolved in favour of either.
       if (!existing.sipBindingId || existing.sipBindingId !== input.sipBindingId) return null;
+      // A call is carried one way for its whole life. A trunk-first retry must find the room it
+      // was admitted in; a webhook retry must not find a trunk-first session, or the other way.
+      const carriage = input.trunkFirstRoomName === undefined ? "room_token" : "trunk_first";
+      if (existing.sipCarriage !== carriage) return null;
+      if (input.trunkFirstRoomName !== undefined && existing.providerRoomName !== input.trunkFirstRoomName) return null;
       const frozen = await this.bindings.usableForFrozenCall(existing.sipBindingId);
       if (!frozen) return null;
       return {
@@ -125,13 +130,14 @@ export class LiveKitSipInboundTransport implements InboundTelephonyTransport {
     if (!binding) return null;
 
     /**
-     * A fresh token, and nothing derived.
+     * A fresh token, and nothing derived -- unless the caller is already ringing in a room
+     * LiveKit's trunk-first rule named, in which case that room is recorded as found.
      *
      * Not the Call id, which carries an underscore LiveKit's destination username does not
      * accept, and not anything about the caller: room names reach LiveKit's logs and traces,
      * so a name built from a phone number puts a person's identity there on every call.
      */
-    const roomName = newSipRoomToken();
+    const roomName = input.trunkFirstRoomName ?? newSipRoomToken();
     await tx.insert(runtimeSessions).values({
       id: newId("runtimeSession"),
       orgId: input.orgId,
@@ -145,6 +151,7 @@ export class LiveKitSipInboundTransport implements InboundTelephonyTransport {
       providerProjectSource: binding.projectSource,
       providerCredentialId: binding.projectCredentialId,
       sipBindingId: binding.id,
+      sipCarriage: input.trunkFirstRoomName === undefined ? "room_token" : "trunk_first",
       dispatchIdempotencyKey: `acalys-call-${input.callId}`,
       state: "provisioning",
       provisionAttempt: 1,

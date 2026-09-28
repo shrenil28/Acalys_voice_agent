@@ -8,11 +8,13 @@ import { newId } from "../../common/security/ids.js";
 import { env } from "../../config/env.js";
 import { LiveKitSipAdminFactory } from "./livekit-sip-admin.factory.js";
 import { SipAdminAmbiguityError, type LiveKitSipAdminPort } from "./livekit-sip-admin.port.js";
+import type { LiveKitSipRoomPort } from "./livekit-sip-room.port.js";
 import {
   desiredIpTrunkSpec,
   sipObservationMismatches,
   sipSpecRevision,
   type LiveKitSipDesiredSpec,
+  type SipAdmissionMode,
 } from "./livekit-sip-spec.js";
 import { telephonyProviderSpec } from "./providers/telephony-provider-specs.js";
 
@@ -27,6 +29,17 @@ export type IpTrunkOutcome =
   | { readonly kind: "retired"; readonly ipTrunkId: string }
   | { readonly kind: "absent" };
 
+export type TrunkFirstTrunkContext = {
+  readonly ipTrunkId: string;
+  readonly sipBindingId: string;
+  readonly trustKey: string;
+  readonly ready: boolean;
+  readonly remoteTrunkId: string | null;
+  readonly remoteDispatchRuleId: string | null;
+  /** Resolved on use: resolving the project can fail, and that is a deferral, not a refusal. */
+  readonly rooms: () => Promise<LiveKitSipRoomPort>;
+};
+
 /** The trust key for a carrier's published signalling ranges. */
 export function carrierTrustKey(provider: string): string {
   return `carrier:${provider}`;
@@ -37,6 +50,12 @@ export function trustedAddresses(trustKey: string): readonly string[] | null {
   const carrier = /^carrier:([a-z][a-z0-9-]{0,31})$/.exec(trustKey)?.[1];
   const addresses = carrier ? telephonyProviderSpec(carrier)?.inboundSignalling?.addresses : undefined;
   return addresses && addresses.length > 0 ? addresses : null;
+}
+
+/** How calls under a trust key are admitted; see `SipAdmissionMode`. */
+export function trustedAdmission(trustKey: string): SipAdmissionMode {
+  const carrier = /^carrier:([a-z][a-z0-9-]{0,31})$/.exec(trustKey)?.[1];
+  return (carrier ? telephonyProviderSpec(carrier)?.inboundSignalling?.admission : undefined) ?? "room_token";
 }
 
 /**
@@ -79,6 +98,28 @@ export class LiveKitSipIpTrunkService {
     if (!row || row.status !== "ready") return false;
     const expected = trustedAddresses(trustKey) ? sipSpecRevision(this.spec(row.id, trustKey)) : null;
     return expected !== null && row.observedRevision === expected;
+  }
+
+  /**
+   * What trunk-first admission needs about one address trunk: whether it is ready now, the remote
+   * trunk and rule a SIP participant must name to have come through it, and a room client for
+   * its binding's exact project. Null when the row is missing or retired.
+   */
+  async trunkFirstContext(ipTrunkId: string): Promise<TrunkFirstTrunkContext | null> {
+    const row = await this.read(ipTrunkId);
+    if (!row || row.retiredAt) return null;
+    const [binding] = await this.database.db.select().from(livekitSipBindings)
+      .where(eq(livekitSipBindings.id, row.sipBindingId)).limit(1);
+    if (!binding) return null;
+    return {
+      ipTrunkId: row.id,
+      sipBindingId: row.sipBindingId,
+      trustKey: row.trustKey,
+      ready: await this.isReady(row.sipBindingId, row.trustKey),
+      remoteTrunkId: row.remoteTrunkId,
+      remoteDispatchRuleId: row.remoteDispatchRuleId,
+      rooms: () => this.admins.roomsForBinding(binding),
+    };
   }
 
   async apply(ipTrunkId: string): Promise<IpTrunkOutcome> {
@@ -189,6 +230,7 @@ export class LiveKitSipIpTrunkService {
       allowedAddresses: trustedAddresses(trustKey) ?? [],
       agentName: config.RUNTIME_AGENT_NAME,
       agentDeployment: config.RUNTIME_AGENT_DEPLOYMENT,
+      admission: trustedAdmission(trustKey),
     });
   }
 

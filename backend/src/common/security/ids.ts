@@ -47,6 +47,7 @@ const PREFIX = {
   callTransfer: "xfer",
   livekitSipBinding: "lksip",
   livekitSipIpTrunk: "lkip",
+  sipTrunkFirstArrival: "tfarr",
   telephonyProviderAccount: "telacct",
   telephonyOutboundTrunkBinding: "lkout",
   telephonyCarrierApplication: "tcapp",

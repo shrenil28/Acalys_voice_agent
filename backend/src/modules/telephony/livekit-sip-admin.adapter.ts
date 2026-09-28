@@ -95,7 +95,8 @@ export class LiveKitSipAdminAdapter implements LiveKitSipAdminPort {
   /**
    * The rule that turns the SIP destination username into the room name.
    *
-   * `callee` with no prefix and no randomisation, scoped to exactly this binding's trunk. The
+   * `callee`, scoped to exactly this binding's trunk: with no prefix and no randomisation for a
+   * room-token trunk, or the trunk-first prefix and a random suffix for a trunk-first one. The
    * agent is dispatched by LiveKit at room creation through `roomConfig`, which is why the
    * ringing path never makes a dispatch call of its own.
    */
@@ -111,6 +112,7 @@ export class LiveKitSipAdminAdapter implements LiveKitSipAdminPort {
           agents: [new RoomAgentDispatch({
             agentName: spec.dispatchRule.agentName,
             ...(spec.dispatchRule.agentDeployment ? { deployment: spec.dispatchRule.agentDeployment } : {}),
+            ...(spec.dispatchRule.agentMetadata ? { metadata: spec.dispatchRule.agentMetadata } : {}),
           })],
         }),
       },
@@ -163,5 +165,6 @@ function readDispatchRule(rule: SIPDispatchRuleInfo): NonNullable<LiveKitSipObse
     hidePhoneNumber: rule.hidePhoneNumber,
     agentName: agent?.agentName ?? "",
     agentDeployment: agent?.deployment ?? "",
+    agentMetadata: agent?.metadata ?? "",
   };
 }

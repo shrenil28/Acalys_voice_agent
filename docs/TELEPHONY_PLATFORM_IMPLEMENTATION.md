@@ -706,7 +706,51 @@ applies some form of this rule.
       insensitive). A 404 is an authoritative rejection (`provider_account_mismatch`).
     - **Narrowing:** Twilio credentials now narrow on `accountSid` plus `authToken`, because
       Exotel's document also names an `accountSid`.
-  - [ ] Trunk-first inbound admission (carrier-neutral core).
+  - [x] Trunk-first inbound admission (carrier-neutral core; migration 0130).
+    - **Timing fact it rests on:** LiveKit answers an inbound SIP participant only when it
+      subscribes to remote audio (`sip.callStatus` goes `ringing` → `active`). So a call can
+      still be decided before it is answered, and refused unanswered.
+    - **LiveKit shape:** an address trunk whose carrier declares `admission: "trunk_first"` gets
+      a callee rule with prefix `acalys-tf-`, randomisation on and `hidePhoneNumber` off. The
+      caller's number is admission input, and no webhook carries it. The rule also dispatches
+      the agent with job metadata `{"trunkFirst": <address trunk id>}`. Room-token revisions are
+      byte-identical (regression-tested); agent metadata joins the revision only when set.
+    - **Room names:** a trunk-first room carries the dialled number (the organization's own
+      published number, never the caller's). `runtime_sessions.sip_carriage` (`room_token` or
+      `trunk_first`, immutable, NULL off SIP) gives each shape its own room rule: a UUID, or
+      `^acalys-tf-[A-Za-z0-9+._-]{1,120}$`.
+    - **Hand-off:** the worker records an arrival (`sip_trunk_first_arrivals`: room, address
+      trunk, job; nothing about the caller) and waits up to 25 s, publishing no audio. The
+      control plane's admitter decides.
+      - It runs in the API process when `TRUNK_FIRST_ADMISSION_ENABLED=true`, polling every
+        `TRUNK_FIRST_ADMISSION_POLL_INTERVAL_MS` (200 ms).
+      - Claims use `SKIP LOCKED` with a 15 s lease.
+      - Transient failures are retried five times, then the caller is released.
+      - Arrivals older than 60 s close as `arrival_expired`.
+    - **What the admitter trusts:** LiveKit's server, never the row. It requires:
+      - exactly one SIP participant, placed by this trunk's own rule and trunk (`sip.ruleID`,
+        `sip.trunkID`);
+      - still `ringing` for a new decision;
+      - a readable SIP call id (the claim key) and a dialled number that parses as valid E.164
+        in the carrier's `numberingRegion` (India reads `0XXXXXXXXXX`, `91…` and `+91…` alike);
+      - a registration of that carrier (the same organization's number on another carrier is
+        `number_unknown`);
+      - the organization served by this project (`number_served_by_another_project` otherwise).
+    - **Decision:** it then goes through the shared `InboundIngressService.decide`, which freezes
+      the room LiveKit made instead of minting a token. A refusal removes the ringing participant,
+      so the carrier sees no answer.
+    - **Answer evidence:** the worker marks `answered` and `provisioning` together only when the
+      caller's `sip.callStatus` turns `active` in the frozen room after the runtime starts, then
+      `active`. A caller who leaves first, or a leg that never goes live, ends the attempt as
+      `answer_failed` (`caller_left_before_answer` or `runtime_never_answered`), releasing
+      capacity and ending the Call. It never keeps talking to nobody.
+    - **Certification owed:**
+      - LiveKit keeps an inbound participant `ringing` until agent audio, and removing it while
+        ringing rejects the INVITE (Exotel sees an unanswered Connect).
+      - The randomised callee room's exact shape matches `acalys-tf-…`.
+      - `sip.trunkPhoneNumber` carries the ExoPhone in a parseable form.
+      - `hidePhoneNumber: false` exposes `sip.phoneNumber`.
+      - LiveKit picks the Exotel address trunk for Exotel's source IPs.
   - [ ] Trunk, numbers and inbound calls.
   - [ ] Outbound calling (digest credential per generation on the owned trunk).
   - [ ] Per-call cost, which needs the CallSid on the SIP leg (certification).

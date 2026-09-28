@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import type { CountryCode } from "libphonenumber-js";
 import {
   capabilityAvailable,
   TELEPHONY_CAPABILITIES,
@@ -86,6 +87,18 @@ export type TelephonyCredentialSpec = {
  */
 export type CarrierSignallingAddresses = {
   readonly addresses: readonly string[];
+  /**
+   * How calls from these addresses are admitted. `room_token` (the default): the carrier was
+   * told per call to dial a room Acalys froze. `trunk_first`: the carrier sends every call to
+   * one place, and the call is admitted from the SIP participant LiveKit placed, still ringing.
+   */
+  readonly admission?: "room_token" | "trunk_first";
+  /**
+   * For trunk-first carriers: the country a number the carrier sends without a country code is
+   * read in (ISO 3166 alpha-2). The INVITE is the only place a trunk-first call's numbers come
+   * from, and carriers write them in national form.
+   */
+  readonly numberingRegion?: CountryCode;
   readonly source: string;
   readonly asOf: string;
 };
@@ -255,6 +268,14 @@ const EXOTEL: TelephonyProviderSpec = {
     ...unavailableMatrix("carrier_adapter_not_certified"),
     carrierAccount: { status: "implemented" },
     credentialValidation: { status: "implemented" },
+  },
+  // Exotel's inbound SIP comes from these, to the trunk's destination URI, with no credential.
+  inboundSignalling: {
+    addresses: ["35.154.174.161", "98.130.5.99", "129.154.231.198"],
+    admission: "trunk_first",
+    numberingRegion: "IN",
+    source: "https://docs.exotel.com/dynamic-sip-trunking/network-and-firewall-configuration",
+    asOf: "2026-09-29",
   },
 };
 

@@ -81,6 +81,7 @@ class FakeLiveKitProject {
             hidePhoneNumber: rule.spec.dispatchRule.hidePhoneNumber,
             agentName: rule.spec.dispatchRule.agentName,
             agentDeployment: rule.spec.dispatchRule.agentDeployment,
+            agentMetadata: rule.spec.dispatchRule.agentMetadata,
           }
         : null,
     };

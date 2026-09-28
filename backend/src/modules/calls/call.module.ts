@@ -24,6 +24,7 @@ import { CarrierWebhookNonceService } from "./inbound/carrier-webhook-nonce.serv
 import { CarrierCallFactsService } from "../telephony/carrier-call-facts.service.js";
 import { InboundCallbackService } from "./inbound/inbound-callback.service.js";
 import { InboundRuntimeBridgeService } from "./inbound/inbound-runtime-bridge.service.js";
+import { TrunkFirstAdmissionService } from "./inbound/trunk-first-admission.service.js";
 import { CarrierWebhookController } from "./inbound/carrier-webhook.controller.js";
 import { TelnyxCarrierEventsController } from "./inbound/telnyx-carrier-events.controller.js";
 import { PlivoCarrierEventsController } from "./inbound/plivo-carrier-events.controller.js";
@@ -73,6 +74,7 @@ import { CallLifecycleModule } from "./call-lifecycle.module.js";
     CarrierWebhookNonceService,
     CarrierCallFactsService,
     InboundRuntimeBridgeService,
+    TrunkFirstAdmissionService,
     CallSquadUniverseService,
     CallQueryService,
     CallDispatcherService,

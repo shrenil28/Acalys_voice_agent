@@ -1,7 +1,11 @@
 import { Injectable } from "@nestjs/common";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { Database } from "../../../common/db/database.js";
-import { calls, inboundCallAdmissions, runtimeSessions } from "../../../common/db/schema.js";
+import {
+  calls, inboundCallAdmissions, livekitSipIpTrunks, runtimeSessions, sipTrunkFirstArrivals,
+} from "../../../common/db/schema.js";
+import { newId } from "../../../common/security/ids.js";
+import { trustedAdmission } from "../../telephony/livekit-sip-ip-trunk.service.js";
 import { releaseInboundCapacityForAdmissionsTx } from "./inbound-capacity.js";
 import { CallLifecycleService } from "../call-lifecycle.service.js";
 import { runtimeSessionAdmissionKey, lockTextKeys } from "../../../common/db/advisory-lock.js";
@@ -31,6 +35,13 @@ import { runtimeSessionAdmissionKey, lockTextKeys } from "../../../common/db/adv
 
 export type BridgeOutcome = "advanced" | "ignored";
 
+/** Every trunk-first room LiveKit's rule can make; the same shape the database requires. */
+const TRUNK_FIRST_ROOM = /^acalys-tf-[A-Za-z0-9+._-]{1,120}$/;
+
+export type TrunkFirstArrivalView =
+  | { readonly state: "pending" | "admitting" | "admitted" }
+  | { readonly state: "refused"; readonly outcomeCode: string };
+
 @Injectable()
 export class InboundRuntimeBridgeService {
   constructor(
@@ -54,7 +65,7 @@ export class InboundRuntimeBridgeService {
   async attachSipDispatch(
     roomName: string,
     agentDispatchId: string,
-  ): Promise<{ sessionId: string; orgId: string; callId: string } | null> {
+  ): Promise<{ sessionId: string; orgId: string; callId: string; trunkFirst: boolean } | null> {
     return this.database.db.transaction(async (tx) => {
       const [session] = await tx.select().from(runtimeSessions).where(and(
         eq(runtimeSessions.provider, "livekit"),
@@ -90,8 +101,128 @@ export class InboundRuntimeBridgeService {
         eq(inboundCallAdmissions.state, "answered"),
       ));
 
-      return { sessionId: session.id, orgId: session.orgId, callId: session.callId };
+      return {
+        sessionId: session.id,
+        orgId: session.orgId,
+        callId: session.callId,
+        trunkFirst: session.sipCarriage === "trunk_first",
+      };
     });
+  }
+
+  /**
+   * A caller is ringing in a trunk-first room this worker was dispatched into. Ask the control
+   * plane to decide.
+   *
+   * Recorded, not decided: the worker has none of admission's machinery and must not grow it.
+   * What is written is only the room, the address trunk the dispatch rule named, and this job;
+   * the admitter re-reads everything that matters from LiveKit's server. Refused outright when
+   * the trunk named is not a live trunk-first one -- a job carrying another trunk's id is not a
+   * call this deployment can have routed here.
+   *
+   * Idempotent by room: a second job in the same room reads the first one's arrival.
+   */
+  async recordTrunkFirstArrival(input: {
+    roomName: string;
+    ipTrunkId: string;
+    jobId: string;
+  }): Promise<TrunkFirstArrivalView | null> {
+    if (!TRUNK_FIRST_ROOM.test(input.roomName)) return null;
+    if (input.jobId === "" || input.jobId.length > 256) return null;
+    const [trunk] = await this.database.db.select({
+      trustKey: livekitSipIpTrunks.trustKey,
+      retiredAt: livekitSipIpTrunks.retiredAt,
+    }).from(livekitSipIpTrunks).where(eq(livekitSipIpTrunks.id, input.ipTrunkId)).limit(1);
+    if (!trunk || trunk.retiredAt || trustedAdmission(trunk.trustKey) !== "trunk_first") return null;
+    await this.database.db.insert(sipTrunkFirstArrivals).values({
+      id: newId("sipTrunkFirstArrival"),
+      ipTrunkId: input.ipTrunkId,
+      roomName: input.roomName,
+      jobId: input.jobId,
+    }).onConflictDoNothing({ target: sipTrunkFirstArrivals.roomName });
+    return this.trunkFirstArrival(input.roomName);
+  }
+
+  /** Where the control plane's decision on a trunk-first room stands. */
+  async trunkFirstArrival(roomName: string): Promise<TrunkFirstArrivalView | null> {
+    const [row] = await this.database.db.select({
+      state: sipTrunkFirstArrivals.state,
+      outcomeCode: sipTrunkFirstArrivals.outcomeCode,
+    }).from(sipTrunkFirstArrivals).where(eq(sipTrunkFirstArrivals.roomName, roomName)).limit(1);
+    if (!row) return null;
+    return row.state === "refused"
+      ? { state: "refused", outcomeCode: row.outcomeCode ?? "refused" }
+      : { state: row.state };
+  }
+
+  /**
+   * A trunk-first caller's leg went live: LiveKit reported the SIP participant `active`.
+   *
+   * The evidence that stands in for a carrier's answered callback -- for these carriers the
+   * answer is LiveKit's, and it happens only once the Assistant is publishing audio. So the
+   * admission takes `answered` and `provisioning` together (the runtime already attached while
+   * the caller rang) and the Call moves into progress.
+   */
+  async markTrunkFirstAnswered(orgId: string, callId: string): Promise<BridgeOutcome> {
+    const changed = await this.database.db.transaction(async (tx) => {
+      await lockTextKeys(tx, [runtimeSessionAdmissionKey(orgId, callId)]);
+      const rows = await tx.update(inboundCallAdmissions).set({
+        state: "answered",
+        answeredAt: sql`clock_timestamp()`,
+        updatedAt: sql`clock_timestamp()`,
+      }).where(and(
+        eq(inboundCallAdmissions.orgId, orgId),
+        eq(inboundCallAdmissions.callId, callId),
+        eq(inboundCallAdmissions.state, "answer_requested"),
+      )).returning({ id: inboundCallAdmissions.id });
+      if (rows.length === 0) return false;
+      await tx.update(inboundCallAdmissions).set({
+        state: "provisioning",
+        updatedAt: sql`clock_timestamp()`,
+      }).where(eq(inboundCallAdmissions.id, rows[0]!.id));
+      await this.lifecycle.transitionTx(tx, orgId, callId, "in-progress", {
+        actorType: "system",
+        reason: "call.inbound.sip_answered",
+      });
+      return true;
+    });
+    return changed ? "advanced" : "ignored";
+  }
+
+  /**
+   * A trunk-first caller was admitted and never answered: they hung up while ringing, or the
+   * runtime could not bring its audio up. `answer_requested -> answer_failed`, the capacity
+   * released and the Call ended -- now, rather than leaving the unsettled sweep to find it.
+   */
+  async markTrunkFirstUnanswered(orgId: string, callId: string, code: string): Promise<BridgeOutcome> {
+    const changed = await this.database.db.transaction(async (tx) => {
+      await lockTextKeys(tx, [runtimeSessionAdmissionKey(orgId, callId)]);
+      const rows = await tx.update(inboundCallAdmissions).set({
+        state: "answer_failed",
+        failureCode: code.slice(0, 128),
+        failureMessage: "The caller's leg was never answered.",
+        updatedAt: sql`clock_timestamp()`,
+      }).where(and(
+        eq(inboundCallAdmissions.orgId, orgId),
+        eq(inboundCallAdmissions.callId, callId),
+        eq(inboundCallAdmissions.state, "answer_requested"),
+      )).returning({ id: inboundCallAdmissions.id });
+      if (rows.length === 0) return false;
+      await releaseInboundCapacityForAdmissionsTx(tx, rows.map((row) => row.id), "answer_failed");
+      const [call] = await tx.select({ id: calls.id }).from(calls).where(and(
+        eq(calls.orgId, orgId),
+        eq(calls.id, callId),
+      )).limit(1).for("update");
+      if (call) {
+        await this.lifecycle.transitionTx(tx, orgId, callId, "ended", {
+          actorType: "system",
+          reason: "call.inbound.sip_never_answered",
+          endedReason: code.slice(0, 128),
+        });
+      }
+      return true;
+    });
+    return changed ? "advanced" : "ignored";
   }
 
   /**
