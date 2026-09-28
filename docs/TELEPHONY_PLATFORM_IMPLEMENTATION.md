@@ -488,7 +488,11 @@ Telnyx differences the design absorbs:
     Implemented only against a sample captured from a real account (see the certification kit),
     never against a guessed shape.
   - [ ] Slice 6: capability-driven UI beyond import (account management, health).
-  - [ ] Sandbox and real-PSTN certification.
+  - [ ] Sandbox and real-PSTN certification. The kit is ready: `npm run telnyx:certify` (API
+    checks, including assumption 3 and capturing the usage report's shape) and
+    `docs/TELNYX_CERTIFICATION.md` (live-call steps, evidence queries, and failure signatures
+    for assumptions 1, 2 and 4). Each Telnyx command's outcome is logged (`telnyx_command`) for
+    this.
 - [ ] Vonage voice certification.
 - [ ] Exotel India voice and SIP certification, including India PSTN regulatory acceptance.
 - [ ] Plivo based on customer demand.

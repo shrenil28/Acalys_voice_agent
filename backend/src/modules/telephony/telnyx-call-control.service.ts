@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { Injectable } from "@nestjs/common";
+import { Injectable, Logger } from "@nestjs/common";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
 import { calls, inboundCallAdmissions, phoneNumbers } from "../../common/db/schema.js";
@@ -44,6 +44,8 @@ const RESEND_AFTER_SECONDS = 3;
  */
 @Injectable()
 export class TelnyxCallControlService {
+  private readonly logger = new Logger(TelnyxCallControlService.name);
+
   /** Replaceable in tests, like every carrier seam. */
   commands: (credentials: TelephonyProviderCredentials) => TelnyxCallCommands =
     (credentials) => new TelnyxCallCommandsAdapter(telnyxCredentials(credentials).apiKey);
@@ -61,13 +63,14 @@ export class TelnyxCallControlService {
     admissionId: string,
     media: FrozenSipMediaTarget,
   ): Promise<TelnyxCommandOutcome> {
-    return this.commands(credentials).transfer(callControlId, this.transport.buildAnswer(media), `acalys-answer-${admissionId}`);
+    return this.report("transfer", this.commands(credentials)
+      .transfer(callControlId, this.transport.buildAnswer(media), `acalys-answer-${admissionId}`), admissionId);
   }
 
   /** Refuse the call. One refusal per call, whichever path sends it. */
   refuse(credentials: TelephonyProviderCredentials, callControlId: string, reason: TelnyxRejectReason): Promise<TelnyxCommandOutcome> {
     const id = createHash("sha256").update(callControlId, "utf8").digest("hex").slice(0, 32);
-    return this.commands(credentials).reject(callControlId, reason, `acalys-refuse-${id}`);
+    return this.report(`reject:${reason}`, this.commands(credentials).reject(callControlId, reason, `acalys-refuse-${id}`));
   }
 
   /**
@@ -76,7 +79,20 @@ export class TelnyxCallControlService {
    */
   endUnconnected(credentials: TelephonyProviderCredentials, callControlId: string): Promise<TelnyxCommandOutcome> {
     const id = createHash("sha256").update(callControlId, "utf8").digest("hex").slice(0, 32);
-    return this.commands(credentials).hangup(callControlId, `acalys-end-${id}`);
+    return this.report("hangup", this.commands(credentials).hangup(callControlId, `acalys-end-${id}`));
+  }
+
+  /**
+   * One line per command and what became of it -- the evidence an operator (and certification)
+   * reads when a Telnyx call does not behave. Only the action, the outcome kind and Acalys' own
+   * admission id: never a number, a credential or Telnyx's text.
+   */
+  private async report(action: string, sent: Promise<TelnyxCommandOutcome>, admissionId?: string): Promise<TelnyxCommandOutcome> {
+    const outcome = await sent;
+    const line = { event: "telnyx_command", component: "telnyx_call_control", action, outcome: outcome.kind, ...(admissionId ? { admissionId } : {}) };
+    if (outcome.kind === "sent") this.logger.log(line);
+    else this.logger.warn(line);
+    return outcome;
   }
 
   /**
