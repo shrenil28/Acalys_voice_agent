@@ -115,4 +115,4 @@ export type PhoneNumberImport =
   | { provider: CredentialFieldCarrier; number: string; label: string; smsEnabled: boolean; [field: string]: string | boolean };
 
 /** Carriers imported through declared credential fields rather than a hand-written form. */
-export type CredentialFieldCarrier = "plivo" | "vobiz";
+export type CredentialFieldCarrier = "plivo" | "vobiz" | "exotel";

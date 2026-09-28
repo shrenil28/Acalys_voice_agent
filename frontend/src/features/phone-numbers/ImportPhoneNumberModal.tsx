@@ -379,7 +379,20 @@ function ProviderForm({
           onChange={(v) => set("number", v)}
           onCountryChange={(c) => set("country", c)}
         />
-        {CARRIER_CREDENTIAL_FIELDS[provider].map((field) => (
+        {CARRIER_CREDENTIAL_FIELDS[provider].map((field) => (field.options ? (
+          <div key={field.key}>
+            <span className="mb-2 block text-sm font-medium text-white">{field.label}</span>
+            <Dropdown
+              value={form.carrier[field.key] ?? ""}
+              options={field.options}
+              onChange={(v) => set("carrier", { ...form.carrier, [field.key]: v })}
+              ariaLabel={field.label}
+              placeholder={field.placeholder}
+              triggerClassName="h-10 border-zinc-800 bg-neutral-900 hover:border-zinc-700"
+            />
+            {field.hint ? <p className="mt-2 text-xs text-white/40">{field.hint}</p> : null}
+          </div>
+        ) : (
           <TextField
             key={field.key}
             id={`${provider}-${field.key}`}
@@ -390,7 +403,7 @@ function ProviderForm({
             hint={field.hint}
             onChange={(v) => set("carrier", { ...form.carrier, [field.key]: v })}
           />
-        ))}
+        )))}
         <TextField
           id={`${provider}-label`}
           label="Label"

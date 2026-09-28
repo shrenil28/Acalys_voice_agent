@@ -1446,3 +1446,11 @@ describe("Trunk-first SIP carriage migration (0130)", () => {
     expect(trunkFirstSql).not.toMatch(/\b(caller|phone|number|attributes)\b\s+(text|jsonb)/);
   });
 });
+
+const exotelApplicationsSql = await readMigration("0131_carrier_applications_exotel.sql");
+
+describe("Exotel carrier applications migration (0131)", () => {
+  it("admits Exotel's owned trunk as a carrier application and keeps every earlier carrier", () => {
+    expect(exotelApplicationsSql).toContain("CHECK (provider_key IN ('telnyx', 'plivo', 'vobiz', 'exotel'))");
+  });
+});

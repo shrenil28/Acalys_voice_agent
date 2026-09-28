@@ -751,7 +751,55 @@ applies some form of this rule.
       - `sip.trunkPhoneNumber` carries the ExoPhone in a parseable form.
       - `hidePhoneNumber: false` exposes `sip.phoneNumber`.
       - LiveKit picks the Exotel address trunk for Exotel's source IPs.
-  - [ ] Trunk, numbers and inbound calls.
+  - [x] Trunk, numbers and inbound calls (migration 0131).
+    - **Application = owned trunk.** Exotel's carrier application is an SIP trunk Acalys owns in
+      the account, one per account (migration 0131 admits `exotel`).
+      - **Name:** `acalys_` plus nine hex digits of the application name's hash, within Exotel's
+        16-character rule. It is found by exact name across every page; two owned trunks are
+        ambiguity, and a scan that cannot finish fails closed.
+      - **Settings (`exotel-trunk.v1`):** exactly one destination URI, the organization's current
+        LiveKit SIP host (`<host>:5060;transport=tcp`), and the trunk `active`.
+      - **Drift:** foreign destinations are removed and a missing one is added; the trunk is
+        renamed back and read back. A suspended trunk stays drift (`degraded`).
+      - **Delete:** Exotel's trunk delete also removes its mappings.
+    - **SIP-routed applications:** carrier applications can now carry a `sipDestination`.
+      - It joins the revision only when present, so webhook carriers' revisions are unchanged.
+      - It is resolved from the organization's current SIP binding (`sip_binding_not_ready`
+        until it is ready); teardown does not need it.
+      - Number readiness now asks `CarrierApplicationService.readyRemoteApplicationId`, one
+        definition instead of a recomputation, so a moved project reads as not ready.
+    - **Numbers:** an imported number must be an ExoPhone of this account with voice (v2_beta
+      `IncomingPhoneNumbers`, fully paginated).
+      - It is mapped to the owned trunk in `pstn` mode (`trunk-maps` lookup; `flow` mode is the
+        diversion `trunk_mode`, repaired with a mode update).
+      - It is first unmapped from any other trunk, because an ExoPhone maps to one.
+      - Release unmaps only while it still names Acalys' trunk.
+    - **Inbound:** the address-trusted trunk-first LiveKit trunk is built for `carrier:exotel`
+      before Exotel is touched (the existing SIP-first order). Calls are admitted by the
+      trunk-first core.
+    - **Import:** `provider: "exotel"` takes `providerAccountId` or all four credential fields.
+      OpenAPI now marks `apiToken` write-only, closing a gap: the generator's list predated a
+      carrier with that field name.
+    - **Dashboard:** declared credential fields gained an optional `options` list, rendered as
+      the existing dropdown. Exotel asks for:
+      - the Account SID and API Key;
+      - the API Token, as a password field;
+      - the region (Mumbai or Singapore).
+      Its hint names the one manual step: an App Bazaar flow whose Connect applet dials
+      `sip:<trunk SID>`.
+    - **Matrix:** Exotel `numberImport`, `numberProvisioning` and `inboundVoice` are implemented.
+      Exotel sends Acalys no webhooks, so `webhookAuthentication` and `voiceStatusCallbacks`
+      stay unavailable.
+    - **Certification owed:**
+      - Exotel's v2 list envelope (`response[]` of `{code,status,data}`, `metadata.next_page_uri`)
+        on `trunks` and `destination-uris`.
+      - The `IncomingPhoneNumbers` paging parameters.
+      - `trunk-maps` answers 404 for an unmapped number.
+      - A destination echoed as sent.
+      - A 409 for a duplicate destination.
+      - `DELETE trunks` also clears mappings.
+      - TCP 5060 to LiveKit is accepted (Exotel recommends TLS; switch if required).
+      - The Connect applet `sip:<trunk_sid>` delivers the ExoPhone in `sip.trunkPhoneNumber`.
   - [ ] Outbound calling (digest credential per generation on the owned trunk).
   - [ ] Per-call cost, which needs the CallSid on the SIP leg (certification).
 - [ ] Cloudonix voice.

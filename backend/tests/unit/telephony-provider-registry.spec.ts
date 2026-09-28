@@ -165,6 +165,12 @@ describe("the typed telephony provider registry", () => {
     expect(importInlineCredentials(ImportPhoneNumberSchema.parse({
       provider: "telnyx", number: "+14155550123", providerAccountId: "telacct_2",
     }))).toBeNull();
+    const exotel = { accountSid: "acmeindia1", apiKey: "exotel-key-fixture", apiToken: "exotel-token-fixture", region: "mumbai" };
+    expect(importInlineCredentials(ImportPhoneNumberSchema.parse({ provider: "exotel", number: "+918047115777", ...exotel })))
+      .toEqual(exotel);
+    // A partial inline set is refused rather than completed from somewhere else.
+    expect(ImportPhoneNumberSchema.safeParse({ provider: "exotel", number: "+918047115777", ...exotel, region: undefined }).success)
+      .toBe(false);
   });
 
   it("keeps the committed capability matrix in step with the registry", async () => {

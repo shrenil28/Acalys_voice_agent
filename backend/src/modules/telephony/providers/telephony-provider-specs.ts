@@ -268,6 +268,12 @@ const EXOTEL: TelephonyProviderSpec = {
     ...unavailableMatrix("carrier_adapter_not_certified"),
     carrierAccount: { status: "implemented" },
     credentialValidation: { status: "implemented" },
+    // Imported ExoPhones are mapped to a SIP trunk Acalys owns, whose destination is the
+    // organization's LiveKit SIP host; calls are admitted trunk-first. Exotel sends Acalys no
+    // webhooks, so there is nothing to authenticate and no status callback to consume.
+    numberImport: { status: "implemented" },
+    numberProvisioning: { status: "implemented" },
+    inboundVoice: { status: "implemented" },
   },
   // Exotel's inbound SIP comes from these, to the trunk's destination URI, with no credential.
   inboundSignalling: {

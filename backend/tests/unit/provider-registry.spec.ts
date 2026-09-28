@@ -69,7 +69,9 @@ describe("provider registry shape", () => {
   it("offers registration only on the implemented carrier paths", () => {
     expect(PROVIDER_REGISTRY
       .filter((entry) => entry.phoneNumberCapabilities?.registration.available)
-      .map((entry) => entry.providerKey).sort()).toEqual(["plivo", "telnyx", "twilio", "vobiz"]);
+      .map((entry) => entry.providerKey).sort()).toEqual(["exotel", "plivo", "telnyx", "twilio", "vobiz"]);
+    // Exotel is inbound-only until its outbound slice lands.
+    expect(phoneNumberProviderCapabilities("exotel")).toMatchObject({ inboundVoice: true, outboundVoice: false, sms: false });
     expect(phoneNumberProviderCapabilities("plivo")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(phoneNumberProviderCapabilities("vobiz")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(providerSupportsPhoneNumberRegistration("twilio")).toBe(true);

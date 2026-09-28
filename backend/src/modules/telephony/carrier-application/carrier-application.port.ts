@@ -12,6 +12,12 @@ import { createHash } from "node:crypto";
 export type CarrierApplicationDesiredSpec = {
   readonly name: string;
   readonly eventsUrl: string;
+  /**
+   * For carriers that deliver calls as SIP to a fixed destination (Exotel): where, as
+   * `host:port;transport=…`. The organization's LiveKit SIP host, so a project move is drift.
+   * Absent for carriers answered by webhook.
+   */
+  readonly sipDestination?: string;
 };
 
 export type CarrierApplicationObservation = {
@@ -41,12 +47,19 @@ export function carrierApplicationSpec(input: {
   applicationId: string;
   provider: string;
   publicBaseUrl: string;
+  sipDestination?: string;
 }): CarrierApplicationDesiredSpec {
   const base = input.publicBaseUrl.replace(/\/+$/, "");
   return {
     name: carrierApplicationName(input.applicationId),
     eventsUrl: `${base}/carrier/${input.provider}/events/${input.applicationId}`,
+    ...(input.sipDestination === undefined ? {} : { sipDestination: input.sipDestination }),
   };
+}
+
+/** Where a SIP-routed carrier's application sends calls: the LiveKit SIP host, over TCP. */
+export function carrierSipDestination(sipEndpointHost: string): string {
+  return `${sipEndpointHost}:5060;transport=tcp`;
 }
 
 /**
@@ -56,6 +69,10 @@ export function carrierApplicationSpec(input: {
  */
 export function carrierApplicationRevision(provider: string, settingsVersion: string, spec: CarrierApplicationDesiredSpec): string {
   return createHash("sha256")
-    .update(JSON.stringify(["carrier-application.v1", provider, settingsVersion, spec.name, spec.eventsUrl]), "utf8")
+    .update(JSON.stringify([
+      "carrier-application.v1", provider, settingsVersion, spec.name, spec.eventsUrl,
+      // Appended only when present, so every webhook carrier's recorded revision is unchanged.
+      ...(spec.sipDestination === undefined ? [] : [spec.sipDestination]),
+    ]), "utf8")
     .digest("hex");
 }

@@ -109,12 +109,16 @@ describe("Phone number registration boundary", () => {
   it("documents credentials as write-only in every import variant", () => {
     const schema = PHONE_NUMBER_SCHEMAS.PhoneNumberRegistrationInput;
     const variants = schema.oneOf ?? schema.anyOf;
-    expect(variants).toHaveLength(5);
+    expect(variants).toHaveLength(6);
     for (const variant of variants) {
-      for (const field of ["authToken", "apiKey", "apiSecret", "accountSid", "publicKey", "authId"]) {
+      for (const field of ["authToken", "apiKey", "apiToken", "apiSecret", "accountSid", "publicKey", "authId"]) {
         if (variant.properties[field]) expect(variant.properties[field].writeOnly).toBe(true);
       }
     }
+    // Exotel's token in particular: the one credential field no earlier carrier used.
+    const exotel = variants.find((variant: any) => variant.properties.provider?.const === "exotel");
+    expect(exotel.properties.apiToken.writeOnly).toBe(true);
+    expect(exotel.properties.region.writeOnly).toBeUndefined();
   });
 });
 

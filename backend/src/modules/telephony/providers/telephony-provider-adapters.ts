@@ -3,6 +3,8 @@ import { TwilioNumberAdminAdapter } from "../twilio-number-admin.adapter.js";
 import { PlivoCredentialValidationAdapter } from "./plivo/plivo-credential-validation.adapter.js";
 import { VobizCredentialValidationAdapter } from "./vobiz/vobiz-credential-validation.adapter.js";
 import { ExotelCredentialValidationAdapter } from "./exotel/exotel-credential-validation.adapter.js";
+import { EXOTEL_TRUNK_SETTINGS_VERSION, ExotelApplicationAdapter } from "./exotel/exotel-application.adapter.js";
+import { ExotelNumberAdminAdapter } from "./exotel/exotel-number-admin.adapter.js";
 import { VOBIZ_APPLICATION_SETTINGS_VERSION, VobizApplicationAdapter } from "./vobiz/vobiz-application.adapter.js";
 import { VobizNumberAdminAdapter } from "./vobiz/vobiz-number-admin.adapter.js";
 import { VobizWebhookAdapter } from "./vobiz/vobiz-webhook.adapter.js";
@@ -148,6 +150,11 @@ export type CarrierApplicationBinding = {
    * they do, an event naming another application is refused even with a valid signature.
    */
   readonly eventsNameApplication: boolean;
+  /**
+   * Whether the application is a SIP destination rather than a webhook (Exotel's trunk): its
+   * desired state then includes the organization's LiveKit SIP host.
+   */
+  readonly sipRouted?: boolean;
 };
 
 /** Carriers that deliver a number's calls through an application Acalys owns. */
@@ -167,6 +174,13 @@ const APPLICATION_ADAPTERS: Readonly<Record<string, CarrierApplicationBinding>> 
     settingsVersion: VOBIZ_APPLICATION_SETTINGS_VERSION,
     eventsNameApplication: false,
   },
+  // Exotel's "application" is the SIP trunk Acalys owns; calls reach LiveKit trunk-first.
+  exotel: {
+    adapter: (credentials) => new ExotelApplicationAdapter(exotelCredentials(credentials)),
+    settingsVersion: EXOTEL_TRUNK_SETTINGS_VERSION,
+    eventsNameApplication: false,
+    sipRouted: true,
+  },
 };
 
 export function carrierApplicationBinding(providerKey: string): CarrierApplicationBinding | undefined {
@@ -179,6 +193,7 @@ const APPLICATION_NUMBER_ADAPTERS: Readonly<Record<string, ApplicationRoutedNumb
   telnyx: (credentials) => new TelnyxNumberAdminAdapter(telnyxCredentials(credentials).apiKey),
   plivo: (credentials) => new PlivoNumberAdminAdapter(plivoCredentials(credentials)),
   vobiz: (credentials) => new VobizNumberAdminAdapter(vobizCredentials(credentials)),
+  exotel: (credentials) => new ExotelNumberAdminAdapter(exotelCredentials(credentials)),
 };
 
 export function applicationRoutedNumberAdminFactory(providerKey: string): ApplicationRoutedNumberAdminFactory | undefined {

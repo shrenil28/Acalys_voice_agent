@@ -104,6 +104,8 @@ export type CarrierCredentialField = {
   placeholder: string;
   hint?: string;
   secret?: boolean;
+  /** A closed choice, rendered as a dropdown; the value sent is the option's `value`. */
+  options?: { value: string; label: string }[];
 };
 
 /**
@@ -124,6 +126,23 @@ export const CARRIER_CREDENTIAL_FIELDS: Record<CredentialFieldCarrier, CarrierCr
       key: "authToken", label: "Auth Token", placeholder: "Enter Auth Token", secret: true,
       hint: "Acalys uses it to route this number to an application it creates in your account, and to verify Vobiz's callbacks. "
         + "Vobiz signs callbacks only once callback credentials are set in its console; until then, calls are refused.",
+    },
+  ],
+  exotel: [
+    { key: "accountSid", label: "Account SID", placeholder: "your_account_sid", hint: "From API Settings in the Exotel dashboard." },
+    { key: "apiKey", label: "API Key", placeholder: "Enter API Key", hint: "From API Settings in the Exotel dashboard." },
+    {
+      key: "apiToken", label: "API Token", placeholder: "Enter API Token", secret: true,
+      hint: "Acalys uses it to create a SIP trunk in your account (named acalys_…) and map this number to it. "
+        + "Then, in App Bazaar, give this number a flow whose Connect applet dials sip:<that trunk's SID>.",
+    },
+    {
+      key: "region", label: "Exotel Region", placeholder: "Select your account's region",
+      hint: "The cluster your Exotel account lives in. Indian numbers need Mumbai.",
+      options: [
+        { value: "mumbai", label: "Mumbai (India)" },
+        { value: "singapore", label: "Singapore" },
+      ],
     },
   ],
 };

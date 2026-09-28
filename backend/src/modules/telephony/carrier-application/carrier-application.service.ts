@@ -22,9 +22,11 @@ import {
   TELEPHONY_CARRIER_APPLICATION_DEPROVISION_JOB_KIND,
 } from "../telephony-jobs.js";
 import { enqueueCarrierApplicationJob } from "./carrier-application-jobs.js";
+import { LiveKitSipBindingService } from "../livekit-sip-binding.service.js";
 import {
   carrierApplicationRevision,
   carrierApplicationSpec,
+  carrierSipDestination,
   type CarrierApplicationDesiredSpec,
   type CarrierApplicationPort,
 } from "./carrier-application.port.js";
@@ -73,7 +75,29 @@ export class CarrierApplicationService {
   constructor(
     private readonly database: Database,
     private readonly encryption: EncryptionService,
+    private readonly sipBindings: LiveKitSipBindingService,
   ) {}
+
+  /**
+   * The carrier id of the account's application when it is ready for THIS deployment right now:
+   * its observed revision must be the one the current events URL, settings and -- for a
+   * SIP-routed carrier -- the organization's current LiveKit SIP host produce. Recomputed, never
+   * trusted, so a moved public URL or project reads as not ready rather than as live.
+   */
+  async readyRemoteApplicationId(accountId: string): Promise<string | null> {
+    const row = await this.live(accountId);
+    if (!row || row.status !== "ready" || !row.remoteApplicationId) return null;
+    const binding = carrierApplicationBinding(row.providerKey);
+    if (!binding) return null;
+    let spec: CarrierApplicationDesiredSpec;
+    try {
+      spec = await this.spec(row);
+    } catch {
+      return null;
+    }
+    return row.observedRevision === carrierApplicationRevision(row.providerKey, binding.settingsVersion, spec)
+      ? row.remoteApplicationId : null;
+  }
 
   /**
    * The account's live application, created locally (with its first apply job) if absent.
@@ -95,7 +119,11 @@ export class CarrierApplicationService {
     if (existing) return { applicationId: existing.id, created: false };
 
     const id = newId("telephonyCarrierApplication");
-    const revision = carrierApplicationRevision(account.providerKey, binding.settingsVersion, this.spec(id, account.providerKey));
+    // A SIP-routed application's destination may not be resolvable yet (the organization's SIP
+    // binding is converged first); the first pass computes the real revision either way.
+    const revision = await this.spec({ id, providerKey: account.providerKey, orgId })
+      .then((spec) => carrierApplicationRevision(account.providerKey, binding.settingsVersion, spec))
+      .catch(() => "unresolved");
     try {
       await this.database.db.transaction(async (tx) => {
         await tx.insert(telephonyCarrierApplications).values({
@@ -168,7 +196,7 @@ export class CarrierApplicationService {
     try {
       const binding = carrierApplicationBinding(row.providerKey);
       if (!binding) throw new PassFailure("carrier_application_adapter_unavailable", false);
-      const spec = this.spec(row.id, row.providerKey);
+      const spec = await this.spec(row);
       const revision = carrierApplicationRevision(row.providerKey, binding.settingsVersion, spec);
       if (revision !== row.desiredRevision) {
         await this.update(row.id, { desiredRevision: revision, ...(row.status === "ready" ? { status: "provisioning" as const } : {}) });
@@ -218,7 +246,9 @@ export class CarrierApplicationService {
   private async deprovisionLocked(row: Row): Promise<CarrierApplicationOutcome> {
     try {
       const port = await this.port(row);
-      const spec = this.spec(row.id, row.providerKey);
+      // Teardown finds the application by name; the destination is irrelevant to deleting it,
+      // and an organization whose SIP binding is gone must still be able to release its trunk.
+      const spec = await this.spec(row, { forTeardown: true });
       const observed = await this.observe(port, row, spec);
       if (observed) await port.delete(observed.id);
       if (await port.find(spec)) throw new PassFailure("carrier_application_teardown_incomplete", true);
@@ -248,10 +278,18 @@ export class CarrierApplicationService {
     return port.find(spec);
   }
 
-  private spec(applicationId: string, provider: string): CarrierApplicationDesiredSpec {
+  private async spec(
+    row: { id: string; providerKey: string; orgId: string },
+    options: { forTeardown?: boolean } = {},
+  ): Promise<CarrierApplicationDesiredSpec> {
     const base = env().TELEPHONY_PUBLIC_BASE_URL;
     if (base === "") throw new PassFailure("telephony_public_base_url_unset", false);
-    return carrierApplicationSpec({ applicationId, provider, publicBaseUrl: base });
+    const input = { applicationId: row.id, provider: row.providerKey, publicBaseUrl: base };
+    if (!carrierApplicationBinding(row.providerKey)?.sipRouted || options.forTeardown) return carrierApplicationSpec(input);
+    // The organization's CURRENT project: an application points new calls where new calls go.
+    const sip = await this.sipBindings.eligibleBindingForNewCall(row.orgId);
+    if (!sip) throw new PassFailure("sip_binding_not_ready", true);
+    return carrierApplicationSpec({ ...input, sipDestination: carrierSipDestination(sip.sipEndpointHost) });
   }
 
   private async port(row: Row): Promise<CarrierApplicationPort> {

@@ -423,18 +423,10 @@ export class CarrierNumberProvisioningService {
    * The carrier id of the account's application when it is ready for THIS deployment: its
    * observed revision must be the one the current events URL and settings produce.
    */
-  private async readyApplicationId(provider: string, accountId: string): Promise<string | null> {
-    const binding = carrierApplicationBinding(provider);
-    const application = await this.liveApplication(accountId);
-    const base = env().TELEPHONY_PUBLIC_BASE_URL;
-    if (!binding || !application || application.status !== "ready" || !application.remoteApplicationId || base === "") {
-      return null;
-    }
-    const expected = carrierApplicationRevision(provider, binding.settingsVersion, carrierApplicationSpec({
-      applicationId: application.id, provider, publicBaseUrl: base,
-    }));
-    return application.observedRevision === expected ? application.remoteApplicationId : null;
+  private async readyApplicationId(_provider: string, accountId: string): Promise<string | null> {
+    return this.applications.readyRemoteApplicationId(accountId);
   }
+
 
   private async pending(phoneNumberId: string, code: string): Promise<CarrierProvisionOutcome> {
     await this.database.db.update(phoneNumbers).set({
