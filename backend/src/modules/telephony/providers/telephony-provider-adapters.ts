@@ -2,6 +2,10 @@ import type { CarrierNumberAdminPort } from "../carrier-number-admin.port.js";
 import { TwilioNumberAdminAdapter } from "../twilio-number-admin.adapter.js";
 import { PlivoCredentialValidationAdapter } from "./plivo/plivo-credential-validation.adapter.js";
 import { VobizCredentialValidationAdapter } from "./vobiz/vobiz-credential-validation.adapter.js";
+import { VOBIZ_APPLICATION_SETTINGS_VERSION, VobizApplicationAdapter } from "./vobiz/vobiz-application.adapter.js";
+import { VobizNumberAdminAdapter } from "./vobiz/vobiz-number-admin.adapter.js";
+import { VobizWebhookAdapter } from "./vobiz/vobiz-webhook.adapter.js";
+import { VobizCallFactsAdapter } from "./vobiz/vobiz-calls.js";
 import { PlivoWebhookAdapter } from "./plivo/plivo-webhook.adapter.js";
 import { PLIVO_APPLICATION_SETTINGS_VERSION, PlivoApplicationAdapter } from "./plivo/plivo-application.adapter.js";
 import { PlivoNumberAdminAdapter } from "./plivo/plivo-number-admin.adapter.js";
@@ -102,6 +106,7 @@ export type CarrierCallFactsFactory = (credentials: TelephonyProviderCredentials
 const CALL_FACTS_ADAPTERS: Readonly<Record<string, CarrierCallFactsFactory>> = {
   twilio: (credentials) => TwilioCallFactsAdapter.forCredentials(twilioCredentials(credentials)),
   plivo: (credentials) => new PlivoCallFactsAdapter(plivoCredentials(credentials)),
+  vobiz: (credentials) => new VobizCallFactsAdapter(vobizCredentials(credentials)),
 };
 
 export function carrierCallFactsFactory(providerKey: string): CarrierCallFactsFactory | undefined {
@@ -148,6 +153,11 @@ const APPLICATION_ADAPTERS: Readonly<Record<string, CarrierApplicationBinding>> 
     settingsVersion: PLIVO_APPLICATION_SETTINGS_VERSION,
     eventsNameApplication: false,
   },
+  vobiz: {
+    adapter: (credentials) => new VobizApplicationAdapter(vobizCredentials(credentials)),
+    settingsVersion: VOBIZ_APPLICATION_SETTINGS_VERSION,
+    eventsNameApplication: false,
+  },
 };
 
 export function carrierApplicationBinding(providerKey: string): CarrierApplicationBinding | undefined {
@@ -159,6 +169,7 @@ export type ApplicationRoutedNumberAdminFactory = (credentials: TelephonyProvide
 const APPLICATION_NUMBER_ADAPTERS: Readonly<Record<string, ApplicationRoutedNumberAdminFactory>> = {
   telnyx: (credentials) => new TelnyxNumberAdminAdapter(telnyxCredentials(credentials).apiKey),
   plivo: (credentials) => new PlivoNumberAdminAdapter(plivoCredentials(credentials)),
+  vobiz: (credentials) => new VobizNumberAdminAdapter(vobizCredentials(credentials)),
 };
 
 export function applicationRoutedNumberAdminFactory(providerKey: string): ApplicationRoutedNumberAdminFactory | undefined {
@@ -174,6 +185,7 @@ const WEBHOOK_ADAPTERS: Readonly<Record<string, CarrierWebhookAdapterFactory>> =
   twilio: (credentials) => new TwilioWebhookAdapter(twilioCredentials(credentials)),
   telnyx: (credentials) => new TelnyxWebhookAdapter(telnyxCredentials(credentials)),
   plivo: (credentials) => new PlivoWebhookAdapter(plivoCredentials(credentials)),
+  vobiz: (credentials) => new VobizWebhookAdapter(vobizCredentials(credentials)),
 };
 
 export function carrierNumberAdminFactory(providerKey: string): CarrierNumberAdminFactory | undefined {

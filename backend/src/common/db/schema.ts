@@ -1605,6 +1605,25 @@ export const livekitSipIpTrunks = pgTable("livekit_sip_ip_trunks", {
 });
 
 /**
+ * Single-use callback nonces for carriers whose signature does not cover the body (0128).
+ * Each nonce is bound to a digest of the first request that carried it; no body is kept.
+ */
+export const carrierWebhookNonces = pgTable(
+  "carrier_webhook_nonces",
+  {
+    provider: text("provider").notNull(),
+    accountIdentifier: text("account_identifier").notNull(),
+    nonce: text("nonce").notNull(),
+    requestDigest: text("request_digest").notNull(),
+    firstSeenAt: timestamp("first_seen_at", { withTimezone: true, mode: "date" }).notNull(),
+    retainUntil: timestamp("retain_until", { withTimezone: true, mode: "date" }).notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.provider, table.accountIdentifier, table.nonce], name: "carrier_webhook_nonces_pkey" }),
+  ],
+);
+
+/**
  * One outbound SIP path: a tenant carrier account joined to one LiveKit project (0108).
  *
  * Desired and observed state for the carrier trunk and credential list in the customer's carrier

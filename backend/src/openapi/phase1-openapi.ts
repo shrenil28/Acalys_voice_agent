@@ -786,6 +786,89 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       },
     },
 
+    "/carrier/vobiz/events/{applicationId}/answer": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Vobiz answer URL",
+        description:
+          "Vobiz asks what to do with an inbound call to a number attached to the application Acalys owns. "
+          + "Vobiz's V3 signature is HMAC-SHA256, keyed by the account's Auth Token, over this route's canonical URL, "
+          + "`.`, and the nonce -- it does not cover the form. So the nonce is single-use (bound to the first request "
+          + "that carried it; the same nonce with a different request is refused), and the call the form names must be "
+          + "live on the account, inbound, to and from the numbers claimed, per Vobiz's own API, before anything is "
+          + "decided. Vobiz sends signatures only once callback credentials are configured in its console; an unsigned "
+          + "request is refused.\n\n"
+          + "An admitted call commits `answer_requested` and its frozen room first. Vobiz XML then dials that room as a "
+          + "SIP `<User>` with no credentials -- LiveKit admits it through a trunk that trusts Vobiz's published "
+          + "signalling addresses, and the call is answered only while that trunk is ready. A refusal is "
+          + "`<Hangup reason=\"rejected|busy\"/>`. When Acalys cannot confirm or decide, the response is 503 with no XML.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Vobiz application Acalys created in the carrier account and named in its URLs.",
+        }, {
+          name: "X-Vobiz-Signature-V3", in: "header", required: true, schema: { type: "string" },
+        }, {
+          name: "X-Vobiz-Signature-V3-Nonce", in: "header", required: true, schema: { type: "string" },
+        }],
+        requestBody: { required: true, content: { "application/x-www-form-urlencoded": { schema: { type: "object", additionalProperties: { type: "string" } } } } },
+        responses: {
+          "200": { description: "Vobiz XML: a dial to the call's room, or a refusal.", content: { "application/xml": { schema: { type: "string" } } } },
+          "403": { description: "Not proven to come from the account that owns this application, or not confirmed by its API." },
+          "503": { description: "Acalys could not verify, confirm or decide." },
+        },
+      },
+    },
+
+    "/carrier/vobiz/events/{applicationId}/hangup": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Vobiz hangup URL",
+        description:
+          "Vobiz reports that a call on the application ended. Verified like the answer URL, and accepted only once "
+          + "Vobiz's API no longer reports the call live; until then the response is 503 and Vobiz retries. Duration "
+          + "and price are read afterwards from the call's record, never from the form.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Vobiz application Acalys created in the carrier account and named in its URLs.",
+        }, {
+          name: "X-Vobiz-Signature-V3", in: "header", required: true, schema: { type: "string" },
+        }, {
+          name: "X-Vobiz-Signature-V3-Nonce", in: "header", required: true, schema: { type: "string" },
+        }],
+        requestBody: { required: true, content: { "application/x-www-form-urlencoded": { schema: { type: "object", additionalProperties: { type: "string" } } } } },
+        responses: {
+          "200": { description: "Authenticated and reconciled, whether or not it changed anything." },
+          "403": { description: "Not proven to come from the account that owns this application." },
+          "503": { description: "Acalys could not verify, confirm or reconcile." },
+        },
+      },
+    },
+
+    "/carrier/vobiz/events/{applicationId}/dial": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Vobiz dial callback",
+        description:
+          "Vobiz reports the leg Acalys dialled into LiveKit for an inbound call. `DialAnswer` or `DialConnected` "
+          + "settles the caller's call as answered; a `DialHangup` whose cause means the leg never connected settles it "
+          + "as never connected. Verified like the answer URL; always 200 once authenticated.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Vobiz application Acalys created in the carrier account and named in its URLs.",
+        }, {
+          name: "X-Vobiz-Signature-V3", in: "header", required: true, schema: { type: "string" },
+        }, {
+          name: "X-Vobiz-Signature-V3-Nonce", in: "header", required: true, schema: { type: "string" },
+        }],
+        requestBody: { required: true, content: { "application/x-www-form-urlencoded": { schema: { type: "object", additionalProperties: { type: "string" } } } } },
+        responses: {
+          "200": { description: "Authenticated and reconciled." },
+          "403": { description: "Not proven to come from the account that owns this application." },
+          "503": { description: "Acalys could not verify or reconcile." },
+        },
+      },
+    },
+
     "/carrier/twilio/status/{phoneNumberId}": {
       post: {
         tags: ["Telephony"],

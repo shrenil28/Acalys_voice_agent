@@ -118,6 +118,14 @@ export const CARRIER_CREDENTIAL_FIELDS: Record<CredentialFieldCarrier, CarrierCr
       hint: "Acalys uses it to route this number to an application it creates in your account, and to verify Plivo's callbacks.",
     },
   ],
+  vobiz: [
+    { key: "authId", label: "Auth ID", placeholder: "MA_…", hint: "From the Vobiz console. A subaccount's Auth ID starts with SA_." },
+    {
+      key: "authToken", label: "Auth Token", placeholder: "Enter Auth Token", secret: true,
+      hint: "Acalys uses it to route this number to an application it creates in your account, and to verify Vobiz's callbacks. "
+        + "Vobiz signs callbacks only once callback credentials are set in its console; until then, calls are refused.",
+    },
+  ],
 };
 
 export function isCredentialFieldCarrier(provider: PhoneNumberProvider): provider is CredentialFieldCarrier {

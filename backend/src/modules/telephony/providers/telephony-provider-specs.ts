@@ -202,6 +202,13 @@ const VOBIZ: TelephonyProviderSpec = {
     ...unavailableMatrix("carrier_adapter_not_certified"),
     carrierAccount: { status: "implemented" },
     credentialValidation: { status: "implemented" },
+    // URL-and-nonce signature, single-use nonces, and API confirmation of what the form claims.
+    webhookAuthentication: { status: "implemented" },
+    numberImport: { status: "implemented" },
+    // An application per account; a number is ready only with the address-trusted trunk ready.
+    numberProvisioning: { status: "implemented" },
+    inboundVoice: { status: "implemented" },
+    voiceStatusCallbacks: { status: "implemented" },
   },
   // Vobiz's `<Dial><User>` cannot present SIP credentials, so LiveKit trusts these addresses.
   inboundSignalling: {

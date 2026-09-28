@@ -151,17 +151,34 @@ export type CarrierAnsweredBy =
   | "human" | "machine_start" | "machine_end_beep" | "machine_end_silence" | "machine_end_other"
   | "fax" | "unknown";
 
+/**
+ * For a carrier whose signature covers the URL and a nonce but not the body (Vobiz): the nonce,
+ * and a digest of the whole request it must stay bound to. The authentication path claims it
+ * before anything else happens, and refuses the request if the nonce was first seen with a
+ * different request. Absent for carriers that sign what they send.
+ */
+export type CarrierReplayGuard = {
+  readonly nonce: string;
+  /** SHA-256 hex of everything the carrier sent: route, form and signature. */
+  readonly requestDigest: string;
+};
+
 export type CarrierWebhookAuthenticationResult =
   | {
       readonly kind: "authenticated";
       readonly event: NormalizedCarrierWebhookEvent;
       readonly evidence: CarrierEventEvidence;
+      readonly replayGuard?: CarrierReplayGuard;
     }
   /**
    * Genuine, and about nothing Acalys acts on (a leg Acalys placed, a progress event it does not
    * use). Acknowledged, never recorded as a call fact.
    */
-  | { readonly kind: "authenticated_ignored"; readonly identity: CarrierEventEvidence["identity"] }
+  | {
+      readonly kind: "authenticated_ignored";
+      readonly identity: CarrierEventEvidence["identity"];
+      readonly replayGuard?: CarrierReplayGuard;
+    }
   | { readonly kind: "rejected" };
 
 export interface CarrierWebhookAdapter {

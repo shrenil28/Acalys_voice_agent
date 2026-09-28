@@ -3,6 +3,7 @@ import type { TelephonyProviderCredentials } from "../telephony/providers/teleph
 import { TwilioCredentialsV1Schema } from "../telephony/providers/twilio/twilio-credentials.js";
 import { TelnyxCredentialsV1Schema } from "../telephony/providers/telnyx/telnyx-credentials.js";
 import { PlivoCredentialsV1Schema } from "../telephony/providers/plivo/plivo-credentials.js";
+import { VobizCredentialsV1Schema } from "../telephony/providers/vobiz/vobiz-credentials.js";
 import { PhoneNumberServerPatchSchema } from "./phone-number-server.schemas.js";
 
 const NumberSchema = z.string().trim().regex(/^\+[1-9][0-9]{6,14}$/, "Use an E.164 number with its country code.");
@@ -105,12 +106,14 @@ function accountBackedImportSchema<Provider extends string, Shape extends z.ZodR
 }
 
 const PlivoImportSchema = accountBackedImportSchema("plivo", PlivoCredentialsV1Schema);
+const VobizImportSchema = accountBackedImportSchema("vobiz", VobizCredentialsV1Schema);
 
 export const ImportPhoneNumberSchema = z.discriminatedUnion("provider", [
   TwilioImportSchema,
   z.object({ ...common, provider: z.literal("vonage"), apiKey: SecretSchema, apiSecret: SecretSchema }).strict(),
   TelnyxImportSchema,
   PlivoImportSchema,
+  VobizImportSchema,
 ]);
 
 /**
@@ -170,7 +173,7 @@ export function importInlineCredentials(input: ImportPhoneNumber): TelephonyProv
   if (input.provider === "telnyx" && input.providerAccountId === undefined) {
     return { apiKey: input.apiKey!, publicKey: input.publicKey! };
   }
-  if (input.provider === "plivo" && input.providerAccountId === undefined) {
+  if ((input.provider === "plivo" || input.provider === "vobiz") && input.providerAccountId === undefined) {
     return { authId: input.authId!, authToken: input.authToken! };
   }
   return null;

@@ -7,6 +7,8 @@ import { ApiError } from "../../common/errors/api-error.js";
 import { DurableJobService } from "../durable-jobs/durable-job.service.js";
 import { CarrierNumberProvisioningService } from "./carrier-number-provisioning.service.js";
 import { LiveKitSipBindingService } from "./livekit-sip-binding.service.js";
+import { carrierTrustKey, LiveKitSipIpTrunkService } from "./livekit-sip-ip-trunk.service.js";
+import { telephonyProviderSpec } from "./providers/telephony-provider-specs.js";
 import { TELEPHONY_NUMBER_PROVISION_JOB_KIND } from "./telephony-jobs.js";
 
 export { TELEPHONY_NUMBER_PROVISION_JOB_KIND } from "./telephony-jobs.js";
@@ -40,6 +42,7 @@ export class TelephonyProvisioningService {
     private readonly jobs: DurableJobService,
     private readonly bindings: LiveKitSipBindingService,
     private readonly carriers: CarrierNumberProvisioningService,
+    private readonly ipTrunks: LiveKitSipIpTrunkService,
   ) {}
 
   /**
@@ -73,6 +76,7 @@ export class TelephonyProvisioningService {
   private async provisionNumberLocked(orgId: string, phoneNumberId: string): Promise<NumberProvisionOutcome> {
     const [row] = await this.database.db.select({
       id: phoneNumbers.id,
+      provider: phoneNumbers.provider,
     }).from(phoneNumbers).where(and(
       eq(phoneNumbers.orgId, orgId),
       eq(phoneNumbers.id, phoneNumberId),
@@ -119,6 +123,24 @@ export class TelephonyProvisioningService {
         // repaired by the next one.
         retryable: applied.kind !== "absent",
       };
+    }
+
+    // A carrier that cannot present the binding's digest credential (Vobiz) reaches the rooms
+    // through a trunk that trusts its published addresses. That trunk is part of the SIP half:
+    // built and read back before the carrier is ever pointed at Acalys.
+    if (telephonyProviderSpec(row.provider)?.inboundSignalling) {
+      const { ipTrunkId } = await this.ipTrunks.ensure(bindingId, carrierTrustKey(row.provider));
+      const trusted = await this.ipTrunks.apply(ipTrunkId);
+      if (trusted.kind !== "ready") {
+        return {
+          phoneNumberId,
+          sip: trusted.kind === "degraded" ? "degraded" : "failed",
+          carrier: "absent",
+          ready: false,
+          code: `sip_ip_trunk_${trusted.kind}${"code" in trusted ? `:${trusted.code}` : ""}`,
+          retryable: trusted.kind === "degraded" || trusted.kind === "failed",
+        };
+      }
     }
 
     const carrier = await this.carriers.provision(orgId, phoneNumberId);

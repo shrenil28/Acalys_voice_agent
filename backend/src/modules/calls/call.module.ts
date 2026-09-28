@@ -20,12 +20,14 @@ import { InboundAdmissionService } from "./inbound-admission.service.js";
 import { InboundIngressService } from "./inbound/inbound-ingress.service.js";
 import { CarrierWebhookService } from "./inbound/carrier-webhook.service.js";
 import { CarrierEventLedgerService } from "./inbound/carrier-event-ledger.service.js";
+import { CarrierWebhookNonceService } from "./inbound/carrier-webhook-nonce.service.js";
 import { CarrierCallFactsService } from "../telephony/carrier-call-facts.service.js";
 import { InboundCallbackService } from "./inbound/inbound-callback.service.js";
 import { InboundRuntimeBridgeService } from "./inbound/inbound-runtime-bridge.service.js";
 import { CarrierWebhookController } from "./inbound/carrier-webhook.controller.js";
 import { TelnyxCarrierEventsController } from "./inbound/telnyx-carrier-events.controller.js";
 import { PlivoCarrierEventsController } from "./inbound/plivo-carrier-events.controller.js";
+import { VobizCarrierEventsController } from "./inbound/vobiz-carrier-events.controller.js";
 import {
   INBOUND_TELEPHONY_TRANSPORT,
   selectInboundTelephonyTransport,
@@ -46,7 +48,7 @@ import { CallLifecycleModule } from "./call-lifecycle.module.js";
     DashboardCallController,
     DashboardCallLogsController,
     DashboardCallFilterOptionHydrationController, CarrierWebhookController, TelnyxCarrierEventsController,
-    PlivoCarrierEventsController],
+    PlivoCarrierEventsController, VobizCarrierEventsController],
   providers: [
     CallService,
     InboundAdmissionService,
@@ -68,6 +70,7 @@ import { CallLifecycleModule } from "./call-lifecycle.module.js";
     },
     InboundCallbackService,
     CarrierEventLedgerService,
+    CarrierWebhookNonceService,
     CarrierCallFactsService,
     InboundRuntimeBridgeService,
     CallSquadUniverseService,

@@ -146,6 +146,25 @@ describe("Phone number backend integration", () => {
     });
   });
 
+  it("imports a Vobiz number, telling the customer to turn on callback signing", async () => {
+    catalogMocks.fetchProviderCatalog.mockResolvedValueOnce([catalogEntry("vobiz", available)]);
+    const create = vi.fn<(input: unknown, key: string) => Promise<void>>(async () => undefined);
+    render(<ImportPhoneNumberModal onClose={vi.fn()} onCreate={create} />);
+    fireEvent.click(screen.getByRole("button", { name: "Import Vobiz" }));
+    fireEvent.change(await screen.findByLabelText("Vobiz Phone Number"), { target: { value: "+918012345678" } });
+    fireEvent.change(screen.getByLabelText("Auth ID"), { target: { value: "MA_PU0XU668" } });
+    const token = screen.getByLabelText("Auth Token") as HTMLInputElement;
+    expect(token.type).toBe("password");
+    expect(document.body.textContent).toContain("callback credentials are set in its console");
+    fireEvent.change(token, { target: { value: "ZmE2YjM5NjQtNjhhNi00YTI1LWI4ZTM" } });
+    fireEvent.click(screen.getByRole("button", { name: "Import from Vobiz" }));
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(create.mock.calls[0]?.[0]).toEqual({
+      provider: "vobiz", number: "+918012345678", label: "", smsEnabled: false,
+      authId: "MA_PU0XU668", authToken: "ZmE2YjM5NjQtNjhhNi00YTI1LWI4ZTM",
+    });
+  });
+
   it("lists the Indian carriers in the rail, and hides their forms until the server offers them", async () => {
     render(<ImportPhoneNumberModal onClose={vi.fn()} onCreate={vi.fn()} />);
     for (const name of ["Import Exotel", "Import Vobiz", "Import Plivo", "Import Cloudonix", "Connect Asterisk"]) {
@@ -154,6 +173,9 @@ describe("Phone number backend integration", () => {
     fireEvent.click(screen.getByRole("button", { name: "Import Exotel" }));
     await waitFor(() => expect(screen.getByRole("status").textContent).toBeTruthy());
     expect(screen.queryByLabelText("Exotel Phone Number")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Import Vobiz" }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBeTruthy());
+    expect(screen.queryByLabelText("Vobiz Phone Number")).toBeNull();
   });
 
   it("hides credential fields for a catalogued carrier that is not certified", async () => {

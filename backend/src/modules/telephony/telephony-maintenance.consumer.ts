@@ -5,6 +5,7 @@ import { DurableJobService, type DurableJobClaim } from "../durable-jobs/durable
 import { InboundCallbackService } from "../calls/inbound/inbound-callback.service.js";
 import { InboundRuntimeBridgeService } from "../calls/inbound/inbound-runtime-bridge.service.js";
 import { CarrierEventLedgerService } from "../calls/inbound/carrier-event-ledger.service.js";
+import { CarrierWebhookNonceService } from "../calls/inbound/carrier-webhook-nonce.service.js";
 import { CarrierCallFactsService } from "./carrier-call-facts.service.js";
 import {
   TELEPHONY_NUMBER_PROVISION_JOB_KIND, TelephonyProvisioningService,
@@ -36,7 +37,7 @@ import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.servi
  *    dispatch rule deleted -- is discovered by us rather than by a caller.
  * 3. Settling admissions the carrier never came back about, and calls that were answered and
  *    then never bridged.
- * 4. Purging carrier ledger events past their retention.
+ * 4. Purging carrier ledger events and callback nonces past their retention.
  * 5. Reading ended phone Calls' carrier records: final duration, answered-by and price.
  *
  * ## Why none of this is a `setInterval` in the API
@@ -62,6 +63,7 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     private readonly bridge: InboundRuntimeBridgeService,
     private readonly outbound: OutboundTrunkBindingService,
     private readonly carrierEvents: CarrierEventLedgerService,
+    private readonly carrierNonces: CarrierWebhookNonceService,
     private readonly carrierFacts: CarrierCallFactsService,
     private readonly applications: CarrierApplicationService,
     private readonly telnyx: TelnyxCallControlService,
@@ -146,6 +148,10 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     const purged = await this.carrierEvents.purgeExpired(1_000);
     if (purged > 0) {
       this.logger.log({ event: "carrier_events_purged", component: "telephony_maintenance_consumer", purged });
+    }
+    const nonces = await this.carrierNonces.purgeExpired(1_000);
+    if (nonces > 0) {
+      this.logger.log({ event: "carrier_nonces_purged", component: "telephony_maintenance_consumer", purged: nonces });
     }
   }
 

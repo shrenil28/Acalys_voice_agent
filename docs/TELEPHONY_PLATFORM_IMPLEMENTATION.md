@@ -587,9 +587,55 @@ applies some form of this rule.
     room no call froze refuses the job.
   - **Hardening owed.** End a stray SIP participant in such a room promptly.
   - **Certification.** Confirm LiveKit prefers the address trunk for the carrier's source IPs.
-- [ ] Vobiz voice (Plivo-shaped API at api.vobiz.ai, `X-Auth-ID`/`X-Auth-Token`). Its V3
-  signature covers only the URL and a nonce, never the body, so a callback is a signal
-  confirmed through the Call API before it is trusted.
+- [ ] Vobiz voice, in slices (Plivo-shaped API at `api.vobiz.ai/api/v1`, `X-Auth-ID` and
+  `X-Auth-Token` headers).
+  - [x] Accounts and credential validation. Auth IDs are `MA_…`/`SA_…`; the underscore keeps
+    them apart from Plivo's identically-named document. `GET /auth/me` must name the same
+    account and must not report it disabled.
+  - [x] Inbound voice, numbers and cost.
+    - **Signature.** V3 is HMAC-SHA256 over `URL + "." + nonce` (20-digit nonce). It never
+      covers the body.
+    - **Replay guard.** Migration 0128, `carrier_webhook_nonces`. A nonce is single-use,
+      bound on first sight to a digest of the whole request. The same request again is a
+      redelivery; the same nonce on another request is refused. Nonces are claimed only after
+      the signature verifies, and purged after 90 days by maintenance. The adapter contract
+      carries this as an optional `replayGuard`; the per-number (Twilio) path refuses one.
+    - **Confirmation.** The answer route requires the call to be live on the account (`GET
+      Call/{uuid}/?status=live`), inbound, to and from the numbers claimed. Only then is
+      anything committed or a room address released. A call no longer live is declined; an
+      unreachable API gives 503.
+    - **Hangup.** Accepted only once the API no longer reports the call live; otherwise 503,
+      and Vobiz retries (up to 3 times).
+    - **Dial callback.** `DialAnswer`/`DialConnected` settle answered. A `DialHangup` with a
+      never-connected cause settles not answered; any other `DialHangup` is ignored.
+    - **Media.** Vobiz XML dials the room URI with no credentials and no `callerId`. The number
+      becomes SIP-ready only after the address-trusted trunk for `carrier:vobiz` is built and
+      read back (`TelephonyProvisioningService`), before the carrier is touched. The answer
+      route is also gated on that trunk being ready, both before admission and on the frozen
+      binding.
+    - **Application.** `vobiz-app.v1`: answer and hangup at Acalys' routes (POST), no fallback,
+      enabled, never a default app, no public SIP URI. Vobiz's list has no name filter, so
+      Acalys pages through every application; a scan that cannot finish fails closed.
+    - **Numbers.** Attach and detach through `numbers/{e164}/application`. Only a number whose
+      `account_id` is this account counts (a main account also lists its subaccounts').
+      Active means `status=active`, voice enabled and not blocked.
+    - **Cost.** From the CDR (`GET cdr/{uuid}`, `total_cost` in the account's currency, INR),
+      never from the form. A found CDR is final, including a price of zero.
+    - **Setup signal.** Vobiz signs callbacks only once callback credentials are set in its
+      console. An unsigned callback is refused like any forgery, but logged as
+      `vobiz_callback_unsigned` (no values). The dashboard hint tells the customer.
+    - **Certification owed.**
+      - Signature headers present with console credentials set, and whether a retry reuses its
+        nonce.
+      - `To`/`From` format on callbacks and on the live-call API.
+      - Live-call API returns 404 promptly after hangup.
+      - Refusal with `<Hangup>` first is unbilled.
+      - `fallback_answer_url: null` accepted on update.
+      - Token length at least 16.
+      - `<User>` URI with `;transport=tcp` accepted.
+      - LiveKit selects the address trunk for Vobiz's IPs.
+      - Account IP-auth (`ip_auth_enabled`) does not block Acalys' API calls.
+  - [ ] Outbound calling through Vobiz SIP trunks.
 - [ ] Exotel voice (India).
 - [ ] Cloudonix voice.
 - [ ] Asterisk (ARI) track.

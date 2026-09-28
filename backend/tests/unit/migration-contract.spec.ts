@@ -1401,3 +1401,15 @@ describe("Address-trusted LiveKit trunks migration (0127)", () => {
     expect(ipTrunksSql).toContain("a retired address trunk is immutable");
   });
 });
+
+const noncesSql = await readMigration("0128_carrier_webhook_nonces.sql");
+
+describe("Carrier webhook nonces migration (0128)", () => {
+  it("keys a nonce by carrier account, binds it to one request digest, and keeps no body", () => {
+    expect(noncesSql).toContain("PRIMARY KEY (provider, account_identifier, nonce)");
+    expect(noncesSql).toContain("request_digest text NOT NULL CHECK (request_digest ~ '^[0-9a-f]{64}$')");
+    expect(noncesSql).toContain("CHECK (retain_until > first_seen_at)");
+    expect(noncesSql).toContain("ON carrier_webhook_nonces (retain_until)");
+    expect(noncesSql).not.toMatch(/\b(body|params|phone|number|secret)\b\s+(text|jsonb)/);
+  });
+});

@@ -4,6 +4,7 @@ import { Database } from "../../../common/db/database.js";
 import { inboundCallAdmissions, phoneNumbers, telephonyCarrierApplications } from "../../../common/db/schema.js";
 import { env } from "../../../config/env.js";
 import { TelephonyCarrierCredentialResolver } from "../../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
+import { CarrierWebhookNonceService } from "./carrier-webhook-nonce.service.js";
 import {
   carrierApplicationBinding,
   carrierWebhookAdapterFactory,
@@ -90,6 +91,7 @@ export class CarrierWebhookService {
   constructor(
     private readonly database: Database,
     private readonly credentials: TelephonyCarrierCredentialResolver,
+    private readonly nonces: CarrierWebhookNonceService,
   ) {}
 
   /**
@@ -170,6 +172,8 @@ export class CarrierWebhookService {
       params: input.params,
     });
     if (authenticated.kind !== "authenticated") return { kind: "rejected" };
+    // Per-number carriers sign what they send; one that needs a replay guard is not routed here.
+    if (authenticated.replayGuard) return { kind: "rejected" };
     const event = authenticated.event;
     if (event.provider !== input.provider || event.kind !== input.eventKind) return { kind: "rejected" };
 
@@ -245,6 +249,16 @@ export class CarrierWebhookService {
 
     const authenticated = await adapterFactory(resolved.credentials).authenticateAndNormalize(input.request);
     if (authenticated.kind === "rejected") return { kind: "rejected" };
+    // A signature that does not cover the body is single-use: its nonce stays bound to the first
+    // request that carried it. Claimed only once the signature verified, so a forgery writes nothing.
+    if (authenticated.replayGuard) {
+      const claim = await this.nonces.claim({
+        provider: input.provider,
+        accountIdentifier: credentialSpec.accountIdentifier(resolved.credentials),
+        guard: authenticated.replayGuard,
+      });
+      if (claim === "conflict") return { kind: "rejected" };
+    }
     if (authenticated.kind === "authenticated_ignored") return { kind: "ignored" };
     const event = authenticated.event;
     if (event.provider !== input.provider
