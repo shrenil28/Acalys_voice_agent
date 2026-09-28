@@ -1372,3 +1372,21 @@ describe("Carrier cost parts migration (0122)", () => {
     expect(costPartsSql).toContain("'provider_unsupported', 'cost_parts_inconsistent'");
   });
 });
+
+const readMigration = (name: string) => readFile(new URL(`../../migrations/${name}`, import.meta.url), "utf8");
+const [plivoApplicationsSql, registrationCarriersSql, plivoTrunkSql] = await Promise.all([
+  readMigration("0124_carrier_applications_plivo.sql"),
+  readMigration("0125_phone_number_registration_carriers.sql"),
+  readMigration("0126_outbound_trunk_plivo.sql"),
+]);
+
+describe("Provider breadth migrations (0124-0126)", () => {
+  it("admits Plivo and Vobiz applications, every catalogued carrier's numbers, and Plivo's trunk marker", () => {
+    expect(plivoApplicationsSql).toContain("CHECK (provider_key IN ('telnyx', 'plivo', 'vobiz'))");
+    expect(registrationCarriersSql).toContain("provider IN ('twilio', 'vonage', 'telnyx', 'plivo', 'vobiz', 'exotel', 'cloudonix', 'asterisk')");
+    // The credential-survival rule of 0104 is kept whole.
+    expect(registrationCarriersSql).toContain("OR telephony_provider_account_id IS NOT NULL");
+    expect(plivoTrunkSql).toContain("(provider_key = 'plivo' AND carrier_domain_name = 'zt.plivo.com')");
+    expect(plivoTrunkSql).toContain("(provider_key = 'twilio' AND carrier_domain_name ~ '^acalys-[0-9a-f]{24}\\.pstn\\.twilio\\.com$')");
+  });
+});

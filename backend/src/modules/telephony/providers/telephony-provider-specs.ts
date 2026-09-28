@@ -154,6 +154,9 @@ const PLIVO: TelephonyProviderSpec = {
     numberProvisioning: { status: "implemented" },
     inboundVoice: { status: "implemented" },
     voiceStatusCallbacks: { status: "implemented" },
+    // Zentrunk outbound: a trunk-and-credential pair per generation; LiveKit dials its domain.
+    sipTermination: { status: "implemented" },
+    outboundVoice: { status: "implemented" },
   },
 };
 

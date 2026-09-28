@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomInt } from "node:crypto";
 import { getCountries, getCountryCallingCode, type CountryCode } from "libphonenumber-js";
 
 /**
@@ -92,6 +92,13 @@ export type OutboundTrunkSpecInput = {
 /** Telnyx's SIP registrar: the address LiveKit dials for every Telnyx credential connection. */
 export const TELNYX_TERMINATION_HOST = "sip.telnyx.com";
 
+/**
+ * Plivo gives every Zentrunk trunk its own `<id>.zt.plivo.com` domain, and a binding creates one
+ * trunk per credential generation, so the address LiveKit dials is known only once the trunk
+ * exists. The binding records this fixed marker; the Plivo pass resolves the real domain.
+ */
+export const PLIVO_TERMINATION_MARKER = "zt.plivo.com";
+
 function digest(label: string, bindingId: string): string {
   return createHash("sha256").update(`${label}:${bindingId}`, "utf8").digest("hex");
 }
@@ -130,6 +137,7 @@ export function carrierCredentialListFriendlyName(bindingId: string): string {
  */
 export function carrierTerminationDomain(bindingId: string, provider = "twilio"): string {
   if (provider === "telnyx") return TELNYX_TERMINATION_HOST;
+  if (provider === "plivo") return PLIVO_TERMINATION_MARKER;
   return `acalys-${digest("acalys-outbound-domain", bindingId).slice(0, 24)}.pstn.twilio.com`;
 }
 
@@ -166,18 +174,22 @@ export function destinationsForCallingCodes(callingCodes: readonly string[]): st
  */
 export function outboundCredentialUsername(bindingId: string, generation: number, provider = "twilio"): string {
   if (!Number.isInteger(generation) || generation < 1) throw new Error("Credential generation must be a positive integer.");
-  // Telnyx usernames are 4-32 letters and digits only.
+  // Telnyx usernames are 4-32 letters and digits; Plivo's 5-20 letters and digits.
+  const stem = digest("acalys-outbound-user", bindingId);
   const username = provider === "telnyx"
-    ? `acx${digest("acalys-outbound-user", bindingId).slice(0, 12)}g${generation}`
-    : `acx-${digest("acalys-outbound-user", bindingId).slice(0, 12)}-g${generation}`;
+    ? `acx${stem.slice(0, 12)}g${generation}`
+    : provider === "plivo"
+      ? `acx${stem.slice(0, 10)}g${generation}`
+      : `acx-${stem.slice(0, 12)}-g${generation}`;
+  if (provider === "plivo" && username.length > 20) throw new Error("Outbound credential generation is too large.");
   if (username.length > CARRIER_USERNAME_MAX) throw new Error("Outbound credential generation is too large.");
   return username;
 }
 
 /** Whether a carrier credential username is one this binding created, of any generation. */
 export function ownedCredentialGeneration(username: string, bindingId: string, provider = "twilio"): number | null {
-  const stem = digest("acalys-outbound-user", bindingId).slice(0, 12);
-  const prefix = provider === "telnyx" ? `acx${stem}g` : `acx-${stem}-g`;
+  const full = digest("acalys-outbound-user", bindingId);
+  const prefix = provider === "telnyx" ? `acx${full.slice(0, 12)}g` : provider === "plivo" ? `acx${full.slice(0, 10)}g` : `acx-${full.slice(0, 12)}-g`;
   if (!username.startsWith(prefix)) return null;
   const generation = username.slice(prefix.length);
   return /^[1-9][0-9]{0,8}$/.test(generation) ? Number(generation) : null;
@@ -192,8 +204,22 @@ export function livekitOutboundTrunkName(bindingId: string): string {
  * case. 144 random bits in hex, fenced by fixed characters that guarantee each class
  * regardless of what the random part happens to contain.
  */
-export function newOutboundSipPassword(): string {
+export function newOutboundSipPassword(provider = "twilio"): string {
+  if (provider === "plivo") {
+    // Plivo: 5-20 characters from letters, digits and ~!@#$%^&*()_+, at least one special.
+    // Sixteen random base62 characters (~95 bits), fenced by one of each required class.
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let random = "";
+    for (let index = 0; index < 16; index += 1) random += alphabet[randomInt(alphabet.length)];
+    return `A${random}z9!`;
+  }
   return `A${randomBytes(18).toString("hex")}z9`;
+}
+
+/** A Telnyx/Twilio-style password check, extended with Plivo's own rule. */
+export function isValidPlivoSipPassword(password: string): boolean {
+  return password.length >= 5 && password.length <= 20
+    && /^[A-Za-z0-9~!@#$%^&*()_+]+$/.test(password) && /[~!@#$%^&*()_+]/.test(password);
 }
 
 export function isValidCarrierSipPassword(password: string): boolean {
@@ -202,6 +228,7 @@ export function isValidCarrierSipPassword(password: string): boolean {
 
 export function desiredOutboundTrunkSpec(input: OutboundTrunkSpecInput): OutboundTrunkDesiredSpec {
   const telnyx = input.provider === "telnyx";
+  const plivo = input.provider === "plivo";
   const username = outboundCredentialUsername(input.bindingId, input.secretGeneration, input.provider);
   const domainName = carrierTerminationDomain(input.bindingId, input.provider);
   return {
@@ -211,13 +238,14 @@ export function desiredOutboundTrunkSpec(input: OutboundTrunkSpecInput): Outboun
       domainName,
       credentialListFriendlyName: carrierCredentialListFriendlyName(input.bindingId),
       credentialUsername: username,
-      transferMode: telnyx ? null : "enable-all",
+      transferMode: telnyx || plivo ? null : "enable-all",
       destinations: telnyx ? destinationsForCallingCodes(input.allowedCountryCodes ?? ["1"]) : null,
     },
     livekit: {
       name: livekitOutboundTrunkName(input.bindingId),
       metadata: outboundTrunkOwnershipMetadata(input.bindingId),
-      address: domainName,
+      // Plivo's is the current generation's trunk domain, resolved by the Plivo pass.
+      address: plivo ? "" : domainName,
       transport: "tcp",
       numbers: [...new Set(input.callerNumbers)].sort(),
       authUsername: username,

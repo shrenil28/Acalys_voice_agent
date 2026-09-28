@@ -62,6 +62,43 @@ export interface TelnyxTerminationPort {
   deleteCredential(id: string): Promise<void>;
 }
 
+/**
+ * The carrier half on Plivo Zentrunk: per credential generation, one credential (username and
+ * password) and one outbound trunk that authenticates with it. A Zentrunk trunk holds exactly one
+ * credential and has its own domain, so a rotation is a new trunk-and-credential pair beside the
+ * current one; LiveKit moves to the new domain and credential in one update, and only then is
+ * the old pair deleted.
+ */
+export type PlivoTrunkObservation = {
+  readonly id: string;
+  readonly name: string;
+  readonly domain: string;
+  readonly enabled: boolean;
+  readonly direction: string;
+  readonly credentialId: string | null;
+};
+
+export type PlivoCredentialObservation = {
+  readonly id: string;
+  readonly name: string;
+  readonly username: string;
+};
+
+export interface PlivoTerminationPort {
+  /** Trunks whose name starts with `namePrefix` exactly. */
+  listTrunks(namePrefix: string): Promise<PlivoTrunkObservation[]>;
+  createTrunk(input: { name: string; credentialId: string }): Promise<{ id: string }>;
+  /** Enable the trunk, keep it outbound, and point it at `credentialId`. */
+  repairTrunk(id: string, input: { credentialId: string }): Promise<void>;
+  deleteTrunk(id: string): Promise<void>;
+  /** Credentials whose name starts with `namePrefix` exactly. */
+  listCredentials(namePrefix: string): Promise<PlivoCredentialObservation[]>;
+  createCredential(input: { name: string; username: string; password: string }): Promise<{ id: string }>;
+  /** Plivo never returns a password, so a credential not yet credited is re-given it. */
+  setCredentialPassword(id: string, password: string): Promise<void>;
+  deleteCredential(id: string): Promise<void>;
+}
+
 /** The media half: one LiveKit outbound trunk, found by ownership metadata. */
 export interface LiveKitOutboundTrunkPort {
   observe(bindingId: string): Promise<OutboundTrunkObservation["livekit"]["trunk"]>;

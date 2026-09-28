@@ -70,8 +70,7 @@ describe("provider registry shape", () => {
     expect(PROVIDER_REGISTRY
       .filter((entry) => entry.phoneNumberCapabilities?.registration.available)
       .map((entry) => entry.providerKey).sort()).toEqual(["plivo", "telnyx", "twilio"]);
-    // Plivo answers inbound calls; its outbound path (Zentrunk) is a later slice.
-    expect(phoneNumberProviderCapabilities("plivo")).toMatchObject({ inboundVoice: true, outboundVoice: false, sms: false });
+    expect(phoneNumberProviderCapabilities("plivo")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(providerSupportsPhoneNumberRegistration("twilio")).toBe(true);
     expect(providerSupportsPhoneNumberRegistration("telnyx")).toBe(true);
     expect(phoneNumberProviderCapabilities("telnyx")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });

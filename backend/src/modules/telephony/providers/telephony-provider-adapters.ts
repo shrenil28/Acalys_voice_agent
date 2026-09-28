@@ -30,7 +30,8 @@ import { TwilioCallFactsAdapter } from "./twilio/twilio-call-facts.adapter.js";
 import type { CarrierUsagePort } from "./carrier-usage.port.js";
 import { TWILIO_VOICE_USAGE_CATEGORIES, TwilioUsageAdapter } from "./twilio/twilio-usage.adapter.js";
 import { TwilioWebhookAdapter } from "./twilio/twilio-webhook.adapter.js";
-import type { CarrierSipTerminationPort, TelnyxTerminationPort } from "../outbound/outbound-trunk.port.js";
+import type { CarrierSipTerminationPort, PlivoTerminationPort, TelnyxTerminationPort } from "../outbound/outbound-trunk.port.js";
+import { PlivoSipTerminationAdapter } from "./plivo/plivo-sip-termination.adapter.js";
 import { TelnyxSipTerminationAdapter } from "./telnyx/telnyx-sip-termination.adapter.js";
 import {
   TwilioSipTerminationAdapter,
@@ -84,8 +85,13 @@ export function telnyxTerminationFactory(): (credentials: TelephonyProviderCrede
   return (credentials) => new TelnyxSipTerminationAdapter(telnyxCredentials(credentials).apiKey);
 }
 
+/** Plivo termination is a Zentrunk trunk-and-credential pair per generation; its own port too. */
+export function plivoTerminationFactory(): (credentials: TelephonyProviderCredentials) => PlivoTerminationPort {
+  return (credentials) => new PlivoSipTerminationAdapter(plivoCredentials(credentials));
+}
+
 export function providersWithSipTerminationAdapter(): string[] {
-  return [...Object.keys(SIP_TERMINATION_ADAPTERS), "telnyx"];
+  return [...Object.keys(SIP_TERMINATION_ADAPTERS), "telnyx", "plivo"];
 }
 
 export type CarrierCallFactsFactory = (credentials: TelephonyProviderCredentials) => CarrierCallFactsPort;

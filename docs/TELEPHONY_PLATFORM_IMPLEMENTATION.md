@@ -555,9 +555,21 @@ applies some form of this rule.
       - `app_id: ""` detaches a number.
       - How Plivo handles a 503 from the answer URL.
       - `<Dial><User>` to a SIP URI with `;transport=tcp`.
-  - [ ] Slice 5: Zentrunk outbound. A trunk holds exactly one credential (username 5–20
-    alphanumeric; password 5–20 characters with a special character), so there is one trunk
-    and credential per generation for gap-free rotation.
+  - [x] Slice 5: Zentrunk outbound.
+    - **One pair per generation.** A trunk holds exactly one credential and has its own
+      `<id>.zt.plivo.com` domain, so each credential generation gets its own trunk and
+      credential: `acalys-outbound-<binding>-trunk:g<n>` and `…-auth:g<n>`.
+    - **Credentials.** Usernames are 5–20 letters and digits. The password is 20 characters,
+      with a special character (~95 random bits), generated per carrier.
+    - **Address.** LiveKit dials the current trunk's domain, resolved at apply time. The binding
+      records the marker `zt.plivo.com` (migration 0126).
+    - **Rotation.** Gap-free: the new pair is created beside the current one, LiveKit moves to the
+      new domain and credential in one update, then the old trunk and credential are deleted.
+      Teardown goes LiveKit, trunks, credentials.
+    - **Destinations.** Plivo's geo permissions are account-wide, so Acalys does not change them;
+      Acalys' own country policy still applies to every dial.
+    - **Transfers.** REFER is refused on Plivo calls (no `coldTransfer`); dial transfers work.
+    - **Matrix.** Plivo `sipTermination` and `outboundVoice` are implemented.
 - [ ] Vobiz voice (Plivo-shaped API at api.vobiz.ai, `X-Auth-ID`/`X-Auth-Token`). Its V3
   signature covers only the URL and a nonce, never the body, so a callback is a signal
   confirmed through the Call API before it is trusted.

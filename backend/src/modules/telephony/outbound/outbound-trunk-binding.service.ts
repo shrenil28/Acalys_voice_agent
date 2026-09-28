@@ -14,7 +14,11 @@ import { newId } from "../../../common/security/ids.js";
 import { LiveKitProjectResolver } from "../../runtime/livekit-project-resolver.service.js";
 import { decryptTelephonyProviderAccount } from "../../telephony-provider-accounts/telephony-provider-account-store.js";
 import { LiveKitSipAdminFactory, type SipBindingProjectIdentity } from "../livekit-sip-admin.factory.js";
-import { carrierSipTerminationFactory, telnyxTerminationFactory } from "../providers/telephony-provider-adapters.js";
+import {
+  carrierSipTerminationFactory,
+  plivoTerminationFactory,
+  telnyxTerminationFactory,
+} from "../providers/telephony-provider-adapters.js";
 import { readOutboundCallingPolicy } from "./outbound-calling-policy.js";
 import { telephonySupports, type TelephonyProviderCredentials } from "../providers/telephony-provider-specs.js";
 import {
@@ -30,6 +34,7 @@ import {
   OutboundTrunkUnavailableError,
   type CarrierSipTerminationPort,
   type LiveKitOutboundTrunkPort,
+  type PlivoTerminationPort,
   type TelnyxTerminationPort,
 } from "./outbound-trunk.port.js";
 import {
@@ -103,6 +108,10 @@ export class OutboundTrunkBindingService {
 
   livekit: LiveKitOutboundFactory = (identity) => this.admins.outboundForBinding(identity);
 
+  /** The Plivo carrier half. Replaceable in tests. */
+  plivoCarriers: (credentials: TelephonyProviderCredentials) => PlivoTerminationPort = (credentials) =>
+    plivoTerminationFactory()(credentials);
+
   /** The Telnyx carrier half. Replaceable in tests. */
   telnyxCarriers: (credentials: TelephonyProviderCredentials) => TelnyxTerminationPort = (credentials) => {
     const factory = telnyxTerminationFactory();
@@ -163,7 +172,7 @@ export class OutboundTrunkBindingService {
     if (current) return { bindingId: current.id, created: false };
 
     const id = newId("telephonyOutboundTrunkBinding");
-    const sealed = this.encryption.encrypt(newOutboundSipPassword(), outboundTrunkSecretAad(orgId, id));
+    const sealed = this.encryption.encrypt(newOutboundSipPassword(account.providerKey), outboundTrunkSecretAad(orgId, id));
     const revision = outboundTrunkSpecRevision(await this.specFor({
       id, orgId, providerKey: account.providerKey, secretGeneration: 1,
     }, await this.callerNumbers(orgId, accountId)));
@@ -205,6 +214,9 @@ export class OutboundTrunkBindingService {
       if (row.providerKey === "telnyx") {
         return row.deprovisionRequestedAt ? this.deprovisionTelnyxLocked(row) : this.applyTelnyxLocked(row);
       }
+      if (row.providerKey === "plivo") {
+        return row.deprovisionRequestedAt ? this.deprovisionPlivoLocked(row) : this.applyPlivoLocked(row);
+      }
       return row.deprovisionRequestedAt ? this.deprovisionLocked(row) : this.applyLocked(row);
     });
   }
@@ -222,7 +234,7 @@ export class OutboundTrunkBindingService {
         throw new ApiError(409, "TELEPHONY_OUTBOUND_TRUNK_NOT_ACTIVE", "The outbound trunk binding is not active.");
       }
       const generation = row.secretGeneration + 1;
-      const sealed = this.encryption.encrypt(newOutboundSipPassword(), outboundTrunkSecretAad(row.orgId, row.id));
+      const sealed = this.encryption.encrypt(newOutboundSipPassword(row.providerKey), outboundTrunkSecretAad(row.orgId, row.id));
       const revision = outboundTrunkSpecRevision(await this.specFor(
         { ...row, secretGeneration: generation },
         await this.callerNumbers(row.orgId, row.telephonyProviderAccountId),
@@ -594,6 +606,155 @@ export class OutboundTrunkBindingService {
     }
   }
 
+  /**
+   * Converge a Plivo binding: the current generation's credential, its trunk, LiveKit on that
+   * trunk's domain, then retire older generations' trunks and credentials -- in that order, so
+   * LiveKit never dials a trunk or presents a credential Plivo has already forgotten.
+   */
+  private async applyPlivoLocked(row: Row): Promise<OutboundTrunkOutcome> {
+    try {
+      const callerNumbers = await this.callerNumbers(row.orgId, row.telephonyProviderAccountId);
+      if (callerNumbers.length === 0) {
+        await this.requestDeprovision(row.id);
+        const refreshed = await this.read(row.id);
+        return refreshed ? this.deprovisionPlivoLocked(refreshed) : { kind: "absent" };
+      }
+      const spec = await this.specFor(row, callerNumbers);
+      const revision = outboundTrunkSpecRevision(spec);
+      if (revision !== row.desiredRevision) {
+        await this.update(row.id, { desiredRevision: revision, ...(row.status === "ready" ? { status: "provisioning" as const } : {}) });
+      }
+      const plivo = this.plivoCarriers(await this.accountCredentials(row));
+      const livekit = await this.livekitPort(row);
+      const password = this.decryptPassword(row);
+      const names = plivoNames(row.id);
+      const currentName = names.generation(row.secretGeneration);
+      const observe = async () => ({
+        trunks: await plivo.listTrunks(names.trunkPrefix),
+        credentials: await plivo.listCredentials(names.credentialPrefix),
+        livekit: await livekit.observe(row.id),
+      });
+      /** The spec with the current generation's trunk domain as LiveKit's address. */
+      const resolved = (domain: string): OutboundTrunkDesiredSpec => ({ ...spec, livekit: { ...spec.livekit, address: domain } });
+      const drift = (state: Awaited<ReturnType<typeof observe>>): string[] => {
+        const credential = state.credentials.find((entry) => entry.name === currentName.credential);
+        const trunk = state.trunks.find((entry) => entry.name === currentName.trunk);
+        const problems: string[] = [];
+        if (!credential) problems.push("carrier_credential_absent");
+        else if (credential.username !== spec.carrier.credentialUsername) problems.push("carrier_credential_username");
+        if (!trunk) problems.push("carrier_trunk_absent");
+        else {
+          if (!trunk.enabled) problems.push("carrier_trunk_disabled");
+          if (trunk.direction !== "outbound") problems.push("carrier_trunk_direction");
+          if (!credential || trunk.credentialId !== credential.id) problems.push("carrier_credential_list_detached");
+        }
+        return [...problems, ...livekitTrunkMismatches(resolved(trunk?.domain ?? ""), state.livekit, row.id)];
+      };
+
+      let state = await observe();
+      const older = (name: string, prefix: string) => {
+        const generation = /:g([1-9][0-9]{0,8})$/.exec(name)?.[1];
+        return name.startsWith(prefix) && generation !== undefined && Number(generation) < row.secretGeneration;
+      };
+      if (drift(state).length === 0 && row.status === "ready" && row.observedRevision === revision
+        && row.carrierSecretGeneration === row.secretGeneration && row.livekitSecretGeneration === row.secretGeneration
+        && !state.trunks.some((entry) => older(entry.name, names.trunkPrefix))
+        && !state.credentials.some((entry) => older(entry.name, names.credentialPrefix))) {
+        await this.update(row.id, { lastReconciledAt: sql`clock_timestamp()` });
+        return { kind: "ready", bindingId: row.id };
+      }
+      await this.update(row.id, { status: "provisioning", failureCode: null });
+
+      // -- Carrier half: the credential, then the trunk that authenticates with it. -----------
+      let credential = state.credentials.find((entry) => entry.name === currentName.credential);
+      if (!credential) {
+        const { id } = await plivo.createCredential({ name: currentName.credential, username: spec.carrier.credentialUsername, password });
+        credential = { id, name: currentName.credential, username: spec.carrier.credentialUsername };
+        await this.update(row.id, { carrierCredentialListSid: id });
+      } else {
+        if (credential.username !== spec.carrier.credentialUsername) throw new PassFailure("carrier_credential_username_taken", false);
+        if (row.carrierSecretGeneration !== row.secretGeneration) await plivo.setCredentialPassword(credential.id, password);
+      }
+      let trunk = state.trunks.find((entry) => entry.name === currentName.trunk);
+      if (!trunk) {
+        const { id } = await plivo.createTrunk({ name: currentName.trunk, credentialId: credential.id });
+        await this.update(row.id, { carrierTrunkSid: id });
+      } else if (!trunk.enabled || trunk.direction !== "outbound" || trunk.credentialId !== credential.id) {
+        await plivo.repairTrunk(trunk.id, { credentialId: credential.id });
+      }
+      await this.recordGeneration(row.id, "carrierSecretGeneration", row.secretGeneration);
+      state = await observe();
+      trunk = state.trunks.find((entry) => entry.name === currentName.trunk);
+      if (!trunk) throw new PassFailure("carrier_objects_not_observable", true);
+
+      // -- LiveKit onto the current trunk's domain and credential. -----------------------------
+      const target = resolved(trunk.domain);
+      if (!state.livekit) {
+        const { id } = await livekit.create(target, password);
+        await this.update(row.id, { livekitTrunkId: id });
+      } else if (row.livekitSecretGeneration !== row.secretGeneration || livekitTrunkMismatches(target, state.livekit, row.id).length > 0) {
+        await livekit.update(state.livekit.id, target, password);
+      }
+      await this.recordGeneration(row.id, "livekitSecretGeneration", row.secretGeneration);
+
+      // -- Retire older generations: trunks first, then the credentials they used. ------------
+      for (const entry of state.trunks) {
+        if (older(entry.name, names.trunkPrefix)) await this.absentIsDone(() => plivo.deleteTrunk(entry.id));
+      }
+      for (const entry of state.credentials) {
+        if (older(entry.name, names.credentialPrefix)) await this.absentIsDone(() => plivo.deleteCredential(entry.id));
+      }
+
+      state = await observe();
+      const remaining = drift(state);
+      const current = state.trunks.find((entry) => entry.name === currentName.trunk);
+      const currentCredential = state.credentials.find((entry) => entry.name === currentName.credential);
+      if (remaining.length > 0 || !current || !currentCredential || !state.livekit) {
+        const code = `drift:${remaining[0] ?? "carrier_trunk_absent"}`;
+        await this.update(row.id, { status: "degraded", failureCode: code, lastReconciledAt: sql`clock_timestamp()` });
+        return { kind: "degraded", bindingId: row.id, code };
+      }
+      await this.update(row.id, {
+        status: "ready",
+        observedRevision: revision,
+        failureCode: null,
+        carrierTrunkSid: current.id,
+        carrierCredentialListSid: currentCredential.id,
+        livekitTrunkId: state.livekit.id,
+        lastReconciledAt: sql`clock_timestamp()`,
+      });
+      return { kind: "ready", bindingId: row.id };
+    } catch (error) {
+      return this.fail(row.id, error);
+    }
+  }
+
+  /** LiveKit first, then every owned trunk, then every owned credential; each confirmed absent. */
+  private async deprovisionPlivoLocked(row: Row): Promise<OutboundTrunkOutcome> {
+    try {
+      const plivo = this.plivoCarriers(await this.accountCredentials(row));
+      const livekit = await this.livekitPort(row);
+      const names = plivoNames(row.id);
+      const livekitTrunk = await livekit.observe(row.id);
+      if (livekitTrunk) await this.absentIsDone(() => livekit.delete(livekitTrunk.id));
+      for (const entry of await plivo.listTrunks(names.trunkPrefix)) await this.absentIsDone(() => plivo.deleteTrunk(entry.id));
+      for (const entry of await plivo.listCredentials(names.credentialPrefix)) {
+        await this.absentIsDone(() => plivo.deleteCredential(entry.id));
+      }
+      if (await livekit.observe(row.id) || (await plivo.listTrunks(names.trunkPrefix)).length > 0
+        || (await plivo.listCredentials(names.credentialPrefix)).length > 0) {
+        throw new PassFailure("outbound_trunk_teardown_incomplete", true);
+      }
+      await this.update(row.id, {
+        status: "deleted", deletedAt: sql`clock_timestamp()`, failureCode: null,
+        sipPasswordCiphertext: null, sipPasswordIv: null, sipPasswordTag: null, sipPasswordKeyVersion: null,
+      });
+      return { kind: "deleted", bindingId: row.id };
+    } catch (error) {
+      return this.fail(row.id, error);
+    }
+  }
+
   private olderGeneration(name: string, row: Row): boolean {
     const generation = ownedTelnyxConnectionGeneration(name, row.id);
     return generation !== null && generation < row.secretGeneration;
@@ -750,4 +911,15 @@ function classify(error: unknown): { code: string; retryable: boolean } {
   // An object vanished mid-pass: the world changed under us; the next pass re-observes.
   if (error instanceof OutboundTrunkObjectGoneError) return { code: "outbound_trunk_state_changed", retryable: true };
   return { code: "outbound_trunk_reconcile_failed", retryable: true };
+}
+
+/** Names a Plivo binding's objects carry: the ownership claim, one pair per generation. */
+function plivoNames(bindingId: string) {
+  const trunkPrefix = `acalys-outbound-${bindingId}-trunk:g`;
+  const credentialPrefix = `acalys-outbound-${bindingId}-auth:g`;
+  return {
+    trunkPrefix,
+    credentialPrefix,
+    generation: (generation: number) => ({ trunk: `${trunkPrefix}${generation}`, credential: `${credentialPrefix}${generation}` }),
+  };
 }
