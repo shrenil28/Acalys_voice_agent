@@ -3,6 +3,7 @@ import {
   TelnyxNumberAdminAdapter,
   telnyxNumberMismatches,
   telnyxNumberRevision,
+  telnyxDiversions,
   type TelnyxNumberRecord,
 } from "../../src/modules/telephony/providers/telnyx/telnyx-number-admin.adapter.js";
 import {
@@ -16,7 +17,7 @@ function respond(status: number, body: unknown = {}): Response {
 }
 
 function record(overrides: Partial<TelnyxNumberRecord> = {}): TelnyxNumberRecord {
-  return {
+  const base = {
     id: "1293384261075731499",
     phoneNumber: "+14155550123",
     status: "active",
@@ -25,6 +26,7 @@ function record(overrides: Partial<TelnyxNumberRecord> = {}): TelnyxNumberRecord
     forwarding: { enabled: true, forwardsTo: "", type: "" },
     ...overrides,
   };
+  return { ...base, diversions: telnyxDiversions(base), active: base.status === "active" };
 }
 
 /** A Telnyx account holding the listed numbers, answering list, voice and update requests. */
@@ -76,6 +78,8 @@ describe("the Telnyx number adapter", () => {
       connectionId: "app-1",
       translatedNumber: "",
       forwarding: { enabled: true, forwardsTo: "+14155559999", type: "on-failure" },
+      diversions: ["call_forwarding"],
+      active: true,
     });
     expect(decodeURIComponent(calls[0]!.url)).toContain("filter[phone_number]=14155550123");
     expect(calls[1]!.url).toBe("https://api.telnyx.com/v2/phone_numbers/7/voice");

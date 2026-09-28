@@ -16,6 +16,7 @@ import {
 import type {
   CarrierEventEvidence,
   CarrierWebhookEventKind,
+  CarrierWebhookRequest,
   NormalizedCarrierWebhookEvent,
 } from "../../telephony/providers/carrier-webhook-adapter.js";
 
@@ -217,14 +218,14 @@ export class CarrierWebhookService {
   async authenticateApplicationEvent(input: {
     provider: string;
     applicationId: string;
-    rawBody: Buffer;
-    headers: Readonly<Record<string, string | undefined>>;
-    receivedAt: Date;
+    /** The request as it arrived: a signed body (Telnyx) or a URL-signed form (Plivo). */
+    request: CarrierWebhookRequest;
   }): Promise<ApplicationEventAuthenticationResult> {
     if (!telephonySupports(input.provider, "webhookAuthentication")) return { kind: "rejected" };
     const adapterFactory = carrierWebhookAdapterFactory(input.provider);
     const credentialSpec = telephonyCredentialSpec(input.provider);
-    if (!adapterFactory || !credentialSpec || !carrierApplicationBinding(input.provider)) return { kind: "rejected" };
+    const binding = carrierApplicationBinding(input.provider);
+    if (!adapterFactory || !credentialSpec || !binding) return { kind: "rejected" };
 
     // A retiring application still hears about the calls already on it; a deleted one does not.
     const [application] = await this.database.db.select({
@@ -242,19 +243,14 @@ export class CarrierWebhookService {
     const resolved = await this.credentials.resolveAccount(application.orgId, input.provider, application.accountId);
     if (!resolved || resolved.source !== "account") return { kind: "rejected" };
 
-    const authenticated = await adapterFactory(resolved.credentials).authenticateAndNormalize({
-      form: "signed_body",
-      rawBody: input.rawBody,
-      headers: input.headers,
-      receivedAt: input.receivedAt,
-    });
+    const authenticated = await adapterFactory(resolved.credentials).authenticateAndNormalize(input.request);
     if (authenticated.kind === "rejected") return { kind: "rejected" };
     if (authenticated.kind === "authenticated_ignored") return { kind: "ignored" };
     const event = authenticated.event;
     if (event.provider !== input.provider
       || event.kind === "call_refer"
       || event.accountIdentifier !== credentialSpec.accountIdentifier(resolved.credentials)
-      || event.carrierApplicationId !== application.remoteApplicationId) {
+      || (binding.eventsNameApplication && event.carrierApplicationId !== application.remoteApplicationId)) {
       return { kind: "rejected" };
     }
 

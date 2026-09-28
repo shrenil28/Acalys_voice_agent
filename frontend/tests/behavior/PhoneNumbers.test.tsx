@@ -125,6 +125,37 @@ describe("Phone number backend integration", () => {
     });
   });
 
+  it("imports a Plivo number through its declared credential fields", async () => {
+    catalogMocks.fetchProviderCatalog.mockResolvedValueOnce([catalogEntry("plivo", available)]);
+    const create = vi.fn<(input: unknown, key: string) => Promise<void>>(async () => undefined);
+    render(<ImportPhoneNumberModal onClose={vi.fn()} onCreate={create} />);
+    fireEvent.click(screen.getByRole("button", { name: "Import Plivo" }));
+    fireEvent.change(await screen.findByLabelText("Plivo Phone Number"), { target: { value: "+918012345678" } });
+    fireEvent.change(screen.getByLabelText("Auth ID"), { target: { value: " MA2025RK4E639VJFZAGV " } });
+    const submit = screen.getByRole("button", { name: "Import from Plivo" }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    const token = screen.getByLabelText("Auth Token") as HTMLInputElement;
+    expect(token.type).toBe("password");
+    fireEvent.change(token, { target: { value: "ZmE2YjM5NjQtNjhhNi00YTI1LWI4ZTM" } });
+    expect(submit.disabled).toBe(false);
+    fireEvent.click(submit);
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(create.mock.calls[0]?.[0]).toEqual({
+      provider: "plivo", number: "+918012345678", label: "", smsEnabled: false,
+      authId: "MA2025RK4E639VJFZAGV", authToken: "ZmE2YjM5NjQtNjhhNi00YTI1LWI4ZTM",
+    });
+  });
+
+  it("lists the Indian carriers in the rail, and hides their forms until the server offers them", async () => {
+    render(<ImportPhoneNumberModal onClose={vi.fn()} onCreate={vi.fn()} />);
+    for (const name of ["Import Exotel", "Import Vobiz", "Import Plivo", "Import Cloudonix", "Connect Asterisk"]) {
+      expect(screen.getByRole("button", { name })).toBeTruthy();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Import Exotel" }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBeTruthy());
+    expect(screen.queryByLabelText("Exotel Phone Number")).toBeNull();
+  });
+
   it("hides credential fields for a catalogued carrier that is not certified", async () => {
     render(<ImportPhoneNumberModal onClose={vi.fn()} onCreate={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Import Vonage" }));

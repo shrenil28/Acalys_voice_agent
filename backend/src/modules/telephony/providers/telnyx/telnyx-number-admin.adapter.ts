@@ -1,4 +1,10 @@
-import { createHash } from "node:crypto";
+import {
+  applicationNumberMismatches,
+  applicationNumberRevision,
+  type ApplicationNumberDesired,
+  type ApplicationRoutedNumber,
+  type ApplicationRoutedNumberAdmin,
+} from "../../carrier-application/application-number.js";
 import {
   CarrierNumberGoneError,
   CarrierPermissionError,
@@ -16,40 +22,34 @@ import { TelnyxApi, TelnyxApiError, telnyxData, telnyxList, type TelnyxApiOption
  * number, so the call would no longer match its registration). Both must be off for a number to
  * be ready, the same way a Twilio number's fallback URL and application must be empty.
  */
-export type TelnyxNumberRecord = {
-  readonly id: string;
-  readonly phoneNumber: string;
-  readonly status: string;
-  readonly connectionId: string;
+export type TelnyxNumberRecord = ApplicationRoutedNumber & {
   readonly translatedNumber: string;
   readonly forwarding: { readonly enabled: boolean; readonly forwardsTo: string; readonly type: string };
 };
 
-/** `connectionId` is the owned application's carrier id, or "" to detach the number. */
-export type TelnyxNumberDesired = { readonly connectionId: string };
+export type TelnyxNumberDesired = ApplicationNumberDesired;
 
 export function telnyxNumberRevision(desired: TelnyxNumberDesired): string {
-  return createHash("sha256").update(JSON.stringify(["telnyx-number.v1", desired.connectionId]), "utf8").digest("hex");
+  return applicationNumberRevision("telnyx", desired);
 }
 
-/** Codes for each way the number differs from `desired`, most decisive first. */
+/** The settings on a Telnyx number that divert calls before the application sees them. */
+export function telnyxDiversions(record: Pick<TelnyxNumberRecord, "forwarding" | "translatedNumber">): string[] {
+  const diversions: string[] = [];
+  if (record.forwarding.enabled && record.forwarding.forwardsTo !== "") diversions.push("call_forwarding");
+  if (record.translatedNumber !== "") diversions.push("translated_number");
+  return diversions;
+}
+
 export function telnyxNumberMismatches(desired: TelnyxNumberDesired, record: TelnyxNumberRecord): string[] {
-  const mismatches: string[] = [];
-  if (record.connectionId !== desired.connectionId) mismatches.push("connection_id");
-  if (desired.connectionId !== "") {
-    if (record.forwarding.enabled && record.forwarding.forwardsTo !== "") mismatches.push("call_forwarding");
-    if (record.translatedNumber !== "") mismatches.push("translated_number");
-    // Not something Acalys can change: a number mid-port or awaiting documents rings nowhere yet.
-    if (record.status !== "active") mismatches.push("number_status");
-  }
-  return mismatches;
+  return applicationNumberMismatches(desired, { ...record, diversions: telnyxDiversions(record), active: record.status === "active" });
 }
 
 function str(value: unknown): string {
   return typeof value === "string" ? value : typeof value === "number" ? String(value) : "";
 }
 
-export class TelnyxNumberAdminAdapter {
+export class TelnyxNumberAdminAdapter implements ApplicationRoutedNumberAdmin {
   private readonly api: TelnyxApi;
 
   constructor(apiKey: string, options: TelnyxApiOptions = {}) {
@@ -69,11 +69,8 @@ export class TelnyxNumberAdminAdapter {
     const voice = telnyxData(await this.call(() => this.api.request("GET", `/phone_numbers/${encodeURIComponent(id)}/voice`)));
     if (!voice) throw new CarrierUnavailableError();
     const forwarding = (voice.call_forwarding ?? {}) as Record<string, unknown>;
-    return {
-      id,
-      phoneNumber: number,
-      status: str(listed[0]!.status),
-      connectionId: str(voice.connection_id ?? listed[0]!.connection_id),
+    const status = str(listed[0]!.status);
+    const partial = {
       translatedNumber: str(voice.translated_number),
       forwarding: {
         // Telnyx documents the flag as defaulting to true, so an absent flag means enabled.
@@ -82,10 +79,21 @@ export class TelnyxNumberAdminAdapter {
         type: str(forwarding.forwarding_type),
       },
     };
+    return {
+      id,
+      phoneNumber: number,
+      status,
+      active: status === "active",
+      connectionId: str(voice.connection_id ?? listed[0]!.connection_id),
+      diversions: telnyxDiversions(partial),
+      ...partial,
+    };
   }
 
   /** Converge the number onto `desired`. Diversions are cleared only when routing to Acalys. */
-  async apply(record: TelnyxNumberRecord, desired: TelnyxNumberDesired): Promise<void> {
+  async apply(routed: ApplicationRoutedNumber, desired: TelnyxNumberDesired): Promise<void> {
+    // Only ever handed back what `observe` returned, so the Telnyx fields are there.
+    const record = routed as TelnyxNumberRecord;
     const id = encodeURIComponent(record.id);
     if (record.connectionId !== desired.connectionId) {
       await this.call(() => this.api.request("PATCH", `/phone_numbers/${id}`, { body: { connection_id: desired.connectionId } }));

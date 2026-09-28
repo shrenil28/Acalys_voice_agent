@@ -25,6 +25,7 @@ import { InboundCallbackService } from "./inbound/inbound-callback.service.js";
 import { InboundRuntimeBridgeService } from "./inbound/inbound-runtime-bridge.service.js";
 import { CarrierWebhookController } from "./inbound/carrier-webhook.controller.js";
 import { TelnyxCarrierEventsController } from "./inbound/telnyx-carrier-events.controller.js";
+import { PlivoCarrierEventsController } from "./inbound/plivo-carrier-events.controller.js";
 import {
   INBOUND_TELEPHONY_TRANSPORT,
   selectInboundTelephonyTransport,
@@ -44,7 +45,8 @@ import { CallLifecycleModule } from "./call-lifecycle.module.js";
     PublicCallController,
     DashboardCallController,
     DashboardCallLogsController,
-    DashboardCallFilterOptionHydrationController, CarrierWebhookController, TelnyxCarrierEventsController],
+    DashboardCallFilterOptionHydrationController, CarrierWebhookController, TelnyxCarrierEventsController,
+    PlivoCarrierEventsController],
   providers: [
     CallService,
     InboundAdmissionService,

@@ -1647,7 +1647,7 @@ export const telephonyCarrierApplications = pgTable(
   {
     id: text("id").primaryKey(),
     orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
-    providerKey: text("provider_key").$type<"telnyx">().notNull(),
+    providerKey: text("provider_key").$type<"telnyx" | "plivo" | "vobiz">().notNull(),
     telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
     desiredRevision: text("desired_revision").notNull(),
     observedRevision: text("observed_revision"),

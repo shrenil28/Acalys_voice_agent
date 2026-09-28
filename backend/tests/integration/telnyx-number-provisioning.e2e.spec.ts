@@ -10,9 +10,10 @@ import { CarrierNumberProvisioningService } from "../../src/modules/telephony/ca
 import { CarrierApplicationService } from "../../src/modules/telephony/carrier-application/carrier-application.service.js";
 import type { CarrierApplicationPort } from "../../src/modules/telephony/carrier-application/carrier-application.port.js";
 import { CarrierPermissionError } from "../../src/modules/telephony/carrier-number-admin.port.js";
-import type {
-  TelnyxNumberDesired,
-  TelnyxNumberRecord,
+import {
+  telnyxDiversions,
+  type TelnyxNumberDesired,
+  type TelnyxNumberRecord,
 } from "../../src/modules/telephony/providers/telnyx/telnyx-number-admin.adapter.js";
 
 /** A Telnyx account's numbers, with settings Acalys may not be allowed to change. */
@@ -26,13 +27,16 @@ class FakeNumbers {
   add(number: string, overrides: Partial<TelnyxNumberRecord> = {}): void {
     this.records.set(number, {
       id: `num-${this.records.size + 1}`, phoneNumber: number, status: "active", connectionId: "previous-vendor",
-      translatedNumber: "", forwarding: { enabled: true, forwardsTo: "", type: "" }, ...overrides,
+      translatedNumber: "", forwarding: { enabled: true, forwardsTo: "", type: "" }, diversions: [], active: true, ...overrides,
     });
   }
 
+  /** Read as the real adapter reads: diversions and activity derived from the settings now. */
   async observe(number: string) {
     const record = this.records.get(number);
-    return record ? structuredClone(record) : null;
+    if (!record) return null;
+    const copy = structuredClone(record);
+    return { ...copy, diversions: telnyxDiversions(copy), active: copy.status === "active" };
   }
 
   async apply(record: TelnyxNumberRecord, desired: TelnyxNumberDesired) {

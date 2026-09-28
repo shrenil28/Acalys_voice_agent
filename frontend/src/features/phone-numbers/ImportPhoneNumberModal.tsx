@@ -14,7 +14,14 @@ import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Dropdown, Toggle } from "../assistants/panel-primitives";
 import { CheckboxField, DocsLink, InfoCard, PhoneField, TextField } from "./phone-number-fields";
-import { COUNTRIES, PHONE_PROVIDERS, phoneProviderDef, type Country } from "./phone-number-providers";
+import {
+  CARRIER_CREDENTIAL_FIELDS,
+  COUNTRIES,
+  isCredentialFieldCarrier,
+  PHONE_PROVIDERS,
+  phoneProviderDef,
+  type Country,
+} from "./phone-number-providers";
 import type { PhoneNumberImport, PhoneNumberProvider } from "@/types/acalys-phone-number";
 import { acalysDocsUrl } from "@/lib/product-links";
 import {
@@ -48,6 +55,8 @@ type FormState = {
   smsEnabled: boolean;
   allowNonE164: boolean;
   trunkCredential: string;
+  /** Values of the declared credential fields of generic-form carriers, by field key. */
+  carrier: Record<string, string>;
 };
 
 function emptyForm(): FormState {
@@ -67,12 +76,16 @@ function emptyForm(): FormState {
     smsEnabled: false,
     allowNonE164: false,
     trunkCredential: "",
+    carrier: {},
   };
 }
 
 /** Which fields each provider needs filled before its submit button lights up. */
 function canSubmit(provider: PhoneNumberProvider, f: FormState): boolean {
   const filled = (s: string) => s.trim() !== "";
+  if (isCredentialFieldCarrier(provider)) {
+    return filled(f.number) && CARRIER_CREDENTIAL_FIELDS[provider].every((field) => filled(f.carrier[field.key] ?? ""));
+  }
   switch (provider) {
     case "acalys":
       return /^\d{3}$/.test(f.areaCode.trim());
@@ -86,6 +99,9 @@ function canSubmit(provider: PhoneNumberProvider, f: FormState): boolean {
       return filled(f.number) && filled(f.apiKey) && filled(f.publicKey);
     case "byo-sip":
       return filled(f.number) && filled(f.trunkCredential);
+    // Catalogued, and not importable until the server says so (the form is hidden until then).
+    default:
+      return false;
   }
 }
 
@@ -95,6 +111,14 @@ function toImport(
   capabilities: PhoneNumberProviderCapabilities,
 ): PhoneNumberImport {
   const common = { number: f.number.trim(), label: f.label.trim() };
+  if (isCredentialFieldCarrier(provider)) {
+    return {
+      ...common,
+      provider,
+      smsEnabled: false,
+      ...Object.fromEntries(CARRIER_CREDENTIAL_FIELDS[provider].map((field) => [field.key, (f.carrier[field.key] ?? "").trim()])),
+    };
+  }
   switch (provider) {
     case "twilio": return {
       ...common,
@@ -342,6 +366,41 @@ function ProviderForm({
   capabilities: PhoneNumberProviderCapabilities;
   set: SetField;
 }) {
+  if (isCredentialFieldCarrier(provider)) {
+    const def = PHONE_PROVIDERS.find((entry) => entry.id === provider)!;
+    return (
+      <>
+        <PhoneField
+          id={`${provider}-number`}
+          label={`${def.shortLabel} Phone Number`}
+          value={form.number}
+          country={form.country}
+          autoFocus
+          onChange={(v) => set("number", v)}
+          onCountryChange={(c) => set("country", c)}
+        />
+        {CARRIER_CREDENTIAL_FIELDS[provider].map((field) => (
+          <TextField
+            key={field.key}
+            id={`${provider}-${field.key}`}
+            label={field.label}
+            type={field.secret ? "password" : "text"}
+            value={form.carrier[field.key] ?? ""}
+            placeholder={field.placeholder}
+            hint={field.hint}
+            onChange={(v) => set("carrier", { ...form.carrier, [field.key]: v })}
+          />
+        ))}
+        <TextField
+          id={`${provider}-label`}
+          label="Label"
+          value={form.label}
+          placeholder="Label for Phone Number"
+          onChange={(v) => set("label", v)}
+        />
+      </>
+    );
+  }
   switch (provider) {
     case "acalys":
       return (

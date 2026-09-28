@@ -4,8 +4,13 @@ export type PhoneNumberProvider =
   | "acalys"
   | "acalys-sip"
   | "twilio"
+  | "exotel"
+  | "vobiz"
+  | "plivo"
   | "vonage"
   | "telnyx"
+  | "cloudonix"
+  | "asterisk"
   | "byo-sip";
 
 export type PhoneNumberDraft = {
@@ -105,4 +110,9 @@ export type PhoneNumberPatch = {
 export type PhoneNumberImport =
   | { provider: "twilio"; number: string; label: string; smsEnabled: boolean; accountSid: string; authToken: string }
   | { provider: "vonage"; number: string; label: string; apiKey: string; apiSecret: string }
-  | { provider: "telnyx"; number: string; label: string; smsEnabled: boolean; apiKey: string; publicKey: string };
+  | { provider: "telnyx"; number: string; label: string; smsEnabled: boolean; apiKey: string; publicKey: string }
+  /** A carrier whose credential fields are declared in CARRIER_CREDENTIAL_FIELDS. */
+  | { provider: CredentialFieldCarrier; number: string; label: string; smsEnabled: boolean; [field: string]: string | boolean };
+
+/** Carriers imported through declared credential fields rather than a hand-written form. */
+export type CredentialFieldCarrier = "plivo";

@@ -704,6 +704,88 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       },
     },
 
+    "/carrier/plivo/events/{applicationId}/answer": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Plivo answer URL",
+        description:
+          "Plivo asks what to do with an inbound call to a number routed to the application Acalys owns. "
+          + "The request is verified with Plivo's V3 signature before anything is written: HMAC-SHA256, with the "
+          + "account's Auth Token as key, over this route's canonical URL, `?`, every POST parameter sorted by name "
+          + "as name+value, then `.` and the nonce. The dialled number must be a registration on the application's "
+          + "account.\n\n"
+          + "An admitted call commits `answer_requested` and its frozen room first. Plivo XML then dials that room "
+          + "as a SIP `<User>` with digest credentials, and the `<Dial>` reports the leg to the dial callback. A "
+          + "refusal is `<Hangup reason=\"rejected|busy\"/>`. When Acalys cannot decide, the response is 503 with "
+          + "no XML.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Plivo application Acalys created in the carrier account and named in its URLs.",
+        }, {
+          name: "X-Plivo-Signature-V3", in: "header", required: true, schema: { type: "string" },
+        }, {
+          name: "X-Plivo-Signature-V3-Nonce", in: "header", required: true, schema: { type: "string" },
+        }],
+        requestBody: { required: true, content: { "application/x-www-form-urlencoded": { schema: { type: "object", additionalProperties: { type: "string" } } } } },
+        responses: {
+          "200": { description: "Plivo XML: a dial to the call's room, or a refusal.", content: { "application/xml": { schema: { type: "string" } } } },
+          "403": { description: "Not proven to come from the account that owns this application." },
+          "503": { description: "Acalys could not verify or decide." },
+        },
+      },
+    },
+
+    "/carrier/plivo/events/{applicationId}/hangup": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Plivo hangup URL",
+        description:
+          "Plivo reports that a call on the application ended. Verified like the answer URL. The call is settled "
+          + "by what it billed: a completed call that billed time connected, one that billed nothing never did. "
+          + "Recorded once in the carrier event ledger, keyed by a digest of the signed content. Always 200 once "
+          + "authenticated.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Plivo application Acalys created in the carrier account and named in its URLs.",
+        }, {
+          name: "X-Plivo-Signature-V3", in: "header", required: true, schema: { type: "string" },
+        }, {
+          name: "X-Plivo-Signature-V3-Nonce", in: "header", required: true, schema: { type: "string" },
+        }],
+        requestBody: { required: true, content: { "application/x-www-form-urlencoded": { schema: { type: "object", additionalProperties: { type: "string" } } } } },
+        responses: {
+          "200": { description: "Authenticated and reconciled, whether or not it changed anything." },
+          "403": { description: "Not proven to come from the account that owns this application." },
+          "503": { description: "Acalys could not verify or reconcile." },
+        },
+      },
+    },
+
+    "/carrier/plivo/events/{applicationId}/dial": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Plivo dial callback",
+        description:
+          "Plivo reports progress of the leg Acalys dialled into LiveKit for an inbound call. `DialAction=answer` "
+          + "settles the caller's call as answered. A leg that ends without ever being answered settles it as "
+          + "never connected. Verified like the answer URL; always 200 once authenticated.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Plivo application Acalys created in the carrier account and named in its URLs.",
+        }, {
+          name: "X-Plivo-Signature-V3", in: "header", required: true, schema: { type: "string" },
+        }, {
+          name: "X-Plivo-Signature-V3-Nonce", in: "header", required: true, schema: { type: "string" },
+        }],
+        requestBody: { required: true, content: { "application/x-www-form-urlencoded": { schema: { type: "object", additionalProperties: { type: "string" } } } } },
+        responses: {
+          "200": { description: "Authenticated and reconciled." },
+          "403": { description: "Not proven to come from the account that owns this application." },
+          "503": { description: "Acalys could not verify or reconcile." },
+        },
+      },
+    },
+
     "/carrier/twilio/status/{phoneNumberId}": {
       post: {
         tags: ["Telephony"],

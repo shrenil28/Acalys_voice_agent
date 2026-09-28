@@ -150,6 +150,10 @@ const PLIVO: TelephonyProviderSpec = {
     carrierAccount: { status: "implemented" },
     credentialValidation: { status: "implemented" },
     webhookAuthentication: { status: "implemented" },
+    numberImport: { status: "implemented" },
+    numberProvisioning: { status: "implemented" },
+    inboundVoice: { status: "implemented" },
+    voiceStatusCallbacks: { status: "implemented" },
   },
 };
 

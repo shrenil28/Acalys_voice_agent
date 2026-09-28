@@ -17,7 +17,7 @@ import {
   carrierNumberAdminFactory,
   type ApplicationRoutedNumberAdmin,
 } from "./providers/telephony-provider-adapters.js";
-import { telnyxNumberMismatches, telnyxNumberRevision } from "./providers/telnyx/telnyx-number-admin.adapter.js";
+import { applicationNumberMismatches, applicationNumberRevision } from "./carrier-application/application-number.js";
 import { CarrierApplicationService } from "./carrier-application/carrier-application.service.js";
 import { carrierApplicationRevision, carrierApplicationSpec } from "./carrier-application/carrier-application.port.js";
 import {
@@ -301,7 +301,7 @@ export class CarrierNumberProvisioningService {
       // deployment's events URL, recomputed rather than trusted, like the Twilio voice URL.
       const connectionId = row.accountId ? await this.readyApplicationId(row.provider, row.accountId) : null;
       if (!connectionId) return false;
-      const expected = telnyxNumberRevision({ connectionId });
+      const expected = applicationNumberRevision(row.provider, { connectionId });
       return row.status === "ready" && row.observed === expected && row.desired === expected;
     }
     // Recomputed rather than trusted. A deployment whose public base URL changed has numbers
@@ -341,18 +341,18 @@ export class CarrierNumberProvisioningService {
     if (!connectionId) return this.pending(phoneNumberId, "carrier_application_pending");
 
     const desired = { connectionId };
-    const revision = telnyxNumberRevision(desired);
+    const revision = applicationNumberRevision(row.provider, desired);
     const admin = this.applicationNumbers({ provider: row.provider, credentials });
     try {
       const before = await admin.observe(row.number);
       if (!before) return this.record(phoneNumberId, "failed", revision, "carrier_number_absent");
-      if (telnyxNumberMismatches(desired, before).some((code) => code !== "number_status")) {
+      if (applicationNumberMismatches(desired, before).some((code) => code !== "number_status")) {
         await admin.apply(before, desired);
       }
       // Read back rather than trusting the writes.
       const after = await admin.observe(row.number);
       if (!after) return this.record(phoneNumberId, "failed", revision, "carrier_number_absent");
-      const mismatches = telnyxNumberMismatches(desired, after);
+      const mismatches = applicationNumberMismatches(desired, after);
       if (mismatches.length > 0) {
         return this.record(phoneNumberId, "requires_setup", revision, `carrier_config_not_applied:${mismatches[0]}`);
       }

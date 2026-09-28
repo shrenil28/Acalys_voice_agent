@@ -9,6 +9,7 @@ import type {
 } from "../carrier-webhook-adapter.js";
 import { telnyxAccountIdentifier, type TelnyxCredentials } from "./telnyx-credentials.js";
 import { telnyxCallerLegFromState } from "./telnyx-call-commands.adapter.js";
+import { decimalMicros } from "../http/money.js";
 
 /**
  * Telnyx Call Control events: proving they came from this account, then reading them.
@@ -133,19 +134,8 @@ export function normalizeTelnyxHangup(cause: string): { status: CarrierCallStatu
   }
 }
 
-/**
- * A Telnyx money string ("0.0106") as millionths, by string arithmetic so no binary float
- * touches an amount. More than six decimals (never seen) rounds half up; anything that is not a
- * plain non-negative decimal is refused.
- */
-export function telnyxMicros(value: unknown): number | null {
-  if (typeof value !== "string" || !/^[0-9]{1,12}(\.[0-9]{1,12})?$/.test(value)) return null;
-  const [whole, fraction = ""] = value.split(".");
-  const padded = `${fraction}0000000`;
-  let micros = Number(whole) * 1_000_000 + Number(padded.slice(0, 6));
-  if (Number(padded[6]) >= 5) micros += 1;
-  return Number.isSafeInteger(micros) ? micros : null;
-}
+/** Telnyx money strings, as exact millionths (the shared carrier helper). */
+export const telnyxMicros = decimalMicros;
 
 function sipCode(value: unknown): number | null {
   if (typeof value !== "string" || !/^[1-6][0-9]{2}$/.test(value)) return null;

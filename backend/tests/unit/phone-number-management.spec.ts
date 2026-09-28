@@ -109,9 +109,9 @@ describe("Phone number registration boundary", () => {
   it("documents credentials as write-only in every import variant", () => {
     const schema = PHONE_NUMBER_SCHEMAS.PhoneNumberRegistrationInput;
     const variants = schema.oneOf ?? schema.anyOf;
-    expect(variants).toHaveLength(3);
+    expect(variants).toHaveLength(4);
     for (const variant of variants) {
-      for (const field of ["authToken", "apiKey", "apiSecret", "accountSid"]) {
+      for (const field of ["authToken", "apiKey", "apiSecret", "accountSid", "publicKey", "authId"]) {
         if (variant.properties[field]) expect(variant.properties[field].writeOnly).toBe(true);
       }
     }

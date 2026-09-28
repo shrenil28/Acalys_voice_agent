@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { TelephonyProviderCredentials } from "../telephony/providers/telephony-provider-specs.js";
 import { TwilioCredentialsV1Schema } from "../telephony/providers/twilio/twilio-credentials.js";
 import { TelnyxCredentialsV1Schema } from "../telephony/providers/telnyx/telnyx-credentials.js";
+import { PlivoCredentialsV1Schema } from "../telephony/providers/plivo/plivo-credentials.js";
 import { PhoneNumberServerPatchSchema } from "./phone-number-server.schemas.js";
 
 const NumberSchema = z.string().trim().regex(/^\+[1-9][0-9]{6,14}$/, "Use an E.164 number with its country code.");
@@ -67,10 +68,49 @@ const TelnyxImportSchema = z.object({
   if (input.publicKey === undefined) context.addIssue({ code: "custom", path: ["publicKey"], message: "Provide publicKey or providerAccountId." });
 });
 
+/**
+ * A registration that authenticates through a carrier account: one named by `providerAccountId`,
+ * or the account holding exactly the inline credentials (every field of the carrier's current
+ * credential schema), never both. The shape every carrier added after Twilio and Telnyx uses.
+ */
+function accountBackedImportSchema<Provider extends string, Shape extends z.ZodRawShape>(
+  provider: Provider,
+  credentials: z.ZodObject<Shape>,
+) {
+  const fields = Object.keys(credentials.shape);
+  return z.object({
+    ...common,
+    provider: z.literal(provider),
+    smsEnabled: z.boolean().default(false),
+    providerAccountId: z.string().trim().min(1).max(100).optional(),
+    ...credentials.partial().shape,
+  }).strict().superRefine((input, context) => {
+    const values = input as Record<string, unknown>;
+    const inline = fields.some((field) => values[field] !== undefined);
+    if (values.providerAccountId !== undefined && inline) {
+      context.addIssue({
+        code: "custom",
+        path: ["providerAccountId"],
+        message: `Provide either providerAccountId or ${fields.join(" and ")}, not both.`,
+      });
+      return;
+    }
+    if (values.providerAccountId !== undefined) return;
+    for (const field of fields) {
+      if (values[field] === undefined) {
+        context.addIssue({ code: "custom", path: [field], message: `Provide ${field} or providerAccountId.` });
+      }
+    }
+  });
+}
+
+const PlivoImportSchema = accountBackedImportSchema("plivo", PlivoCredentialsV1Schema);
+
 export const ImportPhoneNumberSchema = z.discriminatedUnion("provider", [
   TwilioImportSchema,
   z.object({ ...common, provider: z.literal("vonage"), apiKey: SecretSchema, apiSecret: SecretSchema }).strict(),
   TelnyxImportSchema,
+  PlivoImportSchema,
 ]);
 
 /**
@@ -129,6 +169,9 @@ export function importInlineCredentials(input: ImportPhoneNumber): TelephonyProv
   }
   if (input.provider === "telnyx" && input.providerAccountId === undefined) {
     return { apiKey: input.apiKey!, publicKey: input.publicKey! };
+  }
+  if (input.provider === "plivo" && input.providerAccountId === undefined) {
+    return { authId: input.authId!, authToken: input.authToken! };
   }
   return null;
 }

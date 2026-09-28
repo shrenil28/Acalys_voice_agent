@@ -51,7 +51,9 @@ export class TelnyxCarrierEventsController {
     let authenticated: ApplicationEventAuthenticationResult;
     try {
       authenticated = await this.carriers.authenticateApplicationEvent({
-        provider: "telnyx", applicationId, rawBody: raw, headers, receivedAt: new Date(),
+        provider: "telnyx",
+        applicationId,
+        request: { form: "signed_body", rawBody: raw, headers, receivedAt: new Date() },
       });
     } catch {
       return this.unavailable(reply);

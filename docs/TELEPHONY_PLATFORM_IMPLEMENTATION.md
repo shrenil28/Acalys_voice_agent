@@ -530,10 +530,31 @@ applies some form of this rule.
       into LiveKit answering, or failing unanswered, to the caller's call.
     - **Cause codes.** Plivo's four-digit hangup cause codes are its own, never recorded as SIP
       codes.
-  - [ ] Slice 3: application (answer and hangup URLs) and numbers (`app_id`).
-  - [ ] Slice 4: inbound: `<Dial><User sipAuthUsername/sipAuthPassword>` answers, `<Hangup
-    reason>` refusals, settlement from the `<Dial>` `callbackUrl` and the hangup URL, and
-    per-call cost via `GET Call/{uuid}`.
+  - [x] Slices 3 and 4: application, numbers, inbound calls and cost.
+    - **Application.** The Plivo application goes through the shared carrier-application
+      machinery (migration 0124 admits `plivo` and `vobiz`). Answer, hangup and dial routes
+      are at `/carrier/plivo/events/<id>/…`, POST, with no fallback answer URL
+      (`plivo-app.v1`).
+    - **Numbers.** Routed by `app_id` through a now carrier-neutral application-routed number
+      model: connection, diversions, active. Telnyx is refitted with its revisions unchanged.
+    - **Answer.** Admission and `answer_requested` commit first, then Plivo XML
+      `<Dial callbackUrl><User sipAuthUsername sipAuthPassword>` to the frozen room. Refusals
+      are `<Hangup reason="rejected|busy">`; a deferral is 503 with no XML.
+    - **Settlement.** The dial callback settles answered, or never connected. The hangup URL
+      settles the end by billed seconds.
+    - **Cost.** `GET Call/{uuid}/` gives the status and USD `total_amount` as exact micros. A
+      404 means "not yet", never "not found", because Plivo's records lag.
+    - **Registrations.** Migration 0125 lets every catalogued carrier register numbers; the
+      capability gate still decides.
+    - **Dashboard.** Declared credential fields per carrier; Plivo asks for Auth ID and Auth
+      Token (as a password field). All the new carriers are in the rail, hidden until offered.
+    - **API docs.** The three Plivo routes are documented.
+    - **Matrix.** Plivo `numberImport`, `numberProvisioning`, `inboundVoice` and
+      `voiceStatusCallbacks` are implemented.
+    - **Certification questions.**
+      - `app_id: ""` detaches a number.
+      - How Plivo handles a 503 from the answer URL.
+      - `<Dial><User>` to a SIP URI with `;transport=tcp`.
   - [ ] Slice 5: Zentrunk outbound. A trunk holds exactly one credential (username 5–20
     alphanumeric; password 5–20 characters with a special character), so there is one trunk
     and credential per generation for gap-free rotation.
