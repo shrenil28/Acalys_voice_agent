@@ -1636,7 +1636,8 @@ export const telephonyOutboundTrunkBindings = pgTable(
       ],
       name: "telephony_outbound_trunk_bindings_account_fk",
     }).onUpdate("restrict").onDelete("restrict"),
-    uniqueIndex("telephony_outbound_trunk_bindings_domain_uidx").on(table.carrierDomainName),
+    uniqueIndex("telephony_outbound_trunk_bindings_domain_uidx").on(table.carrierDomainName)
+      .where(sql`provider_key = 'twilio'`),
     index("telephony_outbound_trunk_bindings_org_idx").on(table.orgId, table.createdAt),
   ],
 );

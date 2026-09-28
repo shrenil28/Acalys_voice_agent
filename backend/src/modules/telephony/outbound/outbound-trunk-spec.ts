@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { getCountries, getCountryCallingCode, type CountryCode } from "libphonenumber-js";
 
 /**
  * What Acalys wants to exist for one outbound SIP path, expressed as data.
@@ -48,9 +49,17 @@ export type OutboundTrunkDesiredSpec = {
      * Whether the carrier honours a SIP REFER from this trunk's calls: a transferCall Tool with
      * the `refer` verb hands the caller over this way. `enable-all` allows PSTN and SIP targets;
      * which targets a Call may actually reach is Acalys' transfer policy, decided before any
-     * REFER is sent.
+     * REFER is sent. Null for a carrier with no such trunk setting (Telnyx): REFER is refused
+     * there before it is sent.
      */
-    readonly transferMode: OutboundTrunkTransferMode;
+    readonly transferMode: OutboundTrunkTransferMode | null;
+    /**
+     * Destinations the carrier itself will let this path call (ISO 3166 alpha-2), for a carrier
+     * that enforces its own list (Telnyx's outbound voice profile). Derived from the
+     * organization's allowed calling codes, so the carrier refuses what Acalys' policy refuses
+     * even if Acalys' own check were bypassed. Null where the carrier has no per-path list.
+     */
+    readonly destinations: readonly string[] | null;
   };
   readonly livekit: {
     readonly name: string;
@@ -61,6 +70,11 @@ export type OutboundTrunkDesiredSpec = {
     /** Caller IDs this trunk may present, sorted and de-duplicated. */
     readonly numbers: readonly string[];
     readonly authUsername: string;
+    /**
+     * SIP headers every INVITE carries. Telnyx requires `X-Telnyx-Username` to pick the
+     * credential connection that authenticates the call.
+     */
+    readonly headers: Readonly<Record<string, string>>;
   };
   /** Advances on credential rotation, so the revision covers the secret without carrying it. */
   readonly secretGeneration: number;
@@ -71,7 +85,12 @@ export type OutboundTrunkSpecInput = {
   readonly provider: string;
   readonly callerNumbers: readonly string[];
   readonly secretGeneration: number;
+  /** The organization's allowed calling codes (without `+`), for carriers that enforce a list. */
+  readonly allowedCountryCodes?: readonly string[];
 };
+
+/** Telnyx's SIP registrar: the address LiveKit dials for every Telnyx credential connection. */
+export const TELNYX_TERMINATION_HOST = "sip.telnyx.com";
 
 function digest(label: string, bindingId: string): string {
   return createHash("sha256").update(`${label}:${bindingId}`, "utf8").digest("hex");
@@ -109,8 +128,33 @@ export function carrierCredentialListFriendlyName(bindingId: string): string {
  * only letters, digits and dashes, so the label is a digest of the binding rather than anything
  * that names a customer.
  */
-export function carrierTerminationDomain(bindingId: string): string {
+export function carrierTerminationDomain(bindingId: string, provider = "twilio"): string {
+  if (provider === "telnyx") return TELNYX_TERMINATION_HOST;
   return `acalys-${digest("acalys-outbound-domain", bindingId).slice(0, 24)}.pstn.twilio.com`;
+}
+
+/** The credential connection one Telnyx credential generation lives in. */
+export function telnyxCredentialConnectionName(bindingId: string, generation: number): string {
+  return `acalys-outbound-auth:${bindingId}:g${generation}`;
+}
+
+/** The generation a Telnyx credential connection name belongs to, when this binding owns it. */
+export function ownedTelnyxConnectionGeneration(name: string, bindingId: string): number | null {
+  const prefix = `acalys-outbound-auth:${bindingId}:g`;
+  if (!name.startsWith(prefix)) return null;
+  const generation = name.slice(prefix.length);
+  return /^[1-9][0-9]{0,8}$/.test(generation) ? Number(generation) : null;
+}
+
+/**
+ * Every region an allowed calling code reaches, as ISO 3166 alpha-2 codes, sorted. Calling
+ * code `1` reaches the whole North American Numbering Plan, not just the US.
+ */
+export function destinationsForCallingCodes(callingCodes: readonly string[]): string[] {
+  const wanted = new Set(callingCodes);
+  return getCountries()
+    .filter((region: CountryCode) => wanted.has(getCountryCallingCode(region)))
+    .sort();
 }
 
 /**
@@ -120,16 +164,20 @@ export function carrierTerminationDomain(bindingId: string): string {
  * LiveKit onto it, and only then remove the old one -- no call ever dials with a credential
  * the carrier has already forgotten. Deterministic so an adopted credential is recognisable.
  */
-export function outboundCredentialUsername(bindingId: string, generation: number): string {
+export function outboundCredentialUsername(bindingId: string, generation: number, provider = "twilio"): string {
   if (!Number.isInteger(generation) || generation < 1) throw new Error("Credential generation must be a positive integer.");
-  const username = `acx-${digest("acalys-outbound-user", bindingId).slice(0, 12)}-g${generation}`;
+  // Telnyx usernames are 4-32 letters and digits only.
+  const username = provider === "telnyx"
+    ? `acx${digest("acalys-outbound-user", bindingId).slice(0, 12)}g${generation}`
+    : `acx-${digest("acalys-outbound-user", bindingId).slice(0, 12)}-g${generation}`;
   if (username.length > CARRIER_USERNAME_MAX) throw new Error("Outbound credential generation is too large.");
   return username;
 }
 
 /** Whether a carrier credential username is one this binding created, of any generation. */
-export function ownedCredentialGeneration(username: string, bindingId: string): number | null {
-  const prefix = `acx-${digest("acalys-outbound-user", bindingId).slice(0, 12)}-g`;
+export function ownedCredentialGeneration(username: string, bindingId: string, provider = "twilio"): number | null {
+  const stem = digest("acalys-outbound-user", bindingId).slice(0, 12);
+  const prefix = provider === "telnyx" ? `acx${stem}g` : `acx-${stem}-g`;
   if (!username.startsWith(prefix)) return null;
   const generation = username.slice(prefix.length);
   return /^[1-9][0-9]{0,8}$/.test(generation) ? Number(generation) : null;
@@ -153,8 +201,9 @@ export function isValidCarrierSipPassword(password: string): boolean {
 }
 
 export function desiredOutboundTrunkSpec(input: OutboundTrunkSpecInput): OutboundTrunkDesiredSpec {
-  const username = outboundCredentialUsername(input.bindingId, input.secretGeneration);
-  const domainName = carrierTerminationDomain(input.bindingId);
+  const telnyx = input.provider === "telnyx";
+  const username = outboundCredentialUsername(input.bindingId, input.secretGeneration, input.provider);
+  const domainName = carrierTerminationDomain(input.bindingId, input.provider);
   return {
     carrier: {
       provider: input.provider,
@@ -162,7 +211,8 @@ export function desiredOutboundTrunkSpec(input: OutboundTrunkSpecInput): Outboun
       domainName,
       credentialListFriendlyName: carrierCredentialListFriendlyName(input.bindingId),
       credentialUsername: username,
-      transferMode: "enable-all",
+      transferMode: telnyx ? null : "enable-all",
+      destinations: telnyx ? destinationsForCallingCodes(input.allowedCountryCodes ?? ["1"]) : null,
     },
     livekit: {
       name: livekitOutboundTrunkName(input.bindingId),
@@ -171,6 +221,7 @@ export function desiredOutboundTrunkSpec(input: OutboundTrunkSpecInput): Outboun
       transport: "tcp",
       numbers: [...new Set(input.callerNumbers)].sort(),
       authUsername: username,
+      headers: telnyx ? { "X-Telnyx-Username": username } : {},
     },
     secretGeneration: input.secretGeneration,
   };
@@ -193,6 +244,11 @@ export function outboundTrunkSpecRevision(spec: OutboundTrunkDesiredSpec): strin
     [...spec.livekit.numbers],
     spec.livekit.authUsername,
     spec.secretGeneration,
+    // Appended only when present, so the revision of every existing Twilio binding is unchanged.
+    ...(spec.carrier.destinations ? [["destinations", [...spec.carrier.destinations]]] : []),
+    ...(Object.keys(spec.livekit.headers).length > 0
+      ? [["headers", Object.entries(spec.livekit.headers).sort(([a], [b]) => a.localeCompare(b))]]
+      : []),
   ]);
   return createHash("sha256").update(canonical, "utf8").digest("hex");
 }
@@ -223,6 +279,7 @@ export type OutboundTrunkObservation = {
       readonly transport: string;
       readonly numbers: readonly string[];
       readonly authUsername: string;
+      readonly headers?: Readonly<Record<string, string>>;
     } | null;
   };
 };
@@ -242,7 +299,15 @@ export type OutboundTrunkMismatch =
   | "livekit_address"
   | "livekit_transport"
   | "livekit_numbers"
-  | "livekit_auth_username";
+  | "livekit_auth_username"
+  | "livekit_headers"
+  // Telnyx carrier half.
+  | "carrier_profile_absent"
+  | "carrier_profile_disabled"
+  | "carrier_destinations"
+  | "carrier_credential_username"
+  | "carrier_credential_inactive"
+  | "carrier_credential_inbound_open";
 
 /**
  * Field-by-field comparison, returned as reasons rather than a boolean so a degraded binding
@@ -262,7 +327,9 @@ export function outboundTrunkMismatches(
   } else {
     if (trunk.friendlyName !== spec.carrier.trunkFriendlyName) problems.push("carrier_trunk_name");
     if (trunk.domainName !== spec.carrier.domainName) problems.push("carrier_domain");
-    if (trunk.transferMode !== spec.carrier.transferMode) problems.push("carrier_transfer_mode");
+    if (spec.carrier.transferMode !== null && trunk.transferMode !== spec.carrier.transferMode) {
+      problems.push("carrier_transfer_mode");
+    }
   }
   if (!list) {
     problems.push("carrier_credential_list_absent");
@@ -272,7 +339,16 @@ export function outboundTrunkMismatches(
     if (trunk && !trunk.credentialListSids.includes(list.sid)) problems.push("carrier_credential_list_detached");
   }
 
-  const livekit = observation.livekit.trunk;
+  return [...problems, ...livekitTrunkMismatches(spec, observation.livekit.trunk, bindingId)];
+}
+
+/** The LiveKit half, shared by every carrier. */
+export function livekitTrunkMismatches(
+  spec: OutboundTrunkDesiredSpec,
+  livekit: OutboundTrunkObservation["livekit"]["trunk"],
+  bindingId: string,
+): OutboundTrunkMismatch[] {
+  const problems: OutboundTrunkMismatch[] = [];
   if (!livekit) {
     problems.push("livekit_trunk_absent");
     return problems;
@@ -283,7 +359,45 @@ export function outboundTrunkMismatches(
   if (livekit.transport !== spec.livekit.transport) problems.push("livekit_transport");
   if (!sameSortedSet(livekit.numbers, spec.livekit.numbers)) problems.push("livekit_numbers");
   if (livekit.authUsername !== spec.livekit.authUsername) problems.push("livekit_auth_username");
+  if (!sameHeaders(livekit.headers ?? {}, spec.livekit.headers)) problems.push("livekit_headers");
   return problems;
+}
+
+/**
+ * The Telnyx carrier half against the spec: the profile, and the CURRENT generation's
+ * credential connection. Connections of older generations are not a mismatch; they are retired
+ * only after LiveKit has moved off them.
+ */
+export function telnyxTerminationMismatches(
+  spec: OutboundTrunkDesiredSpec,
+  bindingId: string,
+  generation: number,
+  profile: { id: string; destinations: readonly string[]; enabled: boolean } | null,
+  credentials: ReadonlyArray<{ name: string; userName: string; profileId: string | null; active: boolean; sipUriCalling: string }>,
+): OutboundTrunkMismatch[] {
+  const problems: OutboundTrunkMismatch[] = [];
+  if (!profile) {
+    problems.push("carrier_profile_absent");
+  } else {
+    if (!profile.enabled) problems.push("carrier_profile_disabled");
+    if (!sameSortedSet(profile.destinations, spec.carrier.destinations ?? [])) problems.push("carrier_destinations");
+  }
+  const current = credentials.find((entry) => entry.name === telnyxCredentialConnectionName(bindingId, generation));
+  if (!current) {
+    problems.push("carrier_credential_absent");
+  } else {
+    if (current.userName !== spec.carrier.credentialUsername) problems.push("carrier_credential_username");
+    if (!profile || current.profileId !== profile.id) problems.push("carrier_credential_list_detached");
+    if (!current.active) problems.push("carrier_credential_inactive");
+    if (current.sipUriCalling !== "disabled") problems.push("carrier_credential_inbound_open");
+  }
+  return problems;
+}
+
+function sameHeaders(left: Readonly<Record<string, string>>, right: Readonly<Record<string, string>>): boolean {
+  const a = Object.entries(left).sort(([x], [y]) => x.localeCompare(y));
+  const b = Object.entries(right).sort(([x], [y]) => x.localeCompare(y));
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 function sameSortedSet(left: readonly string[], right: readonly string[]): boolean {

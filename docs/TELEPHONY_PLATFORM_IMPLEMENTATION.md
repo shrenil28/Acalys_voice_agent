@@ -449,8 +449,27 @@ Telnyx differences the design absorbs:
       - `connection_id: ""` detaches a number.
       - Which leg `call.bridged` arrives on (both are handled).
       - Whether ending the LiveKit leg ends the caller's leg (for Acalys-initiated hangup).
-  - [ ] Slice 5: outbound (credential connection + outbound voice profile + LiveKit trunk with
-    `X-Telnyx-Username`), call facts and usage.
+  - [x] Slice 5a: outbound calling.
+    - **Carrier objects.** One outbound voice profile per binding (`acalys-outbound:<binding>`),
+      and one credential connection per credential generation
+      (`acalys-outbound-auth:<binding>:g<n>`). Usernames are alphanumeric (Telnyx's rule).
+      Connections have inbound SIP-URI calling disabled and are attached to the profile.
+    - **LiveKit trunk.** Dials `sip.telnyx.com` and sends `X-Telnyx-Username`.
+    - **Destinations.** The profile's list is the organization's allowed calling codes, mapped
+      to regions by `libphonenumber-js` (`1` covers the whole NANP). A policy change enqueues a
+      re-apply in the same transaction, so Telnyx refuses what Acalys' policy refuses even if
+      Acalys' own check were bypassed.
+    - **Convergence.** A separate Telnyx branch in the binding service observes first, adopts
+      lost creates by name, repairs drift and reads back. Rotation stays gap-free: the next
+      generation's connection is created beside the current one, LiveKit moves, then the old one
+      is deleted. Teardown goes LiveKit, then connections, then profile.
+    - **Database (migration 0121).** The domain rule is per carrier; only Twilio domains are
+      unique.
+    - **Twilio unchanged.** Revisions are byte-identical (regression-tested).
+    - **REFER refused.** On a carrier without `coldTransfer` (Telnyx) REFER is refused before
+      anything is sent (`transfer_refer_unsupported`); dial transfers work.
+    - **Matrix.** Telnyx `sipTermination` and `outboundVoice` are implemented.
+  - [ ] Slice 5b: call facts (cost) and usage reports.
   - [ ] Slice 6: capability-driven UI beyond import (account management, health).
   - [ ] Sandbox and real-PSTN certification.
 - [ ] Vonage voice certification.

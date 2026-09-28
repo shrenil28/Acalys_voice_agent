@@ -119,6 +119,10 @@ const TELNYX: TelephonyProviderSpec = {
     numberProvisioning: { status: "implemented" },
     inboundVoice: { status: "implemented" },
     voiceStatusCallbacks: { status: "implemented" },
+    // An outbound voice profile limited to the organization's allowed countries, with one
+    // credential connection per credential generation; LiveKit dials sip.telnyx.com.
+    sipTermination: { status: "implemented" },
+    outboundVoice: { status: "implemented" },
   },
 };
 

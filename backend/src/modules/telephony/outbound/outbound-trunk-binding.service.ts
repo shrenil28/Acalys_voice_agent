@@ -14,7 +14,8 @@ import { newId } from "../../../common/security/ids.js";
 import { LiveKitProjectResolver } from "../../runtime/livekit-project-resolver.service.js";
 import { decryptTelephonyProviderAccount } from "../../telephony-provider-accounts/telephony-provider-account-store.js";
 import { LiveKitSipAdminFactory, type SipBindingProjectIdentity } from "../livekit-sip-admin.factory.js";
-import { carrierSipTerminationFactory } from "../providers/telephony-provider-adapters.js";
+import { carrierSipTerminationFactory, telnyxTerminationFactory } from "../providers/telephony-provider-adapters.js";
+import { readOutboundCallingPolicy } from "./outbound-calling-policy.js";
 import { telephonySupports, type TelephonyProviderCredentials } from "../providers/telephony-provider-specs.js";
 import {
   TELEPHONY_OUTBOUND_TRUNK_APPLY_JOB_KIND,
@@ -29,12 +30,17 @@ import {
   OutboundTrunkUnavailableError,
   type CarrierSipTerminationPort,
   type LiveKitOutboundTrunkPort,
+  type TelnyxTerminationPort,
 } from "./outbound-trunk.port.js";
 import {
   carrierTerminationDomain,
   desiredOutboundTrunkSpec,
+  livekitTrunkMismatches,
   newOutboundSipPassword,
   outboundTrunkMismatches,
+  ownedTelnyxConnectionGeneration,
+  telnyxCredentialConnectionName,
+  telnyxTerminationMismatches,
   outboundTrunkSpecRevision,
   ownedCredentialGeneration,
   type OutboundTrunkDesiredSpec,
@@ -97,6 +103,12 @@ export class OutboundTrunkBindingService {
 
   livekit: LiveKitOutboundFactory = (identity) => this.admins.outboundForBinding(identity);
 
+  /** The Telnyx carrier half. Replaceable in tests. */
+  telnyxCarriers: (credentials: TelephonyProviderCredentials) => TelnyxTerminationPort = (credentials) => {
+    const factory = telnyxTerminationFactory();
+    return factory(credentials);
+  };
+
   constructor(
     private readonly database: Database,
     private readonly encryption: EncryptionService,
@@ -152,12 +164,9 @@ export class OutboundTrunkBindingService {
 
     const id = newId("telephonyOutboundTrunkBinding");
     const sealed = this.encryption.encrypt(newOutboundSipPassword(), outboundTrunkSecretAad(orgId, id));
-    const revision = outboundTrunkSpecRevision(desiredOutboundTrunkSpec({
-      bindingId: id,
-      provider: account.providerKey,
-      callerNumbers: await this.callerNumbers(orgId, accountId),
-      secretGeneration: 1,
-    }));
+    const revision = outboundTrunkSpecRevision(await this.specFor({
+      id, orgId, providerKey: account.providerKey, secretGeneration: 1,
+    }, await this.callerNumbers(orgId, accountId)));
     try {
       await this.database.db.transaction(async (tx) => {
         await tx.insert(telephonyOutboundTrunkBindings).values({
@@ -166,7 +175,7 @@ export class OutboundTrunkBindingService {
           providerKey: account.providerKey,
           telephonyProviderAccountId: accountId,
           ...identity,
-          carrierDomainName: carrierTerminationDomain(id),
+          carrierDomainName: carrierTerminationDomain(id, account.providerKey),
           sipPasswordCiphertext: sealed.ciphertext,
           sipPasswordIv: sealed.iv,
           sipPasswordTag: sealed.tag,
@@ -193,6 +202,9 @@ export class OutboundTrunkBindingService {
       await lockTextKeys(tx, [outboundTrunkBindingOperationKey(bindingId)]);
       const row = await this.read(bindingId);
       if (!row || row.deletedAt) return { kind: "absent" as const };
+      if (row.providerKey === "telnyx") {
+        return row.deprovisionRequestedAt ? this.deprovisionTelnyxLocked(row) : this.applyTelnyxLocked(row);
+      }
       return row.deprovisionRequestedAt ? this.deprovisionLocked(row) : this.applyLocked(row);
     });
   }
@@ -211,12 +223,10 @@ export class OutboundTrunkBindingService {
       }
       const generation = row.secretGeneration + 1;
       const sealed = this.encryption.encrypt(newOutboundSipPassword(), outboundTrunkSecretAad(row.orgId, row.id));
-      const revision = outboundTrunkSpecRevision(desiredOutboundTrunkSpec({
-        bindingId: row.id,
-        provider: row.providerKey,
-        callerNumbers: await this.callerNumbers(row.orgId, row.telephonyProviderAccountId),
-        secretGeneration: generation,
-      }));
+      const revision = outboundTrunkSpecRevision(await this.specFor(
+        { ...row, secretGeneration: generation },
+        await this.callerNumbers(row.orgId, row.telephonyProviderAccountId),
+      ));
       await tx.update(telephonyOutboundTrunkBindings).set({
         secretGeneration: generation,
         sipPasswordCiphertext: sealed.ciphertext,
@@ -307,11 +317,13 @@ export class OutboundTrunkBindingService {
       await this.update(row.id, { status: "provisioning", failureCode: null });
 
       // -- Carrier half: trunk, credential list, current credential, association. ------------
+      // Twilio trunks always carry a transfer mode; only carriers without one leave it null.
+      const transferMode = spec.carrier.transferMode ?? "enable-all";
       if (!observation.carrier.trunk) {
         const { sid } = await carrier.createTrunk({
           friendlyName: spec.carrier.trunkFriendlyName,
           domainName: spec.carrier.domainName,
-          transferMode: spec.carrier.transferMode,
+          transferMode,
         });
         await this.update(row.id, { carrierTrunkSid: sid });
       }
@@ -329,7 +341,7 @@ export class OutboundTrunkBindingService {
       await this.recordGeneration(row.id, "carrierSecretGeneration", row.secretGeneration);
       if (!trunk.credentialListSids.includes(list.sid)) await carrier.attachCredentialList(trunk.sid, list.sid);
       // A trunk made before transfers existed (or edited in the console) is brought back to it.
-      if (trunk.transferMode !== spec.carrier.transferMode) await carrier.setTrunkTransferMode(trunk.sid, spec.carrier.transferMode);
+      if (trunk.transferMode !== transferMode) await carrier.setTrunkTransferMode(trunk.sid, transferMode);
       await this.update(row.id, { carrierTrunkSid: trunk.sid, carrierCredentialListSid: list.sid });
 
       // -- LiveKit half, only once the carrier accepts the credential it will present. ---------
@@ -413,6 +425,185 @@ export class OutboundTrunkBindingService {
     }
   }
 
+  /**
+   * The spec a binding should converge on. For a carrier that enforces its own destination list
+   * (Telnyx), the organization's allowed calling codes are part of it, so a policy change is a
+   * spec change and re-applies the binding.
+   */
+  private async specFor(
+    row: Pick<Row, "id" | "orgId" | "providerKey" | "secretGeneration">,
+    callerNumbers: readonly string[],
+  ): Promise<OutboundTrunkDesiredSpec> {
+    const allowedCountryCodes = row.providerKey === "telnyx"
+      ? (await readOutboundCallingPolicy(this.database.db, row.orgId))?.allowedCountryCodes ?? ["1"]
+      : undefined;
+    return desiredOutboundTrunkSpec({
+      bindingId: row.id,
+      provider: row.providerKey,
+      callerNumbers,
+      secretGeneration: row.secretGeneration,
+      ...(allowedCountryCodes ? { allowedCountryCodes } : {}),
+    });
+  }
+
+  /**
+   * Converge a Telnyx binding: the outbound voice profile, the current generation's credential
+   * connection, the LiveKit trunk, then retire older generations -- in that order, so LiveKit
+   * never presents a credential Telnyx has already forgotten.
+   *
+   * Every pass observes first and creates only what it has just seen to be absent; a create whose
+   * response was lost is found by its owned name on the next pass. Telnyx never returns a
+   * password, so a connection is re-given the current password whenever the carrier has not yet
+   * been credited with this generation.
+   */
+  private async applyTelnyxLocked(row: Row): Promise<OutboundTrunkOutcome> {
+    try {
+      const callerNumbers = await this.callerNumbers(row.orgId, row.telephonyProviderAccountId);
+      if (callerNumbers.length === 0) {
+        await this.requestDeprovision(row.id);
+        const refreshed = await this.read(row.id);
+        return refreshed ? this.deprovisionTelnyxLocked(refreshed) : { kind: "absent" };
+      }
+      const spec = await this.specFor(row, callerNumbers);
+      const revision = outboundTrunkSpecRevision(spec);
+      if (revision !== row.desiredRevision) {
+        await this.update(row.id, {
+          desiredRevision: revision,
+          ...(row.status === "ready" ? { status: "provisioning" as const } : {}),
+        });
+      }
+      const { telnyx, livekit } = await this.telnyxPorts(row);
+      const password = this.decryptPassword(row);
+      const prefix = `acalys-outbound-auth:${row.id}:g`;
+      const currentName = telnyxCredentialConnectionName(row.id, row.secretGeneration);
+      const observe = async () => ({
+        profile: await telnyx.findProfile(spec.carrier.trunkFriendlyName),
+        credentials: await telnyx.listCredentials(prefix),
+        livekit: await livekit.observe(row.id),
+      });
+      const drift = (state: Awaited<ReturnType<typeof observe>>) => [
+        ...telnyxTerminationMismatches(spec, row.id, row.secretGeneration, state.profile, state.credentials),
+        ...livekitTrunkMismatches(spec, state.livekit, row.id),
+      ];
+
+      let state = await observe();
+      if (drift(state).length === 0 && row.status === "ready" && row.observedRevision === revision
+        && row.carrierSecretGeneration === row.secretGeneration
+        && row.livekitSecretGeneration === row.secretGeneration
+        && !state.credentials.some((entry) => this.olderGeneration(entry.name, row))) {
+        await this.update(row.id, { lastReconciledAt: sql`clock_timestamp()` });
+        return { kind: "ready", bindingId: row.id };
+      }
+      await this.update(row.id, { status: "provisioning", failureCode: null });
+
+      // -- Carrier half: profile, then the current generation's connection attached to it. ----
+      const destinations = spec.carrier.destinations ?? [];
+      let profileId = state.profile?.id ?? null;
+      if (!profileId) {
+        profileId = (await telnyx.createProfile({ name: spec.carrier.trunkFriendlyName, destinations })).id;
+        await this.update(row.id, { carrierTrunkSid: profileId });
+      } else if (!state.profile!.enabled || telnyxTerminationMismatches(spec, row.id, row.secretGeneration, state.profile, [])
+        .some((code) => code === "carrier_destinations" || code === "carrier_profile_disabled")) {
+        await telnyx.updateProfile(profileId, { destinations });
+      }
+      const current = state.credentials.find((entry) => entry.name === currentName);
+      let connectionId: string;
+      if (!current) {
+        connectionId = (await telnyx.createCredential({
+          name: currentName, userName: spec.carrier.credentialUsername, password, profileId,
+        })).id;
+        await this.update(row.id, { carrierCredentialListSid: connectionId });
+      } else {
+        connectionId = current.id;
+        if (current.userName !== spec.carrier.credentialUsername) throw new PassFailure("carrier_credential_username_taken", false);
+        if (current.profileId !== profileId || !current.active || current.sipUriCalling !== "disabled"
+          || row.carrierSecretGeneration !== row.secretGeneration) {
+          await telnyx.repairCredential(connectionId, { profileId, password });
+        }
+      }
+      await this.recordGeneration(row.id, "carrierSecretGeneration", row.secretGeneration);
+
+      // -- LiveKit half, only once Telnyx accepts the credential it will present. -------------
+      if (!state.livekit) {
+        const { id } = await livekit.create(spec, password);
+        await this.update(row.id, { livekitTrunkId: id });
+      } else if (row.livekitSecretGeneration !== row.secretGeneration
+        || livekitTrunkMismatches(spec, state.livekit, row.id).length > 0) {
+        await livekit.update(state.livekit.id, spec, password);
+      }
+      await this.recordGeneration(row.id, "livekitSecretGeneration", row.secretGeneration);
+
+      // -- Retire older generations now that LiveKit no longer presents them. -----------------
+      for (const entry of state.credentials) {
+        if (this.olderGeneration(entry.name, row)) await this.absentIsDone(() => telnyx.deleteCredential(entry.id));
+      }
+
+      state = await observe();
+      const remaining = drift(state);
+      if (remaining.length > 0 || !state.profile || !state.livekit) {
+        const code = `drift:${remaining[0] ?? "carrier_profile_absent"}`;
+        await this.update(row.id, { status: "degraded", failureCode: code, lastReconciledAt: sql`clock_timestamp()` });
+        return { kind: "degraded", bindingId: row.id, code };
+      }
+      await this.update(row.id, {
+        status: "ready",
+        observedRevision: revision,
+        failureCode: null,
+        carrierTrunkSid: state.profile.id,
+        carrierCredentialListSid: state.credentials.find((entry) => entry.name === currentName)!.id,
+        livekitTrunkId: state.livekit.id,
+        lastReconciledAt: sql`clock_timestamp()`,
+      });
+      return { kind: "ready", bindingId: row.id };
+    } catch (error) {
+      return this.fail(row.id, error);
+    }
+  }
+
+  /** LiveKit first, then every owned connection, then the profile; each confirmed absent. */
+  private async deprovisionTelnyxLocked(row: Row): Promise<OutboundTrunkOutcome> {
+    try {
+      const { telnyx, livekit } = await this.telnyxPorts(row);
+      const prefix = `acalys-outbound-auth:${row.id}:g`;
+      const profileName = desiredOutboundTrunkSpec({
+        bindingId: row.id, provider: row.providerKey, callerNumbers: [], secretGeneration: row.secretGeneration,
+      }).carrier.trunkFriendlyName;
+      const livekitTrunk = await livekit.observe(row.id);
+      if (livekitTrunk) await this.absentIsDone(() => livekit.delete(livekitTrunk.id));
+      for (const entry of await telnyx.listCredentials(prefix)) {
+        await this.absentIsDone(() => telnyx.deleteCredential(entry.id));
+      }
+      const profile = await telnyx.findProfile(profileName);
+      if (profile) await this.absentIsDone(() => telnyx.deleteProfile(profile.id));
+
+      if (await livekit.observe(row.id) || (await telnyx.listCredentials(prefix)).length > 0 || await telnyx.findProfile(profileName)) {
+        throw new PassFailure("outbound_trunk_teardown_incomplete", true);
+      }
+      await this.update(row.id, {
+        status: "deleted",
+        deletedAt: sql`clock_timestamp()`,
+        failureCode: null,
+        sipPasswordCiphertext: null,
+        sipPasswordIv: null,
+        sipPasswordTag: null,
+        sipPasswordKeyVersion: null,
+      });
+      return { kind: "deleted", bindingId: row.id };
+    } catch (error) {
+      return this.fail(row.id, error);
+    }
+  }
+
+  private olderGeneration(name: string, row: Row): boolean {
+    const generation = ownedTelnyxConnectionGeneration(name, row.id);
+    return generation !== null && generation < row.secretGeneration;
+  }
+
+  private async telnyxPorts(row: Row): Promise<{ telnyx: TelnyxTerminationPort; livekit: LiveKitOutboundTrunkPort }> {
+    const credentials = await this.accountCredentials(row);
+    return { telnyx: this.telnyxCarriers(credentials), livekit: await this.livekitPort(row) };
+  }
+
   private async observe(
     carrier: CarrierSipTerminationPort,
     livekit: LiveKitOutboundTrunkPort,
@@ -430,6 +621,12 @@ export class OutboundTrunkBindingService {
   }
 
   private async ports(row: Row): Promise<{ carrier: CarrierSipTerminationPort; livekit: LiveKitOutboundTrunkPort }> {
+    const credentials = await this.accountCredentials(row);
+    const carrier = this.carriers({ provider: row.providerKey, credentials });
+    return { carrier, livekit: await this.livekitPort(row) };
+  }
+
+  private async accountCredentials(row: Row): Promise<TelephonyProviderCredentials> {
     const [account] = await this.database.db.select().from(telephonyProviderAccounts).where(and(
       eq(telephonyProviderAccounts.id, row.telephonyProviderAccountId),
       eq(telephonyProviderAccounts.orgId, row.orgId),
@@ -437,16 +634,16 @@ export class OutboundTrunkBindingService {
       isNull(telephonyProviderAccounts.deletedAt),
     )).limit(1);
     if (!account) throw new PassFailure("carrier_account_unavailable", false);
-    let credentials: TelephonyProviderCredentials;
     try {
-      credentials = decryptTelephonyProviderAccount(this.encryption, account);
+      return decryptTelephonyProviderAccount(this.encryption, account);
     } catch {
       throw new PassFailure("carrier_credentials_undecryptable", false);
     }
-    const carrier = this.carriers({ provider: row.providerKey, credentials });
-    let livekit: LiveKitOutboundTrunkPort;
+  }
+
+  private async livekitPort(row: Row): Promise<LiveKitOutboundTrunkPort> {
     try {
-      livekit = await this.livekit({
+      return await this.livekit({
         orgId: row.orgId,
         projectSource: row.projectSource,
         projectCredentialId: row.projectCredentialId,
@@ -455,7 +652,6 @@ export class OutboundTrunkBindingService {
     } catch (error) {
       throw new PassFailure(error instanceof ApiError ? error.code.toLowerCase().slice(0, 64) : "livekit_project_unavailable", false);
     }
-    return { carrier, livekit };
   }
 
   private decryptPassword(row: Row): string {

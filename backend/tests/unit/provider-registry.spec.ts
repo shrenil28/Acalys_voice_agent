@@ -72,8 +72,7 @@ describe("provider registry shape", () => {
       .map((entry) => entry.providerKey).sort()).toEqual(["telnyx", "twilio"]);
     expect(providerSupportsPhoneNumberRegistration("twilio")).toBe(true);
     expect(providerSupportsPhoneNumberRegistration("telnyx")).toBe(true);
-    // Telnyx answers inbound calls; its outbound path is a later slice.
-    expect(phoneNumberProviderCapabilities("telnyx")).toMatchObject({ inboundVoice: true, outboundVoice: false, sms: false });
+    expect(phoneNumberProviderCapabilities("telnyx")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     for (const provider of ["acalys", "acalys-sip", "vonage", "byo-sip", "missing"]) {
       expect(providerSupportsPhoneNumberRegistration(provider), provider).toBe(false);
     }

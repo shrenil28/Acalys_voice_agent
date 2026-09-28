@@ -9,6 +9,7 @@ import {
   phoneNumbers,
   runtimeSessions,
   telephonyOutboundTrunkBindings,
+  telephonyProviderAccounts,
 } from "../../../common/db/schema.js";
 import { ApiError } from "../../../common/errors/api-error.js";
 import { sha256 } from "../../../common/security/hashing.js";
@@ -20,6 +21,7 @@ import { reserveTransferTx } from "../outbound/outbound-calling-policy.js";
 import { outcomeForSipStatus, type LiveKitOutboundDialPort } from "../outbound/outbound-dial.port.js";
 import { enqueueOutboundTrunkEnsureTx } from "../outbound/outbound-trunk-jobs.js";
 import type { ResolvedTransferDestination } from "./transfer-destination.js";
+import { telephonySupports } from "../providers/telephony-provider-specs.js";
 
 type Session = typeof runtimeSessions.$inferSelect;
 type Transfer = typeof callTransfers.$inferSelect;
@@ -342,6 +344,13 @@ export class CallTransferService {
       if ((attempts?.n ?? 0) >= MAX_TRANSFERS_PER_CALL) throw new TransferRefused("transfer_limit_reached");
 
       const destination = request.destination;
+      // A REFER hands the caller to the carrier, so the carrier must honour one. Where that is
+      // not established (Telnyx), the transfer is refused before anything is sent.
+      if (destination.verb === "refer" && call.telephonyProviderAccountId) {
+        const [account] = await tx.select({ providerKey: telephonyProviderAccounts.providerKey })
+          .from(telephonyProviderAccounts).where(eq(telephonyProviderAccounts.id, call.telephonyProviderAccountId)).limit(1);
+        if (account && !telephonySupports(account.providerKey, "coldTransfer")) throw new TransferRefused("transfer_refer_unsupported");
+      }
       const maxCallDurationSeconds = Math.max(
         1, Math.min(86_400, Math.ceil(request.remainingSeconds) + TRANSFER_DURATION_GRACE_SECONDS),
       );

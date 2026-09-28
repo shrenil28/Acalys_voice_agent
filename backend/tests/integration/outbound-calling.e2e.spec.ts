@@ -585,6 +585,58 @@ describe.sequential("outbound phone calling", () => {
       await tick();
     });
 
+    it("dials through a Telnyx trunk, and refuses a REFER there before anything is sent", async () => {
+      // A second carrier account in the same organization: Telnyx, with its own number and trunk.
+      const telnyxAccount = "telacct_outbound_telnyx";
+      const telnyxNumber = "pn_outbound_telnyx";
+      const telnyxBinding = "lkout_outbound_telnyx";
+      const encryption = app.get(EncryptionService);
+      const sealed = encryption.encrypt(
+        JSON.stringify({ apiKey: `KEY${"r".repeat(40)}`, publicKey: Buffer.alloc(32, 3).toString("base64") }),
+        telephonyProviderAccountSecretAad(orgId, telnyxAccount),
+      );
+      await sql`INSERT INTO telephony_provider_accounts (id, org_id, provider_key, name, normalized_name,
+                  secret_ciphertext, secret_iv, secret_tag, encryption_key_version)
+                VALUES (${telnyxAccount}, ${orgId}, 'telnyx', 'Outbound Telnyx', 'outbound telnyx',
+                        ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${sealed.keyVersion})`;
+      await sql`INSERT INTO phone_numbers (id, org_id, provider, number, name, registration_status, telephony_provider_account_id)
+                VALUES (${telnyxNumber}, ${orgId}, 'telnyx', '+14155550499', 'Telnyx line', 'requires_setup', ${telnyxAccount})`;
+      const revision = outboundTrunkSpecRevision(desiredOutboundTrunkSpec({
+        bindingId: telnyxBinding, provider: "telnyx", callerNumbers: ["+14155550499"], secretGeneration: 1, allowedCountryCodes: ["1"],
+      }));
+      const password = encryption.encrypt(newOutboundSipPassword(), outboundTrunkSecretAad(orgId, telnyxBinding));
+      await sql`
+        INSERT INTO telephony_outbound_trunk_bindings (
+          id, org_id, provider_key, telephony_provider_account_id, project_source, project_credential_id,
+          project_server_url, carrier_domain_name, sip_password_ciphertext, sip_password_iv, sip_password_tag,
+          sip_password_key_version, secret_generation, carrier_secret_generation, livekit_secret_generation,
+          desired_revision, observed_revision, status, carrier_trunk_sid, carrier_credential_list_sid, livekit_trunk_id
+        ) VALUES (
+          ${telnyxBinding}, ${orgId}, 'telnyx', ${telnyxAccount}, 'platform', NULL, ${RUNTIME_SERVER},
+          'sip.telnyx.com', ${password.ciphertext}, ${password.iv}, ${password.tag},
+          ${password.keyVersion}, 1, 1, 1, ${revision}, ${revision}, 'ready', 'ovp_1', 'cc_1', 'ST_telnyx'
+        )
+      `;
+
+      const callId = await placeCall("+14155550409", telnyxNumber);
+      const authority = await dispatchedAndClaimed(callId);
+      const dialsBefore = dialer.dials.length;
+      dialer.result = async () => ({ kind: "answered", sipCallId: "SCL_telnyx" });
+      expect(await dials.dial(authority)).toMatchObject({ kind: "answered" });
+      expect(dialer.dials.slice(dialsBefore)[0]).toMatchObject({
+        trunkId: "ST_telnyx", destination: "+14155550409", callerNumber: "+14155550499",
+      });
+
+      const refersBefore = dialer.refers.length;
+      expect(await transfers.transfer(authority, request(destination({ verb: "refer" })))).toEqual({
+        kind: "failed", transferId: null, code: "transfer_refer_unsupported",
+      });
+      expect(dialer.refers.length).toBe(refersBefore);
+      expect(await sql`SELECT id FROM call_transfers WHERE call_id = ${callId}`).toHaveLength(0);
+      await executions.finish(authority, { reason: "participant_left" });
+      await tick();
+    });
+
     it("hands the caller over with a REFER, and reports a refusal by its SIP status", async () => {
       const { authority } = await liveCall("+14155550402");
       dialer.referResult = async () => ({ kind: "rejected", sipStatusCode: 486 });

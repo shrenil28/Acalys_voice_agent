@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   carrierCredentialListFriendlyName,
@@ -11,6 +12,11 @@ import {
   outboundTrunkSpecRevision,
   ownedCredentialGeneration,
   ownsOutboundTrunkObject,
+  destinationsForCallingCodes,
+  ownedTelnyxConnectionGeneration,
+  telnyxCredentialConnectionName,
+  telnyxTerminationMismatches,
+  TELNYX_TERMINATION_HOST,
   type OutboundTrunkObservation,
 } from "../../src/modules/telephony/outbound/outbound-trunk-spec.js";
 import { outboundTrunkSecretAad } from "../../src/modules/telephony/outbound/outbound-trunk-aad.js";
@@ -125,5 +131,70 @@ describe("outbound trunk desired state", () => {
     expect(domain.nullable).toBe(true);
     expect(domain.aad({ org_id: "org_a", id: bindingId })).toBe(outboundTrunkSecretAad("org_a", bindingId));
     expect(outboundTrunkSecretAad("org_a", bindingId)).not.toBe(outboundTrunkSecretAad("org_b", bindingId));
+  });
+});
+
+describe("Telnyx outbound desired state", () => {
+  const telnyx = { ...input, provider: "telnyx", allowedCountryCodes: ["1", "44"] };
+
+  it("keeps an existing Twilio binding's revision exactly as it was", () => {
+    // The canonical form before Telnyx: extra fields are appended only when present.
+    const spec = desiredOutboundTrunkSpec(input);
+    const legacy = createHash("sha256").update(JSON.stringify([
+      "telephony-outbound-trunk.v1", spec.carrier.provider, spec.carrier.trunkFriendlyName, spec.carrier.domainName,
+      spec.carrier.credentialListFriendlyName, spec.carrier.credentialUsername, spec.carrier.transferMode,
+      spec.livekit.name, spec.livekit.metadata, spec.livekit.address, spec.livekit.transport, [...spec.livekit.numbers],
+      spec.livekit.authUsername, spec.secretGeneration,
+    ]), "utf8").digest("hex");
+    expect(outboundTrunkSpecRevision(spec)).toBe(legacy);
+    expect(spec.carrier.destinations).toBeNull();
+    expect(spec.livekit.headers).toEqual({});
+  });
+
+  it("dials Telnyx's registrar with an alphanumeric username it names in a header", () => {
+    const spec = desiredOutboundTrunkSpec(telnyx);
+    expect(spec.carrier.domainName).toBe(TELNYX_TERMINATION_HOST);
+    expect(spec.livekit.address).toBe("sip.telnyx.com");
+    expect(spec.carrier.transferMode).toBeNull();
+    for (const generation of [1, 42, 999_999_999]) {
+      expect(outboundCredentialUsername(bindingId, generation, "telnyx")).toMatch(/^[A-Za-z0-9]{4,32}$/);
+    }
+    expect(spec.carrier.credentialUsername).toBe(outboundCredentialUsername(bindingId, 1, "telnyx"));
+    expect(spec.livekit.headers).toEqual({ "X-Telnyx-Username": spec.carrier.credentialUsername });
+    expect(ownedCredentialGeneration(spec.carrier.credentialUsername, bindingId, "telnyx")).toBe(1);
+    expect(ownedCredentialGeneration(spec.carrier.credentialUsername, `${bindingId}x`, "telnyx")).toBeNull();
+  });
+
+  it("lets Telnyx call exactly the regions the organization's calling codes reach", () => {
+    const nanp = destinationsForCallingCodes(["1"]);
+    expect(nanp).toContain("US");
+    expect(nanp).toContain("CA");
+    expect(nanp).toContain("JM");
+    expect(nanp).not.toContain("GB");
+    expect(destinationsForCallingCodes(["44"])).toEqual(["GB", "GG", "IM", "JE"]);
+    expect(desiredOutboundTrunkSpec(telnyx).carrier.destinations).toEqual(destinationsForCallingCodes(["1", "44"]));
+    // A policy change is a spec change.
+    expect(outboundTrunkSpecRevision(desiredOutboundTrunkSpec(telnyx)))
+      .not.toBe(outboundTrunkSpecRevision(desiredOutboundTrunkSpec({ ...telnyx, allowedCountryCodes: ["1"] })));
+  });
+
+  it("names one credential connection per generation and reports each Telnyx drift", () => {
+    const spec = desiredOutboundTrunkSpec(telnyx);
+    const name = telnyxCredentialConnectionName(bindingId, 1);
+    expect(ownedTelnyxConnectionGeneration(name, bindingId)).toBe(1);
+    expect(ownedTelnyxConnectionGeneration(telnyxCredentialConnectionName(bindingId, 7), bindingId)).toBe(7);
+    expect(ownedTelnyxConnectionGeneration(name, `${bindingId}x`)).toBeNull();
+    const profile = { id: "p1", destinations: [...spec.carrier.destinations!], enabled: true };
+    const current = { name, userName: spec.carrier.credentialUsername, profileId: "p1", active: true, sipUriCalling: "disabled" };
+    expect(telnyxTerminationMismatches(spec, bindingId, 1, profile, [current])).toEqual([]);
+    // An older generation awaiting retirement is not drift.
+    expect(telnyxTerminationMismatches(spec, bindingId, 2, profile, [current])).toEqual(["carrier_credential_absent"]);
+    expect(telnyxTerminationMismatches(spec, bindingId, 1, null, [])).toEqual(["carrier_profile_absent", "carrier_credential_absent"]);
+    expect(telnyxTerminationMismatches(spec, bindingId, 1, { ...profile, enabled: false, destinations: ["US"] }, [{
+      ...current, profileId: "other", active: false, sipUriCalling: "unrestricted", userName: "someoneelse",
+    }])).toEqual([
+      "carrier_profile_disabled", "carrier_destinations", "carrier_credential_username",
+      "carrier_credential_list_detached", "carrier_credential_inactive", "carrier_credential_inbound_open",
+    ]);
   });
 });

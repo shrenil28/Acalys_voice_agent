@@ -52,6 +52,7 @@ export class LiveKitOutboundTrunkAdapter implements LiveKitOutboundTrunkPort {
       transport: TRANSPORT_NAMES[trunk.transport] ?? "unknown",
       numbers: [...trunk.numbers],
       authUsername: trunk.authUsername,
+      headers: { ...(trunk.headers ?? {}) },
     };
   }
 
@@ -65,6 +66,7 @@ export class LiveKitOutboundTrunkAdapter implements LiveKitOutboundTrunkPort {
         transport: TRANSPORTS[spec.livekit.transport],
         authUsername: spec.livekit.authUsername,
         authPassword,
+        headers: { ...spec.livekit.headers },
       },
     ), "livekit_trunk_create_refused");
     return { id: created.sipTrunkId };
@@ -80,6 +82,7 @@ export class LiveKitOutboundTrunkAdapter implements LiveKitOutboundTrunkPort {
       numbers: [...spec.livekit.numbers],
       authUsername: spec.livekit.authUsername,
       authPassword,
+      headers: { ...spec.livekit.headers },
     })), "livekit_trunk_update_refused");
   }
 

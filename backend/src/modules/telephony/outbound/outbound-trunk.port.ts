@@ -23,6 +23,45 @@ export interface CarrierSipTerminationPort {
   deleteCredentialList(credentialListSid: string): Promise<void>;
 }
 
+/**
+ * The carrier half on Telnyx: one outbound voice profile (which destinations may be called, and
+ * that calls are allowed at all) and one credential connection per credential generation (the
+ * username and password LiveKit authenticates with), each attached to the profile.
+ *
+ * A generation per connection is what makes rotation gap-free on a carrier whose connection
+ * holds exactly one credential: the next generation's connection is created beside the
+ * current one, LiveKit moves onto it, and only then is the old one deleted.
+ */
+export type TelnyxProfileObservation = {
+  readonly id: string;
+  readonly name: string;
+  readonly destinations: readonly string[];
+  readonly enabled: boolean;
+};
+
+export type TelnyxCredentialObservation = {
+  readonly id: string;
+  readonly name: string;
+  readonly userName: string;
+  readonly profileId: string | null;
+  readonly active: boolean;
+  readonly sipUriCalling: string;
+};
+
+export interface TelnyxTerminationPort {
+  /** The profile with exactly this name; throws `OutboundTrunkAmbiguityError` for two. */
+  findProfile(name: string): Promise<TelnyxProfileObservation | null>;
+  createProfile(input: { name: string; destinations: readonly string[] }): Promise<{ id: string }>;
+  updateProfile(id: string, input: { destinations: readonly string[] }): Promise<void>;
+  deleteProfile(id: string): Promise<void>;
+  /** Credential connections whose name starts with `namePrefix` (exactly, case included). */
+  listCredentials(namePrefix: string): Promise<TelnyxCredentialObservation[]>;
+  createCredential(input: { name: string; userName: string; password: string; profileId: string }): Promise<{ id: string }>;
+  /** Attach to the profile, activate, close inbound SIP-URI calling, and set the password. */
+  repairCredential(id: string, input: { profileId: string; password: string }): Promise<void>;
+  deleteCredential(id: string): Promise<void>;
+}
+
 /** The media half: one LiveKit outbound trunk, found by ownership metadata. */
 export interface LiveKitOutboundTrunkPort {
   observe(bindingId: string): Promise<OutboundTrunkObservation["livekit"]["trunk"]>;

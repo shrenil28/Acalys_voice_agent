@@ -1,6 +1,8 @@
 import { and, eq, sql } from "drizzle-orm";
 import type { Database } from "../../../common/db/database.js";
 import { organizationOutboundCallingPolicies } from "../../../common/db/schema.js";
+import { TELEPHONY_OUTBOUND_TRUNK_APPLY_JOB_KIND } from "../telephony-jobs.js";
+import { enqueueOutboundTrunkJob } from "./outbound-trunk-jobs.js";
 import { ApiError } from "../../../common/errors/api-error.js";
 
 /**
@@ -213,16 +215,30 @@ export async function upsertOutboundCallingPolicy(db: Database["db"], input: {
     ...(input.callsPerMinute !== undefined ? { callsPerMinute: input.callsPerMinute } : {}),
     ...(input.dailyMinutesCap !== undefined ? { dailyMinutesCap: input.dailyMinutesCap } : {}),
   };
-  const [row] = await db.insert(organizationOutboundCallingPolicies).values({
-    orgId: input.orgId,
-    updatedBy: input.updatedBy,
-    allowedCountryCodes: input.allowedCountryCodes ?? ["1"],
-    ...values,
-  }).onConflictDoUpdate({
-    target: organizationOutboundCallingPolicies.orgId,
-    set: { ...values, updatedBy: input.updatedBy, updatedAt: sql`clock_timestamp()` },
-  }).returning();
-  return row!;
+  return db.transaction(async (tx) => {
+    const [row] = await tx.insert(organizationOutboundCallingPolicies).values({
+      orgId: input.orgId,
+      updatedBy: input.updatedBy,
+      allowedCountryCodes: input.allowedCountryCodes ?? ["1"],
+      ...values,
+    }).onConflictDoUpdate({
+      target: organizationOutboundCallingPolicies.orgId,
+      set: { ...values, updatedBy: input.updatedBy, updatedAt: sql`clock_timestamp()` },
+    }).returning();
+    // A carrier that enforces its own destination list (Telnyx) holds a copy of the allowed
+    // countries; it converges now, in the same transaction, rather than at the next sweep.
+    if (input.allowedCountryCodes) {
+      const bindings = await tx.execute(sql`
+        SELECT id FROM telephony_outbound_trunk_bindings
+         WHERE org_id = ${input.orgId} AND provider_key = 'telnyx'
+           AND deleted_at IS NULL AND deprovision_requested_at IS NULL
+      `) as unknown as Array<{ id: string }>;
+      for (const binding of bindings) {
+        await enqueueOutboundTrunkJob(tx, input.orgId, binding.id, TELEPHONY_OUTBOUND_TRUNK_APPLY_JOB_KIND);
+      }
+    }
+    return row!;
+  });
 }
 
 export async function readOutboundCallingPolicy(db: Database["db"], orgId: string): Promise<Policy | undefined> {

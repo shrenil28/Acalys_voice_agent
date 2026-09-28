@@ -1350,3 +1350,13 @@ describe("Call transfer consulting migration (0118)", () => {
     expect(callTransferConsultingSql).toContain("only a warm transfer consults the destination");
   });
 });
+
+const telnyxOutboundSql = await readFile(new URL("../../migrations/0121_outbound_trunk_telnyx.sql", import.meta.url), "utf8");
+
+describe("Telnyx outbound trunk migration (0121)", () => {
+  it("keeps Twilio domains unique and shaped, and lets Telnyx bindings share the registrar", () => {
+    expect(telnyxOutboundSql).toContain("(provider_key = 'twilio' AND carrier_domain_name ~ '^acalys-[0-9a-f]{24}\\.pstn\\.twilio\\.com$')");
+    expect(telnyxOutboundSql).toContain("(provider_key = 'telnyx' AND carrier_domain_name = 'sip.telnyx.com')");
+    expect(telnyxOutboundSql).toMatch(/UNIQUE INDEX telephony_outbound_trunk_bindings_domain_uidx[\s\S]*WHERE provider_key = 'twilio'/);
+  });
+});

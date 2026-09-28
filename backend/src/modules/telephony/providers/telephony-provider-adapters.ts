@@ -25,7 +25,8 @@ import { TwilioCallFactsAdapter } from "./twilio/twilio-call-facts.adapter.js";
 import type { CarrierUsagePort } from "./carrier-usage.port.js";
 import { TWILIO_VOICE_USAGE_CATEGORIES, TwilioUsageAdapter } from "./twilio/twilio-usage.adapter.js";
 import { TwilioWebhookAdapter } from "./twilio/twilio-webhook.adapter.js";
-import type { CarrierSipTerminationPort } from "../outbound/outbound-trunk.port.js";
+import type { CarrierSipTerminationPort, TelnyxTerminationPort } from "../outbound/outbound-trunk.port.js";
+import { TelnyxSipTerminationAdapter } from "./telnyx/telnyx-sip-termination.adapter.js";
 import {
   TwilioSipTerminationAdapter,
   twilioTerminationClient,
@@ -69,8 +70,16 @@ export function carrierSipTerminationFactory(providerKey: string): CarrierSipTer
   return Object.hasOwn(SIP_TERMINATION_ADAPTERS, providerKey) ? SIP_TERMINATION_ADAPTERS[providerKey] : undefined;
 }
 
+/**
+ * Telnyx termination is a profile plus per-generation credential connections, not a Twilio
+ * trunk, so it has its own port; the binding service dispatches on the provider.
+ */
+export function telnyxTerminationFactory(): (credentials: TelephonyProviderCredentials) => TelnyxTerminationPort {
+  return (credentials) => new TelnyxSipTerminationAdapter(telnyxCredentials(credentials).apiKey);
+}
+
 export function providersWithSipTerminationAdapter(): string[] {
-  return Object.keys(SIP_TERMINATION_ADAPTERS);
+  return [...Object.keys(SIP_TERMINATION_ADAPTERS), "telnyx"];
 }
 
 export type CarrierCallFactsFactory = (credentials: TelephonyProviderCredentials) => CarrierCallFactsPort;
