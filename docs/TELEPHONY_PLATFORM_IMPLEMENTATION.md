@@ -503,13 +503,33 @@ Telnyx differences the design absorbs:
 - **Shared client.** Carrier REST calls go through one bounded client (`providers/http`), with
   per-carrier auth headers.
 
+**India media anchoring (found 2026-09-28).** Indian regulation requires the media of Indian
+PSTN calls to be handled by servers in India. Plivo refuses a non-compliant call with hangup
+code 2070 ("Violates Media Anchoring... server must be in India"), and every Indian carrier
+applies some form of this rule.
+
+- **Deployment requirement.** The LiveKit SIP project serving +91 numbers must be
+  India-hosted (LiveKit Cloud India region, or self-hosted in India).
+- **Mixing.** PSTN and WebRTC must not be mixed in one call.
+- **Enforcement.** Refusing to provision a +91 number onto a non-India media project is owed
+  once project regions are modelled. It is part of the certification campaign.
+
 - [ ] Plivo voice, in slices (a per-account application, answered with Plivo XML that dials the
   frozen LiveKit room with digest credentials; Zentrunk outbound):
   - [x] Slice 1: credentials v1 `{authId (MA…/SA…), authToken}`; a read-only account probe that
     also rejects a token answering for another account. `carrierAccount` and
     `credentialValidation` are implemented.
-  - [ ] Slice 2: V3 webhook signatures (URL, sorted POST params and nonce; HMAC-SHA256 with the
-    Auth Token; comma-separated candidates).
+  - [x] Slice 2: V3 webhook signatures, matched against a reference vector computed with an
+    independent port of Plivo's SDK algorithm.
+    - **Signature.** HMAC-SHA256 with the Auth Token over the canonical URL, `?`, the sorted
+      POST params and `.nonce`. `X-Plivo-Signature-V3` may hold comma-separated candidates.
+    - **Ledger identity.** Redeliveries are recognised by a digest of the signed content, as for
+      Twilio.
+    - **Routes.** Answer means `inbound_call`, and only an inbound direction is admitted. The
+      hangup URL settles by billed seconds. The `<Dial>` callback (`variant`) credits the leg
+      into LiveKit answering, or failing unanswered, to the caller's call.
+    - **Cause codes.** Plivo's four-digit hangup cause codes are its own, never recorded as SIP
+      codes.
   - [ ] Slice 3: application (answer and hangup URLs) and numbers (`app_id`).
   - [ ] Slice 4: inbound: `<Dial><User sipAuthUsername/sipAuthPassword>` answers, `<Hangup
     reason>` refusals, settlement from the `<Dial>` `callbackUrl` and the hangup URL, and

@@ -1,6 +1,7 @@
 import type { CarrierNumberAdminPort } from "../carrier-number-admin.port.js";
 import { TwilioNumberAdminAdapter } from "../twilio-number-admin.adapter.js";
 import { PlivoCredentialValidationAdapter } from "./plivo/plivo-credential-validation.adapter.js";
+import { PlivoWebhookAdapter } from "./plivo/plivo-webhook.adapter.js";
 import {
   plivoCredentials,
   telnyxCredentials,
@@ -154,6 +155,7 @@ export function providersWithNumberRoutingAdapter(): string[] {
 const WEBHOOK_ADAPTERS: Readonly<Record<string, CarrierWebhookAdapterFactory>> = {
   twilio: (credentials) => new TwilioWebhookAdapter(twilioCredentials(credentials)),
   telnyx: (credentials) => new TelnyxWebhookAdapter(telnyxCredentials(credentials)),
+  plivo: (credentials) => new PlivoWebhookAdapter(plivoCredentials(credentials)),
 };
 
 export function carrierNumberAdminFactory(providerKey: string): CarrierNumberAdminFactory | undefined {

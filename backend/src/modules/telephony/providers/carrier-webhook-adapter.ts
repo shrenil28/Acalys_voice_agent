@@ -30,6 +30,13 @@ export type CarrierWebhookRequest =
       readonly canonicalUrl: string;
       readonly signature: string;
       readonly params: Readonly<Record<string, string>>;
+      /** Other signature headers (lower-cased), for carriers that sign with more than one (Plivo's nonce). */
+      readonly headers?: Readonly<Record<string, string | undefined>>;
+      /**
+       * Which of a carrier's routes for this kind the request came to, when it has more than one
+       * (Plivo reports call progress both to the hangup URL and to a `<Dial>` callback).
+       */
+      readonly variant?: string;
     }
   | {
       readonly form: "signed_body";

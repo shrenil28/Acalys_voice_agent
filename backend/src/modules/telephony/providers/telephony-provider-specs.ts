@@ -149,6 +149,7 @@ const PLIVO: TelephonyProviderSpec = {
     ...unavailableMatrix("carrier_adapter_not_certified"),
     carrierAccount: { status: "implemented" },
     credentialValidation: { status: "implemented" },
+    webhookAuthentication: { status: "implemented" },
   },
 };
 
