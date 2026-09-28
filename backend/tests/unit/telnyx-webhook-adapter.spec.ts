@@ -1,6 +1,7 @@
 import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
+  telnyxMicros,
   normalizeTelnyxHangup,
   TELNYX_SIGNATURE_TOLERANCE_SECONDS,
   TelnyxWebhookAdapter,
@@ -206,7 +207,37 @@ describe("Telnyx webhook authentication", () => {
       .toMatchObject({ event: { providerCallId: "v3:x" } });
   });
 
+  it("reads money as exact millionths, and refuses anything that is not a plain amount", () => {
+    expect(telnyxMicros("0.0106")).toBe(10_600);
+    expect(telnyxMicros("12")).toBe(12_000_000);
+    expect(telnyxMicros("0.0000005")).toBe(1);
+    expect(telnyxMicros("0.0000004")).toBe(0);
+    // 0.1 + 0.2 is not 0.30000000000000004 here.
+    expect(telnyxMicros("0.3")).toBe(300_000);
+    for (const bad of ["-1", "1e3", "", "0.", ".5", "1,5", 0.5, null]) expect(telnyxMicros(bad), String(bad)).toBeNull();
+  });
+
+  it("reads a leg's cost, credited to the caller's call when the leg was one Acalys placed", () => {
+    const callerLeg = "v3:MdI91X4lWFEs7IgbBEOT9M4AigoY08M0WWZFISt1Yw2axZ_IiE4pqg";
+    const cost = (payload: Record<string, unknown>) => adapter.authenticateAndNormalize(signed(event("call.cost", {
+      status: "success", total_cost: "0.0106", billed_duration_secs: 120,
+      cost_parts: [{ call_part: "call-control", cost: "0.0056", currency: "USD" }, { call_part: "sip-trunking", cost: "0.0050", currency: "USD" }],
+      ...payload,
+    })));
+    expect(cost({})).toMatchObject({
+      kind: "authenticated",
+      event: { kind: "call_cost", providerCallId: callerLeg, providerLegId: callerLeg, cost: { micros: 10_600, currency: "USD", billedSeconds: 120 } },
+      evidence: { facts: { kind: "call_cost", micros: 10_600, currency: "USD", billedSeconds: 120 } },
+    });
+    expect(cost({ call_control_id: "v3:leg-b", client_state: telnyxLegState(callerLeg) })).toMatchObject({
+      event: { providerCallId: callerLeg, providerLegId: "v3:leg-b" },
+    });
+    expect(cost({ status: "failed" })).toMatchObject({ kind: "authenticated_ignored" });
+    expect(cost({ total_cost: "n/a" })).toMatchObject({ kind: "authenticated_ignored" });
+    expect(cost({ cost_parts: [{ currency: "USD" }, { currency: "EUR" }] })).toMatchObject({ kind: "authenticated_ignored" });
+  });
+
   it("is the registry's adapter for Telnyx", () => {
-    expect(carrierWebhookAdapterFactory("telnyx")?.(credentials).eventKinds).toEqual(["inbound_call", "voice_status"]);
+    expect(carrierWebhookAdapterFactory("telnyx")?.(credentials).eventKinds).toEqual(["inbound_call", "voice_status", "call_cost"]);
   });
 });

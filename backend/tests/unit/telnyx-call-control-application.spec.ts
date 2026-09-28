@@ -32,7 +32,7 @@ function remote(overrides: Record<string, unknown> = {}) {
     anchorsite_override: "Latency",
     dtmf_type: "RFC 2833",
     redact_dtmf_debug_logging: true,
-    call_cost_in_webhooks: false,
+    call_cost_in_webhooks: true,
     ...overrides,
   };
 }
@@ -63,7 +63,7 @@ describe("the Telnyx Call Control application spec", () => {
       first_command_timeout: false,
       active: false,
       redact_dtmf_debug_logging: false,
-      call_cost_in_webhooks: true,
+      call_cost_in_webhooks: false,
     }), spec)).toEqual([
       "events_url", "webhook_api_version", "failover_url", "first_command_timeout", "inactive", "dtmf_logging", "call_cost",
     ]);
@@ -112,7 +112,7 @@ describe("the Telnyx Call Control application adapter", () => {
   });
 
   it("is bound for Telnyx only", () => {
-    expect(carrierApplicationBinding("telnyx")?.settingsVersion).toBe("telnyx-ccapp.v1");
+    expect(carrierApplicationBinding("telnyx")?.settingsVersion).toBe("telnyx-ccapp.v2");
     expect(carrierApplicationBinding("twilio")).toBeUndefined();
     expect(carrierApplicationBinding("__proto__")).toBeUndefined();
   });

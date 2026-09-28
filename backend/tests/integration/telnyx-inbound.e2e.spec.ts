@@ -1,5 +1,5 @@
 import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
 import postgres from "postgres";
 import { createIntegrationApp, recreateTestDatabase } from "../helpers/integration-app.js";
@@ -8,6 +8,7 @@ import { EncryptionService } from "../../src/common/crypto/encryption.service.js
 import { telephonyProviderAccountSecretAad } from "../../src/modules/telephony-provider-accounts/telephony-provider-account-aad.js";
 import { LiveKitSipBindingService } from "../../src/modules/telephony/livekit-sip-binding.service.js";
 import { TelnyxCallControlService } from "../../src/modules/telephony/telnyx-call-control.service.js";
+import { CarrierCallFactsService } from "../../src/modules/telephony/carrier-call-facts.service.js";
 import {
   telnyxLegState,
   type TelnyxTransferTarget,
@@ -300,5 +301,46 @@ describe.sequential("Telnyx inbound calls", () => {
     commands.length = 0;
     expect(await control.resendPendingAnswers()).toEqual({ resent: 0 });
     expect(commands).toEqual([]);
+  });
+
+  it("prices a call once, as the sum of what its legs reported, after they have had time to", async () => {
+    const call = (await admissions()).find((row) => row.provider_call_id === "v3:call-1")!;
+    const cost = (payload: Record<string, unknown>) => event("call.cost", {
+      status: "success", billed_duration_secs: 60,
+      cost_parts: [{ call_part: "call-control", cost: "0.0100", currency: "USD" }], ...payload,
+    });
+    const callerLeg = cost({ total_cost: "0.0100" });
+    expect((await deliver(callerLeg)).statusCode).toBe(200);
+    expect((await deliver(callerLeg)).statusCode).toBe(200);
+    // The leg Acalys placed into LiveKit costs too, and is credited to the caller's call.
+    expect((await deliver(cost({ call_control_id: "v3:leg-b-1", client_state: telnyxLegState("v3:call-1"), total_cost: "0.0050" }))).statusCode)
+      .toBe(200);
+    // A leg of no call Acalys admitted is acknowledged, not kept.
+    expect((await deliver(cost({ call_control_id: "v3:stranger", total_cost: "9.0000" }))).statusCode).toBe(200);
+    const parts = await sql`SELECT provider_leg_id, cost_micros::int AS micros, currency FROM call_carrier_cost_parts
+                            WHERE call_id = ${call.call_id} ORDER BY provider_leg_id`;
+    expect(parts).toEqual([
+      { provider_leg_id: "v3:call-1", micros: 10_000, currency: "USD" },
+      { provider_leg_id: "v3:leg-b-1", micros: 5_000, currency: "USD" },
+    ]);
+
+    const facts = app.get(CarrierCallFactsService);
+    await facts.sweep(50);
+    // Too soon after the call ended: the legs may still be reporting.
+    expect((await sql`SELECT cost_state FROM call_carrier_facts WHERE call_id = ${call.call_id}`)[0]).toMatchObject({ cost_state: "pending" });
+    await sql`UPDATE call_carrier_facts SET next_fetch_at = clock_timestamp() - interval '1 second' WHERE call_id = ${call.call_id}`;
+    // Ten minutes on, as far as the settle check can tell (the database's clock is untouched).
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 10 * 60_000 });
+    try {
+      await facts.sweep(50);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect((await sql`SELECT cost_state, cost_micros::int AS micros, cost_currency FROM call_carrier_facts WHERE call_id = ${call.call_id}`)[0])
+      .toEqual({ cost_state: "priced", micros: 15_000, cost_currency: "USD" });
+
+    // A settled price is final: a leg that reports late is kept as evidence, and changes nothing.
+    await deliver(cost({ call_control_id: "v3:leg-late", client_state: telnyxLegState("v3:call-1"), total_cost: "1.0000" }));
+    expect((await sql`SELECT cost_micros::int AS micros FROM call_carrier_facts WHERE call_id = ${call.call_id}`)[0]).toEqual({ micros: 15_000 });
   });
 });

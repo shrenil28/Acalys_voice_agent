@@ -11,7 +11,7 @@ export type CarrierLifecycleObservation = {
   };
 };
 
-export type CarrierWebhookEventKind = "inbound_call" | "voice_status" | "call_refer";
+export type CarrierWebhookEventKind = "inbound_call" | "voice_status" | "call_refer" | "call_cost";
 
 /**
  * A carrier request as it arrived, in the one of two forms carriers use.
@@ -79,6 +79,19 @@ export type NormalizedCarrierWebhookEvent =
       readonly parentProviderCallId: string | null;
       /** The REFER's target, as the carrier reports it. Matched, never trusted. */
       readonly target: string;
+    }
+  | {
+      readonly schemaVersion: 1;
+      /** What one leg of a call cost, reported by the carrier after the leg ended (Telnyx). */
+      readonly kind: "call_cost";
+      readonly provider: string;
+      readonly accountIdentifier: string;
+      /** The CALLER's leg: the call this cost belongs to. */
+      readonly providerCallId: string;
+      /** The leg that cost it: the caller's own, or one Acalys placed for the call. */
+      readonly providerLegId: string;
+      readonly carrierApplicationId?: string;
+      readonly cost: { readonly micros: number; readonly currency: string; readonly billedSeconds: number | null };
     };
 
 /**
@@ -107,6 +120,13 @@ export type CarrierEventEvidence = {
 export type CarrierEventFacts =
   | { readonly schemaVersion: 1; readonly kind: "inbound_call" }
   | { readonly schemaVersion: 1; readonly kind: "call_refer" }
+  | {
+      readonly schemaVersion: 1;
+      readonly kind: "call_cost";
+      readonly micros: number;
+      readonly currency: string;
+      readonly billedSeconds: number | null;
+    }
   | {
       readonly schemaVersion: 1;
       readonly kind: "voice_status";

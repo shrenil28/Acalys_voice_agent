@@ -409,7 +409,7 @@ Telnyx differences the design absorbs:
       with the owned name are ambiguity, not a guess. An application deleted at the carrier is
       recreated. Enforced settings (`telnyx-ccapp.v1`, versioned into the revision): events URL
       `/carrier/telnyx/events/<id>`, webhook v2, no failover URL, 30 s `first_command_timeout`,
-      DTMF log redaction, no cost events. Drift is repaired and read back; drift that cannot be
+      DTMF log redaction, cost events (v2). Drift is repaired and read back; drift that cannot be
       repaired is `degraded`.
     - **Numbers.** A Telnyx number is routed by `connection_id`, with call forwarding off and
       `translated_number` empty (both would divert calls before Acalys). A missing application
@@ -469,7 +469,24 @@ Telnyx differences the design absorbs:
     - **REFER refused.** On a carrier without `coldTransfer` (Telnyx) REFER is refused before
       anything is sent (`transfer_refer_unsupported`); dial transfers work.
     - **Matrix.** Telnyx `sipTermination` and `outboundVoice` are implemented.
-  - [ ] Slice 5b: call facts (cost) and usage reports.
+  - [x] Slice 5b: per-call cost.
+    - **Cost events.** Telnyx publishes no price on a call record; it sends a signed
+      `call.cost` event per leg. The application now enables them (settings `telnyx-ccapp.v2`,
+      re-applied to every application).
+    - **One part per leg.** Each leg's cost is kept once in `call_carrier_cost_parts`
+      (migration 0122: keyed by call and leg, immutable). A leg Acalys placed is credited to the
+      caller's call through its `client_state`. Amounts are exact millionths by string
+      arithmetic. Ledger kind `call_cost`, outcomes `cost_recorded` or `ignored`.
+    - **Settlement.** The facts sweep settles a Telnyx call's price as the sum of its parts, 5
+      minutes after the call ends. With no parts by the 24 h deadline it is
+      `price_never_published`; mixed currencies are `cost_parts_inconsistent`. A part arriving
+      after settlement is kept but cannot change a final price.
+    - **Outbound cost.** Outbound Telnyx calls (credential connection, no Call Control events)
+      carry no carrier call id, so their per-call cost stays unavailable (`no_carrier_call_id`).
+  - [ ] Slice 5c: account usage report. Telnyx's synchronous CDR usage report
+    (`/reports/cdr_usage_reports/sync`) returns an untyped `result` plus a CSV `report_url`.
+    Implemented only against a sample captured from a real account (see the certification kit),
+    never against a guessed shape.
   - [ ] Slice 6: capability-driven UI beyond import (account management, health).
   - [ ] Sandbox and real-PSTN certification.
 - [ ] Vonage voice certification.

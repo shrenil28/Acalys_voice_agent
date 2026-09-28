@@ -133,13 +133,27 @@ export function normalizeTelnyxHangup(cause: string): { status: CarrierCallStatu
   }
 }
 
+/**
+ * A Telnyx money string ("0.0106") as millionths, by string arithmetic so no binary float
+ * touches an amount. More than six decimals (never seen) rounds half up; anything that is not a
+ * plain non-negative decimal is refused.
+ */
+export function telnyxMicros(value: unknown): number | null {
+  if (typeof value !== "string" || !/^[0-9]{1,12}(\.[0-9]{1,12})?$/.test(value)) return null;
+  const [whole, fraction = ""] = value.split(".");
+  const padded = `${fraction}0000000`;
+  let micros = Number(whole) * 1_000_000 + Number(padded.slice(0, 6));
+  if (Number(padded[6]) >= 5) micros += 1;
+  return Number.isSafeInteger(micros) ? micros : null;
+}
+
 function sipCode(value: unknown): number | null {
   if (typeof value !== "string" || !/^[1-6][0-9]{2}$/.test(value)) return null;
   return Number(value);
 }
 
 export class TelnyxWebhookAdapter implements CarrierWebhookAdapter {
-  readonly eventKinds = ["inbound_call", "voice_status"] as const;
+  readonly eventKinds = ["inbound_call", "voice_status", "call_cost"] as const;
   private readonly key: KeyObject;
   private readonly accountIdentifier: string;
 
@@ -205,6 +219,32 @@ export class TelnyxWebhookAdapter implements CarrierWebhookAdapter {
       }
     }
     const subjectCallId = placedLeg ? callerLeg : providerCallId;
+
+    if (event.eventType === "call.cost") {
+      // Only a completed costing is a cost; anything else says nothing about the price.
+      if (event.payload.status !== "success") return { kind: "authenticated_ignored", identity };
+      const micros = telnyxMicros(event.payload.total_cost);
+      const parts = Array.isArray(event.payload.cost_parts) ? event.payload.cost_parts as Array<Record<string, unknown>> : [];
+      const currencies = new Set(parts.map((part) => part.currency).filter((currency) => typeof currency === "string"));
+      const currency = currencies.size === 1 ? [...currencies][0] as string : null;
+      if (micros === null || !currency || !/^[A-Z]{3}$/.test(currency)) return { kind: "authenticated_ignored", identity };
+      const billed = event.payload.billed_duration_secs;
+      const billedSeconds = typeof billed === "number" && Number.isInteger(billed) && billed >= 0 ? billed : null;
+      return {
+        kind: "authenticated",
+        evidence: evidence({ schemaVersion: 1, kind: "call_cost", micros, currency, billedSeconds }),
+        event: {
+          schemaVersion: 1,
+          kind: "call_cost",
+          provider: "telnyx",
+          accountIdentifier: this.accountIdentifier,
+          providerCallId: subjectCallId,
+          providerLegId: providerCallId,
+          carrierApplicationId,
+          cost: { micros, currency, billedSeconds },
+        },
+      };
+    }
 
     let status: CarrierCallStatus;
     let observation: CarrierLifecycleObservation;

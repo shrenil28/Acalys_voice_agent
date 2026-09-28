@@ -1,7 +1,12 @@
 import { Injectable } from "@nestjs/common";
 import { and, eq, sql } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
-import { callCarrierFacts, phoneNumbers, type CarrierCostUnavailableReason } from "../../common/db/schema.js";
+import {
+  callCarrierCostParts,
+  callCarrierFacts,
+  phoneNumbers,
+  type CarrierCostUnavailableReason,
+} from "../../common/db/schema.js";
 import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
 import type { CarrierCallFactsPort, CarrierCallLookup } from "./providers/carrier-call-facts.port.js";
 import type { CarrierEventFacts } from "./providers/carrier-webhook-adapter.js";
@@ -16,6 +21,13 @@ const SEED_WINDOW_HOURS = 72;
 const FIRST_LOOK_DELAY_SECONDS = 60;
 /** Carriers publish a price within minutes, rarely hours; past this it is not coming. */
 const PRICE_DEADLINE_HOURS = 24;
+/**
+ * Carriers that REPORT a call's cost per leg (Telnyx `call.cost`) rather than publish it on a
+ * record Acalys fetches. Their price is the sum of reported parts, settled after the legs have
+ * had this long to report.
+ */
+const REPORTED_COST_PROVIDERS: ReadonlySet<string> = new Set(["telnyx"]);
+const REPORTED_COST_SETTLE_SECONDS = 300;
 /** How long a claimed row is reserved for one worker's lookup. */
 const CLAIM_LEASE_SECONDS = 120;
 /** Wait before the next look, by attempts made so far. */
@@ -82,6 +94,34 @@ export class CarrierCallFactsService {
         facts_source = 'callback',
         updated_at = clock_timestamp()
       WHERE call_carrier_facts.facts_source IS DISTINCT FROM 'fetch'`);
+  }
+
+  /**
+   * One leg's reported cost, kept once per leg for the Call the carrier call was admitted as.
+   * False when no Call answers to it (a leg Acalys never admitted).
+   */
+  async recordCostPart(input: {
+    provider: string;
+    providerCallId: string;
+    providerLegId: string;
+    micros: number;
+    currency: string;
+    billedSeconds: number | null;
+  }): Promise<boolean> {
+    const rows = await this.database.db.execute(sql`
+      INSERT INTO call_carrier_cost_parts (call_id, org_id, provider, provider_leg_id, cost_micros, currency, billed_seconds)
+      SELECT a.call_id, a.org_id, a.provider, ${input.providerLegId}, ${input.micros}, ${input.currency}, ${input.billedSeconds}
+        FROM inbound_call_admissions a
+       WHERE a.provider = ${input.provider} AND a.provider_call_id = ${input.providerCallId} AND a.call_id IS NOT NULL
+      ON CONFLICT (call_id, provider_leg_id) DO NOTHING
+      RETURNING call_id`);
+    if ((rows as unknown as unknown[]).length > 0) return true;
+    // Already kept (a redelivery), or no Call: only the first is new evidence.
+    const [known] = await this.database.db.execute(sql`
+      SELECT 1 FROM inbound_call_admissions
+       WHERE provider = ${input.provider} AND provider_call_id = ${input.providerCallId} AND call_id IS NOT NULL
+       LIMIT 1`) as unknown as unknown[];
+    return known !== undefined;
   }
 
   /** One pass: seed rows for newly ended phone Calls, then look up those that are due. */
@@ -167,6 +207,7 @@ export class CarrierCallFactsService {
 
   private async lookAndSettle(row: Claimed): Promise<"priced" | "unavailable" | "pending"> {
     const pastDeadline = Date.now() - row.endedAt.getTime() >= PRICE_DEADLINE_HOURS * 3_600_000;
+    if (REPORTED_COST_PROVIDERS.has(row.provider)) return this.settleReported(row, pastDeadline);
     const factory = this.factsFactory(row.provider);
     if (!factory) return this.giveUp(row, "provider_unsupported");
     if (!row.providerCallId) return this.giveUp(row, "no_carrier_call_id");
@@ -217,6 +258,47 @@ export class CarrierCallFactsService {
     }
     await this.database.db.update(callCarrierFacts).set({ ...common, nextFetchAt: this.nextLook(row) }).where(where);
     return "pending";
+  }
+
+  /**
+   * A reported-cost carrier's price: the sum of the parts its legs reported, settled once the
+   * legs have had time to report. A call no leg ever reported is never priced by guesswork.
+   */
+  private async settleReported(row: Claimed, pastDeadline: boolean): Promise<"priced" | "unavailable" | "pending"> {
+    if (!row.providerCallId) return this.giveUp(row, "no_carrier_call_id");
+    const where = and(eq(callCarrierFacts.callId, row.callId), eq(callCarrierFacts.costState, "pending"));
+    const settleAt = row.endedAt.getTime() + REPORTED_COST_SETTLE_SECONDS * 1_000;
+    if (Date.now() < settleAt) {
+      await this.database.db.update(callCarrierFacts).set({ nextFetchAt: new Date(settleAt), updatedAt: sql`clock_timestamp()` })
+        .where(where);
+      return "pending";
+    }
+    const parts = await this.database.db.select({
+      micros: callCarrierCostParts.costMicros,
+      currency: callCarrierCostParts.currency,
+    }).from(callCarrierCostParts).where(eq(callCarrierCostParts.callId, row.callId));
+    if (parts.length === 0) {
+      if (!pastDeadline) {
+        await this.database.db.update(callCarrierFacts).set({ nextFetchAt: this.nextLook(row), updatedAt: sql`clock_timestamp()` })
+          .where(where);
+        return "pending";
+      }
+      await this.database.db.update(callCarrierFacts).set({
+        costState: "unavailable", costUnavailableReason: "price_never_published", nextFetchAt: null, updatedAt: sql`clock_timestamp()`,
+      }).where(where);
+      return "unavailable";
+    }
+    const currencies = new Set(parts.map((part) => part.currency));
+    if (currencies.size !== 1) return this.giveUp(row, "cost_parts_inconsistent");
+    await this.database.db.update(callCarrierFacts).set({
+      costState: "priced",
+      costMicros: parts.reduce((sum, part) => sum + part.micros, 0),
+      costCurrency: [...currencies][0]!,
+      pricedAt: sql`clock_timestamp()`,
+      nextFetchAt: null,
+      updatedAt: sql`clock_timestamp()`,
+    }).where(where);
+    return "priced";
   }
 
   private async portFor(

@@ -2875,7 +2875,7 @@ export const carrierWebhookEvents = pgTable(
     id: text("id").primaryKey(),
     orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
     provider: text("provider").notNull(),
-    eventKind: text("event_kind").$type<"inbound_call" | "voice_status" | "call_refer">().notNull(),
+    eventKind: text("event_kind").$type<"inbound_call" | "voice_status" | "call_refer" | "call_cost">().notNull(),
     phoneNumberId: text("phone_number_id").notNull(),
     providerAccountIdentifier: text("provider_account_identifier").notNull(),
     providerCallId: text("provider_call_id").notNull(),
@@ -2929,14 +2929,31 @@ export const callCarrierFacts = pgTable(
   },
 );
 
+/** Cost a carrier reported for one leg of a Call (Telnyx `call.cost`), summed when the Call settles. */
+export const callCarrierCostParts = pgTable(
+  "call_carrier_cost_parts",
+  {
+    callId: text("call_id").notNull().references(() => calls.id, { onDelete: "cascade" }),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    providerLegId: text("provider_leg_id").notNull(),
+    costMicros: bigint("cost_micros", { mode: "number" }).notNull(),
+    currency: text("currency").notNull(),
+    billedSeconds: integer("billed_seconds"),
+    reportedAt: timestamp("reported_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.callId, table.providerLegId] })],
+);
+
 export type CarrierCostUnavailableReason =
   | "no_carrier_call_id" | "not_found" | "credentials_unavailable" | "carrier_unreachable" | "price_never_published"
-  | "provider_unsupported";
+  | "provider_unsupported" | "cost_parts_inconsistent";
 
 export type CarrierWebhookEventOutcome =
   | "settled_answered" | "settled_not_answered" | "settled_terminal" | "ignored" | "stale"
   | "answer_requested" | "refused" | "deferred"
-  | "transfer_accepted" | "transfer_declined";
+  | "transfer_accepted" | "transfer_declined"
+  | "cost_recorded";
 
 /**
  * The capacity an admitted inbound call owns until it ends or fails before becoming active.

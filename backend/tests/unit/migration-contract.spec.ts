@@ -1360,3 +1360,15 @@ describe("Telnyx outbound trunk migration (0121)", () => {
     expect(telnyxOutboundSql).toMatch(/UNIQUE INDEX telephony_outbound_trunk_bindings_domain_uidx[\s\S]*WHERE provider_key = 'twilio'/);
   });
 });
+
+const costPartsSql = await readFile(new URL("../../migrations/0122_call_carrier_cost_parts.sql", import.meta.url), "utf8");
+
+describe("Carrier cost parts migration (0122)", () => {
+  it("keeps one immutable part per leg and teaches the ledger the cost event", () => {
+    expect(costPartsSql).toContain("PRIMARY KEY (call_id, provider_leg_id)");
+    expect(costPartsSql).toContain("a reported carrier cost part is immutable");
+    expect(costPartsSql).toContain("CHECK (event_kind IN ('inbound_call', 'voice_status', 'call_refer', 'call_cost'))");
+    expect(costPartsSql).toContain("OR (event_kind = 'call_cost' AND outcome IN ('cost_recorded', 'ignored'))");
+    expect(costPartsSql).toContain("'provider_unsupported', 'cost_parts_inconsistent'");
+  });
+});

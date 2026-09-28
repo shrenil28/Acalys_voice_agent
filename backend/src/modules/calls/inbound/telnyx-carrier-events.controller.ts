@@ -62,6 +62,7 @@ export class TelnyxCarrierEventsController {
 
     try {
       if (authenticated.event.kind === "inbound_call") await this.inbound(authenticated);
+      else if (authenticated.event.kind === "call_cost") await this.cost(authenticated);
       else await this.status(authenticated);
     } catch {
       return this.unavailable(reply);
@@ -142,6 +143,32 @@ export class TelnyxCarrierEventsController {
     if (outcome === "settled_not_answered") {
       await this.telnyx.endUnconnected(authenticated.credentials, event.providerCallId).catch(() => undefined);
     }
+  }
+
+  /**
+   * What one leg of a call cost. Recorded once per leg; the call's price is settled later, as
+   * the sum of its legs, once they have all had time to report.
+   */
+  private async cost(authenticated: Authenticated): Promise<void> {
+    const event = authenticated.event;
+    if (event.kind !== "call_cost" || !authenticated.phoneNumberId) return;
+    const recorded = await this.ledger.record({
+      orgId: authenticated.orgId,
+      provider: event.provider,
+      eventKind: "call_cost",
+      phoneNumberId: authenticated.phoneNumberId,
+      providerAccountIdentifier: event.accountIdentifier,
+      providerCallId: event.providerCallId,
+      evidence: authenticated.evidence,
+    });
+    if (recorded.processed) return;
+    const kept = await this.facts.recordCostPart({
+      provider: event.provider,
+      providerCallId: event.providerCallId,
+      providerLegId: event.providerLegId,
+      ...event.cost,
+    });
+    await this.ledger.markProcessed(recorded.id, kept ? "cost_recorded" : "ignored");
   }
 
   private ok(reply: FastifyReply): void {

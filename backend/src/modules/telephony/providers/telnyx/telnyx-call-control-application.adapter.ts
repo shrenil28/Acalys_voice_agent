@@ -23,8 +23,8 @@ import { TelnyxApi, telnyxData, telnyxList, type TelnyxApiOptions } from "./teln
  *   event. If Acalys never commands it (an outage), Telnyx ends the call after this many seconds
  *   rather than leaving the caller ringing.
  * - `redact_dtmf_debug_logging` -- keypad digits (card numbers, PINs) stay out of Telnyx's logs.
- * - `call_cost_in_webhooks: false` -- Acalys reads no cost events yet; a setting lands with the
- *   code that uses it.
+ * - `call_cost_in_webhooks: true` -- each leg's `call.cost` event is how Acalys learns what a
+ *   call cost; Telnyx publishes no price on a call record to fetch.
  */
 export const TELNYX_APPLICATION_SETTINGS = {
   webhook_api_version: "2",
@@ -35,11 +35,11 @@ export const TELNYX_APPLICATION_SETTINGS = {
   anchorsite_override: "Latency",
   dtmf_type: "RFC 2833",
   redact_dtmf_debug_logging: true,
-  call_cost_in_webhooks: false,
+  call_cost_in_webhooks: true,
 } as const;
 
 /** Bump when TELNYX_APPLICATION_SETTINGS changes, so every application is re-applied. */
-export const TELNYX_APPLICATION_SETTINGS_VERSION = "telnyx-ccapp.v1";
+export const TELNYX_APPLICATION_SETTINGS_VERSION = "telnyx-ccapp.v2";
 
 const DRIFT_CHECKS: ReadonlyArray<readonly [string, (remote: Record<string, unknown>, spec: CarrierApplicationDesiredSpec) => boolean]> = [
   ["name", (remote, spec) => remote.application_name === spec.name],
@@ -53,7 +53,7 @@ const DRIFT_CHECKS: ReadonlyArray<readonly [string, (remote: Record<string, unkn
   ["anchorsite", (remote) => remote.anchorsite_override === TELNYX_APPLICATION_SETTINGS.anchorsite_override],
   ["dtmf_type", (remote) => remote.dtmf_type === TELNYX_APPLICATION_SETTINGS.dtmf_type],
   ["dtmf_logging", (remote) => remote.redact_dtmf_debug_logging === true],
-  ["call_cost", (remote) => remote.call_cost_in_webhooks !== true],
+  ["call_cost", (remote) => remote.call_cost_in_webhooks === true],
 ];
 
 export function telnyxApplicationDrift(remote: Record<string, unknown>, spec: CarrierApplicationDesiredSpec): string[] {
