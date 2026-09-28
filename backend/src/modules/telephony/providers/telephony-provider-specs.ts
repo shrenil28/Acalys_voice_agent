@@ -15,6 +15,7 @@ import {
 } from "./twilio/twilio-credentials.js";
 import { PlivoCredentialsV1Schema, type PlivoCredentials } from "./plivo/plivo-credentials.js";
 import { VOBIZ_AUTH_ID_PATTERN, VobizCredentialsV1Schema, type VobizCredentials } from "./vobiz/vobiz-credentials.js";
+import { ExotelCredentialsV1Schema, type ExotelCredentials } from "./exotel/exotel-credentials.js";
 import {
   telnyxAccountIdentifier,
   TelnyxCredentialsV1Schema,
@@ -29,11 +30,17 @@ import {
  * bound separately in `telephony-provider-adapters.ts`, and tests hold the two together.
  */
 
-export type TelephonyProviderCredentials = TwilioCredentials | TelnyxCredentials | PlivoCredentials | VobizCredentials;
+export type TelephonyProviderCredentials =
+  | TwilioCredentials
+  | TelnyxCredentials
+  | PlivoCredentials
+  | VobizCredentials
+  | ExotelCredentials;
 
 /** Narrow a provider's credentials to its own shape; a mismatch is a wiring bug, so it throws. */
 export function twilioCredentials(credentials: TelephonyProviderCredentials): TwilioCredentials {
-  if (!("accountSid" in credentials)) throw new Error("Expected Twilio credentials.");
+  // Exotel's document also names an `accountSid`; only Twilio's pairs it with an `authToken`.
+  if (!("accountSid" in credentials) || !("authToken" in credentials)) throw new Error("Expected Twilio credentials.");
   return credentials;
 }
 
@@ -53,6 +60,11 @@ export function plivoCredentials(credentials: TelephonyProviderCredentials): Pli
 
 export function vobizCredentials(credentials: TelephonyProviderCredentials): VobizCredentials {
   if (!("authId" in credentials) || !VOBIZ_AUTH_ID_PATTERN.test(credentials.authId)) throw new Error("Expected Vobiz credentials.");
+  return credentials;
+}
+
+export function exotelCredentials(credentials: TelephonyProviderCredentials): ExotelCredentials {
+  if (!("apiToken" in credentials)) throw new Error("Expected Exotel credentials.");
   return credentials;
 }
 
@@ -225,12 +237,33 @@ const VOBIZ: TelephonyProviderSpec = {
   },
 };
 
+/**
+ * Exotel, the Indian carrier, through Dynamic SIP Trunking. Its voice webhooks are unsigned, so
+ * nothing Acalys admits rests on one: inbound calls arrive as SIP from Exotel's published
+ * signalling addresses into LiveKit, and are admitted there (trunk-first), the way every Voice AI
+ * platform Exotel documents connects it. Capabilities turn on slice by slice.
+ */
+const EXOTEL: TelephonyProviderSpec = {
+  key: "exotel",
+  displayName: "Exotel",
+  credentials: {
+    currentVersion: 1,
+    versions: { 1: ExotelCredentialsV1Schema },
+    accountIdentifier: (credentials) => exotelCredentials(credentials).accountSid,
+  },
+  capabilities: {
+    ...unavailableMatrix("carrier_adapter_not_certified"),
+    carrierAccount: { status: "implemented" },
+    credentialValidation: { status: "implemented" },
+  },
+};
+
 export const TELEPHONY_PROVIDERS: readonly TelephonyProviderSpec[] = [
   { key: "acalys", displayName: "Acalys", capabilities: unavailableMatrix("managed_number_adapter_unavailable") },
   { key: "acalys-sip", displayName: "Acalys SIP", capabilities: unavailableMatrix("sip_uri_adapter_unavailable") },
   TWILIO,
   { key: "vonage", displayName: "Vonage", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
-  { key: "exotel", displayName: "Exotel", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
+  EXOTEL,
   VOBIZ,
   { key: "cloudonix", displayName: "Cloudonix", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
   { key: "asterisk", displayName: "Asterisk (ARI)", capabilities: unavailableMatrix("sip_trunk_adapter_unavailable") },

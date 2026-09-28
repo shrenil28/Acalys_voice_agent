@@ -656,7 +656,60 @@ applies some form of this rule.
       - `max_concurrent_calls` above 10 is accepted up to the account ceiling.
       - A caller ID must be a Vobiz DID on the account.
       - Whether India media anchoring applies to outbound (as with Plivo code 2070).
-- [ ] Exotel voice (India).
+- [ ] Exotel voice (India), through Dynamic SIP Trunking (`api.in.exotel.com` or
+  `api.exotel.com`, `/v2/accounts/{sid}/…`, basic auth with API key and token, 200 requests per
+  minute).
+
+  **Inbound integration decision (2026-09-29).** Researched how others connect Exotel. Vapi,
+  Retell, ElevenLabs, LiveKit's own guide and Bolna all do the same thing:
+  - a trunk `destination-uris` entry pointing at the platform's SIP host;
+  - a console-built flow whose Connect applet dials `sip:<trunk_sid>`;
+  - routing by the dialled DID.
+
+  None uses the Passthru applet or the Connect "Dial whom" Dynamic URL. Acalys does the same:
+  **trunk-first admission**.
+  - LiveKit receives Exotel's INVITE on an address-trusted trunk (Exotel's signalling IPs).
+  - A callee rule with a prefix and randomisation makes a per-call room.
+  - The call is admitted at dispatch, from SIP participant facts read from LiveKit's server API:
+    trunk, dialled number, caller, and SIP call id (the claim key).
+  - A refusal ends the SIP participant.
+  - This core is shared with the later BYO SIP and Asterisk track.
+
+  Why not the per-call hooks:
+  - Exotel voice webhooks carry no signature.
+  - The destination URI refuses `@`, so no per-call room token can travel in the SIP username.
+  - LiveKit dispatch can name a room only from the callee or statically.
+
+  The Dynamic URL (a per-call GET that may return `destination.trunk` and up to ten
+  `custom_params` SIP headers) stays a possible later strengthening: a per-call token or CallSid
+  in an `X-` header.
+
+  Exotel facts the slices rest on:
+  - **Signalling source IPs:** 35.154.174.161 (AWS Mumbai), 98.130.5.99 (AWS Hyderabad),
+    129.154.231.198 (OCI legacy); source docs.exotel.com network and firewall page, read
+    2026-09-29.
+  - **Outbound edges:** `edge.mum.in.exotel.com` and `edge.hyd.in.exotel.com`, plus
+    `in.voip.exotel.com` for digest auth; TLS 443 or TCP 5070.
+  - **Trunk ACLs:** /32 only.
+  - **Names:** trunk names are letters, digits and underscores, at most 16 characters; credential
+    friendly names at most 32.
+  - **Cost:** `GET /v1/Accounts/{sid}/Calls/{CallSid}.json` gives `Price` (INR).
+
+  Slices:
+  - [x] Accounts and credential validation.
+    - **Credentials v1:** `{accountSid, apiKey, apiToken, region}`, with `region` either
+      `mumbai` or `singapore`. It is required because an account lives in exactly one cluster and
+      probing the wrong one reads as bad credentials.
+    - **SID and key shape:** the SID is held to a DNS-safe label, because it is also
+      `{sid}.pstn.exotel.com`. The key is a basic-auth username, so it has no colon.
+    - **Probe:** `GET /v1/Accounts/{sid}/Balance.json`, which must name the same account (case
+      insensitive). A 404 is an authoritative rejection (`provider_account_mismatch`).
+    - **Narrowing:** Twilio credentials now narrow on `accountSid` plus `authToken`, because
+      Exotel's document also names an `accountSid`.
+  - [ ] Trunk-first inbound admission (carrier-neutral core).
+  - [ ] Trunk, numbers and inbound calls.
+  - [ ] Outbound calling (digest credential per generation on the owned trunk).
+  - [ ] Per-call cost, which needs the CallSid on the SIP leg (certification).
 - [ ] Cloudonix voice.
 - [ ] Asterisk (ARI) track.
 - [ ] Vonage voice certification.

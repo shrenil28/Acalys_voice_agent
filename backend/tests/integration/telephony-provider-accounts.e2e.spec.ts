@@ -244,4 +244,42 @@ describe.sequential("versioned encrypted telephony provider accounts", () => {
     expect(rotated.json().secretVersion).toBe(2);
     expect((await resolver.resolve(orgId, id, "telnyx", 2)).credentials).toEqual({ apiKey: rotatedKey, publicKey });
   });
+
+  it("holds an Exotel account: SID, key, token and cluster together, key and token never returned", async () => {
+    const exotel = {
+      accountSid: "acmeindia1",
+      apiKey: "exotel-api-key-never-returned",
+      apiToken: "exotel-api-token-never-returned",
+      region: "mumbai",
+    };
+    const created = await request("POST", endpoint, { provider: "exotel", name: "Exotel India", credentials: exotel });
+    expect(created.statusCode, created.body).toBe(201);
+    expect(created.json()).toMatchObject({ provider: "exotel", name: "Exotel India", secretVersion: 1, hasCredentials: true });
+    expect(created.body).not.toContain(exotel.apiKey);
+    expect(created.body).not.toContain(exotel.apiToken);
+    const id = created.json().id as string;
+    const durable = await db`SELECT metadata::text AS body FROM audit_events WHERE resource_id = ${id}
+      UNION ALL SELECT payload::text AS body FROM outbox_events WHERE aggregate_id = ${id}`;
+    expect(JSON.stringify(durable)).not.toContain(exotel.apiKey);
+    expect(JSON.stringify(durable)).not.toContain(exotel.apiToken);
+
+    const resolver = app.get(TelephonyProviderAccountService);
+    expect((await resolver.resolve(orgId, id, "exotel", 1)).credentials).toEqual(exotel);
+
+    // Twilio's document also names an accountSid; it can never rotate onto an Exotel account.
+    const crossed = await request("POST", `${endpoint}/${id}/rotate`, { provider: "twilio", credentials: { accountSid, authToken: secondToken } });
+    expect(crossed.statusCode).toBeGreaterThanOrEqual(400);
+    const noRegion = await request("POST", endpoint, {
+      provider: "exotel", name: "Exotel No Region", credentials: { ...exotel, region: undefined },
+    });
+    expect(noRegion.statusCode).toBe(422);
+    expect(noRegion.body).not.toContain(exotel.apiToken);
+
+    const rotated = await request("POST", `${endpoint}/${id}/rotate`, {
+      provider: "exotel", credentials: { ...exotel, apiToken: "exotel-api-token-rotated" },
+    });
+    expect(rotated.statusCode, rotated.body).toBe(200);
+    expect(rotated.json().secretVersion).toBe(2);
+    expect((await resolver.resolve(orgId, id, "exotel", 2)).credentials).toEqual({ ...exotel, apiToken: "exotel-api-token-rotated" });
+  });
 });
