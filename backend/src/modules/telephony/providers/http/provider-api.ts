@@ -51,7 +51,7 @@ export class ProviderApi {
 
   /** The parsed JSON body of a 2xx answer (`null` for an empty one); otherwise throws `ProviderApiError`. */
   async request(
-    method: "GET" | "POST" | "PATCH" | "DELETE",
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     path: string,
     options: { body?: unknown; query?: Readonly<Record<string, string>> } = {},
   ): Promise<unknown> {

@@ -18,6 +18,7 @@ import {
   carrierSipTerminationFactory,
   plivoTerminationFactory,
   telnyxTerminationFactory,
+  vobizTerminationFactory,
 } from "../providers/telephony-provider-adapters.js";
 import { readOutboundCallingPolicy } from "./outbound-calling-policy.js";
 import { telephonySupports, type TelephonyProviderCredentials } from "../providers/telephony-provider-specs.js";
@@ -36,12 +37,15 @@ import {
   type LiveKitOutboundTrunkPort,
   type PlivoTerminationPort,
   type TelnyxTerminationPort,
+  type VobizTerminationPort,
 } from "./outbound-trunk.port.js";
 import {
   carrierTerminationDomain,
   desiredOutboundTrunkSpec,
+  livekitOutboundTrunkName,
   livekitTrunkMismatches,
   newOutboundSipPassword,
+  outboundCredentialUsernamePrefix,
   outboundTrunkMismatches,
   ownedTelnyxConnectionGeneration,
   telnyxCredentialConnectionName,
@@ -111,6 +115,10 @@ export class OutboundTrunkBindingService {
   /** The Plivo carrier half. Replaceable in tests. */
   plivoCarriers: (credentials: TelephonyProviderCredentials) => PlivoTerminationPort = (credentials) =>
     plivoTerminationFactory()(credentials);
+
+  /** The Vobiz carrier half. Replaceable in tests. */
+  vobizCarriers: (credentials: TelephonyProviderCredentials) => VobizTerminationPort = (credentials) =>
+    vobizTerminationFactory()(credentials);
 
   /** The Telnyx carrier half. Replaceable in tests. */
   telnyxCarriers: (credentials: TelephonyProviderCredentials) => TelnyxTerminationPort = (credentials) => {
@@ -213,6 +221,9 @@ export class OutboundTrunkBindingService {
       if (!row || row.deletedAt) return { kind: "absent" as const };
       if (row.providerKey === "telnyx") {
         return row.deprovisionRequestedAt ? this.deprovisionTelnyxLocked(row) : this.applyTelnyxLocked(row);
+      }
+      if (row.providerKey === "vobiz") {
+        return row.deprovisionRequestedAt ? this.deprovisionVobizLocked(row) : this.applyVobizLocked(row);
       }
       if (row.providerKey === "plivo") {
         return row.deprovisionRequestedAt ? this.deprovisionPlivoLocked(row) : this.applyPlivoLocked(row);
@@ -743,6 +754,142 @@ export class OutboundTrunkBindingService {
       }
       if (await livekit.observe(row.id) || (await plivo.listTrunks(names.trunkPrefix)).length > 0
         || (await plivo.listCredentials(names.credentialPrefix)).length > 0) {
+        throw new PassFailure("outbound_trunk_teardown_incomplete", true);
+      }
+      await this.update(row.id, {
+        status: "deleted", deletedAt: sql`clock_timestamp()`, failureCode: null,
+        sipPasswordCiphertext: null, sipPasswordIv: null, sipPasswordTag: null, sipPasswordKeyVersion: null,
+      });
+      return { kind: "deleted", bindingId: row.id };
+    } catch (error) {
+      return this.fail(row.id, error);
+    }
+  }
+
+  /**
+   * Converge a Vobiz binding: the current generation's credential, the binding's one trunk,
+   * LiveKit on that trunk's domain with the current credential, then retire older credentials --
+   * in that order, so LiveKit never presents a credential Vobiz has already forgotten.
+   *
+   * Vobiz credentials are account-scoped, so a rotation is only a new credential beside the old;
+   * the trunk (and the address LiveKit dials) stays.
+   */
+  private async applyVobizLocked(row: Row): Promise<OutboundTrunkOutcome> {
+    try {
+      const callerNumbers = await this.callerNumbers(row.orgId, row.telephonyProviderAccountId);
+      if (callerNumbers.length === 0) {
+        await this.requestDeprovision(row.id);
+        const refreshed = await this.read(row.id);
+        return refreshed ? this.deprovisionVobizLocked(refreshed) : { kind: "absent" };
+      }
+      const spec = await this.specFor(row, callerNumbers);
+      const revision = outboundTrunkSpecRevision(spec);
+      if (revision !== row.desiredRevision) {
+        await this.update(row.id, { desiredRevision: revision, ...(row.status === "ready" ? { status: "provisioning" as const } : {}) });
+      }
+      const vobiz = this.vobizCarriers(await this.accountCredentials(row));
+      const livekit = await this.livekitPort(row);
+      const password = this.decryptPassword(row);
+      const trunkName = livekitOutboundTrunkName(row.id);
+      const usernamePrefix = outboundCredentialUsernamePrefix(row.id, "vobiz");
+      const generationOf = (username: string) => ownedCredentialGeneration(username, row.id, "vobiz");
+      const observe = async () => ({
+        trunk: await vobiz.findTrunk(trunkName),
+        credentials: (await vobiz.listCredentials(usernamePrefix)).filter((entry) => generationOf(entry.username) !== null),
+        livekit: await livekit.observe(row.id),
+      });
+      const resolved = (domain: string): OutboundTrunkDesiredSpec => ({ ...spec, livekit: { ...spec.livekit, address: domain } });
+      const drift = (state: Awaited<ReturnType<typeof observe>>): string[] => {
+        const credential = state.credentials.find((entry) => entry.username === spec.carrier.credentialUsername);
+        const problems: string[] = [];
+        if (!credential) problems.push("carrier_credential_absent");
+        else if (!credential.enabled) problems.push("carrier_credential_disabled");
+        if (!state.trunk) problems.push("carrier_trunk_absent");
+        else if (!state.trunk.enabled) problems.push("carrier_trunk_disabled");
+        return [...problems, ...livekitTrunkMismatches(resolved(state.trunk?.domain ?? ""), state.livekit, row.id)];
+      };
+      const older = (username: string) => (generationOf(username) ?? Number.MAX_SAFE_INTEGER) < row.secretGeneration;
+
+      let state = await observe();
+      if (drift(state).length === 0 && row.status === "ready" && row.observedRevision === revision
+        && row.carrierSecretGeneration === row.secretGeneration && row.livekitSecretGeneration === row.secretGeneration
+        && !state.credentials.some((entry) => older(entry.username))) {
+        await this.update(row.id, { lastReconciledAt: sql`clock_timestamp()` });
+        return { kind: "ready", bindingId: row.id };
+      }
+      await this.update(row.id, { status: "provisioning", failureCode: null });
+
+      // -- Carrier half: the credential LiveKit will present, then the trunk it dials. ---------
+      const credential = state.credentials.find((entry) => entry.username === spec.carrier.credentialUsername);
+      if (!credential) {
+        const { id } = await vobiz.createCredential({ username: spec.carrier.credentialUsername, password });
+        await this.update(row.id, { carrierCredentialListSid: id });
+      } else if (row.carrierSecretGeneration !== row.secretGeneration || !credential.enabled) {
+        // Adopted after a lost response, or disabled by someone: Vobiz never returns a password.
+        await vobiz.setCredentialPassword(credential.id, password);
+      }
+      if (!state.trunk) {
+        const { id } = await vobiz.createTrunk({ name: trunkName });
+        await this.update(row.id, { carrierTrunkSid: id });
+      } else if (!state.trunk.enabled) {
+        await vobiz.repairTrunk(state.trunk.id, { name: trunkName });
+      }
+      await this.recordGeneration(row.id, "carrierSecretGeneration", row.secretGeneration);
+      state = await observe();
+      if (!state.trunk) throw new PassFailure("carrier_objects_not_observable", true);
+
+      // -- LiveKit onto the trunk's domain and the current credential. -------------------------
+      const target = resolved(state.trunk.domain);
+      if (!state.livekit) {
+        const { id } = await livekit.create(target, password);
+        await this.update(row.id, { livekitTrunkId: id });
+      } else if (row.livekitSecretGeneration !== row.secretGeneration || livekitTrunkMismatches(target, state.livekit, row.id).length > 0) {
+        await livekit.update(state.livekit.id, target, password);
+      }
+      await this.recordGeneration(row.id, "livekitSecretGeneration", row.secretGeneration);
+
+      // -- Retire older generations' credentials, now that nothing presents them. -------------
+      for (const entry of state.credentials) {
+        if (older(entry.username)) await this.absentIsDone(() => vobiz.deleteCredential(entry.id));
+      }
+
+      state = await observe();
+      const remaining = drift(state);
+      const currentCredential = state.credentials.find((entry) => entry.username === spec.carrier.credentialUsername);
+      if (remaining.length > 0 || !state.trunk || !currentCredential || !state.livekit) {
+        const code = `drift:${remaining[0] ?? "carrier_trunk_absent"}`;
+        await this.update(row.id, { status: "degraded", failureCode: code, lastReconciledAt: sql`clock_timestamp()` });
+        return { kind: "degraded", bindingId: row.id, code };
+      }
+      await this.update(row.id, {
+        status: "ready",
+        observedRevision: revision,
+        failureCode: null,
+        carrierTrunkSid: state.trunk.id,
+        carrierCredentialListSid: currentCredential.id,
+        livekitTrunkId: state.livekit.id,
+        lastReconciledAt: sql`clock_timestamp()`,
+      });
+      return { kind: "ready", bindingId: row.id };
+    } catch (error) {
+      return this.fail(row.id, error);
+    }
+  }
+
+  /** LiveKit first, then every owned credential, then the trunk; each confirmed absent. */
+  private async deprovisionVobizLocked(row: Row): Promise<OutboundTrunkOutcome> {
+    try {
+      const vobiz = this.vobizCarriers(await this.accountCredentials(row));
+      const livekit = await this.livekitPort(row);
+      const trunkName = livekitOutboundTrunkName(row.id);
+      const owned = async () => (await vobiz.listCredentials(outboundCredentialUsernamePrefix(row.id, "vobiz")))
+        .filter((entry) => ownedCredentialGeneration(entry.username, row.id, "vobiz") !== null);
+      const livekitTrunk = await livekit.observe(row.id);
+      if (livekitTrunk) await this.absentIsDone(() => livekit.delete(livekitTrunk.id));
+      for (const entry of await owned()) await this.absentIsDone(() => vobiz.deleteCredential(entry.id));
+      const trunk = await vobiz.findTrunk(trunkName);
+      if (trunk) await this.absentIsDone(() => vobiz.deleteTrunk(trunk.id));
+      if (await livekit.observe(row.id) || (await owned()).length > 0 || await vobiz.findTrunk(trunkName)) {
         throw new PassFailure("outbound_trunk_teardown_incomplete", true);
       }
       await this.update(row.id, {

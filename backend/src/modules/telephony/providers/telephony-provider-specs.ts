@@ -209,6 +209,10 @@ const VOBIZ: TelephonyProviderSpec = {
     numberProvisioning: { status: "implemented" },
     inboundVoice: { status: "implemented" },
     voiceStatusCallbacks: { status: "implemented" },
+    // One owned trunk per binding and an account-scoped credential per generation; LiveKit
+    // dials the trunk's own domain over UDP.
+    sipTermination: { status: "implemented" },
+    outboundVoice: { status: "implemented" },
   },
   // Vobiz's `<Dial><User>` cannot present SIP credentials, so LiveKit trusts these addresses.
   inboundSignalling: {

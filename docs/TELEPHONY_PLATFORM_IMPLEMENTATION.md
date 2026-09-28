@@ -635,7 +635,27 @@ applies some form of this rule.
       - `<User>` URI with `;transport=tcp` accepted.
       - LiveKit selects the address trunk for Vobiz's IPs.
       - Account IP-auth (`ip_auth_enabled`) does not block Acalys' API calls.
-  - [ ] Outbound calling through Vobiz SIP trunks.
+  - [x] Outbound calling through Vobiz SIP trunks (migration 0129).
+    - **Shape.** One owned trunk per binding (`acalys-outbound-<id>`, found by exact name
+      across every page), created `OUTBOUND` and raised to the account's own concurrency
+      ceiling. Its `<trunk_id>.sip.vobiz.ai` domain is what LiveKit dials; the binding records
+      the marker `sip.vobiz.ai`.
+    - **Credentials.** Vobiz credentials are account-scoped and carry no name, so each
+      generation is one credential recognised by its derived letters-and-digits username. A
+      rotation adds the new credential beside the old, moves LiveKit onto it and only then
+      deletes the old; the trunk stays. Customers' own credentials are never touched.
+    - **Adoption.** A credential found after a lost create is re-given its password and
+      re-enabled; a disabled trunk is re-enabled with its concurrency read back and resent
+      unchanged (Vobiz's update is a replace).
+    - **Transport.** LiveKit dials Vobiz over UDP, the trunk default, which the API cannot change.
+      Every other carrier keeps TCP, so their revisions are unchanged.
+    - **Teardown.** LiveKit first, then owned credentials, then the trunk; each confirmed absent.
+    - **Certification owed.**
+      - UDP to the trunk domain.
+      - A credential authenticates on the new trunk.
+      - `max_concurrent_calls` above 10 is accepted up to the account ceiling.
+      - A caller ID must be a Vobiz DID on the account.
+      - Whether India media anchoring applies to outbound (as with Plivo code 2070).
 - [ ] Exotel voice (India).
 - [ ] Cloudonix voice.
 - [ ] Asterisk (ARI) track.

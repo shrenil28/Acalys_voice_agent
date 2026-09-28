@@ -99,6 +99,40 @@ export interface PlivoTerminationPort {
   deleteCredential(id: string): Promise<void>;
 }
 
+export type VobizTrunkObservation = {
+  readonly id: string;
+  readonly name: string;
+  readonly domain: string;
+  readonly enabled: boolean;
+  readonly direction: string;
+};
+
+export type VobizCredentialObservation = {
+  readonly id: string;
+  readonly username: string;
+  readonly enabled: boolean;
+};
+
+/**
+ * Vobiz termination: one trunk per binding, found by its exact name, and SIP credentials that
+ * are account-scoped (any of the account's credentials authenticates on any of its trunks), so
+ * each generation is only a credential, recognised by its owned username.
+ */
+export interface VobizTerminationPort {
+  /** The trunk with exactly this name; throws `OutboundTrunkAmbiguityError` for two. */
+  findTrunk(name: string): Promise<VobizTrunkObservation | null>;
+  createTrunk(input: { name: string }): Promise<{ id: string }>;
+  /** Enable the trunk under its owned name. */
+  repairTrunk(id: string, input: { name: string }): Promise<void>;
+  deleteTrunk(id: string): Promise<void>;
+  /** Every credential whose username starts with `usernamePrefix`. */
+  listCredentials(usernamePrefix: string): Promise<VobizCredentialObservation[]>;
+  createCredential(input: { username: string; password: string }): Promise<{ id: string }>;
+  /** Vobiz never returns a password, so a credential not yet credited is re-given it (and enabled). */
+  setCredentialPassword(id: string, password: string): Promise<void>;
+  deleteCredential(id: string): Promise<void>;
+}
+
 /** The media half: one LiveKit outbound trunk, found by ownership metadata. */
 export interface LiveKitOutboundTrunkPort {
   observe(bindingId: string): Promise<OutboundTrunkObservation["livekit"]["trunk"]>;

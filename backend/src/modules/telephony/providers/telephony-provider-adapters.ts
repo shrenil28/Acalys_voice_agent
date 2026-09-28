@@ -6,6 +6,7 @@ import { VOBIZ_APPLICATION_SETTINGS_VERSION, VobizApplicationAdapter } from "./v
 import { VobizNumberAdminAdapter } from "./vobiz/vobiz-number-admin.adapter.js";
 import { VobizWebhookAdapter } from "./vobiz/vobiz-webhook.adapter.js";
 import { VobizCallFactsAdapter } from "./vobiz/vobiz-calls.js";
+import { VobizSipTerminationAdapter } from "./vobiz/vobiz-sip-termination.adapter.js";
 import { PlivoWebhookAdapter } from "./plivo/plivo-webhook.adapter.js";
 import { PLIVO_APPLICATION_SETTINGS_VERSION, PlivoApplicationAdapter } from "./plivo/plivo-application.adapter.js";
 import { PlivoNumberAdminAdapter } from "./plivo/plivo-number-admin.adapter.js";
@@ -36,7 +37,7 @@ import { TwilioCallFactsAdapter } from "./twilio/twilio-call-facts.adapter.js";
 import type { CarrierUsagePort } from "./carrier-usage.port.js";
 import { TWILIO_VOICE_USAGE_CATEGORIES, TwilioUsageAdapter } from "./twilio/twilio-usage.adapter.js";
 import { TwilioWebhookAdapter } from "./twilio/twilio-webhook.adapter.js";
-import type { CarrierSipTerminationPort, PlivoTerminationPort, TelnyxTerminationPort } from "../outbound/outbound-trunk.port.js";
+import type { CarrierSipTerminationPort, PlivoTerminationPort, TelnyxTerminationPort, VobizTerminationPort } from "../outbound/outbound-trunk.port.js";
 import { PlivoSipTerminationAdapter } from "./plivo/plivo-sip-termination.adapter.js";
 import { TelnyxSipTerminationAdapter } from "./telnyx/telnyx-sip-termination.adapter.js";
 import {
@@ -97,8 +98,13 @@ export function plivoTerminationFactory(): (credentials: TelephonyProviderCreden
   return (credentials) => new PlivoSipTerminationAdapter(plivoCredentials(credentials));
 }
 
+/** Vobiz termination is one trunk per binding and account-scoped credentials; its own port too. */
+export function vobizTerminationFactory(): (credentials: TelephonyProviderCredentials) => VobizTerminationPort {
+  return (credentials) => new VobizSipTerminationAdapter(vobizCredentials(credentials));
+}
+
 export function providersWithSipTerminationAdapter(): string[] {
-  return [...Object.keys(SIP_TERMINATION_ADAPTERS), "telnyx", "plivo"];
+  return [...Object.keys(SIP_TERMINATION_ADAPTERS), "telnyx", "plivo", "vobiz"];
 }
 
 export type CarrierCallFactsFactory = (credentials: TelephonyProviderCredentials) => CarrierCallFactsPort;

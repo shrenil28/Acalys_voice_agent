@@ -32,7 +32,7 @@ export const OUTBOUND_TRUNK_PURPOSE = "outbound-telephony";
 const CARRIER_FRIENDLY_NAME_MAX = 64;
 const CARRIER_USERNAME_MAX = 32;
 
-export type OutboundTrunkTransport = "tcp";
+export type OutboundTrunkTransport = "tcp" | "udp";
 export type OutboundTrunkTransferMode = "enable-all" | "sip-only" | "disable-all";
 
 export type OutboundTrunkDesiredSpec = {
@@ -99,6 +99,14 @@ export const TELNYX_TERMINATION_HOST = "sip.telnyx.com";
  */
 export const PLIVO_TERMINATION_MARKER = "zt.plivo.com";
 
+/**
+ * Vobiz gives each trunk its own `<trunk_id>.sip.vobiz.ai` domain. A binding owns one trunk (its
+ * credentials are account-scoped, so a rotation needs no new trunk), but its id -- and so the
+ * address -- is known only once it exists. The binding records this marker; the Vobiz pass
+ * resolves the real domain.
+ */
+export const VOBIZ_TERMINATION_MARKER = "sip.vobiz.ai";
+
 function digest(label: string, bindingId: string): string {
   return createHash("sha256").update(`${label}:${bindingId}`, "utf8").digest("hex");
 }
@@ -138,6 +146,7 @@ export function carrierCredentialListFriendlyName(bindingId: string): string {
 export function carrierTerminationDomain(bindingId: string, provider = "twilio"): string {
   if (provider === "telnyx") return TELNYX_TERMINATION_HOST;
   if (provider === "plivo") return PLIVO_TERMINATION_MARKER;
+  if (provider === "vobiz") return VOBIZ_TERMINATION_MARKER;
   return `acalys-${digest("acalys-outbound-domain", bindingId).slice(0, 24)}.pstn.twilio.com`;
 }
 
@@ -174,9 +183,10 @@ export function destinationsForCallingCodes(callingCodes: readonly string[]): st
  */
 export function outboundCredentialUsername(bindingId: string, generation: number, provider = "twilio"): string {
   if (!Number.isInteger(generation) || generation < 1) throw new Error("Credential generation must be a positive integer.");
-  // Telnyx usernames are 4-32 letters and digits; Plivo's 5-20 letters and digits.
+  // Telnyx usernames are 4-32 letters and digits; Plivo's 5-20 letters and digits; Vobiz's
+  // letters and digits, unique in the account (punctuation can be refused).
   const stem = digest("acalys-outbound-user", bindingId);
-  const username = provider === "telnyx"
+  const username = provider === "telnyx" || provider === "vobiz"
     ? `acx${stem.slice(0, 12)}g${generation}`
     : provider === "plivo"
       ? `acx${stem.slice(0, 10)}g${generation}`
@@ -186,10 +196,15 @@ export function outboundCredentialUsername(bindingId: string, generation: number
   return username;
 }
 
+/** What every generation's username for this binding begins with. */
+export function outboundCredentialUsernamePrefix(bindingId: string, provider = "twilio"): string {
+  const full = digest("acalys-outbound-user", bindingId);
+  return provider === "telnyx" || provider === "vobiz" ? `acx${full.slice(0, 12)}g` : provider === "plivo" ? `acx${full.slice(0, 10)}g` : `acx-${full.slice(0, 12)}-g`;
+}
+
 /** Whether a carrier credential username is one this binding created, of any generation. */
 export function ownedCredentialGeneration(username: string, bindingId: string, provider = "twilio"): number | null {
-  const full = digest("acalys-outbound-user", bindingId);
-  const prefix = provider === "telnyx" ? `acx${full.slice(0, 12)}g` : provider === "plivo" ? `acx${full.slice(0, 10)}g` : `acx-${full.slice(0, 12)}-g`;
+  const prefix = outboundCredentialUsernamePrefix(bindingId, provider);
   if (!username.startsWith(prefix)) return null;
   const generation = username.slice(prefix.length);
   return /^[1-9][0-9]{0,8}$/.test(generation) ? Number(generation) : null;
@@ -229,6 +244,7 @@ export function isValidCarrierSipPassword(password: string): boolean {
 export function desiredOutboundTrunkSpec(input: OutboundTrunkSpecInput): OutboundTrunkDesiredSpec {
   const telnyx = input.provider === "telnyx";
   const plivo = input.provider === "plivo";
+  const vobiz = input.provider === "vobiz";
   const username = outboundCredentialUsername(input.bindingId, input.secretGeneration, input.provider);
   const domainName = carrierTerminationDomain(input.bindingId, input.provider);
   return {
@@ -238,15 +254,17 @@ export function desiredOutboundTrunkSpec(input: OutboundTrunkSpecInput): Outboun
       domainName,
       credentialListFriendlyName: carrierCredentialListFriendlyName(input.bindingId),
       credentialUsername: username,
-      transferMode: telnyx || plivo ? null : "enable-all",
+      transferMode: telnyx || plivo || vobiz ? null : "enable-all",
       destinations: telnyx ? destinationsForCallingCodes(input.allowedCountryCodes ?? ["1"]) : null,
     },
     livekit: {
       name: livekitOutboundTrunkName(input.bindingId),
       metadata: outboundTrunkOwnershipMetadata(input.bindingId),
-      // Plivo's is the current generation's trunk domain, resolved by the Plivo pass.
-      address: plivo ? "" : domainName,
-      transport: "tcp",
+      // Plivo's is the current generation's trunk domain, Vobiz's the binding's trunk domain:
+      // each resolved by its carrier's pass.
+      address: plivo || vobiz ? "" : domainName,
+      // Vobiz trunks listen on UDP (their default, not changeable through the API).
+      transport: vobiz ? "udp" : "tcp",
       numbers: [...new Set(input.callerNumbers)].sort(),
       authUsername: username,
       headers: telnyx ? { "X-Telnyx-Username": username } : {},

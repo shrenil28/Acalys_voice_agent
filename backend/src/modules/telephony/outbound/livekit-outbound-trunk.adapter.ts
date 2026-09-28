@@ -21,6 +21,7 @@ const TRANSPORT_NAMES: Readonly<Record<number, string>> = {
 
 const TRANSPORTS: Readonly<Record<OutboundTrunkDesiredSpec["livekit"]["transport"], SIPTransport>> = {
   tcp: SIPTransport.SIP_TRANSPORT_TCP,
+  udp: SIPTransport.SIP_TRANSPORT_UDP,
 };
 
 /**

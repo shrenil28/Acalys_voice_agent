@@ -71,8 +71,7 @@ describe("provider registry shape", () => {
       .filter((entry) => entry.phoneNumberCapabilities?.registration.available)
       .map((entry) => entry.providerKey).sort()).toEqual(["plivo", "telnyx", "twilio", "vobiz"]);
     expect(phoneNumberProviderCapabilities("plivo")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
-    // Vobiz answers calls; its outbound path is not built yet, so it is not offered.
-    expect(phoneNumberProviderCapabilities("vobiz")).toMatchObject({ inboundVoice: true, outboundVoice: false, sms: false });
+    expect(phoneNumberProviderCapabilities("vobiz")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(providerSupportsPhoneNumberRegistration("twilio")).toBe(true);
     expect(providerSupportsPhoneNumberRegistration("telnyx")).toBe(true);
     expect(phoneNumberProviderCapabilities("telnyx")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });

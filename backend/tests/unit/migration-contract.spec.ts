@@ -1413,3 +1413,14 @@ describe("Carrier webhook nonces migration (0128)", () => {
     expect(noncesSql).not.toMatch(/\b(body|params|phone|number|secret)\b\s+(text|jsonb)/);
   });
 });
+
+const vobizTrunkSql = await readMigration("0129_outbound_trunk_vobiz.sql");
+
+describe("Vobiz outbound trunk migration (0129)", () => {
+  it("admits Vobiz's marker and keeps every earlier carrier's rule exactly", () => {
+    expect(vobizTrunkSql).toContain("(provider_key = 'vobiz' AND carrier_domain_name = 'sip.vobiz.ai')");
+    expect(vobizTrunkSql).toContain("(provider_key = 'plivo' AND carrier_domain_name = 'zt.plivo.com')");
+    expect(vobizTrunkSql).toContain("(provider_key = 'telnyx' AND carrier_domain_name = 'sip.telnyx.com')");
+    expect(vobizTrunkSql).toContain("(provider_key = 'twilio' AND carrier_domain_name ~ '^acalys-[0-9a-f]{24}\\.pstn\\.twilio\\.com$')");
+  });
+});
