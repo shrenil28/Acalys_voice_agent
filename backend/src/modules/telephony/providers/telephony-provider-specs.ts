@@ -14,6 +14,7 @@ import {
   type TwilioCredentials,
 } from "./twilio/twilio-credentials.js";
 import { PlivoCredentialsV1Schema, type PlivoCredentials } from "./plivo/plivo-credentials.js";
+import { VOBIZ_AUTH_ID_PATTERN, VobizCredentialsV1Schema, type VobizCredentials } from "./vobiz/vobiz-credentials.js";
 import {
   telnyxAccountIdentifier,
   TelnyxCredentialsV1Schema,
@@ -28,7 +29,7 @@ import {
  * bound separately in `telephony-provider-adapters.ts`, and tests hold the two together.
  */
 
-export type TelephonyProviderCredentials = TwilioCredentials | TelnyxCredentials | PlivoCredentials;
+export type TelephonyProviderCredentials = TwilioCredentials | TelnyxCredentials | PlivoCredentials | VobizCredentials;
 
 /** Narrow a provider's credentials to its own shape; a mismatch is a wiring bug, so it throws. */
 export function twilioCredentials(credentials: TelephonyProviderCredentials): TwilioCredentials {
@@ -41,8 +42,17 @@ export function telnyxCredentials(credentials: TelephonyProviderCredentials): Te
   return credentials;
 }
 
+/**
+ * Plivo and Vobiz credentials share field names; the Auth ID's shape tells them apart (Vobiz's
+ * carries an underscore), and both schemas are strict patterns, so the two can never overlap.
+ */
 export function plivoCredentials(credentials: TelephonyProviderCredentials): PlivoCredentials {
-  if (!("authId" in credentials)) throw new Error("Expected Plivo credentials.");
+  if (!("authId" in credentials) || VOBIZ_AUTH_ID_PATTERN.test(credentials.authId)) throw new Error("Expected Plivo credentials.");
+  return credentials;
+}
+
+export function vobizCredentials(credentials: TelephonyProviderCredentials): VobizCredentials {
+  if (!("authId" in credentials) || !VOBIZ_AUTH_ID_PATTERN.test(credentials.authId)) throw new Error("Expected Vobiz credentials.");
   return credentials;
 }
 
@@ -173,26 +183,44 @@ const PLIVO: TelephonyProviderSpec = {
   },
 };
 
+/**
+ * Vobiz, the India-first carrier: Plivo's application model on its own API, with two differences
+ * that shape everything here. Its callback signature covers only the URL and a nonce -- never
+ * the body -- so every fact a callback claims is confirmed against the API before Acalys acts on
+ * it; and its `<Dial><User>` cannot present SIP credentials, so LiveKit trusts Vobiz's published
+ * signalling addresses instead. Capabilities turn on slice by slice.
+ */
+const VOBIZ: TelephonyProviderSpec = {
+  key: "vobiz",
+  displayName: "Vobiz",
+  credentials: {
+    currentVersion: 1,
+    versions: { 1: VobizCredentialsV1Schema },
+    accountIdentifier: (credentials) => vobizCredentials(credentials).authId,
+  },
+  capabilities: {
+    ...unavailableMatrix("carrier_adapter_not_certified"),
+    carrierAccount: { status: "implemented" },
+    credentialValidation: { status: "implemented" },
+  },
+  // Vobiz's `<Dial><User>` cannot present SIP credentials, so LiveKit trusts these addresses.
+  inboundSignalling: {
+    addresses: [
+      "13.203.7.132", "65.2.100.211", "13.126.98.234", "13.235.11.131", "13.233.44.61",
+      "3.111.255.163", "3.111.128.110", "43.204.64.203", "15.207.232.91", "35.154.133.28",
+    ],
+    source: "https://www.vobiz.ai/docs/concepts/ip-whitelisting",
+    asOf: "2026-09-28",
+  },
+};
+
 export const TELEPHONY_PROVIDERS: readonly TelephonyProviderSpec[] = [
   { key: "acalys", displayName: "Acalys", capabilities: unavailableMatrix("managed_number_adapter_unavailable") },
   { key: "acalys-sip", displayName: "Acalys SIP", capabilities: unavailableMatrix("sip_uri_adapter_unavailable") },
   TWILIO,
   { key: "vonage", displayName: "Vonage", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
   { key: "exotel", displayName: "Exotel", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
-  {
-    key: "vobiz",
-    displayName: "Vobiz",
-    capabilities: unavailableMatrix("carrier_adapter_not_certified"),
-    // Vobiz's `<Dial><User>` cannot present SIP credentials, so LiveKit trusts these addresses.
-    inboundSignalling: {
-      addresses: [
-        "13.203.7.132", "65.2.100.211", "13.126.98.234", "13.235.11.131", "13.233.44.61",
-        "3.111.255.163", "3.111.128.110", "43.204.64.203", "15.207.232.91", "35.154.133.28",
-      ],
-      source: "https://www.vobiz.ai/docs/concepts/ip-whitelisting",
-      asOf: "2026-09-28",
-    },
-  },
+  VOBIZ,
   { key: "cloudonix", displayName: "Cloudonix", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
   { key: "asterisk", displayName: "Asterisk (ARI)", capabilities: unavailableMatrix("sip_trunk_adapter_unavailable") },
   TELNYX,
