@@ -13,6 +13,7 @@ import {
   TwilioLegacyEnvelopeSchema,
   type TwilioCredentials,
 } from "./twilio/twilio-credentials.js";
+import { PlivoCredentialsV1Schema, type PlivoCredentials } from "./plivo/plivo-credentials.js";
 import {
   telnyxAccountIdentifier,
   TelnyxCredentialsV1Schema,
@@ -27,7 +28,7 @@ import {
  * bound separately in `telephony-provider-adapters.ts`, and tests hold the two together.
  */
 
-export type TelephonyProviderCredentials = TwilioCredentials | TelnyxCredentials;
+export type TelephonyProviderCredentials = TwilioCredentials | TelnyxCredentials | PlivoCredentials;
 
 /** Narrow a provider's credentials to its own shape; a mismatch is a wiring bug, so it throws. */
 export function twilioCredentials(credentials: TelephonyProviderCredentials): TwilioCredentials {
@@ -37,6 +38,11 @@ export function twilioCredentials(credentials: TelephonyProviderCredentials): Tw
 
 export function telnyxCredentials(credentials: TelephonyProviderCredentials): TelnyxCredentials {
   if (!("publicKey" in credentials)) throw new Error("Expected Telnyx credentials.");
+  return credentials;
+}
+
+export function plivoCredentials(credentials: TelephonyProviderCredentials): PlivoCredentials {
+  if (!("authId" in credentials)) throw new Error("Expected Plivo credentials.");
   return credentials;
 }
 
@@ -126,12 +132,37 @@ const TELNYX: TelephonyProviderSpec = {
   },
 };
 
+/**
+ * Plivo, through an application Acalys owns in the customer's account (answer and hangup URLs),
+ * answered with Plivo XML that dials the frozen LiveKit room with digest credentials -- the
+ * Twilio model, with Telnyx's per-account application. Capabilities turn on slice by slice.
+ */
+const PLIVO: TelephonyProviderSpec = {
+  key: "plivo",
+  displayName: "Plivo",
+  credentials: {
+    currentVersion: 1,
+    versions: { 1: PlivoCredentialsV1Schema },
+    accountIdentifier: (credentials) => plivoCredentials(credentials).authId,
+  },
+  capabilities: {
+    ...unavailableMatrix("carrier_adapter_not_certified"),
+    carrierAccount: { status: "implemented" },
+    credentialValidation: { status: "implemented" },
+  },
+};
+
 export const TELEPHONY_PROVIDERS: readonly TelephonyProviderSpec[] = [
   { key: "acalys", displayName: "Acalys", capabilities: unavailableMatrix("managed_number_adapter_unavailable") },
   { key: "acalys-sip", displayName: "Acalys SIP", capabilities: unavailableMatrix("sip_uri_adapter_unavailable") },
   TWILIO,
   { key: "vonage", displayName: "Vonage", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
+  { key: "exotel", displayName: "Exotel", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
+  { key: "vobiz", displayName: "Vobiz", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
+  { key: "cloudonix", displayName: "Cloudonix", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
+  { key: "asterisk", displayName: "Asterisk (ARI)", capabilities: unavailableMatrix("sip_trunk_adapter_unavailable") },
   TELNYX,
+  PLIVO,
   { key: "byo-sip", displayName: "Bring Your Own SIP", capabilities: unavailableMatrix("sip_trunk_adapter_unavailable") },
 ];
 

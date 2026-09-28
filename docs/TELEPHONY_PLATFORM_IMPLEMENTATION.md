@@ -493,6 +493,36 @@ Telnyx differences the design absorbs:
     `docs/TELNYX_CERTIFICATION.md` (live-call steps, evidence queries, and failure signatures
     for assumptions 1, 2 and 4). Each Telnyx command's outcome is logged (`telnyx_command`) for
     this.
+**Provider breadth plan (2026-09-28).**
+- **Scope.** Every carrier Dograh supports (Twilio, Telnyx, Vonage, Plivo, Vobiz, Cloudonix,
+  Asterisk/ARI) plus the Indian carrier Exotel. Dograh remains a behaviour reference; its
+  WebSocket media is rejected, and every carrier reaches LiveKit over SIP.
+- **Certification.** Real accounts and calls, done for all carriers together at the end.
+- **Catalogue.** Migration 0123 lists all of them now, refused and hidden until their adapters
+  land. The Indian carriers sort right after Twilio.
+- **Shared client.** Carrier REST calls go through one bounded client (`providers/http`), with
+  per-carrier auth headers.
+
+- [ ] Plivo voice, in slices (a per-account application, answered with Plivo XML that dials the
+  frozen LiveKit room with digest credentials; Zentrunk outbound):
+  - [x] Slice 1: credentials v1 `{authId (MA…/SA…), authToken}`; a read-only account probe that
+    also rejects a token answering for another account. `carrierAccount` and
+    `credentialValidation` are implemented.
+  - [ ] Slice 2: V3 webhook signatures (URL, sorted POST params and nonce; HMAC-SHA256 with the
+    Auth Token; comma-separated candidates).
+  - [ ] Slice 3: application (answer and hangup URLs) and numbers (`app_id`).
+  - [ ] Slice 4: inbound: `<Dial><User sipAuthUsername/sipAuthPassword>` answers, `<Hangup
+    reason>` refusals, settlement from the `<Dial>` `callbackUrl` and the hangup URL, and
+    per-call cost via `GET Call/{uuid}`.
+  - [ ] Slice 5: Zentrunk outbound. A trunk holds exactly one credential (username 5–20
+    alphanumeric; password 5–20 characters with a special character), so there is one trunk
+    and credential per generation for gap-free rotation.
+- [ ] Vobiz voice (Plivo-shaped API at api.vobiz.ai, `X-Auth-ID`/`X-Auth-Token`). Its V3
+  signature covers only the URL and a nonce, never the body, so a callback is a signal
+  confirmed through the Call API before it is trusted.
+- [ ] Exotel voice (India).
+- [ ] Cloudonix voice.
+- [ ] Asterisk (ARI) track.
 - [ ] Vonage voice certification.
 - [ ] Exotel India voice and SIP certification, including India PSTN regulatory acceptance.
 - [ ] Plivo based on customer demand.

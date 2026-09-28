@@ -1,6 +1,8 @@
 import type { CarrierNumberAdminPort } from "../carrier-number-admin.port.js";
 import { TwilioNumberAdminAdapter } from "../twilio-number-admin.adapter.js";
+import { PlivoCredentialValidationAdapter } from "./plivo/plivo-credential-validation.adapter.js";
 import {
+  plivoCredentials,
   telnyxCredentials,
   twilioCredentials,
   type TelephonyProviderCredentials,
@@ -58,6 +60,7 @@ const NUMBER_ADMIN_ADAPTERS: Readonly<Record<string, CarrierNumberAdminFactory>>
 const CREDENTIAL_VALIDATION_ADAPTERS: Readonly<Record<string, CarrierCredentialValidationFactory>> = {
   twilio: (credentials) => new TwilioCredentialValidationAdapter(twilioCredentials(credentials)),
   telnyx: (credentials) => new TelnyxCredentialValidationAdapter(telnyxCredentials(credentials)),
+  plivo: (credentials) => new PlivoCredentialValidationAdapter(plivoCredentials(credentials)),
 };
 
 export type CarrierSipTerminationFactory = (credentials: TelephonyProviderCredentials) => CarrierSipTerminationPort;
