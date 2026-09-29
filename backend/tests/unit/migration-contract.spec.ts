@@ -1517,3 +1517,20 @@ describe("Vonage carrier applications migration (0137)", () => {
     expect(vonageApplicationsSql).toContain("CHECK (provider_key IN ('telnyx', 'plivo', 'vobiz', 'exotel', 'cloudonix', 'vonage'))");
   });
 });
+
+const vonageTrunkSql = await readMigration("0138_outbound_trunk_vonage.sql");
+
+describe("Vonage outbound trunk migration (0138)", () => {
+  it("admits the customer-vonage marker, keeps every earlier carrier's rule, and exempts only Vonage, Cloudonix and PBX bindings from carrier ids", () => {
+    expect(vonageTrunkSql).toContain("(provider_key = 'vonage' AND carrier_domain_name = 'customer-vonage')");
+    expect(vonageTrunkSql).toContain("(provider_key = 'asterisk' AND carrier_domain_name = 'customer-pbx')");
+    expect(vonageTrunkSql).toContain("(provider_key = 'cloudonix' AND carrier_domain_name = 'sip.cloudonix.net')");
+    expect(vonageTrunkSql).toContain("(provider_key = 'exotel' AND carrier_domain_name = 'in.voip.exotel.com')");
+    expect(vonageTrunkSql).toContain("(provider_key = 'vobiz' AND carrier_domain_name = 'sip.vobiz.ai')");
+    expect(vonageTrunkSql).toContain("(provider_key = 'plivo' AND carrier_domain_name = 'zt.plivo.com')");
+    expect(vonageTrunkSql).toContain("(provider_key = 'telnyx' AND carrier_domain_name = 'sip.telnyx.com')");
+    expect(vonageTrunkSql).toContain("AND (provider_key IN ('cloudonix', 'asterisk', 'vonage') OR (carrier_trunk_sid IS NOT NULL AND carrier_credential_list_sid IS NOT NULL))");
+    expect(vonageTrunkSql).toContain("AND carrier_secret_generation IS NOT DISTINCT FROM secret_generation");
+    expect(vonageTrunkSql).toContain("AND livekit_trunk_id IS NOT NULL");
+  });
+});

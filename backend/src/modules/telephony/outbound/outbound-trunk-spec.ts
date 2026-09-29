@@ -130,6 +130,12 @@ export const CLOUDONIX_TERMINATION_MARKER = "sip.cloudonix.net";
  */
 export const PBX_TERMINATION_MARKER = "customer-pbx";
 
+/**
+ * A customer's own Vonage SIP trunk: dialled at `<domain>.sip-<region>.vonage.com`, all declared
+ * on the account and applied per pass, so the binding records this marker.
+ */
+export const VONAGE_TERMINATION_MARKER = "customer-vonage";
+
 function digest(label: string, bindingId: string): string {
   return createHash("sha256").update(`${label}:${bindingId}`, "utf8").digest("hex");
 }
@@ -173,6 +179,7 @@ export function carrierTerminationDomain(bindingId: string, provider = "twilio")
   if (provider === "exotel") return EXOTEL_TERMINATION_HOST;
   if (provider === "cloudonix") return CLOUDONIX_TERMINATION_MARKER;
   if (provider === "asterisk") return PBX_TERMINATION_MARKER;
+  if (provider === "vonage") return VONAGE_TERMINATION_MARKER;
   return `acalys-${digest("acalys-outbound-domain", bindingId).slice(0, 24)}.pstn.twilio.com`;
 }
 
@@ -273,7 +280,8 @@ export function desiredOutboundTrunkSpec(input: OutboundTrunkSpecInput): Outboun
   const vobiz = input.provider === "vobiz";
   const exotel = input.provider === "exotel";
   const cloudonix = input.provider === "cloudonix";
-  const pbx = input.provider === "asterisk";
+  // A trunk the customer owns and declared on the account: a PBX, or a Vonage SIP trunk.
+  const pbx = input.provider === "asterisk" || input.provider === "vonage";
   const username = outboundCredentialUsername(input.bindingId, input.secretGeneration, input.provider);
   const domainName = carrierTerminationDomain(input.bindingId, input.provider);
   return {

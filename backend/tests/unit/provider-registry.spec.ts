@@ -75,8 +75,7 @@ describe("provider registry shape", () => {
     expect(phoneNumberProviderCapabilities("exotel")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(phoneNumberProviderCapabilities("plivo")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(phoneNumberProviderCapabilities("vobiz")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
-    // Vonage is inbound-only until its outbound slice (the customer's SIP trunk) lands.
-    expect(phoneNumberProviderCapabilities("vonage")).toMatchObject({ inboundVoice: true, outboundVoice: false, sms: false });
+    expect(phoneNumberProviderCapabilities("vonage")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(providerSupportsPhoneNumberRegistration("twilio")).toBe(true);
     expect(providerSupportsPhoneNumberRegistration("telnyx")).toBe(true);
     expect(phoneNumberProviderCapabilities("telnyx")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });

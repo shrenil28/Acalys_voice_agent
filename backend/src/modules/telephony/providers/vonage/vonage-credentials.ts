@@ -46,3 +46,13 @@ export const VonageCredentialsV1Schema = z.object({
 
 export type VonageCredentials = z.infer<typeof VonageCredentialsV1Schema>;
 export type VonageSipTrunk = z.infer<typeof VonageSipTrunkSchema>;
+
+/**
+ * Where LiveKit dials a Vonage SIP trunk: its regional endpoint over TCP (Vonage serves UDP and
+ * TCP on 5060 and TLS 1.2 on 5061; TCP is what every other integration of it uses, and TLS is a
+ * certification question). A pure function of validated fields, so the host is always
+ * `<domain>.sip-<region>.vonage.com`.
+ */
+export function vonageTrunkTarget(trunk: VonageSipTrunk): { address: string; transport: "tcp" } {
+  return { address: `${trunk.domain}.sip-${trunk.region}.vonage.com:5060`, transport: "tcp" };
+}

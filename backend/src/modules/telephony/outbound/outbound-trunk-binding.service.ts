@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { AsteriskCredentialValidationAdapter } from "../providers/asterisk/asterisk-credential-validation.adapter.js";
 import type { AsteriskCredentials } from "../providers/asterisk/asterisk-credentials.js";
+import { vonageTrunkTarget } from "../providers/vonage/vonage-credentials.js";
 import type { CarrierCredentialVerificationOutcome } from "../providers/credential-probe.js";
 import { Injectable } from "@nestjs/common";
 import { and, asc, eq, isNull, ne, sql, type SQL } from "drizzle-orm";
@@ -27,7 +28,7 @@ import {
   cloudonixTerminationFactory,
 } from "../providers/telephony-provider-adapters.js";
 import { CarrierApplicationService } from "../carrier-application/carrier-application.service.js";
-import { asteriskCredentials, exotelCredentials } from "../providers/telephony-provider-specs.js";
+import { asteriskCredentials, exotelCredentials, vonageCredentials } from "../providers/telephony-provider-specs.js";
 import { readOutboundCallingPolicy } from "./outbound-calling-policy.js";
 import { telephonySupports, type TelephonyProviderCredentials } from "../providers/telephony-provider-specs.js";
 import {
@@ -251,6 +252,9 @@ export class OutboundTrunkBindingService {
       }
       if (row.providerKey === "asterisk") {
         return row.deprovisionRequestedAt ? this.deprovisionCloudonixLocked(row) : this.applyPbxLocked(row);
+      }
+      if (row.providerKey === "vonage") {
+        return row.deprovisionRequestedAt ? this.deprovisionCloudonixLocked(row) : this.applyVonageLocked(row);
       }
       if (row.providerKey === "cloudonix") {
         return row.deprovisionRequestedAt ? this.deprovisionCloudonixLocked(row) : this.applyCloudonixLocked(row);
@@ -1149,10 +1153,51 @@ export class OutboundTrunkBindingService {
    *
    * The host is re-resolved on every pass and must still resolve only to public addresses: the
    * customer controls its DNS, and a name that has turned inward since it was validated must not
-   * leave Acalys' media plane dialling it. The connection's secret version is folded into the
-   * revision, because a rotated password is invisible to a readback and must still be written.
+   * leave Acalys' media plane dialling it.
    */
-  private async applyPbxLocked(row: Row): Promise<OutboundTrunkOutcome> {
+  private applyPbxLocked(row: Row): Promise<OutboundTrunkOutcome> {
+    return this.applyCustomerTrunkLocked(row, "pbx-outbound.v1", async () => {
+      const connection = asteriskCredentials(await this.accountCredentials(row));
+      const host = await this.pbxHostCheck(connection);
+      if (host.outcome === "rejected") throw new PassFailure("pbx_host_not_public", false);
+      if (host.outcome === "inconclusive") throw new PassFailure("pbx_host_unresolvable", true);
+      return {
+        address: `${connection.host}:${connection.port}`,
+        transport: connection.transport,
+        username: connection.outboundUsername,
+        password: connection.outboundPassword,
+      };
+    });
+  }
+
+  /**
+   * Converge a binding to the customer's own Vonage SIP trunk: LiveKit dialling
+   * `<domain>.sip-<region>.vonage.com` with the trunk's digest. Vonage creates trunks only in its
+   * dashboard, so nothing is created at Vonage; an account without a declared trunk cannot place
+   * calls and says so. The host is a fixed suffix around a validated domain and region, so no
+   * credential can point LiveKit at anything but a Vonage endpoint.
+   */
+  private applyVonageLocked(row: Row): Promise<OutboundTrunkOutcome> {
+    return this.applyCustomerTrunkLocked(row, "vonage-outbound.v1", async () => {
+      const trunk = vonageCredentials(await this.accountCredentials(row)).sipTrunk;
+      if (!trunk) throw new PassFailure("vonage_sip_trunk_required", false);
+      return { ...vonageTrunkTarget(trunk), username: trunk.username, password: trunk.password };
+    });
+  }
+
+  /**
+   * The pass for a carrier whose outbound side is a trunk the customer owns and declared on the
+   * account (a PBX, a Vonage SIP trunk): only LiveKit's trunk is converged, at the address,
+   * transport and digest the account names.
+   *
+   * The account's secret version is folded into the revision, because a rotated password is
+   * invisible to a readback and must still be written.
+   */
+  private async applyCustomerTrunkLocked(
+    row: Row,
+    revisionTag: string,
+    resolve: () => Promise<{ address: string; transport: OutboundTrunkDesiredSpec["livekit"]["transport"]; username: string; password: string }>,
+  ): Promise<OutboundTrunkOutcome> {
     try {
       const callerNumbers = await this.callerNumbers(row.orgId, row.telephonyProviderAccountId);
       if (callerNumbers.length === 0) {
@@ -1160,17 +1205,14 @@ export class OutboundTrunkBindingService {
         const refreshed = await this.read(row.id);
         return refreshed ? this.deprovisionCloudonixLocked(refreshed) : { kind: "absent" };
       }
-      const connection = asteriskCredentials(await this.accountCredentials(row));
-      const host = await this.pbxHostCheck(connection);
-      if (host.outcome === "rejected") throw new PassFailure("pbx_host_not_public", false);
-      if (host.outcome === "inconclusive") throw new PassFailure("pbx_host_unresolvable", true);
+      const connection = await resolve();
       const [account] = await this.database.db.select({ secretVersion: telephonyProviderAccounts.secretVersion })
         .from(telephonyProviderAccounts).where(eq(telephonyProviderAccounts.id, row.telephonyProviderAccountId)).limit(1);
       if (!account) throw new PassFailure("carrier_account_unavailable", false);
 
       const spec = await this.specFor(row, callerNumbers);
       const revision = createHash("sha256")
-        .update(JSON.stringify(["pbx-outbound.v1", outboundTrunkSpecRevision(spec), account.secretVersion]), "utf8").digest("hex");
+        .update(JSON.stringify([revisionTag, outboundTrunkSpecRevision(spec), account.secretVersion]), "utf8").digest("hex");
       if (revision !== row.desiredRevision) {
         await this.update(row.id, { desiredRevision: revision, ...(row.status === "ready" ? { status: "provisioning" as const } : {}) });
       }
@@ -1178,9 +1220,9 @@ export class OutboundTrunkBindingService {
         ...spec,
         livekit: {
           ...spec.livekit,
-          address: `${connection.host}:${connection.port}`,
+          address: connection.address,
           transport: connection.transport,
-          authUsername: connection.outboundUsername,
+          authUsername: connection.username,
         },
       };
       const livekit = await this.livekitPort(row);
@@ -1194,11 +1236,11 @@ export class OutboundTrunkBindingService {
       await this.update(row.id, { status: "provisioning", failureCode: null });
       await this.recordGeneration(row.id, "carrierSecretGeneration", row.secretGeneration);
       if (!observed) {
-        const { id } = await livekit.create(target, connection.outboundPassword);
+        const { id } = await livekit.create(target, connection.password);
         await this.update(row.id, { livekitTrunkId: id });
       } else {
         // Written whenever this revision is not the one LiveKit holds: the password cannot be seen.
-        await livekit.update(observed.id, target, connection.outboundPassword);
+        await livekit.update(observed.id, target, connection.password);
       }
       await this.recordGeneration(row.id, "livekitSecretGeneration", row.secretGeneration);
 
@@ -1222,7 +1264,7 @@ export class OutboundTrunkBindingService {
     }
   }
 
-  /** Only LiveKit's trunk exists to remove; nothing at Cloudonix (or a customer's PBX) was created. */
+  /** Only LiveKit's trunk exists to remove; nothing at Cloudonix (or a customer's PBX or Vonage trunk) was created. */
   private async deprovisionCloudonixLocked(row: Row): Promise<OutboundTrunkOutcome> {
     try {
       const livekit = await this.livekitPort(row);

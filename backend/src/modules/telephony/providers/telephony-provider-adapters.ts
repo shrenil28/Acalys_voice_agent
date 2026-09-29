@@ -140,9 +140,9 @@ export function cloudonixTerminationFactory(): (credentials: TelephonyProviderCr
 }
 
 export function providersWithSipTerminationAdapter(): string[] {
-  // A customer's PBX (`asterisk`) needs no carrier client: its termination is the connection's
-  // own host and digest, applied to LiveKit by the binding service.
-  return [...Object.keys(SIP_TERMINATION_ADAPTERS), "telnyx", "plivo", "vobiz", "exotel", "cloudonix", "asterisk"];
+  // A customer's PBX (`asterisk`) or Vonage SIP trunk needs no carrier client: its termination is
+  // the host and digest the account declares, applied to LiveKit by the binding service.
+  return [...Object.keys(SIP_TERMINATION_ADAPTERS), "telnyx", "plivo", "vobiz", "exotel", "cloudonix", "asterisk", "vonage"];
 }
 
 export type CarrierCallFactsFactory = (credentials: TelephonyProviderCredentials) => CarrierCallFactsPort;

@@ -406,6 +406,10 @@ const VONAGE: TelephonyProviderSpec = {
     numberProvisioning: { status: "implemented" },
     inboundVoice: { status: "implemented" },
     voiceStatusCallbacks: { status: "implemented" },
+    // LiveKit dials the customer's own Vonage SIP trunk (created in Vonage's dashboard, which has
+    // no API for it) with the digest the account declares.
+    sipTermination: { status: "implemented" },
+    outboundVoice: { status: "implemented" },
   },
   // NCCO `connect` cannot present a SIP credential, so LiveKit trusts these ranges. They are
   // Vonage's published "primary subnets", shared by every Vonage customer (the per-call room

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { VonageCredentialsV1Schema } from "../../src/modules/telephony/providers/vonage/vonage-credentials.js";
+import { VonageCredentialsV1Schema, vonageTrunkTarget } from "../../src/modules/telephony/providers/vonage/vonage-credentials.js";
 import { VonageCredentialValidationAdapter } from "../../src/modules/telephony/providers/vonage/vonage-credential-validation.adapter.js";
 import {
   cloudonixCredentials,
@@ -10,6 +10,7 @@ import {
   twilioCredentials,
   vonageCredentials,
 } from "../../src/modules/telephony/providers/telephony-provider-specs.js";
+import { carrierTerminationDomain, desiredOutboundTrunkSpec } from "../../src/modules/telephony/outbound/outbound-trunk-spec.js";
 import { carrierCredentialValidationFactory } from "../../src/modules/telephony/providers/telephony-provider-adapters.js";
 import {
   CreateTelephonyProviderAccountSchema,
@@ -92,5 +93,22 @@ describe("Vonage credential validation", () => {
     await expect(outcome(respond(200, { unrelated: true }))).resolves.toEqual({ outcome: "inconclusive", failureCode: "provider_unexpected_response" });
     await expect(outcome(respond(200, "html"))).resolves.toEqual({ outcome: "inconclusive", failureCode: "provider_unexpected_response" });
     expect(carrierCredentialValidationFactory("vonage")).toBeDefined();
+  });
+});
+
+describe("Vonage SIP trunk target", () => {
+  it("is always a Vonage regional endpoint, whatever the declared domain", () => {
+    expect(vonageTrunkTarget(sipTrunk)).toEqual({ address: "acme-voice.sip-us.vonage.com:5060", transport: "tcp" });
+    expect(vonageTrunkTarget({ ...sipTrunk, domain: "acme-eu-voice", region: "eu" }).address).toBe("acme-eu-voice.sip-eu.vonage.com:5060");
+    expect(vonageTrunkTarget({ ...sipTrunk, region: "ap" }).address).toBe("acme-voice.sip-ap.vonage.com:5060");
+  });
+
+  it("records a fixed marker on the binding and leaves the address and credential to the account", () => {
+    expect(carrierTerminationDomain("bnd_1", "vonage")).toBe("customer-vonage");
+    const spec = desiredOutboundTrunkSpec({
+      bindingId: "bnd_1", secretGeneration: 1, provider: "vonage", callerNumbers: ["+14155550100"],
+    } as never);
+    expect(spec.livekit).toMatchObject({ address: "", authUsername: "", numbers: ["+14155550100"] });
+    expect(spec.carrier).toMatchObject({ domainName: "customer-vonage", transferMode: null });
   });
 });

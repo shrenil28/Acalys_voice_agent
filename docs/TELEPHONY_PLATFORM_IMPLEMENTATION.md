@@ -1104,7 +1104,30 @@ applies some form of this rule.
       - The connect leg reports `answered` with the caller's `conversation_uuid`, and the caller's
         `completed` carries `duration`.
       - `Numbers` list with `pattern` and `search_pattern=1` matches by digits without `+`.
-  - [ ] Outbound through the customer's SIP trunk.
+  - [x] Outbound through the customer's SIP trunk (migration 0138).
+    - **Shape.** The customer creates a SIP trunk in Vonage's dashboard (there is no API for it),
+      with a digest credential and a Vonage number as caller ID, and declares it on the account as
+      `sipTrunk {domain, region, username, password}`. LiveKit dials
+      `<domain>.sip-<region>.vonage.com:5060` over TCP with that digest. Nothing is created at
+      Vonage.
+    - **Same pass as a PBX.** The Asterisk pass became a shared customer-trunk pass
+      (`applyCustomerTrunkLocked`): only LiveKit's trunk is converged, the account's secret version
+      is folded into the revision so a rotated password is always written, and teardown removes
+      only LiveKit's trunk.
+    - **No SSRF surface.** The host is a fixed suffix around a validated domain and region
+      (`vonageTrunkTarget`), so no credential can point LiveKit anywhere but a Vonage endpoint;
+      no DNS check is needed, unlike a PBX.
+    - **No trunk declared.** The binding fails with `vonage_sip_trunk_required` (not retryable
+      by itself); the periodic sweep heals it once the account is rotated with a trunk.
+    - **Binding marker.** `customer-vonage`; its `ready` rests on the LiveKit trunk alone.
+    - **Owed.** The dashboard has no account management yet, so the trunk is declared through
+      the provider-accounts API (or inline on import). It joins slice 6 (account management).
+    - **Certification owed:**
+      - The trunk's digest realm and username as Vonage expects them, and that the caller ID must
+        be a number attached to the trunk.
+      - TCP on 5060 accepted, and whether TLS on 5061 (with SRTP) works from LiveKit.
+      - The `From` and `To` formats Vonage accepts (E.164 with or without `+`).
+      - Whether the trunk's ACL, if the customer set one, blocks LiveKit's addresses.
   - [ ] Cost.
   - **Certification owed:**
     - The signature secret verifies a real signed callback, and `signed_callbacks` can be set on
