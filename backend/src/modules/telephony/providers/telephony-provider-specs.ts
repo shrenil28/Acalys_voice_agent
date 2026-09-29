@@ -18,6 +18,7 @@ import { PlivoCredentialsV1Schema, type PlivoCredentials } from "./plivo/plivo-c
 import { VOBIZ_AUTH_ID_PATTERN, VobizCredentialsV1Schema, type VobizCredentials } from "./vobiz/vobiz-credentials.js";
 import { ExotelCredentialsV1Schema, type ExotelCredentials } from "./exotel/exotel-credentials.js";
 import { CloudonixCredentialsV1Schema, type CloudonixCredentials } from "./cloudonix/cloudonix-credentials.js";
+import { VonageCredentialsV1Schema, type VonageCredentials } from "./vonage/vonage-credentials.js";
 import { AsteriskCredentialsV1Schema, type AsteriskCredentials } from "./asterisk/asterisk-credentials.js";
 import {
   telnyxAccountIdentifier,
@@ -40,7 +41,8 @@ export type TelephonyProviderCredentials =
   | VobizCredentials
   | ExotelCredentials
   | CloudonixCredentials
-  | AsteriskCredentials;
+  | AsteriskCredentials
+  | VonageCredentials;
 
 /** Narrow a provider's credentials to its own shape; a mismatch is a wiring bug, so it throws. */
 export function twilioCredentials(credentials: TelephonyProviderCredentials): TwilioCredentials {
@@ -82,6 +84,12 @@ export function cloudonixCredentials(credentials: TelephonyProviderCredentials):
 /** A PBX connection is the only document declaring its signalling addresses. */
 export function asteriskCredentials(credentials: TelephonyProviderCredentials): AsteriskCredentials {
   if (!("signallingAddresses" in credentials)) throw new Error("Expected Asterisk credentials.");
+  return credentials;
+}
+
+/** Vonage is the only document naming a `signatureSecret`. */
+export function vonageCredentials(credentials: TelephonyProviderCredentials): VonageCredentials {
+  if (!("signatureSecret" in credentials)) throw new Error("Expected Vonage credentials.");
   return credentials;
 }
 
@@ -373,11 +381,31 @@ const ASTERISK: TelephonyProviderSpec = {
   },
 };
 
+/**
+ * Vonage, through a Voice application Acalys owns on the customer's account (answer and event
+ * URLs, signed callbacks) whose NCCO connects the call to the frozen LiveKit room; outbound calls
+ * go through the customer's own Vonage SIP trunk. Capabilities turn on slice by slice.
+ */
+const VONAGE: TelephonyProviderSpec = {
+  key: "vonage",
+  displayName: "Vonage",
+  credentials: {
+    currentVersion: 1,
+    versions: { 1: VonageCredentialsV1Schema },
+    accountIdentifier: (credentials) => vonageCredentials(credentials).apiKey,
+  },
+  capabilities: {
+    ...unavailableMatrix("carrier_adapter_not_certified"),
+    carrierAccount: { status: "implemented" },
+    credentialValidation: { status: "implemented" },
+  },
+};
+
 export const TELEPHONY_PROVIDERS: readonly TelephonyProviderSpec[] = [
   { key: "acalys", displayName: "Acalys", capabilities: unavailableMatrix("managed_number_adapter_unavailable") },
   { key: "acalys-sip", displayName: "Acalys SIP", capabilities: unavailableMatrix("sip_uri_adapter_unavailable") },
   TWILIO,
-  { key: "vonage", displayName: "Vonage", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
+  VONAGE,
   EXOTEL,
   VOBIZ,
   CLOUDONIX,

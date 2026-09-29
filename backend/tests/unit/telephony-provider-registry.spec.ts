@@ -109,14 +109,14 @@ describe("the typed telephony provider registry", () => {
       expect(versions, spec.key).toContain(spec.credentials.currentVersion);
       expect(versions.every((version) => Number.isInteger(version) && version >= 1), spec.key).toBe(true);
     }
-    expect(telephonyCredentialSpec("vonage")).toBeUndefined();
+    expect(telephonyCredentialSpec("byo-sip")).toBeUndefined();
   });
 
   it("reads a stored document only with the reader for its own version", () => {
     expect(parseTelephonyCredentials("twilio", 1, credentials)).toEqual(credentials);
     expect(() => parseTelephonyCredentials("twilio", 2, credentials)).toThrow();
     expect(() => parseTelephonyCredentials("twilio", 1, { ...credentials, extra: "x" })).toThrow();
-    expect(() => parseTelephonyCredentials("vonage", 1, { apiKey: "k" })).toThrow();
+    expect(() => parseTelephonyCredentials("byo-sip", 1, { apiKey: "k" })).toThrow();
     // The legacy per-number reader is lenient, as the carrier paths always were, and typed.
     expect(TwilioLegacyEnvelopeSchema.parse({ accountSid: "legacy", authToken: "t", note: "x" }))
       .toEqual({ accountSid: "legacy", authToken: "t" });
@@ -136,7 +136,7 @@ describe("the typed telephony provider registry", () => {
   it("binds a validation adapter for exactly the providers that advertise credential validation", () => {
     expect(providersWithCredentialValidationAdapter().sort())
       .toEqual(providersSupporting("credentialValidation").sort());
-    expect(carrierCredentialValidationFactory("vonage")).toBeUndefined();
+    expect(carrierCredentialValidationFactory("byo-sip")).toBeUndefined();
     expect(carrierCredentialValidationFactory("constructor")).toBeUndefined();
   });
 

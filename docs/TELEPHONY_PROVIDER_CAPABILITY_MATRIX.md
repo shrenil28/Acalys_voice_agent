@@ -10,8 +10,8 @@ Generated from `backend/src/modules/telephony/providers/telephony-provider-specs
 
 | Capability | Acalys | Acalys SIP | Twilio | Vonage | Exotel | Vobiz | Cloudonix | Asterisk | Telnyx | Plivo | Bring Your Own SIP |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `carrierAccount` | — `not_implemented` | — `not_implemented` | implemented | — `not_implemented` | implemented | implemented | implemented | implemented | implemented | implemented | — `not_implemented` |
-| `credentialValidation` | — `not_implemented` | — `not_implemented` | implemented | — `not_implemented` | implemented | implemented | implemented | implemented | implemented | implemented | — `not_implemented` |
+| `carrierAccount` | — `not_implemented` | — `not_implemented` | implemented | implemented | implemented | implemented | implemented | implemented | implemented | implemented | — `not_implemented` |
+| `credentialValidation` | — `not_implemented` | — `not_implemented` | implemented | implemented | implemented | implemented | implemented | implemented | implemented | implemented | — `not_implemented` |
 | `webhookAuthentication` | — `not_implemented` | — `not_implemented` | implemented | — `not_implemented` | — `not_implemented` | implemented | implemented | — `not_implemented` | implemented | implemented | — `not_implemented` |
 | `numberImport` | — `managed_number_adapter_unavailable` | — `sip_uri_adapter_unavailable` | implemented | — `carrier_adapter_not_certified` | implemented | implemented | implemented | implemented | implemented | implemented | — `sip_trunk_adapter_unavailable` |
 | `numberProvisioning` | — `not_implemented` | — `not_implemented` | implemented | — `not_implemented` | implemented | implemented | implemented | implemented | implemented | implemented | — `not_implemented` |

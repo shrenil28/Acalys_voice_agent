@@ -289,6 +289,36 @@ describe.sequential("versioned encrypted telephony provider accounts", () => {
     expect(rotated.json().secretVersion).toBe(2);
   });
 
+  it("holds a Vonage account: API pair, signature secret and SIP trunk credential, none ever returned", async () => {
+    const vonage = {
+      apiKey: "a1b2c3d4",
+      apiSecret: "Vonage-api-secret-never-returned",
+      signatureSecret: "vonage-signature-secret-never-returned",
+      sipTrunk: { domain: "acme-voice", region: "us", username: "acme.trunk", password: "Vonage-Trunk-Passw0rd-never-returned" },
+    };
+    const secrets = [vonage.apiSecret, vonage.signatureSecret, vonage.sipTrunk.password];
+    const created = await request("POST", endpoint, { provider: "vonage", name: "Vonage", credentials: vonage });
+    expect(created.statusCode, created.body).toBe(201);
+    expect(created.json()).toMatchObject({ provider: "vonage", secretVersion: 1, hasCredentials: true });
+    for (const secret of secrets) expect(created.body).not.toContain(secret);
+    const id = created.json().id as string;
+    const durable = await db`SELECT metadata::text AS body FROM audit_events WHERE resource_id = ${id}
+      UNION ALL SELECT payload::text AS body FROM outbox_events WHERE aggregate_id = ${id}`;
+    for (const secret of secrets) expect(JSON.stringify(durable)).not.toContain(secret);
+    const resolver = app.get(TelephonyProviderAccountService);
+    expect((await resolver.resolve(orgId, id, "vonage", 1)).credentials).toEqual(vonage);
+    const rotated = await request("POST", `${endpoint}/${id}/rotate`, {
+      provider: "vonage", credentials: { ...vonage, apiSecret: "Vonage-api-secret-rotated-x" },
+    });
+    expect(rotated.statusCode, rotated.body).toBe(200);
+    expect(rotated.json().secretVersion).toBe(2);
+    const inward = await request("POST", endpoint, {
+      provider: "vonage", name: "Bad trunk", credentials: { ...vonage, sipTrunk: { ...vonage.sipTrunk, domain: "evil.example.com" } },
+    });
+    expect(inward.statusCode).toBe(422);
+    expect(inward.body).not.toContain(vonage.sipTrunk.password);
+  });
+
   it("holds an Exotel account: SID, key, token and cluster together, key and token never returned", async () => {
     const exotel = {
       accountSid: "acmeindia1",

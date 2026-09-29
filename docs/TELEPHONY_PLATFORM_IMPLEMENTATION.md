@@ -1010,6 +1010,53 @@ applies some form of this rule.
       - LiveKit's digest is accepted by a PJSIP endpoint over UDP, TCP and TLS.
       - Caller ID as sent in `From`.
       - A PBX behind NAT (media addresses).
+- [ ] Vonage voice (`api.nexmo.com` Applications and Voice APIs, `rest.nexmo.com` Numbers API,
+  basic auth with the API key and secret).
+
+  **Integration decision (2026-09-29, owner-approved).** Researched Dograh, Vonage's NCCO,
+  webhook, Applications, Numbers and SIP documentation, Vapi's import and Retell's guide.
+  - **Inbound: room-token model on an owned Voice application, address-trusted media.**
+    - NCCO `connect` to a SIP endpoint has no digest credential (only `uri`, `headers`,
+      `standardHeaders`), so it cannot answer LiveKit's digest challenge.
+    - The answer NCCO therefore dials `sip:<room-token>@<org LiveKit host>` and LiveKit trusts
+      Vonage by source address: the Vobiz shape (`inboundSignalling`, `room_token`).
+    - Vonage publishes primary subnets `216.147.0.0/18` and `168.100.64.0/18` (read from a search
+      snippet; the support article returned 403). They are shared by every Vonage customer, so
+      the per-call room token is the only gate; the owner accepted this.
+    - Follow-ups this decision pulls in: CIDR support in the address-trust code, the list marked
+      unverified until certification, and ending stray SIP participants in rooms no call froze.
+  - **Webhooks** are signed: an HS256 JWT in `Authorization: Bearer`, keyed by the account's
+    signature secret, claims `iss: "Vonage"`, `api_key`, `application_id`, `iat`, `jti` and
+    `payload_hash` (SHA-256 of the body). Vonage documents no replay protection beyond `iat`.
+  - **Outbound: LiveKit dials the customer's own Vonage SIP trunk** (Retell's approach). Vonage
+    creates trunks only in its dashboard, so the customer makes one (domain, digest credential,
+    a number as caller ID) and Acalys stores what LiveKit needs: `<domain>.sip-<us|eu|ap>.vonage.com`
+    with digest. Rejected: `POST /v1/calls` (Vonage dials, then connects to SIP), because the
+    SIP leg would arrive at LiveKit as an inbound call for an outbound one.
+  - **Cost:** the `completed` event and `GET /v1/calls/{uuid}` carry `price`, `rate` and
+    `duration`. The GET needs the Voice API JWT (RS256, the application's private key).
+
+  Slices:
+  - [x] Accounts and credential validation.
+    - **Credentials v1:** `{apiKey, apiSecret, signatureSecret, sipTrunk?}`. `sipTrunk` is
+      `{domain, region, username, password}`, required only to place outbound calls. The domain is
+      5-32 lower-case letters, digits and dashes and the region an enum, so the dialled host is a
+      fixed suffix plus validated parts and cannot aim LiveKit anywhere else. The password follows
+      Vonage's own rule (12-64 characters, digit, lower and upper case). The API key is the
+      account identifier.
+    - **Probe:** `GET /v2/applications?page_size=1` with basic auth; a 200 list envelope proves
+      the key and secret. The signature secret and trunk credential have no read-back, so they
+      are validated by shape only.
+  - [ ] Voice application, numbers and inbound calls.
+  - [ ] Outbound through the customer's SIP trunk.
+  - [ ] Cost.
+  - **Certification owed:**
+    - The signature secret verifies a real signed callback, and `signed_callbacks` can be set on
+      an application by the API.
+    - Vonage's current signalling subnets (the list above is unverified).
+    - Vonage's INVITE to the NCCO's SIP URI comes from those subnets, and LiveKit's address trunk
+      accepts it.
+    - The digest realm and username Vonage expects on a trunk, and the caller ID rules.
 - [ ] Vonage voice certification.
 - [ ] Exotel India voice and SIP certification, including India PSTN regulatory acceptance.
 - [ ] Plivo based on customer demand.
