@@ -930,7 +930,36 @@ applies some form of this rule.
       - Caller ID presented from LiveKit's `From`.
       - A call is refused without the two domain settings.
       - Whether an alias can be regenerated to rotate it.
-- [ ] Asterisk (ARI) track.
+- [ ] Asterisk track (a customer's own Asterisk or other SIP PBX).
+
+  **Integration decision (2026-09-29).**
+  - Dograh drives Asterisk through ARI (a persistent Stasis WebSocket per PBX) with
+    `externalMedia` WebSocket audio. That media path is rejected.
+  - Vapi, Retell, LiveKit's own guides and FreePBX users connect Asterisk as a plain PJSIP SIP
+    trunk: the PBX dials the platform's SIP host, the platform dials the PBX, authenticated by
+    address and/or digest. Acalys does the same, on the trunk-first core. No ARI.
+
+  Slices:
+  - [x] Connections and validation.
+    - **Credentials v1:**
+      - `host`, `port`, `transport` (udp, tcp or tls): where LiveKit sends outbound calls.
+      - `signallingAddresses`: public IPv4 addresses, or ranges no wider than /24 written by their
+        network address. LiveKit accepts the PBX's calls only from these.
+      - `inboundUsername`/`inboundPassword`: the digest the PBX presents to LiveKit.
+      - `outboundUsername`/`outboundPassword`: the digest LiveKit presents to the PBX.
+      - Passwords are at least 16 characters with mixed case and a digit, and the two must
+        differ. The account identifier is the host.
+    - **Validation:** there is no API to probe, so what is verified is network safety.
+      - The host must be a public DNS name or IPv4 address and must resolve only to public
+        addresses (the tool-egress rule `isForbiddenLiteralHost`). A name resolving to a
+        private, loopback, link-local or metadata address is an authoritative rejection, since
+        Acalys' media plane would dial it.
+      - An unresolvable name is inconclusive.
+      - The digests can only be proved by a call (certification).
+  - [ ] Inbound: an address trunk per account (trust key `pbx:<account>`), declared addresses
+    plus digest, admitted trunk-first and scoped to that account's registrations.
+  - [ ] Outbound: LiveKit to the declared host with the outbound digest, re-checking the host
+    resolves publicly on every pass.
 - [ ] Vonage voice certification.
 - [ ] Exotel India voice and SIP certification, including India PSTN regulatory acceptance.
 - [ ] Plivo based on customer demand.

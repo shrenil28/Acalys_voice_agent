@@ -245,6 +245,31 @@ describe.sequential("versioned encrypted telephony provider accounts", () => {
     expect((await resolver.resolve(orgId, id, "telnyx", 2)).credentials).toEqual({ apiKey: rotatedKey, publicKey });
   });
 
+  it("holds an Asterisk connection: both digests encrypted, never returned, and an inward host refused", async () => {
+    const pbx = {
+      host: "8.8.4.4", port: 5061, transport: "tls", signallingAddresses: ["203.0.114.10"],
+      inboundUsername: "acalys-in", inboundPassword: "Inbound-Passw0rd-never-returned",
+      outboundUsername: "acalys-out", outboundPassword: "Outbound-Passw0rd-never-returned",
+    };
+    const created = await request("POST", endpoint, { provider: "asterisk", name: "Office PBX", credentials: pbx });
+    expect(created.statusCode, created.body).toBe(201);
+    expect(created.json()).toMatchObject({ provider: "asterisk", secretVersion: 1, hasCredentials: true });
+    expect(created.body).not.toContain(pbx.inboundPassword);
+    expect(created.body).not.toContain(pbx.outboundPassword);
+    const id = created.json().id as string;
+    const durable = await db`SELECT metadata::text AS body FROM audit_events WHERE resource_id = ${id}
+      UNION ALL SELECT payload::text AS body FROM outbox_events WHERE aggregate_id = ${id}`;
+    expect(JSON.stringify(durable)).not.toContain(pbx.inboundPassword);
+    expect(JSON.stringify(durable)).not.toContain(pbx.outboundPassword);
+    expect((await app.get(TelephonyProviderAccountService).resolve(orgId, id, "asterisk", 1)).credentials).toEqual(pbx);
+
+    const inward = await request("POST", endpoint, {
+      provider: "asterisk", name: "Inward PBX", credentials: { ...pbx, host: "10.0.0.5" },
+    });
+    expect(inward.statusCode).toBe(422);
+    expect(inward.body).not.toContain(pbx.inboundPassword);
+  });
+
   it("holds a Cloudonix account: domain and API key, the key never returned", async () => {
     const cloudonix = { domain: "acme.cloudonix.net", apiKey: "cloudonix-api-key-never-returned" };
     const created = await request("POST", endpoint, { provider: "cloudonix", name: "Cloudonix", credentials: cloudonix });

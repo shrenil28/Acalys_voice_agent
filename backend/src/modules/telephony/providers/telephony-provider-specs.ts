@@ -18,6 +18,7 @@ import { PlivoCredentialsV1Schema, type PlivoCredentials } from "./plivo/plivo-c
 import { VOBIZ_AUTH_ID_PATTERN, VobizCredentialsV1Schema, type VobizCredentials } from "./vobiz/vobiz-credentials.js";
 import { ExotelCredentialsV1Schema, type ExotelCredentials } from "./exotel/exotel-credentials.js";
 import { CloudonixCredentialsV1Schema, type CloudonixCredentials } from "./cloudonix/cloudonix-credentials.js";
+import { AsteriskCredentialsV1Schema, type AsteriskCredentials } from "./asterisk/asterisk-credentials.js";
 import {
   telnyxAccountIdentifier,
   TelnyxCredentialsV1Schema,
@@ -38,7 +39,8 @@ export type TelephonyProviderCredentials =
   | PlivoCredentials
   | VobizCredentials
   | ExotelCredentials
-  | CloudonixCredentials;
+  | CloudonixCredentials
+  | AsteriskCredentials;
 
 /** Narrow a provider's credentials to its own shape; a mismatch is a wiring bug, so it throws. */
 export function twilioCredentials(credentials: TelephonyProviderCredentials): TwilioCredentials {
@@ -74,6 +76,12 @@ export function exotelCredentials(credentials: TelephonyProviderCredentials): Ex
 /** Cloudonix is the only document naming a `domain`. */
 export function cloudonixCredentials(credentials: TelephonyProviderCredentials): CloudonixCredentials {
   if (!("domain" in credentials)) throw new Error("Expected Cloudonix credentials.");
+  return credentials;
+}
+
+/** A PBX connection is the only document declaring its signalling addresses. */
+export function asteriskCredentials(credentials: TelephonyProviderCredentials): AsteriskCredentials {
+  if (!("signallingAddresses" in credentials)) throw new Error("Expected Asterisk credentials.");
   return credentials;
 }
 
@@ -329,6 +337,27 @@ const CLOUDONIX: TelephonyProviderSpec = {
   },
 };
 
+/**
+ * A customer's own Asterisk (or any SIP PBX), connected as a plain SIP trunk as Vapi, Retell and
+ * LiveKit connect it -- no ARI media, which Acalys' single SIP media plane rejects. Inbound calls
+ * reach LiveKit trunk-first from the PBX's declared addresses with its digest credential; outbound
+ * calls go to the PBX's declared host. Capabilities turn on slice by slice.
+ */
+const ASTERISK: TelephonyProviderSpec = {
+  key: "asterisk",
+  displayName: "Asterisk",
+  credentials: {
+    currentVersion: 1,
+    versions: { 1: AsteriskCredentialsV1Schema },
+    accountIdentifier: (credentials) => asteriskCredentials(credentials).host,
+  },
+  capabilities: {
+    ...unavailableMatrix("sip_trunk_adapter_unavailable"),
+    carrierAccount: { status: "implemented" },
+    credentialValidation: { status: "implemented" },
+  },
+};
+
 export const TELEPHONY_PROVIDERS: readonly TelephonyProviderSpec[] = [
   { key: "acalys", displayName: "Acalys", capabilities: unavailableMatrix("managed_number_adapter_unavailable") },
   { key: "acalys-sip", displayName: "Acalys SIP", capabilities: unavailableMatrix("sip_uri_adapter_unavailable") },
@@ -337,7 +366,7 @@ export const TELEPHONY_PROVIDERS: readonly TelephonyProviderSpec[] = [
   EXOTEL,
   VOBIZ,
   CLOUDONIX,
-  { key: "asterisk", displayName: "Asterisk (ARI)", capabilities: unavailableMatrix("sip_trunk_adapter_unavailable") },
+  ASTERISK,
   TELNYX,
   PLIVO,
   { key: "byo-sip", displayName: "Bring Your Own SIP", capabilities: unavailableMatrix("sip_trunk_adapter_unavailable") },

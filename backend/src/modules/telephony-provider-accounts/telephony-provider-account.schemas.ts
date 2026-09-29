@@ -9,6 +9,7 @@ import { PlivoCredentialsV1Schema } from "../telephony/providers/plivo/plivo-cre
 import { VobizCredentialsV1Schema } from "../telephony/providers/vobiz/vobiz-credentials.js";
 import { ExotelCredentialsV1Schema } from "../telephony/providers/exotel/exotel-credentials.js";
 import { CloudonixCredentialsV1Schema } from "../telephony/providers/cloudonix/cloudonix-credentials.js";
+import { AsteriskCredentialsV1Schema } from "../telephony/providers/asterisk/asterisk-credentials.js";
 
 export function normalizeTelephonyProviderAccountName(value: string): string {
   return value.trim().normalize("NFKC").toLowerCase();
@@ -60,6 +61,11 @@ export const CreateTelephonyProviderAccountSchema = z.discriminatedUnion("provid
     name: AccountNameSchema,
     credentials: CloudonixCredentialsV1Schema,
   }).strict(),
+  z.object({
+    provider: z.literal("asterisk"),
+    name: AccountNameSchema,
+    credentials: AsteriskCredentialsV1Schema,
+  }).strict(),
 ]);
 
 /** A rotation supplies a complete replacement set; no old secret field is silently retained. */
@@ -87,6 +93,10 @@ export const RotateTelephonyProviderAccountSchema = z.discriminatedUnion("provid
   z.object({
     provider: z.literal("cloudonix"),
     credentials: CloudonixCredentialsV1Schema,
+  }).strict(),
+  z.object({
+    provider: z.literal("asterisk"),
+    credentials: AsteriskCredentialsV1Schema,
   }).strict(),
 ]);
 
