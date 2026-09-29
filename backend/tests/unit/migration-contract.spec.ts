@@ -1454,3 +1454,15 @@ describe("Exotel carrier applications migration (0131)", () => {
     expect(exotelApplicationsSql).toContain("CHECK (provider_key IN ('telnyx', 'plivo', 'vobiz', 'exotel'))");
   });
 });
+
+const exotelTrunkSql = await readMigration("0132_outbound_trunk_exotel.sql");
+
+describe("Exotel outbound trunk migration (0132)", () => {
+  it("admits Exotel's digest edge as its marker and keeps every earlier carrier's rule exactly", () => {
+    expect(exotelTrunkSql).toContain("(provider_key = 'exotel' AND carrier_domain_name = 'in.voip.exotel.com')");
+    expect(exotelTrunkSql).toContain("(provider_key = 'vobiz' AND carrier_domain_name = 'sip.vobiz.ai')");
+    expect(exotelTrunkSql).toContain("(provider_key = 'plivo' AND carrier_domain_name = 'zt.plivo.com')");
+    expect(exotelTrunkSql).toContain("(provider_key = 'telnyx' AND carrier_domain_name = 'sip.telnyx.com')");
+    expect(exotelTrunkSql).toContain("(provider_key = 'twilio' AND carrier_domain_name ~ '^acalys-[0-9a-f]{24}\\.pstn\\.twilio\\.com$')");
+  });
+});

@@ -107,6 +107,14 @@ export const PLIVO_TERMINATION_MARKER = "zt.plivo.com";
  */
 export const VOBIZ_TERMINATION_MARKER = "sip.vobiz.ai";
 
+/**
+ * Exotel's edge for digest-authenticated SIP ("specifically used for SIP Auth"), in India. The
+ * binding records the host; LiveKit dials it on TCP 5070, Exotel's documented non-TLS port. The
+ * credential lives on the account's owned trunk, so no per-binding domain exists.
+ */
+export const EXOTEL_TERMINATION_HOST = "in.voip.exotel.com";
+export const EXOTEL_TERMINATION_ADDRESS = `${EXOTEL_TERMINATION_HOST}:5070`;
+
 function digest(label: string, bindingId: string): string {
   return createHash("sha256").update(`${label}:${bindingId}`, "utf8").digest("hex");
 }
@@ -147,6 +155,7 @@ export function carrierTerminationDomain(bindingId: string, provider = "twilio")
   if (provider === "telnyx") return TELNYX_TERMINATION_HOST;
   if (provider === "plivo") return PLIVO_TERMINATION_MARKER;
   if (provider === "vobiz") return VOBIZ_TERMINATION_MARKER;
+  if (provider === "exotel") return EXOTEL_TERMINATION_HOST;
   return `acalys-${digest("acalys-outbound-domain", bindingId).slice(0, 24)}.pstn.twilio.com`;
 }
 
@@ -186,7 +195,7 @@ export function outboundCredentialUsername(bindingId: string, generation: number
   // Telnyx usernames are 4-32 letters and digits; Plivo's 5-20 letters and digits; Vobiz's
   // letters and digits, unique in the account (punctuation can be refused).
   const stem = digest("acalys-outbound-user", bindingId);
-  const username = provider === "telnyx" || provider === "vobiz"
+  const username = provider === "telnyx" || provider === "vobiz" || provider === "exotel"
     ? `acx${stem.slice(0, 12)}g${generation}`
     : provider === "plivo"
       ? `acx${stem.slice(0, 10)}g${generation}`
@@ -199,7 +208,7 @@ export function outboundCredentialUsername(bindingId: string, generation: number
 /** What every generation's username for this binding begins with. */
 export function outboundCredentialUsernamePrefix(bindingId: string, provider = "twilio"): string {
   const full = digest("acalys-outbound-user", bindingId);
-  return provider === "telnyx" || provider === "vobiz" ? `acx${full.slice(0, 12)}g` : provider === "plivo" ? `acx${full.slice(0, 10)}g` : `acx-${full.slice(0, 12)}-g`;
+  return provider === "telnyx" || provider === "vobiz" || provider === "exotel" ? `acx${full.slice(0, 12)}g` : provider === "plivo" ? `acx${full.slice(0, 10)}g` : `acx-${full.slice(0, 12)}-g`;
 }
 
 /** Whether a carrier credential username is one this binding created, of any generation. */
@@ -245,6 +254,7 @@ export function desiredOutboundTrunkSpec(input: OutboundTrunkSpecInput): Outboun
   const telnyx = input.provider === "telnyx";
   const plivo = input.provider === "plivo";
   const vobiz = input.provider === "vobiz";
+  const exotel = input.provider === "exotel";
   const username = outboundCredentialUsername(input.bindingId, input.secretGeneration, input.provider);
   const domainName = carrierTerminationDomain(input.bindingId, input.provider);
   return {
@@ -254,7 +264,7 @@ export function desiredOutboundTrunkSpec(input: OutboundTrunkSpecInput): Outboun
       domainName,
       credentialListFriendlyName: carrierCredentialListFriendlyName(input.bindingId),
       credentialUsername: username,
-      transferMode: telnyx || plivo || vobiz ? null : "enable-all",
+      transferMode: telnyx || plivo || vobiz || exotel ? null : "enable-all",
       destinations: telnyx ? destinationsForCallingCodes(input.allowedCountryCodes ?? ["1"]) : null,
     },
     livekit: {
@@ -262,7 +272,7 @@ export function desiredOutboundTrunkSpec(input: OutboundTrunkSpecInput): Outboun
       metadata: outboundTrunkOwnershipMetadata(input.bindingId),
       // Plivo's is the current generation's trunk domain, Vobiz's the binding's trunk domain:
       // each resolved by its carrier's pass.
-      address: plivo || vobiz ? "" : domainName,
+      address: plivo || vobiz ? "" : exotel ? EXOTEL_TERMINATION_ADDRESS : domainName,
       // Vobiz trunks listen on UDP (their default, not changeable through the API).
       transport: vobiz ? "udp" : "tcp",
       numbers: [...new Set(input.callerNumbers)].sort(),

@@ -79,6 +79,14 @@ export class CarrierApplicationService {
   ) {}
 
   /**
+   * The carrier id of the account's live application whatever its state, or null. For teardown
+   * of things that hang off it (Exotel's outbound credentials), which must not wait on readiness.
+   */
+  async remoteApplicationId(accountId: string): Promise<string | null> {
+    return (await this.live(accountId))?.remoteApplicationId ?? null;
+  }
+
+  /**
    * The carrier id of the account's application when it is ready for THIS deployment right now:
    * its observed revision must be the one the current events URL, settings and -- for a
    * SIP-routed carrier -- the organization's current LiveKit SIP host produce. Recomputed, never

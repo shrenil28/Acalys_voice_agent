@@ -13,10 +13,14 @@ export class FakeExotel {
   readonly destinations = new Map<string, Array<{ id: string; destination: string }>>();
   /** ExoPhone -> mapping. */
   readonly mappings = new Map<string, { id: string; trunk_sid: string; mode: string }>();
+  /** Trunk SID -> its digest credentials; `password` is kept only so tests can check it. */
+  readonly credentials = new Map<string, Array<{ id: string; user_name: string; friendly_name: string; password: string }>>();
   readonly exophones: Array<{ sid: string; phone_number: string; capabilities: { voice: boolean; sms: boolean } }> = [];
   readonly log: string[] = [];
   /** Answer this status to the next request whose "METHOD path" starts with the key. */
   readonly failures = new Map<string, number>();
+  /** Perform the next request whose "METHOD path" starts with one of these, then lose its answer (503). */
+  readonly loseResponseOf = new Set<string>();
   pageSize = 50;
   private next = 1000;
 
@@ -40,7 +44,14 @@ export class FakeExotel {
       }
     }
     if (method !== "GET") this.log.push(key);
-    return this.route(method, url, body);
+    const answer = this.route(method, url, body);
+    for (const prefix of this.loseResponseOf) {
+      if (key.startsWith(prefix)) {
+        this.loseResponseOf.delete(prefix);
+        return reply(503, {});
+      }
+    }
+    return answer;
   };
 
   private route(method: string, url: URL, body: Record<string, any>): Response {
@@ -70,6 +81,7 @@ export class FakeExotel {
       const sid = q.get("trunk_sid") ?? "";
       if (!this.trunks.delete(sid)) return reply(404, {});
       this.destinations.delete(sid);
+      this.credentials.delete(sid);
       for (const [number, mapping] of this.mappings) if (mapping.trunk_sid === sid) this.mappings.delete(number);
       return one({});
     }
@@ -119,6 +131,37 @@ export class FakeExotel {
       if (!entry) return reply(404, {});
       this.mappings.delete(entry[0]);
       return one({});
+    }
+    if (rest === "/credentials") {
+      const current = this.credentials.get(sid) ?? [];
+      if (method === "GET") {
+        const offset = Number(q.get("offset") ?? "0");
+        const size = Number(q.get("page_size") ?? "50");
+        // Exotel never returns a password.
+        const page = current.slice(offset, offset + size).map(({ password: _password, ...rest }) => rest);
+        return list(page, offset + size < current.length);
+      }
+      if (method === "POST") {
+        if (typeof body.user_name !== "string" || typeof body.password !== "string"
+          || (body.friendly_name !== undefined && String(body.friendly_name).length > 32)) return reply(400, {});
+        if (current.some((entry) => entry.user_name === body.user_name)) return reply(409, {});
+        const entry = { id: String(++this.next), user_name: body.user_name, friendly_name: body.friendly_name ?? "", password: body.password };
+        this.credentials.set(sid, [...current, entry]);
+        return one({ id: entry.id, user_name: entry.user_name, friendly_name: entry.friendly_name });
+      }
+      if (method === "DELETE") {
+        const id = q.get("id");
+        if (!current.some((entry) => entry.id === id)) return reply(404, {});
+        this.credentials.set(sid, current.filter((entry) => entry.id !== id));
+        return one({});
+      }
+    }
+    const credentialPath = /^\/credentials\/([^/]+)$/.exec(rest);
+    if (credentialPath && method === "PUT") {
+      const entry = (this.credentials.get(sid) ?? []).find((candidate) => candidate.id === credentialPath[1]);
+      if (!entry) return reply(404, {});
+      if (typeof body.password === "string") entry.password = body.password;
+      return one({ id: entry.id, user_name: entry.user_name });
     }
     const numberPath = /^\/phone-numbers\/([^/]+)$/.exec(rest);
     if (numberPath && method === "PUT") {

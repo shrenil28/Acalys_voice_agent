@@ -133,6 +133,25 @@ export interface VobizTerminationPort {
   deleteCredential(id: string): Promise<void>;
 }
 
+export type ExotelCredentialObservation = {
+  readonly id: string;
+  readonly username: string;
+};
+
+/**
+ * Exotel termination: digest credentials on the SIP trunk Acalys owns in the account (its
+ * carrier application), one per generation, recognised by the owned username. The trunk itself
+ * belongs to the application and is never created or deleted here.
+ */
+export interface ExotelTerminationPort {
+  /** Every credential on the trunk whose username starts with `usernamePrefix`. */
+  listCredentials(trunkSid: string, usernamePrefix: string): Promise<ExotelCredentialObservation[]>;
+  createCredential(trunkSid: string, input: { username: string; password: string; friendlyName: string }): Promise<{ id: string }>;
+  /** Exotel never returns a password, so a credential not yet credited is re-given it. */
+  setCredentialPassword(trunkSid: string, id: string, password: string): Promise<void>;
+  deleteCredential(trunkSid: string, id: string): Promise<void>;
+}
+
 /** The media half: one LiveKit outbound trunk, found by ownership metadata. */
 export interface LiveKitOutboundTrunkPort {
   observe(bindingId: string): Promise<OutboundTrunkObservation["livekit"]["trunk"]>;

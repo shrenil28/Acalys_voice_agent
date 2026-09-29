@@ -5,6 +5,7 @@ import { VobizCredentialValidationAdapter } from "./vobiz/vobiz-credential-valid
 import { ExotelCredentialValidationAdapter } from "./exotel/exotel-credential-validation.adapter.js";
 import { EXOTEL_TRUNK_SETTINGS_VERSION, ExotelApplicationAdapter } from "./exotel/exotel-application.adapter.js";
 import { ExotelNumberAdminAdapter } from "./exotel/exotel-number-admin.adapter.js";
+import { ExotelSipTerminationAdapter } from "./exotel/exotel-sip-termination.adapter.js";
 import { VOBIZ_APPLICATION_SETTINGS_VERSION, VobizApplicationAdapter } from "./vobiz/vobiz-application.adapter.js";
 import { VobizNumberAdminAdapter } from "./vobiz/vobiz-number-admin.adapter.js";
 import { VobizWebhookAdapter } from "./vobiz/vobiz-webhook.adapter.js";
@@ -41,7 +42,9 @@ import { TwilioCallFactsAdapter } from "./twilio/twilio-call-facts.adapter.js";
 import type { CarrierUsagePort } from "./carrier-usage.port.js";
 import { TWILIO_VOICE_USAGE_CATEGORIES, TwilioUsageAdapter } from "./twilio/twilio-usage.adapter.js";
 import { TwilioWebhookAdapter } from "./twilio/twilio-webhook.adapter.js";
-import type { CarrierSipTerminationPort, PlivoTerminationPort, TelnyxTerminationPort, VobizTerminationPort } from "../outbound/outbound-trunk.port.js";
+import type {
+  CarrierSipTerminationPort, ExotelTerminationPort, PlivoTerminationPort, TelnyxTerminationPort, VobizTerminationPort,
+} from "../outbound/outbound-trunk.port.js";
 import { PlivoSipTerminationAdapter } from "./plivo/plivo-sip-termination.adapter.js";
 import { TelnyxSipTerminationAdapter } from "./telnyx/telnyx-sip-termination.adapter.js";
 import {
@@ -108,8 +111,13 @@ export function vobizTerminationFactory(): (credentials: TelephonyProviderCreden
   return (credentials) => new VobizSipTerminationAdapter(vobizCredentials(credentials));
 }
 
+/** Exotel termination is credentials on the account's owned trunk (its carrier application). */
+export function exotelTerminationFactory(): (credentials: TelephonyProviderCredentials) => ExotelTerminationPort {
+  return (credentials) => new ExotelSipTerminationAdapter(exotelCredentials(credentials));
+}
+
 export function providersWithSipTerminationAdapter(): string[] {
-  return [...Object.keys(SIP_TERMINATION_ADAPTERS), "telnyx", "plivo", "vobiz"];
+  return [...Object.keys(SIP_TERMINATION_ADAPTERS), "telnyx", "plivo", "vobiz", "exotel"];
 }
 
 export type CarrierCallFactsFactory = (credentials: TelephonyProviderCredentials) => CarrierCallFactsPort;

@@ -274,6 +274,10 @@ const EXOTEL: TelephonyProviderSpec = {
     numberImport: { status: "implemented" },
     numberProvisioning: { status: "implemented" },
     inboundVoice: { status: "implemented" },
+    // A digest credential per generation on that same owned trunk (so its mapped ExoPhones are
+    // the caller IDs); LiveKit dials Exotel's India digest edge. Mumbai-cluster accounts only.
+    sipTermination: { status: "implemented" },
+    outboundVoice: { status: "implemented" },
   },
   // Exotel's inbound SIP comes from these, to the trunk's destination URI, with no credential.
   inboundSignalling: {

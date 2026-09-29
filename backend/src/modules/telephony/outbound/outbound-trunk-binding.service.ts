@@ -19,7 +19,10 @@ import {
   plivoTerminationFactory,
   telnyxTerminationFactory,
   vobizTerminationFactory,
+  exotelTerminationFactory,
 } from "../providers/telephony-provider-adapters.js";
+import { CarrierApplicationService } from "../carrier-application/carrier-application.service.js";
+import { exotelCredentials } from "../providers/telephony-provider-specs.js";
 import { readOutboundCallingPolicy } from "./outbound-calling-policy.js";
 import { telephonySupports, type TelephonyProviderCredentials } from "../providers/telephony-provider-specs.js";
 import {
@@ -38,6 +41,7 @@ import {
   type PlivoTerminationPort,
   type TelnyxTerminationPort,
   type VobizTerminationPort,
+  type ExotelTerminationPort,
 } from "./outbound-trunk.port.js";
 import {
   carrierTerminationDomain,
@@ -120,6 +124,10 @@ export class OutboundTrunkBindingService {
   vobizCarriers: (credentials: TelephonyProviderCredentials) => VobizTerminationPort = (credentials) =>
     vobizTerminationFactory()(credentials);
 
+  /** The Exotel carrier half. Replaceable in tests. */
+  exotelCarriers: (credentials: TelephonyProviderCredentials) => ExotelTerminationPort = (credentials) =>
+    exotelTerminationFactory()(credentials);
+
   /** The Telnyx carrier half. Replaceable in tests. */
   telnyxCarriers: (credentials: TelephonyProviderCredentials) => TelnyxTerminationPort = (credentials) => {
     const factory = telnyxTerminationFactory();
@@ -131,6 +139,7 @@ export class OutboundTrunkBindingService {
     private readonly encryption: EncryptionService,
     private readonly projects: LiveKitProjectResolver,
     private readonly admins: LiveKitSipAdminFactory,
+    private readonly applications: CarrierApplicationService,
   ) {}
 
   /**
@@ -224,6 +233,9 @@ export class OutboundTrunkBindingService {
       }
       if (row.providerKey === "vobiz") {
         return row.deprovisionRequestedAt ? this.deprovisionVobizLocked(row) : this.applyVobizLocked(row);
+      }
+      if (row.providerKey === "exotel") {
+        return row.deprovisionRequestedAt ? this.deprovisionExotelLocked(row) : this.applyExotelLocked(row);
       }
       if (row.providerKey === "plivo") {
         return row.deprovisionRequestedAt ? this.deprovisionPlivoLocked(row) : this.applyPlivoLocked(row);
@@ -892,6 +904,149 @@ export class OutboundTrunkBindingService {
       if (await livekit.observe(row.id) || (await owned()).length > 0 || await vobiz.findTrunk(trunkName)) {
         throw new PassFailure("outbound_trunk_teardown_incomplete", true);
       }
+      await this.update(row.id, {
+        status: "deleted", deletedAt: sql`clock_timestamp()`, failureCode: null,
+        sipPasswordCiphertext: null, sipPasswordIv: null, sipPasswordTag: null, sipPasswordKeyVersion: null,
+      });
+      return { kind: "deleted", bindingId: row.id };
+    } catch (error) {
+      return this.fail(row.id, error);
+    }
+  }
+
+  /**
+   * Converge an Exotel binding: the current generation's credential on the account's owned trunk,
+   * LiveKit on Exotel's digest edge with it, then retire older generations' credentials -- in
+   * that order, so LiveKit never presents a credential Exotel has already forgotten.
+   *
+   * The trunk is the account's carrier application, converged (and its ExoPhones mapped to it)
+   * by number provisioning; this pass waits for it rather than creating one. Exotel documents
+   * outbound edges in India only, so an account in another cluster is refused, not guessed at.
+   */
+  private async applyExotelLocked(row: Row): Promise<OutboundTrunkOutcome> {
+    try {
+      const callerNumbers = await this.callerNumbers(row.orgId, row.telephonyProviderAccountId);
+      if (callerNumbers.length === 0) {
+        await this.requestDeprovision(row.id);
+        const refreshed = await this.read(row.id);
+        return refreshed ? this.deprovisionExotelLocked(refreshed) : { kind: "absent" };
+      }
+      const credentials = await this.accountCredentials(row);
+      if (exotelCredentials(credentials).region !== "mumbai") throw new PassFailure("exotel_outbound_region_unsupported", false);
+      const trunkSid = await this.applications.readyRemoteApplicationId(row.telephonyProviderAccountId);
+      if (!trunkSid) throw new PassFailure("carrier_application_not_ready", true);
+
+      const spec = await this.specFor(row, callerNumbers);
+      const revision = outboundTrunkSpecRevision(spec);
+      if (revision !== row.desiredRevision) {
+        await this.update(row.id, { desiredRevision: revision, ...(row.status === "ready" ? { status: "provisioning" as const } : {}) });
+      }
+      const exotel = this.exotelCarriers(credentials);
+      const livekit = await this.livekitPort(row);
+      const password = this.decryptPassword(row);
+      const usernamePrefix = outboundCredentialUsernamePrefix(row.id, "exotel");
+      const generationOf = (username: string) => ownedCredentialGeneration(username, row.id, "exotel");
+      const observe = async () => ({
+        credentials: (await exotel.listCredentials(trunkSid, usernamePrefix)).filter((entry) => generationOf(entry.username) !== null),
+        livekit: await livekit.observe(row.id),
+      });
+      const drift = (state: Awaited<ReturnType<typeof observe>>): string[] => [
+        ...(state.credentials.some((entry) => entry.username === spec.carrier.credentialUsername) ? [] : ["carrier_credential_absent"]),
+        ...livekitTrunkMismatches(spec, state.livekit, row.id),
+      ];
+      const older = (username: string) => (generationOf(username) ?? Number.MAX_SAFE_INTEGER) < row.secretGeneration;
+
+      let state = await observe();
+      if (drift(state).length === 0 && row.status === "ready" && row.observedRevision === revision
+        && row.carrierTrunkSid === trunkSid
+        && row.carrierSecretGeneration === row.secretGeneration && row.livekitSecretGeneration === row.secretGeneration
+        && !state.credentials.some((entry) => older(entry.username))) {
+        await this.update(row.id, { lastReconciledAt: sql`clock_timestamp()` });
+        return { kind: "ready", bindingId: row.id };
+      }
+      await this.update(row.id, { status: "provisioning", failureCode: null });
+
+      // -- Carrier half: the credential LiveKit will present, on the account's trunk. ----------
+      const credential = state.credentials.find((entry) => entry.username === spec.carrier.credentialUsername);
+      if (!credential) {
+        const { id } = await exotel.createCredential(trunkSid, {
+          username: spec.carrier.credentialUsername,
+          password,
+          friendlyName: `acalys-outbound-g${row.secretGeneration}`,
+        });
+        await this.update(row.id, { carrierTrunkSid: trunkSid, carrierCredentialListSid: id });
+      } else if (row.carrierSecretGeneration !== row.secretGeneration || row.carrierTrunkSid !== trunkSid) {
+        // Adopted after a lost response, or on a trunk this binding has not credited: Exotel never
+        // returns a password, so the credential is re-given the current one.
+        await exotel.setCredentialPassword(trunkSid, credential.id, password);
+      }
+      await this.update(row.id, { carrierTrunkSid: trunkSid });
+      await this.recordGeneration(row.id, "carrierSecretGeneration", row.secretGeneration);
+
+      // -- LiveKit onto Exotel's digest edge and the current credential. -----------------------
+      if (!state.livekit) {
+        const { id } = await livekit.create(spec, password);
+        await this.update(row.id, { livekitTrunkId: id });
+      } else if (row.livekitSecretGeneration !== row.secretGeneration || livekitTrunkMismatches(spec, state.livekit, row.id).length > 0) {
+        await livekit.update(state.livekit.id, spec, password);
+      }
+      await this.recordGeneration(row.id, "livekitSecretGeneration", row.secretGeneration);
+
+      // -- Retire older generations' credentials, now that nothing presents them. -------------
+      for (const entry of state.credentials) {
+        if (older(entry.username)) await this.absentIsDone(() => exotel.deleteCredential(trunkSid, entry.id));
+      }
+
+      state = await observe();
+      const remaining = drift(state);
+      const current = state.credentials.find((entry) => entry.username === spec.carrier.credentialUsername);
+      if (remaining.length > 0 || !current || !state.livekit) {
+        const code = `drift:${remaining[0] ?? "carrier_credential_absent"}`;
+        await this.update(row.id, { status: "degraded", failureCode: code, lastReconciledAt: sql`clock_timestamp()` });
+        return { kind: "degraded", bindingId: row.id, code };
+      }
+      await this.update(row.id, {
+        status: "ready",
+        observedRevision: revision,
+        failureCode: null,
+        carrierTrunkSid: trunkSid,
+        carrierCredentialListSid: current.id,
+        livekitTrunkId: state.livekit.id,
+        lastReconciledAt: sql`clock_timestamp()`,
+      });
+      return { kind: "ready", bindingId: row.id };
+    } catch (error) {
+      return this.fail(row.id, error);
+    }
+  }
+
+  /**
+   * LiveKit first, then every owned credential on the trunk; each confirmed absent. The trunk is
+   * the account's application and outlives the binding -- its inbound numbers still use it.
+   */
+  private async deprovisionExotelLocked(row: Row): Promise<OutboundTrunkOutcome> {
+    try {
+      const livekit = await this.livekitPort(row);
+      const livekitTrunk = await livekit.observe(row.id);
+      if (livekitTrunk) await this.absentIsDone(() => livekit.delete(livekitTrunk.id));
+
+      const trunkSid = await this.applications.remoteApplicationId(row.telephonyProviderAccountId) ?? row.carrierTrunkSid;
+      if (trunkSid) {
+        const exotel = this.exotelCarriers(await this.accountCredentials(row));
+        const owned = async () => {
+          try {
+            return (await exotel.listCredentials(trunkSid, outboundCredentialUsernamePrefix(row.id, "exotel")))
+              .filter((entry) => ownedCredentialGeneration(entry.username, row.id, "exotel") !== null);
+          } catch (error) {
+            // The trunk itself is gone, and its credentials with it.
+            if (error instanceof OutboundTrunkObjectGoneError) return [];
+            throw error;
+          }
+        };
+        for (const entry of await owned()) await this.absentIsDone(() => exotel.deleteCredential(trunkSid, entry.id));
+        if ((await owned()).length > 0) throw new PassFailure("outbound_trunk_teardown_incomplete", true);
+      }
+      if (await livekit.observe(row.id)) throw new PassFailure("outbound_trunk_teardown_incomplete", true);
       await this.update(row.id, {
         status: "deleted", deletedAt: sql`clock_timestamp()`, failureCode: null,
         sipPasswordCiphertext: null, sipPasswordIv: null, sipPasswordTag: null, sipPasswordKeyVersion: null,

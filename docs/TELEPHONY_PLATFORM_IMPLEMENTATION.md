@@ -800,7 +800,36 @@ applies some form of this rule.
       - `DELETE trunks` also clears mappings.
       - TCP 5060 to LiveKit is accepted (Exotel recommends TLS; switch if required).
       - The Connect applet `sip:<trunk_sid>` delivers the ExoPhone in `sip.trunkPhoneNumber`.
-  - [ ] Outbound calling (digest credential per generation on the owned trunk).
+  - [x] Outbound calling (migration 0132).
+    - **Carrier half:** one digest credential per generation, on the account's own trunk (its
+      carrier application). An ExoPhone maps to one trunk, and its mapping is what lets it be a
+      caller ID, so outbound and inbound share that trunk.
+      - The binding never creates or deletes the trunk. It waits for number provisioning to make
+        the application ready (`carrier_application_not_ready`, retryable).
+      - Credentials are recognised by the derived letters-and-digits username (`acx<hash>g<n>`)
+        with friendly name `acalys-outbound-g<n>`. A customer's own credentials on the same trunk
+        are listed past and never touched. Two owned credentials with one username is ambiguity.
+    - **LiveKit half:** dials `in.voip.exotel.com:5070` over TCP, Exotel's edge for digest auth.
+      The binding records the marker `in.voip.exotel.com` (migration 0132).
+    - **Region:** Exotel documents outbound edges in India only, so a Singapore-cluster account
+      is refused (`exotel_outbound_region_unsupported`), never guessed.
+    - **Adoption and rotation:**
+      - A credential found after a lost create is re-given its password; Exotel never returns one.
+      - Rotation is gap-free: the new credential is created beside the old, LiveKit moves onto
+        it, then the old one is deleted. This order is asserted on one timeline.
+    - **Teardown:** LiveKit first, then only the owned credentials. A trunk already gone counts as
+      no credentials. The trunk stays, because inbound still uses it.
+    - **Transfers and destinations:** REFER is refused (no `coldTransfer`). Exotel's destination
+      rules are account-wide, and Acalys' own country policy applies to every dial.
+    - **Matrix:** Exotel `sipTermination` and `outboundVoice` are implemented.
+    - **Certification owed:**
+      - Digest over TCP 5070 at `in.voip.exotel.com` authenticates (versus `edge.mum`/`edge.hyd`
+        and the TLS 443 alternative).
+      - The caller ID must be an ExoPhone mapped to the trunk; test an unmapped one too.
+      - The credentials list and create payload field names (`user_name`, `friendly_name`, `id`)
+        and envelope.
+      - Password rules accept Acalys' 39-character generated password.
+      - India media anchoring on outbound legs.
   - [ ] Per-call cost, which needs the CallSid on the SIP leg (certification).
 - [ ] Cloudonix voice.
 - [ ] Asterisk (ARI) track.
