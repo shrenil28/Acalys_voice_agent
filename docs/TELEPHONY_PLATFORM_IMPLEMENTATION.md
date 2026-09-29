@@ -930,7 +930,7 @@ applies some form of this rule.
       - Caller ID presented from LiveKit's `From`.
       - A call is refused without the two domain settings.
       - Whether an alias can be regenerated to rotate it.
-- [ ] Asterisk track (a customer's own Asterisk or other SIP PBX).
+- [x] Asterisk track (a customer's own Asterisk or other SIP PBX).
 
   **Integration decision (2026-09-29).**
   - Dograh drives Asterisk through ARI (a persistent Stasis WebSocket per PBX) with
@@ -992,8 +992,24 @@ applies some form of this rule.
         trunk.
       - `sip.trunkPhoneNumber` carries the E.164 the dialplan sends.
       - TLS, TCP and UDP from Asterisk to LiveKit.
-  - [ ] Outbound: LiveKit to the declared host with the outbound digest, re-checking the host
-    resolves publicly on every pass.
+  - [x] Outbound (migration 0136).
+    - **LiveKit half:** dials `host:port` over the declared transport (TLS is now supported for
+      LiveKit outbound trunks) with the connection's outbound digest. Nothing is created at the
+      PBX. The binding records the marker `customer-pbx`, and, like Cloudonix, is exempt from
+      the carrier trunk and credential ids in the ready evidence (one rule, both providers).
+    - **Host re-check:** every pass re-resolves the host and requires public addresses only. A
+      name that has turned inward stops the binding (`pbx_host_not_public`, not retryable); an
+      unresolvable one is retried (`pbx_host_unresolvable`). The customer controls the DNS, so
+      validation at creation is not enough.
+    - **Rotation:** the connection's secret version is folded into the revision, so a rotated
+      outbound password is written to LiveKit even though no readback could show it.
+    - **Registry:** a PBX counts as having SIP termination (its connection is the termination).
+    - **Teardown:** removes only LiveKit's trunk.
+    - **Matrix:** Asterisk `sipTermination` and `outboundVoice` are implemented.
+    - **Certification owed:**
+      - LiveKit's digest is accepted by a PJSIP endpoint over UDP, TCP and TLS.
+      - Caller ID as sent in `From`.
+      - A PBX behind NAT (media addresses).
 - [ ] Vonage voice certification.
 - [ ] Exotel India voice and SIP certification, including India PSTN regulatory acceptance.
 - [ ] Plivo based on customer demand.

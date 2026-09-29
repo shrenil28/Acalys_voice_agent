@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import { AsteriskCredentialValidationAdapter } from "../providers/asterisk/asterisk-credential-validation.adapter.js";
+import type { AsteriskCredentials } from "../providers/asterisk/asterisk-credentials.js";
+import type { CarrierCredentialVerificationOutcome } from "../providers/credential-probe.js";
 import { Injectable } from "@nestjs/common";
 import { and, asc, eq, isNull, ne, sql, type SQL } from "drizzle-orm";
 import { EncryptionService } from "../../../common/crypto/encryption.service.js";
@@ -23,7 +27,7 @@ import {
   cloudonixTerminationFactory,
 } from "../providers/telephony-provider-adapters.js";
 import { CarrierApplicationService } from "../carrier-application/carrier-application.service.js";
-import { exotelCredentials } from "../providers/telephony-provider-specs.js";
+import { asteriskCredentials, exotelCredentials } from "../providers/telephony-provider-specs.js";
 import { readOutboundCallingPolicy } from "./outbound-calling-policy.js";
 import { telephonySupports, type TelephonyProviderCredentials } from "../providers/telephony-provider-specs.js";
 import {
@@ -135,6 +139,10 @@ export class OutboundTrunkBindingService {
   cloudonixCarriers: (credentials: TelephonyProviderCredentials) => CloudonixTerminationPort = (credentials) =>
     cloudonixTerminationFactory()(credentials);
 
+  /** Whether a PBX host resolves only to public addresses. Replaceable in tests. */
+  pbxHostCheck: (credentials: AsteriskCredentials) => Promise<CarrierCredentialVerificationOutcome> = (credentials) =>
+    new AsteriskCredentialValidationAdapter(credentials).verify();
+
   /** The Telnyx carrier half. Replaceable in tests. */
   telnyxCarriers: (credentials: TelephonyProviderCredentials) => TelnyxTerminationPort = (credentials) => {
     const factory = telnyxTerminationFactory();
@@ -240,6 +248,9 @@ export class OutboundTrunkBindingService {
       }
       if (row.providerKey === "vobiz") {
         return row.deprovisionRequestedAt ? this.deprovisionVobizLocked(row) : this.applyVobizLocked(row);
+      }
+      if (row.providerKey === "asterisk") {
+        return row.deprovisionRequestedAt ? this.deprovisionCloudonixLocked(row) : this.applyPbxLocked(row);
       }
       if (row.providerKey === "cloudonix") {
         return row.deprovisionRequestedAt ? this.deprovisionCloudonixLocked(row) : this.applyCloudonixLocked(row);
@@ -1132,7 +1143,86 @@ export class OutboundTrunkBindingService {
     }
   }
 
-  /** Only LiveKit's trunk exists to remove; nothing at Cloudonix was created. */
+  /**
+   * Converge a binding to a customer's own PBX: LiveKit dialling the connection's host, port and
+   * transport with the digest the PBX expects. Nothing is created at the PBX.
+   *
+   * The host is re-resolved on every pass and must still resolve only to public addresses: the
+   * customer controls its DNS, and a name that has turned inward since it was validated must not
+   * leave Acalys' media plane dialling it. The connection's secret version is folded into the
+   * revision, because a rotated password is invisible to a readback and must still be written.
+   */
+  private async applyPbxLocked(row: Row): Promise<OutboundTrunkOutcome> {
+    try {
+      const callerNumbers = await this.callerNumbers(row.orgId, row.telephonyProviderAccountId);
+      if (callerNumbers.length === 0) {
+        await this.requestDeprovision(row.id);
+        const refreshed = await this.read(row.id);
+        return refreshed ? this.deprovisionCloudonixLocked(refreshed) : { kind: "absent" };
+      }
+      const connection = asteriskCredentials(await this.accountCredentials(row));
+      const host = await this.pbxHostCheck(connection);
+      if (host.outcome === "rejected") throw new PassFailure("pbx_host_not_public", false);
+      if (host.outcome === "inconclusive") throw new PassFailure("pbx_host_unresolvable", true);
+      const [account] = await this.database.db.select({ secretVersion: telephonyProviderAccounts.secretVersion })
+        .from(telephonyProviderAccounts).where(eq(telephonyProviderAccounts.id, row.telephonyProviderAccountId)).limit(1);
+      if (!account) throw new PassFailure("carrier_account_unavailable", false);
+
+      const spec = await this.specFor(row, callerNumbers);
+      const revision = createHash("sha256")
+        .update(JSON.stringify(["pbx-outbound.v1", outboundTrunkSpecRevision(spec), account.secretVersion]), "utf8").digest("hex");
+      if (revision !== row.desiredRevision) {
+        await this.update(row.id, { desiredRevision: revision, ...(row.status === "ready" ? { status: "provisioning" as const } : {}) });
+      }
+      const target: OutboundTrunkDesiredSpec = {
+        ...spec,
+        livekit: {
+          ...spec.livekit,
+          address: `${connection.host}:${connection.port}`,
+          transport: connection.transport,
+          authUsername: connection.outboundUsername,
+        },
+      };
+      const livekit = await this.livekitPort(row);
+
+      let observed = await livekit.observe(row.id);
+      if (observed && livekitTrunkMismatches(target, observed, row.id).length === 0 && row.status === "ready"
+        && row.observedRevision === revision && row.livekitSecretGeneration === row.secretGeneration) {
+        await this.update(row.id, { lastReconciledAt: sql`clock_timestamp()` });
+        return { kind: "ready", bindingId: row.id };
+      }
+      await this.update(row.id, { status: "provisioning", failureCode: null });
+      await this.recordGeneration(row.id, "carrierSecretGeneration", row.secretGeneration);
+      if (!observed) {
+        const { id } = await livekit.create(target, connection.outboundPassword);
+        await this.update(row.id, { livekitTrunkId: id });
+      } else {
+        // Written whenever this revision is not the one LiveKit holds: the password cannot be seen.
+        await livekit.update(observed.id, target, connection.outboundPassword);
+      }
+      await this.recordGeneration(row.id, "livekitSecretGeneration", row.secretGeneration);
+
+      observed = await livekit.observe(row.id);
+      const remaining = livekitTrunkMismatches(target, observed, row.id);
+      if (!observed || remaining.length > 0) {
+        const code = `drift:${remaining[0] ?? "livekit_trunk_absent"}`;
+        await this.update(row.id, { status: "degraded", failureCode: code, lastReconciledAt: sql`clock_timestamp()` });
+        return { kind: "degraded", bindingId: row.id, code };
+      }
+      await this.update(row.id, {
+        status: "ready",
+        observedRevision: revision,
+        failureCode: null,
+        livekitTrunkId: observed.id,
+        lastReconciledAt: sql`clock_timestamp()`,
+      });
+      return { kind: "ready", bindingId: row.id };
+    } catch (error) {
+      return this.fail(row.id, error);
+    }
+  }
+
+  /** Only LiveKit's trunk exists to remove; nothing at Cloudonix (or a customer's PBX) was created. */
   private async deprovisionCloudonixLocked(row: Row): Promise<OutboundTrunkOutcome> {
     try {
       const livekit = await this.livekitPort(row);

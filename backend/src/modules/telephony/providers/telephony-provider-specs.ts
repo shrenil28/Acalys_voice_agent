@@ -366,6 +366,10 @@ const ASTERISK: TelephonyProviderSpec = {
     numberImport: { status: "implemented" },
     numberProvisioning: { status: "implemented" },
     inboundVoice: { status: "implemented" },
+    // LiveKit dials the connection's host with the digest the PBX expects, re-checking on every
+    // pass that the host still resolves only to public addresses.
+    sipTermination: { status: "implemented" },
+    outboundVoice: { status: "implemented" },
   },
 };
 

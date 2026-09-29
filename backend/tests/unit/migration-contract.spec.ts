@@ -1498,3 +1498,14 @@ describe("PBX address trunks migration (0135)", () => {
     expect(pbxTrunksSql).toContain("CHECK (trust_key ~ '^carrier:[a-z][a-z0-9-]{0,31}$' OR trust_key ~ '^pbx:[a-z0-9_]{1,64}$')");
   });
 });
+
+const pbxOutboundSql = await readMigration("0136_outbound_trunk_pbx.sql");
+
+describe("PBX outbound trunk migration (0136)", () => {
+  it("admits the customer-pbx marker and exempts only Cloudonix and PBX bindings from carrier ids", () => {
+    expect(pbxOutboundSql).toContain("(provider_key = 'asterisk' AND carrier_domain_name = 'customer-pbx')");
+    expect(pbxOutboundSql).toContain("(provider_key = 'cloudonix' AND carrier_domain_name = 'sip.cloudonix.net')");
+    expect(pbxOutboundSql).toContain("AND (provider_key IN ('cloudonix', 'asterisk') OR (carrier_trunk_sid IS NOT NULL AND carrier_credential_list_sid IS NOT NULL))");
+    expect(pbxOutboundSql).toContain("AND livekit_trunk_id IS NOT NULL");
+  });
+});
