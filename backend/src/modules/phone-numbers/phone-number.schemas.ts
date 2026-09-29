@@ -6,6 +6,7 @@ import { PlivoCredentialsV1Schema } from "../telephony/providers/plivo/plivo-cre
 import { VobizCredentialsV1Schema } from "../telephony/providers/vobiz/vobiz-credentials.js";
 import { ExotelCredentialsV1Schema } from "../telephony/providers/exotel/exotel-credentials.js";
 import { CloudonixCredentialsV1Schema } from "../telephony/providers/cloudonix/cloudonix-credentials.js";
+import { AsteriskCredentialsV1Fields } from "../telephony/providers/asterisk/asterisk-credentials.js";
 import { PhoneNumberServerPatchSchema } from "./phone-number-server.schemas.js";
 
 const NumberSchema = z.string().trim().regex(/^\+[1-9][0-9]{6,14}$/, "Use an E.164 number with its country code.");
@@ -111,6 +112,14 @@ const PlivoImportSchema = accountBackedImportSchema("plivo", PlivoCredentialsV1S
 const VobizImportSchema = accountBackedImportSchema("vobiz", VobizCredentialsV1Schema);
 const ExotelImportSchema = accountBackedImportSchema("exotel", ExotelCredentialsV1Schema);
 const CloudonixImportSchema = accountBackedImportSchema("cloudonix", CloudonixCredentialsV1Schema);
+// The fields, plus the connection's cross-field rule restated: nothing re-parses inline
+// credentials before they are stored as an account.
+const AsteriskImportSchema = accountBackedImportSchema("asterisk", AsteriskCredentialsV1Fields).superRefine((input, context) => {
+  const values = input as Record<string, unknown>;
+  if (values.inboundPassword !== undefined && values.inboundPassword === values.outboundPassword) {
+    context.addIssue({ code: "custom", path: ["outboundPassword"], message: "Use a different password in each direction." });
+  }
+});
 
 export const ImportPhoneNumberSchema = z.discriminatedUnion("provider", [
   TwilioImportSchema,
@@ -120,6 +129,7 @@ export const ImportPhoneNumberSchema = z.discriminatedUnion("provider", [
   VobizImportSchema,
   ExotelImportSchema,
   CloudonixImportSchema,
+  AsteriskImportSchema,
 ]);
 
 /**
@@ -187,6 +197,13 @@ export function importInlineCredentials(input: ImportPhoneNumber): TelephonyProv
   }
   if (input.provider === "cloudonix" && input.providerAccountId === undefined) {
     return { domain: input.domain!, apiKey: input.apiKey! };
+  }
+  if (input.provider === "asterisk" && input.providerAccountId === undefined) {
+    return {
+      host: input.host!, port: input.port!, transport: input.transport!, signallingAddresses: input.signallingAddresses!,
+      inboundUsername: input.inboundUsername!, inboundPassword: input.inboundPassword!,
+      outboundUsername: input.outboundUsername!, outboundPassword: input.outboundPassword!,
+    };
   }
   return null;
 }

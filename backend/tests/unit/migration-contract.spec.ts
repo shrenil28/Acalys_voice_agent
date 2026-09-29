@@ -1490,3 +1490,11 @@ describe("Cloudonix outbound trunk migration (0134)", () => {
     expect(cloudonixTrunkSql).toContain("AND livekit_trunk_id IS NOT NULL");
   });
 });
+
+const pbxTrunksSql = await readMigration("0135_livekit_sip_ip_trunks_pbx.sql");
+
+describe("PBX address trunks migration (0135)", () => {
+  it("admits a PBX trust key by account id, and keeps carrier keys exactly", () => {
+    expect(pbxTrunksSql).toContain("CHECK (trust_key ~ '^carrier:[a-z][a-z0-9-]{0,31}$' OR trust_key ~ '^pbx:[a-z0-9_]{1,64}$')");
+  });
+});

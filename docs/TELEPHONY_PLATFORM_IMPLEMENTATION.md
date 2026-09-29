@@ -956,8 +956,42 @@ applies some form of this rule.
         Acalys' media plane would dial it.
       - An unresolvable name is inconclusive.
       - The digests can only be proved by a call (certification).
-  - [ ] Inbound: an address trunk per account (trust key `pbx:<account>`), declared addresses
-    plus digest, admitted trunk-first and scoped to that account's registrations.
+  - [x] Inbound (migration 0135).
+    - **Trust:** address trunks accept a customer trust key, `pbx:<account id>`. Such a trunk
+      trusts the connection's declared addresses and its inbound digest, both read from the
+      decrypted account; the password reaches only LiveKit. The account's secret version stands
+      in for the password in the revision, so a rotation re-applies. Because no readback can
+      show a password, the trunk is rewritten whenever its revision is not the one LiveKit was
+      observed to hold.
+    - **Bug fixed:** a revision change on a `ready` address trunk wrote `desired_revision` while
+      the row stayed `ready`, which the evidence rule refuses. The pass now leaves `ready` until
+      it has written and read back. Carrier trunks were exposed too, whenever a published
+      address list changed.
+    - **Admission** is trunk-first, as for Exotel, with two differences:
+      - A PBX declares no numbering region, so only international numbers are read (with or
+        without `+`). An extension like `8000` is refused (`dialled_number_unreadable`).
+      - Registrations are scoped to the connection's own account, so one customer's PBX can
+        never reach another customer's number (`number_unknown`).
+    - **Numbers:** the carrier half of a number is ready by construction
+      (`routedByCustomer`), since the customer's dialplan routes it and Acalys writes nothing
+      there. Release has nothing to undo. Registry: customer-routed providers count as having a
+      routing path.
+    - **Import and dashboard:**
+      - Import takes all eight connection fields (both passwords write-only in OpenAPI). The
+        "different passwords" rule is restated on the import schema, because inline credentials
+        are stored without re-parsing.
+      - Dashboard fields gained value kinds: `port` (sent as a number) and `addressList` (split
+        on commas and spaces).
+    - **Owed:** show the organization's Acalys SIP host (and Exotel's trunk SID) in the
+      dashboard. Neither is exposed by the API yet, and the customer's dialplan and flow need
+      them.
+    - **Matrix:** Asterisk `numberImport`, `numberProvisioning` and `inboundVoice` are
+      implemented.
+    - **Certification owed:**
+      - An Asterisk PJSIP `outbound_auth` answers LiveKit's challenge on an address-plus-digest
+        trunk.
+      - `sip.trunkPhoneNumber` carries the E.164 the dialplan sends.
+      - TLS, TCP and UDP from Asterisk to LiveKit.
   - [ ] Outbound: LiveKit to the declared host with the outbound digest, re-checking the host
     resolves publicly on every pass.
 - [ ] Vonage voice certification.

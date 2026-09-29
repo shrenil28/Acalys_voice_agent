@@ -31,6 +31,7 @@ import {
   telnyxCredentials,
   twilioCredentials,
   type TelephonyProviderCredentials,
+  TELEPHONY_PROVIDERS,
 } from "./telephony-provider-specs.js";
 import { TelnyxCredentialValidationAdapter } from "./telnyx/telnyx-credential-validation.adapter.js";
 import { TelnyxWebhookAdapter } from "./telnyx/telnyx-webhook.adapter.js";
@@ -232,8 +233,16 @@ export function applicationRoutedNumberAdminFactory(providerKey: string): Applic
 }
 
 /** Every provider whose numbers Acalys can route, by either mechanism. */
+/**
+ * Providers with a way to route a number: a number adapter, an application-routed one, or --
+ * for a customer's own PBX -- the customer's dialplan (`routedByCustomer`), which needs none.
+ */
 export function providersWithNumberRoutingAdapter(): string[] {
-  return [...Object.keys(NUMBER_ADMIN_ADAPTERS), ...Object.keys(APPLICATION_NUMBER_ADAPTERS)];
+  return [
+    ...Object.keys(NUMBER_ADMIN_ADAPTERS),
+    ...Object.keys(APPLICATION_NUMBER_ADAPTERS),
+    ...TELEPHONY_PROVIDERS.filter((provider) => provider.routedByCustomer).map((provider) => provider.key),
+  ];
 }
 
 const WEBHOOK_ADAPTERS: Readonly<Record<string, CarrierWebhookAdapterFactory>> = {

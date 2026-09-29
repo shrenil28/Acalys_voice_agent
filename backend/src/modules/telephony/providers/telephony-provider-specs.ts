@@ -124,6 +124,11 @@ export type TelephonyProviderSpec = {
   readonly displayName: string;
   /** Present for carriers whose calls reach LiveKit trusted by address (no digest credential). */
   readonly inboundSignalling?: CarrierSignallingAddresses;
+  /**
+   * The customer routes calls to Acalys from their own system (a PBX's dialplan), so Acalys has
+   * nothing to configure on the carrier side of a number: that half is ready by construction.
+   */
+  readonly routedByCustomer?: true;
   /** Present exactly when `carrierAccount` is available. */
   readonly credentials?: TelephonyCredentialSpec;
   readonly capabilities: TelephonyCapabilityMatrix;
@@ -346,6 +351,7 @@ const CLOUDONIX: TelephonyProviderSpec = {
 const ASTERISK: TelephonyProviderSpec = {
   key: "asterisk",
   displayName: "Asterisk",
+  routedByCustomer: true,
   credentials: {
     currentVersion: 1,
     versions: { 1: AsteriskCredentialsV1Schema },
@@ -355,6 +361,11 @@ const ASTERISK: TelephonyProviderSpec = {
     ...unavailableMatrix("sip_trunk_adapter_unavailable"),
     carrierAccount: { status: "implemented" },
     credentialValidation: { status: "implemented" },
+    // Numbers the PBX sends to Acalys: an address-and-digest trunk per connection on LiveKit,
+    // admitted trunk-first and only to that connection's registrations.
+    numberImport: { status: "implemented" },
+    numberProvisioning: { status: "implemented" },
+    inboundVoice: { status: "implemented" },
   },
 };
 

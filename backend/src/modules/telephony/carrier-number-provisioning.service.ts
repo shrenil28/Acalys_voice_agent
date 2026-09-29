@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { telephonyProviderSpec } from "./providers/telephony-provider-specs.js";
 import { Injectable } from "@nestjs/common";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
@@ -66,6 +68,11 @@ const defaultCarrierAdminFactory: CarrierAdminFactory = ({ provider, credentials
  * written only after reading the number back. Credentials come from the number's carrier
  * account, or from its legacy per-number envelope until that has been migrated.
  */
+/** The fixed revision of a customer-routed number: there is no carrier configuration to hash. */
+export function customerRoutedRevision(provider: string): string {
+  return createHash("sha256").update(JSON.stringify(["customer-routed-number.v1", provider]), "utf8").digest("hex");
+}
+
 @Injectable()
 export class CarrierNumberProvisioningService {
   /**
@@ -128,6 +135,7 @@ export class CarrierNumberProvisioningService {
       return this.record(phoneNumberId, "failed", null, "carrier_credentials_undecryptable");
     }
     if (carrierApplicationBinding(row.provider)) return this.provisionThroughApplication(row, credentials);
+    if (telephonyProviderSpec(row.provider)?.routedByCustomer) return this.provisionCustomerRouted(row);
 
     const desired = carrierNumberDesiredState({
       publicBaseUrl: config.TELEPHONY_PUBLIC_BASE_URL,
@@ -217,6 +225,8 @@ export class CarrierNumberProvisioningService {
       return { kind: "blocked", phoneNumberId, code: "carrier_credentials_undecryptable" };
     }
     if (carrierApplicationBinding(row.provider)) return this.releaseFromApplication(row, credentials);
+    // Acalys configured nothing at the customer's PBX, so there is nothing of its own to undo.
+    if (telephonyProviderSpec(row.provider)?.routedByCustomer) return { kind: "released", phoneNumberId };
     const admin = this.admins({ provider: row.provider, credentials });
     const desired = carrierNumberReleasedState();
     try {
@@ -296,6 +306,10 @@ export class CarrierNumberProvisioningService {
     if (!row) return false;
     const config = env();
     if (config.TELEPHONY_PUBLIC_BASE_URL === "") return false;
+    if (telephonyProviderSpec(row.provider)?.routedByCustomer) {
+      const expected = customerRoutedRevision(row.provider);
+      return row.status === "ready" && row.observed === expected && row.desired === expected;
+    }
     if (carrierApplicationBinding(row.provider)) {
       // Ready only while the application the number names is itself ready against THIS
       // deployment's events URL, recomputed rather than trusted, like the Twilio voice URL.
@@ -427,6 +441,25 @@ export class CarrierNumberProvisioningService {
     return this.applications.readyRemoteApplicationId(accountId);
   }
 
+
+  /**
+   * A number the customer routes from their own PBX: Acalys has nothing to write on that side,
+   * so the carrier half is ready by construction -- the SIP half (the trunk trusting that PBX)
+   * was built and read back before this ran. Whether the dialplan really sends the number is
+   * something only a call can show.
+   */
+  private async provisionCustomerRouted(row: typeof phoneNumbers.$inferSelect): Promise<CarrierProvisionOutcome> {
+    const revision = customerRoutedRevision(row.provider);
+    await this.database.db.update(phoneNumbers).set({
+      carrierProvisioningStatus: "ready",
+      carrierDesiredRevision: revision,
+      carrierObservedRevision: revision,
+      carrierOwnedConnectionId: null,
+      carrierFailureCode: null,
+      carrierReconciledAt: sql`clock_timestamp()`,
+    }).where(eq(phoneNumbers.id, row.id));
+    return { kind: "ready", phoneNumberId: row.id };
+  }
 
   private async pending(phoneNumberId: string, code: string): Promise<CarrierProvisionOutcome> {
     await this.database.db.update(phoneNumbers).set({

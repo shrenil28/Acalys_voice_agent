@@ -196,9 +196,11 @@ export class TrunkFirstAdmissionService implements OnModuleDestroy {
     const context = await this.ipTrunks.trunkFirstContext(arrival.ipTrunkId);
     if (!context) return { kind: "refused", code: "address_trunk_gone" };
     if (trustedAdmission(context.trustKey) !== "trunk_first") return { kind: "refused", code: "address_trunk_not_trunk_first" };
-    const provider = /^carrier:([a-z][a-z0-9-]{0,31})$/.exec(context.trustKey)?.[1];
-    const region = provider ? telephonyProviderSpec(provider)?.inboundSignalling?.numberingRegion : undefined;
-    if (!provider || !region) return { kind: "refused", code: "numbering_region_unknown" };
+    const provider = context.provider;
+    // A carrier declares the country its national numbers belong to; a customer's PBX declares
+    // none, and must send numbers with their country code.
+    const region = context.accountId === null ? telephonyProviderSpec(provider)?.inboundSignalling?.numberingRegion : undefined;
+    if (context.accountId === null && !region) return { kind: "refused", code: "numbering_region_unknown" };
 
     let rooms: LiveKitSipRoomPort;
     let present: ObservedSipParticipant[];
@@ -235,6 +237,9 @@ export class TrunkFirstAdmissionService implements OnModuleDestroy {
     }).from(phoneNumbers).where(and(
       eq(phoneNumbers.number, dialled),
       eq(phoneNumbers.provider, provider),
+      // A PBX's calls reach only its own account's numbers: another customer's PBX sending a
+      // number that happens to be registered elsewhere reaches nothing.
+      ...(context.accountId === null ? [] : [eq(phoneNumbers.telephonyProviderAccountId, context.accountId)]),
       isNull(phoneNumbers.deletedAt),
     )).limit(1);
     if (!registration?.accountId) return refuse("number_unknown");

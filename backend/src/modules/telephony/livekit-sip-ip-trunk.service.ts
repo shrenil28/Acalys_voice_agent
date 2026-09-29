@@ -3,7 +3,9 @@ import { and, eq, isNull, sql, type SQL } from "drizzle-orm";
 import { livekitSipIpTrunkOperationKey, lockTextKeys } from "../../common/db/advisory-lock.js";
 import { Database } from "../../common/db/database.js";
 import { isPostgresConstraint } from "../../common/db/postgres-error.js";
-import { livekitSipBindings, livekitSipIpTrunks } from "../../common/db/schema.js";
+import { livekitSipBindings, livekitSipIpTrunks, telephonyProviderAccounts } from "../../common/db/schema.js";
+import { EncryptionService } from "../../common/crypto/encryption.service.js";
+import { decryptTelephonyProviderAccount } from "../telephony-provider-accounts/telephony-provider-account-store.js";
 import { newId } from "../../common/security/ids.js";
 import { env } from "../../config/env.js";
 import { LiveKitSipAdminFactory } from "./livekit-sip-admin.factory.js";
@@ -16,9 +18,19 @@ import {
   type LiveKitSipDesiredSpec,
   type SipAdmissionMode,
 } from "./livekit-sip-spec.js";
-import { telephonyProviderSpec } from "./providers/telephony-provider-specs.js";
+import { asteriskCredentials, telephonyProviderSpec } from "./providers/telephony-provider-specs.js";
 
 type Row = typeof livekitSipIpTrunks.$inferSelect;
+type Trust = {
+  readonly provider: string;
+  readonly accountId: string | null;
+  readonly addresses: readonly string[];
+  readonly admission: SipAdmissionMode;
+  readonly authUsername: string;
+  /** Never persisted or logged; reaches only LiveKit. */
+  readonly authPassword: string;
+  readonly secretGeneration: number;
+};
 type Insert = typeof livekitSipIpTrunks.$inferInsert;
 type Changes = { [Column in keyof Insert]?: Insert[Column] | SQL };
 
@@ -36,6 +48,10 @@ export type TrunkFirstTrunkContext = {
   readonly ready: boolean;
   readonly remoteTrunkId: string | null;
   readonly remoteDispatchRuleId: string | null;
+  /** The provider whose calls this trunk carries: a carrier, or `asterisk` for a customer's PBX. */
+  readonly provider: string;
+  /** For a customer's PBX: the one account whose registrations its calls may reach. */
+  readonly accountId: string | null;
   /** Resolved on use: resolving the project can fail, and that is a deferral, not a refusal. */
   readonly rooms: () => Promise<LiveKitSipRoomPort>;
 };
@@ -52,8 +68,20 @@ export function trustedAddresses(trustKey: string): readonly string[] | null {
   return addresses && addresses.length > 0 ? addresses : null;
 }
 
+/** The trust key for a customer's own PBX: its declared addresses and digest, from the account. */
+export function pbxTrustKey(accountId: string): string {
+  return `pbx:${accountId}`;
+}
+
+/** The account a PBX trust key names, or null for any other key. */
+export function pbxTrustAccountId(trustKey: string): string | null {
+  return /^pbx:([a-z0-9_]{1,64})$/.exec(trustKey)?.[1] ?? null;
+}
+
 /** How calls under a trust key are admitted; see `SipAdmissionMode`. */
 export function trustedAdmission(trustKey: string): SipAdmissionMode {
+  // A PBX sends every call to one place, like Exotel: admitted from what LiveKit placed.
+  if (pbxTrustAccountId(trustKey)) return "trunk_first";
   const carrier = /^carrier:([a-z][a-z0-9-]{0,31})$/.exec(trustKey)?.[1];
   return (carrier ? telephonyProviderSpec(carrier)?.inboundSignalling?.admission : undefined) ?? "room_token";
 }
@@ -71,6 +99,7 @@ export class LiveKitSipIpTrunkService {
   constructor(
     private readonly database: Database,
     private readonly admins: LiveKitSipAdminFactory,
+    private readonly encryption: EncryptionService,
   ) {}
 
   /** The live address trunk for a binding and trust key, recorded locally if absent. */
@@ -78,9 +107,10 @@ export class LiveKitSipIpTrunkService {
     const existing = await this.live(sipBindingId, trustKey);
     if (existing) return { ipTrunkId: existing.id, created: false };
     const id = newId("livekitSipIpTrunk");
+    const trust = await this.trust(trustKey);
     try {
       await this.database.db.insert(livekitSipIpTrunks).values({
-        id, sipBindingId, trustKey, desiredRevision: sipSpecRevision(this.spec(id, trustKey)),
+        id, sipBindingId, trustKey, desiredRevision: trust ? sipSpecRevision(this.spec(id, trust)) : "unresolved",
       });
     } catch (error) {
       if (isPostgresConstraint(error, "23505", "livekit_sip_ip_trunks_live_uidx")) {
@@ -96,8 +126,8 @@ export class LiveKitSipIpTrunkService {
   async isReady(sipBindingId: string, trustKey: string): Promise<boolean> {
     const row = await this.live(sipBindingId, trustKey);
     if (!row || row.status !== "ready") return false;
-    const expected = trustedAddresses(trustKey) ? sipSpecRevision(this.spec(row.id, trustKey)) : null;
-    return expected !== null && row.observedRevision === expected;
+    const trust = await this.trust(trustKey);
+    return trust !== null && row.observedRevision === sipSpecRevision(this.spec(row.id, trust));
   }
 
   /**
@@ -111,7 +141,11 @@ export class LiveKitSipIpTrunkService {
     const [binding] = await this.database.db.select().from(livekitSipBindings)
       .where(eq(livekitSipBindings.id, row.sipBindingId)).limit(1);
     if (!binding) return null;
+    const trust = await this.trust(row.trustKey);
+    if (!trust) return null;
     return {
+      provider: trust.provider,
+      accountId: trust.accountId,
       ipTrunkId: row.id,
       sipBindingId: row.sipBindingId,
       trustKey: row.trustKey,
@@ -169,10 +203,15 @@ export class LiveKitSipIpTrunkService {
   }
 
   private async applyLocked(row: Row): Promise<IpTrunkOutcome> {
-    if (!trustedAddresses(row.trustKey)) return this.fail(row.id, "ip_trunk_trust_unknown");
-    const spec = this.spec(row.id, row.trustKey);
+    const trust = await this.trust(row.trustKey);
+    if (!trust) return this.fail(row.id, "ip_trunk_trust_unknown");
+    const spec = this.spec(row.id, trust);
     const revision = sipSpecRevision(spec);
-    if (revision !== row.desiredRevision) await this.update(row.id, { desiredRevision: revision });
+    // A new revision is no longer ready -- the evidence rule requires `observed = desired` -- until
+    // this pass writes it and reads it back. Moving the status with it keeps the row truthful.
+    if (revision !== row.desiredRevision) {
+      await this.update(row.id, { desiredRevision: revision, ...(row.status === "ready" ? { status: "provisioning" as const } : {}) });
+    }
     try {
       const admin = await this.admin(row);
       let observation = await admin.observe(row.id);
@@ -183,15 +222,20 @@ export class LiveKitSipIpTrunkService {
       }
       await this.update(row.id, { status: "provisioning", failureCode: null });
 
+      let created = false;
       if (!observation.trunk) {
-        const { trunkId } = await admin.createInboundTrunk(spec, "");
+        const { trunkId } = await admin.createInboundTrunk(spec, trust.authPassword);
         await this.update(row.id, { remoteTrunkId: trunkId });
         observation = await admin.observe(row.id);
+        created = true;
       }
       const trunk = observation.trunk;
       if (!trunk) return this.fail(row.id, "ip_trunk_not_observable");
-      if (mismatches.some((code) => code.startsWith("trunk_") && code !== "trunk_absent")) {
-        await admin.updateInboundTrunk(trunk.id, spec, "");
+      // A PBX trunk's password cannot be read back, so a revision LiveKit has not been observed to
+      // hold -- a rotated password, above all -- is written whether or not a field looks wrong.
+      if (!created && (mismatches.some((code) => code.startsWith("trunk_") && code !== "trunk_absent")
+        || row.observedRevision !== revision)) {
+        await admin.updateInboundTrunk(trunk.id, spec, trust.authPassword);
       }
       mismatches = sipObservationMismatches(spec, await admin.observe(row.id), row.id);
       if (mismatches.some((code) => code.startsWith("rule_"))) {
@@ -223,15 +267,59 @@ export class LiveKitSipIpTrunkService {
     }
   }
 
-  private spec(ipTrunkId: string, trustKey: string): LiveKitSipDesiredSpec {
+  private spec(ipTrunkId: string, trust: Trust): LiveKitSipDesiredSpec {
     const config = env();
     return desiredIpTrunkSpec({
       ipTrunkId,
-      allowedAddresses: trustedAddresses(trustKey) ?? [],
+      allowedAddresses: trust.addresses,
       agentName: config.RUNTIME_AGENT_NAME,
       agentDeployment: config.RUNTIME_AGENT_DEPLOYMENT,
-      admission: trustedAdmission(trustKey),
+      admission: trust.admission,
+      authUsername: trust.authUsername,
+      secretGeneration: trust.secretGeneration,
     });
+  }
+
+  /**
+   * Whom a trust key trusts, and how.
+   *
+   * A carrier key: its published addresses, by address alone. A PBX key: the account's declared
+   * addresses AND its inbound digest, decrypted here and handed only to LiveKit; its secret
+   * version stands in for the password in the revision. An account that is gone, deleted, of
+   * another provider or undecryptable trusts nobody.
+   */
+  private async trust(trustKey: string): Promise<Trust | null> {
+    const accountId = pbxTrustAccountId(trustKey);
+    if (accountId) {
+      const [account] = await this.database.db.select().from(telephonyProviderAccounts).where(and(
+        eq(telephonyProviderAccounts.id, accountId),
+        eq(telephonyProviderAccounts.providerKey, "asterisk"),
+        isNull(telephonyProviderAccounts.deletedAt),
+      )).limit(1);
+      if (!account) return null;
+      let credentials;
+      try {
+        credentials = asteriskCredentials(decryptTelephonyProviderAccount(this.encryption, account));
+      } catch {
+        return null;
+      }
+      return {
+        provider: "asterisk",
+        accountId,
+        addresses: credentials.signallingAddresses,
+        admission: "trunk_first",
+        authUsername: credentials.inboundUsername,
+        authPassword: credentials.inboundPassword,
+        secretGeneration: account.secretVersion,
+      };
+    }
+    const carrier = /^carrier:([a-z][a-z0-9-]{0,31})$/.exec(trustKey)?.[1];
+    const addresses = trustedAddresses(trustKey);
+    if (!carrier || !addresses) return null;
+    return {
+      provider: carrier, accountId: null, addresses, admission: trustedAdmission(trustKey),
+      authUsername: "", authPassword: "", secretGeneration: 1,
+    };
   }
 
   private async admin(row: Row): Promise<LiveKitSipAdminPort> {

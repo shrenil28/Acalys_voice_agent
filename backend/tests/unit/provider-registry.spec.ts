@@ -69,7 +69,8 @@ describe("provider registry shape", () => {
   it("offers registration only on the implemented carrier paths", () => {
     expect(PROVIDER_REGISTRY
       .filter((entry) => entry.phoneNumberCapabilities?.registration.available)
-      .map((entry) => entry.providerKey).sort()).toEqual(["cloudonix", "exotel", "plivo", "telnyx", "twilio", "vobiz"]);
+      .map((entry) => entry.providerKey).sort()).toEqual(["asterisk", "cloudonix", "exotel", "plivo", "telnyx", "twilio", "vobiz"]);
+    expect(phoneNumberProviderCapabilities("asterisk")).toMatchObject({ inboundVoice: true, outboundVoice: false, sms: false });
     expect(phoneNumberProviderCapabilities("cloudonix")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(phoneNumberProviderCapabilities("exotel")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(phoneNumberProviderCapabilities("plivo")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });

@@ -7,7 +7,7 @@ import { ApiError } from "../../common/errors/api-error.js";
 import { DurableJobService } from "../durable-jobs/durable-job.service.js";
 import { CarrierNumberProvisioningService } from "./carrier-number-provisioning.service.js";
 import { LiveKitSipBindingService } from "./livekit-sip-binding.service.js";
-import { carrierTrustKey, LiveKitSipIpTrunkService } from "./livekit-sip-ip-trunk.service.js";
+import { carrierTrustKey, LiveKitSipIpTrunkService, pbxTrustKey } from "./livekit-sip-ip-trunk.service.js";
 import { telephonyProviderSpec } from "./providers/telephony-provider-specs.js";
 import { TELEPHONY_NUMBER_PROVISION_JOB_KIND } from "./telephony-jobs.js";
 
@@ -77,6 +77,7 @@ export class TelephonyProvisioningService {
     const [row] = await this.database.db.select({
       id: phoneNumbers.id,
       provider: phoneNumbers.provider,
+      accountId: phoneNumbers.telephonyProviderAccountId,
     }).from(phoneNumbers).where(and(
       eq(phoneNumbers.orgId, orgId),
       eq(phoneNumbers.id, phoneNumberId),
@@ -125,11 +126,19 @@ export class TelephonyProvisioningService {
       };
     }
 
-    // A carrier that cannot present the binding's digest credential (Vobiz) reaches the rooms
-    // through a trunk that trusts its published addresses. That trunk is part of the SIP half:
-    // built and read back before the carrier is ever pointed at Acalys.
-    if (telephonyProviderSpec(row.provider)?.inboundSignalling) {
-      const { ipTrunkId } = await this.ipTrunks.ensure(bindingId, carrierTrustKey(row.provider));
+    // A carrier that cannot present the binding's digest credential (Vobiz, Exotel) reaches the
+    // rooms through a trunk that trusts its published addresses; a customer's PBX, through one
+    // that trusts the addresses and digest its account declares. That trunk is part of the SIP
+    // half: built and read back before anything is pointed at Acalys.
+    const spec = telephonyProviderSpec(row.provider);
+    const trustKey = spec?.routedByCustomer
+      ? (row.accountId ? pbxTrustKey(row.accountId) : null)
+      : spec?.inboundSignalling ? carrierTrustKey(row.provider) : null;
+    if (spec?.routedByCustomer && !trustKey) {
+      return { phoneNumberId, sip: "failed", carrier: "absent", ready: false, code: "pbx_account_required", retryable: false };
+    }
+    if (trustKey) {
+      const { ipTrunkId } = await this.ipTrunks.ensure(bindingId, trustKey);
       const trusted = await this.ipTrunks.apply(ipTrunkId);
       if (trusted.kind !== "ready") {
         return {

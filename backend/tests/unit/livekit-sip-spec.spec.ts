@@ -307,3 +307,15 @@ describe("trunk-first address trunks", () => {
     expect(observed({ agentMetadata: JSON.stringify({ trunkFirst: "lksipip_other" }) })).toContain("rule_agent");
   });
 });
+
+describe("a trunk trusting a customer's PBX", () => {
+  it("demands its digest as well as its addresses, and moves its revision when the password rotates", () => {
+    const pbx = (secretGeneration: number) => desiredIpTrunkSpec({
+      ipTrunkId: "lkip_pbx", allowedAddresses: ["203.0.114.10"], agentName: "a", agentDeployment: "",
+      admission: "trunk_first", authUsername: "acalys-in", secretGeneration,
+    });
+    expect(pbx(1).trunk).toMatchObject({ authUsername: "acalys-in", allowedAddresses: ["203.0.114.10"] });
+    expect(sipSpecRevision(pbx(2))).not.toBe(sipSpecRevision(pbx(1)));
+    expect(JSON.stringify(pbx(1))).not.toMatch(/password/i);
+  });
+});

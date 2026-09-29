@@ -192,15 +192,22 @@ export function desiredIpTrunkSpec(input: {
   agentDeployment: string;
   /** How calls on this trunk are admitted; see `SipAdmissionMode`. Defaults to room tokens. */
   admission?: SipAdmissionMode;
+  /**
+   * A digest the sender must also present, for a trunk trusting a customer's PBX (addresses AND
+   * a credential). Empty for a carrier's published ranges, which authenticate by address alone.
+   */
+  authUsername?: string;
+  /** Advances when that digest's password changes, so the revision covers it without holding it. */
+  secretGeneration?: number;
 }): LiveKitSipDesiredSpec {
   const base = desiredSipSpec({
     bindingId: input.ipTrunkId,
     allowedAddresses: input.allowedAddresses,
     agentName: input.agentName,
     agentDeployment: input.agentDeployment,
-    secretGeneration: 1,
+    secretGeneration: input.secretGeneration ?? 1,
   });
-  const spec = { ...base, trunk: { ...base.trunk, authUsername: "" } };
+  const spec = { ...base, trunk: { ...base.trunk, authUsername: input.authUsername ?? "" } };
   if (input.admission !== "trunk_first") return spec;
   return {
     ...spec,

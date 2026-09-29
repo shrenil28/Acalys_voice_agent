@@ -30,3 +30,18 @@ describe("how address-trusted carriers are admitted", () => {
     expect(trustedAdmission("not-a-key")).toBe("room_token");
   });
 });
+
+describe("numbers from a customer's PBX, with no numbering region", () => {
+  it("reads only international numbers, with or without the plus", () => {
+    expect(normalizeCarrierNumber("+14155550100")).toBe("+14155550100");
+    expect(normalizeCarrierNumber("14155550100")).toBe("+14155550100");
+    expect(normalizeCarrierNumber("918047115777")).toBe("+918047115777");
+    for (const raw of ["8000", "08047115777", "4155550100", "anonymous"]) {
+      expect(normalizeCarrierNumber(raw), raw).toBeNull();
+    }
+  });
+
+  it("admits a PBX trunk-first", () => {
+    expect(trustedAdmission("pbx:telacct_01hzzzzzzzzzzzzzzzzzzzzzzz")).toBe("trunk_first");
+  });
+});

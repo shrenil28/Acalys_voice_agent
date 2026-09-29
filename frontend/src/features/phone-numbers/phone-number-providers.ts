@@ -106,7 +106,20 @@ export type CarrierCredentialField = {
   secret?: boolean;
   /** A closed choice, rendered as a dropdown; the value sent is the option's `value`. */
   options?: { value: string; label: string }[];
+  /**
+   * How the typed text is sent: as text (the default), as a port number, or as a list of
+   * addresses separated by commas or spaces.
+   */
+  kind?: "text" | "port" | "addressList";
 };
+
+/** The value a declared field sends, from what was typed. */
+export function credentialFieldValue(field: CarrierCredentialField, typed: string): string | number | string[] {
+  const value = typed.trim();
+  if (field.kind === "port") return Number(value);
+  if (field.kind === "addressList") return value.split(/[\s,]+/).filter((entry) => entry !== "");
+  return value;
+}
 
 /**
  * The credential fields of carriers imported through the generic form, in the carrier's own
@@ -126,6 +139,25 @@ export const CARRIER_CREDENTIAL_FIELDS: Record<CredentialFieldCarrier, CarrierCr
       key: "authToken", label: "Auth Token", placeholder: "Enter Auth Token", secret: true,
       hint: "Acalys uses it to route this number to an application it creates in your account, and to verify Vobiz's callbacks. "
         + "Vobiz signs callbacks only once callback credentials are set in its console; until then, calls are refused.",
+    },
+  ],
+  asterisk: [
+    { key: "host", label: "PBX Host", placeholder: "pbx.example.com", hint: "Where Acalys sends outbound calls: a public DNS name or IPv4 address." },
+    { key: "port", label: "SIP Port", placeholder: "5060", kind: "port" },
+    {
+      key: "transport", label: "SIP Transport", placeholder: "Select transport",
+      options: [{ value: "tcp", label: "TCP" }, { value: "tls", label: "TLS" }, { value: "udp", label: "UDP" }],
+    },
+    {
+      key: "signallingAddresses", label: "PBX Signalling Addresses", placeholder: "203.0.113.10, 198.51.100.0/24", kind: "addressList",
+      hint: "The public IPv4 addresses your PBX sends SIP from (ranges up to /24). Acalys accepts its calls only from these.",
+    },
+    { key: "inboundUsername", label: "Inbound Username", placeholder: "acalys-in", hint: "The digest your PBX presents to Acalys (its PJSIP outbound_auth)." },
+    { key: "inboundPassword", label: "Inbound Password", placeholder: "At least 16 characters", secret: true },
+    { key: "outboundUsername", label: "Outbound Username", placeholder: "acalys-out", hint: "The digest Acalys presents to your PBX (its PJSIP auth for Acalys)." },
+    {
+      key: "outboundPassword", label: "Outbound Password", placeholder: "At least 16 characters, different from inbound", secret: true,
+      hint: "Your dialplan sends each number to Acalys' SIP host as sip:+<number>@<host>, with its country code.",
     },
   ],
   cloudonix: [

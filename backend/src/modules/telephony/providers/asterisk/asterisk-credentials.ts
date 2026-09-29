@@ -45,7 +45,8 @@ export function isAcceptablePbxHost(value: string): boolean {
   return HOSTNAME.test(value) && !isForbiddenLiteralHost(value);
 }
 
-export const AsteriskCredentialsV1Schema = z.object({
+/** The fields alone; `AsteriskCredentialsV1Schema` adds the cross-field rule. */
+export const AsteriskCredentialsV1Fields = z.object({
   host: z.string().refine(isAcceptablePbxHost, "Use a public DNS name or IPv4 address, in lower case."),
   port: z.number().int().min(1).max(65_535),
   transport: z.enum(["udp", "tcp", "tls"]),
@@ -56,8 +57,11 @@ export const AsteriskCredentialsV1Schema = z.object({
   inboundPassword: Password,
   outboundUsername: z.string().regex(SIP_USERNAME, "Use 4-64 letters, digits, dots, dashes or underscores."),
   outboundPassword: Password,
-}).strict().refine((value) => value.inboundPassword !== value.outboundPassword, {
-  message: "Use a different password in each direction.", path: ["outboundPassword"],
-});
+}).strict();
+
+export const AsteriskCredentialsV1Schema = AsteriskCredentialsV1Fields.refine(
+  (value) => value.inboundPassword !== value.outboundPassword,
+  { message: "Use a different password in each direction.", path: ["outboundPassword"] },
+);
 
 export type AsteriskCredentials = z.infer<typeof AsteriskCredentialsV1Schema>;

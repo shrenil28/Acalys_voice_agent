@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  type AsteriskCredentials,
   AsteriskCredentialsV1Schema,
   isAcceptablePbxHost,
   isAcceptableSignallingAddress,
@@ -14,7 +15,7 @@ import {
 import { carrierCredentialValidationFactory } from "../../src/modules/telephony/providers/telephony-provider-adapters.js";
 import { CreateTelephonyProviderAccountSchema } from "../../src/modules/telephony-provider-accounts/telephony-provider-account.schemas.js";
 
-const credentials = {
+const credentials: AsteriskCredentials = {
   host: "pbx.example.com",
   port: 5060,
   transport: "tcp",
@@ -23,7 +24,7 @@ const credentials = {
   inboundPassword: "Inbound-Passw0rd-123",
   outboundUsername: "acalys-out",
   outboundPassword: "Outbound-Passw0rd-456",
-} as const;
+};
 
 describe("Asterisk connection credentials", () => {
   it("accepts a public host, declared public signalling addresses and two strong, distinct digests", () => {

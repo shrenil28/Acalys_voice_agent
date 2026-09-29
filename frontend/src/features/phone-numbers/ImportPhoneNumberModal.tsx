@@ -16,6 +16,7 @@ import { Dropdown, Toggle } from "../assistants/panel-primitives";
 import { CheckboxField, DocsLink, InfoCard, PhoneField, TextField } from "./phone-number-fields";
 import {
   CARRIER_CREDENTIAL_FIELDS,
+  credentialFieldValue,
   COUNTRIES,
   isCredentialFieldCarrier,
   PHONE_PROVIDERS,
@@ -116,7 +117,7 @@ function toImport(
       ...common,
       provider,
       smsEnabled: false,
-      ...Object.fromEntries(CARRIER_CREDENTIAL_FIELDS[provider].map((field) => [field.key, (f.carrier[field.key] ?? "").trim()])),
+      ...Object.fromEntries(CARRIER_CREDENTIAL_FIELDS[provider].map((field) => [field.key, credentialFieldValue(field, f.carrier[field.key] ?? "")])),
     };
   }
   switch (provider) {
