@@ -128,6 +128,14 @@ export const CARRIER_CREDENTIAL_FIELDS: Record<CredentialFieldCarrier, CarrierCr
         + "Vobiz signs callbacks only once callback credentials are set in its console; until then, calls are refused.",
     },
   ],
+  cloudonix: [
+    { key: "domain", label: "Domain", placeholder: "acme.cloudonix.net", hint: "Your Cloudonix domain name, from the Cloudonix cockpit." },
+    {
+      key: "apiKey", label: "Domain API Key", placeholder: "Enter API Key", secret: true,
+      hint: "Acalys uses it to create a voice application on your domain, route this number (DNID) to it, "
+        + "and confirm each call with Cloudonix before answering it.",
+    },
+  ],
   exotel: [
     { key: "accountSid", label: "Account SID", placeholder: "your_account_sid", hint: "From API Settings in the Exotel dashboard." },
     { key: "apiKey", label: "API Key", placeholder: "Enter API Key", hint: "From API Settings in the Exotel dashboard." },

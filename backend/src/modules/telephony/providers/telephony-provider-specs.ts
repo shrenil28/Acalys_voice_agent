@@ -315,6 +315,13 @@ const CLOUDONIX: TelephonyProviderSpec = {
     ...unavailableMatrix("carrier_adapter_not_certified"),
     carrierAccount: { status: "implemented" },
     credentialValidation: { status: "implemented" },
+    // Requests are confirmed against Cloudonix's session record (they carry no signature).
+    webhookAuthentication: { status: "implemented" },
+    // DNIDs bound to the owned CXML application; answered by dialling the frozen room.
+    numberImport: { status: "implemented" },
+    numberProvisioning: { status: "implemented" },
+    inboundVoice: { status: "implemented" },
+    voiceStatusCallbacks: { status: "implemented" },
   },
 };
 

@@ -1466,3 +1466,11 @@ describe("Exotel outbound trunk migration (0132)", () => {
     expect(exotelTrunkSql).toContain("(provider_key = 'twilio' AND carrier_domain_name ~ '^acalys-[0-9a-f]{24}\\.pstn\\.twilio\\.com$')");
   });
 });
+
+const cloudonixApplicationsSql = await readMigration("0133_carrier_applications_cloudonix.sql");
+
+describe("Cloudonix carrier applications migration (0133)", () => {
+  it("admits Cloudonix's voice application and keeps every earlier carrier", () => {
+    expect(cloudonixApplicationsSql).toContain("CHECK (provider_key IN ('telnyx', 'plivo', 'vobiz', 'exotel', 'cloudonix'))");
+  });
+});

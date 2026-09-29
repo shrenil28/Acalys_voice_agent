@@ -20,8 +20,10 @@ export type CarrierWebhookEventKind = "inbound_call" | "voice_status" | "call_re
  *   (Twilio). The route names the kind; the controller parses the body strictly first.
  * - `signed_body`: one URL for every event, a JSON body signed byte for byte (Telnyx). The body
  *   names the kind, and the adapter must see the exact bytes, so it parses them itself.
+ * - `api_confirmed`: an unsigned request (Cloudonix), believed only once the carrier's own API,
+ *   read with the account's credentials, confirms the call it names.
  *
- * Each adapter accepts the form its carrier uses and rejects the other.
+ * Each adapter accepts the form its carrier uses and rejects the others.
  */
 export type CarrierWebhookRequest =
   | {
@@ -45,6 +47,20 @@ export type CarrierWebhookRequest =
       readonly headers: Readonly<Record<string, string | undefined>>;
       /** When Acalys received it: the replay window is measured from here. */
       readonly receivedAt: Date;
+    }
+  | {
+      /**
+       * An unsigned request, authenticated only by confirming what it claims against the
+       * carrier's own API with the account's credentials (Cloudonix): the session it names must
+       * exist on this account and be executing `applicationUrl`, Acalys' own application.
+       */
+      readonly form: "api_confirmed";
+      readonly eventKind: CarrierWebhookEventKind;
+      readonly applicationUrl: string;
+      readonly params: Readonly<Record<string, string>>;
+      /** Header names lower-cased. */
+      readonly headers: Readonly<Record<string, string | undefined>>;
+      readonly variant?: string;
     };
 
 /**

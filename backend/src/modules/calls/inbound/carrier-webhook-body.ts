@@ -91,3 +91,29 @@ export function parseCarrierForm(raw: Buffer | undefined): Record<string, string
   }
   return { ...params };
 }
+
+/**
+ * The top-level scalar fields of a carrier's JSON body, as strings (Cloudonix). Nested objects
+ * (Cloudonix's `SessionData`) are skipped: nothing Acalys acts on is read from them. Bounded like
+ * a form, and copied into a prototype-less object, so a hostile key cannot reach any prototype.
+ */
+export function parseCarrierJsonScalars(raw: Buffer | undefined): Record<string, string> | null {
+  if (!raw || raw.length > CARRIER_WEBHOOK_MAX_BODY_BYTES) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const entries = Object.entries(parsed as Record<string, unknown>);
+  if (entries.length > CARRIER_WEBHOOK_MAX_PARAMETERS) return null;
+  const params: Record<string, string> = Object.create(null) as Record<string, string>;
+  for (const [key, value] of entries) {
+    if (key === "" || key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    if (typeof value === "string") params[key] = value;
+    else if (typeof value === "number" && Number.isFinite(value)) params[key] = String(value);
+    else if (typeof value === "boolean") params[key] = value ? "true" : "false";
+  }
+  return { ...params };
+}

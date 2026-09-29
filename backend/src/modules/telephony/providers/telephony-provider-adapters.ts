@@ -4,6 +4,10 @@ import { PlivoCredentialValidationAdapter } from "./plivo/plivo-credential-valid
 import { VobizCredentialValidationAdapter } from "./vobiz/vobiz-credential-validation.adapter.js";
 import { ExotelCredentialValidationAdapter } from "./exotel/exotel-credential-validation.adapter.js";
 import { CloudonixCredentialValidationAdapter } from "./cloudonix/cloudonix-credential-validation.adapter.js";
+import { CLOUDONIX_APPLICATION_SETTINGS_VERSION, CloudonixApplicationAdapter } from "./cloudonix/cloudonix-application.adapter.js";
+import { CloudonixNumberAdminAdapter } from "./cloudonix/cloudonix-number-admin.adapter.js";
+import { CloudonixWebhookAdapter } from "./cloudonix/cloudonix-webhook.adapter.js";
+import { CloudonixSessionsApi } from "./cloudonix/cloudonix-sessions.js";
 import { EXOTEL_TRUNK_SETTINGS_VERSION, ExotelApplicationAdapter } from "./exotel/exotel-application.adapter.js";
 import { ExotelNumberAdminAdapter } from "./exotel/exotel-number-admin.adapter.js";
 import { ExotelSipTerminationAdapter } from "./exotel/exotel-sip-termination.adapter.js";
@@ -192,6 +196,12 @@ const APPLICATION_ADAPTERS: Readonly<Record<string, CarrierApplicationBinding>> 
     eventsNameApplication: false,
     sipRouted: true,
   },
+  // A CXML voice application; its requests are confirmed through Cloudonix's session API.
+  cloudonix: {
+    adapter: (credentials) => new CloudonixApplicationAdapter(cloudonixCredentials(credentials)),
+    settingsVersion: CLOUDONIX_APPLICATION_SETTINGS_VERSION,
+    eventsNameApplication: false,
+  },
 };
 
 export function carrierApplicationBinding(providerKey: string): CarrierApplicationBinding | undefined {
@@ -205,6 +215,7 @@ const APPLICATION_NUMBER_ADAPTERS: Readonly<Record<string, ApplicationRoutedNumb
   plivo: (credentials) => new PlivoNumberAdminAdapter(plivoCredentials(credentials)),
   vobiz: (credentials) => new VobizNumberAdminAdapter(vobizCredentials(credentials)),
   exotel: (credentials) => new ExotelNumberAdminAdapter(exotelCredentials(credentials)),
+  cloudonix: (credentials) => new CloudonixNumberAdminAdapter(cloudonixCredentials(credentials)),
 };
 
 export function applicationRoutedNumberAdminFactory(providerKey: string): ApplicationRoutedNumberAdminFactory | undefined {
@@ -221,6 +232,10 @@ const WEBHOOK_ADAPTERS: Readonly<Record<string, CarrierWebhookAdapterFactory>> =
   telnyx: (credentials) => new TelnyxWebhookAdapter(telnyxCredentials(credentials)),
   plivo: (credentials) => new PlivoWebhookAdapter(plivoCredentials(credentials)),
   vobiz: (credentials) => new VobizWebhookAdapter(vobizCredentials(credentials)),
+  cloudonix: (credentials) => new CloudonixWebhookAdapter(
+    cloudonixCredentials(credentials),
+    new CloudonixSessionsApi(cloudonixCredentials(credentials)),
+  ),
 };
 
 export function carrierNumberAdminFactory(providerKey: string): CarrierNumberAdminFactory | undefined {

@@ -869,6 +869,65 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       },
     },
 
+    "/carrier/cloudonix/events/{applicationId}/answer": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Cloudonix voice application URL",
+        description:
+          "Cloudonix fetches CXML for an inbound call to a DNID bound to the voice application Acalys owns on the "
+          + "customer's domain. Cloudonix signs nothing, so the request is believed only once Cloudonix's own session "
+          + "record, read with the account's API key, confirms the `Session` it names: on this domain, executing this "
+          + "application, live, inbound, and to and from the numbers claimed. Only then is a decision committed or a room "
+          + "address released.\n\n"
+          + "An admitted call commits `answer_requested` and its frozen room first; the CXML then dials that room as a "
+          + "`<Sip>` address with the binding's digest credential, reporting the leg to the dial URL. A refusal is "
+          + "`<Reject reason=\"rejected|busy\"/>`; a deferral, or a request Acalys cannot confirm right now, is "
+          + "`<Reject reason=\"congestion\"/>`.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Cloudonix voice application Acalys created on the domain and named in its URL.",
+        }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": { schema: { type: "object", additionalProperties: true } },
+            "application/x-www-form-urlencoded": { schema: { type: "object", additionalProperties: { type: "string" } } },
+          },
+        },
+        responses: {
+          "200": { description: "CXML: the answer, a refusal or a congestion reject." },
+          "403": { description: "Not confirmed by Cloudonix as a session executing this application." },
+        },
+      },
+    },
+
+    "/carrier/cloudonix/events/{applicationId}/dial": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Cloudonix dial action",
+        description:
+          "Cloudonix reports the leg Acalys dialled into LiveKit once it ends. `DialCallStatus` `completed` settles the "
+          + "caller's call as answered and ended; `busy`, `no-answer`, `canceled` or `failed` settles it as never "
+          + "connected. Confirmed like the application URL; answered with `<Hangup/>`.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Cloudonix voice application Acalys created on the domain and named in its URL.",
+        }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": { schema: { type: "object", additionalProperties: true } },
+            "application/x-www-form-urlencoded": { schema: { type: "object", additionalProperties: { type: "string" } } },
+          },
+        },
+        responses: {
+          "200": { description: "Confirmed and reconciled." },
+          "403": { description: "Not confirmed by Cloudonix as a session executing this application." },
+          "503": { description: "Acalys could not confirm or reconcile." },
+        },
+      },
+    },
+
     "/carrier/twilio/status/{phoneNumberId}": {
       post: {
         tags: ["Telephony"],

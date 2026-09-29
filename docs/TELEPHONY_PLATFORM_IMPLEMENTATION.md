@@ -855,8 +855,55 @@ applies some form of this rule.
       every path and in Cloudonix's `Domain` parameter) and is the account identifier.
     - **Probe:** `GET /customers/self/domains/{domain}`, which must name the same domain and not
       be inactive. A 404 is an authoritative rejection.
-  - [ ] Voice application, DNIDs and inbound calls, with session confirmation and Dial-action
-    settlement.
+  - [x] Voice application, DNIDs and inbound calls (migration 0133).
+    - **Application (`cloudonix-app.v1`):** one per account, named `acalys-<id>`.
+      - Settings: `type: cxml`, `method: POST`, `url` = Acalys' answer route, active.
+      - It is found by exact name. Cloudonix's 404 for a domain with no applications is "none";
+        two owned applications are ambiguity. The name is immutable at Cloudonix, so a rename
+        stays drift.
+    - **Numbers are DNIDs.** Cloudonix does not hold numbers (they arrive on the customer's own
+      trunks), so an unrouted number is "not routed yet", never absent.
+      - Acalys creates or edits only an exact DNID for the number (`dnid` digits, `source` E.164,
+        no expression or prefix). Release deletes it while it still names the application.
+      - A customer's prefix DNID that also matches is the diversion `dnid_pattern`.
+      - Customer regular-expression DNIDs are never evaluated on Acalys' servers (a crafted
+        pattern could stall a worker); a test proves a catastrophic pattern is left alone.
+    - **Authentication (new request form `api_confirmed`).** Cloudonix signs nothing, so the
+      adapter reads `GET …/sessions/{Session}` with the account's key and requires:
+      - the session on this domain, executing this application's URL;
+      - the `X-CX-Session` header, if present, naming the same session;
+      - for an answer, live, `Direction=inbound`, and `To`/`From` matching the session's
+        destination and caller ID.
+      `X-CX-APIKey` is not relied on, because which key it carries is undocumented. A lookup
+      that fails is thrown, never refused.
+    - **Answer:** admission and `answer_requested` commit first; then
+      `<Dial action method=POST timeout=30><Sip username password>` to the frozen room.
+      - Refusals are `<Reject reason="rejected|busy"/>`.
+      - A deferral, or a request Cloudonix cannot be asked about right now, is
+        `<Reject reason="congestion"/>` (a documented SIP 500), rather than an HTTP error whose
+        handling is undocumented.
+      - A subscriber's or API-placed call, or one already over, is rejected.
+    - **Dial action:** `completed` settles answered and ended; `busy`, `no-answer`, `canceled` or
+      `failed` settles never connected. It is answered with `<Hangup/>`.
+    - **Bodies:** JSON bodies are read as top-level scalars only (`SessionData` skipped), bounded
+      and prototype-safe (`parseCarrierJsonScalars`).
+    - **Import, dashboard and API docs:**
+      - Import takes the domain and API key (as a password field).
+      - Both routes are documented in OpenAPI.
+      - Matrix: Cloudonix `webhookAuthentication`, `numberImport`, `numberProvisioning`,
+        `inboundVoice` and `voiceStatusCallbacks` are implemented. Cost stays unavailable (no
+        price API).
+    - **Certification owed:**
+      - The session object's `url` holds the application URL, `direction` is `Inbound`,
+        `destination` and `callerId` are digits, and `endTime` is null while live.
+      - The request's `Session` equals the session token.
+      - The domain API key can read sessions.
+      - The JSON versus form body on POST.
+      - `<Sip>` digest to LiveKit over TCP.
+      - `<Reject>` first is unbilled.
+      - DNID `dnid` digits versus `+`.
+      - An exact DNID takes precedence over a pattern.
+      - The application list answers 404 when empty.
   - [ ] Outbound (decision owed).
 - [ ] Asterisk (ARI) track.
 - [ ] Vonage voice certification.

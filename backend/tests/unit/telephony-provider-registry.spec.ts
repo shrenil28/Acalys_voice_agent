@@ -168,6 +168,9 @@ describe("the typed telephony provider registry", () => {
     const exotel = { accountSid: "acmeindia1", apiKey: "exotel-key-fixture", apiToken: "exotel-token-fixture", region: "mumbai" };
     expect(importInlineCredentials(ImportPhoneNumberSchema.parse({ provider: "exotel", number: "+918047115777", ...exotel })))
       .toEqual(exotel);
+    const cloudonix = { domain: "acme.cloudonix.net", apiKey: "cloudonix-api-key-fixture" };
+    expect(importInlineCredentials(ImportPhoneNumberSchema.parse({ provider: "cloudonix", number: "+14155550123", ...cloudonix })))
+      .toEqual(cloudonix);
     // A partial inline set is refused rather than completed from somewhere else.
     expect(ImportPhoneNumberSchema.safeParse({ provider: "exotel", number: "+918047115777", ...exotel, region: undefined }).success)
       .toBe(false);
