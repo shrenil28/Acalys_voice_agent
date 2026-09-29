@@ -904,7 +904,23 @@ applies some form of this rule.
       - DNID `dnid` digits versus `+`.
       - An exact DNID takes precedence over a pattern.
       - The application list answers 404 when empty.
-  - [ ] Outbound (decision owed).
+  - [ ] Outbound: blocked on evidence (researched 2026-09-29).
+    - **Cloudonix's own LiveKit guide:** routes inbound with `<Dial><Service provider="…">` and
+      has the LiveKit connection enabled manually by Cloudonix support (a ticket). It documents
+      no self-service outbound path.
+    - **Vapi and Retell:** dial the domain's auto alias (`<alias>.sip.cloudonix.net`) with no
+      SIP credentials, which makes the alias a bearer secret for PSTN calls. Rejected.
+    - **The only documented building blocks:**
+      - LiveKit authenticates as a Cloudonix subscriber (`msisdn` plus `sipPassword`, digest).
+      - Its calls run a voice application (`Direction=subscriber`), which Acalys' application
+        would answer with `<Dial callerId><Number>`, confirmed against the session and the
+        durable dial attempt.
+      - Which application a subscriber call runs appears to be the domain's
+        `defaultApplication`. Changing that would also capture the customer's other
+        subscribers, so it is not adopted on a guess.
+    - **Owed before building:** from Cloudonix support or the certification campaign, whether a
+      subscriber can be pinned to one application (or an authenticated inbound trunk exists for
+      a SIP peer), and how caller ID is presented.
 - [ ] Asterisk (ARI) track.
 - [ ] Vonage voice certification.
 - [ ] Exotel India voice and SIP certification, including India PSTN regulatory acceptance.
