@@ -831,7 +831,33 @@ applies some form of this rule.
       - Password rules accept Acalys' 39-character generated password.
       - India media anchoring on outbound legs.
   - [ ] Per-call cost, which needs the CallSid on the SIP leg (certification).
-- [ ] Cloudonix voice.
+- [ ] Cloudonix voice (`api.cloudonix.io`, bearer domain API key, `/customers/self/domains/{domain}/…`).
+
+  **Integration decision (2026-09-29).** Researched Dograh, Cloudonix's OpenAPI, its Vapi and
+  Retell guides and its `cx-vcc` connector. Every one routes inbound through a CXML voice
+  application with the numbers (DNIDs) bound to it.
+  - Acalys uses the **room-token model**, as for Plivo: an owned application per account whose
+    CXML answer dials the frozen room with the binding's digest credential.
+    `<Dial><Sip username password>` answers SIP challenges, so no trunk-first path is needed.
+  - **Request authentication:** Cloudonix requests carry no signature, only an `X-CX-APIKey`
+    header, and Dograh's check of it always passes. Acalys confirms every request against
+    Cloudonix's own session record instead: live, on this domain, executing Acalys'
+    application, to and from the claimed numbers.
+  - **Outbound is not yet decided.** Vapi and Retell dial the domain's auto alias with no SIP
+    credentials, which makes the alias a bearer secret, and Acalys will not do that. Subscribers
+    (digest identities) run a voice application for their calls. This needs a decision on
+    evidence.
+  - **Cost:** there is no price API; per-call cost stays unavailable.
+
+  Slices:
+  - [x] Accounts and credential validation.
+    - **Credentials v1:** `{domain, apiKey}`. The domain is a lower-case DNS name (it is in
+      every path and in Cloudonix's `Domain` parameter) and is the account identifier.
+    - **Probe:** `GET /customers/self/domains/{domain}`, which must name the same domain and not
+      be inactive. A 404 is an authoritative rejection.
+  - [ ] Voice application, DNIDs and inbound calls, with session confirmation and Dial-action
+    settlement.
+  - [ ] Outbound (decision owed).
 - [ ] Asterisk (ARI) track.
 - [ ] Vonage voice certification.
 - [ ] Exotel India voice and SIP certification, including India PSTN regulatory acceptance.

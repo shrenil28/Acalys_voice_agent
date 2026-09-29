@@ -245,6 +245,25 @@ describe.sequential("versioned encrypted telephony provider accounts", () => {
     expect((await resolver.resolve(orgId, id, "telnyx", 2)).credentials).toEqual({ apiKey: rotatedKey, publicKey });
   });
 
+  it("holds a Cloudonix account: domain and API key, the key never returned", async () => {
+    const cloudonix = { domain: "acme.cloudonix.net", apiKey: "cloudonix-api-key-never-returned" };
+    const created = await request("POST", endpoint, { provider: "cloudonix", name: "Cloudonix", credentials: cloudonix });
+    expect(created.statusCode, created.body).toBe(201);
+    expect(created.json()).toMatchObject({ provider: "cloudonix", secretVersion: 1, hasCredentials: true });
+    expect(created.body).not.toContain(cloudonix.apiKey);
+    const id = created.json().id as string;
+    const durable = await db`SELECT metadata::text AS body FROM audit_events WHERE resource_id = ${id}
+      UNION ALL SELECT payload::text AS body FROM outbox_events WHERE aggregate_id = ${id}`;
+    expect(JSON.stringify(durable)).not.toContain(cloudonix.apiKey);
+    const resolver = app.get(TelephonyProviderAccountService);
+    expect((await resolver.resolve(orgId, id, "cloudonix", 1)).credentials).toEqual(cloudonix);
+    const rotated = await request("POST", `${endpoint}/${id}/rotate`, {
+      provider: "cloudonix", credentials: { ...cloudonix, apiKey: "cloudonix-api-key-rotated" },
+    });
+    expect(rotated.statusCode, rotated.body).toBe(200);
+    expect(rotated.json().secretVersion).toBe(2);
+  });
+
   it("holds an Exotel account: SID, key, token and cluster together, key and token never returned", async () => {
     const exotel = {
       accountSid: "acmeindia1",

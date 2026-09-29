@@ -17,6 +17,7 @@ import {
 import { PlivoCredentialsV1Schema, type PlivoCredentials } from "./plivo/plivo-credentials.js";
 import { VOBIZ_AUTH_ID_PATTERN, VobizCredentialsV1Schema, type VobizCredentials } from "./vobiz/vobiz-credentials.js";
 import { ExotelCredentialsV1Schema, type ExotelCredentials } from "./exotel/exotel-credentials.js";
+import { CloudonixCredentialsV1Schema, type CloudonixCredentials } from "./cloudonix/cloudonix-credentials.js";
 import {
   telnyxAccountIdentifier,
   TelnyxCredentialsV1Schema,
@@ -36,7 +37,8 @@ export type TelephonyProviderCredentials =
   | TelnyxCredentials
   | PlivoCredentials
   | VobizCredentials
-  | ExotelCredentials;
+  | ExotelCredentials
+  | CloudonixCredentials;
 
 /** Narrow a provider's credentials to its own shape; a mismatch is a wiring bug, so it throws. */
 export function twilioCredentials(credentials: TelephonyProviderCredentials): TwilioCredentials {
@@ -66,6 +68,12 @@ export function vobizCredentials(credentials: TelephonyProviderCredentials): Vob
 
 export function exotelCredentials(credentials: TelephonyProviderCredentials): ExotelCredentials {
   if (!("apiToken" in credentials)) throw new Error("Expected Exotel credentials.");
+  return credentials;
+}
+
+/** Cloudonix is the only document naming a `domain`. */
+export function cloudonixCredentials(credentials: TelephonyProviderCredentials): CloudonixCredentials {
+  if (!("domain" in credentials)) throw new Error("Expected Cloudonix credentials.");
   return credentials;
 }
 
@@ -289,6 +297,27 @@ const EXOTEL: TelephonyProviderSpec = {
   },
 };
 
+/**
+ * Cloudonix, through a CXML voice application Acalys owns on the customer's domain: Twilio's
+ * model (an answer URL, a document that dials the frozen room with digest credentials), with
+ * requests confirmed against Cloudonix's own session record because they carry no signature.
+ * Capabilities turn on slice by slice.
+ */
+const CLOUDONIX: TelephonyProviderSpec = {
+  key: "cloudonix",
+  displayName: "Cloudonix",
+  credentials: {
+    currentVersion: 1,
+    versions: { 1: CloudonixCredentialsV1Schema },
+    accountIdentifier: (credentials) => cloudonixCredentials(credentials).domain,
+  },
+  capabilities: {
+    ...unavailableMatrix("carrier_adapter_not_certified"),
+    carrierAccount: { status: "implemented" },
+    credentialValidation: { status: "implemented" },
+  },
+};
+
 export const TELEPHONY_PROVIDERS: readonly TelephonyProviderSpec[] = [
   { key: "acalys", displayName: "Acalys", capabilities: unavailableMatrix("managed_number_adapter_unavailable") },
   { key: "acalys-sip", displayName: "Acalys SIP", capabilities: unavailableMatrix("sip_uri_adapter_unavailable") },
@@ -296,7 +325,7 @@ export const TELEPHONY_PROVIDERS: readonly TelephonyProviderSpec[] = [
   { key: "vonage", displayName: "Vonage", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
   EXOTEL,
   VOBIZ,
-  { key: "cloudonix", displayName: "Cloudonix", capabilities: unavailableMatrix("carrier_adapter_not_certified") },
+  CLOUDONIX,
   { key: "asterisk", displayName: "Asterisk (ARI)", capabilities: unavailableMatrix("sip_trunk_adapter_unavailable") },
   TELNYX,
   PLIVO,

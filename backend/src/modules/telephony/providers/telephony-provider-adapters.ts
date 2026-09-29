@@ -3,6 +3,7 @@ import { TwilioNumberAdminAdapter } from "../twilio-number-admin.adapter.js";
 import { PlivoCredentialValidationAdapter } from "./plivo/plivo-credential-validation.adapter.js";
 import { VobizCredentialValidationAdapter } from "./vobiz/vobiz-credential-validation.adapter.js";
 import { ExotelCredentialValidationAdapter } from "./exotel/exotel-credential-validation.adapter.js";
+import { CloudonixCredentialValidationAdapter } from "./cloudonix/cloudonix-credential-validation.adapter.js";
 import { EXOTEL_TRUNK_SETTINGS_VERSION, ExotelApplicationAdapter } from "./exotel/exotel-application.adapter.js";
 import { ExotelNumberAdminAdapter } from "./exotel/exotel-number-admin.adapter.js";
 import { ExotelSipTerminationAdapter } from "./exotel/exotel-sip-termination.adapter.js";
@@ -19,6 +20,7 @@ import {
   plivoCredentials,
   vobizCredentials,
   exotelCredentials,
+  cloudonixCredentials,
   telnyxCredentials,
   twilioCredentials,
   type TelephonyProviderCredentials,
@@ -81,6 +83,7 @@ const CREDENTIAL_VALIDATION_ADAPTERS: Readonly<Record<string, CarrierCredentialV
   plivo: (credentials) => new PlivoCredentialValidationAdapter(plivoCredentials(credentials)),
   vobiz: (credentials) => new VobizCredentialValidationAdapter(vobizCredentials(credentials)),
   exotel: (credentials) => new ExotelCredentialValidationAdapter(exotelCredentials(credentials)),
+  cloudonix: (credentials) => new CloudonixCredentialValidationAdapter(cloudonixCredentials(credentials)),
 };
 
 export type CarrierSipTerminationFactory = (credentials: TelephonyProviderCredentials) => CarrierSipTerminationPort;
