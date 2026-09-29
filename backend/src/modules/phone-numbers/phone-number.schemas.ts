@@ -6,6 +6,7 @@ import { PlivoCredentialsV1Schema } from "../telephony/providers/plivo/plivo-cre
 import { VobizCredentialsV1Schema } from "../telephony/providers/vobiz/vobiz-credentials.js";
 import { ExotelCredentialsV1Schema } from "../telephony/providers/exotel/exotel-credentials.js";
 import { CloudonixCredentialsV1Schema } from "../telephony/providers/cloudonix/cloudonix-credentials.js";
+import { VonageCredentialsV1Schema } from "../telephony/providers/vonage/vonage-credentials.js";
 import { AsteriskCredentialsV1Fields } from "../telephony/providers/asterisk/asterisk-credentials.js";
 import { PhoneNumberServerPatchSchema } from "./phone-number-server.schemas.js";
 
@@ -82,6 +83,8 @@ function accountBackedImportSchema<Provider extends string, Shape extends z.ZodR
   credentials: z.ZodObject<Shape>,
 ) {
   const fields = Object.keys(credentials.shape);
+  // A field the credential schema itself leaves optional (Vonage's SIP trunk) is never demanded.
+  const required = fields.filter((field) => !(credentials.shape[field] as z.ZodType).safeParse(undefined).success);
   return z.object({
     ...common,
     provider: z.literal(provider),
@@ -100,7 +103,7 @@ function accountBackedImportSchema<Provider extends string, Shape extends z.ZodR
       return;
     }
     if (values.providerAccountId !== undefined) return;
-    for (const field of fields) {
+    for (const field of required) {
       if (values[field] === undefined) {
         context.addIssue({ code: "custom", path: [field], message: `Provide ${field} or providerAccountId.` });
       }
@@ -112,6 +115,7 @@ const PlivoImportSchema = accountBackedImportSchema("plivo", PlivoCredentialsV1S
 const VobizImportSchema = accountBackedImportSchema("vobiz", VobizCredentialsV1Schema);
 const ExotelImportSchema = accountBackedImportSchema("exotel", ExotelCredentialsV1Schema);
 const CloudonixImportSchema = accountBackedImportSchema("cloudonix", CloudonixCredentialsV1Schema);
+const VonageImportSchema = accountBackedImportSchema("vonage", VonageCredentialsV1Schema);
 // The fields, plus the connection's cross-field rule restated: nothing re-parses inline
 // credentials before they are stored as an account.
 const AsteriskImportSchema = accountBackedImportSchema("asterisk", AsteriskCredentialsV1Fields).superRefine((input, context) => {
@@ -123,7 +127,7 @@ const AsteriskImportSchema = accountBackedImportSchema("asterisk", AsteriskCrede
 
 export const ImportPhoneNumberSchema = z.discriminatedUnion("provider", [
   TwilioImportSchema,
-  z.object({ ...common, provider: z.literal("vonage"), apiKey: SecretSchema, apiSecret: SecretSchema }).strict(),
+  VonageImportSchema,
   TelnyxImportSchema,
   PlivoImportSchema,
   VobizImportSchema,
@@ -197,6 +201,12 @@ export function importInlineCredentials(input: ImportPhoneNumber): TelephonyProv
   }
   if (input.provider === "cloudonix" && input.providerAccountId === undefined) {
     return { domain: input.domain!, apiKey: input.apiKey! };
+  }
+  if (input.provider === "vonage" && input.providerAccountId === undefined) {
+    return {
+      apiKey: input.apiKey!, apiSecret: input.apiSecret!, signatureSecret: input.signatureSecret!,
+      ...(input.sipTrunk === undefined ? {} : { sipTrunk: input.sipTrunk }),
+    };
   }
   if (input.provider === "asterisk" && input.providerAccountId === undefined) {
     return {

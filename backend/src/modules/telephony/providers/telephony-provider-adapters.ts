@@ -5,6 +5,9 @@ import { VobizCredentialValidationAdapter } from "./vobiz/vobiz-credential-valid
 import { ExotelCredentialValidationAdapter } from "./exotel/exotel-credential-validation.adapter.js";
 import { CloudonixCredentialValidationAdapter } from "./cloudonix/cloudonix-credential-validation.adapter.js";
 import { VonageCredentialValidationAdapter } from "./vonage/vonage-credential-validation.adapter.js";
+import { VONAGE_APPLICATION_SETTINGS_VERSION, VonageApplicationAdapter } from "./vonage/vonage-application.adapter.js";
+import { VonageNumberAdminAdapter } from "./vonage/vonage-number-admin.adapter.js";
+import { VonageWebhookAdapter } from "./vonage/vonage-webhook.adapter.js";
 import { AsteriskCredentialValidationAdapter } from "./asterisk/asterisk-credential-validation.adapter.js";
 import { CLOUDONIX_APPLICATION_SETTINGS_VERSION, CloudonixApplicationAdapter } from "./cloudonix/cloudonix-application.adapter.js";
 import { CloudonixNumberAdminAdapter } from "./cloudonix/cloudonix-number-admin.adapter.js";
@@ -217,6 +220,13 @@ const APPLICATION_ADAPTERS: Readonly<Record<string, CarrierApplicationBinding>> 
     settingsVersion: CLOUDONIX_APPLICATION_SETTINGS_VERSION,
     eventsNameApplication: false,
   },
+  // A Voice application answered by NCCO; its requests are signed JWTs bound to their bodies. The
+  // JWT's `application_id` claim is not relied on until certification shows Vonage always sends it.
+  vonage: {
+    adapter: (credentials) => new VonageApplicationAdapter(vonageCredentials(credentials)),
+    settingsVersion: VONAGE_APPLICATION_SETTINGS_VERSION,
+    eventsNameApplication: false,
+  },
 };
 
 export function carrierApplicationBinding(providerKey: string): CarrierApplicationBinding | undefined {
@@ -231,6 +241,7 @@ const APPLICATION_NUMBER_ADAPTERS: Readonly<Record<string, ApplicationRoutedNumb
   vobiz: (credentials) => new VobizNumberAdminAdapter(vobizCredentials(credentials)),
   exotel: (credentials) => new ExotelNumberAdminAdapter(exotelCredentials(credentials)),
   cloudonix: (credentials) => new CloudonixNumberAdminAdapter(cloudonixCredentials(credentials)),
+  vonage: (credentials) => new VonageNumberAdminAdapter(vonageCredentials(credentials)),
 };
 
 export function applicationRoutedNumberAdminFactory(providerKey: string): ApplicationRoutedNumberAdminFactory | undefined {
@@ -259,6 +270,7 @@ const WEBHOOK_ADAPTERS: Readonly<Record<string, CarrierWebhookAdapterFactory>> =
     cloudonixCredentials(credentials),
     new CloudonixSessionsApi(cloudonixCredentials(credentials)),
   ),
+  vonage: (credentials) => new VonageWebhookAdapter(vonageCredentials(credentials)),
 };
 
 export function carrierNumberAdminFactory(providerKey: string): CarrierNumberAdminFactory | undefined {

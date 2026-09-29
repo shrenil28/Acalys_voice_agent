@@ -30,6 +30,7 @@ import { TelnyxCarrierEventsController } from "./inbound/telnyx-carrier-events.c
 import { PlivoCarrierEventsController } from "./inbound/plivo-carrier-events.controller.js";
 import { VobizCarrierEventsController } from "./inbound/vobiz-carrier-events.controller.js";
 import { CloudonixCarrierEventsController } from "./inbound/cloudonix-carrier-events.controller.js";
+import { VonageCarrierEventsController } from "./inbound/vonage-carrier-events.controller.js";
 import {
   INBOUND_TELEPHONY_TRANSPORT,
   selectInboundTelephonyTransport,
@@ -50,7 +51,8 @@ import { CallLifecycleModule } from "./call-lifecycle.module.js";
     DashboardCallController,
     DashboardCallLogsController,
     DashboardCallFilterOptionHydrationController, CarrierWebhookController, TelnyxCarrierEventsController,
-    PlivoCarrierEventsController, VobizCarrierEventsController, CloudonixCarrierEventsController],
+    PlivoCarrierEventsController, VobizCarrierEventsController, CloudonixCarrierEventsController,
+    VonageCarrierEventsController],
   providers: [
     CallService,
     InboundAdmissionService,

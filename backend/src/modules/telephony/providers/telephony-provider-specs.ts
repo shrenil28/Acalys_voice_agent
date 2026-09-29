@@ -398,6 +398,23 @@ const VONAGE: TelephonyProviderSpec = {
     ...unavailableMatrix("carrier_adapter_not_certified"),
     carrierAccount: { status: "implemented" },
     credentialValidation: { status: "implemented" },
+    // Signed callbacks: an HS256 JWT bound to the body by its payload hash.
+    webhookAuthentication: { status: "implemented" },
+    // Numbers are linked to the owned Voice application; calls are admitted at its answer URL and
+    // connected by an NCCO to the frozen room. Real-PSTN certification is separate.
+    numberImport: { status: "implemented" },
+    numberProvisioning: { status: "implemented" },
+    inboundVoice: { status: "implemented" },
+    voiceStatusCallbacks: { status: "implemented" },
+  },
+  // NCCO `connect` cannot present a SIP credential, so LiveKit trusts these ranges. They are
+  // Vonage's published "primary subnets", shared by every Vonage customer (the per-call room
+  // token is the only gate), and read from a search snippet: the support article itself would not
+  // load. Certification re-reads them from Vonage.
+  inboundSignalling: {
+    addresses: ["216.147.0.0/18", "168.100.64.0/18"],
+    source: "https://api.support.vonage.com/hc/en-us/articles/360035471331",
+    asOf: "2026-09-29",
   },
 };
 

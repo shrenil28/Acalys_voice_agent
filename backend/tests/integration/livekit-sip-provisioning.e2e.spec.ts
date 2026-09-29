@@ -705,10 +705,10 @@ describe.sequential("livekit sip provisioning", () => {
 
   describe("the carrier half of readiness", () => {
     it("never sends a historical unsupported carrier row through the Twilio adapter", async () => {
-      // Vonage: no adapter at all. Telnyx: supported now, but only through a carrier account --
-      // a legacy per-number envelope has no reader, so it cannot be used for anything.
+      // Vonage and Telnyx: supported now, but only through a carrier account -- a legacy
+      // per-number envelope has no reader, so it cannot be used for anything.
       for (const [provider, number, code] of [
-        ["vonage", "+14155551049", "carrier_adapter_unavailable"],
+        ["vonage", "+14155551049", "carrier_credentials_undecryptable"],
         ["telnyx", "+14155551048", "carrier_credentials_undecryptable"],
       ] as const) {
         const id = "pn_legacy_carrier_" + Math.random().toString(36).slice(2, 8);

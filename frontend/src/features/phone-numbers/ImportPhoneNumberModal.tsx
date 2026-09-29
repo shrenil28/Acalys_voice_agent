@@ -50,7 +50,6 @@ type FormState = {
   accountSid: string;
   authToken: string;
   apiKey: string;
-  apiSecret: string;
   publicKey: string;
   label: string;
   smsEnabled: boolean;
@@ -71,7 +70,6 @@ function emptyForm(): FormState {
     accountSid: "",
     authToken: "",
     apiKey: "",
-    apiSecret: "",
     publicKey: "",
     label: "",
     smsEnabled: false,
@@ -94,8 +92,6 @@ function canSubmit(provider: PhoneNumberProvider, f: FormState): boolean {
       return filled(f.sipIdentifier);
     case "twilio":
       return filled(f.number) && filled(f.accountSid) && filled(f.authToken);
-    case "vonage":
-      return filled(f.number) && filled(f.apiKey) && filled(f.apiSecret);
     case "telnyx":
       return filled(f.number) && filled(f.apiKey) && filled(f.publicKey);
     case "byo-sip":
@@ -128,7 +124,6 @@ function toImport(
       accountSid: f.accountSid.trim(),
       authToken: f.authToken,
     };
-    case "vonage": return { ...common, provider, apiKey: f.apiKey, apiSecret: f.apiSecret };
     case "telnyx": return {
       ...common,
       provider,
@@ -528,43 +523,6 @@ function ProviderForm({
               SMS is not available for this provider in the current Acalys deployment.
             </InfoCard>
           )}
-        </>
-      );
-
-    case "vonage":
-      return (
-        <>
-          <PhoneField
-            id="vonage-number"
-            label="Vonage Phone Number"
-            value={form.number}
-            country={form.country}
-            autoFocus
-            onChange={(v) => set("number", v)}
-            onCountryChange={(c) => set("country", c)}
-          />
-          <TextField
-            id="vonage-key"
-            label="API Key"
-            value={form.apiKey}
-            placeholder="Enter API Key"
-            onChange={(v) => set("apiKey", v)}
-          />
-          <TextField
-            id="vonage-secret"
-            label="API Secret"
-            type="password"
-            value={form.apiSecret}
-            placeholder="Enter API Secret"
-            onChange={(v) => set("apiSecret", v)}
-          />
-          <TextField
-            id="vonage-label"
-            label="Label"
-            value={form.label}
-            placeholder="Label for Phone Number"
-            onChange={(v) => set("label", v)}
-          />
         </>
       );
 

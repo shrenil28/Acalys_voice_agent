@@ -808,7 +808,7 @@ describe("the provider catalogue reports what a deployment can actually do", () 
       outboundVoice: false,
       sms: false,
     });
-    for (const provider of ["acalys", "acalys-sip", "vonage", "byo-sip"]) {
+    for (const provider of ["acalys", "acalys-sip", "byo-sip"]) {
       expect(byKey.get(provider)?.phoneNumberCapabilities.registration, provider)
         .toMatchObject({ available: false });
     }

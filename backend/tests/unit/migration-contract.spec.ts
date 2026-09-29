@@ -1509,3 +1509,11 @@ describe("PBX outbound trunk migration (0136)", () => {
     expect(pbxOutboundSql).toContain("AND livekit_trunk_id IS NOT NULL");
   });
 });
+
+const vonageApplicationsSql = await readMigration("0137_carrier_applications_vonage.sql");
+
+describe("Vonage carrier applications migration (0137)", () => {
+  it("admits Vonage's voice application and keeps every earlier carrier", () => {
+    expect(vonageApplicationsSql).toContain("CHECK (provider_key IN ('telnyx', 'plivo', 'vobiz', 'exotel', 'cloudonix', 'vonage'))");
+  });
+});

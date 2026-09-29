@@ -53,10 +53,16 @@ export class ProviderApi {
   async request(
     method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     path: string,
-    options: { body?: unknown; query?: Readonly<Record<string, string>> } = {},
+    options: { body?: unknown; form?: Readonly<Record<string, string>>; query?: Readonly<Record<string, string>> } = {},
   ): Promise<unknown> {
     const url = new URL(`${this.baseUrl}${path}`);
     for (const [name, value] of Object.entries(options.query ?? {})) url.searchParams.set(name, value);
+    // A carrier takes a JSON body or a form body (Vonage's Numbers API), never both.
+    const encoded = options.form !== undefined
+      ? { contentType: "application/x-www-form-urlencoded", body: new URLSearchParams(options.form).toString() }
+      : options.body !== undefined
+        ? { contentType: "application/json", body: JSON.stringify(options.body) }
+        : null;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -67,9 +73,9 @@ export class ProviderApi {
           headers: {
             ...this.auth,
             accept: "application/json",
-            ...(options.body === undefined ? {} : { "content-type": "application/json" }),
+            ...(encoded === null ? {} : { "content-type": encoded.contentType }),
           },
-          ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+          ...(encoded === null ? {} : { body: encoded.body }),
           redirect: "error",
           signal: controller.signal,
         });

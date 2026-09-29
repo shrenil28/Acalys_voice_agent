@@ -109,10 +109,9 @@ export type PhoneNumberPatch = {
 /** Request-only secrets. Never place these fields in browser storage. */
 export type PhoneNumberImport =
   | { provider: "twilio"; number: string; label: string; smsEnabled: boolean; accountSid: string; authToken: string }
-  | { provider: "vonage"; number: string; label: string; apiKey: string; apiSecret: string }
   | { provider: "telnyx"; number: string; label: string; smsEnabled: boolean; apiKey: string; publicKey: string }
   /** A carrier whose credential fields are declared in CARRIER_CREDENTIAL_FIELDS. */
   | { provider: CredentialFieldCarrier; number: string; label: string; smsEnabled: boolean; [field: string]: string | boolean | number | string[] };
 
 /** Carriers imported through declared credential fields rather than a hand-written form. */
-export type CredentialFieldCarrier = "plivo" | "vobiz" | "exotel" | "cloudonix" | "asterisk";
+export type CredentialFieldCarrier = "plivo" | "vobiz" | "exotel" | "cloudonix" | "asterisk" | "vonage";

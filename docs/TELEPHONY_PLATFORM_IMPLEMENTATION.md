@@ -1047,7 +1047,63 @@ applies some form of this rule.
     - **Probe:** `GET /v2/applications?page_size=1` with basic auth; a 200 list envelope proves
       the key and secret. The signature secret and trunk credential have no read-back, so they
       are validated by shape only.
-  - [ ] Voice application, numbers and inbound calls.
+  - [x] Voice application, numbers and inbound calls (migration 0137).
+    - **Application (`vonage-app.v1`):** one per account, named `acalys-<id>`, created with
+      `POST /v2/applications`.
+      - Settings: voice capability with answer and event URLs at Acalys' routes (POST), signed
+        callbacks on, no fallback answer URL.
+      - Vonage has no name filter, so every page is read and only the exact name claims; a scan
+        that cannot finish fails closed and two owned applications are ambiguity.
+      - `PUT` is a full replacement, so it sends the name and capabilities only.
+      - The one-time private key in the create response is never read: Acalys makes no Voice API
+        call that needs an application JWT, so there is no key to store or leak.
+    - **Numbers:** the Numbers API (`rest.nexmo.com`). A number is linked with a form-encoded
+      `POST /number/update` (`app_id`, `voiceCallbackType=app`, `voiceCallbackValue`) and its
+      country, which the record carries as `<country>:<msisdn>`. Vonage answers 200 to a refused
+      update, so success is `error-code` `"200"`. A number forwarding to a SIP URI or phone names
+      no application, and routing it to Acalys replaces the forwarding. `ProviderApi` gained a
+      `form` body option for this.
+    - **Authentication (`signed_body`, with a new `variant` naming the route):**
+      - The JWT must be HS256 exactly, `iss` `Vonage`, `api_key` this account's, `iat` within
+        10 minutes either way, and `exp` (if any) not past.
+      - `payload_hash` is required and must equal the SHA-256 of the exact bytes received;
+        without it a token seen once could carry any body.
+      - The route names the kind (answer, event, dial). Bodies are read as top-level scalars only.
+    - **Call identity is the conversation.** The caller's leg and the leg Acalys' NCCO connects
+      into LiveKit have different `uuid`s and share a `conversation_uuid`, which is on every
+      route. It is the provider call id, so no lookup is needed to credit the connect leg to the
+      caller's call.
+    - **Answer:** admission and `answer_requested` commit first (and only with the address
+      trunk ready, checked before and on the frozen binding); then an NCCO `connect` to
+      `sip:<room>@<LiveKit host>;transport=tcp` with no credential, `from` the number that was
+      called (Vonage rejects a `from` that is not the account's), `timeout` 30, and the leg's
+      events sent to the dial route.
+    - **Refusals and deferrals.** NCCO has no reject action and Vonage drops a call it gets no
+      NCCO for. A refusal is `403` (dropped unanswered) and a deferral `503` (Vonage retries 429,
+      503 and 504 only). Busy versus rejected cannot be signalled.
+    - **Settlement:** the dial route settles answered (`answered`, or `completed` with a positive
+      duration) or never connected (`unanswered`, `timeout`, `busy`, `cancelled`, `rejected`,
+      `failed`). The event route ends the call from the caller's `completed`, connected only when
+      it ran.
+    - **Media:** LiveKit trusts Vonage's ranges through the address trunk (`carrier:vonage`,
+      `216.147.0.0/18` and `168.100.64.0/18`).
+    - **Import, dashboard and API docs:** import takes the API key, secret and signature secret
+      (the old hand-written form lacked the last; Vonage now uses the declared-fields form). The
+      routes are documented in OpenAPI. Matrix: `webhookAuthentication`, `numberImport`,
+      `numberProvisioning`, `inboundVoice` and `voiceStatusCallbacks` are implemented.
+    - **Known limit:** NCCO `connect` caps a call at 7200 seconds.
+    - **Certification owed:**
+      - The JWT's `payload_hash` is the lower-case hex SHA-256 of the raw body, and is always
+        sent on POSTs. Whether `application_id` is always in the JWT (then
+        `eventsNameApplication` can be turned on).
+      - `app_id: ""` detaches a number, and `/number/update` accepts `app_id` with the callback
+        fields.
+      - The answer webhook's field names for `to`, `from` and `conversation_uuid` on a POST body.
+      - A `403` from the answer URL drops the call unanswered and unbilled.
+      - `from` set to the called number is accepted on the connect; the leg's SIP `From`.
+      - The connect leg reports `answered` with the caller's `conversation_uuid`, and the caller's
+        `completed` carries `duration`.
+      - `Numbers` list with `pattern` and `search_pattern=1` matches by digits without `+`.
   - [ ] Outbound through the customer's SIP trunk.
   - [ ] Cost.
   - **Certification owed:**

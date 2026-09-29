@@ -169,6 +169,17 @@ export const CARRIER_CREDENTIAL_FIELDS: Record<CredentialFieldCarrier, CarrierCr
         + "\"Allow border-to-border calls\" and \"Redirect unknown destination to border\" in your domain settings.",
     },
   ],
+  vonage: [
+    { key: "apiKey", label: "API Key", placeholder: "Enter API Key", hint: "From the Vonage API dashboard." },
+    {
+      key: "apiSecret", label: "API Secret", placeholder: "Enter API Secret", secret: true,
+      hint: "Acalys creates a voice application in your account, links this number to it, and connects each call to your agent.",
+    },
+    {
+      key: "signatureSecret", label: "Signature Secret", placeholder: "Enter Signature Secret", secret: true,
+      hint: "From Settings in the Vonage API dashboard. Acalys uses it to verify that every callback really came from Vonage; without it, calls are refused.",
+    },
+  ],
   exotel: [
     { key: "accountSid", label: "Account SID", placeholder: "your_account_sid", hint: "From API Settings in the Exotel dashboard." },
     { key: "apiKey", label: "API Key", placeholder: "Enter API Key", hint: "From API Settings in the Exotel dashboard." },

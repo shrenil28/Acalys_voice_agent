@@ -46,7 +46,7 @@ const importSchema = z.toJSONSchema(ImportPhoneNumberSchema, { io: "input" });
 // Credential input is write-only, including in generated API explorers.
 for (const variant of importSchema.oneOf ?? importSchema.anyOf ?? []) {
   for (const [name, property] of Object.entries(variant.properties ?? {})) {
-    if (["accountSid", "authToken", "apiKey", "apiToken", "apiSecret", "publicKey", "authId", "inboundPassword", "outboundPassword"].includes(name)
+    if (["accountSid", "authToken", "apiKey", "apiToken", "apiSecret", "publicKey", "authId", "inboundPassword", "outboundPassword", "signatureSecret", "sipTrunk"].includes(name)
       && typeof property === "object") {
       property.writeOnly = true;
     }

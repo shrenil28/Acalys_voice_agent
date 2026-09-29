@@ -928,6 +928,82 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       },
     },
 
+    "/carrier/vonage/events/{applicationId}/answer": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Vonage voice application answer URL",
+        description:
+          "Vonage asks for an NCCO for an inbound call to a number linked to the Voice application Acalys owns in the "
+          + "customer's account. Every request carries a JWT in `Authorization: Bearer`, signed HS256 with the account's "
+          + "signature secret; its `payload_hash` must equal the SHA-256 of the exact body, `iss` must be `Vonage`, "
+          + "`api_key` the account's, and `iat` recent. Only then is a decision committed or a room address released.\n\n"
+          + "An admitted call commits `answer_requested` and its frozen room first; the NCCO then `connect`s to that room "
+          + "as a SIP endpoint, reporting the leg to the dial URL. NCCO cannot present a SIP credential, so LiveKit trusts "
+          + "Vonage's signalling ranges for that leg. Vonage drops a call it gets no NCCO for: a refusal is `403`, and a "
+          + "deferral (or a trunk not ready) is `503`, which Vonage retries.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Vonage Voice application Acalys created in the account and named in its URL.",
+        }],
+        requestBody: {
+          required: true,
+          content: { "application/json": { schema: { type: "object", additionalProperties: true } } },
+        },
+        responses: {
+          "200": { description: "An NCCO connecting the call to its frozen room." },
+          "403": { description: "Not signed by Vonage for this account and body, or a refused call." },
+          "503": { description: "Acalys cannot decide right now; Vonage retries." },
+        },
+      },
+    },
+
+    "/carrier/vonage/events/{applicationId}/event": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Vonage voice application event URL",
+        description:
+          "Vonage reports the caller's leg. Authenticated like the answer URL. Only `completed` is acted on: it ends "
+          + "the caller's call, recording whether it ran (a positive duration). Other statuses are acknowledged.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Vonage Voice application Acalys created in the account and named in its URL.",
+        }],
+        requestBody: {
+          required: true,
+          content: { "application/json": { schema: { type: "object", additionalProperties: true } } },
+        },
+        responses: {
+          "200": { description: "Authenticated and reconciled, or acknowledged." },
+          "403": { description: "Not signed by Vonage for this account and body." },
+          "503": { description: "Acalys could not reconcile; Vonage retries." },
+        },
+      },
+    },
+
+    "/carrier/vonage/events/{applicationId}/dial": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Vonage connect-leg event URL",
+        description:
+          "Vonage reports the leg Acalys' NCCO connected into LiveKit. `answered` (or `completed` with a positive "
+          + "duration) settles the caller's call as answered; `unanswered`, `timeout`, `busy`, `cancelled`, `rejected` "
+          + "or `failed` settles it as never connected. Authenticated like the answer URL.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Vonage Voice application Acalys created in the account and named in its URL.",
+        }],
+        requestBody: {
+          required: true,
+          content: { "application/json": { schema: { type: "object", additionalProperties: true } } },
+        },
+        responses: {
+          "200": { description: "Authenticated and reconciled, or acknowledged." },
+          "403": { description: "Not signed by Vonage for this account and body." },
+          "503": { description: "Acalys could not reconcile; Vonage retries." },
+        },
+      },
+    },
+
     "/carrier/twilio/status/{phoneNumberId}": {
       post: {
         tags: ["Telephony"],

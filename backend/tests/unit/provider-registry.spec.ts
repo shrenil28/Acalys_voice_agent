@@ -69,16 +69,18 @@ describe("provider registry shape", () => {
   it("offers registration only on the implemented carrier paths", () => {
     expect(PROVIDER_REGISTRY
       .filter((entry) => entry.phoneNumberCapabilities?.registration.available)
-      .map((entry) => entry.providerKey).sort()).toEqual(["asterisk", "cloudonix", "exotel", "plivo", "telnyx", "twilio", "vobiz"]);
+      .map((entry) => entry.providerKey).sort()).toEqual(["asterisk", "cloudonix", "exotel", "plivo", "telnyx", "twilio", "vobiz", "vonage"]);
     expect(phoneNumberProviderCapabilities("asterisk")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(phoneNumberProviderCapabilities("cloudonix")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(phoneNumberProviderCapabilities("exotel")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(phoneNumberProviderCapabilities("plivo")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(phoneNumberProviderCapabilities("vobiz")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
+    // Vonage is inbound-only until its outbound slice (the customer's SIP trunk) lands.
+    expect(phoneNumberProviderCapabilities("vonage")).toMatchObject({ inboundVoice: true, outboundVoice: false, sms: false });
     expect(providerSupportsPhoneNumberRegistration("twilio")).toBe(true);
     expect(providerSupportsPhoneNumberRegistration("telnyx")).toBe(true);
     expect(phoneNumberProviderCapabilities("telnyx")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
-    for (const provider of ["acalys", "acalys-sip", "vonage", "byo-sip", "missing"]) {
+    for (const provider of ["acalys", "acalys-sip", "byo-sip", "missing"]) {
       expect(providerSupportsPhoneNumberRegistration(provider), provider).toBe(false);
     }
     // The registry says the outbound adapter exists; whether this deployment advertises it is

@@ -37,6 +37,7 @@ import { ImportPhoneNumberSchema, importInlineCredentials } from "../../src/modu
 import { TwilioLegacyEnvelopeSchema } from "../../src/modules/telephony/providers/twilio/twilio-credentials.js";
 
 const credentials = { accountSid: `AC${"a".repeat(32)}`, authToken: "carrier-secret" };
+const vonageAccount = { apiKey: "a1b2c3d4", apiSecret: "Xy9kLmN2pQ4rS6tU", signatureSecret: "sig-secret-0123456789abcdef" };
 
 function discriminants(schema: { options: readonly { shape: { provider: { value: string } } }[] }): string[] {
   return schema.options.map((option) => option.shape.provider.value).sort();
@@ -146,7 +147,8 @@ describe("the typed telephony provider registry", () => {
     expect(carrierSipTerminationFactory("vonage")).toBeUndefined();
     expect(carrierWebhookAdapterFactory("twilio")?.(credentials).eventKinds)
       .toEqual(["inbound_call", "voice_status", "call_refer"]);
-    expect(carrierWebhookAdapterFactory("vonage")).toBeUndefined();
+    expect(carrierWebhookAdapterFactory("vonage")?.(vonageAccount).eventKinds).toEqual(["inbound_call", "voice_status"]);
+    expect(carrierWebhookAdapterFactory("byo-sip")).toBeUndefined();
     expect(carrierWebhookAdapterFactory("__proto__")).toBeUndefined();
   });
 

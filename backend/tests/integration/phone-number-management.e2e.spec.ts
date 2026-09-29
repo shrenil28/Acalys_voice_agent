@@ -59,18 +59,26 @@ describe("Phone number management with PostgreSQL", () => {
     expect((await request("GET", `${endpoint}/${row.id}`)).json()).toEqual(row);
   });
 
-  it("fails closed when a recognized provider has no certified registration adapter", async () => {
-    const response = await request("POST", endpoint, {
-      provider: "vonage",
-      number: "+14155550109",
-      label: "Unavailable carrier",
-      apiKey: "must-never-be-stored",
-      apiSecret: "must-never-be-stored-either",
-    }, { "idempotency-key": crypto.randomUUID() });
-    expect(response.statusCode).toBe(409);
-    expect(response.json().error.code).toBe("PHONE_NUMBER_PROVIDER_UNAVAILABLE");
-    expect(await db`SELECT id FROM phone_numbers WHERE number = '+14155550109'`).toHaveLength(0);
-    expect(response.body).not.toContain("must-never-be-stored");
+  it("fails closed when a recognized provider is not offered, storing and echoing no credential", async () => {
+    // Every provider the import schema recognises now has an adapter, so "not offered" is the
+    // catalogue's decision, the same gate a carrier without an adapter meets.
+    await db`UPDATE provider_catalog_entries SET enabled = false WHERE kind = 'phone' AND provider_key = 'vonage'`;
+    try {
+      const response = await request("POST", endpoint, {
+        provider: "vonage",
+        number: "+14155550109",
+        label: "Unavailable carrier",
+        apiKey: "a1b2c3d4",
+        apiSecret: "must-never-be-stored-either",
+        signatureSecret: "must-never-be-stored-signature",
+      }, { "idempotency-key": crypto.randomUUID() });
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error.code).toBe("PHONE_NUMBER_PROVIDER_UNAVAILABLE");
+      expect(await db`SELECT id FROM phone_numbers WHERE number = '+14155550109'`).toHaveLength(0);
+      expect(response.body).not.toContain("must-never-be-stored");
+    } finally {
+      await db`UPDATE provider_catalog_entries SET enabled = true WHERE kind = 'phone' AND provider_key = 'vonage'`;
+    }
   });
 
   it("uses the enabled catalogue row as an API registration gate", async () => {
