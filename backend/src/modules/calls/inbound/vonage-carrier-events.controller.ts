@@ -114,7 +114,7 @@ export class VonageCarrierEventsController {
     return this.json(reply, vonageAnswerNcco(this.transport.buildAnswer(decision.media), { dialEventUrl, dialledNumber: event.to }));
   }
 
-  /** The caller's leg reported: only its end is acted on. */
+  /** The caller's leg reported: only its end is acted on (and its price kept). */
   @Post("events/:applicationId/event")
   @HttpCode(200)
   async event(@Param("applicationId") applicationId: string, @Req() request: FastifyRequest, @Res() reply: FastifyReply): Promise<void> {
@@ -163,6 +163,18 @@ export class VonageCarrierEventsController {
       ...event.observation,
     });
     await this.facts.recordCallback(event.provider, event.providerCallId, authenticated.evidence.facts);
+    // What this leg cost, kept once per leg; the call's price is settled later as their sum. Kept
+    // before the event is marked processed, so a redelivery after a crash still records it.
+    if (event.cost) {
+      await this.facts.recordCostPart({
+        provider: event.provider,
+        providerCallId: event.providerCallId,
+        providerLegId: event.cost.providerLegId,
+        micros: event.cost.micros,
+        currency: event.cost.currency,
+        billedSeconds: event.cost.billedSeconds,
+      });
+    }
     await this.ledger.markProcessed(recorded.id, outcome);
   }
 

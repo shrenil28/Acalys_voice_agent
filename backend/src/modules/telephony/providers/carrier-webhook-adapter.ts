@@ -96,6 +96,11 @@ export type NormalizedCarrierWebhookEvent =
       readonly providerCallId: string;
       readonly observation: CarrierLifecycleObservation;
       readonly carrierApplicationId?: string;
+      /**
+       * What the leg this event reports cost, for a carrier that prices a leg on the event that
+       * ends it (Vonage's `completed`). Kept once per leg; the call's price is their sum.
+       */
+      readonly cost?: { readonly providerLegId: string; readonly micros: number; readonly currency: string; readonly billedSeconds: number | null };
     }
   | {
       readonly schemaVersion: 1;

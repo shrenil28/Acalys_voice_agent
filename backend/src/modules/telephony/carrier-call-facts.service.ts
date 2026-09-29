@@ -22,11 +22,11 @@ const FIRST_LOOK_DELAY_SECONDS = 60;
 /** Carriers publish a price within minutes, rarely hours; past this it is not coming. */
 const PRICE_DEADLINE_HOURS = 24;
 /**
- * Carriers that REPORT a call's cost per leg (Telnyx `call.cost`) rather than publish it on a
+ * Carriers that REPORT a call's cost per leg (Telnyx `call.cost`, Vonage's `completed` event) rather than publish it on a
  * record Acalys fetches. Their price is the sum of reported parts, settled after the legs have
  * had this long to report.
  */
-const REPORTED_COST_PROVIDERS: ReadonlySet<string> = new Set(["telnyx"]);
+const REPORTED_COST_PROVIDERS: ReadonlySet<string> = new Set(["telnyx", "vonage"]);
 const REPORTED_COST_SETTLE_SECONDS = 300;
 /** How long a claimed row is reserved for one worker's lookup. */
 const CLAIM_LEASE_SECONDS = 120;

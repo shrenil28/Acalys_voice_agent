@@ -1128,7 +1128,23 @@ applies some form of this rule.
       - TCP on 5060 accepted, and whether TLS on 5061 (with SRTP) works from LiveKit.
       - The `From` and `To` formats Vonage accepts (E.164 with or without `+`).
       - Whether the trunk's ACL, if the customer set one, blocks LiveKit's addresses.
-  - [ ] Cost.
+  - [x] Cost, from the events (no migration; Vonage joins Telnyx as a reported-cost carrier).
+    - **Source.** A leg's `completed` event carries its `price` (with `duration`). The caller's leg
+      arrives on the event route and the leg into LiveKit on the connect route; each is kept once
+      per leg (`call_carrier_cost_parts`, keyed by the event's leg `uuid`) and the call's price is
+      their sum, settled 5 minutes after it ends. No leg ever reporting is `price_never_published`.
+      A settled price is final; a late leg is kept as evidence only.
+    - **Why events, not `GET /v1/calls/{uuid}`.** Both carry `price`, but the GET needs a Voice API
+      JWT signed with the application's private key, which Acalys deliberately never keeps. The
+      events are already signed and bound to their bodies.
+    - **Currency.** The event has a bare `price`. Vonage's API documentation states its amounts in
+      euros, so every price is recorded as `EUR` (`VONAGE_PRICE_CURRENCY`). A price that is not a
+      plain non-negative decimal (`free`, `-1`, `1e-7`) is never kept.
+    - **Outbound cost stays unavailable** (`no_carrier_call_id`): calls through the customer's SIP
+      trunk send Acalys no events, and Vonage's trunk CDRs are a separate Reports API.
+    - **Certification owed:** `price` is present on both legs' `completed` events and is in euros
+      on the account's real calls (a differently-billed account would mislabel its cost); the SIP
+      leg to LiveKit is billed, and at what rate.
   - **Certification owed:**
     - The signature secret verifies a real signed callback, and `signed_callbacks` can be set on
       an application by the API.

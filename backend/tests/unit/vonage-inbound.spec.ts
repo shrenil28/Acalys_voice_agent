@@ -119,6 +119,33 @@ describe("Vonage signed callbacks", () => {
     expect(request("dial", [] as never)).toEqual({ kind: "rejected" });
   });
 
+  it("carries a leg's price with the event that ends it, in euros, and never a price it cannot read", () => {
+    const adapter = new VonageWebhookAdapter(credentials);
+    const request = (variant: string, fields: Record<string, unknown>) => {
+      const rawBody = Buffer.from(JSON.stringify(fields));
+      return adapter.authenticateAndNormalize({
+        form: "signed_body", rawBody, receivedAt, variant,
+        headers: { authorization: `Bearer ${vonageToken({ secret: credentials.signatureSecret, apiKey: credentials.apiKey, body: rawBody, iat })}` },
+      });
+    };
+    expect(request("event", { status: "completed", direction: "inbound", uuid: "leg-a", conversation_uuid: "CON-9", duration: "61", price: "0.01350000" }))
+      .toMatchObject({ event: { cost: { providerLegId: "leg-a", micros: 13_500, currency: "EUR", billedSeconds: 61 } } });
+    // A price written as a JSON number reads the same; the connect leg's price is kept too.
+    expect(request("dial", { status: "completed", direction: "outbound", uuid: "leg-b", conversation_uuid: "CON-9", duration: 61, price: 0.005 }))
+      .toMatchObject({ event: { cost: { providerLegId: "leg-b", micros: 5_000, currency: "EUR" } } });
+    // Zero is a price (an unanswered leg is free); nothing else that is not a plain decimal is.
+    expect(request("event", { status: "completed", direction: "inbound", uuid: "leg-a", conversation_uuid: "CON-9", duration: "0", price: "0" }))
+      .toMatchObject({ event: { cost: { micros: 0 } } });
+    for (const price of ["free", "-1", "1e-7", "", null, "0.1.2"]) {
+      const result = request("event", { status: "completed", direction: "inbound", uuid: "leg-a", conversation_uuid: "CON-9", duration: "5", price });
+      expect(result, String(price)).toMatchObject({ kind: "authenticated" });
+      expect((result as { event: { cost?: unknown } }).event.cost, String(price)).toBeUndefined();
+    }
+    // No leg id, no part; a price on an event that is not a leg's end is not a cost.
+    expect((request("event", { status: "completed", direction: "inbound", conversation_uuid: "CON-9", duration: "5", price: "0.01" }) as any).event.cost).toBeUndefined();
+    expect((request("dial", { status: "answered", direction: "outbound", uuid: "leg-b", conversation_uuid: "CON-9", price: "0.01" }) as any).event.cost).toBeUndefined();
+  });
+
   it("reads a connect leg's status words as evidence about the caller's call", () => {
     expect(normalizeVonageLegStatus("answered", null)?.observation.settlement).toEqual({ kind: "answered" });
     expect(normalizeVonageLegStatus("completed", 30)?.observation.settlement).toEqual({ kind: "answered" });

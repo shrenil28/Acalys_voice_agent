@@ -8,6 +8,7 @@ import type {
   CarrierWebhookRequest,
 } from "../carrier-webhook-adapter.js";
 import { normalizeCarrierNumber } from "../carrier-number-normalize.js";
+import { decimalMicros } from "../http/money.js";
 
 /**
  * Vonage's callbacks: proving they came from this account, then reading them.
@@ -35,6 +36,12 @@ export const VONAGE_TOKEN_WINDOW_SECONDS = 600;
 const MAX_TOKEN_LENGTH = 4096;
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 const CONVERSATION_ID = /^[A-Za-z0-9_-]{1,128}$/;
+/**
+ * The currency of every amount Vonage's APIs report. The `completed` event carries a bare `price`;
+ * Vonage's API documentation states its amounts in euros (its Numbers API says so in words, and
+ * its voice pricing is published in euros). Certification confirms it on a real call.
+ */
+export const VONAGE_PRICE_CURRENCY = "EUR";
 
 function decodeJson(part: string): Record<string, unknown> | null {
   if (!BASE64URL.test(part)) return null;
@@ -102,6 +109,14 @@ function bodyScalars(rawBody: Buffer): Record<string, string> | null {
 function conversationId(params: Record<string, string>): string | null {
   const id = params.conversation_uuid;
   return id !== undefined && CONVERSATION_ID.test(id) ? id : null;
+}
+
+/** What a leg's `completed` event says it cost: its `uuid` and `price`, or nothing. */
+function legCost(params: Record<string, string>, durationSeconds: number | null) {
+  const legId = params.uuid;
+  const micros = decimalMicros(params.price);
+  if (legId === undefined || !CONVERSATION_ID.test(legId) || micros === null) return undefined;
+  return { providerLegId: legId, micros, currency: VONAGE_PRICE_CURRENCY, billedSeconds: durationSeconds };
 }
 
 function seconds(value: string | undefined): number | null {
@@ -196,10 +211,14 @@ export class VonageWebhookAdapter implements CarrierWebhookAdapter {
       if (params.direction !== undefined && params.direction !== "outbound") return ignored();
       const leg = normalizeVonageLegStatus(status, duration);
       if (!leg) return ignored();
+      const cost = status === "completed" ? legCost(params, duration) : undefined;
       return {
         kind: "authenticated",
         evidence: evidence({ schemaVersion: 1, kind: "voice_status", status: leg.status, durationSeconds: duration, sipResponseCode: null, answeredBy: null }),
-        event: { schemaVersion: 1, kind: "voice_status", provider: "vonage", accountIdentifier, providerCallId, observation: leg.observation },
+        event: {
+          schemaVersion: 1, kind: "voice_status", provider: "vonage", accountIdentifier, providerCallId, observation: leg.observation,
+          ...(cost ? { cost } : {}),
+        },
       };
     }
 
@@ -207,6 +226,7 @@ export class VonageWebhookAdapter implements CarrierWebhookAdapter {
     if (params.direction !== undefined && params.direction !== "inbound") return ignored();
     if (status !== "completed") return ignored();
     const connected = duration !== null && duration > 0;
+    const cost = legCost(params, duration);
     return {
       kind: "authenticated",
       evidence: evidence({ schemaVersion: 1, kind: "voice_status", status: "completed", durationSeconds: duration, sipResponseCode: null, answeredBy: null }),
@@ -216,6 +236,7 @@ export class VonageWebhookAdapter implements CarrierWebhookAdapter {
           settlement: { kind: "inconclusive" },
           terminal: { connected, endedReason: connected ? "carrier_completed" : "carrier_ended_unspecified" },
         },
+        ...(cost ? { cost } : {}),
       },
     };
   }

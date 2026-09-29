@@ -11,6 +11,7 @@ import { telephonyProviderAccountSecretAad } from "../../src/modules/telephony-p
 import { CarrierApplicationService } from "../../src/modules/telephony/carrier-application/carrier-application.service.js";
 import { CarrierNumberProvisioningService } from "../../src/modules/telephony/carrier-number-provisioning.service.js";
 import { LiveKitSipBindingService } from "../../src/modules/telephony/livekit-sip-binding.service.js";
+import { CarrierCallFactsService } from "../../src/modules/telephony/carrier-call-facts.service.js";
 import { LiveKitSipIpTrunkService } from "../../src/modules/telephony/livekit-sip-ip-trunk.service.js";
 import {
   INBOUND_TELEPHONY_TRANSPORT,
@@ -288,5 +289,43 @@ describe.sequential("Vonage inbound calls", () => {
     expect(await admission("CON-5")).toMatchObject({ state: "answer_failed" });
     // A body that is not an object, or names no conversation, is not a callback.
     expect((await post("dial", { status: "answered" })).statusCode).toBe(403);
+  });
+
+  it("prices a call once, as the sum of what its legs reported, after they have had time to", async () => {
+    const call = (await admission("CON-1"))!;
+    // The caller's leg reported 0.0123 above. The leg Acalys' NCCO connected into LiveKit costs too.
+    const leg = (uuid: string, price: unknown, conversation = "CON-1") => post("dial", {
+      status: "completed", direction: "outbound", uuid, conversation_uuid: conversation, duration: "61", price, rate: "0.0050",
+    });
+    expect((await leg("leg-b", "0.0050")).statusCode).toBe(200);
+    expect((await leg("leg-b", "0.0050")).statusCode).toBe(200);
+    // Not a price: never kept. A leg of no call Acalys admitted is acknowledged, not kept.
+    expect((await leg("leg-junk", "free")).statusCode).toBe(200);
+    expect((await leg("leg-neg", "-1.0")).statusCode).toBe(200);
+    expect((await leg("leg-stranger", "9.0000", "CON-stranger-2")).statusCode).toBe(200);
+    const parts = await sql`SELECT provider_leg_id, cost_micros::int AS micros, currency FROM call_carrier_cost_parts
+                            WHERE call_id = ${call.call_id} ORDER BY provider_leg_id`;
+    expect(parts).toEqual([
+      { provider_leg_id: "leg-a", micros: 12_300, currency: "EUR" },
+      { provider_leg_id: "leg-b", micros: 5_000, currency: "EUR" },
+    ]);
+
+    const facts = app.get(CarrierCallFactsService);
+    await facts.sweep(50);
+    // Too soon after the call ended: the legs may still be reporting.
+    expect((await sql`SELECT cost_state FROM call_carrier_facts WHERE call_id = ${call.call_id}`)[0]).toMatchObject({ cost_state: "pending" });
+    await sql`UPDATE call_carrier_facts SET next_fetch_at = clock_timestamp() - interval '1 second' WHERE call_id = ${call.call_id}`;
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 10 * 60_000 });
+    try {
+      await facts.sweep(50);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect((await sql`SELECT cost_state, cost_micros::int AS micros, cost_currency FROM call_carrier_facts WHERE call_id = ${call.call_id}`)[0])
+      .toEqual({ cost_state: "priced", micros: 17_300, cost_currency: "EUR" });
+
+    // A settled price is final: a leg that reports late is kept as evidence, and changes nothing.
+    await leg("leg-late", "1.0000");
+    expect((await sql`SELECT cost_micros::int AS micros FROM call_carrier_facts WHERE call_id = ${call.call_id}`)[0]).toEqual({ micros: 17_300 });
   });
 });
