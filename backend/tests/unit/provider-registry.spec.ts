@@ -70,8 +70,7 @@ describe("provider registry shape", () => {
     expect(PROVIDER_REGISTRY
       .filter((entry) => entry.phoneNumberCapabilities?.registration.available)
       .map((entry) => entry.providerKey).sort()).toEqual(["cloudonix", "exotel", "plivo", "telnyx", "twilio", "vobiz"]);
-    // Cloudonix is inbound-only until its outbound decision is made.
-    expect(phoneNumberProviderCapabilities("cloudonix")).toMatchObject({ inboundVoice: true, outboundVoice: false, sms: false });
+    expect(phoneNumberProviderCapabilities("cloudonix")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(phoneNumberProviderCapabilities("exotel")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(phoneNumberProviderCapabilities("plivo")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(phoneNumberProviderCapabilities("vobiz")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });

@@ -904,23 +904,32 @@ applies some form of this rule.
       - DNID `dnid` digits versus `+`.
       - An exact DNID takes precedence over a pattern.
       - The application list answers 404 when empty.
-  - [ ] Outbound: blocked on evidence (researched 2026-09-29).
-    - **Cloudonix's own LiveKit guide:** routes inbound with `<Dial><Service provider="…">` and
-      has the LiveKit connection enabled manually by Cloudonix support (a ticket). It documents
-      no self-service outbound path.
-    - **Vapi and Retell:** dial the domain's auto alias (`<alias>.sip.cloudonix.net`) with no
-      SIP credentials, which makes the alias a bearer secret for PSTN calls. Rejected.
-    - **The only documented building blocks:**
-      - LiveKit authenticates as a Cloudonix subscriber (`msisdn` plus `sipPassword`, digest).
-      - Its calls run a voice application (`Direction=subscriber`), which Acalys' application
-        would answer with `<Dial callerId><Number>`, confirmed against the session and the
-        durable dial attempt.
-      - Which application a subscriber call runs appears to be the domain's
-        `defaultApplication`. Changing that would also capture the customer's other
-        subscribers, so it is not adopted on a guess.
-    - **Owed before building:** from Cloudonix support or the certification campaign, whether a
-      subscriber can be pinned to one application (or an authenticated inbound trunk exists for
-      a SIP peer), and how caller ID is presented.
+  - [x] Outbound through the domain's auto alias (migration 0134). The owner's decision
+    (2026-09-29): do as Vapi and Retell do.
+    - **LiveKit half:** dials `<alias>.sip.cloudonix.net` over TCP with no digest credential.
+      The alias is the domain's single active `auto` alias, read from `GET …/domains/{domain}`
+      on every pass. Two auto aliases, or a malformed one, fail closed; none is
+      `cloudonix_inbound_alias_absent` (the customer's step).
+    - **Carrier half:** nothing is created at Cloudonix.
+    - **Risk accepted, and contained:** the alias admits PSTN calls on the customer's domain by
+      itself.
+      - It is never stored by Acalys; the spec's address is resolved per pass, so the alias is in
+        no revision or binding row (tested).
+      - It is never logged or returned. It lives only in the LiveKit trunk's configuration.
+    - **Customer step:** enable "Allow border-to-border calls" and "Redirect unknown destination
+      to border" in the domain settings. These are set only in Cloudonix's cockpit, so Acalys
+      cannot read them; the dashboard hint says so.
+    - **Database:** the ready-evidence rule (0108) now exempts Cloudonix, and only Cloudonix,
+      from carrier trunk and credential ids. Every other clause is kept exactly.
+    - **Teardown:** removes only LiveKit's trunk. Transfers by REFER are refused; dial transfers
+      work.
+    - **Matrix:** Cloudonix `sipTermination` and `outboundVoice` are implemented.
+    - **Certification owed:**
+      - The domain object's `aliases[].type == "auto"` shape.
+      - TCP versus UDP to the alias.
+      - Caller ID presented from LiveKit's `From`.
+      - A call is refused without the two domain settings.
+      - Whether an alias can be regenerated to rotate it.
 - [ ] Asterisk (ARI) track.
 - [ ] Vonage voice certification.
 - [ ] Exotel India voice and SIP certification, including India PSTN regulatory acceptance.

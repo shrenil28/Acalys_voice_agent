@@ -115,6 +115,14 @@ export const VOBIZ_TERMINATION_MARKER = "sip.vobiz.ai";
 export const EXOTEL_TERMINATION_HOST = "in.voip.exotel.com";
 export const EXOTEL_TERMINATION_ADDRESS = `${EXOTEL_TERMINATION_HOST}:5070`;
 
+/**
+ * Cloudonix: LiveKit dials the domain's auto alias, `<alias>.sip.cloudonix.net`, as Vapi and
+ * Retell do. It carries no SIP credential -- the alias itself admits the call, so it is treated
+ * as a secret: resolved from Cloudonix on every pass, never stored by Acalys, never logged. The
+ * binding records this marker.
+ */
+export const CLOUDONIX_TERMINATION_MARKER = "sip.cloudonix.net";
+
 function digest(label: string, bindingId: string): string {
   return createHash("sha256").update(`${label}:${bindingId}`, "utf8").digest("hex");
 }
@@ -156,6 +164,7 @@ export function carrierTerminationDomain(bindingId: string, provider = "twilio")
   if (provider === "plivo") return PLIVO_TERMINATION_MARKER;
   if (provider === "vobiz") return VOBIZ_TERMINATION_MARKER;
   if (provider === "exotel") return EXOTEL_TERMINATION_HOST;
+  if (provider === "cloudonix") return CLOUDONIX_TERMINATION_MARKER;
   return `acalys-${digest("acalys-outbound-domain", bindingId).slice(0, 24)}.pstn.twilio.com`;
 }
 
@@ -255,6 +264,7 @@ export function desiredOutboundTrunkSpec(input: OutboundTrunkSpecInput): Outboun
   const plivo = input.provider === "plivo";
   const vobiz = input.provider === "vobiz";
   const exotel = input.provider === "exotel";
+  const cloudonix = input.provider === "cloudonix";
   const username = outboundCredentialUsername(input.bindingId, input.secretGeneration, input.provider);
   const domainName = carrierTerminationDomain(input.bindingId, input.provider);
   return {
@@ -264,7 +274,7 @@ export function desiredOutboundTrunkSpec(input: OutboundTrunkSpecInput): Outboun
       domainName,
       credentialListFriendlyName: carrierCredentialListFriendlyName(input.bindingId),
       credentialUsername: username,
-      transferMode: telnyx || plivo || vobiz || exotel ? null : "enable-all",
+      transferMode: telnyx || plivo || vobiz || exotel || cloudonix ? null : "enable-all",
       destinations: telnyx ? destinationsForCallingCodes(input.allowedCountryCodes ?? ["1"]) : null,
     },
     livekit: {
@@ -272,11 +282,13 @@ export function desiredOutboundTrunkSpec(input: OutboundTrunkSpecInput): Outboun
       metadata: outboundTrunkOwnershipMetadata(input.bindingId),
       // Plivo's is the current generation's trunk domain, Vobiz's the binding's trunk domain:
       // each resolved by its carrier's pass.
-      address: plivo || vobiz ? "" : exotel ? EXOTEL_TERMINATION_ADDRESS : domainName,
+      // Cloudonix's is the domain's alias, resolved by the Cloudonix pass.
+      address: plivo || vobiz || cloudonix ? "" : exotel ? EXOTEL_TERMINATION_ADDRESS : domainName,
       // Vobiz trunks listen on UDP (their default, not changeable through the API).
       transport: vobiz ? "udp" : "tcp",
       numbers: [...new Set(input.callerNumbers)].sort(),
-      authUsername: username,
+      // Cloudonix admits the call by its alias, with no digest credential.
+      authUsername: cloudonix ? "" : username,
       headers: telnyx ? { "X-Telnyx-Username": username } : {},
     },
     secretGeneration: input.secretGeneration,

@@ -1474,3 +1474,19 @@ describe("Cloudonix carrier applications migration (0133)", () => {
     expect(cloudonixApplicationsSql).toContain("CHECK (provider_key IN ('telnyx', 'plivo', 'vobiz', 'exotel', 'cloudonix'))");
   });
 });
+
+const cloudonixTrunkSql = await readMigration("0134_outbound_trunk_cloudonix.sql");
+
+describe("Cloudonix outbound trunk migration (0134)", () => {
+  it("admits Cloudonix's alias domain as its marker and keeps every earlier carrier's rule exactly", () => {
+    expect(cloudonixTrunkSql).toContain("(provider_key = 'cloudonix' AND carrier_domain_name = 'sip.cloudonix.net')");
+    expect(cloudonixTrunkSql).toContain("(provider_key = 'exotel' AND carrier_domain_name = 'in.voip.exotel.com')");
+    expect(cloudonixTrunkSql).toContain("(provider_key = 'vobiz' AND carrier_domain_name = 'sip.vobiz.ai')");
+    expect(cloudonixTrunkSql).toContain("(provider_key = 'plivo' AND carrier_domain_name = 'zt.plivo.com')");
+    expect(cloudonixTrunkSql).toContain("(provider_key = 'telnyx' AND carrier_domain_name = 'sip.telnyx.com')");
+    // Only Cloudonix is exempt from the carrier-object ids; the rest of the evidence is intact.
+    expect(cloudonixTrunkSql).toContain("AND (provider_key = 'cloudonix' OR (carrier_trunk_sid IS NOT NULL AND carrier_credential_list_sid IS NOT NULL))");
+    expect(cloudonixTrunkSql).toContain("AND carrier_secret_generation IS NOT DISTINCT FROM secret_generation");
+    expect(cloudonixTrunkSql).toContain("AND livekit_trunk_id IS NOT NULL");
+  });
+});

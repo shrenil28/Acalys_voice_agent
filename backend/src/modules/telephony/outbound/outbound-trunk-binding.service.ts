@@ -20,6 +20,7 @@ import {
   telnyxTerminationFactory,
   vobizTerminationFactory,
   exotelTerminationFactory,
+  cloudonixTerminationFactory,
 } from "../providers/telephony-provider-adapters.js";
 import { CarrierApplicationService } from "../carrier-application/carrier-application.service.js";
 import { exotelCredentials } from "../providers/telephony-provider-specs.js";
@@ -42,9 +43,11 @@ import {
   type TelnyxTerminationPort,
   type VobizTerminationPort,
   type ExotelTerminationPort,
+  type CloudonixTerminationPort,
 } from "./outbound-trunk.port.js";
 import {
   carrierTerminationDomain,
+  CLOUDONIX_TERMINATION_MARKER,
   desiredOutboundTrunkSpec,
   livekitOutboundTrunkName,
   livekitTrunkMismatches,
@@ -127,6 +130,10 @@ export class OutboundTrunkBindingService {
   /** The Exotel carrier half. Replaceable in tests. */
   exotelCarriers: (credentials: TelephonyProviderCredentials) => ExotelTerminationPort = (credentials) =>
     exotelTerminationFactory()(credentials);
+
+  /** The Cloudonix carrier half (the domain's alias). Replaceable in tests. */
+  cloudonixCarriers: (credentials: TelephonyProviderCredentials) => CloudonixTerminationPort = (credentials) =>
+    cloudonixTerminationFactory()(credentials);
 
   /** The Telnyx carrier half. Replaceable in tests. */
   telnyxCarriers: (credentials: TelephonyProviderCredentials) => TelnyxTerminationPort = (credentials) => {
@@ -233,6 +240,9 @@ export class OutboundTrunkBindingService {
       }
       if (row.providerKey === "vobiz") {
         return row.deprovisionRequestedAt ? this.deprovisionVobizLocked(row) : this.applyVobizLocked(row);
+      }
+      if (row.providerKey === "cloudonix") {
+        return row.deprovisionRequestedAt ? this.deprovisionCloudonixLocked(row) : this.applyCloudonixLocked(row);
       }
       if (row.providerKey === "exotel") {
         return row.deprovisionRequestedAt ? this.deprovisionExotelLocked(row) : this.applyExotelLocked(row);
@@ -1046,6 +1056,88 @@ export class OutboundTrunkBindingService {
         for (const entry of await owned()) await this.absentIsDone(() => exotel.deleteCredential(trunkSid, entry.id));
         if ((await owned()).length > 0) throw new PassFailure("outbound_trunk_teardown_incomplete", true);
       }
+      if (await livekit.observe(row.id)) throw new PassFailure("outbound_trunk_teardown_incomplete", true);
+      await this.update(row.id, {
+        status: "deleted", deletedAt: sql`clock_timestamp()`, failureCode: null,
+        sipPasswordCiphertext: null, sipPasswordIv: null, sipPasswordTag: null, sipPasswordKeyVersion: null,
+      });
+      return { kind: "deleted", bindingId: row.id };
+    } catch (error) {
+      return this.fail(row.id, error);
+    }
+  }
+
+  /**
+   * Converge a Cloudonix binding: LiveKit dialling the domain's auto alias, as Vapi and Retell
+   * reach Cloudonix, with no digest credential (the owner's decision, 2026-09-29).
+   *
+   * Nothing is created at Cloudonix. The alias is read on every pass and handed only to LiveKit:
+   * it admits calls on the customer's domain by itself, so it is never stored, returned or
+   * logged by Acalys. Whether the domain allows these calls ("Allow border-to-border calls" and
+   * "Redirect unknown destination to border") is set in Cloudonix's cockpit and cannot be read
+   * through its API, so it is the customer's step and a certification check.
+   */
+  private async applyCloudonixLocked(row: Row): Promise<OutboundTrunkOutcome> {
+    try {
+      const callerNumbers = await this.callerNumbers(row.orgId, row.telephonyProviderAccountId);
+      if (callerNumbers.length === 0) {
+        await this.requestDeprovision(row.id);
+        const refreshed = await this.read(row.id);
+        return refreshed ? this.deprovisionCloudonixLocked(refreshed) : { kind: "absent" };
+      }
+      const spec = await this.specFor(row, callerNumbers);
+      const revision = outboundTrunkSpecRevision(spec);
+      if (revision !== row.desiredRevision) {
+        await this.update(row.id, { desiredRevision: revision, ...(row.status === "ready" ? { status: "provisioning" as const } : {}) });
+      }
+      const alias = await this.cloudonixCarriers(await this.accountCredentials(row)).inboundAlias();
+      if (!alias) throw new PassFailure("cloudonix_inbound_alias_absent", false);
+      const target: OutboundTrunkDesiredSpec = { ...spec, livekit: { ...spec.livekit, address: `${alias}.${CLOUDONIX_TERMINATION_MARKER}` } };
+      const livekit = await this.livekitPort(row);
+
+      let observed = await livekit.observe(row.id);
+      if (observed && livekitTrunkMismatches(target, observed, row.id).length === 0 && row.status === "ready"
+        && row.observedRevision === revision && row.livekitSecretGeneration === row.secretGeneration) {
+        await this.update(row.id, { lastReconciledAt: sql`clock_timestamp()` });
+        return { kind: "ready", bindingId: row.id };
+      }
+      await this.update(row.id, { status: "provisioning", failureCode: null });
+      // Nothing at Cloudonix to credit; recorded so the binding reads as converged on both sides.
+      await this.recordGeneration(row.id, "carrierSecretGeneration", row.secretGeneration);
+      if (!observed) {
+        const { id } = await livekit.create(target, "");
+        await this.update(row.id, { livekitTrunkId: id });
+      } else if (livekitTrunkMismatches(target, observed, row.id).length > 0 || row.livekitSecretGeneration !== row.secretGeneration) {
+        await livekit.update(observed.id, target, "");
+      }
+      await this.recordGeneration(row.id, "livekitSecretGeneration", row.secretGeneration);
+
+      observed = await livekit.observe(row.id);
+      const remaining = livekitTrunkMismatches(target, observed, row.id);
+      if (!observed || remaining.length > 0) {
+        const code = `drift:${remaining[0] ?? "livekit_trunk_absent"}`;
+        await this.update(row.id, { status: "degraded", failureCode: code, lastReconciledAt: sql`clock_timestamp()` });
+        return { kind: "degraded", bindingId: row.id, code };
+      }
+      await this.update(row.id, {
+        status: "ready",
+        observedRevision: revision,
+        failureCode: null,
+        livekitTrunkId: observed.id,
+        lastReconciledAt: sql`clock_timestamp()`,
+      });
+      return { kind: "ready", bindingId: row.id };
+    } catch (error) {
+      return this.fail(row.id, error);
+    }
+  }
+
+  /** Only LiveKit's trunk exists to remove; nothing at Cloudonix was created. */
+  private async deprovisionCloudonixLocked(row: Row): Promise<OutboundTrunkOutcome> {
+    try {
+      const livekit = await this.livekitPort(row);
+      const trunk = await livekit.observe(row.id);
+      if (trunk) await this.absentIsDone(() => livekit.delete(trunk.id));
       if (await livekit.observe(row.id)) throw new PassFailure("outbound_trunk_teardown_incomplete", true);
       await this.update(row.id, {
         status: "deleted", deletedAt: sql`clock_timestamp()`, failureCode: null,

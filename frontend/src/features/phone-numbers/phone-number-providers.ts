@@ -133,7 +133,8 @@ export const CARRIER_CREDENTIAL_FIELDS: Record<CredentialFieldCarrier, CarrierCr
     {
       key: "apiKey", label: "Domain API Key", placeholder: "Enter API Key", secret: true,
       hint: "Acalys uses it to create a voice application on your domain, route this number (DNID) to it, "
-        + "and confirm each call with Cloudonix before answering it.",
+        + "and confirm each call with Cloudonix before answering it. For outbound calls, enable "
+        + "\"Allow border-to-border calls\" and \"Redirect unknown destination to border\" in your domain settings.",
     },
   ],
   exotel: [

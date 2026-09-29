@@ -152,6 +152,15 @@ export interface ExotelTerminationPort {
   deleteCredential(trunkSid: string, id: string): Promise<void>;
 }
 
+/**
+ * Cloudonix termination: nothing is created at Cloudonix. LiveKit dials the domain's auto alias,
+ * read from the domain on every pass (the alias is a bearer secret, never stored by Acalys).
+ */
+export interface CloudonixTerminationPort {
+  /** The domain's `auto` alias (the label before `.sip.cloudonix.net`), or null when it has none. */
+  inboundAlias(): Promise<string | null>;
+}
+
 /** The media half: one LiveKit outbound trunk, found by ownership metadata. */
 export interface LiveKitOutboundTrunkPort {
   observe(bindingId: string): Promise<OutboundTrunkObservation["livekit"]["trunk"]>;

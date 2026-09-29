@@ -8,6 +8,7 @@ import { CLOUDONIX_APPLICATION_SETTINGS_VERSION, CloudonixApplicationAdapter } f
 import { CloudonixNumberAdminAdapter } from "./cloudonix/cloudonix-number-admin.adapter.js";
 import { CloudonixWebhookAdapter } from "./cloudonix/cloudonix-webhook.adapter.js";
 import { CloudonixSessionsApi } from "./cloudonix/cloudonix-sessions.js";
+import { CloudonixSipTerminationAdapter } from "./cloudonix/cloudonix-sip-termination.adapter.js";
 import { EXOTEL_TRUNK_SETTINGS_VERSION, ExotelApplicationAdapter } from "./exotel/exotel-application.adapter.js";
 import { ExotelNumberAdminAdapter } from "./exotel/exotel-number-admin.adapter.js";
 import { ExotelSipTerminationAdapter } from "./exotel/exotel-sip-termination.adapter.js";
@@ -49,7 +50,7 @@ import type { CarrierUsagePort } from "./carrier-usage.port.js";
 import { TWILIO_VOICE_USAGE_CATEGORIES, TwilioUsageAdapter } from "./twilio/twilio-usage.adapter.js";
 import { TwilioWebhookAdapter } from "./twilio/twilio-webhook.adapter.js";
 import type {
-  CarrierSipTerminationPort, ExotelTerminationPort, PlivoTerminationPort, TelnyxTerminationPort, VobizTerminationPort,
+  CarrierSipTerminationPort, CloudonixTerminationPort, ExotelTerminationPort, PlivoTerminationPort, TelnyxTerminationPort, VobizTerminationPort,
 } from "../outbound/outbound-trunk.port.js";
 import { PlivoSipTerminationAdapter } from "./plivo/plivo-sip-termination.adapter.js";
 import { TelnyxSipTerminationAdapter } from "./telnyx/telnyx-sip-termination.adapter.js";
@@ -123,8 +124,13 @@ export function exotelTerminationFactory(): (credentials: TelephonyProviderCrede
   return (credentials) => new ExotelSipTerminationAdapter(exotelCredentials(credentials));
 }
 
+/** Cloudonix termination is only the domain's auto alias, read on every pass. */
+export function cloudonixTerminationFactory(): (credentials: TelephonyProviderCredentials) => CloudonixTerminationPort {
+  return (credentials) => new CloudonixSipTerminationAdapter(cloudonixCredentials(credentials));
+}
+
 export function providersWithSipTerminationAdapter(): string[] {
-  return [...Object.keys(SIP_TERMINATION_ADAPTERS), "telnyx", "plivo", "vobiz", "exotel"];
+  return [...Object.keys(SIP_TERMINATION_ADAPTERS), "telnyx", "plivo", "vobiz", "exotel", "cloudonix"];
 }
 
 export type CarrierCallFactsFactory = (credentials: TelephonyProviderCredentials) => CarrierCallFactsPort;

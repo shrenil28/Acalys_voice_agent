@@ -322,6 +322,10 @@ const CLOUDONIX: TelephonyProviderSpec = {
     numberProvisioning: { status: "implemented" },
     inboundVoice: { status: "implemented" },
     voiceStatusCallbacks: { status: "implemented" },
+    // LiveKit dials the domain's auto alias with no credential, as Vapi and Retell do (the
+    // owner's decision); the domain must allow border-to-border calls in Cloudonix's cockpit.
+    sipTermination: { status: "implemented" },
+    outboundVoice: { status: "implemented" },
   },
 };
 
