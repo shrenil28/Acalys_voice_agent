@@ -2,9 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
-import { Dropdown } from "../assistants/panel-primitives";
-import { TextField } from "./phone-number-fields";
-import { accountCredentialFields, accountFieldId, buildAccountCredentials } from "./provider-account-fields";
+import { CredentialFieldsForm } from "./CredentialFieldsForm";
+import { accountCredentialFields, buildAccountCredentials } from "./provider-account-fields";
 import { messageOf } from "@/lib/api/client";
 import type { TelephonyProviderAccount } from "@/types/telephony-provider-account";
 
@@ -71,34 +70,12 @@ export function ReplaceCredentialsModal({
         </div>
 
         <div className="hide-scrollbar flex min-h-0 grow flex-col gap-4 overflow-y-auto px-6 py-5">
-          {fields.map((field) => {
-            const id = accountFieldId(field);
-            return field.options ? (
-              <div key={id}>
-                <span className="mb-2 block text-sm font-medium text-white">{field.label}</span>
-                <Dropdown
-                  value={values[id] ?? ""}
-                  options={field.options}
-                  onChange={(value) => setValues((prev) => ({ ...prev, [id]: value }))}
-                  ariaLabel={field.label}
-                  placeholder={field.placeholder}
-                  triggerClassName="h-10 border-zinc-800 bg-neutral-900 hover:border-zinc-700"
-                />
-                {field.hint ? <p className="mt-2 text-xs text-white/40">{field.hint}</p> : null}
-              </div>
-            ) : (
-              <TextField
-                key={id}
-                id={`replace-${id}`}
-                label={field.label}
-                type={field.secret ? "password" : "text"}
-                value={values[id] ?? ""}
-                placeholder={field.placeholder}
-                hint={field.hint}
-                onChange={(value) => setValues((prev) => ({ ...prev, [id]: value }))}
-              />
-            );
-          })}
+          <CredentialFieldsForm
+            idPrefix="replace"
+            fields={fields}
+            values={values}
+            onChange={(id, value) => setValues((prev) => ({ ...prev, [id]: value }))}
+          />
           {error ? <p role="alert" className="text-sm text-rose-300">{error}</p> : null}
         </div>
 

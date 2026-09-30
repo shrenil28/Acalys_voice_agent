@@ -27,4 +27,6 @@ export type TelephonyProviderAccountHealth = {
   application: AccountHealthPiece | null;
   outbound: AccountHealthPiece | null;
   inboundTrunk: { status: string } | null;
+  /** Whether the account declares the customer-made outbound trunk (Vonage); null where not applicable. */
+  outboundTrunkDeclared?: boolean | null;
 };

@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { cn } from "@/lib/utils";
 import { phoneProviderDef } from "./phone-number-providers";
+import { AddAccountModal } from "./AddAccountModal";
 import { ReplaceCredentialsModal } from "./ReplaceCredentialsModal";
 import { summarizeAccount, type HealthTone } from "./provider-account-health";
 import { useProviderAccounts } from "./use-provider-accounts";
@@ -30,7 +31,8 @@ const BUTTON = "h-8 cursor-pointer rounded-md border border-zinc-800 px-3 text-s
  * fast and never leaks carrier text. Credentials are never displayed, only replaced.
  */
 export function ProviderAccountsPanel({ canWrite }: { canWrite: boolean }) {
-  const { accounts, health, hydrated, error, workingId, reload, verify, replaceCredentials, remove } = useProviderAccounts();
+  const { accounts, health, hydrated, error, workingId, reload, createAccount, verify, replaceCredentials, remove } = useProviderAccounts();
+  const [adding, setAdding] = useState(false);
   const [replacing, setReplacing] = useState<TelephonyProviderAccount | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState<string | null>(null);
 
@@ -39,12 +41,19 @@ export function ProviderAccountsPanel({ canWrite }: { canWrite: boolean }) {
   return (
     <div className="hide-scrollbar grow overflow-y-auto p-6">
       <div className="mx-auto w-full max-w-[760px] space-y-4 pb-24">
-        <div>
-          <h1 className="text-lg font-medium text-white">Provider accounts</h1>
-          <p className="mt-1 text-sm text-white/50">
-            The carrier accounts your phone numbers use. Acalys configures your carrier through them, so an
-            account that stops working stops its numbers from ringing.
-          </p>
+        <div className="flex items-start gap-3">
+          <div className="min-w-0 grow">
+            <h1 className="text-lg font-medium text-white">Provider accounts</h1>
+            <p className="mt-1 text-sm text-white/50">
+              The carrier accounts your phone numbers use. Acalys configures your carrier through them, so an
+              account that stops working stops its numbers from ringing.
+            </p>
+          </div>
+          {canWrite ? (
+            <button type="button" disabled={workingId !== null} className={BUTTON} onClick={() => setAdding(true)}>
+              Add account
+            </button>
+          ) : null}
         </div>
 
         {error ? (
@@ -55,7 +64,7 @@ export function ProviderAccountsPanel({ canWrite }: { canWrite: boolean }) {
 
         {accounts.length === 0 && !error ? (
           <p className="rounded-lg border border-zinc-800 p-4 text-sm text-zinc-400">
-            No provider accounts yet. Importing a phone number from a carrier creates one.
+            No provider accounts yet. Add one here, or import a phone number from a carrier, which creates one.
           </p>
         ) : null}
 
@@ -119,6 +128,9 @@ export function ProviderAccountsPanel({ canWrite }: { canWrite: boolean }) {
         })}
       </div>
 
+      {adding ? (
+        <AddAccountModal onClose={() => setAdding(false)} onCreate={createAccount} />
+      ) : null}
       {replacing ? (
         <ReplaceCredentialsModal
           account={replacing}

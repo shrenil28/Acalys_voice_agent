@@ -6,8 +6,19 @@ import { summarizeAccount } from "@/features/phone-numbers/provider-account-heal
 import { AcalysApiError } from "@/lib/api/client";
 import type { TelephonyProviderAccount, TelephonyProviderAccountHealth } from "@/types/telephony-provider-account";
 
-const api = vi.hoisted(() => ({ list: vi.fn(), health: vi.fn(), verify: vi.fn(), rotate: vi.fn(), remove: vi.fn() }));
+const api = vi.hoisted(() => ({ list: vi.fn(), health: vi.fn(), create: vi.fn(), verify: vi.fn(), rotate: vi.fn(), remove: vi.fn() }));
 vi.mock("@/lib/api/telephony-provider-accounts", () => ({ providerAccountsApi: api }));
+const catalog = vi.hoisted(() => ({ fetchProviderCatalog: vi.fn() }));
+vi.mock("@/lib/api/catalog", () => ({ fetchProviderCatalog: catalog.fetchProviderCatalog }));
+
+const capability = (registrationAvailable: boolean) => ({
+  registration: { available: registrationAvailable, reasonCode: registrationAvailable ? null : "carrier_adapter_not_certified" },
+  inboundVoice: true, outboundVoice: false, sms: false,
+});
+const catalogRow = (key: string, available: boolean) => ({
+  id: `provider_phone_${key}`, kind: "phone", key, name: key, capabilities: {}, acceptsCredential: false,
+  credentialFields: [], executable: false, selectable: false, phoneNumberCapabilities: capability(available),
+});
 
 function account(overrides: Partial<TelephonyProviderAccount> = {}): TelephonyProviderAccount {
   return {
@@ -30,6 +41,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   api.list.mockResolvedValue([account()]);
   api.health.mockResolvedValue([health()]);
+  catalog.fetchProviderCatalog.mockResolvedValue([catalogRow("vonage", true), catalogRow("plivo", true), catalogRow("telnyx", false), catalogRow("twilio", false)]);
 });
 afterEach(cleanup);
 
@@ -57,6 +69,16 @@ describe("What a customer is told about a carrier account", () => {
     expect(JSON.stringify(unknown)).not.toContain("some_code_nobody_wrote");
     const drift = summarizeAccount(account(), health({ application: { status: "degraded", failureCode: "drift:fallback_url" } }));
     expect(drift.tone).toBe("pending");
+  });
+
+  it("tells an inbound-only Vonage account how to add outbound, without alarm", () => {
+    const summary = summarizeAccount(account(), health({ outboundTrunkDeclared: false }));
+    const outbound = summary.items.find((item) => item.area === "Outbound calling")!;
+    expect(outbound.tone).toBe("ok");
+    expect(outbound.text).toContain("SIP trunk");
+    expect(summary.tone).toBe("ok");
+    // Once declared, nothing is said until outbound has needed a trunk.
+    expect(summarizeAccount(account(), health({ outboundTrunkDeclared: true })).items.some((item) => item.area === "Outbound calling")).toBe(false);
   });
 
   it("counts numbers that are not yet connected", () => {
@@ -163,5 +185,51 @@ describe("The provider accounts panel", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("accounts unavailable");
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("region", { name: "Vonage India" })).toBeTruthy();
+  });
+
+  it("adds an account from a provider the server offers, refusing an unfinished form before sending anything", async () => {
+    api.create.mockResolvedValue(account({ id: "telacct_2", name: "Plivo India", provider: "plivo" }));
+    render(<ProviderAccountsPanel canWrite />);
+    fireEvent.click(await screen.findByRole("button", { name: "Add account" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Provider" }));
+    // Only what the server offers for registration and that has credential fields: not Telnyx or Twilio here.
+    expect(screen.queryByRole("button", { name: "Telnyx" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Twilio" })).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "Plivo" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add account" }));
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("Enter a name");
+    fireEvent.change(within(dialog).getByLabelText("Account name"), { target: { value: "Plivo India" } });
+    fireEvent.change(within(dialog).getByLabelText("Auth ID"), { target: { value: "MAABCDEFGHIJKLMNOPQR" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add account" }));
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("Enter Auth Token");
+    expect(api.create).not.toHaveBeenCalled();
+    fireEvent.change(within(dialog).getByLabelText("Auth Token"), { target: { value: "auth-token-value-1234" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add account" }));
+    await waitFor(() => expect(api.create).toHaveBeenCalledWith("plivo", "Plivo India", { authId: "MAABCDEFGHIJKLMNOPQR", authToken: "auth-token-value-1234" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("shows the carrier's rejection and stays open, and says so when no provider is available", async () => {
+    api.create.mockRejectedValue(new AcalysApiError(422, "TELEPHONY_PROVIDER_CREDENTIALS_REJECTED", "The carrier rejected these credentials, so no account was created."));
+    render(<ProviderAccountsPanel canWrite />);
+    fireEvent.click(await screen.findByRole("button", { name: "Add account" }));
+    let dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Provider" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Vonage" }));
+    fireEvent.change(within(dialog).getByLabelText("Account name"), { target: { value: "Vonage 2" } });
+    fireEvent.change(within(dialog).getByLabelText("API Key"), { target: { value: "a1b2c3d4" } });
+    fireEvent.change(within(dialog).getByLabelText("API Secret"), { target: { value: "secret-value-1" } });
+    fireEvent.change(within(dialog).getByLabelText("Signature Secret"), { target: { value: "signature-secret-0123" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add account" }));
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("no account was created");
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    catalog.fetchProviderCatalog.mockResolvedValue([catalogRow("vonage", false)]);
+    fireEvent.click(await screen.findByRole("button", { name: "Add account" }));
+    dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Provider" }));
+    expect(await screen.findByText(/No provider is available/)).toBeTruthy();
   });
 });

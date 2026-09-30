@@ -67,6 +67,12 @@ export type AccountHealth = {
   outbound: AccountHealthPiece | null;
   /** The address-trusted inbound trunk, for carriers that need one; null otherwise. Worst status wins. */
   inboundTrunk: { status: string } | null;
+  /**
+   * Whether the account declares the customer-made trunk outbound calls go through (Vonage's
+   * SIP trunk); null for a carrier that has no such thing, or when the credentials cannot be read.
+   * A yes or no only -- the credential itself never leaves.
+   */
+  outboundTrunkDeclared: boolean | null;
 };
 
 /** Failed first, then anything still converging, then ready. */
@@ -160,10 +166,9 @@ export class TelephonyProviderAccountService {
    * leave, never carrier text. Four queries however many accounts there are.
    */
   async health(orgId: string): Promise<AccountHealth[]> {
-    const accounts = await this.database.db.select({ id: telephonyProviderAccounts.id, provider: telephonyProviderAccounts.providerKey })
-      .from(telephonyProviderAccounts).where(and(
-        eq(telephonyProviderAccounts.orgId, orgId), isNull(telephonyProviderAccounts.deletedAt),
-      ));
+    const accounts = await this.database.db.select().from(telephonyProviderAccounts).where(and(
+      eq(telephonyProviderAccounts.orgId, orgId), isNull(telephonyProviderAccounts.deletedAt),
+    ));
     if (accounts.length === 0) return [];
 
     const numberRows = await this.database.db.execute(sql`
@@ -213,13 +218,24 @@ export class TelephonyProviderAccountService {
       const worst = TRUNK_STATUS_ORDER.find((status) => trunkStatuses.includes(status)) ?? trunkStatuses[0];
       return {
         accountId: account.id,
-        provider: account.provider,
+        provider: account.providerKey,
         numbers,
         application: application ? { status: application.status, failureCode: application.failureCode } : null,
         outbound: outbound ? { status: outbound.status, failureCode: outbound.failureCode } : null,
         inboundTrunk: worst ? { status: worst } : null,
+        outboundTrunkDeclared: this.declaresOutboundTrunk(account),
       };
     });
+  }
+
+  private declaresOutboundTrunk(row: typeof telephonyProviderAccounts.$inferSelect): boolean | null {
+    if (row.providerKey !== "vonage") return null;
+    try {
+      const credentials = decryptTelephonyProviderAccount(this.encryption, row);
+      return "sipTrunk" in credentials && credentials.sipTrunk !== undefined;
+    } catch {
+      return null;
+    }
   }
 
   async get(orgId: string, id: string) {

@@ -77,12 +77,13 @@ describe.sequential("Telephony provider account health and rotation", () => {
       application: { status: "degraded", failureCode: "drift:fallback_url" },
       outbound: { status: "failed", failureCode: "vonage_sip_trunk_required" },
       inboundTrunk: { status: "degraded" },
+      outboundTrunkDeclared: false,
     });
     // An account with nothing behind it yet is present, and empty.
     expect(byId.get(emptyId)).toEqual({
       accountId: emptyId, provider: "vonage",
       numbers: { total: 0, ready: 0, pending: 0, requiresSetup: 0, failed: 0, notProvisioned: 0 },
-      application: null, outbound: null, inboundTrunk: null,
+      application: null, outbound: null, inboundTrunk: null, outboundTrunkDeclared: false,
     });
     // No secret, address or carrier identifier rides along.
     expect(response.body).not.toContain("0f8f5c4a");
@@ -109,6 +110,11 @@ describe.sequential("Telephony provider account health and rotation", () => {
     expect(rotated.body).not.toContain(TRUNK.password);
     const jobs = await sql`SELECT kind FROM durable_jobs WHERE payload->>'bindingId' = 'lkout_h'`;
     expect(jobs.length).toBe(before + 1);
+    // The health now says the trunk is declared, without returning any of it.
+    const declared = await call("GET", "/dashboard/v1/telephony/provider-accounts/health");
+    expect(declared.json().items.find((item: any) => item.accountId === vonageId).outboundTrunkDeclared).toBe(true);
+    expect(declared.body).not.toContain(TRUNK.password);
+    expect(declared.body).not.toContain(TRUNK.domain);
     // An account with no binding schedules nothing.
     const other = await sql`SELECT count(*)::int AS n FROM durable_jobs`;
     await call("POST", `/dashboard/v1/telephony/provider-accounts/${emptyId}/rotate`, { provider: "vonage", credentials: VONAGE });

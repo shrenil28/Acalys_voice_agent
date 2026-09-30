@@ -150,7 +150,7 @@ export const TELEPHONY_PROVIDER_ACCOUNT_SCHEMAS: Record<string, any> = {
       items: {
         type: "array",
         items: {
-          type: "object", additionalProperties: false, required: ["accountId", "provider", "numbers", "application", "outbound", "inboundTrunk"],
+          type: "object", additionalProperties: false, required: ["accountId", "provider", "numbers", "application", "outbound", "inboundTrunk", "outboundTrunkDeclared"],
           properties: {
             accountId: { type: "string" },
             provider: { type: "string" },
@@ -161,6 +161,7 @@ export const TELEPHONY_PROVIDER_ACCOUNT_SCHEMAS: Record<string, any> = {
             },
             application: { anyOf: [{ $ref: "#/components/schemas/TelephonyProviderAccountHealthPiece" }, { type: "null" }] },
             outbound: { anyOf: [{ $ref: "#/components/schemas/TelephonyProviderAccountHealthPiece" }, { type: "null" }] },
+            outboundTrunkDeclared: { type: ["boolean", "null"], description: "Whether the account declares the customer-made trunk outbound calls use (Vonage's SIP trunk); null where not applicable. A yes or no only." },
             inboundTrunk: {
               anyOf: [{ type: "object", additionalProperties: false, required: ["status"], properties: { status: { type: "string" } } }, { type: "null" }],
             },

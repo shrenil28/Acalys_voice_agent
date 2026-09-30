@@ -1193,8 +1193,12 @@ applies some form of this rule.
     secrets are never shown, so every field is entered again) and includes Vonage's optional SIP
     trunk group, sent only when complete. Every failure code has a sentence; an unknown code falls
     back to a generic one and is never shown raw.
-  - **Not done.** Creating an account on its own (an account is still created by importing a
-    number), and alerts on health (T8). Not yet looked at in a browser: covered by behaviour tests.
+  - **Add account.** An account can be created without importing a number: a dialog offers only
+    the carriers the server offers for registration (the import dialog's gate), the carrier checks the
+    credentials first, and a rejection stores nothing. Health also carries `outboundTrunkDeclared`
+    (a yes or no, decrypted server-side, for Vonage), so an inbound-only account is told how to add
+    outbound, without alarm.
+  - **Not done.** Alerts on health (T8). Not yet looked at in a browser: covered by behaviour tests.
 
 ### T7 — Messaging and number lifecycle
 

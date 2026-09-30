@@ -112,6 +112,13 @@ export function summarizeAccount(
           : { area: "Inbound media", tone: "pending", text: "Setting up the connection for inbound calls." });
     }
     if (health.outbound) items.push(piece("Outbound calling", health.outbound, "Outbound calling is set up.", "Setting up outbound calling."));
+    else if (health.outboundTrunkDeclared === false) {
+      // Optional, so not a warning: an inbound-only account is a valid account.
+      items.push({
+        area: "Outbound calling", tone: "ok",
+        text: "Inbound only. To place outbound calls, create a SIP trunk in Vonage and add it with “Replace credentials”.",
+      });
+    }
   }
 
   const tone = worst(items.map((item) => item.tone));

@@ -52,6 +52,12 @@ export function useProviderAccounts() {
     }
   }, [reload]);
 
+  /** Only a carrier-checked account is stored, so a rejection changes nothing here. */
+  const createAccount = useCallback((provider: string, name: string, credentials: Record<string, unknown>) =>
+    act("new", async () => {
+      await providerAccountsApi.create(provider, name, credentials);
+    }, () => undefined), [act]);
+
   const verify = useCallback((account: TelephonyProviderAccount) =>
     act(account.id, async () => {
       const updated = await providerAccountsApi.verify(account.id);
@@ -68,5 +74,5 @@ export function useProviderAccounts() {
     act(account.id, () => providerAccountsApi.remove(account.id),
       () => setAccounts((rows) => rows.filter((row) => row.id !== account.id))), [act]);
 
-  return { accounts, health, hydrated, error, workingId, reload, verify, replaceCredentials, remove };
+  return { accounts, health, hydrated, error, workingId, reload, createAccount, verify, replaceCredentials, remove };
 }
