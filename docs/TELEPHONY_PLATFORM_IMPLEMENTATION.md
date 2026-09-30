@@ -1163,8 +1163,8 @@ applies some form of this rule.
     carriers that deliver calls as SIP (a customer's PBX, Exotel). The number's detail page shows
     them read-only with what to do with them. Identifiers only; one query per kind of fact for a
     whole list.
-  - **Not done, blocked:** refusing +91 numbers on non-India media projects needs project regions,
-    which are not modelled yet (see India media anchoring). Telnyx usage report (slice 5c) needs a
+  - **Was blocked, since done:** refusing +91 numbers on non-India media projects needed project regions,
+    which were not modelled yet (see India media anchoring). [Now done: see "India media anchoring enforced".] Telnyx usage report (slice 5c) needs a
     captured sample from a real account (`npm run telnyx:certify`), which does not exist yet.
 - [x] Certification kits (2026-09-30). One campaign, `docs/CARRIER_CERTIFICATION.md`: common
   set-up, per-carrier live-call steps named after each ledger "certification owed" item, evidence
@@ -1178,6 +1178,18 @@ applies some form of this rule.
 - [ ] Exotel India voice and SIP certification, including India PSTN regulatory acceptance.
 - [ ] Plivo based on customer demand.
 - [ ] BYO SIP/Asterisk track.
+- [x] India media anchoring enforced (2026-09-30).
+  - **Region.** A LiveKit project states where its media servers are: `in`, `us`, `eu`, `ap` or
+    `other`, as an optional non-secret `region` on an organization's LiveKit credential (closed list,
+    checked when it is saved: `LIVEKIT_MEDIA_REGION_INVALID`), and `LIVEKIT_MEDIA_REGION` for the
+    platform project. Unstated is `null`, never assumed.
+  - **Rule.** An Indian number (+91) is carried only by a project in `in`. Provisioning refuses it
+    before the SIP half is built (`media_region_not_india`, not retryable; the number becomes
+    `requires_setup` with that code and the dashboard says what to do), and an outbound call to or
+    from an Indian number is refused before any trunk is asked for (`OUTBOUND_INDIA_MEDIA_REGION`),
+    on the project the session froze.
+  - **Tests** declare the platform project Indian (`tests/setup-env.ts`) so the India-number suites
+    exercise their own behaviour; the rule is tested with an organization project elsewhere.
 - [x] Provider account management and health (2026-09-30).
   - **API.** `GET /dashboard/v1/telephony/provider-accounts/health` returns, per account, its numbers
     by carrier state, the owned application, the outbound LiveKit trunk and the inbound address

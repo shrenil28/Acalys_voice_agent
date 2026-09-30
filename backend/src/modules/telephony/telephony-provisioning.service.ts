@@ -4,6 +4,8 @@ import { Database } from "../../common/db/database.js";
 import { livekitSipBindings, phoneNumbers } from "../../common/db/schema.js";
 import { lockTextKeys, phoneNumberTelephonyOperationKey } from "../../common/db/advisory-lock.js";
 import { ApiError } from "../../common/errors/api-error.js";
+import { LiveKitProjectResolver } from "../runtime/livekit-project-resolver.service.js";
+import { isIndianNumber, violatesIndiaMediaAnchoring } from "../runtime/livekit-project.js";
 import { DurableJobService } from "../durable-jobs/durable-job.service.js";
 import { CarrierNumberProvisioningService } from "./carrier-number-provisioning.service.js";
 import { LiveKitSipBindingService } from "./livekit-sip-binding.service.js";
@@ -43,6 +45,7 @@ export class TelephonyProvisioningService {
     private readonly bindings: LiveKitSipBindingService,
     private readonly carriers: CarrierNumberProvisioningService,
     private readonly ipTrunks: LiveKitSipIpTrunkService,
+    private readonly projects: LiveKitProjectResolver,
   ) {}
 
   /**
@@ -78,6 +81,7 @@ export class TelephonyProvisioningService {
       id: phoneNumbers.id,
       provider: phoneNumbers.provider,
       accountId: phoneNumbers.telephonyProviderAccountId,
+      number: phoneNumbers.number,
     }).from(phoneNumbers).where(and(
       eq(phoneNumbers.orgId, orgId),
       eq(phoneNumbers.id, phoneNumberId),
@@ -86,6 +90,12 @@ export class TelephonyProvisioningService {
     if (!row) {
       return { phoneNumberId, sip: "absent", carrier: "absent", ready: false, retryable: false };
     }
+
+    // Indian PSTN media must be handled in India. Refused before anything is built or pointed at
+    // Acalys: a number provisioned onto a project outside India would be answered, then refused by
+    // the carrier mid-call. The number says what to do, and is re-checked on the next pass.
+    const refusal = await this.indiaAnchoringRefusal(orgId, phoneNumberId, row.number);
+    if (refusal) return refusal;
 
     let bindingId: string;
     try {
@@ -164,6 +174,26 @@ export class TelephonyProvisioningService {
       // helped by a retry. An unreachable carrier is, and so is a carrier path still being built.
       retryable: carrier.kind === "unavailable" || carrier.kind === "pending",
     };
+  }
+
+  private async indiaAnchoringRefusal(orgId: string, phoneNumberId: string, number: string | null): Promise<NumberProvisionOutcome | null> {
+    if (!isIndianNumber(number)) return null;
+    let region;
+    try {
+      region = (await this.projects.forOrganization(orgId)).mediaRegion;
+    } catch {
+      // A project that cannot be resolved is the SIP half's own failure, reported by it.
+      return null;
+    }
+    if (!violatesIndiaMediaAnchoring([number], region)) return null;
+    await this.database.db.update(phoneNumbers).set({
+      carrierProvisioningStatus: "requires_setup",
+      carrierObservedRevision: null,
+      carrierFailureCode: "media_region_not_india",
+      carrierReconciledAt: sql`clock_timestamp()`,
+      updatedAt: sql`clock_timestamp()`,
+    }).where(and(eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, phoneNumberId), isNull(phoneNumbers.deletedAt)));
+    return { phoneNumberId, sip: "absent", carrier: "absent", ready: false, code: "media_region_not_india", retryable: false };
   }
 
   /**

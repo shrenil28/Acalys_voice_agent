@@ -371,3 +371,13 @@ describe("Showing what a customer configures on their side", () => {
     expect(screen.queryByLabelText("Trunk SID")).toBeNull();
   });
 });
+
+describe("Telling a customer why an Indian number is held", () => {
+  it("names the media-region requirement and what to do about it", async () => {
+    await mounted(numberRow({ telephony: { status: "requires_setup", failureCode: "media_region_not_india" } }));
+    const banner = screen.getByRole("status");
+    expect(banner.textContent).toContain("Action needed");
+    expect(banner.textContent).toContain("hosted in India");
+    expect(banner.textContent).not.toContain("media_region_not_india");
+  });
+});

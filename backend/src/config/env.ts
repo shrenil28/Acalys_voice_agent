@@ -83,6 +83,11 @@ const EnvSchema = z.object({
   LIVEKIT_PARTICIPANT_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(900).default(300),
   LIVEKIT_ROOM_EMPTY_TIMEOUT_SECONDS: z.coerce.number().int().min(60).max(3_600).default(300),
   LIVEKIT_ROOM_DEPARTURE_TIMEOUT_SECONDS: z.coerce.number().int().min(0).max(600).default(60),
+  /**
+   * Where the platform LiveKit project's media servers are (`in`, `us`, `eu`, `ap`, `other`), or
+   * empty when nobody has said. Indian PSTN numbers are carried only by a project in `in`.
+   */
+  LIVEKIT_MEDIA_REGION: z.enum(["", "in", "us", "eu", "ap", "other"]).default(""),
   LIVEKIT_REQUEST_TIMEOUT_SECONDS: z.coerce.number().int().min(1).max(30).default(10),
   /**
    * Additional LiveKit projects this deployment runs a media worker for, comma-separated.

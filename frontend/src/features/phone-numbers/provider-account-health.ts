@@ -30,6 +30,7 @@ const CODE_TEXT: Record<string, { tone: HealthTone; text: string }> = {
   carrier_account_unavailable: { tone: "attention", text: "This account's credentials are unavailable. Replace them to continue." },
   carrier_permission_denied: { tone: "attention", text: "The credentials are not allowed to change this setting. Replace them with ones that can." },
   carrier_application_duplicated: { tone: "attention", text: "Two applications in your carrier account carry Acalys' name. Remove one in the carrier's console." },
+  media_region_not_india: { tone: "attention", text: "Indian numbers need a LiveKit project hosted in India, with its media region set to India." },
   carrier_request_refused: { tone: "error", text: "The carrier refused a request Acalys made. Acalys will retry; contact support if this persists." },
   telephony_public_base_url_unset: { tone: "error", text: "This Acalys deployment has no public address configured yet. Contact Acalys." },
   sip_binding_not_ready: { tone: "pending", text: "Waiting for the SIP connection to your LiveKit project to be ready." },

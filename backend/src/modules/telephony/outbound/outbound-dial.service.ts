@@ -12,6 +12,7 @@ import { sha256 } from "../../../common/security/hashing.js";
 import { newId } from "../../../common/security/ids.js";
 import { env } from "../../../config/env.js";
 import { LiveKitProjectResolver } from "../../runtime/livekit-project-resolver.service.js";
+import { isIndianNumber, violatesIndiaMediaAnchoring } from "../../runtime/livekit-project.js";
 import { LiveKitOutboundDialAdapter } from "./livekit-outbound-dial.adapter.js";
 import {
   outcomeForSipStatus,
@@ -115,6 +116,8 @@ export class OutboundDialService {
       throw new ApiError(422, "OUTBOUND_DESTINATION_NOT_E164", "Outbound phone Calls can only dial E.164 numbers.");
     }
 
+    await this.assertIndiaMediaAnchoring(input.orgId, input.session, [destination, call.callerNumber]);
+
     const projectSource = input.session.providerProjectSource;
     const projectServerUrl = input.session.providerServerUrl;
     if (!projectSource || !projectServerUrl) {
@@ -151,6 +154,36 @@ export class OutboundDialService {
       maxCallDurationSeconds,
     }).returning();
     return created!;
+  }
+
+  /**
+   * Indian PSTN media must be handled in India: a call to or from an Indian number is refused
+   * outright, before any trunk is asked for, when the project carrying it is not stated to be
+   * there. The project is the one the session froze, never the organization's current one.
+   */
+  async assertIndiaMediaAnchoring(
+    orgId: string,
+    session: Pick<Session, "providerServerUrl" | "providerProjectSource" | "providerCredentialId">,
+    numbers: ReadonlyArray<string | null>,
+  ): Promise<void> {
+    if (!numbers.some(isIndianNumber)) return;
+    let region;
+    try {
+      region = (await this.projects.forFrozenProject(orgId, {
+        serverUrl: session.providerServerUrl,
+        source: session.providerProjectSource,
+        credentialId: session.providerCredentialId,
+      })).mediaRegion;
+    } catch {
+      region = null;
+    }
+    if (violatesIndiaMediaAnchoring(numbers, region)) {
+      throw new ApiError(
+        422,
+        "OUTBOUND_INDIA_MEDIA_REGION",
+        "Calls to or from Indian numbers must be carried by a LiveKit project in India. Set the project's media region to India, or use a project hosted there.",
+      );
+    }
   }
 
   /** Ask for the account's outbound path, in its own transaction (see `OutboundTrunkNotReadyError`). */

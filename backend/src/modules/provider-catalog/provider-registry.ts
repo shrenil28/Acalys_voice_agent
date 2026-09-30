@@ -857,6 +857,8 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
         { name: "url", label: "Server URL", secret: false, required: true, maxLength: 512 },
         { name: "apiKey", label: "API Key", secret: false, required: true, maxLength: 512 },
         { name: "apiSecret", label: "API Secret", secret: true, required: true, maxLength: 8_192 },
+        // Optional and not secret. Indian PSTN calls are carried only by a project that says it is in India.
+        { name: "region", label: "Media region (in, us, eu, ap or other)", secret: false, required: false, maxLength: 16 },
       ],
       unverifiableReason:
         "LiveKit authenticates with a JWT signed from the key AND secret together, while a probe "

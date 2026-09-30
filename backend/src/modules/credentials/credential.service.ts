@@ -24,7 +24,7 @@ import {
 } from "./provider-credential-verifier.js";
 import { UnknownKeyVersionError } from "../../common/crypto/encryption-keyring.js";
 import { env } from "../../config/env.js";
-import { assertProjectIsServed, servedProjectUrls } from "../runtime/livekit-project.js";
+import { assertProjectIsServed, MEDIA_REGIONS, parseMediaRegion, servedProjectUrls } from "../runtime/livekit-project.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 
 function normalizeCredentialName(value: string): string {
@@ -216,6 +216,16 @@ export class CredentialService {
       if (input.providerKey === "livekit") {
         const config = env();
         assertProjectIsServed(input.providerConfig.url ?? "", servedProjectUrls(config));
+        // The region is a statement the customer makes about their project: a value no rule could
+        // read is refused now, not silently treated as "unknown" when their Indian number is refused.
+        const region = input.providerConfig.region;
+        if (region !== undefined && region !== "" && parseMediaRegion(region) === null) {
+          throw new ApiError(
+            422,
+            "LIVEKIT_MEDIA_REGION_INVALID",
+            `The media region must be one of: ${MEDIA_REGIONS.join(", ")}.`,
+          );
+        }
       }
       this.assertVerifierIsReal();
       verification = await this.verifier.verify({

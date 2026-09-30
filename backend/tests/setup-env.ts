@@ -71,6 +71,12 @@ process.env.LOG_LEVEL = process.env.LOG_LEVEL ?? "silent";
 process.env.RUNTIME_REALTIME_PROVIDER = process.env.RUNTIME_REALTIME_PROVIDER ?? "livekit";
 process.env.LIVEKIT_URL = process.env.LIVEKIT_URL ?? "wss://platform.livekit.cloud";
 process.env.LIVEKIT_API_KEY = process.env.LIVEKIT_API_KEY ?? "APIplatformkey";
+/**
+ * The test platform project is stated to be in India, so the suites that provision Indian numbers
+ * (Exotel, Vobiz, Vonage) exercise their own behaviour; the India media rule is tested with an
+ * organization project that says it is elsewhere.
+ */
+process.env.LIVEKIT_MEDIA_REGION = process.env.LIVEKIT_MEDIA_REGION ?? "in";
 process.env.LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET ?? "platform-signing-secret";
 process.env.LIVEKIT_ADDITIONAL_SERVED_PROJECT_URLS =
   process.env.LIVEKIT_ADDITIONAL_SERVED_PROJECT_URLS
