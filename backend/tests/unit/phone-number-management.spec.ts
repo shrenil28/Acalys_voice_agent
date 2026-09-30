@@ -91,7 +91,7 @@ describe("Phone number registration boundary", () => {
     expect(presented.hasProviderCredentials).toBe(true);
     // Reachability is reported, and it is a different answer from `status`. A number can hold
     // credentials and still be unreachable because its carrier webhook names another vendor.
-    expect(presented.telephony).toEqual({ status: "not_provisioned", failureCode: null });
+    expect(presented.telephony).toEqual({ status: "not_provisioned", failureCode: null, routing: { sipHost: null, trunkSid: null } });
     // Pinned deliberately: a key appearing here that nobody added on purpose is how secret
     // material or tenant identity reaches a response. `inboundTarget` and `fallbackDestination`
     // are configuration the customer wrote and must be able to read back; neither carries a

@@ -343,3 +343,31 @@ describe("Editing a phone number", () => {
     expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
   });
 });
+
+describe("Showing what a customer configures on their side", () => {
+  it("gives an Exotel number its trunk SID and the SIP address its flow dials", async () => {
+    await mounted(numberRow({
+      provider: "exotel",
+      telephony: { status: "ready", failureCode: null, routing: { sipHost: "acme.sip.livekit.cloud", trunkSid: "trmumbai123456" } },
+    }));
+    expect((screen.getByLabelText("Trunk SID") as HTMLInputElement).value).toBe("trmumbai123456");
+    expect((screen.getByLabelText("SIP address to dial") as HTMLInputElement).value).toBe("sip:trmumbai123456");
+    expect((screen.getByLabelText("Acalys SIP host") as HTMLInputElement).value).toBe("acme.sip.livekit.cloud");
+  });
+
+  it("gives a PBX number the Acalys SIP host, read-only", async () => {
+    await mounted(numberRow({
+      provider: "asterisk",
+      telephony: { status: "ready", failureCode: null, routing: { sipHost: "acme.sip.livekit.cloud", trunkSid: null } },
+    }));
+    const host = screen.getByLabelText("Acalys SIP host") as HTMLInputElement;
+    expect(host.value).toBe("acme.sip.livekit.cloud");
+    expect(host.readOnly).toBe(true);
+  });
+
+  it("shows nothing for a carrier Acalys routes itself, or before the server knows the values", async () => {
+    await mounted(numberRow({ provider: "vonage", telephony: { status: "ready", failureCode: null, routing: { sipHost: null, trunkSid: null } } }));
+    expect(screen.queryByLabelText("Acalys SIP host")).toBeNull();
+    expect(screen.queryByLabelText("Trunk SID")).toBeNull();
+  });
+});

@@ -58,7 +58,7 @@ export const PHONE_NUMBER_SCHEMAS: Record<string, any> = {
   PhoneNumberRegistration: {
     type: "object", additionalProperties: false,
     required: ["id", "provider", "number", "label", "smsEnabled", "revision", "status", "inboundTarget",
-      "fallbackDestination", "server", "hasProviderCredentials", "providerAccountId", "createdAt", "updatedAt"],
+      "fallbackDestination", "server", "hasProviderCredentials", "telephony", "providerAccountId", "createdAt", "updatedAt"],
     properties: {
       id: { type: "string" }, provider: { type: "string" }, number: { type: "string" }, label: { type: "string" },
       smsEnabled: { type: "boolean" }, revision: { type: "integer", minimum: 1 },
@@ -67,6 +67,22 @@ export const PHONE_NUMBER_SCHEMAS: Record<string, any> = {
       fallbackDestination: { type: "string", description: "E.164 address used when the routed target cannot take the call. Empty means the call is refused rather than transferred somewhere nobody chose." },
       server: { $ref: "#/components/schemas/PhoneNumberServer" },
       hasProviderCredentials: { type: "boolean" },
+      telephony: {
+        type: "object", additionalProperties: false, required: ["status", "failureCode", "routing"],
+        description: "Whether the carrier will actually deliver this number's calls to Acalys, as last observed.",
+        properties: {
+          status: { type: "string", enum: ["not_provisioned", "pending", "ready", "requires_setup", "failed"] },
+          failureCode: { type: ["string", "null"], description: "Acalys' own closed vocabulary; never carrier text." },
+          routing: {
+            type: "object", additionalProperties: false, required: ["sipHost", "trunkSid"],
+            description: "What a customer puts in their own system for a carrier that delivers calls as SIP. Identifiers only, never secrets; null where the carrier asks for nothing. Read on GET and list; a registration or update response carries nulls.",
+            properties: {
+              sipHost: { type: ["string", "null"], description: "The Acalys SIP host this number's calls use (a customer's PBX dials it; an Exotel trunk points at it)." },
+              trunkSid: { type: ["string", "null"], description: "The SID of the SIP trunk Acalys owns in the carrier account (Exotel's App Bazaar flow dials `sip:<trunkSid>`)." },
+            },
+          },
+        },
+      },
       providerAccountId: {
         type: ["string", "null"],
         description: "Telephony provider account whose credentials authenticate this number. Null only for a registration that still holds legacy per-number credentials awaiting migration.",

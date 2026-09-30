@@ -39,6 +39,7 @@ import { PhoneNumbersIcon } from "@/components/dashboard/icons";
 import { formatLogTime } from "../logs/log-cells";
 import { phoneProviderDef } from "./phone-number-providers";
 import { telephonyBanner, type TelephonyBanner } from "./phone-number-telephony";
+import { routingDetails } from "./phone-number-routing";
 import { useInboundTargets } from "./use-inbound-targets";
 import {
   fetchProviderCatalog,
@@ -234,6 +235,7 @@ export function PhoneNumberDetail({
   }, [credentials.items, draft.credentialId]);
 
   const telephony = telephonyBanner(number.telephony);
+  const routing = routingDetails(number.provider, number.telephony);
 
   return (
     <div className="hide-scrollbar grow overflow-y-auto p-6">
@@ -279,6 +281,22 @@ export function PhoneNumberDetail({
           {" — "}
           {telephony.detail}
         </p>
+
+        {routing && (
+          <Section title={routing.title} description={routing.description}>
+            {routing.rows.map((row) => (
+              <Field key={row.label} icon={<Network className="h-4 w-4" />} title={row.label} description="">
+                <input
+                  value={row.value}
+                  readOnly
+                  aria-label={row.label}
+                  onFocus={(event) => event.currentTarget.select()}
+                  className={cn(INPUT_CLASS, "font-mono text-white/70")}
+                />
+              </Field>
+            ))}
+          </Section>
+        )}
 
         <Section title="Phone Number Details" description="Give your phone number a descriptive name to help identify it in your list.">
           <Field icon={<Tag className="h-4 w-4" />} title="Phone Number Label" description="A friendly name to help you identify this number in your list.">

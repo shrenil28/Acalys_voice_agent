@@ -90,6 +90,12 @@ export type PhoneNumberTelephonyState = {
   status: PhoneNumberTelephonyStatus;
   /** Acalys' own closed vocabulary. Never carrier text, which can quote a request. */
   failureCode: string | null;
+  /**
+   * What the customer puts in their own system for a carrier that delivers calls as SIP: the
+   * Acalys SIP host, and the SID of the trunk Acalys owns in their carrier account. Identifiers,
+   * never secrets. Absent from an older server.
+   */
+  routing?: { sipHost: string | null; trunkSid: string | null };
 };
 
 /**

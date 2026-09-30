@@ -585,7 +585,10 @@ applies some form of this rule.
     read back; periodic sweep.
   - **Capability.** The per-call room token (a random UUID) is the capability. A worker in a
     room no call froze refuses the job.
-  - **Hardening owed.** End a stray SIP participant in such a room promptly.
+  - **Stray participants.** Done (T6 hardening): the worker that refuses such a room, or a
+    trunk-first caller that was never admitted, deletes the room, which hangs up the SIP leg
+    (`SipRoomNotAdmittedError`, `endUnadmittedSipRoom`). Only that refusal ends anything; an
+    infrastructure fault never hangs up a caller.
   - **Certification.** Confirm LiveKit prefers the address trunk for the carrier's source IPs.
 - [ ] Vobiz voice, in slices (Plivo-shaped API at `api.vobiz.ai/api/v1`, `X-Auth-ID` and
   `X-Auth-Token` headers).
@@ -1152,6 +1155,17 @@ applies some form of this rule.
     - Vonage's INVITE to the NCCO's SIP URI comes from those subnets, and LiveKit's address trunk
       accepts it.
     - The digest realm and username Vonage expects on a trunk, and the caller ID rules.
+- [x] T6 hardening (2026-09-30).
+  - **Stray SIP participants** are ended with the refusal (see the address-trusted trunks above).
+  - **Customer-side SIP details in the dashboard.** A number's `telephony.routing` (GET and list;
+    documented in OpenAPI, which now also describes `telephony`) carries `sipHost` (the host of the
+    number's own SIP binding) and `trunkSid` (the remote id of Exotel's owned trunk), only for
+    carriers that deliver calls as SIP (a customer's PBX, Exotel). The number's detail page shows
+    them read-only with what to do with them. Identifiers only; one query per kind of fact for a
+    whole list.
+  - **Not done, blocked:** refusing +91 numbers on non-India media projects needs project regions,
+    which are not modelled yet (see India media anchoring). Telnyx usage report (slice 5c) needs a
+    captured sample from a real account (`npm run telnyx:certify`), which does not exist yet.
 - [ ] Vonage voice certification.
 - [ ] Exotel India voice and SIP certification, including India PSTN regulatory acceptance.
 - [ ] Plivo based on customer demand.

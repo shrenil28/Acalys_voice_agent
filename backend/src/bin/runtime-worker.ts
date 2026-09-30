@@ -45,6 +45,7 @@ import { RuntimeWorkerModule } from "../runtime-worker.module.js";
 import { InboundRuntimeBridgeService } from "../modules/calls/inbound/inbound-runtime-bridge.service.js";
 import { OutboundDialService, type OutboundDialDecision } from "../modules/telephony/outbound/outbound-dial.service.js";
 import { isFrozenRoom, isSipParticipant } from "../modules/calls/inbound/sip-participant.js";
+import { endUnadmittedSipRoom, SipRoomNotAdmittedError } from "../modules/calls/inbound/sip-room-refusal.js";
 import { RoomEvent } from "@livekit/rtc-node";
 
 const JobMetadataSchema = z.union([
@@ -105,7 +106,7 @@ async function resolveJobSession(
   if (!attached && metadata && "trunkFirst" in metadata) {
     attached = await awaitTrunkFirstDecision(bridge, roomName, metadata.trunkFirst, ctx.job.id);
   }
-  if (!attached) throw new Error("No inbound call froze this room.");
+  if (!attached) throw new SipRoomNotAdmittedError("No inbound call froze this room.");
   return {
     sessionId: attached.sessionId,
     sip: { orgId: attached.orgId, callId: attached.callId, roomName, trunkFirst: attached.trunkFirst },
@@ -126,14 +127,14 @@ async function awaitTrunkFirstDecision(
   jobId: string,
 ): Promise<Awaited<ReturnType<InboundRuntimeBridgeService["attachSipDispatch"]>>> {
   const recorded = await bridge.recordTrunkFirstArrival({ roomName, ipTrunkId, jobId });
-  if (!recorded) throw new Error("This room is not a trunk-first arrival this deployment routed.");
+  if (!recorded) throw new SipRoomNotAdmittedError("This room is not a trunk-first arrival this deployment routed.");
   const deadline = Date.now() + TRUNK_FIRST_DECISION_DEADLINE_MS;
   for (;;) {
     const attached = await bridge.attachSipDispatch(roomName, jobId);
     if (attached) return attached;
     const arrival = await bridge.trunkFirstArrival(roomName);
-    if (!arrival || arrival.state === "refused") throw new Error("The trunk-first caller was not admitted.");
-    if (Date.now() >= deadline) throw new Error("No admission decision arrived for the trunk-first caller.");
+    if (!arrival || arrival.state === "refused") throw new SipRoomNotAdmittedError("The trunk-first caller was not admitted.");
+    if (Date.now() >= deadline) throw new SipRoomNotAdmittedError("No admission decision arrived for the trunk-first caller.");
     await new Promise<void>((resolve) => { setTimeout(resolve, TRUNK_FIRST_DECISION_POLL_MS); });
   }
 }
@@ -164,7 +165,11 @@ async function execute(ctx: JobContext): Promise<void> {
   const application = await applicationContext();
   const executions = application.get(RuntimeExecutionService);
   const bridge = application.get(InboundRuntimeBridgeService);
-  const session = await resolveJobSession(ctx, bridge);
+  const session = await resolveJobSession(ctx, bridge).catch(async (error: unknown) => {
+    // The caller of a room Acalys will not serve is still on the line: end it with the refusal.
+    await endUnadmittedSipRoom(error, ctx.job.room?.name ?? "", (roomName) => ctx.deleteRoom(roomName));
+    throw error;
+  });
   // Not wrapped to close the context on failure: it is shared with every other job on this
   // worker, so one rejected claim must not tear down the calls running beside it.
   const claim = await executions.claim(session.sessionId, ctx.workerId, ctx.job.id);

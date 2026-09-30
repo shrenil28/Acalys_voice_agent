@@ -1,16 +1,18 @@
 import { Inject, Injectable } from "@nestjs/common";
-import { and, desc, eq, isNull, lt, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, lt, sql, type SQL } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { Database } from "../../common/db/database.js";
 import {
   assistants,
   auditEvents,
   idempotencyKeys,
+  livekitSipBindings,
   organizationCredentials,
   phoneNumberServerHeaders,
   phoneNumbers,
   providerCatalogEntries,
   squads,
+  telephonyCarrierApplications,
 } from "../../common/db/schema.js";
 import { isPostgresConstraint } from "../../common/db/postgres-error.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
@@ -28,7 +30,8 @@ import {
   type PhoneNumberList,
   type UpdatePhoneNumber,
 } from "./phone-number.schemas.js";
-import { telephonySupports } from "../telephony/providers/telephony-provider-specs.js";
+import { telephonyProviderSpec, telephonySupports } from "../telephony/providers/telephony-provider-specs.js";
+import { carrierApplicationBinding } from "../telephony/providers/telephony-provider-adapters.js";
 import { enqueueOutboundTrunkRefreshForAccountTx } from "../telephony/outbound/outbound-trunk-jobs.js";
 import {
   assertCarrierVerifierIsReal,
@@ -74,7 +77,16 @@ function presentInboundTarget(row: Row) {
   return { kind: "none" as const };
 }
 
-export function presentPhoneNumber(row: Row) {
+/**
+ * What a customer must put into their own system for a carrier that delivers calls as SIP: the
+ * Acalys SIP host their PBX dials (or their carrier's trunk points at), and the SID of the trunk
+ * Acalys owns in their carrier account (Exotel's App Bazaar flow dials `sip:<trunk SID>`).
+ * Both are identifiers, never secrets, and null for every carrier that asks for nothing.
+ */
+export type PhoneNumberRouting = { sipHost: string | null; trunkSid: string | null };
+const NO_ROUTING: PhoneNumberRouting = { sipHost: null, trunkSid: null };
+
+export function presentPhoneNumber(row: Row, routing: PhoneNumberRouting = NO_ROUTING) {
   return {
     id: row.id, provider: row.provider, number: row.number ?? row.sipUri ?? "", label: row.name,
     smsEnabled: row.smsEnabled, revision: row.revision, status: row.registrationStatus,
@@ -99,6 +111,7 @@ export function presentPhoneNumber(row: Row) {
     telephony: {
       status: row.carrierProvisioningStatus,
       failureCode: row.carrierFailureCode,
+      routing,
     },
     createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString(),
   };
@@ -121,7 +134,9 @@ export class PhoneNumberService {
     }
     const rows = await this.database.db.select().from(phoneNumbers).where(and(...filters))
       .orderBy(desc(phoneNumbers.id)).limit(query.limit + 1);
-    return { items: rows.slice(0, query.limit).map(presentPhoneNumber),
+    const page = rows.slice(0, query.limit);
+    const routing = await this.routingFor(page);
+    return { items: page.map((row) => presentPhoneNumber(row, routing.get(row.id))),
       nextCursor: rows.length > query.limit ? rows[query.limit - 1]!.id : null };
   }
 
@@ -130,7 +145,52 @@ export class PhoneNumberService {
       eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, id), isNull(phoneNumbers.deletedAt),
     ));
     if (!row) throw Errors.notFound("phone_number");
-    return presentPhoneNumber(row);
+    return presentPhoneNumber(row, (await this.routingFor([row])).get(row.id));
+  }
+
+  /**
+   * The SIP details a customer configures on their side, for the numbers whose carrier delivers
+   * calls as SIP (a customer's PBX, Exotel's trunk). One query per kind of fact, however many
+   * numbers: the host is the one the number's own SIP binding carries, and the trunk SID is the
+   * remote id of the trunk Acalys owns in the number's carrier account.
+   */
+  private async routingFor(rows: Row[]): Promise<Map<string, PhoneNumberRouting>> {
+    const result = new Map<string, PhoneNumberRouting>();
+    const sipDelivered = rows.filter((row) =>
+      telephonyProviderSpec(row.provider)?.routedByCustomer === true || carrierApplicationBinding(row.provider)?.sipRouted === true);
+    if (sipDelivered.length === 0) return result;
+
+    const bindingIds = [...new Set(sipDelivered.map((row) => row.telephonySipBindingId).filter((id): id is string => id !== null))];
+    const hosts = new Map<string, string>();
+    if (bindingIds.length > 0) {
+      for (const binding of await this.database.db.select({ id: livekitSipBindings.id, host: livekitSipBindings.sipEndpointHost })
+        .from(livekitSipBindings).where(inArray(livekitSipBindings.id, bindingIds))) {
+        hosts.set(binding.id, binding.host);
+      }
+    }
+    const trunkAccounts = [...new Set(sipDelivered
+      .filter((row) => carrierApplicationBinding(row.provider)?.sipRouted === true)
+      .map((row) => row.telephonyProviderAccountId).filter((id): id is string => id !== null))];
+    const trunks = new Map<string, string>();
+    if (trunkAccounts.length > 0) {
+      for (const application of await this.database.db.select({
+        accountId: telephonyCarrierApplications.telephonyProviderAccountId,
+        remoteId: telephonyCarrierApplications.remoteApplicationId,
+      }).from(telephonyCarrierApplications).where(and(
+        inArray(telephonyCarrierApplications.telephonyProviderAccountId, trunkAccounts),
+        isNull(telephonyCarrierApplications.deletedAt),
+      ))) {
+        if (application.remoteId) trunks.set(application.accountId, application.remoteId);
+      }
+    }
+    for (const row of sipDelivered) {
+      result.set(row.id, {
+        sipHost: row.telephonySipBindingId ? hosts.get(row.telephonySipBindingId) ?? null : null,
+        trunkSid: carrierApplicationBinding(row.provider)?.sipRouted === true && row.telephonyProviderAccountId
+          ? trunks.get(row.telephonyProviderAccountId) ?? null : null,
+      });
+    }
+    return result;
   }
 
   async register(orgId: string, input: ImportPhoneNumber, context: Context, rawKey: string) {
