@@ -1166,6 +1166,14 @@ applies some form of this rule.
   - **Not done, blocked:** refusing +91 numbers on non-India media projects needs project regions,
     which are not modelled yet (see India media anchoring). Telnyx usage report (slice 5c) needs a
     captured sample from a real account (`npm run telnyx:certify`), which does not exist yet.
+- [x] Certification kits (2026-09-30). One campaign, `docs/CARRIER_CERTIFICATION.md`: common
+  set-up, per-carrier live-call steps named after each ledger "certification owed" item, evidence
+  queries and failure signatures. `npm run carrier:certify -- <carrier>` (vonage, plivo, vobiz,
+  exotel, cloudonix, asterisk) is the read-only API pass: credential shape and probe, the owned
+  application's drift, the test number's voice/diversion/routing state, plus Vonage's trunk
+  endpoint and Cloudonix's alias. It reads credentials from a file, prints no credential, number,
+  address or carrier id, and changes nothing. Telnyx keeps `npm run telnyx:certify`.
+  The live campaign itself has not been run.
 - [ ] Vonage voice certification.
 - [ ] Exotel India voice and SIP certification, including India PSTN regulatory acceptance.
 - [ ] Plivo based on customer demand.
