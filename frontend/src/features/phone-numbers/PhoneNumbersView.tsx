@@ -13,6 +13,7 @@ import { PhoneNumbersIcon, SidebarCollapseIcon } from "@/components/dashboard/ic
 import { ImportPhoneNumberModal } from "./ImportPhoneNumberModal";
 import { PhoneNumbersListPanel } from "./PhoneNumbersListPanel";
 import { PhoneNumberDetail } from "./PhoneNumberDetail";
+import { ProviderAccountsPanel } from "./ProviderAccountsPanel";
 import { useAuth } from "@/features/auth/AuthProvider";
 import { usePhoneNumbers } from "@/features/phone-numbers/use-phone-numbers";
 
@@ -28,6 +29,8 @@ function OrganizationPhoneNumbers({ canWrite }: { canWrite: boolean }) {
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
+  // The carrier accounts behind the numbers, beside the numbers themselves.
+  const [showAccounts, setShowAccounts] = useState(false);
   const [listCollapsed, setListCollapsed] = useState(() => {
     if (typeof window === "undefined") return false;
     try {
@@ -59,7 +62,7 @@ function OrganizationPhoneNumbers({ canWrite }: { canWrite: boolean }) {
           query={query}
           selectedId={selected?.id ?? null}
           onQueryChange={setQuery}
-          onSelect={setSelectedId}
+          onSelect={(id) => { setSelectedId(id); setShowAccounts(false); }}
           onCreate={() => { if (canWrite && hydrated && !working) setModalOpen(true); }}
         />
       ) : null}
@@ -77,9 +80,23 @@ function OrganizationPhoneNumbers({ canWrite }: { canWrite: boolean }) {
 
           <button
             type="button"
+            aria-pressed={showAccounts}
+            onClick={() => setShowAccounts((value) => !value)}
+            className={cn(
+              "ml-auto h-8 cursor-pointer rounded-md border px-3 text-sm transition-colors",
+              showAccounts
+                ? "border-teal-500/40 bg-teal-500/10 text-teal-300"
+                : "border-zinc-800 text-white/70 hover:border-zinc-700 hover:text-white",
+            )}
+          >
+            Provider accounts
+          </button>
+
+          <button
+            type="button"
             disabled={!canWrite || !hydrated || working}
             onClick={() => setModalOpen(true)}
-            className="ml-auto flex h-8 cursor-pointer items-center gap-1.5 rounded-md bg-teal-600 px-3 text-sm font-medium text-white transition-colors hover:bg-teal-500"
+            className="flex h-8 cursor-pointer items-center gap-1.5 rounded-md bg-teal-600 px-3 text-sm font-medium text-white transition-colors hover:bg-teal-500"
           >
             <Plus className="h-4 w-4" />
             Create Phone Number
@@ -88,7 +105,9 @@ function OrganizationPhoneNumbers({ canWrite }: { canWrite: boolean }) {
 
         {error ? <div role="alert" className="px-6 py-3 text-sm text-rose-300">{error} <button type="button" onClick={reload} className="underline">Retry</button></div> : null}
         {/* Load server records before showing the empty state. */}
-        {!hydrated ? (
+        {showAccounts ? (
+          <ProviderAccountsPanel canWrite={canWrite} />
+        ) : !hydrated ? (
           <div className="grow" />
         ) : selected ? (
           <PhoneNumberDetail

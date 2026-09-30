@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { TELEPHONY_PROVIDERS, telephonySupports } from "../modules/telephony/providers/telephony-provider-specs.js";
 import {
   CreateTelephonyProviderAccountSchema,
   RotateTelephonyProviderAccountSchema,
@@ -42,6 +43,22 @@ export const TELEPHONY_PROVIDER_ACCOUNT_PATHS: Record<string, any> = {
         "403": error("Insufficient permissions"),
         "409": error("Provider unavailable or duplicate active name"),
         "422": error("Invalid provider credential shape"),
+      },
+    },
+  },
+  "/dashboard/v1/telephony/provider-accounts/health": {
+    get: {
+      ...common,
+      summary: "Health of every telephony provider account",
+      description: "For each active account: its numbers by carrier state, the application Acalys owns in the carrier account, the outbound LiveKit trunk, and the inbound address trunk. Read from Acalys' own records (no carrier is called) and only closed codes are returned, never carrier text. Requires phone_number:read.",
+      responses: {
+        "200": {
+          description: "One entry per active account",
+          headers: { "Cache-Control": { schema: { type: "string", example: "private, no-store" } } },
+          content: { "application/json": { schema: { $ref: "#/components/schemas/TelephonyProviderAccountHealthList" } } },
+        },
+        "401": error("Authentication required"),
+        "403": error("Insufficient permissions"),
       },
     },
   },
@@ -127,13 +144,46 @@ export const TELEPHONY_PROVIDER_ACCOUNT_SCHEMAS: Record<string, any> = {
   RotateTelephonyProviderAccountRequest: markCredentialFieldsWriteOnly(
     z.toJSONSchema(RotateTelephonyProviderAccountSchema, { io: "input" }),
   ),
+  TelephonyProviderAccountHealthList: {
+    type: "object", additionalProperties: false, required: ["items"],
+    properties: {
+      items: {
+        type: "array",
+        items: {
+          type: "object", additionalProperties: false, required: ["accountId", "provider", "numbers", "application", "outbound", "inboundTrunk"],
+          properties: {
+            accountId: { type: "string" },
+            provider: { type: "string" },
+            numbers: {
+              type: "object", additionalProperties: false,
+              required: ["total", "ready", "pending", "requiresSetup", "failed", "notProvisioned"],
+              properties: Object.fromEntries(["total", "ready", "pending", "requiresSetup", "failed", "notProvisioned"].map((key) => [key, { type: "integer", minimum: 0 }])),
+            },
+            application: { anyOf: [{ $ref: "#/components/schemas/TelephonyProviderAccountHealthPiece" }, { type: "null" }] },
+            outbound: { anyOf: [{ $ref: "#/components/schemas/TelephonyProviderAccountHealthPiece" }, { type: "null" }] },
+            inboundTrunk: {
+              anyOf: [{ type: "object", additionalProperties: false, required: ["status"], properties: { status: { type: "string" } } }, { type: "null" }],
+            },
+          },
+        },
+      },
+    },
+  },
+  TelephonyProviderAccountHealthPiece: {
+    type: "object", additionalProperties: false, required: ["status", "failureCode"],
+    properties: {
+      status: { type: "string", description: "Acalys' own status word: provisioning, ready, degraded, failed, deprovisioning." },
+      failureCode: { anyOf: [{ type: "string", pattern: "^[a-z][a-z0-9_:]{0,127}$" }, { type: "null" }], description: "Acalys' own closed code; never carrier text." },
+    },
+  },
   TelephonyProviderAccount: {
     type: "object",
     additionalProperties: false,
     required: ["id", "provider", "name", "secretVersion", "hasCredentials", "verificationStatus", "verifiedAt", "verificationCheckedAt", "verificationFailureCode", "secretRotatedAt", "createdAt", "updatedAt"],
     properties: {
       id: { type: "string" },
-      provider: { type: "string", enum: ["twilio"] },
+      // Every carrier whose accounts this deployment can hold.
+      provider: { type: "string", enum: TELEPHONY_PROVIDERS.filter((entry) => telephonySupports(entry.key, "carrierAccount")).map((entry) => entry.key) },
       name: { type: "string" },
       secretVersion: { type: "integer", minimum: 1 },
       hasCredentials: { type: "boolean", const: true },

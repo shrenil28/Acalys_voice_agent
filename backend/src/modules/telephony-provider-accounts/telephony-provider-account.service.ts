@@ -7,9 +7,11 @@ import {
   auditEvents,
   phoneNumbers,
   providerCatalogEntries,
+  telephonyCarrierApplications,
   telephonyOutboundTrunkBindings,
   telephonyProviderAccounts,
 } from "../../common/db/schema.js";
+import { enqueueOutboundTrunkRefreshForAccountTx } from "../telephony/outbound/outbound-trunk-jobs.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { newId } from "../../common/security/ids.js";
@@ -50,6 +52,25 @@ function present(row: typeof telephonyProviderAccounts.$inferSelect) {
     updatedAt: row.updatedAt.toISOString(),
   };
 }
+
+/** How far along a piece of telephony configuration is, in Acalys' own closed vocabulary. */
+export type AccountHealthPiece = { status: string; failureCode: string | null };
+
+export type AccountHealth = {
+  accountId: string;
+  provider: string;
+  /** Numbers on this account by what the carrier half is doing. */
+  numbers: { total: number; ready: number; pending: number; requiresSetup: number; failed: number; notProvisioned: number };
+  /** The application (or trunk) Acalys owns in the carrier account; null when the carrier has none or none exists yet. */
+  application: AccountHealthPiece | null;
+  /** LiveKit's outbound trunk for the account; null until an outbound call has needed one. */
+  outbound: AccountHealthPiece | null;
+  /** The address-trusted inbound trunk, for carriers that need one; null otherwise. Worst status wins. */
+  inboundTrunk: { status: string } | null;
+};
+
+/** Failed first, then anything still converging, then ready. */
+const TRUNK_STATUS_ORDER = ["failed", "degraded", "provisioning", "pending", "ready"];
 
 export type ResolvedTelephonyProviderAccount = {
   id: string;
@@ -130,6 +151,75 @@ export class TelephonyProviderAccountService {
       ))
       .orderBy(desc(telephonyProviderAccounts.createdAt), desc(telephonyProviderAccounts.id));
     return rows.map(present);
+  }
+
+  /**
+   * What is wrong, or still converging, for each of the organization's carrier accounts: the
+   * numbers' carrier state, the owned application, the outbound trunk and the inbound address
+   * trunk. Read only from Acalys' own records -- no carrier is called -- and only closed codes
+   * leave, never carrier text. Four queries however many accounts there are.
+   */
+  async health(orgId: string): Promise<AccountHealth[]> {
+    const accounts = await this.database.db.select({ id: telephonyProviderAccounts.id, provider: telephonyProviderAccounts.providerKey })
+      .from(telephonyProviderAccounts).where(and(
+        eq(telephonyProviderAccounts.orgId, orgId), isNull(telephonyProviderAccounts.deletedAt),
+      ));
+    if (accounts.length === 0) return [];
+
+    const numberRows = await this.database.db.execute(sql`
+      SELECT telephony_provider_account_id AS "accountId", carrier_provisioning_status AS status, count(*)::int AS n
+        FROM phone_numbers
+       WHERE org_id = ${orgId} AND deleted_at IS NULL AND telephony_provider_account_id IS NOT NULL
+       GROUP BY 1, 2`) as unknown as Array<{ accountId: string; status: string; n: number }>;
+    const applications = await this.database.db.select({
+      accountId: telephonyCarrierApplications.telephonyProviderAccountId,
+      status: telephonyCarrierApplications.status,
+      failureCode: telephonyCarrierApplications.failureCode,
+    }).from(telephonyCarrierApplications).where(and(
+      eq(telephonyCarrierApplications.orgId, orgId), isNull(telephonyCarrierApplications.deletedAt),
+    ));
+    const bindings = await this.database.db.select({
+      accountId: telephonyOutboundTrunkBindings.telephonyProviderAccountId,
+      status: telephonyOutboundTrunkBindings.status,
+      failureCode: telephonyOutboundTrunkBindings.failureCode,
+    }).from(telephonyOutboundTrunkBindings).where(and(
+      eq(telephonyOutboundTrunkBindings.orgId, orgId),
+      isNull(telephonyOutboundTrunkBindings.deletedAt),
+      isNull(telephonyOutboundTrunkBindings.deprovisionRequestedAt),
+    ));
+    const trunkRows = await this.database.db.execute(sql`
+      SELECT DISTINCT n.telephony_provider_account_id AS "accountId", t.status
+        FROM phone_numbers n
+        JOIN livekit_sip_ip_trunks t
+          ON t.sip_binding_id = n.telephony_sip_binding_id
+         AND (t.trust_key = 'carrier:' || n.provider OR t.trust_key = 'pbx:' || n.telephony_provider_account_id)
+       WHERE n.org_id = ${orgId} AND n.deleted_at IS NULL AND t.status <> 'retired'`) as unknown as Array<{ accountId: string; status: string }>;
+
+    const applicationByAccount = new Map(applications.map((row) => [row.accountId, row]));
+    const bindingByAccount = new Map(bindings.map((row) => [row.accountId, row]));
+    return accounts.map((account) => {
+      const numbers = { total: 0, ready: 0, pending: 0, requiresSetup: 0, failed: 0, notProvisioned: 0 };
+      for (const row of numberRows.filter((entry) => entry.accountId === account.id)) {
+        numbers.total += row.n;
+        if (row.status === "ready") numbers.ready += row.n;
+        else if (row.status === "pending") numbers.pending += row.n;
+        else if (row.status === "requires_setup") numbers.requiresSetup += row.n;
+        else if (row.status === "failed") numbers.failed += row.n;
+        else numbers.notProvisioned += row.n;
+      }
+      const application = applicationByAccount.get(account.id);
+      const outbound = bindingByAccount.get(account.id);
+      const trunkStatuses = trunkRows.filter((row) => row.accountId === account.id).map((row) => row.status);
+      const worst = TRUNK_STATUS_ORDER.find((status) => trunkStatuses.includes(status)) ?? trunkStatuses[0];
+      return {
+        accountId: account.id,
+        provider: account.provider,
+        numbers,
+        application: application ? { status: application.status, failureCode: application.failureCode } : null,
+        outbound: outbound ? { status: outbound.status, failureCode: outbound.failureCode } : null,
+        inboundTrunk: worst ? { status: worst } : null,
+      };
+    });
   }
 
   async get(orgId: string, id: string) {
@@ -292,6 +382,10 @@ export class TelephonyProviderAccountService {
             : {}),
         },
       });
+      // A rotated document may change what LiveKit must dial with (a Vonage SIP trunk, a PBX
+      // host or password): every live outbound binding converges on it now rather than waiting
+      // for the periodic sweep.
+      await enqueueOutboundTrunkRefreshForAccountTx(tx, orgId, id);
       await emitPlatformEvent(tx, {
         orgId,
         type: "telephony_provider_account.rotated",

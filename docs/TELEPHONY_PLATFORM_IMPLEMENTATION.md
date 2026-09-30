@@ -1178,7 +1178,23 @@ applies some form of this rule.
 - [ ] Exotel India voice and SIP certification, including India PSTN regulatory acceptance.
 - [ ] Plivo based on customer demand.
 - [ ] BYO SIP/Asterisk track.
-- [ ] Capability-driven UI and provider health reporting.
+- [x] Provider account management and health (2026-09-30).
+  - **API.** `GET /dashboard/v1/telephony/provider-accounts/health` returns, per account, its numbers
+    by carrier state, the owned application, the outbound LiveKit trunk and the inbound address
+    trunk (worst status). Four queries however many accounts; Acalys' own records only (no carrier
+    is called), closed codes only. OpenAPI documents it and now lists every carrier in the
+    account `provider` enum (it said `twilio`). Rotating an account now also asks every live
+    outbound binding to converge, so a newly declared Vonage SIP trunk or a changed PBX host applies
+    at once instead of at the next sweep.
+  - **Dashboard.** A "Provider accounts" button on the Phone Numbers page shows each account with a
+    health chip and plain-language items (credentials, numbers, carrier setup, inbound media,
+    outbound), with "Check credentials" (the existing rate-limited probe), "Replace credentials"
+    and "Delete account" (two-step; refused while numbers use it). Replacement is whole (stored
+    secrets are never shown, so every field is entered again) and includes Vonage's optional SIP
+    trunk group, sent only when complete. Every failure code has a sentence; an unknown code falls
+    back to a generic one and is never shown raw.
+  - **Not done.** Creating an account on its own (an account is still created by importing a
+    number), and alerts on health (T8). Not yet looked at in a browser: covered by behaviour tests.
 
 ### T7 — Messaging and number lifecycle
 

@@ -25,6 +25,14 @@ export class TelephonyProviderAccountController {
     return this.accounts.list(principal.orgId);
   }
 
+  /** Declared before `:id` so "health" is never read as an account id. */
+  @Get("health")
+  @Header("Cache-Control", "private, no-store")
+  @RequirePermissions("phone_number:read")
+  async health(@CurrentPrincipal() principal: Principal) {
+    return { items: await this.accounts.health(principal.orgId) };
+  }
+
   @Get(":id")
   @Header("Cache-Control", "private, no-store")
   @RequirePermissions("phone_number:read")
