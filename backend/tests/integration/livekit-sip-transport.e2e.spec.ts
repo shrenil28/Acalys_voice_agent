@@ -1364,6 +1364,12 @@ describe.sequential("livekit sip inbound transport", () => {
 
       expect(refers).toEqual([]);
       expect(await fallbackRow(attached.call_id)).toEqual([]);
+      // The race the sweep's query cannot close: a worker attaching between that query and the
+      // transfer. Decided again under the session lock, the attached worker wins.
+      expect(await app.get(TelephonyMaintenanceConsumer).fallbackTransfers.transferToNumberFallback({
+        orgId: primary.orgId, callId: attached.call_id, requireNoWorker: true,
+      })).toEqual({ kind: "skipped", code: "fallback_worker_attached" });
+      expect(refers).toEqual([]);
     });
 
     it("records why it could not help, and still ends the call, when the organization may not dial out", async () => {
