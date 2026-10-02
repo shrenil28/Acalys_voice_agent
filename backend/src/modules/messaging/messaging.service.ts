@@ -54,6 +54,12 @@ export function presentSmsMessage(row: Row) {
     createdAt: row.createdAt.toISOString(),
     sentAt: row.sentAt?.toISOString() ?? null,
     deliveredAt: row.deliveredAt?.toISOString() ?? null,
+    /** What the carrier charged, once it said; `unavailable` is never a guessed or zero price. */
+    price: {
+      state: row.priceState,
+      micros: row.priceMicros,
+      currency: row.priceCurrency,
+    },
   };
 }
 

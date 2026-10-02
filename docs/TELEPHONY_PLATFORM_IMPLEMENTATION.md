@@ -1255,8 +1255,7 @@ applies some form of this rule.
 - [ ] SMS/MMS send, receive, delivery events, opt-out enforcement, and country compliance.
   Owner scope (2026-10-02): SMS only (no MMS), Twilio first, a send API and an SMS Tool, platform
   STOP/HELP, a durable log, a per-organization cap; 10DLC/DLT registration is the customer's.
-  Unticked parent: 4b (SMS Tool in the runtime, dashboard messages view, per-message cost) and
-  other carriers are not built.
+  Unticked parent: SMS on carriers other than Twilio is not built, and nothing here is certified.
   - [x] Slice 4a, SMS platform on Twilio (2026-10-02).
     - **Policy (0143).** `sms_enabled` (off by default, operator CLI `--sms on`) and
       `sms_daily_cap` (default 100/UTC day, `--sms-daily`) on the outbound policy. Destination rules
@@ -1291,6 +1290,28 @@ applies some form of this rule.
     - **Certification owed.** Twilio: a real send and delivery report, inbound STOP with Twilio
       Advanced Opt-Out on and off, a 10DLC-unregistered sender's 30034, and that the SmsUrl update
       does not disturb an existing Messaging Service binding on the number.
+  - [x] Slice 4b, SMS Tool, dashboard and cost (2026-10-03).
+    - **Tool.** `sms` resolves as an in-call control. The recipient is always the Call's own customer,
+      decided server-side from the Call row (`MessagingService.sendForCall`); a Tool with a fixed
+      `toNumber` is unresolvable (`sms_recipient_must_be_caller`), a malformed `fromNumber` too. The
+      model writes the text unless the Tool fixes it (a template; then no arguments). Fenced by the
+      execution lease, idempotent per tool call (`tool:<call>:<toolCallId>`), at most 3 per Call
+      (`MAX_SMS_PER_CALL`), the same opt-out/policy/cap as the API. Speech waits for the result; an
+      unknown outcome tells the model "may already have been sent; do not send again".
+    - **Cost (0145).** The telephony worker reads Twilio's `price`/`price_unit` from the message
+      record once a message settles (backoff 2 min to 6 h, 14 looks), parsed without floating point;
+      `unavailable` when Twilio never prices it or no longer has it, never a guessed or zero price;
+      final once priced (trigger). Presented as `price {state, micros, currency}`.
+    - **Dashboard.** The SMS Tool editor's sender is a real picker (Twilio numbers with SMS on, or
+      the number on the call), the recipient is stated as the caller (a stored fixed recipient is
+      flagged with Clear); a number with SMS on shows "Recent texts" with plain-language states,
+      failure sentences, cleared bodies and cost.
+    - **Tests.** Unit `runtime-sms` (12: arguments, fixed text, every outcome told truthfully, bad
+      arguments, web calls), price parsing and lookup, 0145 contract; integration
+      `livekit-sip-transport` (sendForCall on a real lease-holding session: recipient, once per tool
+      call, limit 3, stale lease, opted out), `runtime-tool-resolution` (resolution and refusals),
+      `sms-messaging` (pricing sweep); frontend `SmsTool` (6+1).
+    - **Not done.** Not looked at in a browser. Other carriers' SMS.
 - [x] Fallback destination semantics (2026-10-02). Before answer: every webhook carrier (2a).
   After answer: wherever cold transfer exists, which is Twilio today (2b). Trunk-first Exotel and
   Asterisk reject before answer and record `fallback_transfer_unsupported` after it. When is the

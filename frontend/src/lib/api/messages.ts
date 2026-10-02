@@ -17,6 +17,8 @@ export type SmsMessage = {
   createdAt: string;
   sentAt: string | null;
   deliveredAt: string | null;
+  /** What the carrier charged, once it said. `unavailable` is never a guessed or zero price. */
+  price: { state: "pending" | "priced" | "unavailable"; micros: number | null; currency: string | null };
 };
 
 export const messagesApi = {

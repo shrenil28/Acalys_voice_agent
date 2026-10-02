@@ -100,3 +100,24 @@ describe("the send request", () => {
     ]) expect(SendSmsSchema.safeParse(bad).success).toBe(false);
   });
 });
+
+describe("what a text cost", () => {
+  it("reads Twilio's price string as micro-units, without floating point", async () => {
+    const { twilioPriceMicros } = await import("../../src/modules/telephony/providers/twilio/twilio-messaging.adapter.js");
+    expect(twilioPriceMicros("-0.00790")).toBe(7_900);
+    expect(twilioPriceMicros("-0.0079")).toBe(7_900);
+    expect(twilioPriceMicros("-0.0000005")).toBe(1);
+    expect(twilioPriceMicros("-0.0000004")).toBe(0);
+    expect(twilioPriceMicros("1.5")).toBe(1_500_000);
+    for (const bad of ["", "abc", "-", "1e-3", "0.1.2"]) expect(twilioPriceMicros(bad), bad).toBeNull();
+  });
+
+  it("is pending until Twilio prices it, absent when Twilio does not have the message", async () => {
+    const answer = (status: number, body: unknown) => new TwilioMessagingAdapter("AC1", "t", { fetch: fetchAnswering(status, body) }).price(SID);
+    expect(await answer(200, { price: "-0.00790", price_unit: "USD", status: "delivered" })).toEqual({ kind: "priced", micros: 7_900, currency: "USD" });
+    expect(await answer(200, { price: null, price_unit: "USD" })).toEqual({ kind: "pending" });
+    expect(await answer(200, { price: "-0.0079", price_unit: "usd" })).toEqual({ kind: "pending" });
+    expect(await answer(404, {})).toEqual({ kind: "absent" });
+    expect(await answer(503, {})).toEqual({ kind: "pending" });
+  });
+});

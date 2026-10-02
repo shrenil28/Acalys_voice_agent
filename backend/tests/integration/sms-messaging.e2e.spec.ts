@@ -9,6 +9,7 @@ import { phoneNumberSecretAad } from "../../src/modules/phone-numbers/phone-numb
 import { twilioSignatureBase } from "../../src/modules/calls/inbound/twilio-inbound.adapter.js";
 import { MessagingService } from "../../src/modules/messaging/messaging.service.js";
 import { purgeSmsBodies } from "../../src/modules/messaging/sms-retention.js";
+import { TelephonyMaintenanceConsumer } from "../../src/modules/telephony/telephony-maintenance.consumer.js";
 import { TwilioMessagingAdapter } from "../../src/modules/telephony/providers/twilio/twilio-messaging.adapter.js";
 import { twilioCredentials } from "../../src/modules/telephony/providers/telephony-provider-specs.js";
 import { FakeTwilioMessaging } from "../helpers/fake-twilio-messaging.js";
@@ -226,5 +227,46 @@ describe.sequential("SMS messaging", () => {
     const old = await inject({ method: "GET", url: "/dashboard/v1/messages/smsm_old00000000000000000000000", headers: { cookie } });
     expect(old.json()).toMatchObject({ body: null, bodyPurged: true, state: "received" });
     await expect(sql`UPDATE sms_messages SET body = 'restored' WHERE id = 'smsm_old00000000000000000000000'`).rejects.toThrow();
+  });
+
+  it("records what each settled text cost from Twilio's record, retries what is not priced yet, and never guesses", async () => {
+    const insert = (id: string, sid: string, state: string) => sql`
+      INSERT INTO sms_messages (id, org_id, phone_number_id, direction, provider, provider_message_id, acalys_number,
+                                counterpart_number, body, state, source, created_at)
+      VALUES (${id}, ${orgId}, ${numberId}, 'inbound', 'twilio', ${sid}, ${NUMBER}, ${PERSON}, 'x', ${state}, 'inbound',
+              clock_timestamp() - interval '10 minutes')`;
+    const priced = `SM${"1".repeat(32)}`;
+    const later = `SM${"2".repeat(32)}`;
+    const gone = `SM${"3".repeat(32)}`;
+    await insert("smsm_price_a000000000000000000", priced, "received");
+    await insert("smsm_price_b000000000000000000", later, "received");
+    await insert("smsm_price_c000000000000000000", gone, "received");
+    const consumer = app.get(TelephonyMaintenanceConsumer);
+    const looked: string[] = [];
+    consumer.smsPrices = () => ({
+      price: async (sid: string) => {
+        looked.push(sid);
+        if (sid === priced) return { kind: "priced" as const, micros: 7_900, currency: "USD" };
+        if (sid === gone) return { kind: "absent" as const };
+        return { kind: "pending" as const };
+      },
+    });
+    await (consumer as unknown as { priceSms(): Promise<void> }).priceSms();
+    expect(looked).toEqual(expect.arrayContaining([priced, later, gone]));
+    const rows = await sql<Array<{ id: string; price_state: string; price_micros: number | null; price_currency: string | null; price_attempts: number }>>`
+      SELECT id, price_state, price_micros::int AS price_micros, price_currency, price_attempts FROM sms_messages
+       WHERE id LIKE 'smsm_price_%' ORDER BY id`;
+    expect(rows).toEqual([
+      { id: "smsm_price_a000000000000000000", price_state: "priced", price_micros: 7900, price_currency: "USD", price_attempts: 1 },
+      { id: "smsm_price_b000000000000000000", price_state: "pending", price_micros: null, price_currency: null, price_attempts: 1 },
+      { id: "smsm_price_c000000000000000000", price_state: "unavailable", price_micros: null, price_currency: null, price_attempts: 1 },
+    ]);
+    // Not due again yet, so a second pass asks Twilio nothing about the pending one.
+    looked.length = 0;
+    await (consumer as unknown as { priceSms(): Promise<void> }).priceSms();
+    expect(looked).not.toContain(later);
+    const shown = await inject({ method: "GET", url: "/dashboard/v1/messages/smsm_price_a000000000000000000", headers: { cookie } });
+    expect(shown.json().price).toEqual({ state: "priced", micros: 7900, currency: "USD" });
+    await expect(sql`UPDATE sms_messages SET price_micros = 1 WHERE id = 'smsm_price_a000000000000000000'`).rejects.toThrow(/final/);
   });
 });

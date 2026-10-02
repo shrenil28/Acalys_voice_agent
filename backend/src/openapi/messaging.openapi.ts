@@ -75,7 +75,7 @@ export const MESSAGING_SCHEMAS: Record<string, any> = {
   },
   SmsMessage: {
     type: "object", additionalProperties: false,
-    required: ["id", "phoneNumberId", "direction", "from", "to", "body", "bodyPurged", "state", "failureCode", "carrierErrorCode", "source", "callId", "createdAt", "sentAt", "deliveredAt"],
+    required: ["id", "phoneNumberId", "direction", "from", "to", "body", "bodyPurged", "state", "failureCode", "carrierErrorCode", "source", "callId", "createdAt", "sentAt", "deliveredAt", "price"],
     properties: {
       id: { type: "string" },
       phoneNumberId: { type: "string" },
@@ -92,6 +92,15 @@ export const MESSAGING_SCHEMAS: Record<string, any> = {
       createdAt: { type: "string", format: "date-time" },
       sentAt: { type: ["string", "null"], format: "date-time" },
       deliveredAt: { type: ["string", "null"], format: "date-time" },
+      price: {
+        type: "object", additionalProperties: false, required: ["state", "micros", "currency"],
+        description: "What the carrier charged, read from its own record after the message settled (Twilio prices later than it delivers). pending: not priced yet. unavailable: the carrier never priced it, or no longer has it; never a guessed or zero price.",
+        properties: {
+          state: { type: "string", enum: ["pending", "priced", "unavailable"] },
+          micros: { type: ["integer", "null"], minimum: 0, description: "Millionths of the currency unit." },
+          currency: { type: ["string", "null"], pattern: "^[A-Z]{3}$" },
+        },
+      },
     },
   },
 };

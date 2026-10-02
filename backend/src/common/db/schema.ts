@@ -1869,6 +1869,12 @@ export const smsMessages = pgTable("sms_messages", {
   updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
   sentAt: timestamp("sent_at", { withTimezone: true, mode: "date" }),
   deliveredAt: timestamp("delivered_at", { withTimezone: true, mode: "date" }),
+  /** What the carrier charged (0145): read from its record after the message settles. */
+  priceState: text("price_state").$type<"pending" | "priced" | "unavailable">().notNull().default("pending"),
+  priceMicros: bigint("price_micros", { mode: "number" }),
+  priceCurrency: text("price_currency"),
+  priceAttempts: integer("price_attempts").notNull().default(0),
+  priceNextAt: timestamp("price_next_at", { withTimezone: true, mode: "date" }),
 });
 
 /** Per-organization SMS opt-out state per recipient (0143), checked before every send. */

@@ -43,6 +43,17 @@ export function failureSentence(message: Pick<SmsMessage, "state" | "failureCode
   return (message.failureCode && FAILURES[message.failureCode]) || "The text could not be delivered.";
 }
 
+/** The carrier's charge in its own currency; nothing until it has priced the text. */
+export function priceLabel(price: SmsMessage["price"] | undefined): string | null {
+  if (!price || price.state !== "priced" || price.micros === null || !price.currency) return null;
+  try {
+    return new Intl.NumberFormat(undefined, { style: "currency", currency: price.currency, maximumFractionDigits: 4 })
+      .format(price.micros / 1_000_000);
+  } catch {
+    return null;
+  }
+}
+
 export function NumberMessages({ phoneNumberId }: { phoneNumberId: string }) {
   const [messages, setMessages] = useState<SmsMessage[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -77,7 +88,10 @@ export function NumberMessages({ phoneNumberId }: { phoneNumberId: string }) {
                   {message.bodyPurged ? <span className="italic text-white/40">Text cleared after the retention period.</span> : message.body}
                 </p>
                 {failure ? <p className="mt-1 text-[11px] text-rose-300/90">{failure}</p> : null}
-                <p className="mt-1 text-[11px] text-white/35">{new Date(message.createdAt).toLocaleString()}</p>
+                <p className="mt-1 text-[11px] text-white/35">
+                  {new Date(message.createdAt).toLocaleString()}
+                  {priceLabel(message.price) ? ` · ${priceLabel(message.price)}` : ""}
+                </p>
               </li>
             );
           })}

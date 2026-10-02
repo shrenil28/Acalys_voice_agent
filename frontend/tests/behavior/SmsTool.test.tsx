@@ -13,7 +13,7 @@ const messages = vi.hoisted(() => ({ listForNumber: vi.fn() }));
 vi.mock("@/lib/api/messages", () => ({ messagesApi: messages }));
 
 const { SmsSections } = await import("@/features/tools/DtmfSmsSections");
-const { NumberMessages, failureSentence } = await import("@/features/phone-numbers/NumberMessages");
+const { NumberMessages, failureSentence, priceLabel } = await import("@/features/phone-numbers/NumberMessages");
 
 const tool = (sms: Partial<AcalysTool["sms"]>) => ({ sms: { fromNumber: "", toNumber: "", messageBody: "", ...sms } }) as unknown as AcalysTool;
 const number = (overrides: Record<string, unknown>) => ({ id: "pn", provider: "twilio", number: "+14155550100", label: "Main", smsEnabled: true, ...overrides });
@@ -69,7 +69,8 @@ describe("a number's recent texts", () => {
   const message = (overrides: Record<string, unknown>) => ({
     id: "smsm_1", phoneNumberId: "pn", direction: "outbound", from: "+14155550100", to: "+14155559001", body: "Hello",
     bodyPurged: false, state: "delivered", failureCode: null, carrierErrorCode: null, source: "api", callId: null,
-    createdAt: new Date(0).toISOString(), sentAt: null, deliveredAt: null, ...overrides,
+    createdAt: new Date(0).toISOString(), sentAt: null, deliveredAt: null,
+    price: { state: "pending", micros: null, currency: null }, ...overrides,
   });
 
   it("shows each text, what became of it, and a cleared body as cleared", async () => {
@@ -93,5 +94,11 @@ describe("a number's recent texts", () => {
     expect(failureSentence({ state: "failed", failureCode: "something_new" })).toBe("The text could not be delivered.");
     expect(failureSentence({ state: "outcome_unknown", failureCode: null })).toMatch(/did not resend/);
     expect(failureSentence({ state: "delivered", failureCode: null })).toBeNull();
+  });
+
+  it("shows a cost only once the carrier priced the text", () => {
+    expect(priceLabel({ state: "priced", micros: 7_900, currency: "USD" })).toMatch(/0\.0079/);
+    expect(priceLabel({ state: "pending", micros: null, currency: null })).toBeNull();
+    expect(priceLabel({ state: "unavailable", micros: null, currency: null })).toBeNull();
   });
 });

@@ -1657,3 +1657,13 @@ describe("regular expressions PostgreSQL can compile (0144)", () => {
     expect(fix).toContain("char_length(substring(target from '@(.*)$')) BETWEEN 1 AND 260");
   });
 });
+
+const smsCostSql = await readMigration("0145_sms_message_cost.sql");
+
+describe("SMS message cost migration (0145)", () => {
+  it("prices from the carrier's record, never guesses, and keeps a price final", () => {
+    expect(smsCostSql).toContain("CHECK (price_state IN ('pending', 'priced', 'unavailable'))");
+    expect(smsCostSql).toContain("(price_state = 'priced') = (price_micros IS NOT NULL AND price_currency IS NOT NULL)");
+    expect(smsCostSql).toContain("an sms message price is final");
+  });
+});

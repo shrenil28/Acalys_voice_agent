@@ -29,6 +29,10 @@ import { Database } from "../../common/db/database.js";
 import { LiveKitProjectResolver } from "../runtime/livekit-project-resolver.service.js";
 import { CallTransferService } from "./transfer/call-transfer.service.js";
 import { purgeSmsBodies } from "../messaging/sms-retention.js";
+import { collectSmsPrices, type SmsPriceReader } from "../messaging/sms-pricing.js";
+import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
+import { TwilioMessagingAdapter } from "./providers/twilio/twilio-messaging.adapter.js";
+import { twilioCredentials } from "./providers/telephony-provider-specs.js";
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { callTransfers, inboundCallAdmissions, phoneNumbers, runtimeSessions } from "../../common/db/schema.js";
 
@@ -68,6 +72,11 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
    * the LiveKit project resolver this module already provides. Replaceable in tests.
    */
   fallbackTransfers: CallTransferService;
+  /** Reads a message's price from Twilio. Replaceable in tests, like every carrier seam. */
+  smsPrices: SmsPriceReader = (credentials) => {
+    const twilio = twilioCredentials(credentials);
+    return new TwilioMessagingAdapter(twilio.accountSid, twilio.authToken);
+  };
 
   constructor(
     private readonly jobs: DurableJobService,
@@ -85,6 +94,7 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     private readonly lifecycle: PhoneNumberLifecycleRelayService,
     private readonly database: Database,
     projects: LiveKitProjectResolver,
+    private readonly carrierCredentials: TelephonyCarrierCredentialResolver,
   ) {
     this.fallbackTransfers = new CallTransferService(database, projects);
   }
@@ -156,6 +166,15 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     await this.collectCarrierFacts();
     await this.relayLifecycle();
     await this.purgeSmsBodies(config.SMS_BODY_RETENTION_DAYS);
+    await this.priceSms();
+  }
+
+  /** What settled texts cost, from Twilio's own record. */
+  private async priceSms(): Promise<void> {
+    const swept = await collectSmsPrices(this.database.db, this.carrierCredentials, this.smsPrices);
+    if (swept.priced + swept.unavailable > 0) {
+      this.logger.log({ event: "sms_prices_collected", component: "telephony_maintenance_consumer", ...swept });
+    }
   }
 
   /** SMS bodies past retention are cleared; the rows (state, numbers, codes) stay. */
