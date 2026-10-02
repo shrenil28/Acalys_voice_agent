@@ -11,7 +11,7 @@ vi.mock("@/lib/api/phone-numbers", () => ({ phoneNumbersApi: mocks }));
 vi.mock("@/lib/api/catalog", () => ({ fetchProviderCatalog: catalogMocks.fetchProviderCatalog }));
 const row: AcalysPhoneNumber = { id: "pn_server", provider: "twilio", number: "+14155550123", label: "Support",
   smsEnabled: false, revision: 1, status: "requires_setup", hasProviderCredentials: true,
-  telephony: { status: "not_provisioned", failureCode: null },
+  telephony: { status: "not_provisioned", failureCode: null }, lifecycle: "connecting", release: null,
   inboundTarget: { kind: "none" }, fallbackDestination: "",
   server: { url: "", timeoutSeconds: 20, credentialId: null, headers: [], messages: [], networkPolicy: { staticEgressEnabled: false } },
   createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString() };

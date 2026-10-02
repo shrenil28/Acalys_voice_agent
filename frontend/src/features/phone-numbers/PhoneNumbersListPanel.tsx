@@ -1,12 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { ArrowUpRight, Plus, Search } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PhoneNumbersIcon } from "@/components/dashboard/icons";
 import { phoneProviderDef } from "./phone-number-providers";
 import type { AcalysPhoneNumber } from "@/types/acalys-phone-number";
 import { acalysDocsUrl } from "@/lib/product-links";
+import { LIFECYCLE_DOT, LIFECYCLE_LABELS } from "./phone-number-lifecycle";
 
 const MIN_WIDTH = 280;
 const MAX_WIDTH = 520;
@@ -20,6 +21,8 @@ type PhoneNumbersListPanelProps = {
   onSelect: (id: string) => void;
   onCreate: () => void;
   canCreate?: boolean;
+  /** Rendered below the list, inside its scroll area (the numbers still being released). */
+  footer?: ReactNode;
 };
 
 export function PhoneNumbersListPanel({
@@ -30,6 +33,7 @@ export function PhoneNumbersListPanel({
   onSelect,
   onCreate,
   canCreate = true,
+  footer = null,
 }: PhoneNumbersListPanelProps) {
   const [width, setWidth] = useState(DEFAULT_WIDTH);
   const [dragging, setDragging] = useState(false);
@@ -121,7 +125,7 @@ export function PhoneNumbersListPanel({
 
       <div className="hide-scrollbar grow overflow-y-auto p-3">
         {matches.length === 0 ? (
-          <div className="flex h-full w-full items-center justify-center">
+          <div className={cn("flex w-full items-center justify-center", !footer && "h-full")}>
             <p className="py-8 text-center text-sm leading-5 text-zinc-400">
               {numbers.length === 0
                 ? "No phone numbers found"
@@ -132,6 +136,7 @@ export function PhoneNumbersListPanel({
           <ul role="list">
             {matches.map((number) => {
               const def = phoneProviderDef(number.provider);
+              const state = LIFECYCLE_LABELS[number.lifecycle] ?? LIFECYCLE_LABELS.connecting;
               return (
                 <li key={number.id}>
                   <button
@@ -161,12 +166,20 @@ export function PhoneNumbersListPanel({
                         {number.label ? `${def.shortLabel} · ${number.number}` : def.shortLabel}
                       </span>
                     </span>
+
+                    <span
+                      title={state.label}
+                      className={cn("h-1.5 w-1.5 shrink-0 rounded-full", LIFECYCLE_DOT[state.tone])}
+                    >
+                      <span className="sr-only">{state.label}</span>
+                    </span>
                   </button>
                 </li>
               );
             })}
           </ul>
         )}
+        {footer}
       </div>
 
       {/* Drag handle sitting over the right border. */}

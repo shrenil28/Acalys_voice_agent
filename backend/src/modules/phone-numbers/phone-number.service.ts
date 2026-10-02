@@ -33,6 +33,7 @@ import {
 import { telephonyProviderSpec, telephonySupports } from "../telephony/providers/telephony-provider-specs.js";
 import { carrierApplicationBinding } from "../telephony/providers/telephony-provider-adapters.js";
 import { enqueueOutboundTrunkRefreshForAccountTx } from "../telephony/outbound/outbound-trunk-jobs.js";
+import { requeueBlockedReleasesTx } from "../telephony/number-release-jobs.js";
 import {
   assertCarrierVerifierIsReal,
   CARRIER_CREDENTIAL_VERIFIER,
@@ -90,6 +91,16 @@ export function presentPhoneNumber(row: Row, routing: PhoneNumberRouting = NO_RO
   return {
     id: row.id, provider: row.provider, number: row.number ?? row.sipUri ?? "", label: row.name,
     smsEnabled: row.smsEnabled, revision: row.revision, status: row.registrationStatus,
+    /** The one named state of this number (0139), derived by the database from the row. */
+    lifecycle: row.lifecycle,
+    /**
+     * Why the release has not finished, while it has not. `retryable` false means Acalys has
+     * stopped trying until the owner fixes the cause and asks again. A closed Acalys code.
+     */
+    release: row.releaseFailureCode === null ? null : {
+      failureCode: row.releaseFailureCode,
+      retryable: row.releaseFailureRetryable === true,
+    },
     inboundTarget: presentInboundTarget(row),
     fallbackDestination: row.fallbackDestination,
     // Header values are never echoed; the view carries names and order only.
@@ -126,7 +137,10 @@ export class PhoneNumberService {
   ) {}
 
   async list(orgId: string, query: PhoneNumberList) {
-    const filters: SQL[] = [eq(phoneNumbers.orgId, orgId), isNull(phoneNumbers.deletedAt)];
+    const filters: SQL[] = [eq(phoneNumbers.orgId, orgId)];
+    // Named lifecycles replace the not-removed filter: `releasing` and `release_blocked` are
+    // removed numbers, and the schema refuses `released`, so nothing released is ever listed.
+    filters.push(query.lifecycle ? inArray(phoneNumbers.lifecycle, query.lifecycle) : isNull(phoneNumbers.deletedAt));
     if (query.after) filters.push(lt(phoneNumbers.id, query.after));
     if (query.search) {
       const pattern = `%${query.search.replace(/[\\%_]/g, "\\$&")}%`;
@@ -643,6 +657,38 @@ export class PhoneNumberService {
         await enqueueOutboundTrunkRefreshForAccountTx(tx, orgId, row.telephonyProviderAccountId);
       }
       await this.event(tx, context, orgId, id, "phone_number.deleted");
+    });
+  }
+
+  /**
+   * Try a stuck release again, after its owner has fixed the cause.
+   *
+   * Only a `release_blocked` number: one still `releasing` is already being retried, and asking
+   * twice would queue a second teardown racing the first. Clearing the failure moves it back to
+   * `releasing` (the trigger records that) in the same transaction that queues the attempt.
+   */
+  async retryRelease(orgId: string, id: string, context: Context) {
+    return this.database.db.transaction(async (tx) => {
+      const [row] = await tx.select().from(phoneNumbers).where(and(
+        eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, id),
+        inArray(phoneNumbers.lifecycle, ["releasing", "release_blocked"]),
+      )).for("update");
+      if (!row) throw Errors.notFound("phone_number");
+      if (row.lifecycle !== "release_blocked") {
+        throw new ApiError(409, "PHONE_NUMBER_RELEASE_NOT_BLOCKED", "This number's release is already in progress.");
+      }
+      const queued = await requeueBlockedReleasesTx(tx, orgId, { numberId: id });
+      if (queued.length === 0) {
+        throw new ApiError(409, "PHONE_NUMBER_RELEASE_NOT_BLOCKED", "This number's release is already in progress.");
+      }
+      const [next] = await tx.select().from(phoneNumbers)
+        .where(and(eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, id)));
+      await tx.insert(auditEvents).values({ id: newId("audit"), orgId,
+        actorType: context.principal.authType === "session" ? "user" : "api_key",
+        actorId: context.principal.actorId, action: "phone_number.release_retried", resourceType: "phone_number",
+        resourceId: id, requestId: context.requestId, metadata: { previousCode: row.releaseFailureCode },
+      });
+      return presentPhoneNumber(next!);
     });
   }
 

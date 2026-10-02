@@ -1215,9 +1215,121 @@ applies some form of this rule.
 ### T7 — Messaging and number lifecycle
 
 - [ ] Number search, purchase/import, assignment, release, and porting states.
+  - [x] Slice 1, number lifecycle (2026-10-02). Unticked parent: search and purchase are slice 5,
+    porting is out of scope. See "T7 design" below for the state list.
+    - **Database (0139).** `phone_numbers.lifecycle` is a STORED generated column over the row
+      (`connecting`, `active`, `action_required`, `failing`, `releasing`, `release_blocked`,
+      `released`, `unmanaged`; deletion outranks carrier status). `release_failure_code` and
+      `release_failure_retryable` exist only on an unfinished release (CHECK). An AFTER trigger
+      writes every change into `phone_number_lifecycle_transitions`; a constraint trigger keeps
+      `released` terminal and lets `releasing` reach only `released`.
+    - **Events.** Changed from the design: the trigger does not write the outbox (that would
+      break the single typed writer and its test). The telephony worker relays transitions
+      (`SKIP LOCKED`, marked relayed in the same transaction) into `phone_number.lifecycle_changed`
+      (customer-visible, owner decision) plus an audit row. Payload: `{id, from, to, code, sequence,
+      occurredAt}`, with no number text.
+    - **Release.** The teardown worker records why an attempt did not finish (closed codes; a
+      `:detail` suffix is folded in). A non-retryable failure is `release_blocked`, which used to be a
+      dead letter nobody could see. `POST /phone-numbers/{id}/release-retry` (only when blocked, and
+      only without a live teardown job) and replacing the account's credentials both queue a new
+      attempt.
+    - **API and dashboard.** `lifecycle` and `release` are on every number. A `lifecycle=` list filter
+      (comma list; `released` is refused); the default list is unchanged, so existing fields and the
+      frontend's `telephony` block are untouched. The Phone Numbers list shows a lifecycle dot per
+      number and a "Being released" section (only when one exists) that says what callers hear,
+      why, and offers "Retry release".
+    - **Tests.** Unit (schema filter, presenter keys, migration contract, code folding), integration
+      (`livekit-sip-provisioning`: full journey, relay idempotency, refusals, DB invariants;
+      `telephony-provider-accounts`: credential replacement requeues once), frontend behaviour
+      (`ReleasingNumbers`). Re-run green: phone-number-management, phone-number-routing,
+      provider-account-health, outbound-trunk-bindings, outbound-calling, carrier-application,
+      outbound-trunk-reconciler, provider-account-migration.
+    - **Not done.** Not yet looked at in a browser. `suspended` waits on an operator role (T8).
 - [ ] SMS/MMS send, receive, delivery events, opt-out enforcement, and country compliance.
 - [ ] Fallback destination semantics.
 - [ ] Emergency calling and regulated-number policies explicitly supported or explicitly refused.
+
+#### T7 design (2026-10-02)
+
+**Owner decisions (2026-10-02).** Lifecycle event customer-visible; fallback passes the transfer
+gate; fallback used pre-answer and on runtime failure before the Assistant speaks; emergency and
+regulated-number policy approved as written, plus calling-hour windows per destination country
+(US TCPA 8am–9pm, India TRAI 9am–9pm), configurable per organization (default to be confirmed).
+
+**References checked.** Vapi phone numbers carry `status` active / activating / blocked, and use
+`fallbackDestination` only when no Assistant or Squad is set or the assistant-request webhook
+fails. Telnyx numbers carry purchase-pending/failed, port-pending/failed, active, emergency-only,
+port-out-pending, ported-out, requirement-info-*, provision-pending, deleted. Twilio porting uses
+in-review, waiting-for-signature, in-progress, completed, canceled, action-required.
+
+**Found while reading the code (verified on 597b538).**
+- A number's state is spread over `registration_status`, `carrier_provisioning_status`,
+  `deleted_at`, `deletion_requested_at` and `deprovisioned_at`; nothing names the lifecycle.
+- A deleted number vanishes from every list at once (`deleted_at IS NULL`). When teardown is then
+  blocked (for example the credential may not change the number), the reason exists only on a
+  dead-letter job: the customer cannot see that their carrier still points at Acalys and that
+  callers are being rejected.
+- `fallback_destination` is stored and validated as E.164 and is read by nothing at call time.
+- Emergency short codes are unreachable as dialled E.164 only because the E.164 regex needs 7+
+  digits; they fail as `not_e164`, not as a stated refusal. A transfer SIP URI such as
+  `sip:911@customer-pbx` passes `normalizeTransferSipUri`, so a REFER could hand a caller to an
+  emergency code through the customer's PBX.
+
+**Slice 1: number lifecycle.**
+- One closed `lifecycle` on every number, a Postgres `GENERATED ALWAYS ... STORED` column over the
+  row's own columns, so it cannot drift from them and needs no second writer: `connecting`
+  (carrier `not_provisioned`/`pending`), `active` (carrier `ready`, evidence-checked),
+  `action_required` (carrier `requires_setup`, customer can fix), `failing` (carrier `failed`,
+  Acalys is retrying), `releasing` (deletion requested, teardown not done), `released`
+  (deprovisioned, terminal), `unmanaged` (pre-registration `legacy` rows).
+- New `release_failure_code` on the number (closed codes from the teardown outcome), so a blocked
+  release is visible: `releasing` with a code is "release stuck". Cleared only by completion.
+- Transitions are already enforced by the existing guards (deletion intent and deprovision
+  evidence immutable, no restore); a migration test walks every pair and proves `released` is
+  terminal and `releasing` only reaches `released`.
+- One `phone_number.lifecycle_changed` event `{id, from, to, code}` and audit row per change,
+  written by an AFTER UPDATE trigger into the outbox and audit tables, so no write site can forget it.
+- API: `lifecycle` and `releaseFailureCode` on the number; list gains a `lifecycle` filter, and the
+  default list stays as it is (no deleted rows) so API clients see no change. Dashboard: a plain-language
+  lifecycle chip on each number, and a "Being released" section shown only when a release is
+  pending or stuck, saying what callers hear and what to do.
+- Out of scope, explicitly: purchase (slice 5), porting (a number is imported once the carrier has
+  ported it; no porting states are invented without a source to set them), and `suspended` (needs
+  a platform-operator role, which does not exist yet; lands with T8 operator tooling).
+
+**Slice 2: fallback destination.**
+- Used when admission refuses a call that a person could still take: `number_not_routed`,
+  `route_target_missing`, `route_target_unpublished`, `organization_concurrency_exhausted`, and
+  `concurrency_invariant_missing` (Acalys' fault, the caller is still helped). Never used for
+  `number_unknown` / `number_not_registered` (no organization to act for) or a webhook that
+  fails authentication.
+- Webhook carriers forward before answer with their own document (TwiML `<Dial>`, Plivo/Vobiz
+  `<Dial><Number>`, Cloudonix CXML `<Dial>`, Vonage NCCO `connect`, Telnyx Call Control
+  `transfer`); trunk-first carriers (Exotel, Asterisk) already have the caller in a LiveKit room,
+  so the room is handed over with a SIP transfer or the existing T5 dial path.
+- After answer, a runtime that cannot start or dies before the Assistant speaks transfers the
+  caller to the fallback through the T5 transfer service. A failed transfer Tool keeps its own
+  plan (`fallbackMessage`, `endCallIfTransferFails`); the number fallback is never a second,
+  surprise transfer target.
+- A fallback is an outbound leg, so it passes the same gate as a transfer (`reserveTransferTx`:
+  outbound enabled, country allowlist, blocked ranges, rate, daily minutes). If the gate refuses,
+  the original disposition (reject/busy) is returned, with the code recorded.
+- Save-time refusals with clear codes: the number itself, another number of the same
+  organization, a blocked range, an emergency code (slice 3). Call-time: a fallback that is any
+  active Acalys number is skipped (`fallback_loop`) so two numbers cannot forward to each other.
+- Proof: for every carrier and every refusal code, the response is a terminal document (forward,
+  reject or busy); no branch leaves a caller ringing. Fallback outcome is recorded on the admission.
+
+**Slice 3: emergency calling and regulated numbers.**
+- Acalys is not an emergency-calling service; this is stated in the dashboard and docs.
+- Refused with `EMERGENCY_NUMBER_REFUSED` / `transfer_destination_emergency` /
+  `fallback_destination_emergency`, on outbound dials, transfer destinations (phone and SIP user
+  part), fallbacks and the Vapi importer: an exact-match table per country (for example +1 911/933,
+  +91 112/100/101/102/108, +44 999/112, EU 112, +61 000/112), never a prefix that could swallow a
+  real subscriber number, plus the NANP `+1911`/`+1933` prefixes (N11 is never an area code).
+- Regulated-number policy stated per country (US/CA, IN, UK, EU): Acalys does not scrub DNC/NCPR
+  lists, does not certify TCPA/TRAI consent and does not register DLT/10DLC senders for voice;
+  these remain the customer's responsibility. Calling-hour windows are enforced (owner decision).
 
 ### T8 — SaaS operations and production acceptance
 

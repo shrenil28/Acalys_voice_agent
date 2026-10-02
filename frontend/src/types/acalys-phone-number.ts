@@ -57,6 +57,18 @@ export type PhoneNumberServer = {
 /** Subscribing to this makes a number's server the last destination for Function Tool calls. */
 export const TOOL_CALLS_RUNTIME_MESSAGE = "runtime.tool.calls.requested";
 
+/**
+ * A number's one named state, derived by the server from its records. `releasing` and
+ * `release_blocked` numbers are removed ones still being detached from the carrier; they are
+ * listed only when asked for by name.
+ */
+export type PhoneNumberLifecycle =
+  | "connecting" | "active" | "action_required" | "failing"
+  | "releasing" | "release_blocked" | "released" | "unmanaged";
+
+/** Why an unfinished release has not completed; `retryable` false means it waits for the owner. */
+export type PhoneNumberRelease = { failureCode: string; retryable: boolean };
+
 export type AcalysPhoneNumber = PhoneNumberDraft & {
   id: string;
   createdAt: string;
@@ -77,6 +89,8 @@ export type AcalysPhoneNumber = PhoneNumberDraft & {
    * no request arrives, nothing logs, and the only symptom is a phone that does not ring.
    */
   telephony: PhoneNumberTelephonyState;
+  lifecycle: PhoneNumberLifecycle;
+  release: PhoneNumberRelease | null;
 };
 
 export type PhoneNumberTelephonyStatus =

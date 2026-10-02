@@ -14,6 +14,7 @@ import { ImportPhoneNumberModal } from "./ImportPhoneNumberModal";
 import { PhoneNumbersListPanel } from "./PhoneNumbersListPanel";
 import { PhoneNumberDetail } from "./PhoneNumberDetail";
 import { ProviderAccountsPanel } from "./ProviderAccountsPanel";
+import { ReleasingNumbers } from "./ReleasingNumbers";
 import { useAuth } from "@/features/auth/AuthProvider";
 import { usePhoneNumbers } from "@/features/phone-numbers/use-phone-numbers";
 
@@ -64,6 +65,7 @@ function OrganizationPhoneNumbers({ canWrite }: { canWrite: boolean }) {
           onQueryChange={setQuery}
           onSelect={(id) => { setSelectedId(id); setShowAccounts(false); }}
           onCreate={() => { if (canWrite && hydrated && !working) setModalOpen(true); }}
+          footer={hydrated ? <ReleasingNumbers refreshKey={numbers} canWrite={canWrite} /> : null}
         />
       ) : null}
 

@@ -16,6 +16,7 @@ import { TelephonyMaintenanceConsumer } from "./telephony-maintenance.consumer.j
 import { TelephonyProvisioningService } from "./telephony-provisioning.service.js";
 import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
 import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.service.js";
+import { PhoneNumberLifecycleRelayService } from "./phone-number-lifecycle-relay.service.js";
 import { OutboundTrunkBindingService } from "./outbound/outbound-trunk-binding.service.js";
 import { CarrierApplicationService } from "./carrier-application/carrier-application.service.js";
 import { TelnyxCallControlService } from "./telnyx-call-control.service.js";
@@ -72,6 +73,7 @@ import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accoun
     TelnyxCallControlService,
     LiveKitSipIpTrunkService,
     TelephonyMaintenanceConsumer,
+    PhoneNumberLifecycleRelayService,
     InboundCallbackService,
     CarrierEventLedgerService,
     CarrierWebhookNonceService,

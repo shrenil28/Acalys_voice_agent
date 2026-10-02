@@ -24,6 +24,7 @@ import { LiveKitSipIpTrunkService } from "./livekit-sip-ip-trunk.service.js";
 import { ApiError } from "../../common/errors/api-error.js";
 import { OutboundTrunkBindingService } from "./outbound/outbound-trunk-binding.service.js";
 import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.service.js";
+import { PhoneNumberLifecycleRelayService } from "./phone-number-lifecycle-relay.service.js";
 
 /**
  * The process that keeps telephony configuration true.
@@ -39,6 +40,7 @@ import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.servi
  *    then never bridged.
  * 4. Purging carrier ledger events and callback nonces past their retention.
  * 5. Reading ended phone Calls' carrier records: final duration, answered-by and price.
+ * 6. Relaying phone-number lifecycle transitions into the outbox and the audit log.
  *
  * ## Why none of this is a `setInterval` in the API
  *
@@ -68,6 +70,7 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     private readonly applications: CarrierApplicationService,
     private readonly telnyx: TelnyxCallControlService,
     private readonly ipTrunks: LiveKitSipIpTrunkService,
+    private readonly lifecycle: PhoneNumberLifecycleRelayService,
   ) {}
 
   onModuleDestroy(): void {
@@ -134,6 +137,20 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     await this.settleUnbridged(config.TELEPHONY_BRIDGE_SETTLE_TIMEOUT_SECONDS);
     await this.purgeCarrierEvents();
     await this.collectCarrierFacts();
+    await this.relayLifecycle();
+  }
+
+  /** Drains every pending transition, a bounded batch at a time, so a burst never lags a tick behind. */
+  private async relayLifecycle(): Promise<void> {
+    let relayed = 0;
+    for (let batch = 0; batch < 10; batch += 1) {
+      const count = await this.lifecycle.relay(200);
+      relayed += count;
+      if (count < 200) break;
+    }
+    if (relayed > 0) {
+      this.logger.log({ event: "phone_number_lifecycle_relayed", component: "telephony_maintenance_consumer", relayed });
+    }
   }
 
   private async collectCarrierFacts(): Promise<void> {

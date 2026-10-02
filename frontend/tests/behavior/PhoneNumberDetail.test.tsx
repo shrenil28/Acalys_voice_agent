@@ -63,6 +63,8 @@ function numberRow(overrides: Partial<AcalysPhoneNumber> = {}): AcalysPhoneNumbe
     status: "requires_setup",
     hasProviderCredentials: true,
     telephony: { status: "not_provisioned", failureCode: null },
+    lifecycle: "connecting",
+    release: null,
     inboundTarget: { kind: "none" },
     fallbackDestination: "",
     server: { url: "", timeoutSeconds: 20, credentialId: null, headers: [], messages: [], networkPolicy: { staticEgressEnabled: false } },

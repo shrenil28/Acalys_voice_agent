@@ -17,6 +17,8 @@ export const PHONE_NUMBER_PATHS: Record<string, any> = {
       { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100, default: 100 } },
       { name: "after", in: "query", schema: { type: "string", maxLength: 100 } },
       { name: "search", in: "query", schema: { type: "string", maxLength: 120 } },
+      { name: "lifecycle", in: "query", description: "Comma-separated lifecycles to list. Absent lists every number not removed; `releasing` and `release_blocked` numbers are listed only when named. `released` is not listable.",
+        schema: { type: "string", maxLength: 200, example: "releasing,release_blocked" } },
     ], responses: { ...errors, "200": { description: "Page of registrations", content: { "application/json": { schema: {
       type: "object", required: ["items", "nextCursor"], additionalProperties: false, properties: {
         items: { type: "array", items: { $ref: "#/components/schemas/PhoneNumberRegistration" } },
@@ -28,6 +30,14 @@ export const PHONE_NUMBER_PATHS: Record<string, any> = {
       parameters: [{ name: "Idempotency-Key", in: "header", required: true, schema: { type: "string", minLength: 1, maxLength: 255 } }],
       requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/PhoneNumberRegistrationInput" } } } },
       responses: { ...errors, "201": response("Registered, awaiting provider routing"), "400": error("Missing Idempotency-Key"), "409": error("Duplicate number, unavailable provider operation, or idempotency conflict") },
+    },
+  },
+  "/dashboard/v1/phone-numbers/{id}/release-retry": {
+    post: { ...common, summary: "Try a blocked release again",
+      description: "Accepted only while the number's lifecycle is release_blocked: Acalys stopped trying to remove its configuration from the carrier and is waiting for the owner to fix the cause (for example, credentials allowed to change the number). Clears the failure, returns the number to releasing and queues one teardown attempt. Requires phone_number:write.",
+      parameters: [id],
+      responses: { ...errors, "202": { description: "Release queued", content: { "application/json": { schema: { $ref: "#/components/schemas/PhoneNumberRegistration" } } } },
+        "409": error("PHONE_NUMBER_RELEASE_NOT_BLOCKED: the release is already in progress") },
     },
   },
   "/dashboard/v1/phone-numbers/{id}": {
@@ -58,11 +68,24 @@ export const PHONE_NUMBER_SCHEMAS: Record<string, any> = {
   PhoneNumberRegistration: {
     type: "object", additionalProperties: false,
     required: ["id", "provider", "number", "label", "smsEnabled", "revision", "status", "inboundTarget",
-      "fallbackDestination", "server", "hasProviderCredentials", "telephony", "providerAccountId", "createdAt", "updatedAt"],
+      "fallbackDestination", "server", "hasProviderCredentials", "telephony", "providerAccountId", "lifecycle", "release", "createdAt", "updatedAt"],
     properties: {
       id: { type: "string" }, provider: { type: "string" }, number: { type: "string" }, label: { type: "string" },
       smsEnabled: { type: "boolean" }, revision: { type: "integer", minimum: 1 },
       status: { type: "string", enum: ["legacy", "requires_setup"] },
+      lifecycle: {
+        type: "string",
+        enum: ["connecting", "active", "action_required", "failing", "releasing", "release_blocked", "released", "unmanaged"],
+        description: "The number's one named state, derived by Acalys from its records. connecting: being configured with the carrier. active: the carrier delivers its calls to Acalys. action_required: the owner must fix something (see telephony.failureCode). failing: Acalys could not configure it and is retrying. releasing: removed, and Acalys is removing its configuration from the carrier; calls are rejected meanwhile. release_blocked: that removal needs the owner (see release). unmanaged: an early registration without carrier credentials. Changes are published as phone_number.lifecycle_changed.",
+      },
+      release: {
+        type: ["object", "null"], additionalProperties: false, required: ["failureCode", "retryable"],
+        description: "Why an unfinished release has not completed. Null otherwise.",
+        properties: {
+          failureCode: { type: "string", description: "Acalys' own closed vocabulary; never carrier text." },
+          retryable: { type: "boolean", description: "False: Acalys has stopped trying until the owner fixes the cause and calls release-retry." },
+        },
+      },
       inboundTarget: { $ref: "#/components/schemas/PhoneNumberInboundTarget" },
       fallbackDestination: { type: "string", description: "E.164 address used when the routed target cannot take the call. Empty means the call is refused rather than transferred somewhere nobody chose." },
       server: { $ref: "#/components/schemas/PhoneNumberServer" },

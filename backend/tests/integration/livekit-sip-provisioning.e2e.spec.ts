@@ -1062,6 +1062,151 @@ describe.sequential("livekit sip provisioning", () => {
     });
   });
 
+  describe("the number lifecycle (0139)", () => {
+    const http = () => app.getHttpAdapter().getInstance();
+    const lifecycleOf = async (id: string) => {
+      const [row] = await sql<Array<{ lifecycle: string; release_failure_code: string | null }>>`
+        SELECT lifecycle, release_failure_code FROM phone_numbers WHERE id = ${id}
+      `;
+      return row!;
+    };
+    const transitions = async (id: string) => sql<Array<Record<string, any>>>`
+      SELECT from_state, to_state, code, relayed_at FROM phone_number_lifecycle_transitions
+       WHERE phone_number_id = ${id} ORDER BY id
+    `;
+
+    it("names every state from registration to release, records each change once, and relays it", async () => {
+      const owner = await signup(app, "lifecycle-owner@example.com", "Lifecycle Org");
+      const [org] = await sql<{ id: string }[]>`SELECT id FROM organizations WHERE name = 'Lifecycle Org' LIMIT 1`;
+      const orgId = org!.id;
+      const numberId = await registerNumber(orgId, "+14155551091");
+      expect((await lifecycleOf(numberId)).lifecycle).toBe("connecting");
+
+      expect((await provisioning.provisionNumber(orgId, numberId)).ready).toBe(true);
+      expect((await lifecycleOf(numberId)).lifecycle).toBe("active");
+
+      const deleted = await http().inject({ method: "DELETE", url: `/dashboard/v1/phone-numbers/${numberId}`,
+        headers: { cookie: owner.cookie, "if-match": '"1"' } });
+      expect(deleted.statusCode).toBe(204);
+      expect((await lifecycleOf(numberId)).lifecycle).toBe("releasing");
+
+      // The carrier refuses: the release cannot finish, and the number says why.
+      carrier.refuse = "permission";
+      await app.get(TelephonyMaintenanceConsumer).runOnce("lifecycle-blocked");
+      expect(await lifecycleOf(numberId)).toEqual({
+        lifecycle: "release_blocked", release_failure_code: "carrier_release_permission_denied",
+      });
+
+      // Removed numbers stay out of the ordinary list, and appear only when asked for by name.
+      const plain = json<{ items: Array<{ id: string }> }>(await http().inject({ method: "GET",
+        url: "/dashboard/v1/phone-numbers", headers: { cookie: owner.cookie } }));
+      expect(plain.items.map((item) => item.id)).not.toContain(numberId);
+      const releasing = await http().inject({ method: "GET",
+        url: "/dashboard/v1/phone-numbers?lifecycle=releasing,release_blocked", headers: { cookie: owner.cookie } });
+      expect(releasing.statusCode).toBe(200);
+      const listed = json<{ items: Array<Record<string, any>> }>(releasing).items.find((item) => item.id === numberId);
+      expect(listed).toMatchObject({
+        lifecycle: "release_blocked",
+        release: { failureCode: "carrier_release_permission_denied", retryable: false },
+      });
+      expect(JSON.stringify(listed)).not.toContain("12345678901234567890123456789012");
+      expect((await http().inject({ method: "GET", url: "/dashboard/v1/phone-numbers?lifecycle=released",
+        headers: { cookie: owner.cookie } })).statusCode).toBe(422);
+
+      // The owner fixes the cause and asks again: back to releasing, one new job, then released.
+      carrier.refuse = "none";
+      const retried = await http().inject({ method: "POST", url: `/dashboard/v1/phone-numbers/${numberId}/release-retry`,
+        headers: { cookie: owner.cookie } });
+      expect(retried.statusCode).toBe(202);
+      expect(json<Record<string, any>>(retried)).toMatchObject({ lifecycle: "releasing", release: null });
+      const again = await http().inject({ method: "POST", url: `/dashboard/v1/phone-numbers/${numberId}/release-retry`,
+        headers: { cookie: owner.cookie } });
+      expect(again.statusCode).toBe(409);
+      expect(json<{ error: { code: string } }>(again).error.code).toBe("PHONE_NUMBER_RELEASE_NOT_BLOCKED");
+      const [{ count }] = await sql<[{ count: number }]>`
+        SELECT count(*)::int AS count FROM durable_jobs
+         WHERE kind = 'telephony.number.deprovision' AND payload->>'phoneNumberId' = ${numberId}
+           AND state = 'pending'
+      `;
+      expect(count).toBe(1);
+
+      await app.get(TelephonyMaintenanceConsumer).runOnce("lifecycle-released");
+      expect(await lifecycleOf(numberId)).toEqual({ lifecycle: "released", release_failure_code: null });
+
+      const history = await transitions(numberId);
+      const path = history.map((row) => `${row.from_state ?? "-"}>${row.to_state}`);
+      expect(path[0]).toBe("->connecting");
+      expect(path.slice(-4)).toEqual([
+        "active>releasing", "releasing>release_blocked", "release_blocked>releasing", "releasing>released",
+      ]);
+      expect(path).toEqual(expect.arrayContaining(["connecting>active", "active>releasing",
+        "releasing>release_blocked", "release_blocked>releasing", "releasing>released"]));
+      expect(path.indexOf("releasing>release_blocked")).toBeLessThan(path.indexOf("release_blocked>releasing"));
+      expect(path.at(-1)).toBe("releasing>released");
+      expect(history.find((row) => row.to_state === "release_blocked")!.code).toBe("carrier_release_permission_denied");
+
+      // Relay: one customer event and one audit row per transition, identifiers and codes only.
+      await app.get(TelephonyMaintenanceConsumer).runOnce("lifecycle-relay");
+      expect((await transitions(numberId)).every((row) => row.relayed_at !== null)).toBe(true);
+      const events = await sql<Array<{ payload: Record<string, unknown> }>>`
+        SELECT payload FROM outbox_events
+         WHERE event_type = 'phone_number.lifecycle_changed' AND aggregate_id = ${numberId}
+         ORDER BY (payload->>'sequence')::bigint
+      `;
+      expect(events.map((event) => `${event.payload.from ?? "-"}>${event.payload.to}`)).toEqual(path);
+      for (const event of events) {
+        expect(Object.keys(event.payload).sort()).toEqual(["code", "from", "id", "occurredAt", "sequence", "to"]);
+        expect(JSON.stringify(event.payload)).not.toContain("+14155551091");
+      }
+      const [{ audits }] = await sql<[{ audits: number }]>`
+        SELECT count(*)::int AS audits FROM audit_events
+         WHERE action = 'phone_number.lifecycle_changed' AND resource_id = ${numberId}
+      `;
+      expect(audits).toBe(path.length);
+      // Relaying twice emits nothing new.
+      await app.get(TelephonyMaintenanceConsumer).runOnce("lifecycle-relay-again");
+      const [{ total }] = await sql<[{ total: number }]>`
+        SELECT count(*)::int AS total FROM outbox_events
+         WHERE event_type = 'phone_number.lifecycle_changed' AND aggregate_id = ${numberId}
+      `;
+      expect(total).toBe(path.length);
+    });
+
+    it("refuses to retry a release that is not blocked, or a number of another organization", async () => {
+      const owner = await signup(app, "lifecycle-other@example.com", "Lifecycle Other Org");
+      const [org] = await sql<{ id: string }[]>`SELECT id FROM organizations WHERE name = 'Lifecycle Other Org' LIMIT 1`;
+      const live = await registerNumber(org!.id, "+14155551092");
+      const foreign = await registerNumber(platformOrgId, "+14155551093");
+      for (const id of [live, foreign, "pn_missing"]) {
+        const response = await http().inject({ method: "POST", url: `/dashboard/v1/phone-numbers/${id}/release-retry`,
+          headers: { cookie: owner.cookie } });
+        expect(response.statusCode).toBe(404);
+      }
+    });
+
+    it("holds the lifecycle invariants in the database itself", async () => {
+      const numberId = await registerNumber(platformOrgId, "+14155551094");
+      // Generated: no writer can set it.
+      await expect(sql`UPDATE phone_numbers SET lifecycle = 'active' WHERE id = ${numberId}`).rejects.toThrow();
+      // A release failure belongs only to an unfinished release.
+      await expect(sql`
+        UPDATE phone_numbers SET release_failure_code = 'x', release_failure_retryable = false WHERE id = ${numberId}
+      `).rejects.toThrow(/phone_numbers_release_failure_chk/);
+      await expect(sql`
+        INSERT INTO phone_number_lifecycle_transitions (org_id, phone_number_id, from_state, to_state)
+        VALUES (${platformOrgId}, ${numberId}, 'active', 'active')
+      `).rejects.toThrow(/phone_number_lifecycle_transitions_states_chk/);
+      // A released number stays released whatever else is written to it.
+      await sql`UPDATE phone_numbers SET deleted_at = clock_timestamp(), deletion_requested_at = clock_timestamp(),
+                 revision = revision + 1 WHERE id = ${numberId}`;
+      await sql`UPDATE phone_numbers SET deprovisioned_at = clock_timestamp(), provider_secret_ciphertext = NULL,
+                 provider_secret_iv = NULL, provider_secret_tag = NULL, provider_secret_key_version = NULL WHERE id = ${numberId}`;
+      await sql`UPDATE phone_numbers SET carrier_provisioning_status = 'failed' WHERE id = ${numberId}`;
+      expect((await lifecycleOf(numberId)).lifecycle).toBe("released");
+      expect((await transitions(numberId)).map((row) => row.to_state)).toEqual(["connecting", "releasing", "released"]);
+    });
+  });
+
   describe("the worker that keeps all of this true", () => {
     it("enqueues provisioning atomically when a number is registered", async () => {
       const owner = await signup(app, "sip-worker@example.com", "Worker Org");

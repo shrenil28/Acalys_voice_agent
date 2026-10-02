@@ -60,6 +60,13 @@ describe("Phone number registration boundary", () => {
   it("bounds list queries and accepts historical cursor identities", () => {
     expect(PhoneNumberListSchema.parse({ after: "phone_fixture_1" })).toMatchObject({ limit: 100 });
     for (const limit of [0, 101, "NaN", 1.5]) expect(PhoneNumberListSchema.safeParse({ limit }).success).toBe(false);
+    // Lifecycle filter: a deduplicated closed list; `released` is never listable.
+    expect(PhoneNumberListSchema.parse({ lifecycle: "releasing, release_blocked,releasing" }).lifecycle)
+      .toEqual(["releasing", "release_blocked"]);
+    expect(PhoneNumberListSchema.parse({}).lifecycle).toBeUndefined();
+    for (const lifecycle of ["released", "", "active,bogus", "ACTIVE"]) {
+      expect(PhoneNumberListSchema.safeParse({ lifecycle }).success).toBe(false);
+    }
   });
 
   it("binds encrypted credentials to the exact tenant and number, with rotation coverage", () => {
@@ -86,17 +93,20 @@ describe("Phone number registration boundary", () => {
       carrierObservedRevision: null, carrierFailureCode: null, carrierReconciledAt: null,
       carrierOwnedVoiceUrl: null, carrierOwnedStatusCallback: null, carrierOwnedConnectionId: null,
       telephonySipBindingId: null, deletionRequestedAt: null, deprovisionedAt: null,
-      telephonyProviderAccountId: null,
+      telephonyProviderAccountId: null, releaseFailureCode: null, releaseFailureRetryable: null,
+      lifecycle: "connecting",
       deletedAt: null, createdAt: new Date(0), updatedAt: new Date(0) });
     expect(presented.hasProviderCredentials).toBe(true);
     // Reachability is reported, and it is a different answer from `status`. A number can hold
     // credentials and still be unreachable because its carrier webhook names another vendor.
     expect(presented.telephony).toEqual({ status: "not_provisioned", failureCode: null, routing: { sipHost: null, trunkSid: null } });
+    expect(presented.lifecycle).toBe("connecting");
+    expect(presented.release).toBeNull();
     // Pinned deliberately: a key appearing here that nobody added on purpose is how secret
     // material or tenant identity reaches a response. `inboundTarget` and `fallbackDestination`
     // are configuration the customer wrote and must be able to read back; neither carries a
     // secret, and the header VALUES behind `server` are not presented at all.
-    expect(Object.keys(presented).sort()).toEqual(["createdAt", "fallbackDestination", "hasProviderCredentials", "id", "inboundTarget", "label", "number", "provider", "providerAccountId", "revision", "server", "smsEnabled", "status", "telephony", "updatedAt"].sort());
+    expect(Object.keys(presented).sort()).toEqual(["createdAt", "fallbackDestination", "hasProviderCredentials", "id", "inboundTarget", "label", "lifecycle", "number", "provider", "providerAccountId", "release", "revision", "server", "smsEnabled", "status", "telephony", "updatedAt"].sort());
   });
 
   it("limits credential-bearing registration to owners and admins", () => {

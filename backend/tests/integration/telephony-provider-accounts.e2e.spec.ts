@@ -356,4 +356,56 @@ describe.sequential("versioned encrypted telephony provider accounts", () => {
     expect(rotated.json().secretVersion).toBe(2);
     expect((await resolver.resolve(orgId, id, "exotel", 2)).credentials).toEqual({ ...exotel, apiToken: "exotel-api-token-rotated" });
   });
+
+  it("puts the account's blocked releases back to work when its credentials are replaced", async () => {
+    const releaseSid = `AC${"c".repeat(32)}`;
+    const created = await request("POST", endpoint, {
+      provider: "twilio", name: "Release Twilio", credentials: { accountSid: releaseSid, authToken: firstToken },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const id = created.json().id as string;
+    const blocked = "pn_releaseblocked1";
+    const healthy = "pn_releasehealthy1";
+    await db`
+      INSERT INTO phone_numbers (id, org_id, provider, number, name, registration_status,
+                                 telephony_provider_account_id, deleted_at, deletion_requested_at,
+                                 release_failure_code, release_failure_retryable)
+      VALUES (${blocked}, ${orgId}, 'twilio', '+14155553001', 'Old line', 'requires_setup', ${id},
+              clock_timestamp(), clock_timestamp(), 'carrier_release_permission_denied', false),
+             (${healthy}, ${orgId}, 'twilio', '+14155553002', 'Live line', 'requires_setup', ${id},
+              NULL, NULL, NULL, NULL)
+    `;
+    await db`INSERT INTO durable_jobs (id, org_id, kind, payload, state, max_attempts, completed_at, created_at)
+             VALUES ('job_releasedead1', ${orgId}, 'telephony.number.deprovision',
+                     ${db.json({ phoneNumberId: blocked })}, 'dead_letter', 100, clock_timestamp(),
+                     clock_timestamp() - interval '1 hour')`;
+    const before = await db<{ lifecycle: string }[]>`SELECT lifecycle FROM phone_numbers WHERE id = ${blocked}`;
+    expect(before[0]!.lifecycle).toBe("release_blocked");
+
+    const rotated = await request("POST", `${endpoint}/${id}/rotate`, {
+      provider: "twilio", credentials: { accountSid: releaseSid, authToken: secondToken },
+    });
+    expect(rotated.statusCode, rotated.body).toBe(200);
+
+    const rows = await db<{ id: string; lifecycle: string; release_failure_code: string | null }[]>`
+      SELECT id, lifecycle, release_failure_code FROM phone_numbers WHERE id IN (${blocked}, ${healthy}) ORDER BY id`;
+    expect(rows).toEqual([
+      { id: blocked, lifecycle: "releasing", release_failure_code: null },
+      { id: healthy, lifecycle: "connecting", release_failure_code: null },
+    ]);
+    const jobs = await db<{ state: string }[]>`
+      SELECT state FROM durable_jobs WHERE kind = 'telephony.number.deprovision'
+         AND payload->>'phoneNumberId' = ${blocked} ORDER BY created_at`;
+    expect(jobs.map((job) => job.state)).toEqual(["dead_letter", "pending"]);
+
+    // A second replacement while that attempt is queued queues nothing more.
+    const again = await request("POST", `${endpoint}/${id}/rotate`, {
+      provider: "twilio", credentials: { accountSid: releaseSid, authToken: firstToken },
+    });
+    expect(again.statusCode, again.body).toBe(200);
+    const after = await db<{ count: number }[]>`
+      SELECT count(*)::int AS count FROM durable_jobs WHERE kind = 'telephony.number.deprovision'
+         AND payload->>'phoneNumberId' = ${blocked}`;
+    expect(after[0]!.count).toBe(2);
+  });
 });

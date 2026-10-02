@@ -12,6 +12,7 @@ import {
   telephonyProviderAccounts,
 } from "../../common/db/schema.js";
 import { enqueueOutboundTrunkRefreshForAccountTx } from "../telephony/outbound/outbound-trunk-jobs.js";
+import { requeueBlockedReleasesTx } from "../telephony/number-release-jobs.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { newId } from "../../common/security/ids.js";
@@ -402,6 +403,9 @@ export class TelephonyProviderAccountService {
       // host or password): every live outbound binding converges on it now rather than waiting
       // for the periodic sweep.
       await enqueueOutboundTrunkRefreshForAccountTx(tx, orgId, id);
+      // New credentials are the usual fix for a release the old ones could not perform, so the
+      // account's blocked releases try again under them instead of waiting for a person to ask.
+      await requeueBlockedReleasesTx(tx, orgId, { accountId: id });
       await emitPlatformEvent(tx, {
         orgId,
         type: "telephony_provider_account.rotated",

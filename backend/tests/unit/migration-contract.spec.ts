@@ -1534,3 +1534,28 @@ describe("Vonage outbound trunk migration (0138)", () => {
     expect(vonageTrunkSql).toContain("AND livekit_trunk_id IS NOT NULL");
   });
 });
+
+const lifecycleSql = await readMigration("0139_phone_number_lifecycle.sql");
+
+describe("Phone number lifecycle migration (0139)", () => {
+  it("derives the lifecycle from the row, deletion first, and never as a written column", () => {
+    expect(lifecycleSql).toContain("ADD COLUMN lifecycle text GENERATED ALWAYS AS (");
+    const order = ["'released'", "'release_blocked'", "'releasing'", "'unmanaged'", "'active'", "'action_required'", "'failing'", "'connecting'"]
+      .map((state) => lifecycleSql.indexOf(`THEN ${state}`) === -1 ? lifecycleSql.indexOf(`ELSE ${state}`) : lifecycleSql.indexOf(`THEN ${state}`));
+    expect(order.every((index) => index > 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it("keeps a release failure only on an unfinished release, in Acalys' closed code shape", () => {
+    expect(lifecycleSql).toContain("release_failure_code ~ '^[a-z0-9_]{1,64}$'");
+    expect(lifecycleSql).toContain("AND deletion_requested_at IS NOT NULL\n      AND deprovisioned_at IS NULL");
+  });
+
+  it("records every change by trigger and makes released terminal", () => {
+    expect(lifecycleSql).toContain("AFTER INSERT OR UPDATE ON phone_numbers");
+    expect(lifecycleSql).toContain("IF previous IS NOT DISTINCT FROM NEW.lifecycle THEN");
+    expect(lifecycleSql).toContain("A released phone number cannot change lifecycle");
+    expect(lifecycleSql).toContain("A phone number being released can only finish releasing");
+    expect(lifecycleSql).toContain("from_state IS DISTINCT FROM to_state");
+  });
+});

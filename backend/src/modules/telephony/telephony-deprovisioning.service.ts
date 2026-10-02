@@ -13,6 +13,16 @@ export type NumberDeprovisionOutcome =
   | { readonly kind: "retry"; readonly phoneNumberId: string; readonly code: string }
   | { readonly kind: "blocked"; readonly phoneNumberId: string; readonly code: string };
 
+/**
+ * A teardown outcome code in the closed shape migration 0139 accepts. Outcome codes are Acalys'
+ * own; some carry a detail after a colon (`carrier_release_not_applied:connection_id`), which is
+ * kept by folding it into the code rather than dropped.
+ */
+export function releaseFailureCode(code: string): string {
+  const folded = code.toLowerCase().replace(/[^a-z0-9_]/g, "_").slice(0, 64);
+  return /^[a-z0-9_]{1,64}$/.test(folded) ? folded : "release_failed";
+}
+
 /** Provider teardown authority for a deleted phone-number registration. */
 @Injectable()
 export class TelephonyDeprovisioningService {
@@ -39,20 +49,32 @@ export class TelephonyDeprovisioningService {
         return { kind: "blocked" as const, phoneNumberId, code: "deletion_not_pending" };
       }
 
+      /**
+       * Record why this attempt did not finish, on the number itself, before answering the job.
+       * The job's dead letter is invisible to the customer; this is what turns a number that
+       * silently vanished while its carrier still points here into `releasing` or
+       * `release_blocked` with a reason the dashboard can explain.
+       */
+      const unfinished = async <T extends "retry" | "blocked">(kind: T, code: string) => {
+        await tx.update(phoneNumbers).set({
+          releaseFailureCode: releaseFailureCode(code),
+          releaseFailureRetryable: kind === "retry",
+        }).where(and(
+          eq(phoneNumbers.orgId, orgId),
+          eq(phoneNumbers.id, phoneNumberId),
+          sql`${phoneNumbers.deprovisionedAt} IS NULL`,
+        ));
+        return { kind, phoneNumberId, code };
+      };
+
       const carrier = await this.carriers.release(orgId, phoneNumberId);
-      if (carrier.kind === "unavailable") {
-        return { kind: "retry" as const, phoneNumberId, code: "carrier_release_unavailable" };
-      }
-      if (carrier.kind === "blocked") {
-        return { kind: "blocked" as const, phoneNumberId, code: carrier.code };
-      }
+      if (carrier.kind === "unavailable") return unfinished("retry", "carrier_release_unavailable");
+      if (carrier.kind === "blocked") return unfinished("blocked", carrier.code);
 
       let sip: "released" | "retained" | "absent" = "absent";
       if (row.telephonySipBindingId) {
         const binding = await this.bindings.releaseIfUnused(row.telephonySipBindingId);
-        if (binding.kind === "failed") {
-          return { kind: "retry" as const, phoneNumberId, code: binding.code };
-        }
+        if (binding.kind === "failed") return unfinished("retry", binding.code);
         sip = binding.kind === "released"
           ? "released"
           : binding.kind === "retained" ? "retained" : "absent";
@@ -68,6 +90,8 @@ export class TelephonyDeprovisioningService {
         carrierObservedRevision: null,
         carrierFailureCode: null,
         carrierReconciledAt: sql`clock_timestamp()`,
+        releaseFailureCode: null,
+        releaseFailureRetryable: null,
         deprovisionedAt: sql`clock_timestamp()`,
         updatedAt: sql`clock_timestamp()`,
       }).where(and(

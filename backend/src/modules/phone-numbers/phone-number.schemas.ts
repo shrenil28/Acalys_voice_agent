@@ -176,10 +176,26 @@ export const UpdatePhoneNumberSchema = z.object({
   ]).optional(),
 }).strict().refine((input) => Object.keys(input).length > 0, "Provide a field to update.");
 
+/**
+ * The lifecycles a list may ask for. `released` is not one: a released number is gone, and
+ * listing it would keep a deleted number's text in view after its owner removed it.
+ */
+export const LISTABLE_PHONE_NUMBER_LIFECYCLES = [
+  "connecting", "active", "action_required", "failing", "releasing", "release_blocked", "unmanaged",
+] as const;
+
 export const PhoneNumberListSchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(100),
   after: z.string().min(1).max(100).regex(/^[a-zA-Z0-9_-]+$/).optional(),
   search: z.string().trim().max(120).optional(),
+  /**
+   * Comma-separated lifecycles. Absent keeps the list as it always was: every number not
+   * removed. Numbers still being released appear only when asked for by name.
+   */
+  lifecycle: z.string().max(200)
+    .transform((value) => [...new Set(value.split(",").map((part) => part.trim()))])
+    .pipe(z.array(z.enum(LISTABLE_PHONE_NUMBER_LIFECYCLES)).min(1).max(LISTABLE_PHONE_NUMBER_LIFECYCLES.length))
+    .optional(),
 }).strict();
 
 /**
