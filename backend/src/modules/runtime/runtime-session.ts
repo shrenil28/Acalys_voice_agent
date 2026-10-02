@@ -2756,8 +2756,9 @@ export class RuntimeSession {
   private async sendText(
     request: NonNullable<Awaited<ReturnType<RuntimeToolSet["execute"]>>["sms"]>,
   ): Promise<Awaited<ReturnType<RuntimeToolSet["execute"]>>> {
+    // A web call has no caller number, but can still text a named recipient from a named sender.
     const phone = this.admission.call?.type === "inboundPhoneCall" || this.admission.call?.type === "outboundPhoneCall";
-    if (!phone || !this.callControls?.sendSms) {
+    if (!this.callControls?.sendSms || (!phone && (request.to === null || request.fromNumber === null))) {
       return { output: SMS_FAILURE_OUTPUT.sms_not_available!, isError: true };
     }
     let result: Awaited<ReturnType<NonNullable<RuntimeCallControls["sendSms"]>>>;
@@ -3128,16 +3129,17 @@ export type RuntimeCallControls = {
   /** Warm: take the caller off hold and hang up the destination. */
   abandonTransfer?(transferId: string, callerParticipantIdentity: string, failureCode: string): Promise<void>;
   /**
-   * Text this Call's customer (T7 4b). Decided server-side from the Call's own records: the
-   * recipient is always the Call's customer. `code` is Acalys' closed vocabulary.
+   * Send the SMS Tool's text (T7 4b): to `to`, or the Call's customer when null. Every policy is
+   * decided server-side. `code` is Acalys' closed vocabulary.
    */
-  sendSms?(request: { body: string; fromNumber: string | null; toolId: string; toolVersionId: string; toolCallId: string }):
+  sendSms?(request: { body: string; to: string | null; fromNumber: string | null; toolId: string; toolVersionId: string; toolCallId: string }):
     Promise<{ kind: "sent" } | { kind: "failed"; code: string }>;
 };
 
 /** What the model is told about a text that was not sent, by code. Nothing here names a number. */
 const SMS_FAILURE_OUTPUT: Readonly<Record<string, string>> = {
   sms_recipient_opted_out: "The person has opted out of text messages, so no text was sent.",
+  sms_destination_not_allowed: "That number cannot be texted under this organization's policy; no text was sent.",
   sms_call_limit_reached: "The limit of texts for this call was reached; no text was sent.",
   sms_daily_cap_reached: "The organization's daily text limit was reached; no text was sent.",
   sms_not_available: "Text messages are not available on this call; no text was sent.",

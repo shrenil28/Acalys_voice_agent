@@ -182,11 +182,14 @@ export type ResolvedControl =
   /** Hand the caller to one of the published destinations. */
   | { kind: "transferCall"; destinations: ResolvedTransferDestination[] }
   /**
-   * Text the Call's own customer (T7 4b). The recipient is never configurable or chosen by the
-   * model; `fromNumber` is one of the organization's numbers (null: the Call's own); a template
-   * is the whole text (the model is not asked), otherwise the model writes it.
+   * Send a text (T7 4b), as Vapi and Retell do. Recipient: `recipientTemplate` when set (a fixed
+   * E.164 or a template such as {{customer.number}}; it overrides the model), otherwise the
+   * number the model gives, otherwise the Call's customer. `fromNumber` is one of the
+   * organization's numbers (null: the Call's own). A `messageTemplate` is the whole text,
+   * otherwise the model writes it. Every send still passes opt-out, the outbound destination
+   * rules (emergency, blocked ranges, allowlist), the daily cap and the per-call limit.
    */
-  | { kind: "sms"; fromNumber: string | null; messageTemplate: string | null };
+  | { kind: "sms"; fromNumber: string | null; recipientTemplate: string | null; messageTemplate: string | null };
 
 export type RuntimeToolResolution = {
   executable: ResolvedRuntimeTool[];
@@ -383,10 +386,11 @@ export class RuntimeToolResolutionService {
           continue;
         }
         const sms = snapshot.document.sms;
-        // Only the person on this call can be texted: a fixed recipient would let an Assistant
-        // message someone who never called, and a model-chosen one would let a caller steer it.
-        if (sms.toNumber.trim() !== "") {
-          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "sms_recipient_must_be_caller" });
+        // A preset recipient is a fixed E.164 or a template rendered per call; anything else is a
+        // typo that would only ever fail, so it is refused before the Call starts.
+        const to = sms.toNumber.trim();
+        if (to !== "" && !/^\+[1-9][0-9]{6,14}$/.test(to) && !to.includes("{{")) {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "sms_to_number_invalid" });
           continue;
         }
         const from = sms.fromNumber.trim();
@@ -401,7 +405,9 @@ export class RuntimeToolResolutionService {
           description: snapshot.description,
           messages: lifecycle.messages,
           ...(rejectionPlan ? { rejectionPlan } : {}),
-          control: { kind: "sms", fromNumber: from || null, messageTemplate: sms.messageBody.trim() || null },
+          control: {
+            kind: "sms", fromNumber: from || null, recipientTemplate: to || null, messageTemplate: sms.messageBody.trim() || null,
+          },
         });
         continue;
       }

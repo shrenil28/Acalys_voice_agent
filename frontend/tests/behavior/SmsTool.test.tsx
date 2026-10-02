@@ -28,10 +28,12 @@ async function openSettings(element: React.ReactElement) {
 beforeEach(() => { numbers.rows = []; messages.listForNumber.mockReset(); });
 
 describe("SMS Tool settings", () => {
-  it("says texts always go to the person on the call, and offers no recipient field", async () => {
-    await openSettings(<SmsSections tool={tool({})} onChange={vi.fn()} />);
-    expect(screen.getByText(/Always the person on the call/)).not.toBeNull();
-    expect(screen.queryByLabelText("To phone number")).toBeNull();
+  it("offers a preset recipient, as Vapi and Retell do, and explains the limits that still apply", async () => {
+    const onChange = vi.fn();
+    await openSettings(<SmsSections tool={tool({})} onChange={onChange} />);
+    await userEvent.type(screen.getByLabelText("To phone number"), "+");
+    expect(onChange).toHaveBeenCalledWith({ sms: { fromNumber: "", toNumber: "+", messageBody: "" } });
+    expect(screen.getByText(/at most 3\s+texts per call/)).not.toBeNull();
     expect(screen.getByText(/No numbers have SMS turned on yet/)).not.toBeNull();
   });
 
@@ -51,12 +53,14 @@ describe("SMS Tool settings", () => {
     expect(onChange).toHaveBeenCalledWith({ sms: { fromNumber: "+14155550100", toNumber: "", messageBody: "" } });
   });
 
-  it("warns about a stored fixed recipient, which the server refuses, and clears it", async () => {
-    const onChange = vi.fn();
-    await openSettings(<SmsSections tool={tool({ toNumber: "+14155559999" })} onChange={onChange} />);
-    expect(screen.getByRole("alert").textContent).toMatch(/calls using it are refused/);
-    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
-    expect(onChange).toHaveBeenCalledWith({ sms: { fromNumber: "", toNumber: "", messageBody: "" } });
+  it("accepts a number or a template as the recipient, and flags anything else", async () => {
+    for (const toNumber of ["+14155559999", "{{customer.number}}"]) {
+      await openSettings(<SmsSections tool={tool({ toNumber })} onChange={vi.fn()} />);
+      expect(screen.queryByRole("alert")).toBeNull();
+      cleanup();
+    }
+    await openSettings(<SmsSections tool={tool({ toNumber: "my manager" })} onChange={vi.fn()} />);
+    expect(screen.getByRole("alert").textContent).toMatch(/E\.164/);
   });
 
   it("warns when the chosen sender no longer has SMS on", async () => {

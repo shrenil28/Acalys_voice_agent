@@ -1291,9 +1291,14 @@ applies some form of this rule.
       Advanced Opt-Out on and off, a 10DLC-unregistered sender's 30034, and that the SmsUrl update
       does not disturb an existing Messaging Service binding on the number.
   - [x] Slice 4b, SMS Tool, dashboard and cost (2026-10-03).
-    - **Tool.** `sms` resolves as an in-call control. The recipient is always the Call's own customer,
-      decided server-side from the Call row (`MessagingService.sendForCall`); a Tool with a fixed
-      `toNumber` is unresolvable (`sms_recipient_must_be_caller`), a malformed `fromNumber` too. The
+    - **Tool.** `sms` resolves as an in-call control. Recipient, as on Vapi and Retell (owner decision
+      2026-10-03, replacing "caller only"): the Tool's preset `toNumber` (a fixed E.164 or a template
+      such as `{{customer.number}}`; it overrides the model), else a `to` the model gives, else the
+      Call's customer. A malformed preset (`sms_to_number_invalid`) or `fromNumber` is unresolvable.
+      Because a caller can talk a model into naming a number, every recipient passes opt-out, the
+      outbound destination rules (emergency, blocked ranges, allowlist; the sender itself refused),
+      the daily cap and 3 per Call. A web call can text only a named recipient from a named sender.
+      The sender is an organization Twilio number with SMS on, as on Vapi (SMS is Twilio-only there). The
       model writes the text unless the Tool fixes it (a template; then no arguments). Fenced by the
       execution lease, idempotent per tool call (`tool:<call>:<toolCallId>`), at most 3 per Call
       (`MAX_SMS_PER_CALL`), the same opt-out/policy/cap as the API. Speech waits for the result; an
@@ -1303,8 +1308,8 @@ applies some form of this rule.
       `unavailable` when Twilio never prices it or no longer has it, never a guessed or zero price;
       final once priced (trigger). Presented as `price {state, micros, currency}`.
     - **Dashboard.** The SMS Tool editor's sender is a real picker (Twilio numbers with SMS on, or
-      the number on the call), the recipient is stated as the caller (a stored fixed recipient is
-      flagged with Clear); a number with SMS on shows "Recent texts" with plain-language states,
+      the number on the call), a "To Phone Number (Preset)" field (number or template, flagged when
+      neither); a number with SMS on shows "Recent texts" with plain-language states,
       failure sentences, cleared bodies and cost.
     - **Tests.** Unit `runtime-sms` (12: arguments, fixed text, every outcome told truthfully, bad
       arguments, web calls), price parsing and lookup, 0145 contract; integration

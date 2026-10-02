@@ -1502,6 +1502,21 @@ describe.sequential("livekit sip inbound transport", () => {
       expect(texts).toHaveLength(3);
     });
 
+    it("texts a custom recipient the Tool or model names, still under the destination rules and the per-call limit", async () => {
+      await sql`DELETE FROM sms_messages WHERE call_id = ${session.call_id}`;
+      const custom = (toolCallId: string, to: string) => app.get(MessagingService).sendForCall(
+        primary.orgId, session.call_id, { body: "Order ready.", to, fromNumber: null, toolCallId }, { sessionId: session.id, leaseToken },
+      );
+      const before = texts.length;
+      expect(await custom("tc_custom", "+14155550199")).toEqual({ kind: "sent" });
+      expect(texts.at(-1)).toEqual({ to: "+14155550199", from: primary.number, body: "Order ready." });
+      // Outside the allowlist, an emergency number, or the sender itself: nothing is sent.
+      expect(await custom("tc_uk", "+447700900123")).toEqual({ kind: "failed", code: "sms_destination_not_allowed" });
+      expect(await custom("tc_911", "+19115550100")).toEqual({ kind: "failed", code: "sms_destination_not_allowed" });
+      expect(await custom("tc_self", primary.number)).toEqual({ kind: "failed", code: "sms_destination_not_allowed" });
+      expect(texts).toHaveLength(before + 1);
+    });
+
     it("texts nobody for a worker without the Call's live lease", async () => {
       const before = texts.length;
       expect(await sendFor("tc_stale", "x", "not-the-lease")).toEqual({ kind: "failed", code: "sms_not_available" });

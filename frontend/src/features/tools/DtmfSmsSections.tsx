@@ -1,7 +1,7 @@
 "use client";
 
 import { ToolCard } from "./ToolCard";
-import { Checkbox, TextArea } from "./tool-form";
+import { Checkbox, TextArea, TextInput } from "./tool-form";
 import { FilterSelect } from "@/components/dashboard/FilterSelect";
 import { usePhoneNumbers } from "@/features/phone-numbers/use-phone-numbers";
 import type { AcalysTool } from "@/types/acalys-tool";
@@ -59,10 +59,15 @@ export function SmsSections({
     { id: "", label: "The number on the call" },
     ...senders.map((number) => ({ id: number.number, label: number.label ? `${number.label} · ${number.number}` : number.number })),
   ];
+  const to = tool.sms.toNumber.trim();
+  // Mirrors the server: a fixed E.164 number or a template; anything else refuses the Tool when a call starts.
+  const toProblem = to !== "" && !/^\+[1-9][0-9]{6,14}$/.test(to) && !to.includes("{{")
+    ? "Enter a number in E.164 form (such as +14155551234) or a template such as {{customer.number}}; calls using this tool are refused until then."
+    : null;
   const unknownSender = tool.sms.fromNumber !== "" && hydrated && !senders.some((number) => number.number === tool.sms.fromNumber);
 
   return (
-    <ToolCard title="SMS Settings" description="Text the person on the call">
+    <ToolCard title="SMS Settings" description="Configure SMS tool settings">
       <div className="space-y-5">
         <div>
           <p className="text-sm font-medium text-white">From Phone Number</p>
@@ -90,21 +95,23 @@ export function SmsSections({
         </div>
 
         <div>
-          <p className="text-sm font-medium text-white">Recipient</p>
-          <p className="mt-1 text-xs leading-5 text-white/40">
-            Always the person on the call. Acalys never lets a tool or the assistant choose who is texted, and never
-            texts someone who has replied STOP.
+          <p className="text-sm font-medium text-white">To Phone Number (Preset)</p>
+          <p className="mb-2 mt-1 text-xs text-white/40">
+            Optional preset recipient: a number in E.164 form, or a LiquidJS template (e.g. {"{{customer.number}}"}); when
+            set, this overrides any model-provided value. Leave it empty to let the assistant choose the number, or text
+            the person on the call when it names none.
           </p>
-          {tool.sms.toNumber.trim() !== "" ? (
-            <div role="alert" className="mt-2 flex items-center justify-between gap-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2">
-              <span className="text-xs text-amber-200/90">
-                This tool names a fixed recipient ({tool.sms.toNumber}), so calls using it are refused. Clear it to text the caller.
-              </span>
-              <button type="button" onClick={() => set({ toNumber: "" })} className="shrink-0 text-xs text-amber-100 underline">
-                Clear
-              </button>
-            </div>
-          ) : null}
+          <TextInput
+            value={tool.sms.toNumber}
+            onChange={(v) => set({ toNumber: v })}
+            placeholder={"+15551234567 or {{customer.number}}"}
+            ariaLabel="To phone number"
+          />
+          {toProblem ? <p role="alert" className="mt-2 text-xs text-amber-400">{toProblem}</p> : null}
+          <p className="mt-2 text-xs leading-5 text-white/40">
+            Every text still respects your organization&apos;s SMS policy: allowed countries, the daily limit, at most 3
+            texts per call, never an emergency number, and never anyone who has replied STOP.
+          </p>
         </div>
 
         <div>

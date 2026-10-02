@@ -23,15 +23,15 @@ const version = {
 } as unknown as AssistantVersionSnapshot;
 
 
-const toolFor = (messageTemplate: string | null): ResolvedControlTool => ({
+const toolFor = (messageTemplate: string | null, recipientTemplate: string | null = null): ResolvedControlTool => ({
   toolId: "tool_sms", versionId: "tv_sms", name: "send_text", description: "", messages: [],
-  control: { kind: "sms", fromNumber: null, messageTemplate },
+  control: { kind: "sms", fromNumber: null, recipientTemplate, messageTemplate },
 });
 
 function harness(
   callType: string,
   requests: string[],
-  options: { template?: string | null; result?: Awaited<ReturnType<NonNullable<RuntimeCallControls["sendSms"]>>> } = {},
+  options: { template?: string | null; recipient?: string | null; fromNumber?: string | null; result?: Awaited<ReturnType<NonNullable<RuntimeCallControls["sendSms"]>>> } = {},
 ) {
   let transcriptHandler: (value: RuntimeTranscript) => void | Promise<void> = () => undefined;
   const realtime: RealtimeSession = {
@@ -64,9 +64,11 @@ function harness(
   const admission = {
     orgId: "org", callId: "call", sessionId: "session", assistantVersionId: "version", snapshot: version,
     call: { type: callType, status: "in-progress", assistantId: "a" },
+    customer: { number: "+14155559321" },
   };
   const tools = buildRuntimeToolSet(version, {
-    tools: [], control: [toolFor(options.template ?? null)],
+    tools: [], control: [{ ...toolFor(options.template ?? null, options.recipient ?? null),
+      control: { ...toolFor(options.template ?? null, options.recipient ?? null).control, fromNumber: options.fromNumber ?? null } as ResolvedControlTool["control"] }],
     client: { send: async () => ({ outcome: "error" as const, reason: "not_configured" as const }) },
   });
   const sendSms = vi.fn(async () => options.result ?? ({ kind: "sent" } as const));
@@ -89,27 +91,52 @@ describe("the SMS Tool", () => {
   beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "hrtime"] }); });
   afterEach(() => { vi.useRealTimers(); });
 
-  it("asks the model only for the text, never for a recipient", () => {
+  it("asks the model for the text and, unless the Tool presets one, an optional recipient", () => {
     const h = harness("inboundPhoneCall", []);
     expect(h.tools.definitions[0]).toMatchObject({ name: "send_text", parameters: { required: ["message"] } });
-    expect(Object.keys((h.tools.definitions[0]!.parameters as { properties: object }).properties)).toEqual(["message"]);
+    expect(Object.keys((h.tools.definitions[0]!.parameters as { properties: object }).properties)).toEqual(["message", "to"]);
     expect(h.tools.speechPolicy("send_text")).toBe("after-result");
-    // A fixed text takes no arguments at all.
-    expect(harness("inboundPhoneCall", [], { template: "Our address is 1 Main St." }).tools.definitions[0]!.parameters)
+    // A preset recipient takes the choice away from the model.
+    expect(Object.keys((harness("inboundPhoneCall", [], { recipient: "+14155550123" }).tools.definitions[0]!.parameters as { properties: object }).properties))
+      .toEqual(["message"]);
+    // Fixed text and fixed recipient: no arguments at all.
+    expect(harness("inboundPhoneCall", [], { template: "Hi", recipient: "{{customer.number}}" }).tools.definitions[0]!.parameters)
       .toEqual({ type: "object", properties: {}, additionalProperties: false });
+  });
+
+  it("texts the number the model names, a preset over the model's, and a template from the call's variables", async () => {
+    const named = harness("inboundPhoneCall", [JSON.stringify({ message: "Hi", to: "+1 (415) 555-0199" })]);
+    await oneTurn(named);
+    expect(named.sendSms).toHaveBeenCalledWith(expect.objectContaining({ to: "+14155550199" }));
+
+    const preset = harness("inboundPhoneCall", [JSON.stringify({ message: "Hi", to: "+14155550199" })], { recipient: "+14155550123" });
+    await oneTurn(preset);
+    expect(preset.sendSms).toHaveBeenCalledWith(expect.objectContaining({ to: "+14155550123" }));
+
+    const templated = harness("inboundPhoneCall", [JSON.stringify({ message: "Hi" })], { recipient: "{{customer.number}}" });
+    await oneTurn(templated);
+    expect(templated.sendSms).toHaveBeenCalledWith(expect.objectContaining({ to: "+14155559321" }));
+  });
+
+  it("sends nothing to a recipient that is not a phone number", async () => {
+    const h = harness("inboundPhoneCall", [JSON.stringify({ message: "Hi", to: "my friend" })]);
+    await oneTurn(h);
+    expect(h.sendSms).not.toHaveBeenCalled();
+    expect(h.toolResults[0]).toMatch(/E\.164/);
   });
 
   it("sends what the model wrote, keyed by the tool call, and says it was sent", async () => {
     const h = harness("inboundPhoneCall", [JSON.stringify({ message: "1 Main St, Springfield" })]);
     await oneTurn(h);
+    // No recipient named: the server texts the person on the call.
     expect(h.sendSms).toHaveBeenCalledWith({
-      body: "1 Main St, Springfield", fromNumber: null, toolId: "tool_sms", toolVersionId: "tv_sms", toolCallId: "tc0",
+      body: "1 Main St, Springfield", to: null, fromNumber: null, toolId: "tool_sms", toolVersionId: "tv_sms", toolCallId: "tc0",
     });
     expect(h.toolResults).toEqual(["The text message was sent."]);
   });
 
   it("sends the Tool's fixed text, whatever the model passes", async () => {
-    const h = harness("outboundPhoneCall", [JSON.stringify({ message: "ignored", to: "+19995550000" })], { template: "Our address is 1 Main St." });
+    const h = harness("outboundPhoneCall", [JSON.stringify({ message: "ignored" })], { template: "Our address is 1 Main St." });
     await oneTurn(h);
     expect(h.sendSms).toHaveBeenCalledWith(expect.objectContaining({ body: "Our address is 1 Main St." }));
   });
@@ -117,6 +144,7 @@ describe("the SMS Tool", () => {
   it.each([
     [{ kind: "failed", code: "sms_recipient_opted_out" } as const, /opted out/],
     [{ kind: "failed", code: "sms_call_limit_reached" } as const, /limit of texts for this call/],
+    [{ kind: "failed", code: "sms_destination_not_allowed" } as const, /cannot be texted/],
     [{ kind: "failed", code: "sms_outcome_unknown" } as const, /Do not send it again/],
     [{ kind: "failed", code: "something_new" } as const, /could not be sent/],
   ])("tells the model the truth when the text was not confirmed: %o", async (result, expected) => {
@@ -135,10 +163,14 @@ describe("the SMS Tool", () => {
     },
   );
 
-  it("is not available on a web call", async () => {
+  it("on a web call, texts only a named recipient from a named sender", async () => {
     const h = harness("webCall", [JSON.stringify({ message: "Hi" })]);
     await oneTurn(h);
     expect(h.sendSms).not.toHaveBeenCalled();
     expect(h.toolResults[0]).toMatch(/not available on this call/);
+
+    const named = harness("webCall", [JSON.stringify({ message: "Hi", to: "+14155550199" })], { fromNumber: "+14155550100" });
+    await oneTurn(named);
+    expect(named.sendSms).toHaveBeenCalledWith(expect.objectContaining({ to: "+14155550199", fromNumber: "+14155550100" }));
   });
 });

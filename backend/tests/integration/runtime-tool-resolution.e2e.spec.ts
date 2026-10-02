@@ -1015,23 +1015,27 @@ describe.sequential("runtime tool resolution", () => {
     })]);
   });
 
-  it("resolves an SMS Tool to text only the caller, and refuses a fixed recipient or a malformed sender (T7 4b)", async () => {
+  it("resolves an SMS Tool with a preset, templated or model-chosen recipient, and refuses malformed numbers (T7 4b)", async () => {
     const written = await publishedTool("send_text", "sms", undefined, undefined, {}, { sms: { fromNumber: "", toNumber: "", messageBody: "" } });
     const fixed = await publishedTool("send_address", "sms", undefined, undefined, {}, {
       sms: { fromNumber: "+14155550100", toNumber: "", messageBody: "Our address is {{address}}." },
     });
     const elsewhere = await publishedTool("text_someone", "sms", undefined, undefined, {}, { sms: { fromNumber: "", toNumber: "+14155550199", messageBody: "" } });
+    const templated = await publishedTool("text_caller", "sms", undefined, undefined, {}, { sms: { fromNumber: "", toNumber: "{{customer.number}}", messageBody: "" } });
+    const badTo = await publishedTool("text_bad_to", "sms", undefined, undefined, {}, { sms: { fromNumber: "", toNumber: "my manager", messageBody: "" } });
     const badFrom = await publishedTool("text_bad_from", "sms", undefined, undefined, {}, { sms: { fromNumber: "4155550100", toNumber: "", messageBody: "" } });
-    const callId = await callUsing([written.id, fixed.id, elsewhere.id, badFrom.id], "Texting Assistant");
+    const callId = await callUsing([written.id, fixed.id, elsewhere.id, templated.id, badTo.id, badFrom.id], "Texting Assistant");
     const resolved = await resolver.resolve(orgId, callId);
     expect(resolved.control).toEqual([
-      expect.objectContaining({ toolId: written.id, control: { kind: "sms", fromNumber: null, messageTemplate: null } }),
-      expect.objectContaining({ toolId: fixed.id, control: { kind: "sms", fromNumber: "+14155550100", messageTemplate: "Our address is {{address}}." } }),
+      expect.objectContaining({ toolId: written.id, control: { kind: "sms", fromNumber: null, recipientTemplate: null, messageTemplate: null } }),
+      expect.objectContaining({ toolId: fixed.id, control: { kind: "sms", fromNumber: "+14155550100", recipientTemplate: null, messageTemplate: "Our address is {{address}}." } }),
+      expect.objectContaining({ toolId: elsewhere.id, control: { kind: "sms", fromNumber: null, recipientTemplate: "+14155550199", messageTemplate: null } }),
+      expect.objectContaining({ toolId: templated.id, control: { kind: "sms", fromNumber: null, recipientTemplate: "{{customer.number}}", messageTemplate: null } }),
     ]);
-    expect(resolved.unresolvable).toEqual(expect.arrayContaining([
-      expect.objectContaining({ toolId: elsewhere.id, reason: "sms_recipient_must_be_caller" }),
+    expect(resolved.unresolvable).toEqual([
+      expect.objectContaining({ toolId: badTo.id, reason: "sms_to_number_invalid" }),
       expect.objectContaining({ toolId: badFrom.id, reason: "sms_from_number_invalid" }),
-    ]));
+    ]);
   });
 
   it("resolves a DTMF Tool, and refuses one that asks for SIP INFO the media plane cannot send", async () => {

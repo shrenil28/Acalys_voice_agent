@@ -26,6 +26,9 @@ export const MAX_SMS_PER_CALL = 3;
 const TOOL_REFUSALS: Readonly<Record<string, string>> = {
   SMS_RECIPIENT_OPTED_OUT: "sms_recipient_opted_out",
   SMS_DAILY_CAP_REACHED: "sms_daily_cap_reached",
+  OUTBOUND_DESTINATION_NOT_ALLOWED: "sms_destination_not_allowed",
+  EMERGENCY_NUMBER_REFUSED: "sms_destination_not_allowed",
+  VALIDATION_ERROR: "sms_destination_not_allowed",
 };
 
 /** How far along a message is; a report that is not further along is a duplicate or out of order. */
@@ -179,16 +182,18 @@ export class MessagingService {
   }
 
   /**
-   * The SMS Tool's send (T7 4b), decided from the Call's own records: the recipient is ALWAYS the
-   * Call's customer, never configured and never chosen by the model; the sender is the Tool's
-   * number (one of the organization's own) or the Call's. Idempotent per tool call, so a session
-   * retry of the same tool call never texts twice, and limited per Call so a model in a loop
-   * cannot keep texting someone.
+   * The SMS Tool's send (T7 4b). The recipient is the Tool's preset (a number or template), else
+   * the number the model gave, else the Call's customer -- the Vapi/Retell behaviour (owner
+   * decision 2026-10-03). Because a caller can talk a model into naming a number, every recipient
+   * passes the same gates as any text: opt-out, the outbound destination rules (emergency,
+   * blocked ranges, country allowlist), the daily cap, and at most MAX_SMS_PER_CALL per Call. The
+   * sender is the Tool's number (one of the organization's own) or the Call's. Idempotent per
+   * tool call, so a session retry never texts twice.
    */
   async sendForCall(
     orgId: string,
     callId: string,
-    request: { body: string; fromNumber: string | null; toolCallId: string },
+    request: { body: string; to?: string | null; fromNumber: string | null; toolCallId: string },
     authority: { sessionId: string; leaseToken: string },
   ): Promise<{ kind: "sent" } | { kind: "failed"; code: string }> {
     // Fenced like a transfer: only the worker that still holds this Call's live lease may text.
@@ -202,8 +207,10 @@ export class MessagingService {
     const [call] = await this.database.db.select({
       type: calls.type, phoneNumberId: calls.phoneNumberId, customer: calls.customer,
     }).from(calls).where(and(eq(calls.orgId, orgId), eq(calls.id, callId))).limit(1);
-    if (!call || (call.type !== "inboundPhoneCall" && call.type !== "outboundPhoneCall")) return { kind: "failed", code: "sms_not_available" };
-    const to = (call.customer as { number?: unknown } | null)?.number;
+    if (!call) return { kind: "failed", code: "sms_not_available" };
+    // The Tool's recipient (preset or model-given), else the Call's customer. Either way it passes
+    // the same opt-out, destination rules and caps below as any text.
+    const to = request.to ?? (call.customer as { number?: unknown } | null)?.number;
     if (typeof to !== "string" || !/^\+[1-9][0-9]{6,14}$/.test(to)) return { kind: "failed", code: "sms_not_available" };
 
     let phoneNumberId = call.phoneNumberId;
