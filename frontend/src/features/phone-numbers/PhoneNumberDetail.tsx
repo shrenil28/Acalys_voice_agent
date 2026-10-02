@@ -42,6 +42,7 @@ import { phoneProviderDef } from "./phone-number-providers";
 import { telephonyBanner, type TelephonyBanner } from "./phone-number-telephony";
 import { routingDetails } from "./phone-number-routing";
 import { useInboundTargets } from "./use-inbound-targets";
+import { NumberMessages } from "./NumberMessages";
 import {
   fetchProviderCatalog,
   type PhoneNumberProviderCapabilities,
@@ -541,6 +542,13 @@ export function PhoneNumberDetail({
             </p>
           </Field>
         </Section>
+
+        {/* Shown for the number as SAVED: a toggle not yet saved has sent nothing. */}
+        {number.smsEnabled ? (
+          <Section title="Recent texts" description="The newest texts sent from and received on this number.">
+            <NumberMessages phoneNumberId={number.id} />
+          </Section>
+        ) : null}
       </div>
 
       <SaveBar

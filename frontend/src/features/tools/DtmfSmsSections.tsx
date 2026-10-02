@@ -1,7 +1,9 @@
 "use client";
 
 import { ToolCard } from "./ToolCard";
-import { Checkbox, TextArea, TextInput } from "./tool-form";
+import { Checkbox, TextArea } from "./tool-form";
+import { FilterSelect } from "@/components/dashboard/FilterSelect";
+import { usePhoneNumbers } from "@/features/phone-numbers/use-phone-numbers";
 import type { AcalysTool } from "@/types/acalys-tool";
 
 /**
@@ -50,40 +52,67 @@ export function SmsSections({
 }) {
   const set = (updates: Partial<AcalysTool["sms"]>) =>
     onChange({ sms: { ...tool.sms, ...updates } });
+  const { numbers, hydrated } = usePhoneNumbers();
+  // Only a Twilio number with SMS turned on can send. Empty means the call's own number.
+  const senders = numbers.filter((number) => number.provider === "twilio" && number.smsEnabled);
+  const options = [
+    { id: "", label: "The number on the call" },
+    ...senders.map((number) => ({ id: number.number, label: number.label ? `${number.label} · ${number.number}` : number.number })),
+  ];
+  const unknownSender = tool.sms.fromNumber !== "" && hydrated && !senders.some((number) => number.number === tool.sms.fromNumber);
 
   return (
-    <ToolCard title="SMS Settings" description="Configure SMS tool settings">
+    <ToolCard title="SMS Settings" description="Text the person on the call">
       <div className="space-y-5">
         <div>
           <p className="text-sm font-medium text-white">From Phone Number</p>
-          <p className="mt-1 text-xs text-white/40">
-            Select one of your configured Twilio phone numbers.
+          <p className="mb-2 mt-1 text-xs text-white/40">
+            Which of your numbers the text comes from. Only Twilio numbers with SMS turned on can send.
           </p>
-          {/* No numbers exist until the Phone Numbers page can add them. */}
-          <p className="mt-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-center text-sm text-amber-200/90">
-            No configured Twilio numbers found. Add one in Phone Numbers.
-          </p>
+          <FilterSelect
+            value={tool.sms.fromNumber}
+            options={options}
+            placeholder="The number on the call"
+            clearable={false}
+            triggerClassName="h-10"
+            onChange={(v) => set({ fromNumber: v ?? "" })}
+          />
+          {unknownSender ? (
+            <p role="alert" className="mt-2 text-xs text-amber-400">
+              {tool.sms.fromNumber} is not one of your numbers with SMS turned on, so texts from this tool will not send.
+            </p>
+          ) : null}
+          {hydrated && senders.length === 0 ? (
+            <p className="mt-2 text-xs text-white/40">
+              No numbers have SMS turned on yet. Turn it on for a Twilio number in Phone Numbers.
+            </p>
+          ) : null}
         </div>
 
         <div>
-          <p className="text-sm font-medium text-white">To Phone Number (Preset)</p>
-          <p className="mb-2 mt-1 text-xs text-white/40">
-            Optional preset recipient. Supports LiquidJS templates (e.g. {"{{customer.number}}"});
-            when set, this overrides any model-provided value.
+          <p className="text-sm font-medium text-white">Recipient</p>
+          <p className="mt-1 text-xs leading-5 text-white/40">
+            Always the person on the call. Acalys never lets a tool or the assistant choose who is texted, and never
+            texts someone who has replied STOP.
           </p>
-          <TextInput
-            value={tool.sms.toNumber}
-            onChange={(v) => set({ toNumber: v })}
-            placeholder={"+15551234567 or {{customer.number}}"}
-            ariaLabel="To phone number"
-          />
+          {tool.sms.toNumber.trim() !== "" ? (
+            <div role="alert" className="mt-2 flex items-center justify-between gap-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2">
+              <span className="text-xs text-amber-200/90">
+                This tool names a fixed recipient ({tool.sms.toNumber}), so calls using it are refused. Clear it to text the caller.
+              </span>
+              <button type="button" onClick={() => set({ toNumber: "" })} className="shrink-0 text-xs text-amber-100 underline">
+                Clear
+              </button>
+            </div>
+          ) : null}
         </div>
 
         <div>
           <p className="text-sm font-medium text-white">Message Body (Preset)</p>
           <p className="mb-2 mt-1 text-xs text-white/40">
-            Optional preset message body. Supports LiquidJS templates (e.g.{" "}
-            {"{{appointmentDate}}"}); when set, this overrides any model-provided value.
+            Optional fixed text. Supports LiquidJS templates (e.g.{" "}
+            {"{{appointmentDate}}"}); when set, the assistant sends exactly this. Leave it empty to let the assistant
+            write the text.
           </p>
           <TextArea
             value={tool.sms.messageBody}
