@@ -365,6 +365,31 @@ export const CAMPAIGN_SCHEMAS: Record<string, any> = {
       latestAt: { type: "string", format: "date-time" },
     },
   },
+  CampaignCallTimeWindow: {
+    type: "object",
+    additionalProperties: false,
+    required: ["windows", "timezone"],
+    description: "When the Campaign may dial, in ONE time zone for the whole Campaign (the shape of Retell's batch-call call_time_window). Contacts are dialled only while the Campaign's local time is inside a window and on a listed day; outside it they stay pending, use no attempt, and are dialled once it opens. Fixed after creation and inherited by a duplicate. This is the customer's schedule, not a calling-hours compliance control: Acalys does not know each callee's time zone, and calling-hour law (TCPA, TRAI and others) stays the customer's responsibility. For contacts in several time zones, create one Campaign per zone.",
+    properties: {
+      windows: {
+        type: "array", minItems: 1, maxItems: 24,
+        items: {
+          type: "object", additionalProperties: false, required: ["start", "end"],
+          description: "Half-open [start, end) in minutes since local midnight. Never crosses midnight; use two windows for an overnight span.",
+          properties: {
+            start: { type: "integer", minimum: 0, maximum: 1439, example: 540 },
+            end: { type: "integer", minimum: 1, maximum: 1440, example: 1020 },
+          },
+        },
+      },
+      timezone: { type: "string", maxLength: 64, example: "America/New_York", description: "IANA time zone. Required: Acalys never assumes one." },
+      days: {
+        type: "array", minItems: 1, maxItems: 7, uniqueItems: true,
+        items: { type: "string", enum: ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] },
+        description: "Days the windows apply to. Omitted means every day.",
+      },
+    },
+  },
   CampaignPredialPlan: {
     type: "object",
     additionalProperties: false,
@@ -430,6 +455,7 @@ export const CAMPAIGN_SCHEMAS: Record<string, any> = {
         description: "Only selected types are delivered, and the selection is frozen with the Campaign. campaign.unarchived and campaign.job.continued are accepted for contract compatibility but are never emitted by this platform: there is no unarchive operation, and no publicly defined emission semantics for the latter.",
       },
       predialPlan: { $ref: "#/components/schemas/CampaignPredialPlan" },
+      callTimeWindow: { $ref: "#/components/schemas/CampaignCallTimeWindow" },
       duplicateFromCampaignId: {
         type: "string", maxLength: 100,
         description: "Copy configuration from an existing Campaign. Supplied fields override copied ones, and supplied customers/dialPlan REPLACE the source's audience rather than merging with it. The copy gets a new id, new contact ids and a fresh lifecycle: no Call links, outcomes, dispatch timestamps or pre-dial results are carried over. The source's schedule window is not inherited, because an absolute instant chosen for another campaign has almost certainly passed. When server is omitted the copy inherits the source's server including its webhook header VALUES, which are re-encrypted for the copy and, as everywhere, never returned; a supplied server replaces the source's entirely. A source header that cannot be decrypted refuses the duplicate with CAMPAIGN_DUPLICATE_SERVER_HEADER_UNAVAILABLE.",
@@ -466,6 +492,7 @@ export const CAMPAIGN_SCHEMAS: Record<string, any> = {
       server: { $ref: "#/components/schemas/CampaignServer" },
       serverMessages: { type: "array", items: { type: "string", enum: CAMPAIGN_SERVER_MESSAGE_VALUES } },
       predialPlan: { $ref: "#/components/schemas/CampaignPredialPlan" },
+      callTimeWindow: { $ref: "#/components/schemas/CampaignCallTimeWindow" },
       contactCounters: { $ref: "#/components/schemas/CampaignContactCounters" },
       callMetrics: { $ref: "#/components/schemas/CampaignCallMetrics" },
       id: { type: "string" },

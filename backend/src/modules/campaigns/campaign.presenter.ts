@@ -6,6 +6,7 @@ import type {
   CampaignServerMessage,
   CampaignStatus,
 } from "./campaign.schemas.js";
+import type { CampaignCallTimeWindow } from "./campaign-call-time-window.js";
 
 /**
  * The public V2 projection.
@@ -68,6 +69,7 @@ export type PublicCampaignSummary = {
   server?: PublicCampaignServer;
   serverMessages?: CampaignServerMessage[];
   predialPlan?: { enabled?: boolean };
+  callTimeWindow?: CampaignCallTimeWindow;
   contactCounters?: CampaignContactCounters;
   callMetrics?: CampaignCallMetrics;
   id: string;
@@ -163,6 +165,7 @@ export function presentCampaignSummary(
     // Presence is the opt-in, so an unconfigured campaign omits the field entirely rather
     // than reporting `{ enabled: false }`, which would read as "configured and switched off".
     ...(row.predialConfigured ? { predialPlan: { enabled: row.predialEnabled } } : {}),
+    ...(row.callTimeWindow ? { callTimeWindow: row.callTimeWindow } : {}),
     ...(extras.contactCounters ? { contactCounters: extras.contactCounters } : {}),
     ...(extras.callMetrics ? { callMetrics: extras.callMetrics } : {}),
     id: row.id,

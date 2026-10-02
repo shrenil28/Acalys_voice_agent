@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import type { RuntimeServerConfigStored } from "../../modules/assistants/runtime-server.schemas.js";
 import { DEFAULT_PHONE_NUMBER_SERVER, type PhoneNumberServerStored } from "../../modules/phone-numbers/phone-number-server.schemas.js";
 import { DEFAULT_CAMPAIGN_SERVER, type CampaignServerStored } from "../../modules/campaigns/campaign-server.schemas.js";
+import type { CampaignCallTimeWindow } from "../../modules/campaigns/campaign-call-time-window.js";
 import {
   bigint,
   boolean,
@@ -3193,6 +3194,8 @@ export const campaigns = pgTable(
 
     predialConfigured: boolean("predial_configured").notNull().default(false),
     predialEnabled: boolean("predial_enabled").notNull().default(false),
+    /** When the campaign may dial, in its own time zone (0142); null means any time. */
+    callTimeWindow: jsonb("call_time_window").$type<CampaignCallTimeWindow>(),
 
     status: campaignStatusEnum("status").notNull(),
     endedReason: campaignEndedReasonEnum("ended_reason"),

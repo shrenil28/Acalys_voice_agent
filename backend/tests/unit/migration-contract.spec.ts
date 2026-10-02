@@ -1592,3 +1592,14 @@ describe("Number fallback transfer migration (0141)", () => {
     expect(fallbackTransferSql).toContain("only a warm transfer consults the destination");
   });
 });
+
+const callTimeWindowSql = await readMigration("0142_campaign_call_time_window.sql");
+
+describe("Campaign calling window migration (0142)", () => {
+  it("stores a shaped window and fixes it after creation like the rest of the configuration", () => {
+    expect(callTimeWindowSql).toContain("ADD COLUMN call_time_window jsonb");
+    expect(callTimeWindowSql).toContain("jsonb_array_length(call_time_window -> 'windows') BETWEEN 1 AND 24");
+    expect(callTimeWindowSql).toContain("IF NEW.call_time_window IS DISTINCT FROM OLD.call_time_window THEN");
+    expect(callTimeWindowSql).toContain("CONSTRAINT = 'campaigns_configuration_immutable'");
+  });
+});

@@ -4,6 +4,7 @@ import {
   assertDialableNumber,
   assertSafeJsonObject,
 } from "../calls/call.schemas.js";
+import { CAMPAIGN_WEEKDAYS, isKnownTimeZone } from "./campaign-call-time-window.js";
 
 /**
  * The public V2 Campaign wire contract.
@@ -203,6 +204,28 @@ export const DialPlanEntrySchema = z.object({
   customers: z.array(CampaignCustomerSchema).min(1).max(MAX_CAMPAIGN_CONTACTS),
 }).strict();
 
+/**
+ * A Campaign's calling window: Retell's batch-call `call_time_window`, with `day` named `days`
+ * because it is a list. Half-open `[start, end)` minutes since local midnight, never crossing it
+ * (two windows express an overnight span); one IANA time zone, required rather than defaulted, so
+ * a campaign never dials on a zone nobody chose. Contacts wait outside it; it is the customer's
+ * schedule, not a calling-hours law Acalys enforces.
+ */
+export const CampaignCallTimeWindowSchema = z.object({
+  windows: z.array(z.object({
+    start: z.number().int().min(0).max(1_439),
+    end: z.number().int().min(1).max(1_440),
+  }).strict().refine((range) => range.start < range.end, {
+    message: "end must be after start; a window never crosses midnight (use two windows).",
+  })).min(1).max(24),
+  timezone: z.string().trim().min(1).max(64).refine(isKnownTimeZone, { message: "timezone must be an IANA time zone, such as America/New_York." }),
+  days: z.array(z.enum(CAMPAIGN_WEEKDAYS)).min(1).max(7).optional(),
+}).strict().transform((window) => ({
+  windows: window.windows,
+  timezone: window.timezone,
+  ...(window.days ? { days: CAMPAIGN_WEEKDAYS.filter((day) => window.days!.includes(day)) } : {}),
+}));
+
 export const CampaignSchedulePlanSchema = z.object({
   earliestAt: z.string().datetime({ offset: true }),
   latestAt: z.string().datetime({ offset: true }).optional(),
@@ -288,6 +311,8 @@ export const CreateCampaignSchema = z.object({
   server: CampaignServerWireSchema.optional(),
   serverMessages: z.array(z.enum(CAMPAIGN_SERVER_MESSAGES)).max(CAMPAIGN_SERVER_MESSAGES.length).optional(),
   predialPlan: CampaignPredialPlanSchema.optional(),
+  /** When the campaign may dial, in its own time zone (Retell's batch `call_time_window`). */
+  callTimeWindow: CampaignCallTimeWindowSchema.optional(),
 
   duplicateFromCampaignId: z.string().trim().min(1).max(100).optional(),
 }).strict().superRefine((value, ctx) => {
