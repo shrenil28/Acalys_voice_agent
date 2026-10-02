@@ -1625,3 +1625,35 @@ describe("SMS messaging migration (0143)", () => {
     expect(smsSql).toContain("ADD COLUMN carrier_owned_sms_url text");
   });
 });
+
+describe("regular expressions PostgreSQL can compile (0144)", () => {
+  /**
+   * PostgreSQL caps a bounded repetition (`{m,n}`) at 255 and compiles a CHECK's pattern when a
+   * row is checked, not when the constraint is created -- so a pattern over the cap applies
+   * cleanly and then refuses every write. 0117 shipped one (fixed by 0144). Comment lines are
+   * skipped, and 0117 is allowed only because 0144 drops the constraint it created.
+   */
+  it("uses no repetition count above 255 in any migration's SQL", async () => {
+    const { readdir, readFile } = await import("node:fs/promises");
+    const { join } = await import("node:path");
+    const dir = join(process.cwd(), "migrations");
+    const offenders: string[] = [];
+    for (const file of (await readdir(dir)).filter((name) => name.endsWith(".sql")).sort()) {
+      if (file.startsWith("0117_")) continue;
+      const lines = (await readFile(join(dir, file), "utf8")).split("\n");
+      lines.forEach((line, index) => {
+        if (line.trim().startsWith("--")) return;
+        for (const match of line.matchAll(/\{(\d+)(?:,(\d+))?\}/g)) {
+          if (Number(match[1]) > 255 || Number(match[2] ?? 0) > 255) offenders.push(`${file}:${index + 1} ${match[0]}`);
+        }
+      });
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it("replaces 0117's uncompilable SIP target rule", async () => {
+    const fix = await readMigration("0144_call_transfer_sip_target_fix.sql");
+    expect(fix).toContain("DROP CONSTRAINT call_transfers_check");
+    expect(fix).toContain("char_length(substring(target from '@(.*)$')) BETWEEN 1 AND 260");
+  });
+});

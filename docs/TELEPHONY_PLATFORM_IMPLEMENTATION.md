@@ -350,6 +350,13 @@ binding, and deprovisioning must retain a binding that live Calls still referenc
     - One live transfer and at most three attempts per Call.
   - **Authority.** A worker that lost its lease cannot transfer.
 
+- **Defect fixed 2026-10-02 (0144).** 0117's `call_transfers` target CHECK used `[^\s]{1,260}`
+  for SIP hosts, over PostgreSQL's 255 repetition cap. The pattern compiles at row-check time, so
+  the migration applied and every SIP-destination transfer insert then failed ("invalid regular
+  expression"): SIP REFER transfers could never be recorded. Phone transfers were unaffected.
+  0144 rewrites the rule (host bounded by length); an integration test records one, and a
+  migration-contract guard now rejects any repetition count over 255 in every migration.
+
 ### T6 — Provider breadth
 
 **Telnyx integration decision (2026-09-27).** Researched how others connect Telnyx:

@@ -1428,6 +1428,18 @@ describe.sequential("livekit sip inbound transport", () => {
                 'number-fallback', 'phone', '+14155557799', 'blind-transfer', 'refer')
       `).rejects.toThrow(/call_transfers_source_chk/);
       await expect(sql`UPDATE call_transfers SET source = 'tool' WHERE source = 'number_fallback'`).rejects.toThrow();
+
+      // 0144: a transfer to a SIP URI can be recorded at all (0117's pattern did not compile),
+      // and the host is still bounded.
+      const sipTransfer = (id: string, target: string) => sql`
+        INSERT INTO call_transfers (id, org_id, call_id, runtime_session_id, tool_id, tool_version_id,
+                                    destination_id, destination_kind, target, mode, verb, state, failure_code, settled_at)
+        VALUES (${id}, ${row!.org_id}, ${row!.call_id}, ${row!.runtime_session_id}, 'tool_sip', 'toolv_sip',
+                'desk', 'sip', ${target}, 'blind-transfer', 'refer', 'failed', 'transfer_refused', clock_timestamp())
+      `;
+      await sipTransfer("xfer_sip_ok", "sip:desk@pbx.example.com");
+      await expect(sipTransfer("xfer_sip_long", `sip:desk@${"h".repeat(261)}`)).rejects.toThrow(/call_transfers_target_chk/);
+      await expect(sipTransfer("xfer_sip_space", "sip:desk@pbx example.com")).rejects.toThrow(/call_transfers_target_chk/);
     });
 
     afterAll(async () => {
