@@ -5,6 +5,8 @@ import { SecurityModule } from "./common/security/security.module.js";
 import { RuntimeModule } from "./modules/runtime/runtime.module.js";
 import { InboundRuntimeBridgeService } from "./modules/calls/inbound/inbound-runtime-bridge.service.js";
 import { CallLifecycleModule } from "./modules/calls/call-lifecycle.module.js";
+import { MessagingService } from "./modules/messaging/messaging.service.js";
+import { TelephonyCarrierCredentialResolver } from "./modules/telephony-provider-accounts/telephony-carrier-credential-resolver.js";
 
 /**
  * The media worker's container.
@@ -22,7 +24,9 @@ import { CallLifecycleModule } from "./modules/calls/call-lifecycle.module.js";
  */
 @Module({
   imports: [DatabaseModule, RedisModule, SecurityModule, RuntimeModule, CallLifecycleModule],
-  providers: [InboundRuntimeBridgeService],
+  // The SMS Tool's sender (T7 4b), over the database and the carrier credential resolver -- both
+  // stateless, so this container's instances are the worker's own, as with the bridge above.
+  providers: [InboundRuntimeBridgeService, MessagingService, TelephonyCarrierCredentialResolver],
   exports: [InboundRuntimeBridgeService],
 })
 export class RuntimeWorkerModule {}

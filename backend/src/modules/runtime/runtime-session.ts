@@ -1186,6 +1186,7 @@ export class RuntimeSession {
         // hears the result, so what it hears is what was actually pressed.
         if (outcome.dtmf) outcome = await this.pressKeys(outcome.dtmf.digits);
         if (outcome.transfer) outcome = await this.carryOutTransfer(outcome.transfer, controller);
+        if (outcome.sms) outcome = await this.sendText(outcome.sms);
         // An accepted async Tool has not finished: its terminal event is recorded by the
         // tool-execution worker, not here.
         const toolPhase = outcome.accepted ? "accepted" : outcome.isError ? "failed" : "completed";
@@ -2751,6 +2752,24 @@ export class RuntimeSession {
    * to end the call when either side hangs up. A transfer that fails plays the destination's
    * fallback message, then ends the call or lets the model carry on, as its plan says.
    */
+  /** Send the Tool's text to the Call's customer, and tell the model only what really happened. */
+  private async sendText(
+    request: NonNullable<Awaited<ReturnType<RuntimeToolSet["execute"]>>["sms"]>,
+  ): Promise<Awaited<ReturnType<RuntimeToolSet["execute"]>>> {
+    const phone = this.admission.call?.type === "inboundPhoneCall" || this.admission.call?.type === "outboundPhoneCall";
+    if (!phone || !this.callControls?.sendSms) {
+      return { output: SMS_FAILURE_OUTPUT.sms_not_available!, isError: true };
+    }
+    let result: Awaited<ReturnType<NonNullable<RuntimeCallControls["sendSms"]>>>;
+    try {
+      result = await this.callControls.sendSms(request);
+    } catch {
+      result = { kind: "failed", code: "sms_failed" };
+    }
+    if (result.kind === "sent") return { output: "The text message was sent." };
+    return { output: SMS_FAILURE_OUTPUT[result.code] ?? "The text message could not be sent.", isError: true };
+  }
+
   private async carryOutTransfer(
     request: { destination: ResolvedTransferDestination; toolId: string; toolVersionId: string },
     turn: AbortController,
@@ -3108,6 +3127,22 @@ export type RuntimeCallControls = {
   handOverTransfer?(transferId: string, callerParticipantIdentity: string): Promise<TransferResult>;
   /** Warm: take the caller off hold and hang up the destination. */
   abandonTransfer?(transferId: string, callerParticipantIdentity: string, failureCode: string): Promise<void>;
+  /**
+   * Text this Call's customer (T7 4b). Decided server-side from the Call's own records: the
+   * recipient is always the Call's customer. `code` is Acalys' closed vocabulary.
+   */
+  sendSms?(request: { body: string; fromNumber: string | null; toolId: string; toolVersionId: string; toolCallId: string }):
+    Promise<{ kind: "sent" } | { kind: "failed"; code: string }>;
+};
+
+/** What the model is told about a text that was not sent, by code. Nothing here names a number. */
+const SMS_FAILURE_OUTPUT: Readonly<Record<string, string>> = {
+  sms_recipient_opted_out: "The person has opted out of text messages, so no text was sent.",
+  sms_call_limit_reached: "The limit of texts for this call was reached; no text was sent.",
+  sms_daily_cap_reached: "The organization's daily text limit was reached; no text was sent.",
+  sms_not_available: "Text messages are not available on this call; no text was sent.",
+  // Not "failed": it may have gone out, and sending again could text the person twice.
+  sms_outcome_unknown: "The text may already have been sent; its delivery is not confirmed. Do not send it again.",
 };
 
 /** What the Assistant tells a warm-transfer destination when the Tool authored nothing. */

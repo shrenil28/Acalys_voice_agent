@@ -28,6 +28,7 @@ import { ContextSnapshotService } from "../modules/runtime/context-history/conte
 import { deriveEffectiveLoggingPlan } from "../modules/runtime/logging/log-plan.js";
 import { RuntimeToolResolutionService } from "../modules/runtime/runtime-tool-resolution.service.js";
 import { RuntimeMediaReleaseService } from "../modules/runtime/runtime-media-release.service.js";
+import { MessagingService } from "../modules/messaging/messaging.service.js";
 import { CallTransferService } from "../modules/telephony/transfer/call-transfer.service.js";
 import { ToolExecutionService } from "../modules/runtime/tool-execution.service.js";
 import { PinnedHttpToolClient } from "../modules/runtime/runtime-http-tool-client.js";
@@ -558,6 +559,11 @@ async function execute(ctx: JobContext): Promise<void> {
       handOverTransfer: (transferId, caller) => application.get(CallTransferService).handOver(authority, transferId, caller),
       abandonTransfer: (transferId, caller, code) =>
         application.get(CallTransferService).abandon(authority, transferId, caller, code),
+      // The SMS Tool (T7 4b): the recipient is decided from the Call's records, and the lease
+      // fences it like a transfer.
+      sendSms: (request) => application.get(MessagingService).sendForCall(
+        claim.admission.orgId, claim.admission.callId, request, authority,
+      ),
     });
     await runtime.start();
     /**

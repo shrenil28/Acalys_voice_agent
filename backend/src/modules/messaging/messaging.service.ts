@@ -3,11 +3,11 @@ import { and, desc, eq, isNull, lt, sql, type SQL } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
 import { isPostgresConstraint } from "../../common/db/postgres-error.js";
 import {
-  phoneNumbers, smsMessages, smsRecipientConsents, type SmsMessageState,
+  calls, phoneNumbers, runtimeSessions, smsMessages, smsRecipientConsents, type SmsMessageState,
 } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
-import { sha256Hex } from "../../common/security/hashing.js";
+import { sha256, sha256Hex } from "../../common/security/hashing.js";
 import { newId } from "../../common/security/ids.js";
 import { env } from "../../config/env.js";
 import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
@@ -19,6 +19,14 @@ import { smsFailureCode, smsStateForTwilioStatus } from "./twilio-sms-status.js"
 
 type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
 type Row = typeof smsMessages.$inferSelect;
+
+/** Texts one Call may send through the SMS Tool. */
+export const MAX_SMS_PER_CALL = 3;
+
+const TOOL_REFUSALS: Readonly<Record<string, string>> = {
+  SMS_RECIPIENT_OPTED_OUT: "sms_recipient_opted_out",
+  SMS_DAILY_CAP_REACHED: "sms_daily_cap_reached",
+};
 
 /** How far along a message is; a report that is not further along is a duplicate or out of order. */
 const RANK: Readonly<Record<SmsMessageState, number>> = {
@@ -162,6 +170,66 @@ export class MessagingService {
       outcome = { kind: "unknown" };
     }
     return presentSmsMessage(await this.settleSend(row, { kind: "sent", outcome }));
+  }
+
+  /**
+   * The SMS Tool's send (T7 4b), decided from the Call's own records: the recipient is ALWAYS the
+   * Call's customer, never configured and never chosen by the model; the sender is the Tool's
+   * number (one of the organization's own) or the Call's. Idempotent per tool call, so a session
+   * retry of the same tool call never texts twice, and limited per Call so a model in a loop
+   * cannot keep texting someone.
+   */
+  async sendForCall(
+    orgId: string,
+    callId: string,
+    request: { body: string; fromNumber: string | null; toolCallId: string },
+    authority: { sessionId: string; leaseToken: string },
+  ): Promise<{ kind: "sent" } | { kind: "failed"; code: string }> {
+    // Fenced like a transfer: only the worker that still holds this Call's live lease may text.
+    const [session] = await this.database.db.select({ state: runtimeSessions.state, hash: runtimeSessions.executionLeaseTokenHash })
+      .from(runtimeSessions).where(and(
+        eq(runtimeSessions.id, authority.sessionId), eq(runtimeSessions.orgId, orgId), eq(runtimeSessions.callId, callId),
+      )).limit(1);
+    if (!session || session.state !== "active" || session.hash !== sha256(authority.leaseToken)) {
+      return { kind: "failed", code: "sms_not_available" };
+    }
+    const [call] = await this.database.db.select({
+      type: calls.type, phoneNumberId: calls.phoneNumberId, customer: calls.customer,
+    }).from(calls).where(and(eq(calls.orgId, orgId), eq(calls.id, callId))).limit(1);
+    if (!call || (call.type !== "inboundPhoneCall" && call.type !== "outboundPhoneCall")) return { kind: "failed", code: "sms_not_available" };
+    const to = (call.customer as { number?: unknown } | null)?.number;
+    if (typeof to !== "string" || !/^\+[1-9][0-9]{6,14}$/.test(to)) return { kind: "failed", code: "sms_not_available" };
+
+    let phoneNumberId = call.phoneNumberId;
+    if (request.fromNumber) {
+      const [own] = await this.database.db.select({ id: phoneNumbers.id }).from(phoneNumbers).where(and(
+        eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.number, request.fromNumber), isNull(phoneNumbers.deletedAt),
+      )).limit(1);
+      phoneNumberId = own?.id ?? null;
+    }
+    if (!phoneNumberId) return { kind: "failed", code: "sms_not_available" };
+
+    const [{ sent }] = await this.database.db.execute(sql`
+      SELECT count(*)::int AS sent FROM sms_messages WHERE org_id = ${orgId} AND call_id = ${callId}
+    `) as unknown as [{ sent: number }];
+    const key = `tool:${callId}:${request.toolCallId}`;
+    let message: ReturnType<typeof presentSmsMessage>;
+    try {
+      // A retry of a tool call already sent replays it, so the limit is checked only for new ones.
+      const [replay] = await this.database.db.select({ id: smsMessages.id }).from(smsMessages).where(and(
+        eq(smsMessages.orgId, orgId), eq(smsMessages.idempotencyKeyHash, sha256Hex(`sms-send:${key}`)),
+      )).limit(1);
+      if (!replay && sent >= MAX_SMS_PER_CALL) return { kind: "failed", code: "sms_call_limit_reached" };
+      message = await this.send(orgId, { phoneNumberId, to, body: request.body }, { source: "tool", callId }, key);
+    } catch (error) {
+      const code = error instanceof ApiError ? TOOL_REFUSALS[error.code] : undefined;
+      return { kind: "failed", code: code ?? "sms_not_available" };
+    }
+    if (message.state === "outcome_unknown") return { kind: "failed", code: "sms_outcome_unknown" };
+    if (message.state === "failed" || message.state === "undelivered") {
+      return { kind: "failed", code: message.failureCode === "recipient_opted_out" ? "sms_recipient_opted_out" : "sms_failed" };
+    }
+    return { kind: "sent" };
   }
 
   async list(orgId: string, query: { limit: number; after?: string | undefined; phoneNumberId?: string | undefined }) {

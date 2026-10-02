@@ -180,7 +180,13 @@ export type ResolvedControl =
   /** Keypad tones on the caller's leg, sent as RTP telephone-events (RFC 4733). */
   | { kind: "dtmf" }
   /** Hand the caller to one of the published destinations. */
-  | { kind: "transferCall"; destinations: ResolvedTransferDestination[] };
+  | { kind: "transferCall"; destinations: ResolvedTransferDestination[] }
+  /**
+   * Text the Call's own customer (T7 4b). The recipient is never configurable or chosen by the
+   * model; `fromNumber` is one of the organization's numbers (null: the Call's own); a template
+   * is the whole text (the model is not asked), otherwise the model writes it.
+   */
+  | { kind: "sms"; fromNumber: string | null; messageTemplate: string | null };
 
 export type RuntimeToolResolution = {
   executable: ResolvedRuntimeTool[];
@@ -366,6 +372,36 @@ export class RuntimeToolResolutionService {
           messages: lifecycle.messages,
           ...(rejectionPlan ? { rejectionPlan } : {}),
           control: { kind: "transferCall", destinations },
+        });
+        continue;
+      }
+
+      if (snapshot.apiType === "sms") {
+        const lifecycle = freezeToolMessages(snapshot.document.messages);
+        if ("refusal" in lifecycle) {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: lifecycle.refusal });
+          continue;
+        }
+        const sms = snapshot.document.sms;
+        // Only the person on this call can be texted: a fixed recipient would let an Assistant
+        // message someone who never called, and a model-chosen one would let a caller steer it.
+        if (sms.toNumber.trim() !== "") {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "sms_recipient_must_be_caller" });
+          continue;
+        }
+        const from = sms.fromNumber.trim();
+        if (from !== "" && !/^\+[1-9][0-9]{6,14}$/.test(from)) {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "sms_from_number_invalid" });
+          continue;
+        }
+        control.push({
+          toolId: entry.toolId,
+          versionId: row.id,
+          name: snapshot.name,
+          description: snapshot.description,
+          messages: lifecycle.messages,
+          ...(rejectionPlan ? { rejectionPlan } : {}),
+          control: { kind: "sms", fromNumber: from || null, messageTemplate: sms.messageBody.trim() || null },
         });
         continue;
       }

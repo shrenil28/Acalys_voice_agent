@@ -28,6 +28,7 @@ import { json, signup } from "../helpers/files-kb-fixtures.js";
 import { CallTransferService } from "../../src/modules/telephony/transfer/call-transfer.service.js";
 import { TelephonyMaintenanceConsumer } from "../../src/modules/telephony/telephony-maintenance.consumer.js";
 import { SipRoomHandedOffError } from "../../src/modules/calls/inbound/sip-room-refusal.js";
+import { MessagingService } from "../../src/modules/messaging/messaging.service.js";
 import type { LiveKitOutboundDialPort } from "../../src/modules/telephony/outbound/outbound-dial.port.js";
 
 /**
@@ -1445,6 +1446,75 @@ describe.sequential("livekit sip inbound transport", () => {
     afterAll(async () => {
       await sql`DELETE FROM organization_outbound_calling_policies WHERE org_id = ${primary.orgId}`;
       await sql`UPDATE phone_numbers SET fallback_destination = '', revision = revision + 1 WHERE id = ${primary.phoneNumberId}`;
+    });
+  });
+
+  describe("the SMS Tool's send, decided from the Call (T7 slice 4b)", () => {
+    const texts: Array<{ to: string; from: string; body: string }> = [];
+    let session: { id: string; call_id: string };
+    let leaseToken: string;
+
+    beforeAll(async () => {
+      app.get(MessagingService).senders = () => ({
+        send: async (input) => {
+          texts.push({ to: input.to, from: input.from, body: input.body });
+          return { kind: "accepted" as const, sid: `SM${String(texts.length).padStart(32, "0")}`, status: "queued" };
+        },
+      });
+      await sql`UPDATE phone_numbers SET sms_enabled = true, revision = revision + 1 WHERE id = ${primary.phoneNumberId}`;
+      await sql`
+        INSERT INTO organization_outbound_calling_policies (org_id, enabled, allowed_country_codes, updated_by, sms_enabled, sms_daily_cap)
+        VALUES (${primary.orgId}, false, ARRAY['1'], 'test', true, 1000)
+        ON CONFLICT (org_id) DO UPDATE SET sms_enabled = true, sms_daily_cap = 1000
+      `;
+      const callSid = `CA_sms_tool${Date.now()}`;
+      expect((await call(callSid, "+14155559321")).statusCode).toBe(200);
+      await sql`UPDATE inbound_call_admissions SET state = 'answered', answered_at = clock_timestamp() WHERE provider_call_id = ${callSid}`;
+      const sessions = await sql<Array<{ id: string; call_id: string }>>`
+        SELECT rs.id, rs.call_id FROM runtime_sessions rs JOIN inbound_call_admissions a ON a.call_id = rs.call_id
+         WHERE a.provider_call_id = ${callSid}`;
+      session = sessions[0]!;
+      const [room] = await sql<Array<{ provider_room_name: string }>>`SELECT provider_room_name FROM runtime_sessions WHERE id = ${session.id}`;
+      await app.get(InboundRuntimeBridgeService).attachSipDispatch(room!.provider_room_name, "job_sms_tool");
+      leaseToken = (await app.get(RuntimeExecutionService).claim(session.id, "worker-sms", "job_sms_tool")).leaseToken;
+    });
+
+    afterAll(async () => {
+      await sql`UPDATE phone_numbers SET sms_enabled = false, revision = revision + 1 WHERE id = ${primary.phoneNumberId}`;
+    });
+
+    const sendFor = (toolCallId: string, body = "Here is the address.", token = leaseToken) => app.get(MessagingService).sendForCall(
+      primary.orgId, session.call_id, { body, fromNumber: null, toolCallId }, { sessionId: session.id, leaseToken: token },
+    );
+
+    it("texts the person on the call from the call's own number, once per tool call, and three times at most", async () => {
+      expect(await sendFor("tc_1")).toEqual({ kind: "sent" });
+      expect(texts).toEqual([{ to: "+14155559321", from: primary.number, body: "Here is the address." }]);
+      expect(await sendFor("tc_1")).toEqual({ kind: "sent" });
+      expect(texts).toHaveLength(1);
+      const [row] = await sql<Array<{ source: string; call_id: string }>>`
+        SELECT source, call_id FROM sms_messages WHERE call_id = ${session.call_id}`;
+      expect(row).toEqual({ source: "tool", call_id: session.call_id });
+
+      expect(await sendFor("tc_2")).toEqual({ kind: "sent" });
+      expect(await sendFor("tc_3")).toEqual({ kind: "sent" });
+      expect(await sendFor("tc_4")).toEqual({ kind: "failed", code: "sms_call_limit_reached" });
+      expect(texts).toHaveLength(3);
+    });
+
+    it("texts nobody for a worker without the Call's live lease", async () => {
+      const before = texts.length;
+      expect(await sendFor("tc_stale", "x", "not-the-lease")).toEqual({ kind: "failed", code: "sms_not_available" });
+      expect(texts).toHaveLength(before);
+    });
+
+    it("refuses a caller who opted out, without asking the carrier", async () => {
+      await sql`DELETE FROM sms_messages WHERE call_id = ${session.call_id}`;
+      await sql`INSERT INTO sms_recipient_consents (org_id, recipient, status, keyword, source)
+                VALUES (${primary.orgId}, '+14155559321', 'opted_out', 'STOP', 'inbound_keyword')`;
+      const before = texts.length;
+      expect(await sendFor("tc_after_stop")).toEqual({ kind: "failed", code: "sms_recipient_opted_out" });
+      expect(texts).toHaveLength(before);
     });
   });
 

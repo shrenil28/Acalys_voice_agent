@@ -58,6 +58,8 @@ export type RuntimeToolOutcome = {
   dtmf?: { digits: string };
   /** A transfer for the session to carry out to this published destination. */
   transfer?: { destination: ResolvedTransferDestination; toolId: string; toolVersionId: string };
+  /** A text for the session to send to the Call's customer (T7 4b). The session reports what happened. */
+  sms?: { body: string; fromNumber: string | null; toolId: string; toolVersionId: string; toolCallId: string };
   /**
    * A line the Tool's server asked to be spoken for this call, in place of the configured
    * complete/failed line. Server-owned and deterministic per call, so it belongs to the trusted lane.
@@ -315,7 +317,8 @@ export function buildRuntimeToolSet(
       description: resolved.description.trim() || describe(resolved.control.kind),
       parameters: resolved.control.kind === "dtmf"
         ? DTMF_ARGUMENTS
-        : resolved.control.kind === "transferCall" ? transferArguments(resolved.control.destinations) : NO_ARGUMENTS,
+        : resolved.control.kind === "transferCall" ? transferArguments(resolved.control.destinations)
+          : resolved.control.kind === "sms" && resolved.control.messageTemplate === null ? SMS_ARGUMENTS : NO_ARGUMENTS,
     });
   }
 
@@ -378,6 +381,17 @@ export function buildRuntimeToolSet(
       const control = controlByName.get(call.name);
       if (control?.control.kind === "endCall") return { output: "The call is ending.", endsCall: true };
       if (control?.control.kind === "dtmf") return prepareDtmf(call.arguments);
+      if (control?.control.kind === "sms") {
+        const body = control.control.messageTemplate !== null
+          ? renderTemplate(control.control.messageTemplate, variableBag.snapshot()).trim()
+          : smsArgument(call.arguments);
+        if (body === null) return { output: "The message must be text of 1-1600 characters; nothing was sent.", isError: true };
+        if (body === "" || body.length > 1600) return { output: "The message is empty or longer than 1600 characters; nothing was sent.", isError: true };
+        return {
+          output: "",
+          sms: { body, fromNumber: control.control.fromNumber, toolId: control.toolId, toolVersionId: control.versionId, toolCallId: call.callId },
+        };
+      }
       if (control?.control.kind === "transferCall") {
         const prepared = prepareTransfer(call.arguments, control.control.destinations);
         return prepared.transfer
@@ -408,7 +422,33 @@ const CONTROL_SPEECH_POLICIES: Record<ResolvedControlTool["control"]["kind"], Sp
   dtmf: "after-result",
   // "I'll put you through to sales" is false if the transfer fails: the model answers the result.
   transferCall: "after-result",
+  // "I've texted you the link" is false if the text was refused: the model answers the result.
+  sms: "after-result",
 };
+
+/** The model writes the text when the Tool does not fix it. */
+const SMS_ARGUMENTS = {
+  type: "object",
+  properties: {
+    message: {
+      type: "string",
+      minLength: 1,
+      maxLength: 1600,
+      description: "The text message to send to the person on this call. Plain text, at most 1600 characters.",
+    },
+  },
+  required: ["message"],
+  additionalProperties: false,
+};
+
+function smsArgument(rawArguments: string): string | null {
+  try {
+    const message = (JSON.parse(rawArguments || "{}") as { message?: unknown }).message;
+    return typeof message === "string" ? message.trim() : null;
+  } catch {
+    return null;
+  }
+}
 
 /** The model chooses a destination by its target; with one destination it need not choose. */
 function transferArguments(destinations: readonly ResolvedTransferDestination[]) {
@@ -488,6 +528,7 @@ function describe(type: string): string {
   if (type === "endCall") return "End the call once the conversation is complete.";
   if (type === "dtmf") return "Press keys on the phone keypad, for example to navigate an automated phone menu.";
   if (type === "transferCall") return "Transfer the caller to a person or team when they ask for one or the conversation needs one.";
+  if (type === "sms") return "Send a text message to the person on this call, when they ask for one or the conversation needs one.";
   if (type === "voicemail") return "Leave a voicemail message when you determine the call reached voicemail.";
   return `Perform the ${type} action.`;
 }
