@@ -243,6 +243,30 @@ describe.sequential("Vonage inbound calls", () => {
     expect(await admission("CON-stranger")).toBeUndefined();
   });
 
+  it("forwards a refused call to the number's fallback from the number that was called", async () => {
+    await sql`UPDATE phone_numbers SET fallback_destination = '+14155557788', revision = revision + 1
+               WHERE id = 'pn_vo_unrouted'`;
+    await sql`
+      INSERT INTO organization_outbound_calling_policies (org_id, enabled, allowed_country_codes, calls_per_minute,
+                                                          daily_minutes_cap, updated_by)
+      VALUES (${orgId}, true, ARRAY['1', '91'], 100, 1000, 'test')
+    `;
+    try {
+      const forwarded = await post("answer", answerBody("CON-forward", unrouted));
+      expect(forwarded.statusCode).toBe(200);
+      expect(JSON.parse(forwarded.body)).toEqual([{
+        action: "connect", from: unrouted.slice(1), timeout: 30, limit: 1800,
+        endpoint: [{ type: "phone", number: "14155557788" }],
+      }]);
+      expect(await admission("CON-forward")).toMatchObject({ state: "refused", refusal_code: "number_not_routed" });
+      // Vonage retrying the answer URL gets the same forward.
+      expect((await post("answer", answerBody("CON-forward", unrouted))).body).toBe(forwarded.body);
+    } finally {
+      await sql`DELETE FROM organization_outbound_calling_policies WHERE org_id = ${orgId}`;
+      await sql`UPDATE phone_numbers SET fallback_destination = '', revision = revision + 1 WHERE id = 'pn_vo_unrouted'`;
+    }
+  });
+
   it("does not answer while the address-trusted trunk is not ready, and commits nothing", async () => {
     trunkReady = false;
     const before = (await admissions()).length;

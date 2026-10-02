@@ -12,6 +12,7 @@ import {
   INBOUND_TELEPHONY_TRANSPORT, type InboundTelephonyTransport,
 } from "./inbound-telephony-transport.js";
 import { plivoAnswerDocument, plivoRefusalDocument } from "./plivo-inbound.xml.js";
+import { plivoForwardDocument } from "./inbound-forward.js";
 
 type Authenticated = Extract<ApplicationEventAuthenticationResult, { kind: "authenticated" }>;
 type Route = "answer" | "hangup" | "dial";
@@ -74,6 +75,7 @@ export class PlivoCarrierEventsController {
       dialled: event.to,
       caller: event.from,
       credential: authenticated.credential,
+      canForward: true,
     });
     if (decision.kind === "defer") {
       // No decision, so no instruction: Plivo's own failure handling applies.
@@ -83,6 +85,10 @@ export class PlivoCarrierEventsController {
     if (decision.kind === "refuse") {
       await settle("refused");
       return this.xml(reply, plivoRefusalDocument(decision.disposition));
+    }
+    if (decision.kind === "forward") {
+      await settle("refused");
+      return this.xml(reply, plivoForwardDocument(decision.forward));
     }
     await settle("answer_requested");
     let dialCallbackUrl: string;

@@ -1247,6 +1247,46 @@ applies some form of this rule.
     - **Not done.** Not yet looked at in a browser. `suspended` waits on an operator role (T8).
 - [ ] SMS/MMS send, receive, delivery events, opt-out enforcement, and country compliance.
 - [ ] Fallback destination semantics.
+  - [x] Slice 2a, forward before answer (2026-10-02). Unticked parent: 2b (runtime failure after
+    answer, and the trunk-first carriers) is not built.
+    - **When.** An admission refused for `number_not_routed`, `route_target_missing`,
+      `route_target_unpublished`, `organization_concurrency_exhausted` or
+      `concurrency_invariant_missing` (`FALLBACK_ELIGIBLE_REFUSALS`), on a number with a fallback.
+      Never for an unknown or unregistered number.
+    - **Gate.** Same live gate as a transfer (`reserveTransferTx`): outbound enabled, country allowed,
+      blocked ranges, rate, daily minutes. A fallback that is any live Acalys number is skipped
+      (`fallback_loop`). If the gate refuses, the caller hears the original refusal, and the code
+      (`fallback_not_configured`, `fallback_loop`, `fallback_not_enabled`,
+      `fallback_destination_not_allowed`, `fallback_rate_limited`, `fallback_minutes_exhausted`) is
+      on the admission.
+    - **Once (0140).** Decided in its own transaction after the refusal commits, so the policy lock
+      never nests in the concurrency lock. Written on the admission (`fallback_state`,
+      destination, time limit) and immutable by trigger; a carrier retry replays the identical
+      forward without reserving again. Any failure while deciding returns no forward.
+    - **Spend.** A forward reserves `TELEPHONY_FALLBACK_MAX_SECONDS` (default 1800, max 7200 because
+      of Vonage) in the outbound usage query, and settles to the carrier's reported duration when the
+      caller's terminal status event arrives (`recordCallback`, once, immutable). With no terminal
+      event it stays at the cap (fails closed).
+    - **Per carrier.** Twilio `<Dial answerOnBridge timeout timeLimit><Number>`; Plivo and Vobiz
+      `<Dial timeout timeLimit><Number>`; Cloudonix CXML `<Dial timeout timeLimit><Number>`; Vonage NCCO
+      `connect` from the dialled number with `limit`; Telnyx `transfer` with `timeout_secs` and
+      `time_limit_secs`, falling back to `reject` when Telnyx does not take it. Trunk-first (Exotel,
+      Asterisk) passes `canForward: false` and refuses as before (2b).
+    - **Save time.** A fallback that is the number itself, another of the organization's numbers, or a
+      blocked range is refused with a field message; the dashboard shows it, and the field says when
+      the fallback is used and that it needs outbound calling.
+    - **Tests.** Unit (`inbound-forward`, 0140 contract); integration `carrier-webhook` (refusal
+      while outbound is off, forward, identical replay, minutes cap, settlement and its immutability,
+      cross-tenant loop, save-time refusals), `telnyx-inbound` (forward, refused forward becomes
+      reject), `vonage-inbound` (NCCO from the dialled number, replay); frontend detail error.
+      Re-run green: plivo, vobiz, cloudonix, asterisk inbound, trunk-first-admission,
+      inbound-admission, outbound-calling, phone-number-management.
+    - **Certification owed.** For each carrier, with a real number and a phone: does the forward
+      ring, does the caller hear ringback, what caller ID the fallback sees (Twilio/Plivo/Vobiz/
+      Cloudonix are left at the carrier default, Vonage and Telnyx use the dialled number), is the
+      time limit enforced, and does the caller's terminal status carry a duration that settles the
+      reservation. Cloudonix CXML `<Dial>` `timeout`/`timeLimit` support is assumed from its
+      TwiML-shaped dialect and not confirmed in its docs.
 - [ ] Emergency calling and regulated-number policies explicitly supported or explicitly refused.
 
 #### T7 design (2026-10-02)
@@ -1254,7 +1294,9 @@ applies some form of this rule.
 **Owner decisions (2026-10-02).** Lifecycle event customer-visible; fallback passes the transfer
 gate; fallback used pre-answer and on runtime failure before the Assistant speaks; emergency and
 regulated-number policy approved as written, plus calling-hour windows per destination country
-(US TCPA 8am–9pm, India TRAI 9am–9pm), configurable per organization (default to be confirmed).
+(US TCPA 8am–9pm, India TRAI 9am–9pm): on by default, an organization may only narrow a window,
+the callee's local time comes from the destination number (NANP area code for US/CA), and a call
+whose timezone cannot be determined is refused rather than guessed.
 
 **References checked.** Vapi phone numbers carry `status` active / activating / blocked, and use
 `fallbackDestination` only when no Assistant or Squad is set or the assistant-request webhook

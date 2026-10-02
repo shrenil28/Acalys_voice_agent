@@ -3,6 +3,7 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 import { InboundIngressService } from "./inbound-ingress.service.js";
 import { CarrierWebhookService } from "./carrier-webhook.service.js";
 import { twilioAnswerDocument, twilioRefusalDocument, twilioTransferDocument } from "./twilio-inbound.adapter.js";
+import { twilioForwardDocument } from "./inbound-forward.js";
 import {
   INBOUND_TELEPHONY_TRANSPORT, type InboundTelephonyTransport,
 } from "./inbound-telephony-transport.js";
@@ -120,6 +121,7 @@ export class CarrierWebhookController {
       dialled: event.to,
       caller: event.from,
       credential: authenticated.credential,
+      canForward: true,
     });
     if (decision.kind === "defer") {
       if (decision.recordable) await settle("deferred");
@@ -128,6 +130,10 @@ export class CarrierWebhookController {
     if (decision.kind === "refuse") {
       await settle("refused");
       return this.twiml(reply, twilioRefusalDocument(decision.disposition));
+    }
+    if (decision.kind === "forward") {
+      await settle("refused");
+      return this.twiml(reply, twilioForwardDocument(decision.forward));
     }
     await settle("answer_requested");
     return this.twiml(reply, twilioAnswerDocument(this.transport.buildAnswer(decision.media), {

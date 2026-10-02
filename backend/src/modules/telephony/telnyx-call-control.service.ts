@@ -13,11 +13,18 @@ import {
   type TelnyxTransferTarget,
 } from "./providers/telnyx/telnyx-call-commands.adapter.js";
 import { telnyxCredentials, type TelephonyProviderCredentials } from "./providers/telephony-provider-specs.js";
+import type { InboundForward } from "../calls/inbound/inbound-fallback.service.js";
+import { telnyxForwardTransfer } from "../calls/inbound/inbound-forward.js";
 
 export interface TelnyxCallCommands {
   transfer(callControlId: string, plan: TelnyxTransferTarget, commandId: string): Promise<TelnyxCommandOutcome>;
   reject(callControlId: string, reason: TelnyxRejectReason, commandId: string): Promise<TelnyxCommandOutcome>;
   hangup(callControlId: string, commandId: string): Promise<TelnyxCommandOutcome>;
+  forward(
+    callControlId: string,
+    target: { to: string; timeout_secs: number; time_limit_secs: number },
+    commandId: string,
+  ): Promise<TelnyxCommandOutcome>;
 }
 
 /**
@@ -65,6 +72,13 @@ export class TelnyxCallControlService {
   ): Promise<TelnyxCommandOutcome> {
     return this.report("transfer", this.commands(credentials)
       .transfer(callControlId, this.transport.buildAnswer(media), `acalys-answer-${admissionId}`), admissionId);
+  }
+
+  /** Forward a refused call to its number's fallback. One forward per call, by command id. */
+  forward(credentials: TelephonyProviderCredentials, callControlId: string, forward: InboundForward): Promise<TelnyxCommandOutcome> {
+    const id = createHash("sha256").update(callControlId, "utf8").digest("hex").slice(0, 32);
+    return this.report("forward", this.commands(credentials)
+      .forward(callControlId, telnyxForwardTransfer(forward), `acalys-forward-${id}`));
   }
 
   /** Refuse the call. One refusal per call, whichever path sends it. */

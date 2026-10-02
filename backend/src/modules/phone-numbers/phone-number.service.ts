@@ -34,6 +34,7 @@ import { telephonyProviderSpec, telephonySupports } from "../telephony/providers
 import { carrierApplicationBinding } from "../telephony/providers/telephony-provider-adapters.js";
 import { enqueueOutboundTrunkRefreshForAccountTx } from "../telephony/outbound/outbound-trunk-jobs.js";
 import { requeueBlockedReleasesTx } from "../telephony/number-release-jobs.js";
+import { BLOCKED_DESTINATION_PREFIXES } from "../telephony/outbound/outbound-calling-policy.js";
 import {
   assertCarrierVerifierIsReal,
   CARRIER_CREDENTIAL_VERIFIER,
@@ -441,6 +442,10 @@ export class PhoneNumberService {
         }
       }
 
+      if (input.fallbackDestination && input.fallbackDestination !== row.fallbackDestination) {
+        await this.assertFallbackDestination(tx, orgId, row, input.fallbackDestination);
+      }
+
       const routing = input.inboundTarget
         ? await this.resolveInboundTarget(tx, orgId, input.inboundTarget)
         : { inboundAssistantId: row.inboundAssistantId, inboundSquadId: row.inboundSquadId };
@@ -658,6 +663,32 @@ export class PhoneNumberService {
       }
       await this.event(tx, context, orgId, id, "phone_number.deleted");
     });
+  }
+
+  /**
+   * Refuse, at save time, a fallback that could never be used (T7 slice 2a).
+   *
+   * Itself or another of the organization's own numbers would loop (the call-time gate skips any
+   * Acalys number anyway, so saving one would only look configured), and a blocked range is the
+   * toll-fraud target the outbound policy refuses everywhere. Whether outbound calling is enabled
+   * and the country allowed is NOT decided here: that policy can change, and is checked when a
+   * call is actually forwarded.
+   */
+  private async assertFallbackDestination(tx: Transaction, orgId: string, row: Row, destination: string): Promise<void> {
+    if (destination === row.number) {
+      throw Errors.validation({ fallbackDestination: "A number cannot fall back to itself." });
+    }
+    if (BLOCKED_DESTINATION_PREFIXES.some((prefix) => destination.startsWith(prefix))) {
+      throw Errors.validation({ fallbackDestination: "This destination is in a range Acalys does not dial." });
+    }
+    const [own] = await tx.select({ id: phoneNumbers.id }).from(phoneNumbers).where(and(
+      eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.number, destination), isNull(phoneNumbers.deletedAt),
+    )).limit(1);
+    if (own) {
+      throw Errors.validation({
+        fallbackDestination: "This is another of your numbers on Acalys; a fallback must reach a person outside Acalys.",
+      });
+    }
   }
 
   /**

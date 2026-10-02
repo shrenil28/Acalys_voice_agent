@@ -94,6 +94,16 @@ export class CarrierCallFactsService {
         facts_source = 'callback',
         updated_at = clock_timestamp()
       WHERE call_carrier_facts.facts_source IS DISTINCT FROM 'fetch'`);
+    // A call forwarded to its number's fallback has no Call to hang facts on; its real duration
+    // releases the time limit it reserved against the organization's daily minutes. Once.
+    if (terminal && facts.durationSeconds !== null) {
+      await this.database.db.execute(sql`
+        UPDATE inbound_call_admissions
+           SET fallback_settled_seconds = LEAST(GREATEST(${Math.round(facts.durationSeconds)}, 0), 86400),
+               updated_at = clock_timestamp()
+         WHERE provider = ${provider} AND provider_call_id = ${providerCallId}
+           AND fallback_state = 'forwarded' AND fallback_settled_seconds IS NULL`);
+    }
   }
 
   /**

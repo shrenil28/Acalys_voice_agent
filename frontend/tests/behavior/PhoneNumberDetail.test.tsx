@@ -34,6 +34,7 @@ vi.mock("@/lib/api/credentials", async () => {
 vi.mock("@/lib/api/catalog", () => ({ fetchProviderCatalog: api.fetchProviderCatalog }));
 
 import { PhoneNumberDetail } from "@/features/phone-numbers/PhoneNumberDetail";
+import { AcalysApiError } from "@/lib/api/client";
 import type { PhoneNumberProviderCapabilities, ProviderCatalogEntry } from "@/lib/api/catalog";
 import type { AcalysPhoneNumber } from "@/types/acalys-phone-number";
 
@@ -335,6 +336,19 @@ describe("Editing a phone number", () => {
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("changed somewhere else"));
     // The edit is still on screen and still saveable, so the work is not lost.
     expect((screen.getByLabelText("Phone Number Label") as HTMLInputElement).value).toBe("Main line");
+  });
+
+  it("shows why the server refused a fallback destination, not a generic validation failure", async () => {
+    const onSave = vi.fn().mockRejectedValue(new AcalysApiError(422, "VALIDATION_ERROR", "Request validation failed.", {
+      fallbackDestination: "A number cannot fall back to itself.",
+    }));
+    await mounted(numberRow(), onSave);
+
+    fireEvent.change(screen.getByLabelText("Fallback Destination"), { target: { value: "+17722569385" } });
+    save();
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("cannot fall back to itself"));
+    expect(screen.getByRole("alert").textContent).not.toContain("Request validation failed");
   });
 
   it("locks the whole pane for a registration that cannot be edited yet", async () => {

@@ -6,6 +6,7 @@ import { CarrierEventLedgerService } from "./carrier-event-ledger.service.js";
 import { carrierRawBody, parseCarrierForm, parseCarrierJsonScalars } from "./carrier-webhook-body.js";
 import { CarrierWebhookService, type ApplicationEventAuthenticationResult } from "./carrier-webhook.service.js";
 import { cloudonixAnswerDocument, cloudonixRefusalDocument } from "./cloudonix-inbound.cxml.js";
+import { cloudonixForwardDocument } from "./inbound-forward.js";
 import { InboundCallbackService } from "./inbound-callback.service.js";
 import { InboundIngressService } from "./inbound-ingress.service.js";
 import {
@@ -77,6 +78,7 @@ export class CloudonixCarrierEventsController {
       dialled: event.to,
       caller: event.from,
       credential: authenticated.credential,
+      canForward: true,
     });
     if (decision.kind === "defer") {
       if (decision.recordable) await settle("deferred");
@@ -85,6 +87,10 @@ export class CloudonixCarrierEventsController {
     if (decision.kind === "refuse") {
       await settle("refused");
       return this.cxml(reply, cloudonixRefusalDocument(decision.disposition));
+    }
+    if (decision.kind === "forward") {
+      await settle("refused");
+      return this.cxml(reply, cloudonixForwardDocument(decision.forward));
     }
     let dialActionUrl: string;
     try {

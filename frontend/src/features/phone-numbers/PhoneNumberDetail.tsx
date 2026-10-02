@@ -33,6 +33,7 @@ import {
   Users,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { AcalysApiError } from "@/lib/api/client";
 import { Dropdown, Field, Slider, Toggle } from "../assistants/panel-primitives";
 import { useCredentials } from "../assistants/use-credentials";
 import { PhoneNumbersIcon } from "@/components/dashboard/icons";
@@ -180,7 +181,7 @@ export function PhoneNumberDetail({
     try {
       await onSave(patch);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not save this phone number.");
+      setError(fieldMessage(cause) ?? (cause instanceof Error ? cause.message : "Could not save this phone number."));
     } finally {
       setSaving(false);
     }
@@ -524,7 +525,7 @@ export function PhoneNumberDetail({
           <Field
             icon={<ExternalLink className="h-4 w-4" />}
             title="Fallback Destination"
-            description="Transfer calls here when the assistant or squad is unavailable. Leave empty to refuse the call instead."
+            description="Forward callers here when this number cannot take a call: nothing is routed, the assistant or squad is gone or unpublished, or you are at your call limit. Needs outbound calling enabled, and forwarded minutes count toward your daily outbound limit. Leave empty to refuse the call instead."
           >
             <input
               value={draft.fallbackDestination}
@@ -615,4 +616,13 @@ function SaveBar({
       </div>
     </div>
   );
+}
+
+/** The server's own words for the field it refused, when it named one (a 422 per-field detail). */
+function fieldMessage(cause: unknown): string | null {
+  if (!(cause instanceof AcalysApiError) || cause.status !== 422) return null;
+  const details = cause.details;
+  if (!details || typeof details !== "object") return null;
+  const message = (details as Record<string, unknown>).fallbackDestination;
+  return typeof message === "string" && message.length <= 300 ? message : null;
 }

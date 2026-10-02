@@ -87,6 +87,19 @@ export class TelnyxCallCommandsAdapter {
     return this.command(callControlId, "hangup", { command_id: commandId });
   }
 
+  /**
+   * Forward a refused caller to the number's fallback: a transfer to a phone number, ringing for
+   * `timeout_secs` and ended after `time_limit_secs`. Caller ID is Telnyx's default for a transfer,
+   * the number that was dialled.
+   */
+  forward(
+    callControlId: string,
+    target: { to: string; timeout_secs: number; time_limit_secs: number },
+    commandId: string,
+  ): Promise<TelnyxCommandOutcome> {
+    return this.command(callControlId, "transfer", { ...target, command_id: commandId });
+  }
+
   reject(callControlId: string, reason: TelnyxRejectReason, commandId: string): Promise<TelnyxCommandOutcome> {
     return this.command(callControlId, "reject", { cause: TELNYX_REJECT_CAUSES[reason], command_id: commandId });
   }

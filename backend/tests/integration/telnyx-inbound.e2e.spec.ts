@@ -25,7 +25,8 @@ const REMOTE_APP = "1684641123236054244";
 type Command =
   | { action: "transfer"; callControlId: string; plan: TelnyxTransferTarget; commandId: string }
   | { action: "reject"; callControlId: string; reason: string; commandId: string }
-  | { action: "hangup"; callControlId: string; commandId: string };
+  | { action: "hangup"; callControlId: string; commandId: string }
+  | { action: "forward"; callControlId: string; target: { to: string; timeout_secs: number; time_limit_secs: number }; commandId: string };
 
 describe.sequential("Telnyx inbound calls", () => {
   let app: NestFastifyApplication;
@@ -40,6 +41,7 @@ describe.sequential("Telnyx inbound calls", () => {
   const unroutedNumber = "+14155552001";
   let installed = true;
   const commands: Command[] = [];
+  let forwardOutcome: "sent" | "unavailable" = "sent";
   let eventSeq = 0;
 
   const inject = (options: any) => app.getHttpAdapter().getInstance().inject(options);
@@ -163,12 +165,17 @@ describe.sequential("Telnyx inbound calls", () => {
         commands.push({ action: "hangup", callControlId, commandId });
         return { kind: "sent" };
       },
+      forward: async (callControlId, target, commandId) => {
+        commands.push({ action: "forward", callControlId, target, commandId });
+        return { kind: forwardOutcome };
+      },
     });
   });
 
   beforeEach(() => {
     commands.length = 0;
     installed = true;
+    forwardOutcome = "sent";
   });
 
   afterAll(async () => {
@@ -239,6 +246,34 @@ describe.sequential("Telnyx inbound calls", () => {
     expect(commands.every((command) => command.commandId.startsWith("acalys-refuse-"))).toBe(true);
     const states = (await admissions()).map((row) => [row.provider_call_id, row.state]);
     expect(states).not.toContainEqual(["v3:call-unknown", expect.anything()]);
+  });
+
+  it("forwards a refused call to the number's fallback, and refuses it if Telnyx does not take the forward", async () => {
+    await sql`UPDATE phone_numbers SET fallback_destination = '+14155557788', revision = revision + 1
+               WHERE id = 'pn_telnyx_unrouted'`;
+    await sql`
+      INSERT INTO organization_outbound_calling_policies (org_id, enabled, allowed_country_codes, calls_per_minute,
+                                                          daily_minutes_cap, updated_by)
+      VALUES (${orgId}, true, ARRAY['1'], 100, 1000, 'test')
+    `;
+    try {
+      await deliver(event("call.initiated", { call_control_id: "v3:call-forward", to: unroutedNumber }));
+      expect(commands).toEqual([{
+        action: "forward", callControlId: "v3:call-forward",
+        target: { to: "+14155557788", timeout_secs: 30, time_limit_secs: 1800 },
+        commandId: expect.stringMatching(/^acalys-forward-[0-9a-f]{32}$/),
+      }]);
+
+      commands.length = 0;
+      forwardOutcome = "unavailable";
+      await deliver(event("call.initiated", { call_control_id: "v3:call-forward-down", to: unroutedNumber }));
+      // Never left ringing: the forward Telnyx would not take becomes the refusal it replaced.
+      expect(commands.map((command) => command.action)).toEqual(["forward", "reject"]);
+    } finally {
+      await sql`DELETE FROM organization_outbound_calling_policies WHERE org_id = ${orgId}`;
+      await sql`UPDATE phone_numbers SET fallback_destination = '', revision = revision + 1
+                 WHERE id = 'pn_telnyx_unrouted'`;
+    }
   });
 
   it("rejects forgeries and events for another application, leaving nothing behind", async () => {

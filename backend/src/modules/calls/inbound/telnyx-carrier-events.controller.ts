@@ -102,6 +102,7 @@ export class TelnyxCarrierEventsController {
       dialled: event.to,
       caller: event.from,
       credential: authenticated.credential,
+      canForward: true,
     });
     if (decision.kind === "defer") {
       // No carrier retry follows a Telnyx event, so waiting would only ring out the caller at the
@@ -113,6 +114,15 @@ export class TelnyxCarrierEventsController {
     if (decision.kind === "refuse") {
       await settle("refused");
       await this.telnyx.refuse(authenticated.credentials, event.providerCallId, decision.disposition);
+      return;
+    }
+    if (decision.kind === "forward") {
+      await settle("refused");
+      const forwarded = await this.telnyx.forward(authenticated.credentials, event.providerCallId, decision.forward);
+      // A forward Telnyx did not take must not leave the caller ringing out: refuse instead.
+      if (forwarded.kind === "unavailable" || forwarded.kind === "refused") {
+        await this.telnyx.refuse(authenticated.credentials, event.providerCallId, "reject");
+      }
       return;
     }
     await settle("answer_requested");

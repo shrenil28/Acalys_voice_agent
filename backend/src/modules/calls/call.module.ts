@@ -18,6 +18,7 @@ import { CallSquadUniverseService } from "./call-squad-universe.service.js";
 import { CallService } from "./call.service.js";
 import { InboundAdmissionService } from "./inbound-admission.service.js";
 import { InboundIngressService } from "./inbound/inbound-ingress.service.js";
+import { InboundFallbackService } from "./inbound/inbound-fallback.service.js";
 import { CarrierWebhookService } from "./inbound/carrier-webhook.service.js";
 import { CarrierEventLedgerService } from "./inbound/carrier-event-ledger.service.js";
 import { CarrierWebhookNonceService } from "./inbound/carrier-webhook-nonce.service.js";
@@ -57,6 +58,7 @@ import { CallLifecycleModule } from "./call-lifecycle.module.js";
     CallService,
     InboundAdmissionService,
     InboundIngressService,
+    InboundFallbackService,
     CarrierWebhookService,
     {
       /**

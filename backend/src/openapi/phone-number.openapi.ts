@@ -87,7 +87,7 @@ export const PHONE_NUMBER_SCHEMAS: Record<string, any> = {
         },
       },
       inboundTarget: { $ref: "#/components/schemas/PhoneNumberInboundTarget" },
-      fallbackDestination: { type: "string", description: "E.164 address used when the routed target cannot take the call. Empty means the call is refused rather than transferred somewhere nobody chose." },
+      fallbackDestination: { type: "string", description: "E.164 address an inbound call is forwarded to when this number cannot take it: nothing routed, the Assistant or Squad gone or unpublished, or the organization at its concurrent call limit. The forward is an outbound leg: it needs outbound calling enabled, the country allowed, and counts toward the daily outbound minutes. Refused at save time when it is this number, another of the organization's numbers, or a blocked range. Empty means the call is refused rather than transferred somewhere nobody chose." },
       server: { $ref: "#/components/schemas/PhoneNumberServer" },
       hasProviderCredentials: { type: "boolean" },
       telephony: {

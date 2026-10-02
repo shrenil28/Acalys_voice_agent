@@ -266,9 +266,13 @@ export class TrunkFirstAdmissionService implements OnModuleDestroy {
       caller: callerNumber,
       credential: { source: "provider_account", providerAccountId: account.accountId, secretVersion: account.secretVersion },
       trunkFirstRoomName: arrival.roomName,
+      // The caller is already in a LiveKit room; forwarding from there is the runtime-failure
+      // path (T7 slice 2b), not a carrier document.
+      canForward: false,
     });
     if (outcome.kind === "defer") return { kind: "defer", code: "admission_deferred", hangUp: hangUpAll };
     if (outcome.kind === "refuse") return refuse(`admission_${outcome.disposition}`);
+    if (outcome.kind === "forward") return refuse("admission_reject");
     if (outcome.media.bindingId !== context.sipBindingId || outcome.media.roomName !== arrival.roomName) {
       return refuse("frozen_room_mismatch");
     }

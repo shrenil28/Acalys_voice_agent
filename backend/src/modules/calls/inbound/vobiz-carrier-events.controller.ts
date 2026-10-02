@@ -15,6 +15,7 @@ import {
   INBOUND_TELEPHONY_TRANSPORT, type InboundTelephonyTransport,
 } from "./inbound-telephony-transport.js";
 import { vobizAnswerDocument, vobizRefusalDocument } from "./vobiz-inbound.xml.js";
+import { vobizForwardDocument } from "./inbound-forward.js";
 
 type Authenticated = Extract<ApplicationEventAuthenticationResult, { kind: "authenticated" }>;
 type Route = "answer" | "hangup" | "dial";
@@ -113,6 +114,7 @@ export class VobizCarrierEventsController {
       dialled: event.to,
       caller: event.from,
       credential: authenticated.credential,
+      canForward: true,
     });
     if (decision.kind === "defer") {
       if (decision.recordable) await settle("deferred");
@@ -121,6 +123,10 @@ export class VobizCarrierEventsController {
     if (decision.kind === "refuse") {
       await settle("refused");
       return this.xml(reply, vobizRefusalDocument(decision.disposition));
+    }
+    if (decision.kind === "forward") {
+      await settle("refused");
+      return this.xml(reply, vobizForwardDocument(decision.forward));
     }
     // The frozen binding decides, not the organization's current one (a retry keeps its room).
     try {

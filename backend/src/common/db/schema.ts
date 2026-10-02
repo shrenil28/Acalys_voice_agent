@@ -2905,6 +2905,15 @@ export const inboundCallAdmissions = pgTable(
     admittedAt: timestamp("admitted_at", { withTimezone: true, mode: "date" }),
     answerRequestedAt: timestamp("answer_requested_at", { withTimezone: true, mode: "date" }),
     answeredAt: timestamp("answered_at", { withTimezone: true, mode: "date" }),
+    /** The fallback decided for a refusal, once (0140). NULL when none was considered. */
+    fallbackState: text("fallback_state").$type<"forwarded" | "not_forwarded">(),
+    fallbackCode: text("fallback_code"),
+    /** The E.164 the carrier was told to dial; frozen so a retry renders the same forward. */
+    fallbackDestination: text("fallback_destination"),
+    fallbackMaxSeconds: integer("fallback_max_seconds"),
+    fallbackDecidedAt: timestamp("fallback_decided_at", { withTimezone: true, mode: "date" }),
+    /** The forwarded call's real duration, once the carrier reports its end. */
+    fallbackSettledSeconds: integer("fallback_settled_seconds"),
     updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
   },
   (table) => [

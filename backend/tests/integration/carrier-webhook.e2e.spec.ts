@@ -450,6 +450,169 @@ describe.sequential("carrier webhook boundary", () => {
     });
   });
 
+  describe("forwarding a refused call to the number's fallback (T7 slice 2a)", () => {
+    const FALLBACK = "+14155557777";
+    let forwardNumberId: string;
+    let forwardNumber: string;
+
+    const sendVoice = async (callSid: string) => {
+      const path = `/carrier/twilio/voice/${forwardNumberId}`;
+      const params = { CallSid: callSid, To: forwardNumber, From: "+14155559999", AccountSid: ACCOUNT_SID };
+      const signature = createHmac("sha1", AUTH_TOKEN)
+        .update(Buffer.from(twilioSignatureBase(`${BASE_URL}${path}`, params), "utf8")).digest("base64");
+      return inject({
+        method: "POST", url: path,
+        headers: { "x-twilio-signature": signature, "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams(params).toString(),
+      });
+    };
+    const sendCompleted = async (callSid: string, seconds: number) => {
+      const path = `/carrier/twilio/status/${forwardNumberId}`;
+      const params = { CallSid: callSid, CallStatus: "completed", CallDuration: String(seconds), AccountSid: ACCOUNT_SID, To: forwardNumber };
+      const signature = createHmac("sha1", AUTH_TOKEN)
+        .update(Buffer.from(twilioSignatureBase(`${BASE_URL}${path}`, params), "utf8")).digest("base64");
+      return inject({
+        method: "POST", url: path,
+        headers: { "x-twilio-signature": signature, "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams(params).toString(),
+      });
+    };
+    const fallbackOf = async (callSid: string) => {
+      const [row] = await sql<Array<Record<string, any>>>`
+        SELECT state, refusal_code, fallback_state, fallback_code, fallback_destination, fallback_max_seconds,
+               fallback_settled_seconds
+          FROM inbound_call_admissions WHERE provider = 'twilio' AND provider_call_id = ${callSid}
+      `;
+      return row!;
+    };
+    const onlyElements = (body: string) =>
+      [...body.matchAll(/<([A-Za-z]+)[\s/>]/g)].map((match) => match[1]).filter((name) => name !== "Response");
+
+    beforeAll(async () => {
+      forwardNumberId = `pn_forward${Date.now()}`;
+      forwardNumber = "+14155551077";
+      const sealed = encryption.encrypt(
+        JSON.stringify({ accountSid: ACCOUNT_SID, authToken: AUTH_TOKEN }),
+        phoneNumberSecretAad(orgId, forwardNumberId),
+      );
+      // Unrouted on purpose: the refusal a fallback exists for.
+      await sql`
+        INSERT INTO phone_numbers (id, org_id, provider, number, name, registration_status,
+                                   provider_secret_ciphertext, provider_secret_iv,
+                                   provider_secret_tag, provider_secret_key_version, fallback_destination)
+        VALUES (${forwardNumberId}, ${orgId}, 'twilio', ${forwardNumber}, 'Forwarding', 'requires_setup',
+                ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${sealed.keyVersion}, ${FALLBACK})
+      `;
+    });
+
+    afterEach(async () => {
+      await sql`DELETE FROM organization_outbound_calling_policies WHERE org_id = ${orgId}`;
+    });
+
+    it("refuses as before, and records why, while the organization may not dial out", async () => {
+      const callSid = `CA_fwd_off${Date.now()}`;
+      const response = await sendVoice(callSid);
+      expect(response.statusCode).toBe(200);
+      expect(onlyElements(response.body)).toEqual(["Reject"]);
+      expect(await fallbackOf(callSid)).toMatchObject({
+        state: "refused", refusal_code: "number_not_routed",
+        fallback_state: "not_forwarded", fallback_code: "fallback_not_enabled", fallback_destination: null,
+      });
+    });
+
+    it("forwards to the fallback, replays the same forward on a retry, and counts it against daily minutes", async () => {
+      await sql`
+        INSERT INTO organization_outbound_calling_policies (org_id, enabled, allowed_country_codes, calls_per_minute,
+                                                            daily_minutes_cap, updated_by)
+        VALUES (${orgId}, true, ARRAY['1'], 100, 45, 'test')
+      `;
+      const first = `CA_fwd_a${Date.now()}`;
+      const response = await sendVoice(first);
+      expect(response.statusCode).toBe(200);
+      // One Dial to one Number, nothing before it: the caller hears ringing, then a person.
+      expect(onlyElements(response.body)).toEqual(["Dial", "Number"]);
+      expect(response.body).toContain(`<Number>${FALLBACK}</Number>`);
+      expect(response.body).toContain('timeLimit="1800"');
+      expect(response.body).toContain('answerOnBridge="true"');
+      expect(await fallbackOf(first)).toMatchObject({
+        fallback_state: "forwarded", fallback_destination: FALLBACK, fallback_max_seconds: 1800,
+        fallback_settled_seconds: null,
+      });
+
+      // The carrier's retry gets the identical answer, and reserves nothing more.
+      const retried = await sendVoice(first);
+      expect(retried.body).toBe(response.body);
+
+      // 30 reserved minutes of 45: a second forward does not fit, and is refused.
+      const second = `CA_fwd_b${Date.now()}`;
+      const refused = await sendVoice(second);
+      expect(onlyElements(refused.body)).toEqual(["Reject"]);
+      expect((await fallbackOf(second)).fallback_code).toBe("fallback_minutes_exhausted");
+
+      // The first call really lasted 95 seconds: two minutes, so the next forward fits again.
+      expect((await sendCompleted(first, 95)).statusCode).toBe(204);
+      expect((await fallbackOf(first)).fallback_settled_seconds).toBe(95);
+      // A redelivered or contradictory end cannot recount it.
+      await sendCompleted(first, 9_000);
+      expect((await fallbackOf(first)).fallback_settled_seconds).toBe(95);
+      const third = `CA_fwd_c${Date.now()}`;
+      expect(onlyElements((await sendVoice(third)).body)).toEqual(["Dial", "Number"]);
+    });
+
+    it("never forwards a caller to another number on Acalys, whoever owns it", async () => {
+      await sql`
+        INSERT INTO organization_outbound_calling_policies (org_id, enabled, allowed_country_codes, calls_per_minute,
+                                                            daily_minutes_cap, updated_by)
+        VALUES (${orgId}, true, ARRAY['1'], 100, 1000, 'test')
+      `;
+      const other = await signup(app, "fallback-loop@example.com", "Fallback Loop Org");
+      expect(other.cookie).toBeTruthy();
+      const [otherOrg] = await sql<{ id: string }[]>`SELECT id FROM organizations WHERE name = 'Fallback Loop Org'`;
+      await sql`
+        INSERT INTO phone_numbers (id, org_id, provider, number, name, registration_status)
+        VALUES ('pn_loop_target', ${otherOrg!.id}, 'twilio', '+14155556666', 'Elsewhere', 'legacy')
+      `;
+      await sql`UPDATE phone_numbers SET fallback_destination = '+14155556666', revision = revision + 1
+                 WHERE id = ${forwardNumberId}`;
+      try {
+        const callSid = `CA_fwd_loop${Date.now()}`;
+        expect(onlyElements((await sendVoice(callSid)).body)).toEqual(["Reject"]);
+        expect((await fallbackOf(callSid)).fallback_code).toBe("fallback_loop");
+      } finally {
+        await sql`UPDATE phone_numbers SET fallback_destination = ${FALLBACK}, revision = revision + 1
+                   WHERE id = ${forwardNumberId}`;
+      }
+    });
+
+    it("keeps a fallback decision and its settlement immutable in the database", async () => {
+      const [row] = await sql<Array<{ id: string }>>`
+        SELECT id FROM inbound_call_admissions WHERE fallback_state = 'forwarded' AND fallback_settled_seconds IS NOT NULL LIMIT 1
+      `;
+      await expect(sql`UPDATE inbound_call_admissions SET fallback_destination = '+14155550000' WHERE id = ${row!.id}`)
+        .rejects.toThrow(/immutable/);
+      await expect(sql`UPDATE inbound_call_admissions SET fallback_settled_seconds = 1 WHERE id = ${row!.id}`)
+        .rejects.toThrow(/immutable/);
+      await expect(sql`
+        UPDATE inbound_call_admissions SET fallback_state = 'forwarded', fallback_destination = '+14155550000',
+               fallback_max_seconds = 1800, fallback_decided_at = clock_timestamp()
+         WHERE state <> 'refused' AND fallback_state IS NULL
+      `).rejects.toThrow(/inbound_call_admissions_fallback_shape_chk/);
+    });
+
+    it("refuses, at save time, a fallback that is the number itself, another of its numbers, or a blocked range", async () => {
+      const [{ revision }] = await sql<[{ revision: number }]>`SELECT revision FROM phone_numbers WHERE id = ${phoneNumberId}`;
+      for (const destination of ["+14155551000", forwardNumber, "+19005550100"]) {
+        const response = await inject({
+          method: "PATCH", url: `/dashboard/v1/phone-numbers/${phoneNumberId}`,
+          headers: { cookie, "if-match": `"${revision}"`, "content-type": "application/json" },
+          payload: JSON.stringify({ fallbackDestination: destination }),
+        });
+        expect(response.statusCode, response.body).toBe(422);
+        expect(JSON.parse(response.body).error.details).toHaveProperty("fallbackDestination");
+      }
+    });
+  });
+
   describe("nothing secret reaches a response", () => {
     it("returns no token, signature or ciphertext on any path", async () => {
       const params = { CallSid: `CA_leak${Date.now()}`, To: "+14155551000", From: "+14155559999", AccountSid: ACCOUNT_SID };

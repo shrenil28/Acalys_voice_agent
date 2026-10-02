@@ -156,6 +156,13 @@ async function usageTx(tx: Transaction, orgId: string): Promise<{ lastMinute: nu
         END AS minutes
       FROM call_transfers transfer, window_start
       WHERE transfer.org_id = ${orgId} AND transfer.created_at >= window_start.since
+      UNION ALL
+      -- An inbound call forwarded to its number's fallback is a leg on the same carrier bill.
+      SELECT forward.fallback_decided_at,
+        ceil(COALESCE(forward.fallback_settled_seconds, forward.fallback_max_seconds) / 60.0)
+      FROM inbound_call_admissions forward, window_start
+      WHERE forward.org_id = ${orgId} AND forward.fallback_state = 'forwarded'
+        AND forward.fallback_decided_at >= window_start.since
     )
     SELECT
       count(*) FILTER (WHERE legs.created_at > clock_timestamp() - interval '1 minute')::int AS "lastMinute",

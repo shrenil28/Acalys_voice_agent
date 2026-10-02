@@ -33,6 +33,7 @@ import {
 import { dispositionForRefusal, type CarrierDisposition } from "./inbound-disposition.js";
 import { reserveInboundCapacityTx } from "./inbound-capacity.js";
 import type { AuthenticatedCarrierCredential } from "./carrier-webhook.service.js";
+import { InboundFallbackService, type InboundForward } from "./inbound-fallback.service.js";
 
 /**
  * Turning a carrier webhook into exactly one Acalys Call, or exactly one refusal.
@@ -72,6 +73,8 @@ export type InboundIngressOutcome =
       readonly disposition: CarrierDisposition;
       /** Durable, for operators. NEVER rendered to the caller. */
       readonly code: InboundRefusalCode | "admission_unavailable";
+      /** The refused admission, when one was committed: what a fallback is decided on. */
+      readonly admissionId?: string;
       readonly replayed: boolean;
     };
 
@@ -84,6 +87,7 @@ export class InboundIngressService {
     private readonly assistantRuntime: AssistantRuntimeResolver,
     private readonly structuredOutputScheduling: StructuredOutputSchedulingService,
     @Inject(INBOUND_TELEPHONY_TRANSPORT) private readonly transport: InboundTelephonyTransport,
+    private readonly fallback: InboundFallbackService,
   ) {}
 
   async handle(input: {
@@ -165,6 +169,7 @@ export class InboundIngressService {
           kind: "refuse" as const,
           disposition: dispositionForRefusal(decision.code),
           code: decision.code,
+          admissionId: claimed.id,
           replayed: false,
         };
       }
@@ -413,6 +418,7 @@ export class InboundIngressService {
           kind: "refuse",
           disposition: dispositionForRefusal(row.refusalCode as InboundRefusalCode),
           code: row.refusalCode as InboundRefusalCode,
+          admissionId: row.id,
           replayed: true,
         };
 
@@ -462,6 +468,8 @@ export class InboundIngressService {
    *
    * - `answer`: `answer_requested` is committed; the carrier must now be told to connect.
    * - `refuse`: a durable decision the carrier should hear (never `temporary_failure`).
+   * - `forward`: refused, and the carrier must dial the number's fallback instead (a retry gets
+   *   the same forward). Only offered when the route says it can render one (`canForward`).
    * - `defer`: nothing was decided; the carrier should try again or be told to (`recordable`
    *   tells the route whether the ledger may record it as deferred).
    */
@@ -474,9 +482,15 @@ export class InboundIngressService {
     credential: AuthenticatedCarrierCredential;
     /** The room a trunk-first caller is already ringing in; see `InboundMediaFreezeInput`. */
     trunkFirstRoomName?: string;
+    /**
+     * Whether this route can tell its carrier to dial a fallback before answering. False keeps a
+     * forward from being decided -- and its minutes reserved -- for a call nobody will forward.
+     */
+    canForward: boolean;
   }): Promise<
     | { readonly kind: "answer"; readonly admissionId: string; readonly media: FrozenSipMediaTarget }
     | { readonly kind: "refuse"; readonly disposition: Exclude<CarrierDisposition, "temporary_failure"> }
+    | { readonly kind: "forward"; readonly forward: InboundForward }
     | { readonly kind: "defer"; readonly recordable: boolean }
   > {
     // Asked after the signature verified, never before: an unauthenticated caller must not be
@@ -511,6 +525,11 @@ export class InboundIngressService {
       return { kind: "defer", recordable: false };
     }
     if (outcome.kind === "refuse") {
+      if (input.canForward && outcome.admissionId) {
+        // Decided after the refusal committed; a failure here leaves the refusal standing.
+        const forward = await this.fallback.resolve(outcome.admissionId).catch(() => null);
+        if (forward) return { kind: "forward", forward };
+      }
       return outcome.disposition === "temporary_failure"
         ? { kind: "defer", recordable: true }
         : { kind: "refuse", disposition: outcome.disposition };

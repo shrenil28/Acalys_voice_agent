@@ -1559,3 +1559,20 @@ describe("Phone number lifecycle migration (0139)", () => {
     expect(lifecycleSql).toContain("from_state IS DISTINCT FROM to_state");
   });
 });
+
+const fallbackSql = await readMigration("0140_inbound_fallback_forwarding.sql");
+
+describe("Inbound fallback forwarding migration (0140)", () => {
+  it("allows a fallback only on a refused admission, to E.164, within the carriers' limits", () => {
+    expect(fallbackSql).toContain("(fallback_state = 'forwarded' AND state = 'refused'");
+    expect(fallbackSql).toContain("AND fallback_destination ~ '^\\+[1-9][0-9]{6,14}$'");
+    expect(fallbackSql).toContain("AND fallback_max_seconds BETWEEN 60 AND 7200");
+    expect(fallbackSql).toContain("(fallback_state = 'not_forwarded' AND state = 'refused'");
+  });
+
+  it("makes the decision and its settlement immutable, and indexes forwards for usage", () => {
+    expect(fallbackSql).toContain("An inbound fallback decision is immutable");
+    expect(fallbackSql).toContain("An inbound fallback settlement is immutable");
+    expect(fallbackSql).toContain("WHERE fallback_state = 'forwarded';");
+  });
+});

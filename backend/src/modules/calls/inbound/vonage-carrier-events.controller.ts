@@ -12,6 +12,7 @@ import {
   INBOUND_TELEPHONY_TRANSPORT, type InboundTelephonyTransport,
 } from "./inbound-telephony-transport.js";
 import { vonageAnswerNcco } from "./vonage-inbound.ncco.js";
+import { vonageForwardNcco } from "./inbound-forward.js";
 
 type Authenticated = Extract<ApplicationEventAuthenticationResult, { kind: "authenticated" }>;
 
@@ -89,6 +90,7 @@ export class VonageCarrierEventsController {
       dialled: event.to,
       caller: event.from,
       credential: authenticated.credential,
+      canForward: true,
     });
     if (decision.kind === "defer") {
       if (decision.recordable) await settle("deferred");
@@ -97,6 +99,12 @@ export class VonageCarrierEventsController {
     if (decision.kind === "refuse") {
       await settle("refused");
       return this.refuse(reply);
+    }
+    if (decision.kind === "forward") {
+      await settle("refused");
+      // Vonage reports numbers without the `+`; the forward must come from this one.
+      const dialled = event.to.startsWith("+") ? event.to : `+${event.to}`;
+      return this.json(reply, vonageForwardNcco(decision.forward, dialled));
     }
     // The frozen binding decides, not the organization's current one (a retry keeps its room).
     try {

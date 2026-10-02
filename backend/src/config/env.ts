@@ -209,6 +209,12 @@ const EnvSchema = z.object({
    */
   TELEPHONY_ANSWER_SETTLE_TIMEOUT_SECONDS: z.coerce.number().int().min(60).max(3_600).default(600),
   /**
+   * The longest a fallback-forwarded inbound call may last (T7 slice 2a). Sent to the carrier as
+   * the forward's time limit and reserved against the organization's daily outbound minutes until
+   * the carrier reports the real duration. Bounded by Vonage's own 7200-second connect limit.
+   */
+  TELEPHONY_FALLBACK_MAX_SECONDS: z.coerce.number().int().min(60).max(7_200).default(1_800),
+  /**
    * How long a call may sit answered-but-not-bridged before it is settled as a failure.
    *
    * Must exceed a healthy bridge: a SIP INVITE, LiveKit creating the room, the dispatch rule
