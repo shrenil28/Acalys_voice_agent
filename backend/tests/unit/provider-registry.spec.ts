@@ -87,7 +87,8 @@ describe("provider registry shape", () => {
     expect(phoneNumberProviderCapabilities("twilio")).toMatchObject({
       inboundVoice: true,
       outboundVoice: true,
-      sms: false,
+      // T7 4a: SMS send, delivery reports and inbound on Twilio numbers.
+      sms: true,
     });
   });
 });

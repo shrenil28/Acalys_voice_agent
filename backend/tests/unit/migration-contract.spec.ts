@@ -1603,3 +1603,25 @@ describe("Campaign calling window migration (0142)", () => {
     expect(callTimeWindowSql).toContain("CONSTRAINT = 'campaigns_configuration_immutable'");
   });
 });
+
+const smsSql = await readMigration("0143_sms_messaging.sql");
+
+describe("SMS messaging migration (0143)", () => {
+  it("keeps SMS off by default with a bounded daily cap", () => {
+    expect(smsSql).toContain("ADD COLUMN sms_enabled boolean NOT NULL DEFAULT false");
+    expect(smsSql).toContain("CHECK (sms_daily_cap BETWEEN 1 AND 1000000)");
+  });
+
+  it("logs messages with a monotonic, final delivery state and immutable content", () => {
+    expect(smsSql).toContain("CREATE UNIQUE INDEX sms_messages_provider_identity_idx");
+    expect(smsSql).toContain("CREATE UNIQUE INDEX sms_messages_idempotency_idx");
+    expect(smsSql).toContain("sms message identity and content are immutable");
+    expect(smsSql).toContain("sms message state % is final");
+    expect(smsSql).toContain("CONSTRAINT sms_messages_body_retention_chk CHECK ((body IS NULL) = (body_purged_at IS NOT NULL))");
+  });
+
+  it("records opt-out per organization and recipient, and SMS routing apart from the voice revision", () => {
+    expect(smsSql).toContain("PRIMARY KEY (org_id, recipient)");
+    expect(smsSql).toContain("ADD COLUMN carrier_owned_sms_url text");
+  });
+});

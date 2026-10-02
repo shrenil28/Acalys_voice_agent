@@ -26,6 +26,7 @@ const PREFIX = {
   event: "evt",
   idempotency: "idem",
   call: "call",
+  smsMessage: "smsm",
   callBatch: "callb",
   callTransition: "calltr",
   callRuntimeResolution: "callrr",

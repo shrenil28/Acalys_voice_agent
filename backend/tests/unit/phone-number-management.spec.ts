@@ -91,7 +91,7 @@ describe("Phone number registration boundary", () => {
       fallbackDestination: "",
       carrierProvisioningStatus: "not_provisioned", carrierDesiredRevision: null,
       carrierObservedRevision: null, carrierFailureCode: null, carrierReconciledAt: null,
-      carrierOwnedVoiceUrl: null, carrierOwnedStatusCallback: null, carrierOwnedConnectionId: null,
+      carrierOwnedVoiceUrl: null, carrierOwnedStatusCallback: null, carrierOwnedConnectionId: null, carrierOwnedSmsUrl: null,
       telephonySipBindingId: null, deletionRequestedAt: null, deprovisionedAt: null,
       telephonyProviderAccountId: null, releaseFailureCode: null, releaseFailureRetryable: null,
       lifecycle: "connecting",

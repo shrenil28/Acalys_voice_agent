@@ -219,6 +219,34 @@ export async function reserveTransferTx(tx: Transaction, input: {
   }
 }
 
+/**
+ * The authoritative check before one SMS is recorded and sent (T7 slice 4a), under the policy
+ * row lock so two sends racing for the last message of the day cannot both fit.
+ *
+ * SMS has its own switch (`sms_enabled`, off by default) and its own daily cap, counted from the
+ * message log; the destination rules are the outbound ones (emergency numbers, blocked ranges,
+ * the country allowlist). Opt-out is checked by the caller before this, so a refused recipient
+ * never counts toward the cap.
+ */
+export async function reserveSmsSendTx(tx: Transaction, input: { orgId: string; to: string }): Promise<void> {
+  const policy = await readPolicyTx(tx, input.orgId, true);
+  if (!policy?.smsEnabled) {
+    throw new ApiError(403, "SMS_NOT_ENABLED", "Sending SMS is not enabled for this organization.");
+  }
+  const reason = destinationRefusal(input.to, policy.allowedCountryCodes);
+  if (reason) throw refused(reason);
+  const [today] = await tx.execute(sql`
+    SELECT count(*)::int AS sent FROM sms_messages
+     WHERE org_id = ${input.orgId} AND direction = 'outbound'
+       AND created_at >= date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+  `) as unknown as Array<{ sent: number }>;
+  if ((today?.sent ?? 0) >= policy.smsDailyCap) {
+    throw new ApiError(429, "SMS_DAILY_CAP_REACHED", "The organization's daily SMS limit is reached.", {
+      smsDailyCap: policy.smsDailyCap,
+    });
+  }
+}
+
 /** Operator write, used by the policy CLI. */
 export async function upsertOutboundCallingPolicy(db: Database["db"], input: {
   orgId: string;
@@ -227,12 +255,16 @@ export async function upsertOutboundCallingPolicy(db: Database["db"], input: {
   allowedCountryCodes?: string[];
   callsPerMinute?: number;
   dailyMinutesCap?: number;
+  smsEnabled?: boolean;
+  smsDailyCap?: number;
 }): Promise<Policy> {
   const values = {
     ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
     ...(input.allowedCountryCodes ? { allowedCountryCodes: input.allowedCountryCodes } : {}),
     ...(input.callsPerMinute !== undefined ? { callsPerMinute: input.callsPerMinute } : {}),
     ...(input.dailyMinutesCap !== undefined ? { dailyMinutesCap: input.dailyMinutesCap } : {}),
+    ...(input.smsEnabled !== undefined ? { smsEnabled: input.smsEnabled } : {}),
+    ...(input.smsDailyCap !== undefined ? { smsDailyCap: input.smsDailyCap } : {}),
   };
   return db.transaction(async (tx) => {
     const [row] = await tx.insert(organizationOutboundCallingPolicies).values({

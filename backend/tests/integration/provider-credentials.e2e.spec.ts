@@ -799,7 +799,8 @@ describe("the provider catalogue reports what a deployment can actually do", () 
       registration: { available: true, reasonCode: null },
       inboundVoice: true,
       outboundVoice: false,
-      sms: false,
+      // T7 4a: SMS send, delivery reports and inbound texts on Twilio numbers.
+      sms: true,
     });
     // Telnyx takes numbers and answers their calls; it does not place calls yet.
     expect(byKey.get("telnyx")?.phoneNumberCapabilities).toEqual({

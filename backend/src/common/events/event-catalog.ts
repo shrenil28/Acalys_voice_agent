@@ -34,7 +34,8 @@ export type EventDomain =
   | "phone_numbers"
   | "files"
   | "campaigns"
-  | "structured_outputs";
+  | "structured_outputs"
+  | "messages";
 
 export type EventVisibility = "customer" | "internal";
 
@@ -119,6 +120,14 @@ export const PLATFORM_EVENTS = [
   { type: "phone_number.provider_account_adopted", domain: "phone_numbers", aggregateType: "phone_number",
     label: "Phone number carrier account adopted", description: "Legacy per-number carrier credentials moved onto a telephony provider account.",
     visibility: "internal", routingScope: "organization", webhookDeliverable: false },
+  { type: "sms_message.status_changed", domain: "messages", aggregateType: "sms_message",
+    label: "SMS status changed",
+    description: "An outbound SMS was recorded, accepted, sent, delivered or failed. Ids, state and a closed failure code only; never a number or the text.",
+    visibility: "customer", routingScope: "organization", webhookDeliverable: true },
+  { type: "sms_message.received", domain: "messages", aggregateType: "sms_message",
+    label: "SMS received",
+    description: "A text arrived on one of the organization's numbers; keyword is opt_out, opt_in or help when it was one. Never the number or the text.",
+    visibility: "customer", routingScope: "organization", webhookDeliverable: true },
   { type: "phone_number.lifecycle_changed", domain: "phone_numbers", aggregateType: "phone_number",
     label: "Phone number lifecycle changed",
     description: "A phone number moved between lifecycle states (connecting, active, action required, failing, releasing, release blocked, released).",

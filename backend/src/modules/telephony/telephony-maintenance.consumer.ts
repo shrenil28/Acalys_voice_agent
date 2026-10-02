@@ -28,6 +28,7 @@ import { PhoneNumberLifecycleRelayService } from "./phone-number-lifecycle-relay
 import { Database } from "../../common/db/database.js";
 import { LiveKitProjectResolver } from "../runtime/livekit-project-resolver.service.js";
 import { CallTransferService } from "./transfer/call-transfer.service.js";
+import { purgeSmsBodies } from "../messaging/sms-retention.js";
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { callTransfers, inboundCallAdmissions, phoneNumbers, runtimeSessions } from "../../common/db/schema.js";
 
@@ -154,6 +155,15 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     await this.purgeCarrierEvents();
     await this.collectCarrierFacts();
     await this.relayLifecycle();
+    await this.purgeSmsBodies(config.SMS_BODY_RETENTION_DAYS);
+  }
+
+  /** SMS bodies past retention are cleared; the rows (state, numbers, codes) stay. */
+  private async purgeSmsBodies(retentionDays: number): Promise<void> {
+    const purged = await purgeSmsBodies(this.database.db, retentionDays);
+    if (purged > 0) {
+      this.logger.log({ event: "sms_bodies_purged", component: "telephony_maintenance_consumer", purged });
+    }
   }
 
   /** Drains every pending transition, a bounded batch at a time, so a burst never lags a tick behind. */

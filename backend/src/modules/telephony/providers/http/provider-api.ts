@@ -24,6 +24,13 @@ const MAX_RESPONSE_BYTES = 1_048_576;
  * failure classifiers already read.
  */
 export class ProviderApiError extends Error {
+  /**
+   * The carrier's NUMERIC error code from a refusal body (Twilio's `code`, such as 21610), when
+   * it sent one. A number from a closed vocabulary, never the carrier's text: that can quote the
+   * request. Null when absent or not an integer.
+   */
+  public carrierCode: number | null = null;
+
   constructor(public readonly status: number | null) {
     super(status === null ? "The carrier could not be reached." : `The carrier answered ${status}.`);
     this.name = "ProviderApiError";
@@ -83,8 +90,9 @@ export class ProviderApi {
         throw new ProviderApiError(null);
       }
       if (response.status < 200 || response.status >= 300) {
-        await response.body?.cancel().catch(() => undefined);
-        throw new ProviderApiError(response.status);
+        const refusal = new ProviderApiError(response.status);
+        refusal.carrierCode = await carrierCodeOf(response);
+        throw refusal;
       }
       const text = await readBounded(response);
       if (text === null) throw new ProviderApiError(null);
@@ -97,6 +105,18 @@ export class ProviderApi {
     } finally {
       clearTimeout(timeout);
     }
+  }
+}
+
+/** A refusal body's integer `code`, read bounded; everything else in it is discarded unread. */
+async function carrierCodeOf(response: Response): Promise<number | null> {
+  try {
+    const text = await readBounded(response);
+    if (!text) return null;
+    const code = (JSON.parse(text) as { code?: unknown } | null)?.code;
+    return typeof code === "number" && Number.isInteger(code) && code > 0 && code < 1_000_000 ? code : null;
+  } catch {
+    return null;
   }
 }
 

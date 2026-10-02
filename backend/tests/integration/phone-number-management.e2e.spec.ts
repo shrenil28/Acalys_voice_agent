@@ -113,25 +113,29 @@ describe("Phone number management with PostgreSQL", () => {
     }
   });
 
-  it("does not accept an SMS flag while messaging is not a certified capability", async () => {
-    const response = await request("POST", endpoint, {
-      ...body("+14155550111"),
-      smsEnabled: true,
-    }, { "idempotency-key": crypto.randomUUID() });
-    expect(response.statusCode).toBe(409);
-    expect(response.json().error.code).toBe("PHONE_NUMBER_CAPABILITY_UNAVAILABLE");
-    expect(await db`SELECT id FROM phone_numbers WHERE number = '+14155550111'`).toHaveLength(0);
+  it("accepts SMS on a Twilio number now that messaging is a capability, and refuses it when the operator disables the catalogue", async () => {
+    // T7 4a: Twilio's sms capability is implemented, so the flag is stored like any other.
+    const registered = await request("POST", endpoint, { ...body("+14155550191"), smsEnabled: true }, { "idempotency-key": crypto.randomUUID() });
+    expect(registered.statusCode, registered.body).toBe(201);
+    expect(registered.json().smsEnabled).toBe(true);
 
-    const created = await request("POST", endpoint, body("+14155550117"), {
-      "idempotency-key": crypto.randomUUID(),
-    });
+    const created = await request("POST", endpoint, body("+14155550192"), { "idempotency-key": crypto.randomUUID() });
     expect(created.statusCode).toBe(201);
-    const update = await request("PATCH", `${endpoint}/${created.json().id}`, {
-      smsEnabled: true,
-    }, { "if-match": '"1"' });
-    expect(update.statusCode).toBe(409);
-    expect(update.json().error.code).toBe("PHONE_NUMBER_CAPABILITY_UNAVAILABLE");
-    expect((await request("GET", `${endpoint}/${created.json().id}`)).json().smsEnabled).toBe(false);
+    await db`UPDATE provider_catalog_entries SET enabled = false WHERE kind = 'phone' AND provider_key = 'twilio'`;
+    try {
+      const refused = await request("PATCH", `${endpoint}/${created.json().id}`, { smsEnabled: true }, { "if-match": '"1"' });
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json().error.code).toBe("PHONE_NUMBER_CAPABILITY_UNAVAILABLE");
+    } finally {
+      await db`UPDATE provider_catalog_entries SET enabled = true WHERE kind = 'phone' AND provider_key = 'twilio'`;
+    }
+    const enabled = await request("PATCH", `${endpoint}/${created.json().id}`, { smsEnabled: true }, { "if-match": '"1"' });
+    expect(enabled.statusCode, enabled.body).toBe(200);
+    expect(enabled.json().smsEnabled).toBe(true);
+    // Turning SMS on re-converges the number with its carrier (to set its SMS route).
+    const [job] = await db`SELECT count(*)::int AS n FROM durable_jobs
+      WHERE kind = 'telephony.number.provision' AND payload->>'phoneNumberId' = ${created.json().id}`;
+    expect(job!.n).toBeGreaterThanOrEqual(2);
   });
 
   it("serializes simultaneous idempotent requests and rejects payload drift", async () => {

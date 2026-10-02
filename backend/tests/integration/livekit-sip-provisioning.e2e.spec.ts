@@ -151,6 +151,8 @@ class FakeCarrier {
             statusCallbackMethod: desired.statusCallbackMethod,
             voiceApplicationSid: desired.voiceApplicationSid,
             trunkSid: desired.trunkSid,
+            // Twilio keeps a field the update does not name.
+            smsUrl: desired.smsUrl !== undefined ? desired.smsUrl : record.smsUrl ?? "",
           });
         }
       },
@@ -1204,6 +1206,66 @@ describe.sequential("livekit sip provisioning", () => {
       await sql`UPDATE phone_numbers SET carrier_provisioning_status = 'failed' WHERE id = ${numberId}`;
       expect((await lifecycleOf(numberId)).lifecycle).toBe("released");
       expect((await transitions(numberId)).map((row) => row.to_state)).toEqual(["connecting", "releasing", "released"]);
+    });
+  });
+
+  describe("the number's SMS route (T7 slice 4a)", () => {
+    const base = () => process.env.TELEPHONY_PUBLIC_BASE_URL!.replace(/\/+$/, "");
+    const ours = (id: string) => `${base()}/carrier/twilio/sms/${id}`;
+    const vendor = "https://previous-vendor.example/sms";
+    const evidence = async (id: string) => {
+      const [row] = await sql<Array<{ carrier_owned_sms_url: string | null; carrier_provisioning_status: string }>>`
+        SELECT carrier_owned_sms_url, carrier_provisioning_status FROM phone_numbers WHERE id = ${id}`;
+      return row!;
+    };
+
+    it("leaves a voice-only number's texts where they were", async () => {
+      const id = await registerNumber(platformOrgId, "+14155551201");
+      carrier.numbers.set("+14155551201", { ...carrier.numbers.get("+14155551201")!, smsUrl: vendor });
+      expect((await provisioning.provisionNumber(platformOrgId, id)).ready).toBe(true);
+      expect(carrier.numbers.get("+14155551201")!.smsUrl).toBe(vendor);
+      expect((await evidence(id)).carrier_owned_sms_url).toBeNull();
+    });
+
+    it("takes a number's texts when SMS is on, gives back only its own when off, and calls stay ready throughout", async () => {
+      const id = await registerNumber(platformOrgId, "+14155551202");
+      await sql`UPDATE phone_numbers SET sms_enabled = true, revision = revision + 1 WHERE id = ${id}`;
+      expect((await provisioning.provisionNumber(platformOrgId, id)).ready).toBe(true);
+      expect(carrier.numbers.get("+14155551202")!.smsUrl).toBe(ours(id));
+      expect(await evidence(id)).toEqual({ carrier_owned_sms_url: ours(id), carrier_provisioning_status: "ready" });
+      // Voice readiness is judged by the voice revision alone: texts never make calls not-ready.
+      expect(await carriers.isCarrierReady(platformOrgId, id)).toBe(true);
+
+      await sql`UPDATE phone_numbers SET sms_enabled = false, revision = revision + 1 WHERE id = ${id}`;
+      expect((await provisioning.provisionNumber(platformOrgId, id)).ready).toBe(true);
+      expect(carrier.numbers.get("+14155551202")!.smsUrl).toBe("");
+      expect((await evidence(id)).carrier_owned_sms_url).toBeNull();
+
+      // Repointed elsewhere by its owner while SMS is off: never cleared again.
+      carrier.numbers.set("+14155551202", { ...carrier.numbers.get("+14155551202")!, smsUrl: vendor });
+      expect((await provisioning.provisionNumber(platformOrgId, id)).ready).toBe(true);
+      expect(carrier.numbers.get("+14155551202")!.smsUrl).toBe(vendor);
+    });
+
+    it("clears its own SMS route at release, and nobody else's", async () => {
+      const owner = await signup(app, "sms-release@example.com", "SMS Release Org");
+      const [org] = await sql<{ id: string }[]>`SELECT id FROM organizations WHERE name = 'SMS Release Org' LIMIT 1`;
+      const ownId = await registerNumber(org!.id, "+14155551203");
+      await sql`UPDATE phone_numbers SET sms_enabled = true, revision = revision + 1 WHERE id = ${ownId}`;
+      expect((await provisioning.provisionNumber(org!.id, ownId)).ready).toBe(true);
+      const vendorId = await registerNumber(org!.id, "+14155551204");
+      carrier.numbers.set("+14155551204", { ...carrier.numbers.get("+14155551204")!, smsUrl: vendor });
+      expect((await provisioning.provisionNumber(org!.id, vendorId)).ready).toBe(true);
+
+      for (const [id, revision] of [[ownId, 2], [vendorId, 1]] as const) {
+        const removed = await app.getHttpAdapter().getInstance().inject({
+          method: "DELETE", url: `/dashboard/v1/phone-numbers/${id}`, headers: { cookie: owner.cookie, "if-match": `"${revision}"` },
+        });
+        expect(removed.statusCode, removed.body).toBe(204);
+      }
+      await app.get(TelephonyMaintenanceConsumer).runOnce("sms-release");
+      expect(carrier.numbers.get("+14155551203")!.smsUrl).toBe("");
+      expect(carrier.numbers.get("+14155551204")!.smsUrl).toBe(vendor);
     });
   });
 

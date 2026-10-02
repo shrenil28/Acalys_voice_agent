@@ -1139,6 +1139,8 @@ export const phoneNumbers = pgTable(
     carrierOwnedVoiceUrl: text("carrier_owned_voice_url"),
     carrierOwnedConnectionId: text("carrier_owned_connection_id"),
     carrierOwnedStatusCallback: text("carrier_owned_status_callback"),
+    /** The SmsUrl Acalys read back after turning SMS on (0143); null when SMS routing is not ours. */
+    carrierOwnedSmsUrl: text("carrier_owned_sms_url"),
     /** Frozen provider identity used by durable teardown; the database owns its FK. */
     telephonySipBindingId: text("telephony_sip_binding_id"),
     /** Soft-delete intent. Provider credentials remain until deprovisionedAt is committed. */
@@ -1833,9 +1835,52 @@ export const organizationOutboundCallingPolicies = pgTable("organization_outboun
   allowedCountryCodes: text("allowed_country_codes").array().notNull(),
   callsPerMinute: integer("calls_per_minute").notNull().default(10),
   dailyMinutesCap: integer("daily_minutes_cap").notNull().default(60),
+  /** SMS is off until an operator turns it on (0143), independently of outbound calling. */
+  smsEnabled: boolean("sms_enabled").notNull().default(false),
+  /** Outbound messages per UTC day, counted from the message log. */
+  smsDailyCap: integer("sms_daily_cap").notNull().default(100),
   updatedBy: text("updated_by").notNull(),
   ...timestamps,
 });
+
+export type SmsMessageState =
+  | "requested" | "outcome_unknown" | "queued" | "sent" | "delivered" | "undelivered" | "failed" | "received";
+
+/** One SMS sent or received on an organization number (0143). `body` is cleared at retention. */
+export const smsMessages = pgTable("sms_messages", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  phoneNumberId: text("phone_number_id").notNull(),
+  direction: text("direction").$type<"outbound" | "inbound">().notNull(),
+  provider: text("provider").$type<"twilio">().notNull(),
+  providerMessageId: text("provider_message_id"),
+  acalysNumber: text("acalys_number").notNull(),
+  counterpartNumber: text("counterpart_number").notNull(),
+  body: text("body"),
+  bodyPurgedAt: timestamp("body_purged_at", { withTimezone: true, mode: "date" }),
+  state: text("state").$type<SmsMessageState>().notNull(),
+  failureCode: text("failure_code"),
+  carrierErrorCode: integer("carrier_error_code"),
+  source: text("source").$type<"api" | "tool" | "inbound">().notNull(),
+  callId: text("call_id"),
+  idempotencyKeyHash: text("idempotency_key_hash"),
+  requestHash: text("request_hash"),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  sentAt: timestamp("sent_at", { withTimezone: true, mode: "date" }),
+  deliveredAt: timestamp("delivered_at", { withTimezone: true, mode: "date" }),
+});
+
+/** Per-organization SMS opt-out state per recipient (0143), checked before every send. */
+export const smsRecipientConsents = pgTable("sms_recipient_consents", {
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  recipient: text("recipient").notNull(),
+  status: text("status").$type<"opted_out" | "opted_in">().notNull(),
+  keyword: text("keyword").notNull(),
+  source: text("source").$type<"inbound_keyword" | "carrier_refusal">().notNull(),
+  sourceMessageId: text("source_message_id"),
+  changedAt: timestamp("changed_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+}, (table) => [primaryKey({ columns: [table.orgId, table.recipient] })]);
 
 /**
  * At most one PSTN dial per outbound Call (0109): frozen trunk, caller ID, destination and

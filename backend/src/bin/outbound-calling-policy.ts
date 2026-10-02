@@ -19,6 +19,8 @@ import {
  *   enable  --org <orgId> --by <operator> [--countries 1,44] [--calls-per-minute 10] [--daily-minutes 60]
  *   set     --org <orgId> --by <operator> [--countries ...] [--calls-per-minute ...] [--daily-minutes ...]
  *   disable --org <orgId> --by <operator>
+ *
+ * SMS (T7 4a) has its own switch and cap, set with `set`: `--sms on|off` and `--sms-daily 100`.
  */
 
 function connect(): { database: Database; close: () => Promise<void> } {
@@ -53,6 +55,13 @@ function countries(args: readonly string[]): string[] | undefined {
   return codes;
 }
 
+function smsSwitch(args: readonly string[]): boolean | undefined {
+  const raw = option(args, "--sms");
+  if (raw === undefined) return undefined;
+  if (raw !== "on" && raw !== "off") throw new Error("--sms must be on or off.");
+  return raw === "on";
+}
+
 async function main(): Promise<void> {
   const [command, ...rest] = process.argv.slice(2);
   const orgId = option(rest, "--org");
@@ -73,6 +82,8 @@ async function main(): Promise<void> {
       allowedCountryCodes: countries(rest),
       callsPerMinute: integer(rest, "--calls-per-minute", 1, 1000),
       dailyMinutesCap: integer(rest, "--daily-minutes", 1, 1_000_000),
+      smsEnabled: smsSwitch(rest),
+      smsDailyCap: integer(rest, "--sms-daily", 1, 1_000_000),
     };
     const policy = await database.db.transaction(async (tx) => {
       const written = await upsertOutboundCallingPolicy(tx as unknown as Database["db"], { orgId, updatedBy, ...change });

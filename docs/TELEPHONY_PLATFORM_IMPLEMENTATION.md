@@ -1246,6 +1246,44 @@ applies some form of this rule.
       outbound-trunk-reconciler, provider-account-migration.
     - **Not done.** Not yet looked at in a browser. `suspended` waits on an operator role (T8).
 - [ ] SMS/MMS send, receive, delivery events, opt-out enforcement, and country compliance.
+  Owner scope (2026-10-02): SMS only (no MMS), Twilio first, a send API and an SMS Tool, platform
+  STOP/HELP, a durable log, a per-organization cap; 10DLC/DLT registration is the customer's.
+  Unticked parent: 4b (SMS Tool in the runtime, dashboard messages view, per-message cost) and
+  other carriers are not built.
+  - [x] Slice 4a, SMS platform on Twilio (2026-10-02).
+    - **Policy (0143).** `sms_enabled` (off by default, operator CLI `--sms on`) and
+      `sms_daily_cap` (default 100/UTC day, `--sms-daily`) on the outbound policy. Destination rules
+      are the outbound ones (emergency, blocked ranges, country allowlist), under the policy lock.
+    - **Send.** `POST /dashboard/v1/messages` (phone_number:write, Idempotency-Key required): number
+      is Twilio with SMS on, recipient not opted out, policy, then a `requested` row is committed
+      before Twilio is asked. The real `TwilioMessagingAdapter` (`ProviderApi`, Basic auth) reports
+      accepted / refused (4xx incl. 429, with Twilio's numeric code only; `ProviderApiError.carrierCode`)
+      / unknown (no answer, 408, 5xx). Unknown is `outcome_unknown` and is never re-sent; the
+      StatusCallback names the row (`/carrier/twilio/sms-status/{number}/{message}`) and settles it.
+    - **Log.** `sms_messages`: monotonic, final states by trigger; identity and content immutable;
+      body cleared after `SMS_BODY_RETENTION_DAYS` (default 90, transcript-class) by the telephony
+      worker, the row kept. Closed `failureCode` beside Twilio's numeric `carrierErrorCode`.
+    - **Opt-out.** Per organization and recipient (`sms_recipient_consents`): whole-message
+      STOP/STOPALL/UNSUBSCRIBE/CANCEL/END/QUIT/OPTOUT/REVOKE out, START/YES/UNSTOP in, and Twilio
+      21610 refusals. Checked before every send. Acalys sends no replies; Twilio's own stay on.
+    - **Inbound.** `/carrier/twilio/sms/{number}`, authenticated like voice (path registration,
+      configured URL, constant-time signature, signing account = registration's); recorded once per
+      MessageSid; empty TwiML. Only for numbers with SMS on.
+    - **Number routing.** `smsUrl` is set only while SMS is on and cleared only when it is Acalys'
+      own (`carrier_owned_sms_url` evidence); a vendor's SMS route is never touched. Deliberately
+      outside the voice revision, so texts never make calls not-ready. Toggling SMS re-converges
+      without returning the number to `pending`.
+    - **Events.** `sms_message.status_changed`, `sms_message.received` (customer-visible; ids, state,
+      codes, keyword intent; never numbers or text). Capability `sms` implemented for Twilio.
+    - **Tests.** Unit (keywords, vocabulary, real adapter on a fake fetch, SMS route spec, schema,
+      0143 contract); integration `sms-messaging` (real adapter on `tests/helpers/fake-twilio-messaging.ts`:
+      off/disabled/emergency send nothing, idempotent once, monotonic reports, forged report 403,
+      lost answer never re-sent, 21610 opt-out, STOP/START, dedupe, events carry no PII, cap,
+      retention) and `livekit-sip-provisioning` (SMS route set, given back, vendor's untouched, release).
+      Re-run green: phone-number-management, provider-credentials, carrier-webhook, worker-health-probes.
+    - **Certification owed.** Twilio: a real send and delivery report, inbound STOP with Twilio
+      Advanced Opt-Out on and off, a 10DLC-unregistered sender's 30034, and that the SmsUrl update
+      does not disturb an existing Messaging Service binding on the number.
 - [x] Fallback destination semantics (2026-10-02). Before answer: every webhook carrier (2a).
   After answer: wherever cold transfer exists, which is Twilio today (2b). Trunk-first Exotel and
   Asterisk reject before answer and record `fallback_transfer_unsupported` after it. When is the

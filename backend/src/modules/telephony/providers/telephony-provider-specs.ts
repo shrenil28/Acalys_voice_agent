@@ -174,7 +174,9 @@ const TWILIO: TelephonyProviderSpec = {
     dtmf: { status: "implemented" },
     coldTransfer: { status: "implemented" },
     warmTransfer: { status: "implemented" },
-    sms: { status: "unavailable", reasonCode: "not_implemented" },
+    // T7 4a: send (Messages API), delivery reports and inbound texts on the number's SmsUrl,
+    // platform opt-out before every send. SMS only; Twilio's own STOP/HELP replies stay on.
+    sms: { status: "implemented" },
   },
 };
 

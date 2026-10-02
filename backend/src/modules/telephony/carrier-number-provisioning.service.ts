@@ -11,7 +11,8 @@ import {
   type CarrierNumberAdminPort,
 } from "./carrier-number-admin.port.js";
 import {
-  carrierNumberDesiredState, carrierNumberMismatches, carrierNumberReleasedState, carrierNumberRevision,
+  carrierNumberDesiredState,
+  carrierNumberSmsUrl, carrierNumberMismatches, carrierNumberReleasedState, carrierNumberRevision,
 } from "./carrier-number-spec.js";
 import {
   applicationRoutedNumberAdminFactory,
@@ -137,17 +138,25 @@ export class CarrierNumberProvisioningService {
     if (carrierApplicationBinding(row.provider)) return this.provisionThroughApplication(row, credentials);
     if (telephonyProviderSpec(row.provider)?.routedByCustomer) return this.provisionCustomerRouted(row);
 
-    const desired = carrierNumberDesiredState({
+    const voice = carrierNumberDesiredState({
       publicBaseUrl: config.TELEPHONY_PUBLIC_BASE_URL,
       phoneNumberId,
+      smsEnabled: row.smsEnabled,
     });
-    const revision = carrierNumberRevision(desired);
+    const revision = carrierNumberRevision(voice);
+    const ourSmsUrl = carrierNumberSmsUrl(config.TELEPHONY_PUBLIC_BASE_URL, phoneNumberId);
 
     const admin = this.admins({ provider: row.provider, credentials });
 
     try {
       const before = await admin.observe(row.number);
       if (!before) return this.record(phoneNumberId, "failed", revision, "carrier_number_absent");
+
+      // SMS turned off: take back Acalys' own SMS route, and only that. Anything else there is
+      // somebody else's and stays.
+      const ownsSms = before.smsUrl !== undefined && before.smsUrl !== ""
+        && (before.smsUrl === ourSmsUrl || before.smsUrl === row.carrierOwnedSmsUrl);
+      const desired = !row.smsEnabled && ownsSms ? { ...voice, smsUrl: "" } : voice;
 
       if (carrierNumberMismatches(desired, before).length > 0) {
         await admin.apply(before.sid, desired);
@@ -158,7 +167,8 @@ export class CarrierNumberProvisioningService {
       // success and leave the number configured differently from what was asked.
       const after = await admin.observe(row.number);
       if (!after) return this.record(phoneNumberId, "failed", revision, "carrier_number_absent");
-      const mismatches = carrierNumberMismatches(desired, after);
+      // Voice decides readiness; an SMS route the carrier did not keep is recorded beside it.
+      const mismatches = carrierNumberMismatches(desired, after).filter((mismatch) => mismatch !== "sms_url");
       if (mismatches.length > 0) {
         return this.record(
           phoneNumberId, "requires_setup", revision, `carrier_config_not_applied:${mismatches[0]}`,
@@ -173,6 +183,7 @@ export class CarrierNumberProvisioningService {
         // deletion still has to recognize and remove the route the previous deployment wrote.
         carrierOwnedVoiceUrl: after.voiceUrl,
         carrierOwnedStatusCallback: after.statusCallback,
+        carrierOwnedSmsUrl: row.smsEnabled && after.smsUrl === ourSmsUrl ? ourSmsUrl : null,
         carrierFailureCode: null,
         carrierReconciledAt: sql`clock_timestamp()`,
       }).where(eq(phoneNumbers.id, phoneNumberId));
@@ -267,12 +278,17 @@ export class CarrierNumberProvisioningService {
           code: `carrier_release_drift:${ownershipDrift[0]}`,
         };
       }
-      if (carrierNumberMismatches(desired, before).length > 0) {
-        await admin.apply(before.sid, desired);
+      // Acalys' own SMS route goes with it; a vendor's SMS route on a voice-released number stays.
+      const ourSms = config.TELEPHONY_PUBLIC_BASE_URL !== "" ? carrierNumberSmsUrl(config.TELEPHONY_PUBLIC_BASE_URL, phoneNumberId) : null;
+      const releasing = before.smsUrl && (before.smsUrl === ourSms || before.smsUrl === row.carrierOwnedSmsUrl)
+        ? { ...desired, smsUrl: "" }
+        : desired;
+      if (carrierNumberMismatches(releasing, before).length > 0) {
+        await admin.apply(before.sid, releasing);
       }
       const after = await admin.observe(row.number);
       if (!after) return { kind: "absent", phoneNumberId };
-      const mismatches = carrierNumberMismatches(desired, after);
+      const mismatches = carrierNumberMismatches(releasing, after);
       return mismatches.length === 0
         ? { kind: "released", phoneNumberId }
         : { kind: "blocked", phoneNumberId, code: `carrier_release_not_applied:${mismatches[0]}` };

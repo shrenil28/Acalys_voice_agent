@@ -44,14 +44,29 @@ export type CarrierNumberDesiredState = {
   /** Must be empty: Twilio ignores every voice URL when either is set. */
   readonly voiceApplicationSid: "";
   readonly trunkSid: "";
+  /**
+   * Where the number's inbound TEXTS go (T7 4a). Present only when Acalys must set it: SMS
+   * turned on (Acalys' route), or turned off/released while Acalys' route is still there ("").
+   * Absent means "not Acalys' to touch": a number imported for voice keeps whatever handles its
+   * texts today, and a previous vendor's SMS route is never overwritten or cleared.
+   */
+  readonly smsUrl?: string;
 };
+
+/** Acalys' inbound SMS route for a number. */
+export function carrierNumberSmsUrl(publicBaseUrl: string, phoneNumberId: string): string {
+  return `${publicBaseUrl.replace(/\/+$/, "")}/carrier/twilio/sms/${phoneNumberId}`;
+}
 
 export function carrierNumberDesiredState(input: {
   publicBaseUrl: string;
   phoneNumberId: string;
+  /** SMS turned on for the number: its texts are Acalys' too. */
+  smsEnabled?: boolean;
 }): CarrierNumberDesiredState {
   const base = input.publicBaseUrl.replace(/\/+$/, "");
   return {
+    ...(input.smsEnabled ? { smsUrl: carrierNumberSmsUrl(base, input.phoneNumberId) } : {}),
     voiceUrl: `${base}/carrier/twilio/voice/${input.phoneNumberId}${TWILIO_CONNECTION_OVERRIDES}`,
     voiceMethod: "POST",
     voiceFallbackUrl: "",
@@ -94,6 +109,9 @@ export function carrierNumberRevision(desired: CarrierNumberDesiredState): strin
     desired.statusCallbackMethod,
     desired.voiceApplicationSid,
     desired.trunkSid,
+    // `smsUrl` is deliberately NOT part of the revision. The revision is what inbound VOICE
+    // readiness is judged by, and texts must never make a number's calls not-ready. SMS routing
+    // has its own evidence (`phone_numbers.carrier_owned_sms_url`).
   ]);
   return createHash("sha256").update(canonical, "utf8").digest("hex");
 }
@@ -109,6 +127,8 @@ export type CarrierNumberObservation = {
   readonly statusCallbackMethod: string;
   readonly voiceApplicationSid: string;
   readonly trunkSid: string;
+  /** Twilio's SmsUrl. Optional: only an adapter that reads texts' routing reports it. */
+  readonly smsUrl?: string;
 };
 
 export type CarrierNumberMismatch =
@@ -119,7 +139,8 @@ export type CarrierNumberMismatch =
   | "status_callback"
   | "status_callback_method"
   | "voice_application_overrides_url"
-  | "trunk_overrides_url";
+  | "trunk_overrides_url"
+  | "sms_url";
 
 export function carrierNumberMismatches(
   desired: CarrierNumberDesiredState,
@@ -140,5 +161,6 @@ export function carrierNumberMismatches(
   // reads back with a perfectly correct voice URL and still never calls it.
   if (observed.voiceApplicationSid !== "") problems.push("voice_application_overrides_url");
   if (observed.trunkSid !== "") problems.push("trunk_overrides_url");
+  if (desired.smsUrl !== undefined && (observed.smsUrl ?? "") !== desired.smsUrl) problems.push("sms_url");
   return problems;
 }

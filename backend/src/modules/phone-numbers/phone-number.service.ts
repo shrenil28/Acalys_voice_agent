@@ -479,7 +479,11 @@ export class PhoneNumberService {
        * enqueueing on it would put two provider round trips behind every rename. Routing is
        * the field that turns a number into one Acalys must be able to answer.
        */
-      if (input.inboundTarget) await this.enqueueTelephonyProvisioning(tx, orgId, id);
+      // Turning SMS on or off changes who handles the number's texts. Re-converged WITHOUT the
+      // number going back to `pending`: its voice configuration (what calls are judged ready by)
+      // is unchanged, so calls keep flowing while the job sets or takes back the SMS route.
+      const smsChanged = input.smsEnabled !== undefined && input.smsEnabled !== row.smsEnabled;
+      if (input.inboundTarget || smsChanged) await this.enqueueTelephonyProvisioning(tx, orgId, id);
       await this.event(tx, context, orgId, id, "phone_number.updated");
       return presentPhoneNumber(next!);
     });
