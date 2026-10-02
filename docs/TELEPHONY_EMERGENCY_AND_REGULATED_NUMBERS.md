@@ -1,7 +1,7 @@
 # Emergency calling and regulated numbers
 
-Status: policy approved by the owner on 2026-10-02 (T7 slice 3). Enforcement of emergency numbers
-is built (3a). Calling-hour windows are slice 3b and are described here as decided, not yet built.
+Status: policy approved by the owner on 2026-10-02 (T7 slice 3). Emergency numbers are refused
+(3a). Campaigns have a customer-set calling window (3b). Acalys does not enforce calling-hour law.
 
 This is Acalys' product policy, not legal advice. Each customer remains responsible for complying
 with the laws that apply to their calls.
@@ -58,20 +58,35 @@ remain the customer's responsibility in every country:
 
 | Country | Rules the customer must follow (non-exhaustive) | What Acalys enforces |
 | --- | --- | --- |
-| United States | TCPA (prior express consent for autodialled and AI-voice calls; FCC 2024 ruling: AI voices are "artificial"), National and state DNC registries, state two-party recording consent (for example CA, FL, PA, WA), state telemarketing hours | Calling-hour window 8:00-21:00 callee local time (3b); recording disclosure is the customer's |
-| Canada | CRTC Unsolicited Telecommunications Rules, National DNCL, ADAD rules | Calling-hour window 8:00-21:00 callee local time (3b) |
-| India | TRAI TCCCPR 2018 (DLT registration of headers, templates and consent; promotional calls only from the designated series), NCPR/DND preferences | Indian numbers carried only from an India-hosted LiveKit project (T6); calling-hour window 9:00-21:00 IST (3b) |
-| United Kingdom | PECR (TPS/CTPS screening, consent for automated calls), Ofcom persistent-misuse policy, UK GDPR | No window by default; an organization may set one (3b) |
-| European Union | ePrivacy rules as implemented nationally, GDPR (lawful basis, recording notice) | No window by default; an organization may set one (3b) |
+| United States | TCPA (prior express consent for autodialled and AI-voice calls; FCC 2024 ruling: AI voices are "artificial"), federal 8:00-21:00 callee-local calling hours and stricter state hours, National and state DNC registries, state two-party recording consent (for example CA, FL, PA, WA) | Emergency refusal only; a Campaign calling window is available but is the customer's schedule |
+| Canada | CRTC Unsolicited Telecommunications Rules (including calling hours), National DNCL, ADAD rules | As above |
+| India | TRAI TCCCPR 2018 (DLT registration of headers, templates and consent; promotional calls only from the designated series; calling hours), NCPR/DND preferences | Indian numbers carried only from an India-hosted LiveKit project (T6); as above |
+| United Kingdom | PECR (TPS/CTPS screening, consent for automated calls), Ofcom persistent-misuse policy, UK GDPR | As above |
+| European Union | ePrivacy rules as implemented nationally, GDPR (lawful basis, recording notice) | As above |
 
 SMS sender registration (US 10DLC and toll-free verification, India DLT) belongs to the SMS slice
 and is decided there.
 
-## Calling-hour windows (slice 3b, decided)
+## Calling hours (slice 3b)
 
-- On by default for every organization: US and Canada 8:00-21:00, India 9:00-21:00, in the
-  callee's local time.
-- An organization may only narrow a window, never widen or disable it.
-- The callee's local time comes from the destination number (the NANP area code for the US and
-  Canada; India has one time zone). An area code that spans time zones must be inside the window
-  in all of them. A call whose time zone cannot be determined is refused, not guessed.
+**Decision (owner, 2026-10-02): exact parity with Vapi and Retell.** Neither platform, nor Bland,
+enforces calling hours in each callee's local time; the customer sets a window. An earlier
+decision to enforce US/Canada 8:00-21:00 and India 9:00-21:00 by default was replaced by this one,
+after that research. (An accurate per-area-code time-zone table was also unavailable: NANPA's site
+refuses the owner's connection.)
+
+- **Campaign `callTimeWindow`**, the shape of Retell's batch-call `call_time_window`:
+  `{windows: [{start, end}], timezone, days?}`. Windows are half-open `[start, end)` in minutes
+  since local midnight and never cross midnight; `timezone` is one IANA zone for the whole
+  campaign and is required (Retell defaults to America/Los_Angeles; Acalys never assumes a zone);
+  `days` lists weekdays and defaults to every day. Fixed after creation and inherited by a
+  duplicate.
+- **Behaviour.** Contacts are claimed only while the campaign's local time is inside the window,
+  by the database clock, and checked again just before each Call is created. Outside it they stay
+  pending, use no dispatch attempt, and are dialled once it opens. The campaign's `latestAt`
+  deadline still ends it.
+- **Not a compliance control.** It does not look at each contact's own time zone. A campaign with
+  contacts in several zones should be split, one campaign per zone, as Retell recommends.
+- **Not applied** to single API Calls, transfers or number fallbacks (no platform researched does).
+- **Dashboard.** The Campaign wizard's Schedule step has a "Calling hours" toggle (off by default)
+  with daily hours, weekdays and the timezone, and says plainly that it is not a legal check.

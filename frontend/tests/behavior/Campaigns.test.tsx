@@ -554,3 +554,43 @@ describe("a dialed contact opens the ordinary Call detail", () => {
     expect(mocks.duplicateCampaign).not.toHaveBeenCalled();
   });
 });
+
+describe("campaign calling hours (T7 slice 3b)", () => {
+  const withHours = (hours: Partial<CampaignDraft["callHours"]>, timezone = "America/New_York"): CampaignDraft => {
+    const base = emptyCampaignDraft(10);
+    return { ...base, timezone, callHours: { ...base.callHours, enabled: true, ...hours } };
+  };
+
+  it("sends nothing when calling hours are off, which is the default", () => {
+    expect(emptyCampaignDraft(10).callHours.enabled).toBe(false);
+    expect(buildCreateInput(emptyCampaignDraft(10)).callTimeWindow).toBeUndefined();
+  });
+
+  it("sends one daily window in the chosen timezone, with weekdays only when not every day", () => {
+    expect(buildCreateInput(withHours({ start: "09:00", end: "17:30" })).callTimeWindow).toEqual({
+      windows: [{ start: 540, end: 1050 }],
+      timezone: "America/New_York",
+      days: ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"],
+    });
+    const everyDay = withHours({ days: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"] });
+    expect(buildCreateInput(everyDay).callTimeWindow?.days).toBeUndefined();
+  });
+
+  it("explains hours that cannot work, before launch", () => {
+    expect(scheduleProblem(withHours({ start: "18:00", end: "09:00" }))).toMatch(/stop after it starts/);
+    expect(scheduleProblem(withHours({ days: [] }))).toMatch(/at least one day/);
+    expect(scheduleProblem(withHours({ start: "" }))).toMatch(/starts and stops/);
+    expect(scheduleProblem(withHours({}))).toBeNull();
+  });
+
+  it("keeps a copied campaign's hours, and its several ranges exactly until edited", () => {
+    const source = {
+      id: "camp_hours", name: "Hours",
+      callTimeWindow: { windows: [{ start: 600, end: 780 }, { start: 840, end: 1140 }], timezone: "Asia/Kolkata" },
+    };
+    const draft = draftFromCampaign(source, [{ number: "+919876543210" }], 10);
+    expect(draft.timezone).toBe("Asia/Kolkata");
+    expect(draft.callHours).toMatchObject({ enabled: true, start: "10:00", end: "13:00" });
+    expect(buildCreateInput(draft).callTimeWindow).toEqual(source.callTimeWindow);
+  });
+});

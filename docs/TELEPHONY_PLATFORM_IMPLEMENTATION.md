@@ -1315,9 +1315,10 @@ applies some form of this rule.
       outbound-calling, trunk-first-admission, inbound-admission, web-runtime-admission.
     - **Certification owed.** Twilio: a REFER from the LiveKit leg reaching `referUrl` and Twilio
       dialling the fallback while the caller hears ringback; caller ID shown to the fallback.
-- [ ] Emergency calling and regulated-number policies explicitly supported or explicitly refused.
-  Policy: `docs/TELEPHONY_EMERGENCY_AND_REGULATED_NUMBERS.md`. Unticked parent: calling-hour
-  windows (3b) are not built.
+- [x] Emergency calling and regulated-number policies explicitly supported or explicitly refused
+  (2026-10-02). Emergency calling is refused (3a). Regulated calling (DNC, consent, DLT/10DLC,
+  calling hours) is stated as the customer's responsibility, with a Retell-parity Campaign calling
+  window (3b). Policy: `docs/TELEPHONY_EMERGENCY_AND_REGULATED_NUMBERS.md`.
   - [x] Slice 3a, emergency numbers explicitly refused (2026-10-02).
     - **Recognition.** `emergency-numbers.ts`: exact `+<country><code>` matches from a per-country
       table (US/CA, IN, UK, main EU and other large markets), bare universal codes (112, 911, 999,
@@ -1336,6 +1337,24 @@ applies some form of this rule.
       integration `outbound-calling`, `carrier-webhook` (fallback save), `tools` (save refusal,
       PBX extension allowed); frontend import-dialog notice. Re-run green: campaign-domain,
       campaign-adversarial, tool-versions, runtime-tool-resolution, tool-user-drafts.
+  - [x] Slice 3b, Campaign calling window (2026-10-02). Owner decision after researching Vapi,
+    Retell and Bland: exact parity. None enforces recipient-local hours, so the earlier
+    on-by-default statutory windows were replaced.
+    - **Shape (0142).** `callTimeWindow {windows [{start,end}], timezone (IANA, required), days?}`,
+      Retell's `call_time_window` with `day` named `days`; immutable after creation (own trigger);
+      inherited by a duplicate.
+    - **Behaviour.** `claimBatch` claims nothing outside the window (database clock), and `admit`
+      re-checks it after pre-dial and releases the slot (`outside_call_time_window`). Contacts stay
+      pending, use no attempt, and dial when it opens; `latestAt` still ends the campaign.
+    - **Dashboard.** Schedule step "Calling hours": toggle, from/until, weekdays, timezone,
+      the not-a-legal-check sentence; a copied multi-range window is kept until edited.
+    - **Tests.** Unit (window evaluator: half-open, DST, weekdays in local time, half-hour zones,
+      unknown zone never dials; schema; 0142 contract); integration `campaign-orchestration`
+      (closed window leaves contacts pending, open window dials, presented, duplicated, immutable,
+      422s); mutation of the gate is caught. Frontend behaviour: body, validation, duplicate.
+      Re-run green: campaign-public-shapes, campaign-domain, campaign-live-progression.
+    - **Not done.** The Calling hours section is covered by unit-level behaviour tests, not a
+      rendered wizard test, and has not been looked at in a browser.
 
 #### T7 design (2026-10-02)
 

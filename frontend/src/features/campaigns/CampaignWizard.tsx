@@ -46,6 +46,8 @@ import {
 } from "@/features/campaigns/campaign-csv";
 import {
   MAX_SCHEDULE_DAYS_AHEAD,
+  WEEKDAYS,
+  clockToMinutes,
   contactsFromCsv,
   detailsComplete,
   draftFromCampaign,
@@ -445,6 +447,7 @@ export function buildCreateInput(draft: CampaignDraft): CreateCampaignInput {
     customers,
     maxConcurrency: draft.maxConcurrency,
     ...(earliestAt ? { schedulePlan: { earliestAt, ...(latestAt ? { latestAt } : {}) } } : {}),
+    ...callTimeWindowOf(draft),
     ...(hasServer
       ? {
           server: {
@@ -488,8 +491,43 @@ export function webhookProblem(draft: CampaignDraft): string | null {
   return blank ? `Enter a value for the ${blank.key.trim()} header, or remove it.` : null;
 }
 
+/**
+ * The campaign's calling hours as the API takes them, or nothing when they are off. A copied
+ * campaign whose window has several ranges is sent back exactly as it came.
+ */
+function callTimeWindowOf(draft: CampaignDraft): Pick<CreateCampaignInput, "callTimeWindow"> {
+  const hours = draft.callHours;
+  if (!hours.enabled) return {};
+  if (hours.raw) return { callTimeWindow: hours.raw };
+  const start = clockToMinutes(hours.start);
+  const end = clockToMinutes(hours.end);
+  if (start === null || end === null) return {};
+  return {
+    callTimeWindow: {
+      windows: [{ start, end }],
+      timezone: draft.timezone,
+      // Every day is the API's default; sending all seven would say the same thing at more length.
+      ...(hours.days.length < WEEKDAYS.length ? { days: WEEKDAYS.filter((day) => hours.days.includes(day)) } : {}),
+    },
+  };
+}
+
+/** What is wrong with the calling hours, in a sentence, or null when nothing is. */
+export function callHoursProblem(draft: CampaignDraft): string | null {
+  const hours = draft.callHours;
+  if (!hours.enabled || hours.raw) return null;
+  const start = clockToMinutes(hours.start);
+  const end = clockToMinutes(hours.end);
+  if (start === null || end === null) return "Choose when calling starts and stops each day.";
+  if (end <= start) return "Calling must stop after it starts. For hours past midnight, use the API with two windows.";
+  if (hours.days.length === 0) return "Choose at least one day to call on.";
+  return null;
+}
+
 /** What is wrong with the schedule, in a sentence, or null when nothing is. */
 export function scheduleProblem(draft: CampaignDraft): string | null {
+  const hours = callHoursProblem(draft);
+  if (hours) return hours;
   if (draft.scheduleMode !== "later") return null;
   if (!draft.startAt) return "Choose when the campaign should start.";
 
@@ -1069,23 +1107,31 @@ function ScheduleStep({
         />
       </Labeled>
 
+      {draft.scheduleMode === "later" || draft.callHours.enabled ? (
+        <div className="mt-5">
+          <span className="mb-2 block text-sm font-medium text-white">Timezone</span>
+          <FilterSelect
+            value={draft.timezone}
+            options={zones}
+            placeholder="Timezone"
+            clearable={false}
+            triggerClassName="h-10"
+            onChange={(v) => {
+              // A copied multi-range window names its own zone; changing the zone edits the hours.
+              if (!v) return;
+              onChange("timezone", v);
+              if (draft.callHours.raw) onChange("callHours", { ...draft.callHours, raw: undefined });
+            }}
+          />
+          <p className="mt-2 text-xs leading-5 text-white/45">
+            The schedule and calling hours are interpreted in this timezone. Acalys stores the exact
+            instants and decides eligibility from its own clock.
+          </p>
+        </div>
+      ) : null}
+
       {draft.scheduleMode === "later" ? (
         <>
-          <div className="mt-5">
-            <span className="mb-2 block text-sm font-medium text-white">Timezone</span>
-            <FilterSelect
-              value={draft.timezone}
-              options={zones}
-              placeholder="Timezone"
-              clearable={false}
-              triggerClassName="h-10"
-              onChange={(v) => v && onChange("timezone", v)}
-            />
-            <p className="mt-2 text-xs leading-5 text-white/45">
-              The calling window is interpreted in this timezone. Acalys stores the exact instants
-              and decides eligibility from its own clock.
-            </p>
-          </div>
 
           <div className="mt-5 grid grid-cols-2 gap-3">
             <div>
@@ -1118,10 +1164,13 @@ function ScheduleStep({
             </div>
           </div>
 
-          {issue ? (
-            <p className="mt-3 rounded-md bg-amber-500/10 px-3 py-2 text-xs text-amber-300/90">{issue}</p>
-          ) : null}
         </>
+      ) : null}
+
+      <CallHoursSection draft={draft} onChange={onChange} />
+
+      {issue ? (
+        <p className="mt-3 rounded-md bg-amber-500/10 px-3 py-2 text-xs text-amber-300/90">{issue}</p>
       ) : null}
 
       <div className="mt-6 rounded-lg border border-zinc-800 bg-white/[0.02] p-4 text-sm">
@@ -1133,6 +1182,79 @@ function ScheduleStep({
         </p>
       </div>
     </>
+  );
+}
+
+/**
+ * Daily calling hours: contacts are dialled only inside them, in the campaign's timezone, and
+ * wait otherwise. Stated plainly as the campaign's schedule, not as legal compliance -- Acalys
+ * does not know each person's own time zone.
+ */
+function CallHoursSection({
+  draft,
+  onChange,
+}: {
+  draft: CampaignDraft;
+  onChange: <K extends keyof CampaignDraft>(key: K, value: CampaignDraft[K]) => void;
+}) {
+  const hours = draft.callHours;
+  // Any edit here replaces a copied multi-range window with what the form shows.
+  const set = (next: Partial<CampaignDraft["callHours"]>) => onChange("callHours", { ...hours, ...next, raw: undefined });
+  return (
+    <div className="mt-6">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <span className="block text-sm font-medium text-white">Calling hours</span>
+          <span className="block text-xs text-white/45">Only call during set hours, in the timezone above.</span>
+        </div>
+        <Toggle on={hours.enabled} onChange={(on) => onChange("callHours", { ...hours, enabled: on })} label="Calling hours" />
+      </div>
+      {hours.enabled ? (
+        <>
+          {hours.raw ? (
+            <p className="mt-3 text-xs text-white/50">
+              Copied with {hours.raw.windows.length} calling ranges, kept as configured. Editing the hours below replaces them.
+            </p>
+          ) : null}
+          <div className="mt-3 grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="campaign-hours-start" className="mb-2 block text-sm font-medium text-white">From</label>
+              <input id="campaign-hours-start" type="time" step={900} value={hours.start}
+                onChange={(e) => set({ start: e.target.value })} className={WEBHOOK_INPUT} />
+            </div>
+            <div>
+              <label htmlFor="campaign-hours-end" className="mb-2 block text-sm font-medium text-white">Until</label>
+              <input id="campaign-hours-end" type="time" step={900} value={hours.end}
+                onChange={(e) => set({ end: e.target.value })} className={WEBHOOK_INPUT} />
+            </div>
+          </div>
+          <div className="mt-3 flex flex-wrap gap-2" role="group" aria-label="Calling days">
+            {WEEKDAYS.map((day) => {
+              const on = hours.days.includes(day);
+              return (
+                <button
+                  key={day}
+                  type="button"
+                  aria-pressed={on}
+                  onClick={() => set({ days: on ? hours.days.filter((d) => d !== day) : [...hours.days, day] })}
+                  className={cn(
+                    "h-8 cursor-pointer rounded-md border px-2.5 text-xs transition-colors",
+                    on ? "border-teal-500/40 bg-teal-500/10 text-teal-300" : "border-zinc-800 text-white/60 hover:border-zinc-700",
+                  )}
+                >
+                  {day.slice(0, 3)}
+                </button>
+              );
+            })}
+          </div>
+          <p className="mt-2 text-xs leading-5 text-white/45">
+            Contacts outside these hours wait and are called when they open. This is your schedule, not a
+            legal check: Acalys does not know each contact&apos;s own time zone, so calling-hour rules where
+            your contacts live remain yours to follow.
+          </p>
+        </>
+      ) : null}
+    </div>
   );
 }
 
