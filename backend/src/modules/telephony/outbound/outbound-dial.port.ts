@@ -69,6 +69,12 @@ export interface LiveKitOutboundDialPort {
   setAudioSubscription?(roomName: string, subscriber: string, publisher: string, subscribe: boolean): Promise<void>;
   /** Hang up one participant's leg. */
   removeParticipant?(roomName: string, participantIdentity: string): Promise<void>;
+  /**
+   * The identity of the caller's SIP leg in a room: the one SIP participant Acalys did not dial.
+   * Null when there is none, or more than one could be the caller. Used where no runtime is in the
+   * room to say who the caller is (the number fallback after a runtime never arrived).
+   */
+  sipCaller?(roomName: string): Promise<string | null>;
 }
 
 export type OutboundDialOutcome =

@@ -1,5 +1,6 @@
 import { RoomServiceClient, ServerError, SipCallError, SipClient, TrackType } from "livekit-server-sdk";
 import type { AppEnv } from "../../../config/env.js";
+import { isSipParticipant } from "../../calls/inbound/sip-participant.js";
 import type {
   DialParticipantObservation,
   LiveKitOutboundDialPort,
@@ -113,6 +114,19 @@ export class LiveKitOutboundDialAdapter implements LiveKitOutboundDialPort {
       if (error instanceof ServerError && error.status === 404) return;
       throw error;
     }
+  }
+
+  /**
+   * The caller's SIP leg: the one SIP participant whose identity is not a leg Acalys dialled
+   * (`acalys-` prefixed). Ambiguity is null, never a guess -- handing the wrong leg to a carrier
+   * would transfer a destination instead of the caller.
+   */
+  async sipCaller(roomName: string): Promise<string | null> {
+    const participants = await this.rooms.listParticipants(roomName);
+    const callers = participants.filter((participant) =>
+      isSipParticipant({ kind: participant.kind, attributes: participant.attributes })
+      && !participant.identity.startsWith("acalys-"));
+    return callers.length === 1 ? callers[0]!.identity : null;
   }
 
   async observeParticipant(roomName: string, participantIdentity: string): Promise<DialParticipantObservation> {

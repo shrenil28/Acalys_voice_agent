@@ -223,6 +223,12 @@ const EnvSchema = z.object({
    * from a live one for as long as the deadline lasts.
    */
   TELEPHONY_BRIDGE_SETTLE_TIMEOUT_SECONDS: z.coerce.number().int().min(30).max(1_800).default(120),
+  /**
+   * How long an answered caller may wait with no runtime worker in the room before the number's
+   * fallback takes them (T7 slice 2b, owner decision: 15 s). A healthy bridge takes a few seconds.
+   * Numbers without a fallback still wait for the bridge settle timeout above.
+   */
+  TELEPHONY_FALLBACK_NO_WORKER_SECONDS: z.coerce.number().int().min(5).max(60).default(15),
   RUNTIME_AGENT_NAME: z.string().trim().min(1).max(63).default("acalys-web-runtime"),
   RUNTIME_AGENT_DEPLOYMENT: z.string().trim().max(63).default(""),
   RUNTIME_EXECUTION_LEASE_SECONDS: z.coerce.number().int().min(15).max(300).default(45),

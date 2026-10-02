@@ -25,6 +25,10 @@ import type {
 } from "../../src/modules/telephony/livekit-sip-spec.js";
 import { ownsSipObject } from "../../src/modules/telephony/livekit-sip-spec.js";
 import { json, signup } from "../helpers/files-kb-fixtures.js";
+import { CallTransferService } from "../../src/modules/telephony/transfer/call-transfer.service.js";
+import { TelephonyMaintenanceConsumer } from "../../src/modules/telephony/telephony-maintenance.consumer.js";
+import { SipRoomHandedOffError } from "../../src/modules/calls/inbound/sip-room-refusal.js";
+import type { LiveKitOutboundDialPort } from "../../src/modules/telephony/outbound/outbound-dial.port.js";
 
 /**
  * Carrying an admitted call into a LiveKit room.
@@ -1257,6 +1261,172 @@ describe.sequential("livekit sip inbound transport", () => {
       const live = await callOn(rotating, "CA_live_alongside");
       expect(live.statusCode).toBe(200);
       expect(await bindings.rotateSecret(bindingId)).toEqual({ kind: "deferred", liveCalls: 1 });
+    });
+  });
+
+  describe("the number's fallback when nothing carries an answered call (T7 slice 2b)", () => {
+    const FALLBACK = "+14155557799";
+    const refers: Array<{ roomName: string; participantIdentity: string; transferTo: string }> = [];
+    let referOutcome: "transferred" | "rejected" = "transferred";
+    const fakePort = {
+      dial: async () => { throw new Error("no dial in this test"); },
+      observeParticipant: async () => ({ kind: "absent" as const }),
+      sipCaller: async () => "sip_caller_leg",
+      refer: async (request: { roomName: string; participantIdentity: string; transferTo: string }) => {
+        refers.push({ roomName: request.roomName, participantIdentity: request.participantIdentity, transferTo: request.transferTo });
+        return referOutcome === "transferred" ? { kind: "transferred" as const } : { kind: "rejected" as const, sipStatusCode: 486 };
+      },
+    } as unknown as LiveKitOutboundDialPort;
+
+    /** A real answered call: admitted by the webhook, its session frozen, the carrier's answer recorded. */
+    const answeredCall = async (callSid: string) => {
+      const response = await call(callSid);
+      expect(response.statusCode, response.body).toBe(200);
+      await sql`UPDATE inbound_call_admissions SET state = 'answered', answered_at = clock_timestamp() - interval '1 minute'
+                 WHERE provider_call_id = ${callSid}`;
+      const [row] = await sql<Array<{ call_id: string; room: string; session_state: string }>>`
+        SELECT a.call_id, rs.provider_room_name AS room, rs.state AS session_state
+          FROM inbound_call_admissions a JOIN runtime_sessions rs ON rs.call_id = a.call_id
+         WHERE a.provider_call_id = ${callSid}
+      `;
+      return row!;
+    };
+    const fallbackRow = async (callId: string) => {
+      const rows = await sql<Array<Record<string, any>>>`
+        SELECT source, state, target, verb, tool_id, failure_code FROM call_transfers
+         WHERE call_id = ${callId} AND source = 'number_fallback'
+      `;
+      return rows;
+    };
+    const admissionOf = async (callId: string) => {
+      const [row] = await sql<Array<{ state: string; failure_code: string | null }>>`
+        SELECT state, failure_code FROM inbound_call_admissions WHERE call_id = ${callId}
+      `;
+      return row!;
+    };
+    const sweep = () => (app.get(TelephonyMaintenanceConsumer) as unknown as {
+      fallbackWorkerless(waitSeconds: number): Promise<void>;
+    }).fallbackWorkerless(15);
+
+    beforeAll(async () => {
+      app.get(TelephonyMaintenanceConsumer).fallbackTransfers.ports = async () => fakePort;
+      app.get(CallTransferService).ports = async () => fakePort;
+      await sql`UPDATE phone_numbers SET fallback_destination = ${FALLBACK}, revision = revision + 1
+                 WHERE id = ${primary.phoneNumberId}`;
+    });
+
+    const enableOutbound = async () => sql`
+      INSERT INTO organization_outbound_calling_policies (org_id, enabled, allowed_country_codes, calls_per_minute,
+                                                          daily_minutes_cap, updated_by)
+      VALUES (${primary.orgId}, true, ARRAY['1'], 100, 1000, 'test')
+      ON CONFLICT (org_id) DO UPDATE SET enabled = true
+    `;
+
+    it("hands a caller nobody picked up to the fallback, ends the Call, and turns a late worker away", async () => {
+      await enableOutbound();
+      refers.length = 0;
+      const answered = await answeredCall(`CA_fb_sweep${Date.now()}`);
+      expect(answered.session_state).toBe("provisioning");
+
+      await sweep();
+
+      expect(refers).toEqual([{ roomName: answered.room, participantIdentity: "sip_caller_leg", transferTo: `tel:${FALLBACK}` }]);
+      expect(await fallbackRow(answered.call_id)).toEqual([{
+        source: "number_fallback", state: "referred", target: FALLBACK, verb: "refer", tool_id: null, failure_code: null,
+      }]);
+      expect(await admissionOf(answered.call_id)).toEqual({ state: "provisioning_failed", failure_code: "no_worker_fallback_transferred" });
+      const [ended] = await sql<Array<{ status: string }>>`SELECT status FROM calls WHERE id = ${answered.call_id}`;
+      expect(ended!.status).toBe("ended");
+
+      // A worker dispatched after the hand-off must not join -- and must not end the room under it.
+      await expect(app.get(InboundRuntimeBridgeService).attachSipDispatch(answered.room, "job_late"))
+        .rejects.toBeInstanceOf(SipRoomHandedOffError);
+
+      // A second sweep, or the worker's own exit, never transfers twice.
+      await sweep();
+      expect(refers).toHaveLength(1);
+      expect((await app.get(CallTransferService).transferToNumberFallback({
+        orgId: primary.orgId, callId: answered.call_id, requireNoWorker: false,
+      })).kind).toBe("skipped");
+    });
+
+    it("leaves a caller to the worker that attached, and is not triggered by one still within its wait", async () => {
+      await enableOutbound();
+      refers.length = 0;
+      const attached = await answeredCall(`CA_fb_attached${Date.now()}`);
+      await app.get(InboundRuntimeBridgeService).attachSipDispatch(attached.room, "job_on_time");
+      const fresh = await call(`CA_fb_fresh${Date.now()}`);
+      expect(fresh.statusCode).toBe(200);
+      await sql`UPDATE inbound_call_admissions SET state = 'answered', answered_at = clock_timestamp()
+                 WHERE provider_call_id LIKE 'CA_fb_fresh%' AND state = 'answer_requested'`;
+
+      await sweep();
+
+      expect(refers).toEqual([]);
+      expect(await fallbackRow(attached.call_id)).toEqual([]);
+    });
+
+    it("records why it could not help, and still ends the call, when the organization may not dial out", async () => {
+      await sql`DELETE FROM organization_outbound_calling_policies WHERE org_id = ${primary.orgId}`;
+      refers.length = 0;
+      const answered = await answeredCall(`CA_fb_policy${Date.now()}`);
+
+      await sweep();
+
+      expect(refers).toEqual([]);
+      expect((await fallbackRow(answered.call_id)).map((row) => [row.state, row.failure_code]))
+        .toEqual([["failed", "fallback_not_enabled"]]);
+      expect(await admissionOf(answered.call_id)).toEqual({ state: "provisioning_failed", failure_code: "no_worker_fallback_failed" });
+    });
+
+    it("transfers from a worker that failed while starting, and records a refused REFER", async () => {
+      await enableOutbound();
+      refers.length = 0;
+      const started = await answeredCall(`CA_fb_worker${Date.now()}`);
+      await app.get(InboundRuntimeBridgeService).attachSipDispatch(started.room, "job_failing");
+      expect((await admissionOf(started.call_id)).state).toBe("provisioning");
+
+      const transfers = app.get(CallTransferService);
+      expect(await transfers.transferToNumberFallback({
+        orgId: primary.orgId, callId: started.call_id, requireNoWorker: false,
+      })).toEqual({ kind: "referred" });
+      expect(refers.map((refer) => refer.transferTo)).toEqual([`tel:${FALLBACK}`]);
+
+      referOutcome = "rejected";
+      try {
+        const rejected = await answeredCall(`CA_fb_busy${Date.now()}`);
+        await app.get(InboundRuntimeBridgeService).attachSipDispatch(rejected.room, "job_failing_2");
+        expect(await transfers.transferToNumberFallback({
+          orgId: primary.orgId, callId: rejected.call_id, requireNoWorker: false,
+        })).toEqual({ kind: "failed", code: "fallback_busy" });
+        expect((await fallbackRow(rejected.call_id))[0]).toMatchObject({ state: "failed", failure_code: "fallback_busy" });
+      } finally {
+        referOutcome = "transferred";
+      }
+    });
+
+    it("keeps a fallback transfer Tool-less, refer-only and one per Call in the database", async () => {
+      const [row] = await sql<Array<{ call_id: string; org_id: string; runtime_session_id: string }>>`
+        SELECT call_id, org_id, runtime_session_id FROM call_transfers WHERE source = 'number_fallback' LIMIT 1
+      `;
+      await expect(sql`
+        INSERT INTO call_transfers (id, org_id, call_id, runtime_session_id, source, destination_id, destination_kind,
+                                    target, mode, verb, state, failure_code, settled_at)
+        VALUES ('xfer_dup_fallback', ${row!.org_id}, ${row!.call_id}, ${row!.runtime_session_id}, 'number_fallback',
+                'number-fallback', 'phone', '+14155557799', 'blind-transfer', 'refer', 'failed', 'x', clock_timestamp())
+      `).rejects.toThrow(/call_transfers_one_number_fallback_idx/);
+      await expect(sql`
+        INSERT INTO call_transfers (id, org_id, call_id, runtime_session_id, source, tool_id, tool_version_id,
+                                    destination_id, destination_kind, target, mode, verb)
+        VALUES ('xfer_bad_fallback', ${row!.org_id}, 'call_other', ${row!.runtime_session_id}, 'number_fallback', 'tool_x', 'tv_x',
+                'number-fallback', 'phone', '+14155557799', 'blind-transfer', 'refer')
+      `).rejects.toThrow(/call_transfers_source_chk/);
+      await expect(sql`UPDATE call_transfers SET source = 'tool' WHERE source = 'number_fallback'`).rejects.toThrow();
+    });
+
+    afterAll(async () => {
+      await sql`DELETE FROM organization_outbound_calling_policies WHERE org_id = ${primary.orgId}`;
+      await sql`UPDATE phone_numbers SET fallback_destination = '', revision = revision + 1 WHERE id = ${primary.phoneNumberId}`;
     });
   });
 

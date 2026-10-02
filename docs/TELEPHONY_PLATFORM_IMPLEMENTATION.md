@@ -1246,9 +1246,11 @@ applies some form of this rule.
       outbound-trunk-reconciler, provider-account-migration.
     - **Not done.** Not yet looked at in a browser. `suspended` waits on an operator role (T8).
 - [ ] SMS/MMS send, receive, delivery events, opt-out enforcement, and country compliance.
-- [ ] Fallback destination semantics.
-  - [x] Slice 2a, forward before answer (2026-10-02). Unticked parent: 2b (runtime failure after
-    answer, and the trunk-first carriers) is not built.
+- [x] Fallback destination semantics (2026-10-02). Before answer: every webhook carrier (2a).
+  After answer: wherever cold transfer exists, which is Twilio today (2b). Trunk-first Exotel and
+  Asterisk reject before answer and record `fallback_transfer_unsupported` after it. When is the
+  fallback used: see 2a "When" and 2b "Trigger". Real-PSTN behaviour is under Certification owed.
+  - [x] Slice 2a, forward before answer (2026-10-02).
     - **When.** An admission refused for `number_not_routed`, `route_target_missing`,
       `route_target_unpublished`, `organization_concurrency_exhausted` or
       `concurrency_invariant_missing` (`FALLBACK_ELIGIBLE_REFUSALS`), on a number with a fallback.
@@ -1287,6 +1289,32 @@ applies some form of this rule.
       time limit enforced, and does the caller's terminal status carry a duration that settles the
       reservation. Cloudonix CXML `<Dial>` `timeout`/`timeLimit` support is assumed from its
       TwiML-shaped dialect and not confirmed in its docs.
+  - [x] Slice 2b, after answer (2026-10-02; owner decisions in memory).
+    - **Trigger.** The caller was answered and the bridge never reached `active` (durable admission
+      state `answered`/`provisioning`). A crash mid-conversation still ends the call.
+    - **Two paths.** (1) A worker that fails while starting calls
+      `CallTransferService.transferToNumberFallback` before it settles the bridge and releases the
+      room. (2) With no worker in the room after `TELEPHONY_FALLBACK_NO_WORKER_SECONDS` (default 15,
+      5-60), the telephony maintenance worker does it with `requireNoWorker`, then settles the bridge
+      as failed (`no_worker_fallback_transferred` / `_failed`), which ends the Call and lets the media
+      release sweep remove the room. Numbers without a fallback keep the 120 s settle.
+    - **Authority.** No Tool and possibly no live lease, so the authority is durable state under the
+      session row lock that `attachSipDispatch` also takes. A worker arriving after the hand-off gets
+      `SipRoomHandedOffError`, which (unlike `SipRoomNotAdmittedError`) leaves the room alone.
+    - **How.** A blind REFER to `tel:<fallback>` of the caller's SIP leg (`sipCaller`: the one SIP
+      participant Acalys did not dial; ambiguity refuses). Same gate as a transfer (allowlist, blocked
+      ranges, rate; a REFER reserves no minutes, as for Tool transfers), never to a number on Acalys,
+      only where the carrier has `coldTransfer`.
+    - **Record (0141).** `call_transfers.source = 'number_fallback'`, no Tool, refer-only, one per Call
+      (unique index), recorded even when refused (`fallback_not_enabled`, `fallback_loop`,
+      `fallback_transfer_unsupported`, `fallback_caller_unknown`, `fallback_<sip outcome>` …).
+    - **Tests.** `livekit-sip-transport` on the real admission and session path: sweep hand-off ends
+      the Call and turns a late worker away; no double transfer; an attached worker and a caller still
+      within the wait are left alone; policy refusal recorded and the call still ended; worker-exit
+      path and a refused REFER; database invariants. Unit: 0141 contract. Re-run green: carrier-webhook,
+      outbound-calling, trunk-first-admission, inbound-admission, web-runtime-admission.
+    - **Certification owed.** Twilio: a REFER from the LiveKit leg reaching `referUrl` and Twilio
+      dialling the fallback while the caller hears ringback; caller ID shown to the fallback.
 - [ ] Emergency calling and regulated-number policies explicitly supported or explicitly refused.
 
 #### T7 design (2026-10-02)

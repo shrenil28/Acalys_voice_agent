@@ -659,13 +659,28 @@ async function execute(ctx: JobContext): Promise<void> {
           outcome.reason === "participant_left" ? "caller_left_before_answer" : "runtime_never_answered",
         ).catch(() => undefined);
       }
+      /**
+       * A caller answered and never carried is handed to the number's fallback before the room is
+       * released (T7 slice 2b). The service decides from durable state whether this is that case
+       * -- the admission never reached `active` -- so a call that WAS carried is untouched, and it
+       * records why when it cannot help (no fallback, no cold transfer on this carrier, policy).
+       */
+      const fallback = outcome.reason === "participant_left"
+        ? null
+        : await application.get(CallTransferService).transferToNumberFallback({
+            orgId: session.sip.orgId,
+            callId: session.sip.callId,
+            requireNoWorker: false,
+          }).catch(() => null);
       const settle = outcome.reason === "participant_left"
         ? bridge.markCallerAbandoned(session.sip.orgId, session.sip.callId, "caller_left_during_bridge")
         : bridge.markProvisioningFailed(
             session.sip.orgId,
             session.sip.callId,
-            "runtime_bridge_failed",
-            "The runtime worker ended before the call was carried.",
+            fallback?.kind === "referred" ? "runtime_bridge_failed_fallback_transferred" : "runtime_bridge_failed",
+            fallback?.kind === "referred"
+              ? "The runtime worker ended before the call was carried; the caller was transferred to the number's fallback."
+              : "The runtime worker ended before the call was carried.",
           );
       await settle.catch(() => undefined);
     }

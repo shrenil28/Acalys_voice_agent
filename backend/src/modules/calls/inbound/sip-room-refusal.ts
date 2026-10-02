@@ -16,6 +16,20 @@ export class SipRoomNotAdmittedError extends Error {
 }
 
 /**
+ * The caller in this room was handed to the number's fallback before any worker arrived.
+ *
+ * Deliberately NOT a `SipRoomNotAdmittedError`: that one ends the room, and ending it now could cut
+ * the caller off while the carrier is still taking them to the fallback. A worker that gets this
+ * leaves without joining and without touching the room; the room is released with the Call.
+ */
+export class SipRoomHandedOffError extends Error {
+  constructor() {
+    super("The caller in this room was handed to the number's fallback.");
+    this.name = "SipRoomHandedOffError";
+  }
+}
+
+/**
  * End the room of a refused SIP job: deleting it disconnects every participant, which hangs up the
  * SIP leg (a ringing one is rejected, so the carrier sees an unanswered attempt). Only an error
  * that says the room was not admitted ends anything -- an infrastructure fault says nothing about

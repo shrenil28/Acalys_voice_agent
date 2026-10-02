@@ -67,6 +67,22 @@ const POLICY_REFUSALS: Readonly<Record<string, string>> = {
   OUTBOUND_DAILY_MINUTES_EXHAUSTED: "transfer_minutes_exhausted",
 };
 
+const FALLBACK_POLICY_REFUSALS: Readonly<Record<string, string>> = {
+  OUTBOUND_CALLING_NOT_ENABLED: "fallback_not_enabled",
+  OUTBOUND_DESTINATION_NOT_ALLOWED: "fallback_destination_not_allowed",
+  OUTBOUND_RATE_LIMITED: "fallback_rate_limited",
+  OUTBOUND_DAILY_MINUTES_EXHAUSTED: "fallback_minutes_exhausted",
+};
+
+/** What became of handing an unbridged caller to the number's fallback. */
+export type NumberFallbackOutcome =
+  /** The carrier took the caller to the fallback. */
+  | { readonly kind: "referred" }
+  /** Attempted or refused, and recorded; the caller is still in the room and must be ended. */
+  | { readonly kind: "failed"; readonly code: string }
+  /** Not this call's case (no fallback, a worker attached, already tried); nothing recorded. */
+  | { readonly kind: "skipped"; readonly code: string };
+
 class TransferRefused extends Error {
   constructor(readonly code: string) { super(code); }
 }
@@ -295,6 +311,138 @@ export class CallTransferService {
     if (referring.length !== 1) return null;
     const transfer = referring[0]!;
     return referTargetMatches(input.target, transfer.kind, transfer.target) ? transfer : null;
+  }
+
+  /**
+   * Hand an answered caller to the number's fallback, because the runtime never carried the call
+   * (T7 slice 2b). No Tool asked and no worker may be alive to hold a lease, so the authority is
+   * the durable state instead, checked under the session's row lock -- the lock a late worker
+   * takes to attach:
+   *
+   *   - the admission is answered and never reached `active` (owner decision: the trigger is "the
+   *     bridge never went active", not "before the first word");
+   *   - with `requireNoWorker`, no worker has attached yet (the no-worker sweep), so the transfer
+   *     cannot race a runtime that is about to start talking;
+   *   - the carrier accepts a REFER for this call (`coldTransfer`), else the outcome is recorded
+   *     and the caller is hung up as before;
+   *   - the same live outbound gate as any transfer, and never to a number on Acalys.
+   *
+   * At most one per Call (unique index), recorded even when refused, so a second trigger -- the
+   * worker's own exit and the sweep -- is a no-op and an operator can see why the caller was not
+   * helped. Never throws for a policy reason: the caller of this is ending the call either way.
+   */
+  async transferToNumberFallback(input: {
+    readonly orgId: string;
+    readonly callId: string;
+    readonly requireNoWorker: boolean;
+  }): Promise<NumberFallbackOutcome> {
+    type Prepared = { skipped: string } | { refused: string } | { transfer: Transfer; session: Session };
+    const prepared = await this.database.db.transaction(async (tx): Promise<Prepared> => {
+      const [session] = await tx.select().from(runtimeSessions).where(and(
+        eq(runtimeSessions.orgId, input.orgId), eq(runtimeSessions.callId, input.callId),
+      )).limit(1).for("update");
+      if (!session?.sipBindingId) return { skipped: "fallback_not_sip" } as const;
+      if (input.requireNoWorker && session.state !== "provisioning") return { skipped: "fallback_worker_attached" } as const;
+      const [admission] = await tx.select().from(inboundCallAdmissions).where(and(
+        eq(inboundCallAdmissions.orgId, input.orgId), eq(inboundCallAdmissions.callId, input.callId),
+      )).limit(1).for("update");
+      if (!admission || !["answered", "provisioning"].includes(admission.state)) {
+        return { skipped: "fallback_not_unbridged" } as const;
+      }
+      const [already] = await tx.select({ id: callTransfers.id }).from(callTransfers).where(and(
+        eq(callTransfers.callId, input.callId), eq(callTransfers.source, "number_fallback"),
+      )).limit(1);
+      if (already) return { skipped: "fallback_already_attempted" } as const;
+      const [call] = await tx.select().from(calls)
+        .where(and(eq(calls.orgId, input.orgId), eq(calls.id, input.callId))).limit(1).for("update");
+      if (!call?.phoneNumberId || call.type !== "inboundPhoneCall") return { skipped: "fallback_not_inbound" } as const;
+      const [number] = await tx.select({ number: phoneNumbers.number, fallback: phoneNumbers.fallbackDestination })
+        .from(phoneNumbers).where(and(
+          eq(phoneNumbers.orgId, input.orgId), eq(phoneNumbers.id, call.phoneNumberId), isNull(phoneNumbers.deletedAt),
+        )).limit(1);
+      const destination = number?.fallback ?? "";
+      if (!E164.test(destination)) return { skipped: "fallback_not_configured" } as const;
+
+      const row = {
+        id: newId("callTransfer"),
+        orgId: call.orgId,
+        callId: call.id,
+        runtimeSessionId: session.id,
+        source: "number_fallback" as const,
+        destinationId: "number-fallback",
+        destinationKind: "phone" as const,
+        target: destination,
+        mode: "blind-transfer" as const,
+        verb: "refer" as const,
+      };
+      const refused = async (code: string) => {
+        await tx.insert(callTransfers).values({
+          ...row, state: "failed", failureCode: code, settledAt: sql`clock_timestamp()`,
+        });
+        return { refused: code } as const;
+      };
+
+      if (destination === number?.number) return refused("fallback_loop");
+      const [registered] = await tx.select({ id: phoneNumbers.id }).from(phoneNumbers)
+        .where(and(eq(phoneNumbers.number, destination), isNull(phoneNumbers.deletedAt))).limit(1);
+      if (registered) return refused("fallback_loop");
+      if (!call.telephonyProvider || !telephonySupports(call.telephonyProvider, "coldTransfer")) {
+        return refused("fallback_transfer_unsupported");
+      }
+      try {
+        await reserveTransferTx(tx, {
+          orgId: call.orgId, destinationKind: "phone", target: destination, verb: "refer", maxCallDurationSeconds: 1,
+        });
+      } catch (error) {
+        const code = error instanceof ApiError ? FALLBACK_POLICY_REFUSALS[error.code] : undefined;
+        if (code) return refused(code);
+        throw error;
+      }
+      const [transfer] = await tx.insert(callTransfers).values(row).returning();
+      return { transfer: transfer!, session };
+    });
+    if ("skipped" in prepared) return { kind: "skipped", code: prepared.skipped };
+    if ("refused" in prepared) return { kind: "failed", code: prepared.refused };
+
+    const { transfer, session } = prepared;
+    const fail = async (code: string, sipStatusCode?: number): Promise<NumberFallbackOutcome> => {
+      await this.settle(transfer, "failed", { failureCode: code, ...(sipStatusCode === undefined ? {} : { sipStatusCode }) });
+      return { kind: "failed", code };
+    };
+    let port: LiveKitOutboundDialPort;
+    let caller: string | null;
+    try {
+      port = await this.ports(session);
+      if (!port.refer || !port.sipCaller) return fail("fallback_transfer_unsupported");
+      caller = await port.sipCaller(session.providerRoomName);
+    } catch {
+      return fail("fallback_caller_unknown");
+    }
+    if (!caller) return fail("fallback_caller_unknown");
+    await this.advance(transfer, "referring");
+    let result: Awaited<ReturnType<NonNullable<LiveKitOutboundDialPort["refer"]>>>;
+    try {
+      result = await port.refer({
+        roomName: session.providerRoomName,
+        participantIdentity: caller,
+        transferTo: `tel:${transfer.target}`,
+        ringingTimeoutSeconds: TRANSFER_RINGING_SECONDS,
+      });
+    } catch {
+      return fail("fallback_refer_failed");
+    }
+    if (result.kind === "transferred") {
+      await this.settle(transfer, "referred", {});
+      return { kind: "referred" };
+    }
+    if (result.kind === "rejected") return fail(`fallback_${outcomeForSipStatus(result.sipStatusCode)}`, result.sipStatusCode);
+    if (result.kind === "refused") return fail("fallback_refused");
+    const observed = await port.observeParticipant(session.providerRoomName, caller).catch(() => ({ kind: "unknown" as const }));
+    if (observed.kind === "absent") {
+      await this.settle(transfer, "referred", {});
+      return { kind: "referred" };
+    }
+    return fail("fallback_outcome_unknown");
   }
 
   /** A bridged transfer ended: either side hung up, or the Call's limit was reached. */

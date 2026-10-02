@@ -2,12 +2,13 @@ import { Injectable } from "@nestjs/common";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { Database } from "../../../common/db/database.js";
 import {
-  calls, inboundCallAdmissions, livekitSipIpTrunks, runtimeSessions, sipTrunkFirstArrivals,
+  callTransfers, calls, inboundCallAdmissions, livekitSipIpTrunks, runtimeSessions, sipTrunkFirstArrivals,
 } from "../../../common/db/schema.js";
 import { newId } from "../../../common/security/ids.js";
 import { trustedAdmission } from "../../telephony/livekit-sip-ip-trunk.service.js";
 import { releaseInboundCapacityForAdmissionsTx } from "./inbound-capacity.js";
 import { CallLifecycleService } from "../call-lifecycle.service.js";
+import { SipRoomHandedOffError } from "./sip-room-refusal.js";
 import { runtimeSessionAdmissionKey, lockTextKeys } from "../../../common/db/advisory-lock.js";
 
 /**
@@ -74,6 +75,12 @@ export class InboundRuntimeBridgeService {
       // Not a SIP-carried session, or not a session at all. A web Call's room is provisioned by
       // the dispatcher and must not be adopted through this path.
       if (!session?.sipBindingId) return null;
+      // The no-worker sweep already handed this caller to the number's fallback under this same
+      // row lock; a worker arriving now must not start talking to a caller being transferred.
+      const [handedOff] = await tx.select({ id: callTransfers.id }).from(callTransfers).where(and(
+        eq(callTransfers.callId, session.callId), eq(callTransfers.source, "number_fallback"),
+      )).limit(1);
+      if (handedOff) throw new SipRoomHandedOffError();
 
       if (session.state === "provisioning") {
         await tx.update(runtimeSessions).set({

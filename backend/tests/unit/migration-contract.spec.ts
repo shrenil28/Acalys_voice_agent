@@ -1576,3 +1576,19 @@ describe("Inbound fallback forwarding migration (0140)", () => {
     expect(fallbackSql).toContain("WHERE fallback_state = 'forwarded';");
   });
 });
+
+const fallbackTransferSql = await readMigration("0141_call_transfer_number_fallback.sql");
+
+describe("Number fallback transfer migration (0141)", () => {
+  it("lets a transfer name no Tool only as the number's refer-only fallback, once per Call", () => {
+    expect(fallbackTransferSql).toContain("(source = 'tool' AND tool_id IS NOT NULL AND tool_version_id IS NOT NULL)");
+    expect(fallbackTransferSql).toContain("AND destination_kind = 'phone' AND mode = 'blind-transfer' AND verb = 'refer')");
+    expect(fallbackTransferSql).toContain("CREATE UNIQUE INDEX call_transfers_one_number_fallback_idx ON call_transfers (call_id)");
+  });
+
+  it("keeps the source immutable and the 0118 transition rules intact", () => {
+    expect(fallbackTransferSql).toContain("OR NEW.source IS DISTINCT FROM OLD.source");
+    expect(fallbackTransferSql).toContain("(OLD.state = 'consulting' AND NEW.state IN ('bridged', 'failed', 'canceled'))");
+    expect(fallbackTransferSql).toContain("only a warm transfer consults the destination");
+  });
+});

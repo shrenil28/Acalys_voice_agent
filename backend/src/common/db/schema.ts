@@ -2930,8 +2930,11 @@ export const callTransfers = pgTable(
     orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
     callId: text("call_id").notNull(),
     runtimeSessionId: text("runtime_session_id").notNull().references(() => runtimeSessions.id, { onDelete: "cascade" }),
-    toolId: text("tool_id").notNull(),
-    toolVersionId: text("tool_version_id").notNull(),
+    /** `tool`: a published transferCall Tool asked; `number_fallback`: the number's fallback (0141). */
+    source: text("source").$type<"tool" | "number_fallback">().notNull().default("tool"),
+    /** Null exactly for a `number_fallback` transfer, which no Tool asked for. */
+    toolId: text("tool_id"),
+    toolVersionId: text("tool_version_id"),
     destinationId: text("destination_id").notNull(),
     destinationKind: text("destination_kind").$type<"phone" | "sip">().notNull(),
     target: text("target").notNull(),

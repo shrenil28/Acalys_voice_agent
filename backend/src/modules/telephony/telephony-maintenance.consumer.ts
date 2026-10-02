@@ -25,6 +25,11 @@ import { ApiError } from "../../common/errors/api-error.js";
 import { OutboundTrunkBindingService } from "./outbound/outbound-trunk-binding.service.js";
 import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.service.js";
 import { PhoneNumberLifecycleRelayService } from "./phone-number-lifecycle-relay.service.js";
+import { Database } from "../../common/db/database.js";
+import { LiveKitProjectResolver } from "../runtime/livekit-project-resolver.service.js";
+import { CallTransferService } from "./transfer/call-transfer.service.js";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { callTransfers, inboundCallAdmissions, phoneNumbers, runtimeSessions } from "../../common/db/schema.js";
 
 /**
  * The process that keeps telephony configuration true.
@@ -56,6 +61,12 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
   private stopped = true;
   /** Ticks that threw since the last one that completed; what readiness reads (production readiness R8). */
   private consecutiveFailures = 0;
+  /**
+   * The transfer path the no-worker fallback uses. Its own instance, not the runtime's: this
+   * process does not load the runtime module, and the service is stateless over the database and
+   * the LiveKit project resolver this module already provides. Replaceable in tests.
+   */
+  fallbackTransfers: CallTransferService;
 
   constructor(
     private readonly jobs: DurableJobService,
@@ -71,7 +82,11 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     private readonly telnyx: TelnyxCallControlService,
     private readonly ipTrunks: LiveKitSipIpTrunkService,
     private readonly lifecycle: PhoneNumberLifecycleRelayService,
-  ) {}
+    private readonly database: Database,
+    projects: LiveKitProjectResolver,
+  ) {
+    this.fallbackTransfers = new CallTransferService(database, projects);
+  }
 
   onModuleDestroy(): void {
     this.stop();
@@ -134,6 +149,7 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     await this.telnyx.resendPendingAnswers();
     await this.reconcileIpTrunks(config.TELEPHONY_SIP_RECONCILE_INTERVAL_MS);
     await this.settleUnanswered(config.TELEPHONY_ANSWER_SETTLE_TIMEOUT_SECONDS);
+    await this.fallbackWorkerless(config.TELEPHONY_FALLBACK_NO_WORKER_SECONDS);
     await this.settleUnbridged(config.TELEPHONY_BRIDGE_SETTLE_TIMEOUT_SECONDS);
     await this.purgeCarrierEvents();
     await this.collectCarrierFacts();
@@ -406,6 +422,69 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
         bindingId,
         errorName: error instanceof Error ? error.name : typeof error,
       }));
+    }
+  }
+
+  /**
+   * Answered callers with no runtime worker in the room after `waitSeconds`, on a number with a
+   * fallback: hand them to it rather than leave them in silence until the bridge settle timeout
+   * (T7 slice 2b). Each is decided under the session's lock with `requireNoWorker`, so a worker
+   * that attached a moment ago wins and is left to carry the call. A caller the carrier took is
+   * then settled as never carried, which ends the Call and releases the room.
+   */
+  private async fallbackWorkerless(waitSeconds: number): Promise<void> {
+    const candidates = await this.database.db.select({
+      orgId: inboundCallAdmissions.orgId,
+      callId: inboundCallAdmissions.callId,
+    }).from(inboundCallAdmissions)
+      .innerJoin(runtimeSessions, and(
+        eq(runtimeSessions.orgId, inboundCallAdmissions.orgId),
+        eq(runtimeSessions.callId, inboundCallAdmissions.callId),
+      ))
+      .innerJoin(phoneNumbers, and(
+        eq(phoneNumbers.orgId, inboundCallAdmissions.orgId),
+        eq(phoneNumbers.id, inboundCallAdmissions.phoneNumberId),
+      ))
+      .leftJoin(callTransfers, and(
+        eq(callTransfers.callId, inboundCallAdmissions.callId),
+        eq(callTransfers.source, "number_fallback"),
+      ))
+      .where(and(
+        eq(inboundCallAdmissions.state, "answered"),
+        sql`${inboundCallAdmissions.answeredAt} < clock_timestamp() - make_interval(secs => ${waitSeconds})`,
+        eq(runtimeSessions.state, "provisioning"),
+        sql`${phoneNumbers.fallbackDestination} <> ''`,
+        isNull(phoneNumbers.deletedAt),
+        isNull(callTransfers.id),
+      ))
+      .orderBy(asc(inboundCallAdmissions.answeredAt))
+      .limit(20);
+
+    let referred = 0;
+    for (const candidate of candidates) {
+      if (!candidate.orgId || !candidate.callId) continue;
+      const outcome = await this.fallbackTransfers.transferToNumberFallback({
+        orgId: candidate.orgId, callId: candidate.callId, requireNoWorker: true,
+      }).catch(() => null);
+      if (!outcome || outcome.kind === "skipped") continue;
+      // Taken or not, nothing will carry this caller now: end the Call and release the room.
+      await this.bridge.markProvisioningFailed(
+        candidate.orgId,
+        candidate.callId,
+        outcome.kind === "referred" ? "no_worker_fallback_transferred" : "no_worker_fallback_failed",
+        outcome.kind === "referred"
+          ? "No runtime worker arrived; the caller was transferred to the number's fallback."
+          : "No runtime worker arrived, and the number's fallback could not take the caller.",
+      ).catch(() => undefined);
+      if (outcome.kind === "referred") referred += 1;
+    }
+    if (candidates.length > 0) {
+      this.logger.log({
+        event: "inbound_no_worker_fallback",
+        component: "telephony_maintenance_consumer",
+        considered: candidates.length,
+        referred,
+      });
     }
   }
 
