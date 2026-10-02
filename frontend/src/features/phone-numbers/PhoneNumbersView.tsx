@@ -132,6 +132,9 @@ function OrganizationPhoneNumbers({ canWrite }: { canWrite: boolean }) {
               <p className="text-white/80">
                 Click &quot;Create Phone Number&quot; to add your first number.
               </p>
+              <p className="mt-4 text-xs text-white/40">
+                Acalys is not an emergency-calling service: it does not dial, transfer or forward to emergency numbers.
+              </p>
             </div>
           </div>
         )}

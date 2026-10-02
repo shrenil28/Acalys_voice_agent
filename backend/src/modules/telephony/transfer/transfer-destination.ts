@@ -1,5 +1,6 @@
 import { isForbiddenLiteralHost } from "../../../common/security/outbound-http.js";
 import { BLOCKED_DESTINATION_PREFIXES } from "../outbound/outbound-calling-policy.js";
+import { isEmergencyNumber, isEmergencySipUri } from "../emergency-numbers.js";
 
 /**
  * A transfer destination as published on a transferCall Tool, reduced to what the runtime may
@@ -38,6 +39,7 @@ export type TransferDestinationRefusal =
   | "transfer_warm_requires_dial"
   | "transfer_destination_invalid_number"
   | "transfer_destination_blocked_range"
+  | "transfer_destination_emergency"
   | "transfer_destination_invalid_sip_uri"
   | "transfer_destination_invalid_extension"
   | "transfer_destination_invalid_caller_id"
@@ -116,6 +118,9 @@ export function resolveTransferDestination(
 
   let target: string;
   if (stored.kind === "phone") {
+    // Before normalising: `911` is not a number this normaliser accepts, and refusing it as
+    // malformed would hide that it is an emergency line.
+    if (isEmergencyNumber(stored.phoneNumber)) return "transfer_destination_emergency";
     const number = normalizeTransferNumber(stored.phoneNumber, stored.enforceE164);
     if (!number) return "transfer_destination_invalid_number";
     if (BLOCKED_DESTINATION_PREFIXES.some((prefix) => number.startsWith(prefix))) return "transfer_destination_blocked_range";
@@ -124,6 +129,9 @@ export function resolveTransferDestination(
     if (extension !== "" && verb !== "dial") return "transfer_extension_requires_dial";
     target = number;
   } else {
+    // A REFER to `sip:911@customer-pbx` would hand the caller to an emergency line through the
+    // customer's own PBX.
+    if (isEmergencySipUri(stored.sipUri)) return "transfer_destination_emergency";
     const uri = normalizeTransferSipUri(stored.sipUri);
     if (!uri) return "transfer_destination_invalid_sip_uri";
     // Dialling needs a trunk that reaches the host; Acalys' trunks reach the PSTN only.

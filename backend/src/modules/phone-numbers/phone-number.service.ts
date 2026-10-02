@@ -35,6 +35,7 @@ import { carrierApplicationBinding } from "../telephony/providers/telephony-prov
 import { enqueueOutboundTrunkRefreshForAccountTx } from "../telephony/outbound/outbound-trunk-jobs.js";
 import { requeueBlockedReleasesTx } from "../telephony/number-release-jobs.js";
 import { BLOCKED_DESTINATION_PREFIXES } from "../telephony/outbound/outbound-calling-policy.js";
+import { isEmergencyNumber } from "../telephony/emergency-numbers.js";
 import {
   assertCarrierVerifierIsReal,
   CARRIER_CREDENTIAL_VERIFIER,
@@ -677,6 +678,9 @@ export class PhoneNumberService {
   private async assertFallbackDestination(tx: Transaction, orgId: string, row: Row, destination: string): Promise<void> {
     if (destination === row.number) {
       throw Errors.validation({ fallbackDestination: "A number cannot fall back to itself." });
+    }
+    if (isEmergencyNumber(destination)) {
+      throw Errors.validation({ fallbackDestination: "Acalys is not an emergency-calling service and does not forward callers to emergency numbers." });
     }
     if (BLOCKED_DESTINATION_PREFIXES.some((prefix) => destination.startsWith(prefix))) {
       throw Errors.validation({ fallbackDestination: "This destination is in a range Acalys does not dial." });

@@ -1316,6 +1316,26 @@ applies some form of this rule.
     - **Certification owed.** Twilio: a REFER from the LiveKit leg reaching `referUrl` and Twilio
       dialling the fallback while the caller hears ringback; caller ID shown to the fallback.
 - [ ] Emergency calling and regulated-number policies explicitly supported or explicitly refused.
+  Policy: `docs/TELEPHONY_EMERGENCY_AND_REGULATED_NUMBERS.md`. Unticked parent: calling-hour
+  windows (3b) are not built.
+  - [x] Slice 3a, emergency numbers explicitly refused (2026-10-02).
+    - **Recognition.** `emergency-numbers.ts`: exact `+<country><code>` matches from a per-country
+      table (US/CA, IN, UK, main EU and other large markets), bare universal codes (112, 911, 999,
+      000), NANP `+1911`/`+1933` prefixes, `00`/`011` forms; national codes without a country stay
+      allowed (PBX extensions). Every entry is at most 8 digits with its country code, so it can
+      never be a real subscriber number (unit-tested, Delhi `+91112…` and Paris `+3315…` stay allowed).
+    - **Where.** Outbound policy's first refusal (`EMERGENCY_NUMBER_REFUSED` at admission and
+      dial time, `transfer_destination_emergency`, `fallback_destination_emergency`); Call and
+      Campaign customer numbers at save (also with E.164 checking off); transferCall destinations
+      at save (phone and SIP user part, write schema only, so a Tool stored before the rule still
+      opens) and at runtime resolution; a number's fallback at save. The Phone Numbers page and the
+      import dialog state that Acalys is not an emergency-calling service.
+    - **Not covered.** DTMF `extension` digits after a transfer answers; the Vapi importer does not
+      import transfer destinations yet (they will pass the Tool rules when it does).
+    - **Tests.** Unit `emergency-numbers` (recognition, table bounds, every enforcement point);
+      integration `outbound-calling`, `carrier-webhook` (fallback save), `tools` (save refusal,
+      PBX extension allowed); frontend import-dialog notice. Re-run green: campaign-domain,
+      campaign-adversarial, tool-versions, runtime-tool-resolution, tool-user-drafts.
 
 #### T7 design (2026-10-02)
 

@@ -327,6 +327,9 @@ export function ImportPhoneNumberModal({
           </div>
 
           <div className="flex shrink-0 items-center justify-end gap-3 px-6 pb-6 pt-3">
+            <p className="mr-auto max-w-xs text-xs leading-4 text-white/40">
+              Acalys is not an emergency-calling service: it does not dial, transfer or forward to emergency numbers.
+            </p>
             <button
               type="button"
               onClick={onClose}

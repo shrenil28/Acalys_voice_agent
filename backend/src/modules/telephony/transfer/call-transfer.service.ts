@@ -63,6 +63,7 @@ const E164 = /^\+[1-9][0-9]{6,14}$/;
 const POLICY_REFUSALS: Readonly<Record<string, string>> = {
   OUTBOUND_CALLING_NOT_ENABLED: "transfer_not_enabled",
   OUTBOUND_DESTINATION_NOT_ALLOWED: "transfer_destination_not_allowed",
+  EMERGENCY_NUMBER_REFUSED: "transfer_destination_emergency",
   OUTBOUND_RATE_LIMITED: "transfer_rate_limited",
   OUTBOUND_DAILY_MINUTES_EXHAUSTED: "transfer_minutes_exhausted",
 };
@@ -70,6 +71,7 @@ const POLICY_REFUSALS: Readonly<Record<string, string>> = {
 const FALLBACK_POLICY_REFUSALS: Readonly<Record<string, string>> = {
   OUTBOUND_CALLING_NOT_ENABLED: "fallback_not_enabled",
   OUTBOUND_DESTINATION_NOT_ALLOWED: "fallback_destination_not_allowed",
+  EMERGENCY_NUMBER_REFUSED: "fallback_destination_emergency",
   OUTBOUND_RATE_LIMITED: "fallback_rate_limited",
   OUTBOUND_DAILY_MINUTES_EXHAUSTED: "fallback_minutes_exhausted",
 };

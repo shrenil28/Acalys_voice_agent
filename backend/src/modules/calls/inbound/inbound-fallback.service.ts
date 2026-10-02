@@ -42,6 +42,7 @@ export type InboundFallbackCode =
   | "fallback_loop"
   | "fallback_not_enabled"
   | "fallback_destination_not_allowed"
+  | "fallback_destination_emergency"
   | "fallback_rate_limited"
   | "fallback_minutes_exhausted";
 
@@ -56,6 +57,7 @@ export const FALLBACK_ELIGIBLE_REFUSALS: ReadonlySet<InboundRefusalCode> = new S
 const POLICY_CODES: Readonly<Record<string, InboundFallbackCode>> = {
   OUTBOUND_CALLING_NOT_ENABLED: "fallback_not_enabled",
   OUTBOUND_DESTINATION_NOT_ALLOWED: "fallback_destination_not_allowed",
+  EMERGENCY_NUMBER_REFUSED: "fallback_destination_emergency",
   OUTBOUND_RATE_LIMITED: "fallback_rate_limited",
   OUTBOUND_DAILY_MINUTES_EXHAUSTED: "fallback_minutes_exhausted",
 };

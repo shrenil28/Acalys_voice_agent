@@ -410,6 +410,22 @@ describe.sequential("outbound phone calling", () => {
       });
     });
 
+    it("refuses emergency numbers in every form, saying Acalys is not an emergency-calling service", async () => {
+      for (const destination of ["+19115550100", "+1911"]) {
+        const refused = await refusedAtAdmission(destination);
+        expect(refused.status, destination).toBe(422);
+        expect(JSON.stringify(refused.error), destination).toContain("not an emergency-calling service");
+      }
+      const response = await inject({
+        method: "POST", url: "/dashboard/v1/calls", headers: { cookie },
+        payload: { assistantId, phoneNumberId, customer: { number: "911", numberE164CheckEnabled: false } },
+      });
+      expect(response.statusCode).toBe(422);
+      expect(response.body).toContain("not an emergency-calling service");
+      const [{ n }] = await sql<[{ n: number }]>`SELECT count(*)::int AS n FROM calls WHERE customer->>'number' IN ('911', '+1911', '+19115550100')`;
+      expect(n).toBe(0);
+    });
+
     it("re-checks at dial time: a policy withdrawn after admission stops the dial", async () => {
       const callId = await placeCall("+14155550211");
       await setPolicy({ enabled: false });

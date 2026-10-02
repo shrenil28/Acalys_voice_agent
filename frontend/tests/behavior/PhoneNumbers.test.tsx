@@ -71,6 +71,11 @@ describe("Phone number backend integration", () => {
     expect(create).not.toHaveBeenCalled();
   });
 
+  it("says, where a number is connected, that Acalys is not an emergency-calling service", async () => {
+    render(<ImportPhoneNumberModal onClose={vi.fn()} onCreate={vi.fn()} />);
+    expect(await screen.findByText(/not an emergency-calling service/)).toBeTruthy();
+  });
+
   it("sends provider credentials only in the request and waits for server success", async () => {
     let finish!: () => void;
     const create = vi.fn<(input: unknown, key: string) => Promise<void>>(() => new Promise<void>((resolve) => { finish = resolve; }));

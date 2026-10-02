@@ -275,4 +275,33 @@ describe.sequential("tools production slice", () => {
     const gone = await app.getHttpAdapter().getInstance().inject({ method: "GET", url: `/dashboard/v1/tools/${tool.id}`, headers: { cookie: cookieA } });
     expect(gone.statusCode).toBe(404);
   });
+
+  it("refuses to save a transfer destination that is an emergency number, by phone or SIP", async () => {
+    const cookie = await login(app, "tool-owner@example.com");
+    const created = await createTool(app, cookie, "transferCall", "emergency_transfer");
+    expect(created.statusCode).toBe(201);
+    const tool = json<any>(created);
+    const destination = (overrides: Record<string, unknown>) => ({
+      id: "dest_emergency", kind: "phone", phoneNumber: "+14155550100", enforceE164: true, extension: "", callerId: "",
+      sipUri: "", messageToCustomer: "", description: "Front desk",
+      transferPlan: { mode: "blind-transfer", sipVerb: "refer", fallbackMessage: "", endCallIfTransferFails: false },
+      ...overrides,
+    });
+    for (const overrides of [{ phoneNumber: "911", enforceE164: false }, { kind: "sip", sipUri: "sip:112@pbx.example.com" }]) {
+      const refused = await app.getHttpAdapter().getInstance().inject({
+        method: "PATCH", url: `/dashboard/v1/tools/${tool.id}`,
+        headers: { cookie, "if-match": created.headers.etag as string },
+        payload: { destinations: [destination(overrides)] },
+      });
+      expect(refused.statusCode, refused.body).toBe(422);
+      expect(refused.body).toContain("does not transfer callers to emergency numbers");
+    }
+    // An ordinary extension on the customer's PBX is not an emergency number.
+    const saved = await app.getHttpAdapter().getInstance().inject({
+      method: "PATCH", url: `/dashboard/v1/tools/${tool.id}`,
+      headers: { cookie, "if-match": created.headers.etag as string },
+      payload: { destinations: [destination({ kind: "sip", sipUri: "sip:101@pbx.example.com" })] },
+    });
+    expect(saved.statusCode, saved.body).toBe(200);
+  });
 });

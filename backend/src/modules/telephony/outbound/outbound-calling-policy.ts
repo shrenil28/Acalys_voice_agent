@@ -4,6 +4,7 @@ import { organizationOutboundCallingPolicies } from "../../../common/db/schema.j
 import { TELEPHONY_OUTBOUND_TRUNK_APPLY_JOB_KIND } from "../telephony-jobs.js";
 import { enqueueOutboundTrunkJob } from "./outbound-trunk-jobs.js";
 import { ApiError } from "../../../common/errors/api-error.js";
+import { isEmergencyNumber } from "../emergency-numbers.js";
 
 /**
  * Per-organization outbound calling controls (migration 0110).
@@ -35,9 +36,12 @@ export const BLOCKED_DESTINATION_PREFIXES: readonly string[] = [
 
 const E164 = /^\+[1-9][0-9]{6,14}$/;
 
-export type DestinationRefusal = "not_e164" | "blocked_range" | "country_not_allowed";
+export type DestinationRefusal = "emergency_number" | "not_e164" | "blocked_range" | "country_not_allowed";
 
 export function destinationRefusal(destination: string, allowedCountryCodes: readonly string[]): DestinationRefusal | null {
+  // First, and before the shape check: `+91112` is not E.164-shaped, and calling it a malformed
+  // number would hide that it is an emergency line Acalys will never dial.
+  if (isEmergencyNumber(destination)) return "emergency_number";
   if (!E164.test(destination)) return "not_e164";
   if (BLOCKED_DESTINATION_PREFIXES.some((prefix) => destination.startsWith(prefix))) return "blocked_range";
   if (!allowedCountryCodes.some((code) => destination.startsWith(`+${code}`))) return "country_not_allowed";
@@ -61,6 +65,14 @@ function notEnabled(): ApiError {
 
 /** The reason (and which customer), never the number: that is already in the caller's request. */
 function refused(reason: DestinationRefusal, index?: number): ApiError {
+  if (reason === "emergency_number") {
+    return new ApiError(
+      422,
+      "EMERGENCY_NUMBER_REFUSED",
+      "Acalys is not an emergency-calling service and does not dial emergency numbers.",
+      index === undefined ? { reason } : { reason, index },
+    );
+  }
   return new ApiError(
     422,
     "OUTBOUND_DESTINATION_NOT_ALLOWED",

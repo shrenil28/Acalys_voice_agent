@@ -601,7 +601,7 @@ describe.sequential("carrier webhook boundary", () => {
 
     it("refuses, at save time, a fallback that is the number itself, another of its numbers, or a blocked range", async () => {
       const [{ revision }] = await sql<[{ revision: number }]>`SELECT revision FROM phone_numbers WHERE id = ${phoneNumberId}`;
-      for (const destination of ["+14155551000", forwardNumber, "+19005550100"]) {
+      for (const destination of ["+14155551000", forwardNumber, "+19005550100", "+19115550100"]) {
         const response = await inject({
           method: "PATCH", url: `/dashboard/v1/phone-numbers/${phoneNumberId}`,
           headers: { cookie, "if-match": `"${revision}"`, "content-type": "application/json" },
