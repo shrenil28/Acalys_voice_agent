@@ -237,6 +237,9 @@ describe("the provider-neutral boundary", () => {
     const path = join(dir, name);
     return statSync(path).isDirectory() ? files(path) : path.endsWith(".ts") ? [path] : [];
   });
+  // Every module specifier: `from "x"`, a bare `import "x"`, `import("x")` and `require("x")`.
+  const specifiers = (source: string) =>
+    [...source.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["'`]([^"'`]+)["'`]/g)].map((match) => match[1]!);
   // The composition roots wire adapters in; everything else in messaging is the core.
   const WIRING = new Set(["messaging.module.ts", "sms-providers.module.ts"]);
   const core = files(messaging).filter((path) => !relative(messaging, path).startsWith("providers/") && !WIRING.has(relative(messaging, path)));
@@ -245,7 +248,7 @@ describe("the provider-neutral boundary", () => {
     expect(core.length).toBeGreaterThan(8);
     for (const path of core) {
       const source = readFileSync(path, "utf8");
-      const imports = [...source.matchAll(/from\s+"([^"]+)"/g)].map((match) => match[1]!);
+      const imports = specifiers(source);
       for (const specifier of imports) {
         expect(specifier, relative(root, path)).not.toMatch(/providers\/(twilio|vonage|telnyx|plivo)|twilio/i);
       }
@@ -256,7 +259,7 @@ describe("the provider-neutral boundary", () => {
 
   it("a provider's adapter never reaches into another provider", () => {
     for (const path of files(join(messaging, "providers/twilio"))) {
-      const imports = [...readFileSync(path, "utf8").matchAll(/from\s+"([^"]+)"/g)].map((match) => match[1]!);
+      const imports = specifiers(readFileSync(path, "utf8"));
       // The shared HTTP client under telephony/providers/http is infrastructure, not a provider.
       for (const specifier of imports) expect(specifier).not.toMatch(/providers\/(?!twilio\/|http\/)[a-z]+\//);
     }
