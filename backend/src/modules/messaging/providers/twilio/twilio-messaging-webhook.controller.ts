@@ -1,25 +1,29 @@
 import { Controller, Headers, HttpCode, Param, Post, Req, Res } from "@nestjs/common";
 import type { FastifyReply, FastifyRequest } from "fastify";
-import { carrierRawBody, parseCarrierForm } from "../calls/inbound/carrier-webhook-body.js";
-import { MessagingService } from "./messaging.service.js";
-import { TwilioMessagingAuthService } from "./twilio-messaging-auth.service.js";
+import { carrierRawBody, parseCarrierForm } from "../../../calls/inbound/carrier-webhook-body.js";
+import { MessagingIngressService } from "../../messaging-ingress.service.js";
+import { MessagingService } from "../../messaging.service.js";
+import { SmsProviderRegistry } from "../../sms-provider-registry.js";
 
-const SID = /^(SM|MM)[0-9a-f]{32}$/;
-const E164 = /^\+[1-9][0-9]{6,14}$/;
 const MESSAGE_ID = /^smsm_[0-9a-z]{26}$/;
 /** An empty TwiML answer: Acalys records, it does not reply. Twilio's own STOP/HELP replies stand. */
 const NO_REPLY = '<?xml version="1.0" encoding="UTF-8"?><Response/>';
 
 /**
- * Twilio's messaging callbacks for numbers with SMS turned on (T7 slice 4a): inbound texts, and
- * delivery reports for texts Acalys sent. Authenticated exactly as the voice routes are; one
- * answer for every failure, so neither route reveals which numbers or messages exist.
+ * Twilio's messaging callbacks for numbers with SMS turned on: inbound texts, and delivery
+ * reports for texts Acalys sent.
+ *
+ * Twilio's routes and its TwiML answer are the only Twilio-specific things here. Verifying and
+ * parsing are the Twilio adapter's (through the registry); recording is the provider-neutral
+ * messaging core's. One answer for every authentication failure, so neither route reveals which
+ * numbers or messages exist. The URLs are the ones already configured on customers' numbers.
  */
 @Controller("carrier/twilio")
 export class TwilioMessagingWebhookController {
   constructor(
-    private readonly auth: TwilioMessagingAuthService,
+    private readonly ingress: MessagingIngressService,
     private readonly messaging: MessagingService,
+    private readonly providers: SmsProviderRegistry,
   ) {}
 
   @Post("sms/:phoneNumberId")
@@ -32,24 +36,17 @@ export class TwilioMessagingWebhookController {
   ): Promise<void> {
     const params = parseCarrierForm(carrierRawBody(request));
     if (!params) return this.reject(reply);
-    const registration = await this.authenticate(reply, phoneNumberId, `/carrier/twilio/sms/${phoneNumberId}`, signature, params);
-    if (!registration) return;
-    const sid = params.MessageSid ?? "";
-    const from = params.From ?? "";
-    // A text to a number whose SMS was turned off, or from a sender Acalys cannot attribute (a
-    // short code, an alphanumeric id), is acknowledged and not recorded.
-    if (!SID.test(sid) || !E164.test(from) || params.To !== registration.number || !registration.smsEnabled) {
-      return this.twiml(reply);
-    }
+    const authenticated = await this.authenticate(reply, phoneNumberId, `/carrier/twilio/sms/${phoneNumberId}`, "inbound", signature, params);
+    if (!authenticated) return;
     try {
-      await this.messaging.receive({
-        orgId: registration.orgId,
-        phoneNumberId: registration.phoneNumberId,
-        acalysNumber: registration.number,
-        sid,
-        from,
-        body: params.Body ?? "",
+      const texts = await this.providers.get("twilio").parseInboundWebhook({
+        canonicalUrl: authenticated.canonicalUrl, headers: { "x-twilio-signature": signature }, params,
       });
+      // A text to a number whose SMS is off, or that the adapter cannot attribute, is
+      // acknowledged and not recorded.
+      if (authenticated.endpoint) {
+        for (const text of texts) await this.messaging.receiveInbound(authenticated.endpoint, text);
+      }
     } catch {
       // Unrecorded: answer 503 so Twilio retries rather than losing a STOP.
       return void reply.status(503).header("cache-control", "no-store").send();
@@ -68,25 +65,23 @@ export class TwilioMessagingWebhookController {
   ): Promise<void> {
     const params = parseCarrierForm(carrierRawBody(request));
     if (!params || !MESSAGE_ID.test(messageId)) return this.reject(reply);
-    const registration = await this.authenticate(
-      reply, phoneNumberId, `/carrier/twilio/sms-status/${phoneNumberId}/${messageId}`, signature, params,
+    const authenticated = await this.authenticate(
+      reply, phoneNumberId, `/carrier/twilio/sms-status/${phoneNumberId}/${messageId}`, "delivery", signature, params,
     );
-    if (!registration) return;
-    const sid = params.MessageSid ?? "";
-    const errorCode = /^[1-9][0-9]{0,5}$/.test(params.ErrorCode ?? "") ? Number(params.ErrorCode) : null;
-    if (SID.test(sid)) {
-      try {
-        await this.messaging.applyStatus({
-          orgId: registration.orgId,
-          phoneNumberId: registration.phoneNumberId,
-          messageId,
-          sid,
-          status: params.MessageStatus ?? params.SmsStatus ?? "",
-          errorCode,
-        });
-      } catch {
-        return void reply.status(503).header("cache-control", "no-store").send();
+    if (!authenticated) return;
+    try {
+      const events = await this.providers.get("twilio").parseDeliveryWebhook({
+        canonicalUrl: authenticated.canonicalUrl, headers: { "x-twilio-signature": signature }, params,
+      });
+      if (authenticated.endpoint) {
+        for (const event of events) {
+          await this.messaging.applyDeliveryEvent({
+            orgId: authenticated.orgId, endpointId: authenticated.endpoint.id, messageId, event,
+          });
+        }
       }
+    } catch {
+      return void reply.status(503).header("cache-control", "no-store").send();
     }
     return void reply.status(204).send();
   }
@@ -95,13 +90,17 @@ export class TwilioMessagingWebhookController {
     reply: FastifyReply,
     phoneNumberId: string,
     routePath: string,
+    purpose: "inbound" | "delivery",
     signature: string | undefined,
     params: Readonly<Record<string, string>>,
   ) {
     try {
-      const registration = await this.auth.authenticate({ phoneNumberId, routePath, signature: signature ?? "", params });
-      if (!registration) this.reject(reply);
-      return registration;
+      const authenticated = await this.ingress.authenticate({
+        provider: "twilio", phoneNumberId, routePath, purpose,
+        request: { headers: { "x-twilio-signature": signature ?? "" }, params },
+      });
+      if (!authenticated) this.reject(reply);
+      return authenticated;
     } catch {
       // No public base URL (MessagingIngressNotConfiguredError) or the database is unreachable:
       // Acalys cannot decide, which is ours to fix and not the sender's fault, so Twilio retries.

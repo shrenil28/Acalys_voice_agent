@@ -31,6 +31,12 @@ import {
   type UpdatePhoneNumber,
 } from "./phone-number.schemas.js";
 import { telephonyProviderSpec, telephonySupports } from "../telephony/providers/telephony-provider-specs.js";
+import { numberSmsCapabilities } from "../messaging/messaging-endpoints.js";
+import {
+  e164Country, e164SenderClass, smsUsable, type SmsProviderCapabilities, type SmsRegistrationType,
+} from "../messaging/sms-capabilities.js";
+import type { SmsSenderClass } from "../messaging/sms-domain.js";
+import { SmsProviderRegistry } from "../messaging/sms-provider-registry.js";
 import { carrierApplicationBinding } from "../telephony/providers/telephony-provider-adapters.js";
 import { enqueueOutboundTrunkRefreshForAccountTx } from "../telephony/outbound/outbound-trunk-jobs.js";
 import { requeueBlockedReleasesTx } from "../telephony/number-release-jobs.js";
@@ -89,10 +95,42 @@ function presentInboundTarget(row: Row) {
 export type PhoneNumberRouting = { sipHost: string | null; trunkSid: string | null };
 const NO_ROUTING: PhoneNumberRouting = { sipHost: null, trunkSid: null };
 
-export function presentPhoneNumber(row: Row, routing: PhoneNumberRouting = NO_ROUTING) {
+/**
+ * What SMS can do on a number: its provider, its country and its sender class, from the SMS
+ * provider registry. What the dashboard offers instead of a provider name.
+ */
+export type PresentedSmsCapability = {
+  available: boolean;
+  inbound: boolean;
+  outbound: boolean;
+  deliveryReceipts: boolean;
+  country: string | null;
+  senderClass: SmsSenderClass;
+  registrationType: SmsRegistrationType;
+  certification: SmsProviderCapabilities["certification"];
+};
+
+export function presentSmsCapability(registry: SmsProviderRegistry, provider: string, number: string | null): PresentedSmsCapability {
+  const capabilities = numberSmsCapabilities(registry, provider, number);
+  return {
+    available: smsUsable(capabilities),
+    inbound: capabilities.inbound,
+    outbound: capabilities.outbound,
+    deliveryReceipts: capabilities.deliveryReceipts,
+    country: number ? e164Country(number) : null,
+    senderClass: number ? e164SenderClass(number) : "unknown",
+    registrationType: capabilities.registrationType,
+    certification: capabilities.certification,
+  };
+}
+
+export function presentPhoneNumber(row: Row, routing: PhoneNumberRouting = NO_ROUTING, sms: PresentedSmsCapability | null = null) {
   return {
     id: row.id, provider: row.provider, number: row.number ?? row.sipUri ?? "", label: row.name,
-    smsEnabled: row.smsEnabled, revision: row.revision, status: row.registrationStatus,
+    smsEnabled: row.smsEnabled,
+    /** What SMS can do on this number; null only where no registry was consulted. */
+    smsCapability: sms,
+    revision: row.revision, status: row.registrationStatus,
     /** The one named state of this number (0139), derived by the database from the row. */
     lifecycle: row.lifecycle,
     /**
@@ -136,7 +174,17 @@ export class PhoneNumberService {
     private readonly database: Database,
     private readonly encryption: EncryptionService,
     @Inject(CARRIER_CREDENTIAL_VERIFIER) private readonly carrierVerifier: CarrierCredentialVerifier,
+    private readonly smsProviders: SmsProviderRegistry,
   ) {}
+
+  /** Whether SMS can be turned on for this number: the one capability source, never a provider name. */
+  private smsAvailable(provider: string, number: string | null): boolean {
+    return smsUsable(numberSmsCapabilities(this.smsProviders, provider, number));
+  }
+
+  private present(row: Row, routing?: PhoneNumberRouting) {
+    return presentPhoneNumber(row, routing, presentSmsCapability(this.smsProviders, row.provider, row.number));
+  }
 
   async list(orgId: string, query: PhoneNumberList) {
     const filters: SQL[] = [eq(phoneNumbers.orgId, orgId)];
@@ -152,7 +200,7 @@ export class PhoneNumberService {
       .orderBy(desc(phoneNumbers.id)).limit(query.limit + 1);
     const page = rows.slice(0, query.limit);
     const routing = await this.routingFor(page);
-    return { items: page.map((row) => presentPhoneNumber(row, routing.get(row.id))),
+    return { items: page.map((row) => this.present(row, routing.get(row.id))),
       nextCursor: rows.length > query.limit ? rows[query.limit - 1]!.id : null };
   }
 
@@ -161,7 +209,7 @@ export class PhoneNumberService {
       eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, id), isNull(phoneNumbers.deletedAt),
     ));
     if (!row) throw Errors.notFound("phone_number");
-    return presentPhoneNumber(row, (await this.routingFor([row])).get(row.id));
+    return this.present(row, (await this.routingFor([row])).get(row.id));
   }
 
   /**
@@ -302,7 +350,7 @@ export class PhoneNumberService {
           );
         }
         const smsRequested = "smsEnabled" in input && input.smsEnabled;
-        if (smsRequested && !telephonySupports(input.provider, "sms")) {
+        if (smsRequested && !this.smsAvailable(input.provider, input.number)) {
           throw Errors.conflict(
             "PHONE_NUMBER_CAPABILITY_UNAVAILABLE",
             "SMS is not available for this phone provider in the current deployment.",
@@ -330,7 +378,7 @@ export class PhoneNumberService {
           carrierProvisioningStatus: "pending",
           telephonyProviderAccountId,
         }).returning();
-        const result = presentPhoneNumber(row!);
+        const result = this.present(row!);
         // A registered number is one Acalys is now responsible for answering, so the carrier
         // has to be told to send its calls here and the project's SIP configuration has to
         // exist. Enqueued in THIS transaction: a job without the number could not find it, and
@@ -427,15 +475,16 @@ export class PhoneNumberService {
   async update(orgId: string, id: string, input: UpdatePhoneNumber, revision: number, context: Context) {
     return this.database.db.transaction(async (tx) => {
       const row = await this.lock(tx, orgId, id, revision);
-      // Turning SMS off is always a no-op-safe write; turning it on needs the provider's SMS
-      // capability and an operator-enabled catalogue row.
+      // Turning SMS off is always a no-op-safe write; turning it on needs an implemented SMS
+      // capability for the number's provider, country and sender class, and an operator-enabled
+      // catalogue row.
       if (input.smsEnabled === true) {
         const [catalogue] = await tx.select({ enabled: providerCatalogEntries.enabled })
           .from(providerCatalogEntries).where(and(
             eq(providerCatalogEntries.kind, "phone"),
             eq(providerCatalogEntries.providerKey, row.provider),
           )).limit(1);
-        if (!telephonySupports(row.provider, "sms") || catalogue?.enabled !== true) {
+        if (!this.smsAvailable(row.provider, row.number) || catalogue?.enabled !== true) {
           throw Errors.conflict(
             "PHONE_NUMBER_CAPABILITY_UNAVAILABLE",
             "SMS is not available for this phone provider in the current deployment.",
@@ -485,7 +534,7 @@ export class PhoneNumberService {
       const smsChanged = input.smsEnabled !== undefined && input.smsEnabled !== row.smsEnabled;
       if (input.inboundTarget || smsChanged) await this.enqueueTelephonyProvisioning(tx, orgId, id);
       await this.event(tx, context, orgId, id, "phone_number.updated");
-      return presentPhoneNumber(next!);
+      return this.present(next!);
     });
   }
 
@@ -727,7 +776,7 @@ export class PhoneNumberService {
         actorId: context.principal.actorId, action: "phone_number.release_retried", resourceType: "phone_number",
         resourceId: id, requestId: context.requestId, metadata: { previousCode: row.releaseFailureCode },
       });
-      return presentPhoneNumber(next!);
+      return this.present(next!);
     });
   }
 

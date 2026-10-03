@@ -1,16 +1,20 @@
 import { Module } from "@nestjs/common";
 import { AuthModule } from "../auth/auth.module.js";
 import { TelephonyModule } from "../telephony/telephony.module.js";
+import { MessagingIngressService } from "./messaging-ingress.service.js";
 import { MessagingController } from "./messaging.controller.js";
 import { MessagingService } from "./messaging.service.js";
-import { TwilioMessagingAuthService } from "./twilio-messaging-auth.service.js";
-import { TwilioMessagingWebhookController } from "./twilio-messaging-webhook.controller.js";
+import { TwilioMessagingWebhookController } from "./providers/twilio/twilio-messaging-webhook.controller.js";
+import { SmsProvidersModule } from "./sms-providers.module.js";
 
-/** SMS on organization numbers (T7 slice 4a). */
+/**
+ * SMS on organization endpoints (T7 4a, phase 1): the provider-neutral core, its dashboard API,
+ * and each provider's webhook routes. Providers themselves live in `SmsProvidersModule`.
+ */
 @Module({
-  imports: [AuthModule, TelephonyModule],
+  imports: [AuthModule, TelephonyModule, SmsProvidersModule],
   controllers: [MessagingController, TwilioMessagingWebhookController],
-  providers: [MessagingService, TwilioMessagingAuthService],
+  providers: [MessagingService, MessagingIngressService],
   exports: [MessagingService],
 })
 export class MessagingModule {}

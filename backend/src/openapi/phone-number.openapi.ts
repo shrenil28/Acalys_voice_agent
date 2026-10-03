@@ -67,11 +67,23 @@ export const PHONE_NUMBER_SCHEMAS: Record<string, any> = {
   PhoneNumberRegistrationUpdate: { ...z.toJSONSchema(UpdatePhoneNumberSchema, { io: "input" }), minProperties: 1 },
   PhoneNumberRegistration: {
     type: "object", additionalProperties: false,
-    required: ["id", "provider", "number", "label", "smsEnabled", "revision", "status", "inboundTarget",
+    required: ["id", "provider", "number", "label", "smsEnabled", "smsCapability", "revision", "status", "inboundTarget",
       "fallbackDestination", "server", "hasProviderCredentials", "telephony", "providerAccountId", "lifecycle", "release", "createdAt", "updatedAt"],
     properties: {
       id: { type: "string" }, provider: { type: "string" }, number: { type: "string" }, label: { type: "string" },
       smsEnabled: { type: "boolean" }, revision: { type: "integer", minimum: 1 },
+      smsCapability: {
+        type: ["object", "null"], additionalProperties: false,
+        required: ["available", "inbound", "outbound", "deliveryReceipts", "country", "senderClass", "registrationType", "certification"],
+        description: "What SMS can do on this number, from its provider, country and sender class. available: SMS can be turned on. certification fake_tested means proven against a fake of the provider's API, not yet on the live network. Never inferred from the provider name alone.",
+        properties: {
+          available: { type: "boolean" }, inbound: { type: "boolean" }, outbound: { type: "boolean" }, deliveryReceipts: { type: "boolean" },
+          country: { type: ["string", "null"], description: "ISO 3166-1 alpha-2, from the numbering plan." },
+          senderClass: { type: "string", enum: ["long_code", "10dlc", "toll_free", "short_code", "alphanumeric", "dlt_header", "unknown"] },
+          registrationType: { type: "string", enum: ["none", "a2p_10dlc", "toll_free_verification", "short_code", "india_dlt", "unknown"], description: "The registration the provider documents for this sender class and country. Acalys does not run the registration." },
+          certification: { type: "string", enum: ["untested", "fake_tested", "live_verified"] },
+        },
+      },
       status: { type: "string", enum: ["legacy", "requires_setup"] },
       lifecycle: {
         type: "string",

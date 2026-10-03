@@ -1667,3 +1667,37 @@ describe("SMS message cost migration (0145)", () => {
     expect(smsCostSql).toContain("an sms message price is final");
   });
 });
+
+const messagingEndpointsSql = await readMigration("0146_messaging_endpoints.sql");
+
+describe("Messaging endpoints migration (0146, SMS foundation phase 1)", () => {
+  it("is additive: keeps the SMS switch and the consent table, drops no column or table", () => {
+    const statements = messagingEndpointsSql.split("\n").filter((line) => !line.trim().startsWith("--")).join("\n");
+    expect(statements).not.toMatch(/DROP\s+(TABLE|COLUMN)/i);
+    expect(statements).not.toMatch(/sms_recipient_consents/);
+    expect(statements).not.toMatch(/RENAME/i);
+  });
+
+  it("models senders that are not phone numbers, tenant-scoped", () => {
+    expect(messagingEndpointsSql).toContain("kind text NOT NULL CHECK (kind IN ('e164', 'alphanumeric', 'short_code'))");
+    expect(messagingEndpointsSql).toContain("CHECK (phone_number_id IS NULL OR kind = 'e164')");
+    expect(messagingEndpointsSql).toContain("REFERENCES phone_numbers (org_id, id)");
+    expect(messagingEndpointsSql).toContain("REFERENCES messaging_endpoints (org_id, id)");
+    expect(messagingEndpointsSql).toContain("CHECK (endpoint_id IS NOT NULL OR phone_number_id IS NOT NULL)");
+  });
+
+  it("names no provider in a constraint, and keeps provider ids opaque", () => {
+    expect(messagingEndpointsSql).toContain("CHECK (provider ~ '^[a-z][a-z0-9-]{1,31}$')");
+    expect(messagingEndpointsSql).toContain("char_length(provider_message_id) BETWEEN 1 AND 256");
+    const checks = messagingEndpointsSql.split("\n").filter((line) => !line.trim().startsWith("--")).join("\n");
+    expect(checks).not.toContain("provider = 'twilio'");
+    expect(checks).not.toContain("/carrier/twilio/sms");
+    expect(checks).not.toMatch(/\(SM\|MM\)/);
+  });
+
+  it("projects the SMS switch by trigger and backfills idempotently", () => {
+    expect(messagingEndpointsSql).toContain("AFTER INSERT OR UPDATE OF sms_enabled, deleted_at, number, provider, telephony_provider_account_id ON phone_numbers");
+    expect(messagingEndpointsSql).toContain("AND NOT EXISTS (SELECT 1 FROM messaging_endpoints e WHERE e.phone_number_id = p.id)");
+    expect(messagingEndpointsSql).toContain("an sms message endpoint is immutable");
+  });
+});

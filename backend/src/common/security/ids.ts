@@ -27,6 +27,7 @@ const PREFIX = {
   idempotency: "idem",
   call: "call",
   smsMessage: "smsm",
+  messagingEndpoint: "msep",
   callBatch: "callb",
   callTransition: "calltr",
   callRuntimeResolution: "callrr",

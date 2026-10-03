@@ -29,6 +29,7 @@ import { CallTransferService } from "../../src/modules/telephony/transfer/call-t
 import { TelephonyMaintenanceConsumer } from "../../src/modules/telephony/telephony-maintenance.consumer.js";
 import { SipRoomHandedOffError } from "../../src/modules/calls/inbound/sip-room-refusal.js";
 import { MessagingService } from "../../src/modules/messaging/messaging.service.js";
+import { TwilioSmsProviderAdapter } from "../../src/modules/messaging/providers/twilio/twilio-sms-provider.adapter.js";
 import type { LiveKitOutboundDialPort } from "../../src/modules/telephony/outbound/outbound-dial.port.js";
 
 /**
@@ -1455,11 +1456,12 @@ describe.sequential("livekit sip inbound transport", () => {
     let leaseToken: string;
 
     beforeAll(async () => {
-      app.get(MessagingService).senders = () => ({
+      app.get(TwilioSmsProviderAdapter).clients = () => ({
         send: async (input) => {
           texts.push({ to: input.to, from: input.from, body: input.body });
           return { kind: "accepted" as const, sid: `SM${String(texts.length).padStart(32, "0")}`, status: "queued" };
         },
+        price: async () => ({ kind: "pending" as const }),
       });
       await sql`UPDATE phone_numbers SET sms_enabled = true, revision = revision + 1 WHERE id = ${primary.phoneNumberId}`;
       await sql`

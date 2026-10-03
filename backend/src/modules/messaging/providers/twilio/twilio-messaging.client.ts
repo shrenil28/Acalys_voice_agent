@@ -1,6 +1,8 @@
-import { ProviderApi, ProviderApiError, type ProviderApiOptions } from "../http/provider-api.js";
+import { ProviderApi, ProviderApiError, type ProviderApiOptions } from "../../../telephony/providers/http/provider-api.js";
 
 /**
+ * Twilio's Messages API for one account: the HTTP client behind `TwilioSmsProviderAdapter`.
+ *
  * Sending one SMS through a customer's Twilio account (T7 slice 4a).
  *
  * `POST /2010-04-01/Accounts/{sid}/Messages.json` with `To`, `From`, `Body` and a
@@ -42,7 +44,7 @@ export function twilioPriceMicros(price: string): number | null {
   return Number.isSafeInteger(micros) ? micros : null;
 }
 
-export class TwilioMessagingAdapter {
+export class TwilioMessagingClient {
   private readonly api: ProviderApi;
 
   constructor(private readonly accountSid: string, authToken: string, options: ProviderApiOptions = {}) {

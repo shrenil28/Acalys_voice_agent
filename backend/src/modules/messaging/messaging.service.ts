@@ -12,10 +12,16 @@ import { newId } from "../../common/security/ids.js";
 import { env } from "../../config/env.js";
 import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
 import { reserveSmsSendTx } from "../telephony/outbound/outbound-calling-policy.js";
-import { TwilioMessagingAdapter, type TwilioSendOutcome } from "../telephony/providers/twilio/twilio-messaging.adapter.js";
-import { telephonySupports, twilioCredentials, type TelephonyProviderCredentials } from "../telephony/providers/telephony-provider-specs.js";
+import {
+  activeEndpointByAddress, endpointById, endpointCapabilities, endpointCredentials, endpointForNumber, numberSmsCapabilities,
+} from "./messaging-endpoints.js";
 import { smsKeyword } from "./sms-keywords.js";
-import { smsFailureCode, smsStateForTwilioStatus } from "./twilio-sms-status.js";
+import {
+  SMS_ERROR, SMS_FAILURE_RECIPIENT_OPTED_OUT,
+  type MessagingEndpointRef, type NormalizedDeliveryEvent, type NormalizedDeliveryState, type NormalizedInboundSms,
+  type ProviderSendResult,
+} from "./sms-domain.js";
+import { SmsProviderNotImplementedError, SmsProviderRegistry } from "./sms-provider-registry.js";
 
 type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
 type Row = typeof smsMessages.$inferSelect;
@@ -36,7 +42,15 @@ const RANK: Readonly<Record<SmsMessageState, number>> = {
   requested: 0, outcome_unknown: 0, queued: 1, sent: 2, delivered: 3, undelivered: 3, failed: 3, received: 3,
 };
 
-export type SmsSender = (credentials: TelephonyProviderCredentials) => Pick<TwilioMessagingAdapter, "send">;
+/** A normalized state as a row state; `unknown` is not one, and is ignored by the caller. */
+function rowState(state: NormalizedDeliveryState | undefined): SmsMessageState {
+  return state === undefined || state === "unknown" ? "queued" : state;
+}
+
+/** A provider code as the integer `carrier_error_code` column holds it, when it is numeric. */
+function numericCode(code: string | undefined): number | null {
+  return code !== undefined && /^[1-9][0-9]{0,5}$/.test(code) ? Number(code) : null;
+}
 
 /** The message as the API returns it. Numbers are the organization's own data; the body until purged. */
 export function presentSmsMessage(row: Row) {
@@ -44,6 +58,7 @@ export function presentSmsMessage(row: Row) {
   return {
     id: row.id,
     phoneNumberId: row.phoneNumberId,
+    endpointId: row.endpointId,
     direction: row.direction,
     from: outbound ? row.acalysNumber : row.counterpartNumber,
     to: outbound ? row.counterpartNumber : row.acalysNumber,
@@ -52,6 +67,7 @@ export function presentSmsMessage(row: Row) {
     state: row.state,
     failureCode: row.failureCode,
     carrierErrorCode: row.carrierErrorCode,
+    providerErrorCode: row.providerErrorCode,
     source: row.source,
     callId: row.callId,
     createdAt: row.createdAt.toISOString(),
@@ -66,39 +82,40 @@ export function presentSmsMessage(row: Row) {
   };
 }
 
+/** Which sending identity a request names: a phone number of the organization, or an endpoint. */
+export type SmsSendFrom = { readonly phoneNumberId: string } | { readonly endpointId: string };
+
 /**
- * SMS on organization numbers (T7 slice 4a): send, delivery reports, inbound, opt-out.
+ * SMS on organization endpoints: send, delivery reports, inbound, opt-out (T7 4a/4b, phase 1).
+ *
+ * The provider-neutral core. It owns policy, persistence and tenants, and knows no provider: an
+ * adapter chosen by `SmsProviderRegistry` speaks to the provider and hands back normalized results.
  *
  * ## Sending
  *
  * Every send is idempotent by the caller's key, refused for an opted-out recipient BEFORE anything
  * else, held to the organization's SMS policy (switch, destination rules, daily cap) under the
- * policy row lock, and committed as `requested` before Twilio is asked. Twilio cannot deduplicate
- * a send, so an answer that is lost is `outcome_unknown` and is never sent again; the status
- * callback names this row and settles it with the real SID and state.
+ * policy row lock, and committed as `requested` before the provider is asked. Providers cannot be
+ * asked to deduplicate a send, so an answer that is lost is `outcome_unknown` and is never sent
+ * again; the delivery report, whose URL names the row, settles it.
  *
  * ## Opt-out
  *
- * Acalys keeps its own per-organization record, from inbound STOP/START keywords and from Twilio
- * refusing a send as unsubscribed (21610), and refuses before the carrier is ever asked. Twilio's
- * own keyword handling and auto-replies stay in force on top; Acalys sends no replies of its own.
+ * Per organization and recipient, whatever the provider: from inbound STOP/START keywords and from
+ * a provider refusing a send as unsubscribed (normalized to `recipient_opted_out`). Checked before
+ * every send, so moving a sender to another provider cannot reach someone who said STOP.
  */
 @Injectable()
 export class MessagingService {
-  /** Replaceable in tests, like every carrier seam. */
-  senders: SmsSender = (credentials) => {
-    const twilio = twilioCredentials(credentials);
-    return new TwilioMessagingAdapter(twilio.accountSid, twilio.authToken);
-  };
-
   constructor(
     private readonly database: Database,
     private readonly credentials: TelephonyCarrierCredentialResolver,
+    private readonly providers: SmsProviderRegistry,
   ) {}
 
   async send(
     orgId: string,
-    input: { phoneNumberId: string; to: string; body: string },
+    input: SmsSendFrom & { to: string; body: string },
     origin: { source: "api" } | { source: "tool"; callId: string },
     idempotencyKey: string,
   ) {
@@ -108,41 +125,35 @@ export class MessagingService {
     if (base === "") throw new ApiError(503, "SMS_UNAVAILABLE", "This deployment cannot send SMS yet.", {}, true);
 
     const keyHash = sha256Hex(`sms-send:${idempotencyKey}`);
+    // The sender's identity as before phase 1 for a phone number, so keys issued then still replay.
+    const sender = "phoneNumberId" in input ? input.phoneNumberId : `endpoint:${input.endpointId}`;
     const requestHash = sha256Hex(JSON.stringify([
-      input.phoneNumberId, input.to, input.body, origin.source, origin.source === "tool" ? origin.callId : null,
+      sender, input.to, input.body, origin.source, origin.source === "tool" ? origin.callId : null,
     ]));
 
-    let committed: { row: Row; replay: boolean; number: typeof phoneNumbers.$inferSelect | null };
+    let committed: { row: Row; replay: boolean; endpoint: MessagingEndpointRef | null };
     try {
       committed = await this.database.db.transaction(async (tx) => {
         const replay = await this.replayTx(tx, orgId, keyHash, requestHash);
-        if (replay) return { row: replay, replay: true, number: null };
-        const [number] = await tx.select().from(phoneNumbers).where(and(
-          eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, input.phoneNumberId), isNull(phoneNumbers.deletedAt),
-        )).limit(1);
-        if (!number) throw Errors.notFound("phone_number");
-        if (!telephonySupports(number.provider, "sms") || number.provider !== "twilio" || !number.number) {
-          throw new ApiError(409, "SMS_PROVIDER_UNAVAILABLE", "SMS is not available for this number's provider.");
-        }
-        if (!number.smsEnabled) {
-          throw new ApiError(409, "SMS_NOT_ENABLED_ON_NUMBER", "Turn on SMS for this number before sending from it.");
-        }
-        if (input.to === number.number) {
+        if (replay) return { row: replay, replay: true, endpoint: null };
+        const endpoint = await this.sendingEndpointTx(tx, orgId, input);
+        if (input.to === endpoint.address) {
           throw Errors.validation({ to: "A number cannot text itself." });
         }
         const [consent] = await tx.select({ status: smsRecipientConsents.status }).from(smsRecipientConsents)
           .where(and(eq(smsRecipientConsents.orgId, orgId), eq(smsRecipientConsents.recipient, input.to))).limit(1);
         if (consent?.status === "opted_out") {
-          throw new ApiError(422, "SMS_RECIPIENT_OPTED_OUT", "This recipient has opted out of texts from this organization.");
+          throw new ApiError(422, SMS_ERROR.recipientOptedOut, "This recipient has opted out of texts from this organization.");
         }
         await reserveSmsSendTx(tx, { orgId, to: input.to });
         const [row] = await tx.insert(smsMessages).values({
           id: newId("smsMessage"),
           orgId,
-          phoneNumberId: number.id,
+          phoneNumberId: endpoint.phoneNumberId,
+          endpointId: endpoint.id,
           direction: "outbound",
-          provider: "twilio",
-          acalysNumber: number.number,
+          provider: endpoint.provider,
+          acalysNumber: endpoint.address,
           counterpartNumber: input.to,
           body: input.body,
           state: "requested",
@@ -152,7 +163,7 @@ export class MessagingService {
           requestHash,
         }).returning();
         await this.emitStatusTx(tx, row!);
-        return { row: row!, replay: false, number };
+        return { row: row!, replay: false, endpoint };
       });
     } catch (error) {
       // Two requests with one key raced: the loser reads what the winner committed.
@@ -162,23 +173,26 @@ export class MessagingService {
       }
       throw error;
     }
-    if (committed.replay || !committed.number) return presentSmsMessage(committed.row);
+    if (committed.replay || !committed.endpoint) return presentSmsMessage(committed.row);
 
-    const row = committed.row;
-    const resolved = await this.credentials.resolve(committed.number);
-    if (!resolved) return presentSmsMessage(await this.settleSend(row, { kind: "credentials" }));
-    let outcome: TwilioSendOutcome;
+    const { row, endpoint } = committed;
+    const adapter = this.providers.get(endpoint.provider);
+    const credentials = await endpointCredentials(this.database.db, this.credentials, adapter, endpoint);
+    if (credentials === null) return presentSmsMessage(await this.settleSend(row, { type: "credentials" }));
+    const callbackPath = adapter.deliveryCallbackPath(endpoint, row.id);
+    let outcome: ProviderSendResult;
     try {
-      outcome = await this.senders(resolved.credentials).send({
+      outcome = await adapter.send({
+        credentials: credentials ?? null,
+        from: { kind: endpoint.kind, address: endpoint.address, providerResourceId: endpoint.providerResourceId },
         to: row.counterpartNumber,
-        from: row.acalysNumber,
         body: input.body,
-        statusCallback: `${base}/carrier/twilio/sms-status/${row.phoneNumberId}/${row.id}`,
+        statusCallbackUrl: callbackPath ? `${base}${callbackPath}` : null,
       });
     } catch {
-      outcome = { kind: "unknown" };
+      outcome = { type: "outcome_unknown" };
     }
-    return presentSmsMessage(await this.settleSend(row, { kind: "sent", outcome }));
+    return presentSmsMessage(await this.settleSend(row, outcome));
   }
 
   /**
@@ -187,8 +201,8 @@ export class MessagingService {
    * decision 2026-10-03). Because a caller can talk a model into naming a number, every recipient
    * passes the same gates as any text: opt-out, the outbound destination rules (emergency,
    * blocked ranges, country allowlist), the daily cap, and at most MAX_SMS_PER_CALL per Call. The
-   * sender is the Tool's number (one of the organization's own) or the Call's. Idempotent per
-   * tool call, so a session retry never texts twice.
+   * sender is the Tool's endpoint (one of the organization's own) or the Call's number. Idempotent
+   * per tool call, so a session retry never texts twice.
    */
   async sendForCall(
     orgId: string,
@@ -213,14 +227,13 @@ export class MessagingService {
     const to = request.to ?? (call.customer as { number?: unknown } | null)?.number;
     if (typeof to !== "string" || !/^\+[1-9][0-9]{6,14}$/.test(to)) return { kind: "failed", code: "sms_not_available" };
 
-    let phoneNumberId = call.phoneNumberId;
+    // The Tool names its sender by address; it must be one of this organization's live endpoints.
+    let from: SmsSendFrom | null = call.phoneNumberId ? { phoneNumberId: call.phoneNumberId } : null;
     if (request.fromNumber) {
-      const [own] = await this.database.db.select({ id: phoneNumbers.id }).from(phoneNumbers).where(and(
-        eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.number, request.fromNumber), isNull(phoneNumbers.deletedAt),
-      )).limit(1);
-      phoneNumberId = own?.id ?? null;
+      const endpoint = await activeEndpointByAddress(this.database.db, orgId, request.fromNumber);
+      from = endpoint ? (endpoint.phoneNumberId ? { phoneNumberId: endpoint.phoneNumberId } : { endpointId: endpoint.id }) : null;
     }
-    if (!phoneNumberId) return { kind: "failed", code: "sms_not_available" };
+    if (!from) return { kind: "failed", code: "sms_not_available" };
 
     const [{ sent }] = await this.database.db.execute(sql`
       SELECT count(*)::int AS sent FROM sms_messages WHERE org_id = ${orgId} AND call_id = ${callId}
@@ -233,14 +246,14 @@ export class MessagingService {
         eq(smsMessages.orgId, orgId), eq(smsMessages.idempotencyKeyHash, sha256Hex(`sms-send:${key}`)),
       )).limit(1);
       if (!replay && sent >= MAX_SMS_PER_CALL) return { kind: "failed", code: "sms_call_limit_reached" };
-      message = await this.send(orgId, { phoneNumberId, to, body: request.body }, { source: "tool", callId }, key);
+      message = await this.send(orgId, { ...from, to, body: request.body }, { source: "tool", callId }, key);
     } catch (error) {
       const code = error instanceof ApiError ? TOOL_REFUSALS[error.code] : undefined;
       return { kind: "failed", code: code ?? "sms_not_available" };
     }
     if (message.state === "outcome_unknown") return { kind: "failed", code: "sms_outcome_unknown" };
     if (message.state === "failed" || message.state === "undelivered") {
-      return { kind: "failed", code: message.failureCode === "recipient_opted_out" ? "sms_recipient_opted_out" : "sms_failed" };
+      return { kind: "failed", code: message.failureCode === SMS_FAILURE_RECIPIENT_OPTED_OUT ? "sms_recipient_opted_out" : "sms_failed" };
     }
     return { kind: "sent" };
   }
@@ -262,83 +275,129 @@ export class MessagingService {
     return presentSmsMessage(row);
   }
 
-  /** A Twilio delivery report for one of this organization's outbound messages. */
-  async applyStatus(input: {
+  /**
+   * A verified, normalized delivery report for one of this organization's outbound messages.
+   * Moves the message forward only; learns the provider's id if the send's own answer was lost.
+   */
+  async applyDeliveryEvent(input: {
     orgId: string;
-    phoneNumberId: string;
+    endpointId: string;
     messageId: string;
-    sid: string;
-    status: string;
-    errorCode: number | null;
+    event: NormalizedDeliveryEvent;
   }): Promise<"applied" | "ignored"> {
-    const next = smsStateForTwilioStatus(input.status);
-    if (!next) return "ignored";
+    const event = input.event;
+    if (event.state === "unknown") return "ignored";
+    const next: SmsMessageState = event.state;
     return this.database.db.transaction(async (tx) => {
       const [row] = await tx.select().from(smsMessages).where(and(
         eq(smsMessages.orgId, input.orgId), eq(smsMessages.id, input.messageId),
-        eq(smsMessages.phoneNumberId, input.phoneNumberId), eq(smsMessages.direction, "outbound"),
+        eq(smsMessages.endpointId, input.endpointId), eq(smsMessages.direction, "outbound"),
+        eq(smsMessages.provider, event.provider),
       )).limit(1).for("update");
-      // A report naming another message's SID is not about this one.
-      if (!row || (row.providerMessageId !== null && row.providerMessageId !== input.sid)) return "ignored";
+      // A report naming another message's provider id is not about this one.
+      if (!row || (row.providerMessageId !== null && row.providerMessageId !== event.providerMessageId)) return "ignored";
       const further = RANK[next] > RANK[row.state] || (row.state === "outcome_unknown" && RANK[next] >= 1);
-      const learnsSid = row.providerMessageId === null;
-      if (!further && !learnsSid) return "ignored";
+      const learnsId = row.providerMessageId === null;
+      if (!further && !learnsId) return "ignored";
       const failed = next === "failed" || next === "undelivered";
+      const providerCode = event.failure?.providerCode;
       const [updated] = await tx.update(smsMessages).set({
-        ...(learnsSid ? { providerMessageId: input.sid } : {}),
+        ...(learnsId ? { providerMessageId: event.providerMessageId } : {}),
         ...(further ? {
           state: next,
-          ...(failed ? { failureCode: smsFailureCode(input.errorCode, "delivery"), carrierErrorCode: input.errorCode } : {}),
+          ...(failed ? {
+            failureCode: event.failure?.code ?? "delivery_failed",
+            carrierErrorCode: numericCode(providerCode),
+            providerErrorCode: providerCode ?? null,
+          } : {}),
           ...(next === "sent" || next === "delivered" ? { sentAt: row.sentAt ?? sql`clock_timestamp()` } : {}),
           ...(next === "delivered" ? { deliveredAt: sql`clock_timestamp()` } : {}),
         } : {}),
         updatedAt: sql`clock_timestamp()`,
       }).where(eq(smsMessages.id, row.id)).returning();
-      if (input.errorCode === 21610) await this.recordConsentTx(tx, row.orgId, row.counterpartNumber, "opted_out", "STOP", "carrier_refusal", row.id);
+      if (event.failure?.code === SMS_FAILURE_RECIPIENT_OPTED_OUT) {
+        await this.recordConsentTx(tx, row.orgId, row.counterpartNumber, "opted_out", "STOP", "carrier_refusal", row.id);
+      }
       if (further) await this.emitStatusTx(tx, updated!);
       return "applied";
     });
   }
 
-  /** An inbound text to one of this organization's numbers. Opt-out keywords update consent. */
-  async receive(input: {
-    orgId: string;
-    phoneNumberId: string;
-    acalysNumber: string;
-    sid: string;
-    from: string;
-    body: string;
-  }): Promise<"recorded" | "duplicate"> {
+  /**
+   * A verified, normalized inbound text to one of this organization's endpoints. Opt-out keywords
+   * update consent. Recorded once per provider message id; nothing here replies or runs an Assistant.
+   */
+  async receiveInbound(endpoint: MessagingEndpointRef, sms: NormalizedInboundSms): Promise<"recorded" | "duplicate" | "ignored"> {
+    // Texts to an endpoint that is off, that cannot receive, or to another address are not ours to record.
+    if (!endpoint.active || sms.provider !== endpoint.provider || sms.to !== endpoint.address) return "ignored";
+    if (!endpointCapabilities(this.providers, endpoint).inbound) return "ignored";
     return this.database.db.transaction(async (tx) => {
       const inserted = await tx.insert(smsMessages).values({
         id: newId("smsMessage"),
-        orgId: input.orgId,
-        phoneNumberId: input.phoneNumberId,
+        orgId: endpoint.orgId,
+        phoneNumberId: endpoint.phoneNumberId,
+        endpointId: endpoint.id,
         direction: "inbound",
-        provider: "twilio",
-        providerMessageId: input.sid,
-        acalysNumber: input.acalysNumber,
-        counterpartNumber: input.from,
-        body: input.body.slice(0, 1600),
+        provider: sms.provider,
+        providerMessageId: sms.providerMessageId,
+        acalysNumber: endpoint.address,
+        counterpartNumber: sms.from,
+        body: sms.text.slice(0, 1600),
         state: "received",
         source: "inbound",
       }).onConflictDoNothing().returning();
       const row = inserted[0];
       if (!row) return "duplicate";
-      const keyword = smsKeyword(input.body);
+      const keyword = smsKeyword(sms.text);
       if (keyword?.intent === "opt_out" || keyword?.intent === "opt_in") {
         await this.recordConsentTx(
-          tx, input.orgId, input.from, keyword.intent === "opt_out" ? "opted_out" : "opted_in", keyword.keyword, "inbound_keyword", row.id,
+          tx, endpoint.orgId, sms.from, keyword.intent === "opt_out" ? "opted_out" : "opted_in", keyword.keyword, "inbound_keyword", row.id,
         );
       }
       await emitPlatformEvent(tx, {
-        orgId: input.orgId,
+        orgId: endpoint.orgId,
         type: "sms_message.received",
         aggregateId: row.id,
-        payload: { id: row.id, phoneNumberId: row.phoneNumberId, keyword: keyword?.intent ?? null },
+        payload: { id: row.id, phoneNumberId: row.phoneNumberId, endpointId: row.endpointId, keyword: keyword?.intent ?? null },
       });
       return "recorded";
     });
+  }
+
+  /**
+   * The endpoint a send goes out from, checked in order: it exists and is this organization's, its
+   * provider has an adapter and an implemented capability, it is on, and it can send.
+   */
+  private async sendingEndpointTx(tx: Transaction, orgId: string, from: SmsSendFrom): Promise<MessagingEndpointRef> {
+    if ("phoneNumberId" in from) {
+      const [number] = await tx.select().from(phoneNumbers).where(and(
+        eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, from.phoneNumberId), isNull(phoneNumbers.deletedAt),
+      )).limit(1);
+      if (!number) throw Errors.notFound("phone_number");
+      const capabilities = numberSmsCapabilities(this.providers, number.provider, number.number);
+      if (!this.providers.has(number.provider) || !capabilities.implemented || !number.number) {
+        throw new ApiError(409, SMS_ERROR.providerUnavailable, "SMS is not available for this number's provider.");
+      }
+      const endpoint = await endpointForNumber(tx, orgId, number.id);
+      // `sms_enabled` is still the customer's switch; the endpoint is its projection. Both must agree.
+      if (!number.smsEnabled || !endpoint?.active) {
+        throw new ApiError(409, SMS_ERROR.notEnabledOnNumber, "Turn on SMS for this number before sending from it.");
+      }
+      if (!endpointCapabilities(this.providers, endpoint).outbound) {
+        throw new ApiError(409, SMS_ERROR.outboundUnsupported, "This number cannot send texts.");
+      }
+      return endpoint;
+    }
+    const endpoint = await endpointById(tx, orgId, from.endpointId);
+    if (!endpoint) throw new ApiError(404, SMS_ERROR.endpointNotFound, "No such messaging endpoint in this organization.");
+    if (!endpoint.active) throw new ApiError(409, SMS_ERROR.endpointInactive, "This messaging endpoint is not active.");
+    if (!this.providers.has(endpoint.provider)) throw new SmsProviderNotImplementedError(endpoint.provider);
+    const capabilities = endpointCapabilities(this.providers, endpoint);
+    if (!capabilities.implemented) {
+      throw new ApiError(409, SMS_ERROR.providerUnavailable, "SMS is not available for this endpoint's provider.");
+    }
+    if (!capabilities.outbound) throw new ApiError(409, SMS_ERROR.outboundUnsupported, "This endpoint cannot send texts.");
+    return endpoint;
   }
 
   private async replayTx(tx: Transaction, orgId: string, keyHash: string, requestHash: string): Promise<Row | null> {
@@ -351,22 +410,20 @@ export class MessagingService {
     return existing;
   }
 
-  private async settleSend(
-    row: Row,
-    result: { kind: "credentials" } | { kind: "sent"; outcome: TwilioSendOutcome },
-  ): Promise<Row> {
+  private async settleSend(row: Row, result: ProviderSendResult | { type: "credentials" }): Promise<Row> {
     return this.database.db.transaction(async (tx) => {
       let change: Partial<typeof smsMessages.$inferInsert>;
-      if (result.kind === "credentials") {
+      if (result.type === "credentials") {
         change = { state: "failed", failureCode: "carrier_credentials_unavailable" };
-      } else if (result.outcome.kind === "accepted") {
-        change = { state: smsStateForTwilioStatus(result.outcome.status) ?? "queued", providerMessageId: result.outcome.sid };
+      } else if (result.type === "accepted") {
+        change = { state: rowState(result.state), providerMessageId: result.providerMessageId };
         if (change.state === "failed" || change.state === "undelivered") change.failureCode = "carrier_refused";
-      } else if (result.outcome.kind === "refused") {
+      } else if (result.type === "refused") {
         change = {
           state: "failed",
-          failureCode: smsFailureCode(result.outcome.code, "send"),
-          carrierErrorCode: result.outcome.code,
+          failureCode: result.failure.code,
+          carrierErrorCode: numericCode(result.failure.providerCode),
+          providerErrorCode: result.failure.providerCode ?? null,
         };
       } else {
         change = { state: "outcome_unknown" };
@@ -374,7 +431,7 @@ export class MessagingService {
       // Scoped to `requested`: a delivery report that raced ahead of this answer already said more.
       const [updated] = await tx.update(smsMessages).set({ ...change, updatedAt: sql`clock_timestamp()` })
         .where(and(eq(smsMessages.id, row.id), eq(smsMessages.state, "requested"))).returning();
-      if (result.kind === "sent" && result.outcome.kind === "refused" && result.outcome.code === 21610) {
+      if (result.type === "refused" && result.failure.code === SMS_FAILURE_RECIPIENT_OPTED_OUT) {
         await this.recordConsentTx(tx, row.orgId, row.counterpartNumber, "opted_out", "STOP", "carrier_refusal", row.id);
       }
       if (updated) await this.emitStatusTx(tx, updated);
@@ -403,7 +460,7 @@ export class MessagingService {
       orgId: row.orgId,
       type: "sms_message.status_changed",
       aggregateId: row.id,
-      payload: { id: row.id, phoneNumberId: row.phoneNumberId, state: row.state, failureCode: row.failureCode },
+      payload: { id: row.id, phoneNumberId: row.phoneNumberId, endpointId: row.endpointId, state: row.state, failureCode: row.failureCode },
     });
   }
 }

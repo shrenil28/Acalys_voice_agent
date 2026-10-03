@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { smsKeyword } from "../../src/modules/messaging/sms-keywords.js";
-import { smsFailureCode, smsStateForTwilioStatus } from "../../src/modules/messaging/twilio-sms-status.js";
-import { TwilioMessagingAdapter } from "../../src/modules/telephony/providers/twilio/twilio-messaging.adapter.js";
+import { twilioDeliveryState, twilioFailure } from "../../src/modules/messaging/providers/twilio/twilio-sms-vocabulary.js";
+import { TwilioMessagingClient } from "../../src/modules/messaging/providers/twilio/twilio-messaging.client.js";
 import {
   carrierNumberDesiredState, carrierNumberMismatches, carrierNumberRevision, carrierNumberSmsUrl,
 } from "../../src/modules/telephony/carrier-number-spec.js";
@@ -26,26 +26,30 @@ describe("SMS keywords", () => {
 });
 
 describe("Twilio message vocabulary", () => {
-  it("maps every Twilio status to an Acalys state, and nothing else", () => {
-    expect(["accepted", "scheduled", "queued", "sending"].map(smsStateForTwilioStatus)).toEqual(["queued", "queued", "queued", "queued"]);
-    expect(smsStateForTwilioStatus("sent")).toBe("sent");
-    expect(smsStateForTwilioStatus("read")).toBe("delivered");
-    expect(smsStateForTwilioStatus("canceled")).toBe("failed");
-    expect(smsStateForTwilioStatus("<script>")).toBeNull();
+  it("maps every Twilio status to a normalized state, and anything else to unknown", () => {
+    expect(["accepted", "scheduled", "queued", "sending"].map(twilioDeliveryState)).toEqual(["queued", "queued", "queued", "queued"]);
+    expect(twilioDeliveryState("sent")).toBe("sent");
+    expect(twilioDeliveryState("read")).toBe("delivered");
+    expect(twilioDeliveryState("canceled")).toBe("failed");
+    expect(twilioDeliveryState("<script>")).toBe("unknown");
   });
 
-  it("names Twilio error codes in Acalys' words, with a generic fallback", () => {
-    expect(smsFailureCode(21610, "send")).toBe("recipient_opted_out");
-    expect(smsFailureCode(30034, "delivery")).toBe("sender_not_registered");
-    expect(smsFailureCode(99999, "send")).toBe("carrier_refused");
-    expect(smsFailureCode(null, "delivery")).toBe("delivery_failed");
+  it("names Twilio error codes in Acalys' words, with a generic fallback, keeping Twilio's code as diagnostics", () => {
+    expect(twilioFailure(21610, "send")).toEqual({
+      code: "recipient_opted_out", category: "destination_refused", providerCode: "21610", retryability: "permanent",
+    });
+    expect(twilioFailure(30034, "delivery").code).toBe("sender_not_registered");
+    expect(twilioFailure(30034, "delivery").category).toBe("registration");
+    expect(twilioFailure(99999, "send").code).toBe("carrier_refused");
+    expect(twilioFailure(null, "delivery")).toEqual({ code: "delivery_failed", category: "unknown", retryability: "permanent" });
+    expect(twilioFailure(20429, "send", 429)).toMatchObject({ category: "rate_limit", retryability: "retryable" });
   });
 });
 
 describe("sending through Twilio", () => {
   it("posts the form with Basic auth and the StatusCallback, and reads the SID", async () => {
     const seen: Array<{ url: string; init: RequestInit }> = [];
-    const adapter = new TwilioMessagingAdapter(`AC${"1".repeat(32)}`, "token", { fetch: fetchAnswering(201, { sid: SID, status: "queued" }, seen) });
+    const adapter = new TwilioMessagingClient(`AC${"1".repeat(32)}`, "token", { fetch: fetchAnswering(201, { sid: SID, status: "queued" }, seen) });
     expect(await adapter.send({ to: "+14155550100", from: "+14155550001", body: "Hi", statusCallback: "https://acalys.example/cb" }))
       .toEqual({ kind: "accepted", sid: SID, status: "queued" });
     expect(seen[0]!.url).toBe(`https://api.twilio.com/2010-04-01/Accounts/AC${"1".repeat(32)}/Messages.json`);
@@ -55,7 +59,7 @@ describe("sending through Twilio", () => {
   });
 
   it("separates refused (not sent, with Twilio's numeric code) from unknown (maybe sent)", async () => {
-    const send = (status: number, body: unknown) => new TwilioMessagingAdapter("AC1", "t", { fetch: fetchAnswering(status, body) })
+    const send = (status: number, body: unknown) => new TwilioMessagingClient("AC1", "t", { fetch: fetchAnswering(status, body) })
       .send({ to: "+14155550100", from: "+14155550001", body: "Hi", statusCallback: "https://x/cb" });
     expect(await send(400, { code: 21610, message: "Attempt to send to unsubscribed recipient +14155550100" }))
       .toEqual({ kind: "refused", httpStatus: 400, code: 21610 });
@@ -64,7 +68,7 @@ describe("sending through Twilio", () => {
     expect(await send(500, {})).toEqual({ kind: "unknown" });
     expect(await send(408, {})).toEqual({ kind: "unknown" });
     expect(await send(201, { sid: "not-a-sid" })).toEqual({ kind: "unknown" });
-    const unreachable = await new TwilioMessagingAdapter("AC1", "t", { fetch: (async () => { throw new Error("down"); }) as never })
+    const unreachable = await new TwilioMessagingClient("AC1", "t", { fetch: (async () => { throw new Error("down"); }) as never })
       .send({ to: "+14155550100", from: "+14155550001", body: "Hi", statusCallback: "https://x/cb" });
     expect(unreachable).toEqual({ kind: "unknown" });
   });
@@ -103,7 +107,7 @@ describe("the send request", () => {
 
 describe("what a text cost", () => {
   it("reads Twilio's price string as micro-units, without floating point", async () => {
-    const { twilioPriceMicros } = await import("../../src/modules/telephony/providers/twilio/twilio-messaging.adapter.js");
+    const { twilioPriceMicros } = await import("../../src/modules/messaging/providers/twilio/twilio-messaging.client.js");
     expect(twilioPriceMicros("-0.00790")).toBe(7_900);
     expect(twilioPriceMicros("-0.0079")).toBe(7_900);
     expect(twilioPriceMicros("-0.0000005")).toBe(1);
@@ -113,7 +117,7 @@ describe("what a text cost", () => {
   });
 
   it("is pending until Twilio prices it, absent when Twilio does not have the message", async () => {
-    const answer = (status: number, body: unknown) => new TwilioMessagingAdapter("AC1", "t", { fetch: fetchAnswering(status, body) }).price(SID);
+    const answer = (status: number, body: unknown) => new TwilioMessagingClient("AC1", "t", { fetch: fetchAnswering(status, body) }).price(SID);
     expect(await answer(200, { price: "-0.00790", price_unit: "USD", status: "delivered" })).toEqual({ kind: "priced", micros: 7_900, currency: "USD" });
     expect(await answer(200, { price: null, price_unit: "USD" })).toEqual({ kind: "pending" });
     expect(await answer(200, { price: "-0.0079", price_unit: "usd" })).toEqual({ kind: "pending" });

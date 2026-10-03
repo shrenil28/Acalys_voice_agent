@@ -10,8 +10,8 @@ import { twilioSignatureBase } from "../../src/modules/calls/inbound/twilio-inbo
 import { MessagingService } from "../../src/modules/messaging/messaging.service.js";
 import { purgeSmsBodies } from "../../src/modules/messaging/sms-retention.js";
 import { TelephonyMaintenanceConsumer } from "../../src/modules/telephony/telephony-maintenance.consumer.js";
-import { TwilioMessagingAdapter } from "../../src/modules/telephony/providers/twilio/twilio-messaging.adapter.js";
-import { twilioCredentials } from "../../src/modules/telephony/providers/telephony-provider-specs.js";
+import { TwilioMessagingClient } from "../../src/modules/messaging/providers/twilio/twilio-messaging.client.js";
+import { TwilioSmsProviderAdapter } from "../../src/modules/messaging/providers/twilio/twilio-sms-provider.adapter.js";
 import { FakeTwilioMessaging } from "../helpers/fake-twilio-messaging.js";
 import { env } from "../../src/config/env.js";
 import { signup } from "../helpers/files-kb-fixtures.js";
@@ -68,10 +68,8 @@ describe.sequential("SMS messaging", () => {
     app = await createIntegrationApp();
     sql = postgres(process.env.DATABASE_URL!, { max: 2, prepare: false });
     // The real adapter, pointed at the fake Messages API.
-    app.get(MessagingService).senders = (credentials) => {
-      const { accountSid, authToken } = twilioCredentials(credentials);
-      return new TwilioMessagingAdapter(accountSid, authToken, { fetch: twilio.fetch as never });
-    };
+    app.get(TwilioSmsProviderAdapter).clients = (accountSid, authToken) =>
+      new TwilioMessagingClient(accountSid, authToken, { fetch: twilio.fetch as never });
     const owner = await signup(app, "sms-owner@example.com", "SMS Org");
     cookie = owner.cookie;
     const [org] = await sql<{ id: string }[]>`SELECT id FROM organizations WHERE name = 'SMS Org'`;
@@ -243,7 +241,10 @@ describe.sequential("SMS messaging", () => {
     await insert("smsm_price_c000000000000000000", gone, "received");
     const consumer = app.get(TelephonyMaintenanceConsumer);
     const looked: string[] = [];
-    consumer.smsPrices = () => ({
+    const adapter = app.get(TwilioSmsProviderAdapter);
+    const realClients = adapter.clients;
+    adapter.clients = () => ({
+      send: async () => { throw new Error("pricing never sends"); },
       price: async (sid: string) => {
         looked.push(sid);
         if (sid === priced) return { kind: "priced" as const, micros: 7_900, currency: "USD" };
@@ -268,5 +269,6 @@ describe.sequential("SMS messaging", () => {
     const shown = await inject({ method: "GET", url: "/dashboard/v1/messages/smsm_price_a000000000000000000", headers: { cookie } });
     expect(shown.json().price).toEqual({ state: "priced", micros: 7900, currency: "USD" });
     await expect(sql`UPDATE sms_messages SET price_micros = 1 WHERE id = 'smsm_price_a000000000000000000'`).rejects.toThrow(/final/);
+    adapter.clients = realClients;
   });
 });

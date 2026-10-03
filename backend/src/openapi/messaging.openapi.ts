@@ -15,7 +15,7 @@ const carrierUnavailable = {
 export const MESSAGING_PATHS: Record<string, any> = {
   "/dashboard/v1/messages": {
     post: { ...common, summary: "Send an SMS from one of the organization's numbers",
-      description: "Sends one SMS (no media) from a Twilio number with SMS turned on. Requires phone_number:write and an Idempotency-Key: a retry with the same key and body returns the same message, never a second text; the same key with a different body is 409 IDEMPOTENCY_CONFLICT.\n\nIn order, before anything is sent: the number exists, is Twilio, and has SMS on (SMS_PROVIDER_UNAVAILABLE, SMS_NOT_ENABLED_ON_NUMBER); the recipient has not opted out of this organization's texts by STOP or an earlier carrier refusal (SMS_RECIPIENT_OPTED_OUT); the organization's SMS policy is on (SMS_NOT_ENABLED), the destination is allowed (EMERGENCY_NUMBER_REFUSED, OUTBOUND_DESTINATION_NOT_ALLOWED) and today's cap is not reached (SMS_DAILY_CAP_REACHED). The message is recorded before Twilio is asked.\n\nThe response says what became of the request: queued (Twilio took it), failed with a closed failureCode (Twilio refused it; nothing was sent), or outcome_unknown (no answer: it may have been sent, and is never sent again; the delivery report settles it). Delivery is reported later through state and the sms_message.status_changed event.\n\nSender registration (US A2P 10DLC, toll-free verification, India DLT) is the customer's responsibility; an unregistered sender fails with sender_not_registered.",
+      description: "Sends one SMS (no media) from one of the organization's numbers with SMS turned on. Requires phone_number:write and an Idempotency-Key: a retry with the same key and body returns the same message, never a second text; the same key with a different body is 409 IDEMPOTENCY_CONFLICT.\n\nIn order, before anything is sent: the number exists; its provider, country and sender class have an implemented SMS capability (SMS_PROVIDER_UNAVAILABLE; see the number's smsCapability); SMS is on for it (SMS_NOT_ENABLED_ON_NUMBER) and it can send (SMS_OUTBOUND_UNSUPPORTED); the recipient has not opted out of this organization's texts by STOP or an earlier provider refusal (SMS_RECIPIENT_OPTED_OUT); the organization's SMS policy is on (SMS_NOT_ENABLED), the destination is allowed (EMERGENCY_NUMBER_REFUSED, OUTBOUND_DESTINATION_NOT_ALLOWED) and today's cap is not reached (SMS_DAILY_CAP_REACHED). The message is recorded before the provider is asked.\n\nThe response says what became of the request: queued (the provider took it), failed with a closed failureCode (the provider refused it; nothing was sent), or outcome_unknown (no answer: it may have been sent, and is never sent again; the delivery report settles it). Delivery is reported later through state and the sms_message.status_changed event.\n\nSender registration (US A2P 10DLC, toll-free verification, India DLT) is the customer's responsibility; an unregistered sender fails with sender_not_registered. Twilio is the only SMS provider implemented today.",
       parameters: [{ name: "Idempotency-Key", in: "header", required: true, schema: { type: "string", minLength: 1, maxLength: 255 } }],
       requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/SendSmsInput" } } } },
       responses: { "201": message("Recorded, and sent or refused as `state` says"), "400": error("Missing or invalid Idempotency-Key"),
@@ -68,17 +68,18 @@ export const MESSAGING_SCHEMAS: Record<string, any> = {
   SendSmsInput: {
     type: "object", additionalProperties: false, required: ["phoneNumberId", "to", "body"],
     properties: {
-      phoneNumberId: { type: "string", maxLength: 100, description: "A Twilio number of this organization with SMS turned on." },
+      phoneNumberId: { type: "string", maxLength: 100, description: "A number of this organization with SMS turned on, on a provider, country and sender class Acalys can send from (the number's smsCapability)." },
       to: { type: "string", pattern: "^\\+[1-9][0-9]{6,14}$", description: "E.164. Never an emergency number." },
       body: { type: "string", minLength: 1, maxLength: 1600 },
     },
   },
   SmsMessage: {
     type: "object", additionalProperties: false,
-    required: ["id", "phoneNumberId", "direction", "from", "to", "body", "bodyPurged", "state", "failureCode", "carrierErrorCode", "source", "callId", "createdAt", "sentAt", "deliveredAt", "price"],
+    required: ["id", "phoneNumberId", "endpointId", "direction", "from", "to", "body", "bodyPurged", "state", "failureCode", "carrierErrorCode", "providerErrorCode", "source", "callId", "createdAt", "sentAt", "deliveredAt", "price"],
     properties: {
       id: { type: "string" },
-      phoneNumberId: { type: "string" },
+      phoneNumberId: { type: ["string", "null"], description: "The organization's number the text was sent from or to; null only for a sender that is not a phone number." },
+      endpointId: { type: ["string", "null"], description: "The messaging endpoint (sending identity) of the text; null only for a message written before endpoints existed and never linked." },
       direction: { type: "string", enum: ["outbound", "inbound"] },
       from: { type: "string" },
       to: { type: "string" },
@@ -86,7 +87,8 @@ export const MESSAGING_SCHEMAS: Record<string, any> = {
       bodyPurged: { type: "boolean" },
       state: { type: "string", enum: ["requested", "outcome_unknown", "queued", "sent", "delivered", "undelivered", "failed", "received"] },
       failureCode: { type: ["string", "null"], description: "Acalys' closed vocabulary, e.g. recipient_opted_out, invalid_recipient, sender_not_registered, carrier_filtered; never carrier text." },
-      carrierErrorCode: { type: ["integer", "null"], description: "Twilio's numeric error code, when it gave one." },
+      carrierErrorCode: { type: ["integer", "null"], description: "The provider's numeric error code, when it gave one (Twilio's error numbers)." },
+      providerErrorCode: { type: ["string", "null"], maxLength: 64, description: "The provider's own error code as text, numeric or not, when it gave one. Opaque: read failureCode for meaning." },
       source: { type: "string", enum: ["api", "tool", "inbound"] },
       callId: { type: ["string", "null"] },
       createdAt: { type: "string", format: "date-time" },

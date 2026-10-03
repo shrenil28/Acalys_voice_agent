@@ -105,8 +105,9 @@ describe("Phone number registration boundary", () => {
     // Pinned deliberately: a key appearing here that nobody added on purpose is how secret
     // material or tenant identity reaches a response. `inboundTarget` and `fallbackDestination`
     // are configuration the customer wrote and must be able to read back; neither carries a
-    // secret, and the header VALUES behind `server` are not presented at all.
-    expect(Object.keys(presented).sort()).toEqual(["createdAt", "fallbackDestination", "hasProviderCredentials", "id", "inboundTarget", "label", "lifecycle", "number", "provider", "providerAccountId", "release", "revision", "server", "smsEnabled", "status", "telephony", "updatedAt"].sort());
+    // secret, and the header VALUES behind `server` are not presented at all. `smsCapability` is
+    // capability facts about the number, never a credential.
+    expect(Object.keys(presented).sort()).toEqual(["createdAt", "fallbackDestination", "hasProviderCredentials", "id", "inboundTarget", "label", "lifecycle", "number", "provider", "providerAccountId", "release", "revision", "server", "smsCapability", "smsEnabled", "status", "telephony", "updatedAt"].sort());
   });
 
   it("limits credential-bearing registration to owners and admins", () => {

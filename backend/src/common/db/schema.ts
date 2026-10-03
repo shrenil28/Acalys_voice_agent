@@ -1846,13 +1846,38 @@ export const organizationOutboundCallingPolicies = pgTable("organization_outboun
 export type SmsMessageState =
   | "requested" | "outcome_unknown" | "queued" | "sent" | "delivered" | "undelivered" | "failed" | "received";
 
-/** One SMS sent or received on an organization number (0143). `body` is cleared at retention. */
+/**
+ * A sending identity for SMS (0146): an E.164 number, a short code or an alphanumeric sender id.
+ * Phone-linked rows are projected from `phone_numbers.sms_enabled` by trigger; `phoneNumberId` is
+ * absent for a sender that is not one of the organization's numbers.
+ */
+export const messagingEndpoints = pgTable("messaging_endpoints", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  kind: text("kind").$type<"e164" | "alphanumeric" | "short_code">().notNull(),
+  address: text("address").notNull(),
+  country: text("country"),
+  provider: text("provider").notNull(),
+  telephonyProviderAccountId: text("telephony_provider_account_id"),
+  providerResourceId: text("provider_resource_id"),
+  phoneNumberId: text("phone_number_id"),
+  senderClass: text("sender_class")
+    .$type<"long_code" | "10dlc" | "toll_free" | "short_code" | "alphanumeric" | "dlt_header" | "unknown">().notNull(),
+  active: boolean("active").notNull().default(true),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+});
+
+/** One SMS sent or received on an organization endpoint (0143, 0146). `body` is cleared at retention. */
 export const smsMessages = pgTable("sms_messages", {
   id: text("id").primaryKey(),
   orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
-  phoneNumberId: text("phone_number_id").notNull(),
+  /** The number the endpoint is, when it is one; null for an alphanumeric or short-code sender. */
+  phoneNumberId: text("phone_number_id"),
+  /** The sending identity (0146); null only on rows no endpoint backfill could attribute. */
+  endpointId: text("endpoint_id"),
   direction: text("direction").$type<"outbound" | "inbound">().notNull(),
-  provider: text("provider").$type<"twilio">().notNull(),
+  provider: text("provider").notNull(),
   providerMessageId: text("provider_message_id"),
   acalysNumber: text("acalys_number").notNull(),
   counterpartNumber: text("counterpart_number").notNull(),
@@ -1861,6 +1886,8 @@ export const smsMessages = pgTable("sms_messages", {
   state: text("state").$type<SmsMessageState>().notNull(),
   failureCode: text("failure_code"),
   carrierErrorCode: integer("carrier_error_code"),
+  /** The provider's own error code as opaque text (0146); `carrierErrorCode` keeps numeric ones. */
+  providerErrorCode: text("provider_error_code"),
   source: text("source").$type<"api" | "tool" | "inbound">().notNull(),
   callId: text("call_id"),
   idempotencyKeyHash: text("idempotency_key_hash"),
