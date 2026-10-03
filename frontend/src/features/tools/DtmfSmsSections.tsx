@@ -53,8 +53,8 @@ export function SmsSections({
   const set = (updates: Partial<AcalysTool["sms"]>) =>
     onChange({ sms: { ...tool.sms, ...updates } });
   const { numbers, hydrated } = usePhoneNumbers();
-  // Only a Twilio number with SMS turned on can send. Empty means the call's own number.
-  const senders = numbers.filter((number) => number.provider === "twilio" && number.smsEnabled);
+  // Only a number with SMS on that its provider can send from. Empty means the call's own number.
+  const senders = numbers.filter((number) => number.smsEnabled && number.smsCapability?.outbound === true);
   const options = [
     { id: "", label: "The number on the call" },
     ...senders.map((number) => ({ id: number.number, label: number.label ? `${number.label} · ${number.number}` : number.number })),

@@ -3,7 +3,10 @@ import { api } from "./client";
 /** One SMS sent or received on an organization number (T7 4a). `body` is null once cleared. */
 export type SmsMessage = {
   id: string;
-  phoneNumberId: string;
+  /** Null only for a sender that is not one of the organization's numbers. */
+  phoneNumberId: string | null;
+  /** The sending identity (messaging endpoint) of the text. */
+  endpointId: string | null;
   direction: "outbound" | "inbound";
   from: string;
   to: string;
@@ -12,6 +15,8 @@ export type SmsMessage = {
   state: "requested" | "outcome_unknown" | "queued" | "sent" | "delivered" | "undelivered" | "failed" | "received";
   failureCode: string | null;
   carrierErrorCode: number | null;
+  /** The provider's own error code as opaque text; `failureCode` carries the meaning. */
+  providerErrorCode: string | null;
   source: "api" | "tool" | "inbound";
   callId: string | null;
   createdAt: string;

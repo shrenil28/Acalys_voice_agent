@@ -18,7 +18,7 @@ export type PhoneNumberDraft = {
   /** E.164 number, or the SIP URI for the two SIP-backed providers. */
   number: string;
   label: string;
-  /** Only Twilio imports can carry SMS; everything else is voice-only. */
+  /** SMS on or off; whether it can be turned on is the number's `smsCapability`. */
   smsEnabled: boolean;
 };
 
@@ -91,6 +91,24 @@ export type AcalysPhoneNumber = PhoneNumberDraft & {
   telephony: PhoneNumberTelephonyState;
   lifecycle: PhoneNumberLifecycle;
   release: PhoneNumberRelease | null;
+  /**
+   * What SMS can do on this number, from its provider, country and sender class. The dashboard
+   * reads this, never the provider name. Absent from an older API, which the dashboard treats as
+   * "cannot be turned on".
+   */
+  smsCapability?: PhoneNumberSmsCapability | null;
+};
+
+export type PhoneNumberSmsCapability = {
+  available: boolean;
+  inbound: boolean;
+  outbound: boolean;
+  deliveryReceipts: boolean;
+  country: string | null;
+  senderClass: "long_code" | "10dlc" | "toll_free" | "short_code" | "alphanumeric" | "dlt_header" | "unknown";
+  registrationType: "none" | "a2p_10dlc" | "toll_free_verification" | "short_code" | "india_dlt" | "unknown";
+  /** fake_tested: proven against a fake of the provider's API, not yet on the live network. */
+  certification: "untested" | "fake_tested" | "live_verified";
 };
 
 export type PhoneNumberTelephonyStatus =

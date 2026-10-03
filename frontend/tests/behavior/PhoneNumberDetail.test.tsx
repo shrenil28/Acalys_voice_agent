@@ -53,6 +53,15 @@ const phoneCatalogEntry = (
   phoneNumberCapabilities,
 });
 
+const US_LONG_CODE_SMS = {
+  available: true, inbound: true, outbound: true, deliveryReceipts: true, country: "US",
+  senderClass: "long_code", registrationType: "a2p_10dlc", certification: "fake_tested",
+} as const;
+const NO_SMS = {
+  available: false, inbound: false, outbound: false, deliveryReceipts: false, country: "IN",
+  senderClass: "long_code", registrationType: "india_dlt", certification: "untested",
+} as const;
+
 function numberRow(overrides: Partial<AcalysPhoneNumber> = {}): AcalysPhoneNumber {
   return {
     id: "pn_1",
@@ -66,6 +75,7 @@ function numberRow(overrides: Partial<AcalysPhoneNumber> = {}): AcalysPhoneNumbe
     telephony: { status: "not_provisioned", failureCode: null },
     lifecycle: "connecting",
     release: null,
+    smsCapability: US_LONG_CODE_SMS,
     inboundTarget: { kind: "none" },
     fallbackDestination: "",
     server: { url: "", timeoutSeconds: 20, credentialId: null, headers: [], messages: [], networkPolicy: { staticEgressEnabled: false } },
@@ -173,6 +183,23 @@ describe("Editing a phone number", () => {
     fireEvent.click(await screen.findByRole("switch", { name: "SMS enabled" }));
     save();
     await waitFor(() => expect(onSave).toHaveBeenCalledWith({ smsEnabled: true }));
+  });
+
+  it("does not offer SMS on a number whose country or sender type cannot text, whatever the provider", async () => {
+    api.fetchProviderCatalog.mockResolvedValueOnce([phoneCatalogEntry({
+      registration: { available: true, reasonCode: null }, inboundVoice: true, outboundVoice: false, sms: true,
+    })]);
+    await mounted(numberRow({ number: "+919876543210", smsCapability: NO_SMS }));
+    await waitFor(() => expect(screen.getByText("SMS unavailable")).toBeTruthy());
+    expect(screen.getByText(/country or sender type/)).toBeTruthy();
+    expect(screen.queryByRole("switch", { name: "SMS enabled" })).toBeNull();
+  });
+
+  it("always lets a number with SMS on turn it off", async () => {
+    const { onSave } = await mounted(numberRow({ smsEnabled: true, smsCapability: NO_SMS }));
+    fireEvent.click(await screen.findByRole("switch", { name: "SMS enabled" }));
+    save();
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ smsEnabled: false }));
   });
 
   it("sends only the fields that changed", async () => {

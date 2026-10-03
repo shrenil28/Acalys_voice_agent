@@ -16,7 +16,9 @@ const { SmsSections } = await import("@/features/tools/DtmfSmsSections");
 const { NumberMessages, failureSentence, priceLabel } = await import("@/features/phone-numbers/NumberMessages");
 
 const tool = (sms: Partial<AcalysTool["sms"]>) => ({ sms: { fromNumber: "", toNumber: "", messageBody: "", ...sms } }) as unknown as AcalysTool;
-const number = (overrides: Record<string, unknown>) => ({ id: "pn", provider: "twilio", number: "+14155550100", label: "Main", smsEnabled: true, ...overrides });
+const CAN_TEXT = { available: true, inbound: true, outbound: true, deliveryReceipts: true, country: "US", senderClass: "long_code", registrationType: "a2p_10dlc", certification: "fake_tested" };
+const CANNOT_TEXT = { ...CAN_TEXT, available: false, inbound: false, outbound: false, registrationType: "none", certification: "untested" };
+const number = (overrides: Record<string, unknown>) => ({ id: "pn", provider: "twilio", number: "+14155550100", label: "Main", smsEnabled: true, smsCapability: CAN_TEXT, ...overrides });
 
 afterEach(cleanup);
 
@@ -37,11 +39,13 @@ describe("SMS Tool settings", () => {
     expect(screen.getByText(/No numbers have SMS turned on yet/)).not.toBeNull();
   });
 
-  it("offers only Twilio numbers with SMS on as senders", async () => {
+  it("offers only numbers with SMS on that can send texts, by capability not provider name", async () => {
     numbers.rows = [
       number({ number: "+14155550100", label: "Main" }),
       number({ id: "pn2", number: "+14155550101", label: "No SMS", smsEnabled: false }),
-      number({ id: "pn3", provider: "telnyx", number: "+14155550102", label: "Telnyx" }),
+      number({ id: "pn3", provider: "telnyx", number: "+14155550102", label: "Telnyx", smsCapability: CANNOT_TEXT }),
+      number({ id: "pn4", number: "+14155550103", label: "Receive only", smsCapability: { ...CAN_TEXT, outbound: false } }),
+      number({ id: "pn5", number: "+14155550104", label: "Older API", smsCapability: undefined }),
     ];
     const onChange = vi.fn();
     await openSettings(<SmsSections tool={tool({})} onChange={onChange} />);
@@ -49,6 +53,8 @@ describe("SMS Tool settings", () => {
     expect(screen.getByText("Main · +14155550100")).not.toBeNull();
     expect(screen.queryByText(/No SMS/)).toBeNull();
     expect(screen.queryByText(/Telnyx/)).toBeNull();
+    expect(screen.queryByText(/Receive only/)).toBeNull();
+    expect(screen.queryByText(/Older API/)).toBeNull();
     await userEvent.click(screen.getByText("Main · +14155550100"));
     expect(onChange).toHaveBeenCalledWith({ sms: { fromNumber: "+14155550100", toNumber: "", messageBody: "" } });
   });

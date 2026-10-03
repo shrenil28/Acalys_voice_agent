@@ -321,7 +321,10 @@ export function PhoneNumberDetail({
             />
           </Field>
 
-          {number.provider === "twilio" && providerCapabilities?.sms ? (
+          {/* Offered from the number's own SMS capability (provider, country, sender class) and
+              the deployment's catalogue, never from the provider's name. A number with SMS on can
+              always turn it off. */}
+          {(providerCapabilities?.sms && number.smsCapability?.available) || number.smsEnabled ? (
             <Field
               icon={<Phone className="h-4 w-4" />}
               title="SMS Enabled"
@@ -334,11 +337,13 @@ export function PhoneNumberDetail({
                 />
               }
             />
-          ) : number.provider === "twilio" ? (
+          ) : providerCapabilities?.sms || number.smsCapability?.available ? (
             <Field
               icon={<Phone className="h-4 w-4" />}
               title="SMS unavailable"
-              description="Messaging is not certified for this provider in the current deployment."
+              description={providerCapabilities?.sms
+                ? "Messaging is not available for this number's country or sender type."
+                : "Messaging is not certified for this provider in the current deployment."}
             />
           ) : null}
         </Section>
