@@ -20,12 +20,7 @@ import { env } from "./config/env.js";
 import { configureCampaignCreateBodyLimit } from "./modules/campaigns/campaign-create-body.js";
 import { configureFileUploadBodyParser } from "./modules/files/file-upload-body.js";
 import { configureCarrierWebhookBodyParser } from "./modules/calls/inbound/carrier-webhook-body.js";
-import {
-  EDGE_RATE_LIMIT_NAMESPACE,
-  EDGE_RATE_LIMIT_WINDOW_MS,
-  edgeRateLimitIdentity,
-  edgeRateLimitResponse,
-} from "./common/security/rate-limit.js";
+import { edgeRateLimitOptions } from "./common/security/rate-limit.js";
 import { securityClientIp } from "./common/security/trusted-client-ip.js";
 import { trustProxyOption } from "./common/security/trusted-proxies.js";
 
@@ -82,19 +77,11 @@ async function bootstrap(): Promise<void> {
     exposedHeaders: ["ETag", "Location", "X-Next-Cursor", "X-Has-More", "X-Total-Count", "X-Request-Id"],
     maxAge: 86_400,
   });
-  await app.register(rateLimit as any, {
-    global: true,
+  await app.register(rateLimit as any, edgeRateLimitOptions({
     redis: redis.client,
-    skipOnError: false,
-    max: config.EDGE_RATE_LIMIT_MAX,
-    // Keep this numeric so the Redis PX TTL is an explicit invariant rather than depending on
-    // a human-duration parser. The versioned namespace also prevents stale keys from a previous
-    // limiter contract from contaminating a new deployment.
-    timeWindow: EDGE_RATE_LIMIT_WINDOW_MS,
-    nameSpace: EDGE_RATE_LIMIT_NAMESPACE,
-    keyGenerator: (request: any) => edgeRateLimitIdentity(securityClientIp(request)),
-    errorResponseBuilder: (_request: any, context: any) => edgeRateLimitResponse(context.ttl),
-  });
+    limits: { edge: config.EDGE_RATE_LIMIT_MAX, carrier: config.CARRIER_WEBHOOK_RATE_LIMIT_MAX },
+    clientIp: securityClientIp,
+  }));
 
   app.useGlobalFilters(new ApiExceptionFilter());
   app.enableShutdownHooks();
