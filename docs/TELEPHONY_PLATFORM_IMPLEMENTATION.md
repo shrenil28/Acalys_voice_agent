@@ -1317,6 +1317,38 @@ applies some form of this rule.
       call, limit 3, stale lease, opted out), `runtime-tool-resolution` (resolution and refusals),
       `sms-messaging` (pricing sweep); frontend `SmsTool` (6+1).
     - **Not done.** Not looked at in a browser. Other carriers' SMS.
+  - [x] SMS foundation phase 1, a provider-neutral core (2026-10-03). Design and "how to add a
+    provider": `docs/SMS_PROVIDER_ARCHITECTURE.md`. Behaviour on Twilio unchanged (same routes,
+    signatures, callback URLs, idempotency keys, opt-out, prices).
+    - **Contract.** `SmsProviderAdapter` + normalized types (`sms-domain.ts`); `SmsProviderRegistry`
+      (unregistered provider = `SMS_PROVIDER_NOT_IMPLEMENTED`). `MessagingService`, pricing and webhook
+      ingress (`MessagingIngressService`, replacing `TwilioMessagingAuthService`) import no provider.
+      Twilio moved to `messaging/providers/twilio/` (client, vocabulary, adapter, webhook controller).
+    - **Capabilities.** Per provider × country × sender class, with certification and evidence. Twilio:
+      US long code/10DLC and toll-free implemented (fake-tested), any other country's long code/toll-free
+      kept as before (`registrationType: unknown`), US short codes and every Indian sender not
+      implemented, no MMS. Phone numbers gate the SMS switch on it and present `smsCapability`; the
+      dashboard toggle and SMS Tool sender list read it instead of `provider === "twilio"`.
+    - **Endpoints (0146).** `messaging_endpoints` (e164 / short_code / alphanumeric; phone number
+      optional; country required when not a number), projected from `phone_numbers.sms_enabled` by
+      trigger and backfilled idempotently. `sms_messages` gains `endpoint_id` (immutable; filled from the
+      number for old-style writers) and `provider_error_code`; `phone_number_id` nullable with a
+      sender check; provider, provider message id and sending-address checks no longer name Twilio;
+      `NOT sms_enabled OR provider = 'twilio'` removed from `phone_numbers_registration_check`;
+      `carrier_owned_sms_url` is any https URL. Additive only; next free migration 0147.
+    - **Edge rate limit.** `/carrier/<provider>/*` counts against its own per-provider, per-address
+      bucket (`CARRIER_WEBHOOK_RATE_LIMIT_MAX`, default 6000/min) instead of the 300/min browser bucket.
+    - **Tests.** Unit `sms-provider-foundation` (19: capability engine, Twilio table, registry, Twilio
+      adapter contract incl. signatures/parsing/send/price, boundary with mutation-checked import scan,
+      fake provider never in `src/`), `rate-limit` (+3), 0146 contract (4); integration
+      `sms-provider-foundation` (12: a test-only fake provider driving send/refusals/unknown
+      outcome/opt-out across providers/delivery/inbound/pricing; endpoint projection, shape checks,
+      cross-tenant FKs, immutability), `edge-rate-limit` (+1, real Redis); existing SMS suites unchanged
+      in substance; frontend `PhoneNumberDetail` (+2), `SmsTool`.
+    - **Not done (by scope).** Other providers' SMS, India DLT, Exotel SMS, 10DLC/TFV workflows,
+      short-code/alphanumeric endpoint management API, MMS, SMS Assistant conversations, failover.
+      The registration modal still offers SMS from the catalogue flag (no number's country yet); the
+      API refuses an unsupported country with `PHONE_NUMBER_CAPABILITY_UNAVAILABLE`.
 - [x] Fallback destination semantics (2026-10-02). Before answer: every webhook carrier (2a).
   After answer: wherever cold transfer exists, which is Twilio today (2b). Trunk-first Exotel and
   Asterisk reject before answer and record `fallback_transfer_unsupported` after it. When is the
