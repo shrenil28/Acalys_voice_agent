@@ -887,7 +887,7 @@ export class UsMessagingOnboardingService {
       const row = await this.tollFreeOrThrow(tx, orgId, id);
       const registration = await this.registrationOf(tx, orgId, row.registrationId, true);
       if (!this.tollFreeEditable(registration.status as RegistrationStatus, row)) {
-        throw new ApiError(409, "US_REGISTRATION_NOT_EDITABLE", "Only a draft, or a rejected verification the provider allows to be corrected, can be changed.");
+        throw new ApiError(409, "US_REGISTRATION_NOT_EDITABLE", "Only a draft, or a verification the provider sent back and allows to be corrected, can be changed.");
       }
       const sensitive = this.openSensitive(row);
       const integration = this.providers.get(row.provider);
@@ -954,7 +954,7 @@ export class UsMessagingOnboardingService {
       }
       if (!senderResourceId) throw new ApiError(409, "US_SENDER_NOT_IN_ACCOUNT", "The provider account does not hold this number.");
     }
-    const resubmission = status === "rejected" && row.verificationSid !== null;
+    const resubmission = (status === "rejected" || status === "action_required") && row.verificationSid !== null;
     const optIn = integration.requirements.tollFree.optIn.kind;
     const submission: TollFreeVerificationSubmission = {
       senderResourceId, tollfreeNumber: row.tollfreeNumber,
@@ -996,7 +996,7 @@ export class UsMessagingOnboardingService {
       editExpiration: provided.editExpiration, providerAccountRef: context.accountRef, submittedAt: new Date(), updatedAt: new Date(),
     }).where(eq(usTollFreeVerifications.id, row.id));
     await this.registrations.applyProviderStatusTx(tx, row.registrationId, orgId, {
-      status: provided.status === "draft" || provided.status === "rejected" ? "submitted" : provided.status,
+      status: provided.status === "draft" || provided.status === "rejected" || provided.status === "action_required" ? "submitted" : provided.status,
       providerStatus: provided.providerStatus, errorCodes: provided.rejectionCodes, externalId: provided.sid,
     });
   }
@@ -1290,9 +1290,14 @@ export class UsMessagingOnboardingService {
     return provider as Required<MessagingComplianceProvider>;
   }
 
+  /**
+   * A draft, or one the provider sent back for correction -- rejected, or waiting on the business --
+   * that it allows to be corrected (and before the provider's deadline, where it sets one).
+   */
   private tollFreeEditable(status: RegistrationStatus, row: TollFreeRow): boolean {
     if (status === "draft") return true;
-    return status === "rejected" && row.editAllowed === true && (row.editExpiration === null || row.editExpiration.getTime() > Date.now());
+    return (status === "rejected" || status === "action_required") && row.editAllowed === true
+      && (row.editExpiration === null || row.editExpiration.getTime() > Date.now());
   }
 
   /**

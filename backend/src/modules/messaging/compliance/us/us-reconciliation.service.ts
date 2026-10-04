@@ -305,8 +305,8 @@ export class UsMessagingReconciliationService {
       }
       case "update_toll_free_verification": {
         const found = verification?.verificationSid ? await provider.getTollFreeVerification(credentials, verification.verificationSid) : null;
-        // Resubmitted if it is no longer sitting rejected.
-        const happened = found !== null && found.status !== "rejected";
+        // Resubmitted if it is no longer sitting where it was sent back.
+        const happened = found !== null && found.status !== "rejected" && found.status !== "action_required";
         await this.database.db.transaction(async (tx) => {
           const settled = await resolveUnknownOperationTx(tx, operation.id, happened ? { resourceId: found!.sid } : null);
           if (settled && happened && verification) await this.onboarding.recordSubmittedTollFreeTx(tx, orgId, verification, found!, context);

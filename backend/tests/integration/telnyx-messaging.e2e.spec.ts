@@ -7,6 +7,7 @@ import { EncryptionService } from "../../src/common/crypto/encryption.service.js
 import { env } from "../../src/config/env.js";
 import { twilioSignatureBase } from "../../src/modules/calls/inbound/twilio-inbound.adapter.js";
 import { MessagingComplianceService } from "../../src/modules/messaging/compliance/messaging-compliance.service.js";
+import { MessagingService } from "../../src/modules/messaging/messaging.service.js";
 import { UsMessagingReconciliationService } from "../../src/modules/messaging/compliance/us/us-reconciliation.service.js";
 import { MessagingProviderBindingService } from "../../src/modules/messaging/messaging-provider-binding.service.js";
 import { TelnyxMessagingClient } from "../../src/modules/messaging/providers/telnyx/telnyx-messaging.client.js";
@@ -242,10 +243,13 @@ describe.sequential("Telnyx messaging", () => {
 
     it("records a signed STOP once, and the ledger takes it", async () => {
       const body = inboundEvent(LONG, PERSON, "STOP", { autoresponse_type: "STOP" });
+      const received = vi.spyOn(app.get(MessagingService), "receiveInbound");
       const first = await telnyxPost(await path(), body);
       expect(first.statusCode, first.body).toBe(200);
-      // Telnyx redelivers: the same signed event is processed once.
+      // Telnyx redelivers: the same signed event is answered from its receipt, never processed again.
       expect((await telnyxPost(await path(), body)).statusCode).toBe(200);
+      expect(received).toHaveBeenCalledTimes(1);
+      received.mockRestore();
       expect(await sql`SELECT id FROM sms_messages WHERE org_id = ${orgId} AND direction = 'inbound' AND counterpart_number = ${PERSON}`).toHaveLength(1);
       expect(await ledger(orgId, PERSON)).toEqual([{ kind: "revoked", source: "inbound_keyword", keyword: "STOP" }]);
     });
@@ -589,6 +593,17 @@ describe.sequential("Telnyx messaging", () => {
       expect(a1.verifications[0]).toMatchObject({ businessContactEmail: "ada@example.com", useCase: "Appointments", phoneNumbers: [{ phoneNumber: TOLL_FREE }] });
       expect((await us("GET", `/toll-free-verifications/${tfvId}`)).json()).toMatchObject({ status: "pending", lastOperation: { state: "succeeded" } });
       expect((await send("pn_tx_tf", "+14155559330")).json().error.details.requirement).toBe("US_TFV_PENDING");
+      // Telnyx sends it back to the business: it may be corrected and resubmitted -- the same verification, never a second.
+      a1.verifications[0]!.verificationStatus = "Waiting For Customer";
+      await dueNow();
+      await reconciliation.sweep();
+      expect((await us("GET", `/toll-free-verifications/${tfvId}`)).json()).toMatchObject({ status: "action_required", editAllowed: true });
+      const corrected = await us("PATCH", `/toll-free-verifications/${tfvId}`, { useCaseSummary: "Appointment reminders for patients." });
+      expect(corrected.statusCode, corrected.body).toBe(200);
+      const resubmitted = await us("POST", `/toll-free-verifications/${tfvId}/submit`, {}, key());
+      expect(resubmitted.json()).toMatchObject({ status: "pending", lastOperation: { operation: "update_toll_free_verification", state: "succeeded" } });
+      expect(a1.verifications).toHaveLength(1);
+      expect(a1.verifications[0]).toMatchObject({ useCaseSummary: "Appointment reminders for patients.", verificationStatus: "In Progress" });
       a1.verifications[0]!.verificationStatus = "Verified";
       await dueNow();
       await reconciliation.sweep();
