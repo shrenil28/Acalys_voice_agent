@@ -78,7 +78,8 @@ describe("provider registry shape", () => {
     expect(phoneNumberProviderCapabilities("vonage")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
     expect(providerSupportsPhoneNumberRegistration("twilio")).toBe(true);
     expect(providerSupportsPhoneNumberRegistration("telnyx")).toBe(true);
-    expect(phoneNumberProviderCapabilities("telnyx")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
+    // SMS phase 3B: US texts through the messaging profile Acalys owns in the account.
+    expect(phoneNumberProviderCapabilities("telnyx")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: true });
     for (const provider of ["acalys", "acalys-sip", "byo-sip", "missing"]) {
       expect(providerSupportsPhoneNumberRegistration(provider), provider).toBe(false);
     }

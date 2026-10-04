@@ -25,6 +25,9 @@ export function endpointRef(row: EndpointRow): MessagingEndpointRef {
     senderClass: row.senderClass,
     active: row.active,
     complianceGrandfatheredAt: row.complianceGrandfatheredAt,
+    inboundRouteStatus: row.inboundRouteStatus,
+    inboundRouteFailureCode: row.inboundRouteFailureCode,
+    providerBindingId: row.providerBindingId,
   };
 }
 

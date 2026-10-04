@@ -32,6 +32,7 @@ import { purgeSmsBodies } from "../messaging/sms-retention.js";
 import { collectSmsPrices } from "../messaging/sms-pricing.js";
 import { SmsProviderRegistry } from "../messaging/sms-provider-registry.js";
 import { UsMessagingReconciliationService } from "../messaging/compliance/us/us-reconciliation.service.js";
+import { MessagingProviderBindingService } from "../messaging/messaging-provider-binding.service.js";
 import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { callTransfers, inboundCallAdmissions, phoneNumbers, runtimeSessions } from "../../common/db/schema.js";
@@ -93,6 +94,8 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     private readonly smsProviders: SmsProviderRegistry,
     /** US messaging registrations, kept in step with the provider (SMS phase 3A). */
     private readonly usRegistrations: UsMessagingReconciliationService,
+    /** Messaging bindings and each sender's inbound route (SMS phase 3B). */
+    private readonly messagingRoutes: MessagingProviderBindingService,
   ) {
     this.fallbackTransfers = new CallTransferService(database, projects);
   }
@@ -166,6 +169,15 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     await this.purgeSmsBodies(config.SMS_BODY_RETENTION_DAYS);
     await this.priceSms();
     await this.reconcileUsRegistrations();
+    await this.convergeMessagingRoutes();
+  }
+
+  /** Messaging bindings and senders' inbound routes that are unconfirmed or due a read-back. */
+  private async convergeMessagingRoutes(): Promise<void> {
+    const swept = await this.messagingRoutes.sweep();
+    if (swept.bindings + swept.endpoints + swept.failed > 0) {
+      this.logger.log({ event: "messaging_routes_converged", component: "telephony_maintenance_consumer", ...swept });
+    }
   }
 
   /** Due US registrations and lost registration operations, a bounded batch per tick. */

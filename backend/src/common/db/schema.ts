@@ -1866,9 +1866,50 @@ export const messagingEndpoints = pgTable("messaging_endpoints", {
   active: boolean("active").notNull().default(true),
   /** Set (0148) on every endpoint that existed before US registration enforcement; null for later ones. */
   complianceGrandfatheredAt: timestamp("compliance_grandfathered_at", { withTimezone: true, mode: "date" }),
+  /** The binding (0149) the sender's inbound texts reach Acalys through, for providers that route by one. */
+  providerBindingId: text("provider_binding_id"),
+  /** Whether that route is Acalys', as last read back (0149); `unverified` until examined. */
+  inboundRouteStatus: text("inbound_route_status").$type<InboundRouteStatus>().notNull().default("unverified"),
+  inboundRouteResourceId: text("inbound_route_resource_id"),
+  inboundRouteFailureCode: text("inbound_route_failure_code"),
+  inboundRouteCheckedAt: timestamp("inbound_route_checked_at", { withTimezone: true, mode: "date" }),
   createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
 });
+
+export type InboundRouteStatus = "unverified" | "pending" | "confirmed" | "failed" | "removed";
+
+/**
+ * An object Acalys owns in a provider account for messaging (0149): a Telnyx messaging profile.
+ * Converged by owned name, `ready` only on read-back; its id is in the inbound webhook path.
+ */
+export const messagingProviderBindings = pgTable("messaging_provider_bindings", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  provider: text("provider").notNull(),
+  telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
+  bindingType: text("binding_type").$type<"messaging_profile">().notNull(),
+  remoteId: text("remote_id"),
+  desiredRevision: text("desired_revision").notNull(),
+  observedRevision: text("observed_revision"),
+  status: text("status").$type<"pending" | "provisioning" | "ready" | "degraded" | "failed" | "deprovisioning" | "deleted">()
+    .notNull().default("pending"),
+  failureCode: text("failure_code"),
+  lastReconciledAt: timestamp("last_reconciled_at", { withTimezone: true, mode: "date" }),
+  deprovisionRequestedAt: timestamp("deprovision_requested_at", { withTimezone: true, mode: "date" }),
+  deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+});
+
+/** Provider webhook events processed once (0149), by the id the provider signed. */
+export const messagingWebhookReceipts = pgTable("messaging_webhook_receipts", {
+  provider: text("provider").notNull(),
+  scopeId: text("scope_id").notNull(),
+  eventId: text("event_id").notNull(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  receivedAt: timestamp("received_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+}, (table) => [primaryKey({ columns: [table.provider, table.scopeId, table.eventId] })]);
 
 /** One SMS sent or received on an organization endpoint (0143, 0146). `body` is cleared at retention. */
 export const smsMessages = pgTable("sms_messages", {
@@ -2025,7 +2066,8 @@ export const usA2pBrands = pgTable("us_a2p_brands", {
   telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
   providerAccountRef: text("provider_account_ref").notNull(),
   businessProfileId: text("business_profile_id"),
-  brandRegistrationSid: text("brand_registration_sid").notNull(),
+  /** The provider's id; null only for a brand drafted in Acalys and not yet submitted (0149). */
+  brandRegistrationSid: text("brand_registration_sid"),
   customerProfileSid: text("customer_profile_sid"),
   trustProductSid: text("trust_product_sid"),
   brandType: text("brand_type"),
@@ -2033,6 +2075,24 @@ export const usA2pBrands = pgTable("us_a2p_brands", {
   tcrBrandId: text("tcr_brand_id"),
   brandScore: integer("brand_score"),
   origin: text("origin").$type<"discovered" | "acalys">().notNull(),
+  // A brand drafted here for a provider that takes brands by API (0149).
+  entityType: text("entity_type"),
+  displayName: text("display_name"),
+  companyName: text("company_name"),
+  vertical: text("vertical"),
+  website: text("website"),
+  country: text("country"),
+  stockSymbol: text("stock_symbol"),
+  stockExchange: text("stock_exchange"),
+  altBusinessIdType: text("alt_business_id_type"),
+  sensitiveCiphertext: text("sensitive_ciphertext"),
+  sensitiveIv: text("sensitive_iv"),
+  sensitiveTag: text("sensitive_tag"),
+  sensitiveKeyVersion: integer("sensitive_key_version"),
+  otpReferenceId: text("otp_reference_id"),
+  otpRequestedAt: timestamp("otp_requested_at", { withTimezone: true, mode: "date" }),
+  otpStatus: text("otp_status"),
+  submittedAt: timestamp("submitted_at", { withTimezone: true, mode: "date" }),
   ...usTimestamps,
 });
 
@@ -2045,6 +2105,8 @@ export const usA2pCampaigns = pgTable("us_a2p_campaigns", {
   telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
   providerAccountRef: text("provider_account_ref"),
   brandId: text("brand_id").notNull(),
+  /** Where the provider keeps a campaign (0149): a messaging service, or nowhere (it stands alone). */
+  campaignContainer: text("campaign_container").$type<"messaging_service" | "none">().notNull().default("messaging_service"),
   messagingServiceSid: text("messaging_service_sid"),
   serviceUsesSenderWebhook: boolean("service_uses_sender_webhook"),
   campaignSid: text("campaign_sid"),
@@ -2094,6 +2156,8 @@ export const usTollFreeVerifications = pgTable("us_toll_free_verifications", {
   useCaseSummary: text("use_case_summary"),
   productionMessageSample: text("production_message_sample"),
   optInType: text("opt_in_type"),
+  /** How people opt in, described (0149), for providers that take a description rather than a type. */
+  optInWorkflow: text("opt_in_workflow"),
   optInImageUrls: text("opt_in_image_urls").array().notNull().default(sql`'{}'::text[]`),
   messageVolume: text("message_volume"),
   optInConfirmationMessage: text("opt_in_confirmation_message"),
@@ -2116,7 +2180,8 @@ export const usTollFreeVerifications = pgTable("us_toll_free_verifications", {
 
 export type RegistrationOperationKind =
   | "create_messaging_service" | "create_campaign" | "attach_sender" | "detach_sender"
-  | "create_toll_free_verification" | "update_toll_free_verification";
+  | "create_toll_free_verification" | "update_toll_free_verification"
+  | "create_brand" | "request_brand_otp" | "verify_brand_otp";
 
 /** The journal of provider registration mutations (0148): committed before attempted. */
 export const messagingRegistrationOperations = pgTable("messaging_registration_operations", {

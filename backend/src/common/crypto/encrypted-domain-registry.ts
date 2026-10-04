@@ -10,7 +10,7 @@ import { toolExecutionRequestAad } from "../../modules/runtime/tool-execution-aa
 import { mfaSecretAad } from "../../modules/auth/mfa/mfa-secret-aad.js";
 import { outboundTrunkSecretAad } from "../../modules/telephony/outbound/outbound-trunk-aad.js";
 import { telephonyProviderAccountSecretAad } from "../../modules/telephony-provider-accounts/telephony-provider-account-aad.js";
-import { usTollFreeSensitiveAad } from "../../modules/messaging/compliance/us/us-toll-free-aad.js";
+import { usBrandSensitiveAad, usTollFreeSensitiveAad } from "../../modules/messaging/compliance/us/us-toll-free-aad.js";
 
 /**
  * Every place this system stores an encrypted value.
@@ -314,6 +314,20 @@ export const ENCRYPTED_DOMAINS: readonly EncryptedDomain[] = [
     aadColumns: ["org_id"],
     aad: (row) => usTollFreeSensitiveAad(text(row, "org_id"), text(row, "id")),
     // A verification discovered from the provider holds none.
+    nullable: true,
+  },
+  {
+    // SMS phase 3B: a brand drafted in Acalys -- tax id, contact names, e-mail, phones and address.
+    name: "us_a2p_brand_sensitive",
+    table: "us_a2p_brands",
+    ciphertextColumn: "sensitive_ciphertext",
+    ivColumn: "sensitive_iv",
+    tagColumn: "sensitive_tag",
+    keyVersionColumn: "sensitive_key_version",
+    identityColumns: ["id"],
+    aadColumns: ["org_id"],
+    aad: (row) => usBrandSensitiveAad(text(row, "org_id"), text(row, "id")),
+    // A brand discovered from the provider holds none.
     nullable: true,
   },
 ];

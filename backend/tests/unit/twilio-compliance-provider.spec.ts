@@ -43,7 +43,11 @@ const submission: CampaignSubmission = {
   optInMessage: null, optOutMessage: null, helpMessage: null, optInKeywords: [], optOutKeywords: [], helpKeywords: [],
   subscriberOptIn: null, ageGated: false, directLending: false,
   privacyPolicyUrl: "https://example.com/privacy", termsAndConditionsUrl: "https://example.com/terms",
+  referenceId: "usca_1", providerTermsAccepted: false,
 };
+
+const REF = { sid: QE, messagingServiceSid: MG };
+const SENDER = { resourceId: PN, address: "+14155550100", inboundRouteRef: null };
 
 describe("Twilio compliance: reads", () => {
   it("authenticates as the account it is handed, and reads an independent account as having no parent", async () => {
@@ -63,7 +67,7 @@ describe("Twilio compliance: reads", () => {
     ]);
     expect(await provider.listBusinessProfiles(CREDENTIALS)).toEqual([{ sid: BU, friendlyName: "Acme", errorCodes: [], status: "approved", providerStatus: "twilio-approved" }]);
     expect(await provider.listBrands(CREDENTIALS)).toEqual([expect.objectContaining({ sid: BN, status: "pending", providerStatus: "IN_REVIEW", tcrBrandId: "B123", brandScore: 42, errorCodes: ["30794"] })]);
-    expect(await provider.listCampaigns(CREDENTIALS, MG)).toEqual([expect.objectContaining({ sid: QE, status: "approved", providerStatus: "VERIFIED", useCase: "2FA", messagingServiceSid: MG })]);
+    expect(await provider.listCampaigns(CREDENTIALS, { messagingServiceSid: MG })).toEqual([expect.objectContaining({ sid: QE, status: "approved", providerStatus: "VERIFIED", useCase: "2FA", messagingServiceSid: MG })]);
     expect(await provider.listTollFreeVerifications(CREDENTIALS, { senderResourceId: PN })).toEqual([expect.objectContaining({ sid: HH, status: "rejected", editAllowed: true, rejectionCodes: ["30513"] })]);
   });
 
@@ -72,9 +76,9 @@ describe("Twilio compliance: reads", () => {
       { json: { us_app_to_person_usecases: [{ code: "2FA" }, { code: "MARKETING" }, { code: "bad code" }] } },
       { json: { incoming_phone_numbers: [{ sid: PN, phone_number: "+14155550100", sms_url: "https://acalys.example/carrier/twilio/sms/pn_1", sms_application_sid: null }] } },
     ]);
-    expect(await provider.listCampaignUseCases(CREDENTIALS, MG, BN)).toEqual(["2FA", "MARKETING"]);
+    expect(await provider.listCampaignUseCases(CREDENTIALS, { messagingServiceSid: MG, brandSid: BN })).toEqual(["2FA", "MARKETING"]);
     expect(calls[0]!.url.searchParams.get("BrandRegistrationSid")).toBe(BN);
-    expect(await provider.findSender(CREDENTIALS, "+14155550100")).toEqual({ resourceId: PN, address: "+14155550100", smsUrl: "https://acalys.example/carrier/twilio/sms/pn_1", smsApplicationId: null });
+    expect(await provider.findSender(CREDENTIALS, "+14155550100")).toEqual({ resourceId: PN, address: "+14155550100", inboundRouteRef: "https://acalys.example/carrier/twilio/sms/pn_1" });
   });
 
   it("treats a record the account does not have as absent, and an unknown status word as no news", async () => {
@@ -120,22 +124,22 @@ describe("Twilio compliance: mutations", () => {
       { status: 401 },
       { status: 429 },
     ]);
-    expect(await provider.attachSender(CREDENTIALS, MG, PN)).toEqual({ type: "refused", code: "sender_in_other_service", retryable: false });
+    expect(await provider.assignSender(CREDENTIALS, REF, SENDER)).toEqual({ type: "refused", code: "sender_in_other_service", retryable: false });
     expect(await provider.createCampaign(CREDENTIALS, submission)).toEqual({ type: "refused", code: "privacy_policy_url_required", retryable: false });
-    expect(await provider.attachSender(CREDENTIALS, MG, PN)).toEqual({ type: "refused", code: "provider_authentication_failed", retryable: false });
-    expect(await provider.attachSender(CREDENTIALS, MG, PN)).toEqual({ type: "refused", code: "provider_rate_limited", retryable: true });
+    expect(await provider.assignSender(CREDENTIALS, REF, SENDER)).toEqual({ type: "refused", code: "provider_authentication_failed", retryable: false });
+    expect(await provider.assignSender(CREDENTIALS, REF, SENDER)).toEqual({ type: "refused", code: "provider_rate_limited", retryable: true });
   });
 
   it("refuses malformed references before calling anyone", async () => {
     const { provider, calls } = fake([]);
-    expect(await provider.attachSender(CREDENTIALS, "MGnope", PN)).toEqual({ type: "refused", code: "invalid_reference", retryable: false });
+    expect(await provider.assignSender(CREDENTIALS, { ...REF, messagingServiceSid: "MGnope" }, SENDER)).toEqual({ type: "refused", code: "invalid_reference", retryable: false });
     expect(await provider.createCampaign(CREDENTIALS, { ...submission, brandSid: "x" })).toMatchObject({ type: "refused" });
     expect(calls).toEqual([]);
   });
 
   it("submits a toll-free verification with its profile, categories, both URLs and a reference to find it again", async () => {
     const input: TollFreeVerificationSubmission = {
-      senderResourceId: PN, customerProfileSid: BU, businessName: "Acme", businessWebsite: "https://acme.example", notificationEmail: "ops@acme.example",
+      senderResourceId: PN, tollfreeNumber: "+18005550100", customerProfileSid: BU, optInWorkflow: null, contact: null, businessName: "Acme", businessWebsite: "https://acme.example", notificationEmail: "ops@acme.example",
       businessType: "PRIVATE_PROFIT", businessRegistrationNumber: "12-3456789", businessRegistrationAuthority: "EIN", businessRegistrationCountry: "US",
       doingBusinessAs: null, useCaseCategories: ["ACCOUNT_NOTIFICATIONS", "CUSTOMER_CARE"], useCaseSummary: "Reminders", productionMessageSample: "Your order shipped.",
       optInType: "WEB_FORM", optInImageUrls: ["https://acme.example/optin.png"], messageVolume: "1,000", optInConfirmationMessage: null,

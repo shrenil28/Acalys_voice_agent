@@ -25,6 +25,13 @@ export type SmsProviderCapabilities = {
   readonly supportedSenderClasses: readonly SmsSenderClass[];
   /** Whether Acalys points the provider at itself, or the customer must. */
   readonly webhookConfiguration: "automatic" | "manual" | "unsupported";
+  /**
+   * How the provider delivers a sender's inbound texts: to a URL on the number itself
+   * (`number_webhook`), or through a container the number is assigned to (`provider_binding`,
+   * a provider's messaging profile). For the second, a sender sends only while its assignment to
+   * Acalys' binding is confirmed, so a STOP sent to it always reaches the consent ledger.
+   */
+  readonly inboundRouting: "number_webhook" | "provider_binding";
   readonly registrationType: SmsRegistrationType;
   /** Where the claim comes from, for a reader and for certification. */
   readonly evidence: string;
@@ -48,6 +55,7 @@ export const SMS_NOT_IMPLEMENTED: SmsProviderCapabilities = {
   mmsOutbound: false,
   supportedSenderClasses: [],
   webhookConfiguration: "unsupported",
+  inboundRouting: "number_webhook",
   registrationType: "none",
   evidence: "No Acalys adapter for this provider, country and sender class.",
 };

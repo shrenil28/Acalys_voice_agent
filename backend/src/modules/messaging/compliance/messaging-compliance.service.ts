@@ -90,6 +90,10 @@ export function complianceError(decision: MessagingComplianceDecision, decisionI
     case "ENDPOINT_NOT_ELIGIBLE":
       if (reasons.includes("endpoint_not_owned")) return new ApiError(404, SMS_ERROR.endpointNotFound, "No such messaging endpoint in this organization.");
       if (reasons.includes("endpoint_inactive")) return new ApiError(409, SMS_ERROR.endpointInactive, "This messaging endpoint is not active.", details);
+      if (reasons.includes("endpoint_inbound_route_unconfirmed")) {
+        return new ApiError(409, SMS_ERROR.inboundRouteNotReady,
+          "This sender is not confirmed on Acalys' messaging route yet, so a reply such as STOP might not reach Acalys. Nothing was sent.", details, true);
+      }
       return new ApiError(409, SMS_ERROR.outboundUnsupported, "This endpoint cannot send texts.", details);
     case "DESTINATION_UNSUPPORTED":
       return new ApiError(422, "OUTBOUND_DESTINATION_NOT_ALLOWED", "This destination cannot be texted.", details);
@@ -231,6 +235,10 @@ export class MessagingComplianceService {
     });
     if (!endpoint.active) return result("blocked", ["endpoint_inactive"]);
     if (!capabilities.implemented || !capabilities.outbound) return result("blocked", ["endpoint_outbound_unsupported"]);
+    if (capabilities.inboundRouting === "provider_binding" && endpoint.inboundRouteStatus !== "confirmed") {
+      const failed = endpoint.inboundRouteStatus === "failed" || endpoint.inboundRouteStatus === "removed";
+      return result(failed ? "blocked" : "pending", ["endpoint_inbound_route_unconfirmed"]);
+    }
     if (!policy) return result("blocked", ["policy_not_found"]);
     const verdict = policy.evaluateSender(senderContext);
     const reasons = verdict.reasons.map((reason) => reason.code);
@@ -282,6 +290,10 @@ export class MessagingComplianceService {
       senderClass: endpoint.senderClass,
       phoneNumberId: endpoint.phoneNumberId,
       active: endpoint.active,
+      // Where the sender's inbound texts go, for providers that route through a binding; null otherwise.
+      inboundRoute: endpointCapabilities(this.providers, endpoint).inboundRouting === "provider_binding"
+        ? { status: endpoint.inboundRouteStatus ?? "unverified", failureCode: endpoint.inboundRouteFailureCode ?? null }
+        : null,
       messagingCompliance: await this.readiness(endpoint),
       registrations: rows.map((row) => presentRegistration(row)),
     };

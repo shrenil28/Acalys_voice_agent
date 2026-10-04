@@ -13,8 +13,8 @@ import { MessagingComplianceService } from "../messaging-compliance.service.js";
 import { US_POLICY_ID, US_POLICY_VERSION } from "../policies/us-messaging-policy.js";
 import { US_MESSAGING_POLICY_SOURCES } from "../policies/us-policy-sources.js";
 import {
-  CampaignDraftPatchSchema, CampaignDraftSchema, SenderSchema, SubmitCampaignSchema, SubmitTollFreeSchema, TOLL_FREE_ENUMS,
-  TollFreeDraftPatchSchema, TollFreeDraftSchema,
+  BrandDraftPatchSchema, BrandDraftSchema, BrandOtpVerifySchema, CampaignDraftPatchSchema, CampaignDraftSchema, SenderSchema,
+  SubmitBrandSchema, SubmitCampaignSchema, SubmitTollFreeSchema, TollFreeDraftPatchSchema, TollFreeDraftSchema,
 } from "./us-messaging.schemas.js";
 import { UsMessagingOnboardingService, type UsActor } from "./us-onboarding.service.js";
 import { UsMessagingReconciliationService } from "./us-reconciliation.service.js";
@@ -34,11 +34,13 @@ function requiredKey(key: string | undefined): string {
 }
 
 /**
- * US messaging registration (SMS phase 3A): business profiles and brands discovered from the
- * business's provider account, A2P campaigns and toll-free verifications drafted here and submitted
- * only on request, senders attached to campaigns, and readiness. Reading is `phone_number:read`;
- * anything that writes -- locally or on the provider -- is `phone_number:write` (owners and admins).
- * Acalys concepts, never the provider's REST paths.
+ * US messaging registration (SMS phase 3A, any provider since 3B): business profiles and brands
+ * discovered from the business's provider account -- or, where the provider takes brands by API,
+ * drafted here and submitted on request -- A2P campaigns and toll-free verifications drafted here
+ * and submitted only on request, senders assigned to campaigns, and readiness. Which provider is
+ * the provider account's: every record lives on one account, and a sender only ever uses records
+ * on its own. Reading is `phone_number:read`; anything that writes -- locally or on the provider --
+ * is `phone_number:write` (owners and admins). Acalys concepts, never the provider's REST paths.
  */
 @ApiTags("Messaging compliance")
 @Controller("dashboard/v1/messaging/us")
@@ -67,14 +69,16 @@ export class UsMessagingController {
       existingSenderGraceUntil: env().SMS_US_REGISTRATION_GRACE_UNTIL?.toISOString() ?? null,
       accountModel: {
         model: "customer_owned_provider_account",
-        // The ISV API path needs the platform's primary business profile to be assignable from the
-        // customer's account, which an independent account is not; brands are registered in the
-        // provider's console and discovered here.
+        // Where a provider's ISV API path needs the platform's primary business profile to be
+        // assignable from the customer's account (which an independent account is not), brands are
+        // registered in the provider's console and discovered here. A provider that takes brands by
+        // API from the business's own account (`brandRegistration: "api"`) has them drafted here.
         isvBrandRegistration: "unavailable_independent_accounts",
       },
-      // What Acalys can do with each provider that has a compliance integration.
+      // What Acalys can do with each provider that has a compliance integration, and its shape.
       providerCapabilities: Object.fromEntries(this.providers.list().map((provider) => [provider.provider, provider.capabilities])),
-      enumerations: TOLL_FREE_ENUMS,
+      // What each provider asks for in a submission: enumerations, and which details it takes.
+      providerRequirements: Object.fromEntries(this.providers.list().map((provider) => [provider.provider, provider.requirements])),
       sources: US_MESSAGING_POLICY_SOURCES.map((source) => ({
         id: source.id, authority: source.authority, title: source.title, sourceUrl: source.sourceUrl, status: source.status,
         publishedAt: source.publishedAt?.toISOString() ?? null, effectiveFrom: source.effectiveFrom?.toISOString() ?? null,
@@ -103,6 +107,66 @@ export class UsMessagingController {
   @Header("Cache-Control", "private, no-store")
   brands(@CurrentPrincipal() principal: Principal) {
     return this.onboarding.listBrands(principal.orgId);
+  }
+
+  /** Draft a brand, for a provider that takes brands by API. No side effect anywhere. */
+  @Post("brands")
+  @HttpCode(201)
+  @RequirePermissions("phone_number:write")
+  @Header("Cache-Control", "private, no-store")
+  createBrand(@Body() body: unknown, @CurrentPrincipal() principal: Principal, @CurrentRequestId() requestId: string) {
+    return this.onboarding.createBrandDraft(principal.orgId, parseWith(BrandDraftSchema, body), actorOf(principal, requestId));
+  }
+
+  @Get("brands/:id")
+  @RequirePermissions("phone_number:read")
+  @Header("Cache-Control", "private, no-store")
+  brand(@Param("id") id: string, @CurrentPrincipal() principal: Principal) {
+    return this.onboarding.getBrand(principal.orgId, id);
+  }
+
+  @Patch("brands/:id")
+  @RequirePermissions("phone_number:write")
+  @Header("Cache-Control", "private, no-store")
+  updateBrand(@Param("id") id: string, @Body() body: unknown, @CurrentPrincipal() principal: Principal, @CurrentRequestId() requestId: string) {
+    return this.onboarding.updateBrandDraft(principal.orgId, id, parseWith(BrandDraftPatchSchema, body), actorOf(principal, requestId));
+  }
+
+  @Post("brands/:id/submit")
+  @HttpCode(200)
+  @RequirePermissions("phone_number:write")
+  @Header("Cache-Control", "private, no-store")
+  submitBrand(
+    @Param("id") id: string, @Body() body: unknown, @Headers("idempotency-key") key: string | undefined,
+    @CurrentPrincipal() principal: Principal, @CurrentRequestId() requestId: string,
+  ) {
+    const { acknowledgeFees } = parseWith(SubmitBrandSchema, body);
+    return this.onboarding.submitBrand(principal.orgId, id, { idempotencyKey: requiredKey(key), acknowledgeFees }, actorOf(principal, requestId));
+  }
+
+  /** Text a sole proprietor's one-time PIN to the owner's mobile (the provider sends it). */
+  @Post("brands/:id/otp")
+  @HttpCode(200)
+  @RequirePermissions("phone_number:write")
+  @Header("Cache-Control", "private, no-store")
+  requestBrandOtp(
+    @Param("id") id: string, @Headers("idempotency-key") key: string | undefined,
+    @CurrentPrincipal() principal: Principal, @CurrentRequestId() requestId: string,
+  ) {
+    return this.onboarding.requestBrandOtp(principal.orgId, id, { idempotencyKey: requiredKey(key) }, actorOf(principal, requestId));
+  }
+
+  /** Hand the owner's PIN to the provider. The PIN is never stored, logged or returned. */
+  @Post("brands/:id/otp/verify")
+  @HttpCode(200)
+  @RequirePermissions("phone_number:write")
+  @Header("Cache-Control", "private, no-store")
+  verifyBrandOtp(
+    @Param("id") id: string, @Body() body: unknown, @Headers("idempotency-key") key: string | undefined,
+    @CurrentPrincipal() principal: Principal, @CurrentRequestId() requestId: string,
+  ) {
+    const { pin } = parseWith(BrandOtpVerifySchema, body);
+    return this.onboarding.verifyBrandOtp(principal.orgId, id, { pin, idempotencyKey: requiredKey(key) }, actorOf(principal, requestId));
   }
 
   @Get("brands/:id/use-cases")
@@ -149,8 +213,8 @@ export class UsMessagingController {
     @Param("id") id: string, @Body() body: unknown, @Headers("idempotency-key") key: string | undefined,
     @CurrentPrincipal() principal: Principal, @CurrentRequestId() requestId: string,
   ) {
-    const { acknowledgeFees } = parseWith(SubmitCampaignSchema, body);
-    return this.onboarding.submitCampaign(principal.orgId, id, { idempotencyKey: requiredKey(key), acknowledgeFees }, actorOf(principal, requestId));
+    const { acknowledgeFees, acknowledgeProviderTerms } = parseWith(SubmitCampaignSchema, body);
+    return this.onboarding.submitCampaign(principal.orgId, id, { idempotencyKey: requiredKey(key), acknowledgeFees, acknowledgeProviderTerms }, actorOf(principal, requestId));
   }
 
   @Post("campaigns/:id/senders")

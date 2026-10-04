@@ -36,6 +36,8 @@ export type ComplianceReasonCode =
   | "endpoint_not_owned"
   | "endpoint_inactive"
   | "endpoint_outbound_unsupported"
+  // The sender's inbound texts do not provably reach Acalys (a provider that routes by binding).
+  | "endpoint_inbound_route_unconfirmed"
   | "recipient_revoked_all"
   | "recipient_revoked_purpose"
   | "consent_not_granted"
@@ -92,6 +94,7 @@ export type ComplianceRemediationAction =
   | "complete_registration"
   | "replace_registration"
   | "enable_endpoint"
+  | "confirm_inbound_route"
   | "contact_support";
 
 export type ComplianceRemediation = {

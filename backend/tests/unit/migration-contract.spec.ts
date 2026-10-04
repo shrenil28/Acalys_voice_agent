@@ -1782,3 +1782,51 @@ describe("US messaging registration migration (0148, SMS phase 3A)", () => {
     expect(usRegistrationSql).toContain("UPDATE messaging_endpoints SET compliance_grandfathered_at = clock_timestamp();");
   });
 });
+
+const telnyxMessagingSql = await readMigration("0149_telnyx_messaging.sql");
+
+describe("Second messaging provider migration (0149, SMS phase 3B)", () => {
+  const statements = telnyxMessagingSql.split("\n").filter((line) => !line.trim().startsWith("--")).join("\n");
+
+  it("drops nothing but two constraints that named one provider's shape, and rewrites no data", () => {
+    // The projection trigger's own body writes endpoints as numbers change; the migration itself writes nothing.
+    const outsideFunctions = statements.replace(/\$\$[\s\S]*?\$\$/g, "");
+    expect(statements).not.toMatch(/DROP\s+(TABLE|COLUMN)/i);
+    expect(outsideFunctions).not.toMatch(/RENAME|UPDATE\s+\w+\s+SET|DELETE\s+FROM/i);
+    expect([...statements.matchAll(/DROP CONSTRAINT (\w+)/g)].map((match) => match[1])).toEqual([
+      "us_a2p_campaigns_submitted_chk", "messaging_registration_operations_operation_check",
+    ]);
+  });
+
+  it("names no provider in any table, column or constraint", () => {
+    expect(statements).not.toMatch(/telnyx|twilio/i);
+  });
+
+  it("keeps one live binding per account, ready only on read-back, on the account's own key", () => {
+    expect(telnyxMessagingSql).toContain("messaging_provider_bindings_live_idx ON messaging_provider_bindings (telephony_provider_account_id, binding_type)");
+    expect(telnyxMessagingSql).toContain("CHECK (status <> 'ready' OR (remote_id IS NOT NULL AND observed_revision IS NOT NULL))");
+    expect(telnyxMessagingSql).toContain("CONSTRAINT messaging_provider_bindings_account_fk FOREIGN KEY (org_id, telephony_provider_account_id, provider)");
+  });
+
+  it("lets a sender's route be confirmed only on a binding, and starts it over when the sender changes", () => {
+    expect(telnyxMessagingSql).toContain("CHECK (inbound_route_status <> 'confirmed' OR provider_binding_id IS NOT NULL)");
+    expect(telnyxMessagingSql).toContain("THEN messaging_endpoints.inbound_route_status ELSE 'pending' END");
+    // A sender moved onto another provider or account is never grandfathered by the old one's history.
+    expect(telnyxMessagingSql).toMatch(/compliance_grandfathered_at = CASE[\s\S]*?THEN NULL ELSE messaging_endpoints.compliance_grandfathered_at END/);
+  });
+
+  it("processes a signed webhook event once per provider, scope and id", () => {
+    expect(telnyxMessagingSql).toContain("PRIMARY KEY (provider, scope_id, event_id)");
+  });
+
+  it("keeps a drafted brand's identity encrypted, and lets only an Acalys draft lack the provider's id", () => {
+    expect(telnyxMessagingSql).toContain("ADD COLUMN sensitive_ciphertext text");
+    expect(statements).not.toMatch(/ADD COLUMN (ein|first_name|last_name|phone|mobile_phone|email|street|postal_code)\b/);
+    expect(telnyxMessagingSql).toContain("CHECK (origin = 'acalys' OR brand_registration_sid IS NOT NULL)");
+  });
+
+  it("keeps a containerized campaign's container, and lets a stand-alone campaign have none", () => {
+    expect(telnyxMessagingSql).toContain("campaign_sid IS NULL OR campaign_container = 'none' OR messaging_service_sid IS NOT NULL");
+    expect(telnyxMessagingSql).toContain("campaign_container = 'messaging_service' OR messaging_service_sid IS NULL");
+  });
+});

@@ -7,8 +7,11 @@ import { UsMessagingController } from "./compliance/us/us-messaging.controller.j
 import { UsMessagingModule } from "./compliance/us/us-messaging.module.js";
 import { ComplianceProvidersModule } from "./compliance-providers.module.js";
 import { MessagingIngressService } from "./messaging-ingress.service.js";
+import { MessagingRoutingController } from "./messaging-routing.controller.js";
+import { MessagingRoutingModule } from "./messaging-routing.module.js";
 import { MessagingController } from "./messaging.controller.js";
 import { MessagingService } from "./messaging.service.js";
+import { TelnyxMessagingWebhookController } from "./providers/telnyx/telnyx-messaging-webhook.controller.js";
 import { TwilioMessagingWebhookController } from "./providers/twilio/twilio-messaging-webhook.controller.js";
 import { SmsProvidersModule } from "./sms-providers.module.js";
 
@@ -17,8 +20,14 @@ import { SmsProvidersModule } from "./sms-providers.module.js";
  * and each provider's webhook routes. Providers themselves live in `SmsProvidersModule`.
  */
 @Module({
-  imports: [AuthModule, TelephonyModule, SmsProvidersModule, MessagingComplianceModule, ComplianceProvidersModule, UsMessagingModule],
-  controllers: [MessagingController, MessagingComplianceController, UsMessagingController, TwilioMessagingWebhookController],
+  imports: [
+    AuthModule, TelephonyModule, SmsProvidersModule, MessagingComplianceModule, ComplianceProvidersModule, UsMessagingModule,
+    MessagingRoutingModule,
+  ],
+  controllers: [
+    MessagingController, MessagingComplianceController, UsMessagingController, TwilioMessagingWebhookController,
+    TelnyxMessagingWebhookController, MessagingRoutingController,
+  ],
   providers: [MessagingService, MessagingIngressService],
   exports: [MessagingService],
 })

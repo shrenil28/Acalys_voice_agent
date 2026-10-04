@@ -4,6 +4,7 @@ import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
 import { Test } from "@nestjs/testing";
 import { twilioSignatureBase } from "../../src/modules/calls/inbound/twilio-inbound.adapter.js";
+import { TelnyxSmsProviderAdapter } from "../../src/modules/messaging/providers/telnyx/telnyx-sms-provider.adapter.js";
 import { TwilioSmsProviderAdapter } from "../../src/modules/messaging/providers/twilio/twilio-sms-provider.adapter.js";
 import type { TwilioMessagingClient } from "../../src/modules/messaging/providers/twilio/twilio-messaging.client.js";
 import {
@@ -89,11 +90,12 @@ describe("Twilio's SMS capabilities", () => {
 });
 
 describe("the SMS provider registry", () => {
-  it("in production holds Twilio and only Twilio", async () => {
+  it("in production holds Twilio and Telnyx, and nothing else", async () => {
     const module = await Test.createTestingModule({ imports: [SmsProvidersModule] }).compile();
     const registry = module.get(SmsProviderRegistry);
-    expect(registry.list().map((adapter) => adapter.provider)).toEqual(["twilio"]);
+    expect(registry.list().map((adapter) => adapter.provider)).toEqual(["twilio", "telnyx"]);
     expect(registry.get("twilio")).toBe(module.get(TwilioSmsProviderAdapter));
+    expect(registry.get("telnyx")).toBe(module.get(TelnyxSmsProviderAdapter));
     await module.close();
   });
 
@@ -116,7 +118,7 @@ describe("the SMS provider registry", () => {
   });
 
   it("agrees with the telephony catalogue's `sms` flag for every provider", () => {
-    const registry = new SmsProviderRegistry([new TwilioSmsProviderAdapter()]);
+    const registry = new SmsProviderRegistry([new TwilioSmsProviderAdapter(), new TelnyxSmsProviderAdapter()]);
     for (const spec of TELEPHONY_PROVIDERS) {
       expect(telephonySupports(spec.key, "sms"), spec.key).toBe(registry.has(spec.key));
     }
@@ -254,14 +256,51 @@ describe("the provider-neutral boundary", () => {
       }
       // Protocol words that only an adapter may know.
       expect(source, relative(root, path)).not.toMatch(/MessageSid|SmsSid|AccountSid|x-twilio-signature|\b21610\b|provider === "twilio"/);
+      expect(source, relative(root, path)).not.toMatch(/telnyx-signature-ed25519|telnyx-timestamp|messaging_profile_id|autoresponse_type|\b40300\b|campaignBuilder|provider === ["']telnyx["']/);
+    }
+  });
+
+  it("no core file names Telnyx at all: the second provider arrived without a branch", () => {
+    const named = core.filter((path) => !relative(messaging, path).startsWith("compliance/policies/us-policy-sources"))
+      .filter((path) => /telnyx/i.test(readFileSync(path, "utf8")));
+    expect(named.map((path) => relative(root, path))).toEqual([]);
+  });
+
+  it("there is no per-provider messaging service, consent store, engine or policy", () => {
+    for (const path of files(root)) {
+      expect(readFileSync(path, "utf8"), relative(root, path))
+        .not.toMatch(/class (Telnyx|Twilio)(Messaging|Consent|Sms)Service\b|class (Telnyx|Twilio)(Compliance)?Engine\b|class (Telnyx|Twilio)UsPolicy\b/);
+    }
+    // One consent ledger for every provider: no table names a provider.
+    const migrations = join(root, "../migrations");
+    for (const name of readdirSync(migrations).filter((file) => file.endsWith(".sql") && file >= "0146")) {
+      expect(readFileSync(join(migrations, name), "utf8"), name).not.toMatch(/CREATE TABLE\s+\w*(telnyx|twilio)\w*/i);
+    }
+  });
+
+  it("the dashboard never branches on a provider's name for messaging", () => {
+    const frontend = join(root, "../../frontend/src");
+    const sources = (dir: string): string[] => readdirSync(dir).flatMap((name) => {
+      const path = join(dir, name);
+      return statSync(path).isDirectory() ? sources(path) : /\.(ts|tsx)$/.test(path) ? [path] : [];
+    });
+    // The messaging screens; a provider account's credential form legitimately differs by provider.
+    const messagingUi = sources(frontend).filter((path) => /messag|sms/i.test(relative(frontend, path)));
+    expect(messagingUi.length).toBeGreaterThan(3);
+    for (const path of messagingUi) {
+      expect(readFileSync(path, "utf8"), relative(frontend, path)).not.toMatch(/(provider|providerKey)\s*[!=]==?\s*["'](telnyx|twilio)["']|["'](telnyx|twilio)["']\s*[!=]==?\s*(provider|providerKey)/);
     }
   });
 
   it("a provider's adapter never reaches into another provider", () => {
-    for (const path of files(join(messaging, "providers/twilio"))) {
-      const imports = specifiers(readFileSync(path, "utf8"));
-      // The shared HTTP client under telephony/providers/http is infrastructure, not a provider.
-      for (const specifier of imports) expect(specifier).not.toMatch(/providers\/(?!twilio\/|http\/)[a-z]+\//);
+    for (const [own, dir] of [["twilio", "providers/twilio"], ["telnyx", "providers/telnyx"]] as const) {
+      for (const path of files(join(messaging, dir))) {
+        const imports = specifiers(readFileSync(path, "utf8"));
+        // The shared HTTP client under telephony/providers/http is infrastructure, not a provider;
+        // a provider's own telephony code (its credentials, its API client) is its own.
+        const foreign = new RegExp(`providers\\/(?!${own}\\/|http\\/)[a-z]+\\/`);
+        for (const specifier of imports) expect(specifier, relative(root, path)).not.toMatch(foreign);
+      }
     }
   });
 

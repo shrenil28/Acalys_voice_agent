@@ -1,4 +1,5 @@
 import type { TelephonyProviderCredentials } from "../telephony/providers/telephony-provider-specs.js";
+import type { MessagingBindingPort } from "./messaging-binding.port.js";
 import type { SmsCapabilityContext, SmsProviderCapabilities } from "./sms-capabilities.js";
 import type {
   MessagingEndpointRef, NormalizedDeliveryEvent, NormalizedInboundSms, NormalizedSmsPriceResult, ProviderSendResult,
@@ -76,4 +77,14 @@ export interface SmsProviderAdapter {
   deliveryCallbackPath(endpoint: MessagingEndpointRef, messageId: string): string | null;
 
   getCapabilities(context: SmsCapabilityContext): SmsProviderCapabilities;
+
+  /**
+   * For a provider whose capabilities route inbound texts through a binding
+   * (`inboundRouting: "provider_binding"`): the binding operations for one account, the version of
+   * the settings the adapter requires of a binding (bumped to re-apply every one), and the route
+   * the binding's webhook comes back to. All absent for a provider that routes by the number.
+   */
+  bindings?(credentials: TelephonyProviderCredentials): MessagingBindingPort;
+  readonly bindingSettingsVersion?: string;
+  bindingWebhookPath?(bindingId: string): string;
 }

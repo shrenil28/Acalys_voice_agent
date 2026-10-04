@@ -36,6 +36,7 @@ const PREFIX = {
   usA2pCampaign: "usca",
   usTollFreeVerification: "ustf",
   messagingRegistrationOperation: "mrop",
+  messagingProviderBinding: "mpb",
   callBatch: "callb",
   callTransition: "calltr",
   callRuntimeResolution: "callrr",

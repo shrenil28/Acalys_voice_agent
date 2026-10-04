@@ -76,3 +76,16 @@ export function twilioComplianceRefusal(httpStatus: number | null, code: number 
   if (httpStatus === 429) return { code: "provider_rate_limited", retryable: true };
   return { code: "provider_rejected", retryable: false };
 }
+
+/** Twilio's documented toll-free verification enumerations (Tollfree Verification resource, retrieved 2026-10-03). */
+export const TWILIO_TOLL_FREE_ENUMS = {
+  useCaseCategories: [
+    "TWO_FACTOR_AUTHENTICATION", "ACCOUNT_NOTIFICATIONS", "CUSTOMER_CARE", "CHARITY_NONPROFIT", "DELIVERY_NOTIFICATIONS",
+    "FRAUD_ALERT_MESSAGING", "EVENTS", "HIGHER_EDUCATION", "K12", "MARKETING", "POLLING_AND_VOTING_NON_POLITICAL",
+    "POLITICAL_ELECTION_CAMPAIGNS", "PUBLIC_SERVICE_ANNOUNCEMENT", "SECURITY_ALERT",
+  ],
+  optInType: ["VERBAL", "WEB_FORM", "PAPER_FORM", "VIA_TEXT", "MOBILE_QR_CODE", "IMPORT", "IMPORT_PLEASE_REPLACE"],
+  businessRegistrationAuthority: [
+    "EIN", "CBN", "CRN", "PROVINCIAL_NUMBER", "VAT", "ACN", "ABN", "BRN", "SIREN", "SIRET", "NZBN", "USt-IdNr", "CIF", "NIF", "CNPJ", "UID", "NEQ", "OTHER",
+  ],
+} as const;

@@ -73,7 +73,29 @@ export function presentBusinessProfile(profile: typeof usMessagingBusinessProfil
   };
 }
 
-export function presentBrand(brand: typeof usA2pBrands.$inferSelect, registration: Registration) {
+/** A phone number as its last four digits only: enough to recognize, not to reuse. */
+export function maskPhone(value: string | null | undefined): string | null {
+  if (!value) return null;
+  return `••••${value.slice(-4)}`;
+}
+
+type BrandSensitiveView = {
+  ein: string | null; firstName: string | null; lastName: string | null; phone: string | null; mobilePhone: string | null;
+  email: string | null; businessContactEmail: string | null; street: string | null; city: string | null; state: string | null;
+  postalCode: string | null; altBusinessId: string | null;
+};
+
+/**
+ * A brand. For one drafted here, what the business entered -- with its tax ids masked, phones shown
+ * by their last four digits and the street address and postal code only as "provided": the
+ * dashboard confirms the draft without the API ever returning those in full.
+ */
+export function presentBrand(
+  brand: typeof usA2pBrands.$inferSelect,
+  registration: Registration,
+  sensitive: BrandSensitiveView | null = null,
+  lastOperation: Operation | null = null,
+) {
   return {
     id: brand.id,
     providerAccountId: brand.telephonyProviderAccountId,
@@ -85,6 +107,32 @@ export function presentBrand(brand: typeof usA2pBrands.$inferSelect, registratio
     tcrBrandId: brand.tcrBrandId,
     brandScore: brand.brandScore,
     origin: brand.origin,
+    draft: brand.origin === "acalys" ? {
+      entityType: brand.entityType,
+      displayName: brand.displayName,
+      companyName: brand.companyName,
+      vertical: brand.vertical,
+      website: brand.website,
+      country: brand.country,
+      stockSymbol: brand.stockSymbol,
+      stockExchange: brand.stockExchange,
+      altBusinessIdType: brand.altBusinessIdType,
+      einMasked: maskRegistrationNumber(sensitive?.ein ?? null),
+      altBusinessIdMasked: maskRegistrationNumber(sensitive?.altBusinessId ?? null),
+      firstName: sensitive?.firstName ?? null,
+      lastName: sensitive?.lastName ?? null,
+      email: sensitive?.email ?? null,
+      businessContactEmail: sensitive?.businessContactEmail ?? null,
+      phoneMasked: maskPhone(sensitive?.phone),
+      mobilePhoneMasked: maskPhone(sensitive?.mobilePhone),
+      city: sensitive?.city ?? null,
+      state: sensitive?.state ?? null,
+      streetProvided: Boolean(sensitive?.street),
+      postalCodeProvided: Boolean(sensitive?.postalCode),
+    } : null,
+    // A sole proprietor's one-time PIN: whether one was sent and what the provider last said of it.
+    otp: brand.brandType === "SOLE_PROPRIETOR" ? { requestedAt: iso(brand.otpRequestedAt), status: brand.otpStatus } : null,
+    lastOperation: presentOperation(lastOperation),
     ...presentLifecycle(registration),
   };
 }
@@ -112,6 +160,8 @@ export function presentCampaign(
     providerAccountId: campaign.telephonyProviderAccountId,
     provider: campaign.provider,
     brandId: campaign.brandId,
+    // Where the provider keeps the campaign: a messaging service, or nowhere (senders are assigned to it directly).
+    campaignContainer: campaign.campaignContainer,
     messagingServiceSid: campaign.messagingServiceSid,
     // Whether the messaging service sends each sender's inbound texts to that sender's own webhook.
     serviceUsesSenderWebhook: campaign.serviceUsesSenderWebhook,
@@ -155,7 +205,14 @@ export function maskRegistrationNumber(value: string | null): string | null {
 export function presentTollFree(
   verification: typeof usTollFreeVerifications.$inferSelect,
   registration: Registration,
-  sensitive: { businessRegistrationNumber: string | null; notificationEmail: string | null },
+  sensitive: {
+    businessRegistrationNumber: string | null;
+    notificationEmail: string | null;
+    contact?: {
+      contactFirstName?: string | null; contactLastName?: string | null; contactEmail?: string | null; contactPhone?: string | null;
+      addressLine1?: string | null; addressLine2?: string | null; city?: string | null; state?: string | null; postalCode?: string | null;
+    } | null;
+  },
   lastOperation: Operation | null,
 ) {
   return {
@@ -178,6 +235,7 @@ export function presentTollFree(
     useCaseSummary: verification.useCaseSummary,
     productionMessageSample: verification.productionMessageSample,
     optInType: verification.optInType,
+    optInWorkflow: verification.optInWorkflow,
     optInImageUrls: verification.optInImageUrls,
     messageVolume: verification.messageVolume,
     optInConfirmationMessage: verification.optInConfirmationMessage,
@@ -187,6 +245,17 @@ export function presentTollFree(
     additionalInformation: verification.additionalInformation,
     privacyPolicyUrl: verification.privacyPolicyUrl,
     termsAndConditionsUrl: verification.termsAndConditionsUrl,
+    // The business's own contact and address, for a provider whose verification carries them.
+    contact: sensitive.contact ? {
+      contactFirstName: sensitive.contact.contactFirstName ?? null,
+      contactLastName: sensitive.contact.contactLastName ?? null,
+      contactEmail: sensitive.contact.contactEmail ?? null,
+      contactPhoneMasked: maskPhone(sensitive.contact.contactPhone),
+      city: sensitive.contact.city ?? null,
+      state: sensitive.contact.state ?? null,
+      addressProvided: Boolean(sensitive.contact.addressLine1),
+      postalCodeProvided: Boolean(sensitive.contact.postalCode),
+    } : null,
     // Whether a rejected verification may be corrected and resubmitted, and until when.
     editAllowed: verification.editAllowed,
     editExpiration: iso(verification.editExpiration),

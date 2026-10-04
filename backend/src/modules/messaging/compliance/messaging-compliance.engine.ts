@@ -36,7 +36,8 @@ function ref(policy: JurisdictionMessagingPolicy): PolicyRef {
  * In order, the first refusal deciding:
  *   1. the endpoint is the organization's own;
  *   2. it is active;
- *   3. its capability can send;
+ *   3. its capability can send -- and, for a provider that routes inbound texts through a binding,
+ *      the sender is confirmed on Acalys' binding;
  *   4. the recipient has not revoked everything -- the platform's rule, which no policy can relax;
  *   5. the jurisdictions involved: the recipient's country, then the sender's;
  *   6-9. each one's policy: purpose suppression and acceptance, consent, registration, and (later)
@@ -80,6 +81,11 @@ export class MessagingComplianceEngine {
     }
     if (!capabilities.implemented || !capabilities.outbound) {
       return decide("ENDPOINT_NOT_ELIGIBLE", PLATFORM_POLICY, null, [{ code: "endpoint_outbound_unsupported" }]);
+    }
+    // A provider that delivers inbound texts through a binding: until the sender is provably on
+    // Acalys' binding, a STOP sent to it could go elsewhere and never reach the ledger.
+    if (capabilities.inboundRouting === "provider_binding" && endpoint.inboundRouteStatus !== "confirmed") {
+      return decide("ENDPOINT_NOT_ELIGIBLE", PLATFORM_POLICY, null, [{ code: "endpoint_inbound_route_unconfirmed" }], [{ action: "confirm_inbound_route" }], true);
     }
     if (consent.globallySuppressed) {
       return decide("RECIPIENT_SUPPRESSED", PLATFORM_POLICY, null, [{ code: "recipient_revoked_all" }], [{ action: "recipient_must_resubscribe" }]);

@@ -25,9 +25,10 @@ const MAX_RESPONSE_BYTES = 1_048_576;
  */
 export class ProviderApiError extends Error {
   /**
-   * The carrier's NUMERIC error code from a refusal body (Twilio's `code`, such as 21610), when
-   * it sent one. A number from a closed vocabulary, never the carrier's text: that can quote the
-   * request. Null when absent or not an integer.
+   * The carrier's NUMERIC error code from a refusal body (Twilio's `code`, such as 21610, or the
+   * first of Telnyx's `errors[].code`, such as "40300"), when it sent one. A number from a closed
+   * vocabulary, never the carrier's text: that can quote the request. Null when absent or not an
+   * integer.
    */
   public carrierCode: number | null = null;
 
@@ -113,13 +114,19 @@ export class ProviderApi {
   }
 }
 
-/** A refusal body's integer `code`, read bounded; everything else in it is discarded unread. */
+/**
+ * A refusal body's integer code, read bounded: a top-level numeric `code` (Twilio), else the first
+ * `errors[].code` written as digits (Telnyx). Everything else in it is discarded unread.
+ */
 async function carrierCodeOf(response: Response): Promise<number | null> {
   try {
     const text = await readBounded(response);
     if (!text) return null;
-    const code = (JSON.parse(text) as { code?: unknown } | null)?.code;
-    return typeof code === "number" && Number.isInteger(code) && code > 0 && code < 1_000_000 ? code : null;
+    const body = JSON.parse(text) as { code?: unknown; errors?: unknown } | null;
+    const code = body?.code;
+    if (typeof code === "number") return Number.isInteger(code) && code > 0 && code < 1_000_000 ? code : null;
+    const first = Array.isArray(body?.errors) ? (body!.errors as unknown[])[0] as { code?: unknown } | undefined : undefined;
+    return typeof first?.code === "string" && /^[1-9][0-9]{0,5}$/.test(first.code) ? Number(first.code) : null;
   } catch {
     return null;
   }

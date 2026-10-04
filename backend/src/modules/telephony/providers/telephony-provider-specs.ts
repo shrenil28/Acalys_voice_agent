@@ -208,6 +208,10 @@ const TELNYX: TelephonyProviderSpec = {
     // credential connection per credential generation; LiveKit dials sip.telnyx.com.
     sipTermination: { status: "implemented" },
     outboundVoice: { status: "implemented" },
+    // SMS phase 3B: US texts through a messaging profile Acalys owns in the account (each sender
+    // assigned to it and read back before it may send), Ed25519-signed inbound and delivery
+    // webhooks, the platform consent ledger before every send. Proven against a fake Telnyx API.
+    sms: { status: "implemented" },
   },
 };
 

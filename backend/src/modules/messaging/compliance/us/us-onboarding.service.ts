@@ -5,8 +5,9 @@ import { databaseAuthorityNow } from "../../../../common/db/authority-time.js";
 import { Database } from "../../../../common/db/database.js";
 import { isPostgresConstraint } from "../../../../common/db/postgres-error.js";
 import {
-  auditEvents, messagingEndpointRegistrations, messagingEndpoints, messagingRegistrationOperations, messagingRegistrations,
-  phoneNumbers, telephonyProviderAccounts, usA2pBrands, usA2pCampaigns, usMessagingBusinessProfiles, usTollFreeVerifications,
+  auditEvents, messagingEndpointRegistrations, messagingEndpoints, messagingProviderBindings, messagingRegistrationOperations,
+  messagingRegistrations, phoneNumbers, telephonyProviderAccounts, usA2pBrands, usA2pCampaigns, usMessagingBusinessProfiles,
+  usTollFreeVerifications,
 } from "../../../../common/db/schema.js";
 import { ApiError } from "../../../../common/errors/api-error.js";
 import { sha256Hex } from "../../../../common/security/hashing.js";
@@ -14,25 +15,31 @@ import { newId } from "../../../../common/security/ids.js";
 import { TelephonyCarrierCredentialResolver } from "../../../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
 import { ProviderApiError } from "../../../telephony/providers/http/provider-api.js";
 import { telephonyCredentialSpec } from "../../../telephony/providers/telephony-provider-specs.js";
-import { endpointById, endpointCountry, endpointRef } from "../../messaging-endpoints.js";
+import { endpointById, endpointCapabilities, endpointCountry, endpointRef } from "../../messaging-endpoints.js";
+import { SmsProviderRegistry } from "../../sms-provider-registry.js";
 import type { MessagingEndpointRef } from "../../sms-domain.js";
 import { MessagingComplianceProviderRegistry } from "../compliance-provider-registry.js";
-import type {
-  ComplianceCredentials, MessagingComplianceProvider, ProviderBrand, ProviderBusinessProfile, ProviderCampaign,
-  ProviderMessagingService, ProviderTollFreeVerification, TollFreeVerificationSubmission,
+import {
+  bindingRouteRef,
+  type BrandSubmission, type CampaignRef, type ComplianceCredentials, type MessagingComplianceProvider, type ProviderBrand,
+  type ProviderBusinessProfile, type ProviderCampaign, type ProviderMessagingService, type ProviderSender,
+  type ProviderTollFreeVerification, type SenderAssignmentState, type TollFreeBusinessContact, type TollFreeVerificationSubmission,
 } from "../compliance-provider.js";
 import { MessagingRegistrationService } from "../messaging-registration.service.js";
 import { registrationUsable, type RegistrationStatus } from "../registration-domain.js";
 import { snapshotOf } from "../messaging-registration.service.js";
 import { presentBrand, presentBusinessProfile, presentCampaign, presentTollFree } from "./us-presenters.js";
 import { resolveUnknownOperationTx, runRegistrationOperation, type OperationRow } from "./us-registration-operations.js";
-import { usTollFreeSensitiveAad } from "./us-toll-free-aad.js";
-import { validateCampaign, validateTollFree, type ValidationProblem } from "./us-registration-validation.js";
+import { usBrandSensitiveAad, usTollFreeSensitiveAad } from "./us-toll-free-aad.js";
+import {
+  validateBrand, validateCampaign, validateTollFree, type BrandDraftFacts, type TollFreeContactDraft, type ValidationProblem,
+} from "./us-registration-validation.js";
 
 type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
 type Reader = Pick<Database["db"], "select">;
 type CampaignRow = typeof usA2pCampaigns.$inferSelect;
 type TollFreeRow = typeof usTollFreeVerifications.$inferSelect;
+type BrandRow = typeof usA2pBrands.$inferSelect;
 
 export type UsActor = { readonly authType: "session" | "apiKey"; readonly actorId: string; readonly requestId: string | null };
 
@@ -81,6 +88,7 @@ export type TollFreeDraftInput = {
   readonly useCaseSummary?: string | null | undefined;
   readonly productionMessageSample?: string | null | undefined;
   readonly optInType?: string | null | undefined;
+  readonly optInWorkflow?: string | null | undefined;
   readonly optInImageUrls?: readonly string[] | undefined;
   readonly messageVolume?: string | null | undefined;
   readonly optInConfirmationMessage?: string | null | undefined;
@@ -90,7 +98,25 @@ export type TollFreeDraftInput = {
   readonly additionalInformation?: string | null | undefined;
   readonly privacyPolicyUrl?: string | null | undefined;
   readonly termsAndConditionsUrl?: string | null | undefined;
+  readonly contact?: TollFreeContactDraft | null | undefined;
 };
+
+/** A brand drafted for a provider that takes brands by API. */
+export type BrandDraftInput = {
+  readonly providerAccountId: string;
+  readonly entityType: string;
+  readonly displayName: string;
+} & { readonly [K in Exclude<keyof BrandDraftFacts, "entityType" | "displayName">]?: string | null | undefined };
+
+/** What a drafted brand keeps encrypted: tax ids, the owner's and contact's names, e-mails, phones and address. */
+type BrandSensitive = Pick<BrandDraftFacts,
+  "ein" | "firstName" | "lastName" | "phone" | "mobilePhone" | "email" | "businessContactEmail" | "street" | "city" | "state" | "postalCode" | "altBusinessId">;
+const BRAND_SENSITIVE_KEYS: readonly (keyof BrandSensitive)[] = [
+  "ein", "firstName", "lastName", "phone", "mobilePhone", "email", "businessContactEmail", "street", "city", "state", "postalCode", "altBusinessId",
+];
+
+/** What a toll-free verification keeps encrypted. */
+type TollFreeSensitive = { businessRegistrationNumber: string | null; notificationEmail: string | null; contact: TollFreeContactDraft | null };
 
 /** A provider read or write that did not answer: a typed, retryable refusal, never the provider's text. */
 function providerUnavailable(error: unknown): ApiError {
@@ -130,6 +156,7 @@ export class UsMessagingOnboardingService {
     private readonly credentials: TelephonyCarrierCredentialResolver,
     private readonly providers: MessagingComplianceProviderRegistry,
     private readonly registrations: MessagingRegistrationService,
+    private readonly smsProviders: SmsProviderRegistry,
   ) {}
 
   // ---------------------------------------------------------------------------------------------
@@ -156,20 +183,27 @@ export class UsMessagingOnboardingService {
   async syncAccount(orgId: string, accountId: string, actor: UsActor) {
     const context = await this.accountContext(orgId, accountId);
     const { provider, credentials } = context;
+    const capabilities = provider.capabilities;
     let profiles: ProviderBusinessProfile[];
     let brands: ProviderBrand[];
-    let services: ProviderMessagingService[];
-    const campaignsByService = new Map<string, ProviderCampaign[]>();
-    const sendersByService = new Map<string, string[]>();
+    // Every campaign the account shows, with its container (when the provider keeps one) and the senders assigned to it.
+    const found: Array<{ campaign: ProviderCampaign; service: ProviderMessagingService | null; senders: string[] }> = [];
     try {
-      profiles = await provider.listBusinessProfiles(credentials);
+      profiles = capabilities.businessProfile === "discover" ? await provider.listBusinessProfiles(credentials) : [];
       brands = await provider.listBrands(credentials);
-      services = await provider.listMessagingServices(credentials);
-      for (const service of services) {
-        const campaigns = await provider.listCampaigns(credentials, service.sid);
-        if (campaigns.length === 0) continue;
-        campaignsByService.set(service.sid, campaigns);
-        sendersByService.set(service.sid, await provider.listServiceSenders(credentials, service.sid));
+      if (capabilities.campaignContainer === "messaging_service") {
+        const services = await this.containers(provider).listMessagingServices!(credentials);
+        for (const service of services) {
+          for (const campaign of await provider.listCampaigns(credentials, { messagingServiceSid: service.sid })) {
+            found.push({ campaign, service, senders: await provider.listCampaignSenders(credentials, campaignRefOf(campaign)) });
+          }
+        }
+      } else {
+        for (const brand of brands) {
+          for (const campaign of await provider.listCampaigns(credentials, { brandSid: brand.sid })) {
+            found.push({ campaign, service: null, senders: await provider.listCampaignSenders(credentials, campaignRefOf(campaign)) });
+          }
+        }
       }
     } catch (error) {
       throw providerUnavailable(error);
@@ -187,7 +221,9 @@ export class UsMessagingOnboardingService {
         if (!sender) continue;
         senders.set(endpoint.id, sender.resourceId);
         if (endpoint.senderClass === "toll_free") {
-          tollFreeByEndpoint.set(endpoint.id, await provider.listTollFreeVerifications(credentials, { senderResourceId: sender.resourceId }));
+          tollFreeByEndpoint.set(endpoint.id, await provider.listTollFreeVerifications(credentials, {
+            senderResourceId: sender.resourceId, tollfreeNumber: endpoint.address,
+          }));
         }
       }
     } catch (error) {
@@ -207,19 +243,16 @@ export class UsMessagingOnboardingService {
         brandIds.set(brand.sid, await this.upsertBrandTx(tx, orgId, context, brand, profileId, actor));
         summary.brands += 1;
       }
-      for (const service of services) {
-        for (const campaign of campaignsByService.get(service.sid) ?? []) {
-          const brandId = campaign.brandSid ? brandIds.get(campaign.brandSid) : undefined;
-          // A campaign on a brand this account does not have is not this business's to rely on.
-          if (!brandId) { summary.campaignsSkipped += 1; continue; }
-          const campaignRow = await this.upsertCampaignTx(tx, orgId, context, service, campaign, brandId, actor);
-          summary.campaigns += 1;
-          const pooled = sendersByService.get(service.sid) ?? [];
-          for (const endpoint of endpoints) {
-            const resourceId = senders.get(endpoint.id);
-            if (!resourceId || !pooled.includes(resourceId)) continue;
-            if (await this.confirmSenderTx(tx, orgId, endpoint, campaignRow.registrationId, resourceId, actor)) summary.sendersConfirmed += 1;
-          }
+      for (const { campaign, service, senders: assigned } of found) {
+        const brandId = campaign.brandSid ? brandIds.get(campaign.brandSid) : undefined;
+        // A campaign on a brand this account does not have is not this business's to rely on.
+        if (!brandId) { summary.campaignsSkipped += 1; continue; }
+        const campaignRow = await this.upsertCampaignTx(tx, orgId, context, service, campaign, brandId, actor);
+        summary.campaigns += 1;
+        for (const endpoint of endpoints) {
+          const resourceId = senders.get(endpoint.id);
+          if (!resourceId || !assigned.includes(resourceId)) continue;
+          if (await this.confirmSenderTx(tx, orgId, endpoint, campaignRow.registrationId, resourceId, actor)) summary.sendersConfirmed += 1;
         }
       }
       for (const endpoint of endpoints) {
@@ -272,7 +305,11 @@ export class UsMessagingOnboardingService {
     )).limit(1);
     if (existing) {
       await this.registrations.applyProviderStatusTx(tx, existing.registrationId, orgId, brand);
-      await tx.update(usA2pBrands).set({ ...fields, updatedAt: new Date() }).where(eq(usA2pBrands.id, existing.id));
+      // A brand drafted here keeps what the business entered; the provider's facts are added beside it.
+      await tx.update(usA2pBrands).set({
+        ...(existing.origin === "acalys" ? { identityStatus: brand.identityStatus, tcrBrandId: brand.tcrBrandId, brandScore: brand.brandScore } : fields),
+        updatedAt: new Date(),
+      }).where(eq(usA2pBrands.id, existing.id));
       return existing.id;
     }
     const registration = await this.registrations.createFromProviderTx(tx, {
@@ -288,19 +325,25 @@ export class UsMessagingOnboardingService {
     return id;
   }
 
-  /** A campaign the provider shows, recorded or refreshed; a local draft submitted for that service is the same campaign. */
+  /**
+   * A campaign the provider shows, recorded or refreshed. The same campaign as a local row: the
+   * draft submitted on that container (a provider that keeps campaigns in one), the row with that
+   * campaign id, or the draft whose reference the provider echoes back.
+   */
   async upsertCampaignTx(
-    tx: Transaction, orgId: string, context: AccountContext, service: ProviderMessagingService, campaign: ProviderCampaign, brandId: string,
+    tx: Transaction, orgId: string, context: AccountContext, service: ProviderMessagingService | null, campaign: ProviderCampaign, brandId: string,
     actor: UsActor,
   ): Promise<CampaignRow> {
     const provided = {
-      campaignSid: campaign.sid, messagingServiceSid: campaign.messagingServiceSid, serviceUsesSenderWebhook: service.useInboundWebhookOnNumber,
+      campaignSid: campaign.sid, messagingServiceSid: campaign.messagingServiceSid, serviceUsesSenderWebhook: service?.useInboundWebhookOnNumber ?? null,
       tcrCampaignId: campaign.tcrCampaignId, providerAccountRef: context.accountRef,
     };
-    const [existing] = await tx.select().from(usA2pCampaigns).where(and(
-      eq(usA2pCampaigns.orgId, orgId), eq(usA2pCampaigns.telephonyProviderAccountId, context.accountId),
-      eq(usA2pCampaigns.messagingServiceSid, campaign.messagingServiceSid),
-    )).limit(1);
+    const sameAccount = [eq(usA2pCampaigns.orgId, orgId), eq(usA2pCampaigns.telephonyProviderAccountId, context.accountId)];
+    const [existing] = await tx.select().from(usA2pCampaigns).where(and(...sameAccount, or(
+      ...(campaign.messagingServiceSid ? [eq(usA2pCampaigns.messagingServiceSid, campaign.messagingServiceSid)] : []),
+      eq(usA2pCampaigns.campaignSid, campaign.sid),
+      ...(campaign.referenceId && /^usca_[0-9a-z]{26}$/.test(campaign.referenceId) ? [and(eq(usA2pCampaigns.id, campaign.referenceId), isNull(usA2pCampaigns.campaignSid))] : []),
+    ))).limit(1);
     if (existing) {
       await this.registrations.applyProviderStatusTx(tx, existing.registrationId, orgId, { ...campaign, externalId: campaign.sid });
       const [row] = await tx.update(usA2pCampaigns).set({ ...provided, updatedAt: new Date() }).where(eq(usA2pCampaigns.id, existing.id)).returning();
@@ -314,6 +357,7 @@ export class UsMessagingOnboardingService {
     const [row] = await tx.insert(usA2pCampaigns).values({
       id: newId("usA2pCampaign"), orgId, registrationId: registration.id, provider: context.providerKey,
       telephonyProviderAccountId: context.accountId, brandId, origin: "discovered",
+      campaignContainer: context.provider.capabilities.campaignContainer,
       // A use case the provider did not state is not guessed: `UNSPECIFIED` never matches a purpose.
       useCase: campaign.useCase && /^[A-Z0-9_]{2,64}$/.test(campaign.useCase) ? campaign.useCase : "UNSPECIFIED",
       description: campaign.description, messageFlow: campaign.messageFlow, messageSamples: [...campaign.messageSamples],
@@ -397,10 +441,9 @@ export class UsMessagingOnboardingService {
   }
 
   async listBrands(orgId: string) {
-    const rows = await this.database.db.select({ brand: usA2pBrands, registration: messagingRegistrations }).from(usA2pBrands)
-      .innerJoin(messagingRegistrations, eq(messagingRegistrations.id, usA2pBrands.registrationId))
+    const rows = await this.database.db.select().from(usA2pBrands)
       .where(eq(usA2pBrands.orgId, orgId)).orderBy(desc(usA2pBrands.createdAt)).limit(200);
-    return { items: rows.map(({ brand, registration }) => presentBrand(brand, registration)) };
+    return { items: await Promise.all(rows.map((brand) => this.presentBrandRow(this.database.db, brand))) };
   }
 
   async listCampaigns(orgId: string) {
@@ -433,14 +476,19 @@ export class UsMessagingOnboardingService {
     const cacheKey = `${orgId}:${brand.id}`;
     const cached = this.useCaseCache.get(cacheKey);
     if (cached && cached.expires > Date.now()) return { brandId, useCases: cached.codes };
+    if (!brand.brandRegistrationSid) throw new ApiError(409, "US_A2P_BRAND_NOT_SUBMITTED", "Submit the brand before choosing a use case.");
     const context = await this.accountContext(orgId, brand.telephonyProviderAccountId);
     let codes: string[];
     try {
-      const services = await context.provider.listMessagingServices(context.credentials);
-      if (services.length === 0) {
-        throw new ApiError(409, "US_USE_CASES_UNAVAILABLE", "The provider lists use cases through a messaging service, and this account has none yet.");
+      let messagingServiceSid: string | null = null;
+      if (context.provider.capabilities.campaignContainer === "messaging_service") {
+        const services = await this.containers(context.provider).listMessagingServices!(context.credentials);
+        if (services.length === 0) {
+          throw new ApiError(409, "US_USE_CASES_UNAVAILABLE", "The provider lists use cases through a messaging service, and this account has none yet.");
+        }
+        messagingServiceSid = services[0]!.sid;
       }
-      codes = await context.provider.listCampaignUseCases(context.credentials, services[0]!.sid, brand.brandRegistrationSid);
+      codes = await context.provider.listCampaignUseCases(context.credentials, { brandSid: brand.brandRegistrationSid, messagingServiceSid });
     } catch (error) {
       if (error instanceof ApiError) throw error;
       throw providerUnavailable(error);
@@ -455,6 +503,11 @@ export class UsMessagingOnboardingService {
 
   async createCampaignDraft(orgId: string, input: CampaignDraftInput, actor: UsActor) {
     const brand = await this.brandOrThrow(this.database.db, orgId, input.brandId);
+    // A provider with no compliance integration cannot register anything: refused with its typed error.
+    const container = this.providers.get(brand.provider).capabilities.campaignContainer;
+    if (container !== "messaging_service" && input.messagingServiceSid) {
+      throw new ApiError(422, "US_A2P_SERVICE_NOT_APPLICABLE", "This provider keeps no messaging service for a campaign; leave it empty.");
+    }
     return this.database.db.transaction(async (tx) => {
       const [registration] = await tx.insert(messagingRegistrations).values({
         id: newId("messagingRegistration"), orgId, registrationType: "us_a2p_campaign", jurisdiction: "US",
@@ -466,7 +519,7 @@ export class UsMessagingOnboardingService {
         [campaign] = await tx.insert(usA2pCampaigns).values({
           id: newId("usA2pCampaign"), orgId, registrationId: registration!.id, provider: brand.provider,
           telephonyProviderAccountId: brand.telephonyProviderAccountId, brandId: brand.id, origin: "acalys",
-          ...this.campaignFields(input), useCase: input.useCase,
+          campaignContainer: container, ...this.campaignFields(input), useCase: input.useCase,
         }).returning() as [CampaignRow];
       } catch (error) {
         if (isPostgresConstraint(error, "23505", "us_a2p_campaigns_service_idx")) {
@@ -486,6 +539,9 @@ export class UsMessagingOnboardingService {
       if (registration.status !== "draft") {
         throw new ApiError(409, "US_REGISTRATION_NOT_EDITABLE", "Only a draft can be changed; a submitted campaign is the provider's to review.");
       }
+      if (campaign.campaignContainer !== "messaging_service" && input.messagingServiceSid) {
+        throw new ApiError(422, "US_A2P_SERVICE_NOT_APPLICABLE", "This provider keeps no messaging service for a campaign; leave it empty.");
+      }
       const [updated] = await tx.update(usA2pCampaigns).set({ ...this.campaignFields({ ...this.draftOf(campaign), ...input }), updatedAt: new Date() })
         .where(eq(usA2pCampaigns.id, campaign.id)).returning();
       await this.auditTx(tx, orgId, actor, "messaging_us.campaign_draft_updated", registration.id, "messaging_registration", {});
@@ -495,12 +551,16 @@ export class UsMessagingOnboardingService {
 
   /**
    * Submit a draft campaign to the provider -- a paid, reviewed registration, so only on an explicit
-   * request that acknowledges the fees, with an Idempotency-Key. Upstream must be ready first (an
-   * approved brand by a verified source), and the draft must be complete under the rules in force
-   * now. A messaging service is created first when the draft names none, set so each sender's own
-   * inbound webhook keeps receiving its texts.
+   * request that acknowledges the fees (and the provider's campaign terms, where it asks), with an
+   * Idempotency-Key. Upstream must be ready first (an approved brand by a verified source), and the
+   * draft must be complete under the rules in force now and the provider's own. For a provider that
+   * keeps campaigns in a messaging service, one is created first when the draft names none, set so
+   * each sender's own inbound webhook keeps receiving its texts. Where the provider takes Acalys'
+   * own reference, the campaign row id goes with it, so a lost answer is found again exactly.
    */
-  async submitCampaign(orgId: string, id: string, input: { idempotencyKey: string; acknowledgeFees: boolean }, actor: UsActor) {
+  async submitCampaign(
+    orgId: string, id: string, input: { idempotencyKey: string; acknowledgeFees: boolean; acknowledgeProviderTerms?: boolean | undefined }, actor: UsActor,
+  ) {
     const campaign = await this.campaignOrThrow(this.database.db, orgId, id);
     const registration = await this.registrationOf(this.database.db, orgId, campaign.registrationId);
     if (registration.status !== "draft") {
@@ -511,60 +571,69 @@ export class UsMessagingOnboardingService {
     const brand = await this.brandOrThrow(this.database.db, orgId, campaign.brandId);
     const brandRegistration = await this.registrationOf(this.database.db, orgId, brand.registrationId);
     const now = await databaseAuthorityNow(this.database.db);
-    if (!registrationUsable(snapshotOf(brandRegistration), now)) {
+    if (!brand.brandRegistrationSid || !registrationUsable(snapshotOf(brandRegistration), now)) {
       throw new ApiError(409, "US_A2P_BRAND_APPROVAL_REQUIRED", "The brand must be approved by the provider before a campaign can be submitted.", {
         brandStatus: brandRegistration.status,
       });
     }
-    const problems = validateCampaign({ ...this.draftOf(campaign), messageSamples: campaign.messageSamples }, now);
+    const providerIntegration = this.providers.get(campaign.provider);
+    const problems = validateCampaign({ ...this.draftOf(campaign), messageSamples: campaign.messageSamples }, now, providerIntegration.requirements);
     if (problems.length > 0) throw invalid("US_A2P_CAMPAIGN_INCOMPLETE", "This campaign is not complete enough to submit.", problems);
     if (!input.acknowledgeFees) {
       throw new ApiError(422, "US_REGISTRATION_FEES_NOT_ACKNOWLEDGED", "Submitting a campaign incurs the provider's registration fees; acknowledge them to submit.");
     }
+    if (providerIntegration.capabilities.campaignTermsAcknowledgement && input.acknowledgeProviderTerms !== true) {
+      throw new ApiError(422, "US_PROVIDER_TERMS_NOT_ACKNOWLEDGED", "The provider asks the business to accept its campaign terms; acknowledge them to submit.");
+    }
     const context = await this.accountContext(orgId, campaign.telephonyProviderAccountId);
 
     let serviceSid = campaign.messagingServiceSid;
-    if (!serviceSid) {
-      const outcome = await runRegistrationOperation(this.database.db, {
-        orgId, registrationId: registration.id, endpointId: null, provider: context.providerKey, providerAccountId: context.accountId,
-        operation: "create_messaging_service", actorId: actor.actorId, idempotencyKey: `${input.idempotencyKey}:service`, request: { id },
-      }, () => context.provider.createMessagingService(context.credentials, { friendlyName: serviceName(registration.id) }),
-      async (tx, _operation, result) => {
-        if (result.type === "succeeded") {
-          await tx.update(usA2pCampaigns).set({ messagingServiceSid: result.value.sid, serviceUsesSenderWebhook: result.value.useInboundWebhookOnNumber, updatedAt: new Date() })
-            .where(eq(usA2pCampaigns.id, campaign.id));
-        }
-      }, (value) => value.sid);
-      serviceSid = outcome.operation.providerResourceId;
+    if (campaign.campaignContainer === "messaging_service") {
+      const containers = this.containers(context.provider);
       if (!serviceSid) {
-        // Refused: say so. Unknown: the journal shows it, and reconciliation settles it before another try.
-        if (outcome.operation.state === "refused") throw this.operationFailure(outcome.operation, "creating the messaging service");
-        return this.getCampaign(orgId, id);
-      }
-    } else {
-      // A service the business chose: it must carry no other campaign and keep senders' own webhooks.
-      let service: ProviderMessagingService | null;
-      try {
-        service = await context.provider.getMessagingService(context.credentials, serviceSid);
-      } catch (error) {
-        throw providerUnavailable(error);
-      }
-      if (!service) throw new ApiError(409, "US_A2P_SERVICE_NOT_FOUND", "The messaging service is not on this provider account.");
-      if (service.hasRegisteredCampaign) throw new ApiError(409, "US_A2P_SERVICE_HAS_CAMPAIGN", "That messaging service already has a campaign.");
-      if (!service.useInboundWebhookOnNumber) {
-        throw new ApiError(409, "US_A2P_SERVICE_OVERRIDES_INBOUND",
-          "That messaging service sends inbound texts to its own webhook, which would stop texts reaching Acalys. Set it to use each sender's webhook.");
+        const outcome = await runRegistrationOperation(this.database.db, {
+          orgId, registrationId: registration.id, endpointId: null, provider: context.providerKey, providerAccountId: context.accountId,
+          operation: "create_messaging_service", actorId: actor.actorId, idempotencyKey: `${input.idempotencyKey}:service`, request: { id },
+        }, () => containers.createMessagingService!(context.credentials, { friendlyName: serviceName(registration.id) }),
+        async (tx, _operation, result) => {
+          if (result.type === "succeeded") {
+            await tx.update(usA2pCampaigns).set({ messagingServiceSid: result.value.sid, serviceUsesSenderWebhook: result.value.useInboundWebhookOnNumber, updatedAt: new Date() })
+              .where(eq(usA2pCampaigns.id, campaign.id));
+          }
+        }, (value) => value.sid);
+        serviceSid = outcome.operation.providerResourceId;
+        if (!serviceSid) {
+          // Refused: say so. Unknown: the journal shows it, and reconciliation settles it before another try.
+          if (outcome.operation.state === "refused") throw this.operationFailure(outcome.operation, "creating the messaging service");
+          return this.getCampaign(orgId, id);
+        }
+      } else {
+        // A service the business chose: it must carry no other campaign and keep senders' own webhooks.
+        let service: ProviderMessagingService | null;
+        try {
+          service = await containers.getMessagingService!(context.credentials, serviceSid);
+        } catch (error) {
+          throw providerUnavailable(error);
+        }
+        if (!service) throw new ApiError(409, "US_A2P_SERVICE_NOT_FOUND", "The messaging service is not on this provider account.");
+        if (service.hasRegisteredCampaign) throw new ApiError(409, "US_A2P_SERVICE_HAS_CAMPAIGN", "That messaging service already has a campaign.");
+        if (!service.useInboundWebhookOnNumber) {
+          throw new ApiError(409, "US_A2P_SERVICE_OVERRIDES_INBOUND",
+            "That messaging service sends inbound texts to its own webhook, which would stop texts reaching Acalys. Set it to use each sender's webhook.");
+        }
       }
     }
 
     const current = await this.campaignOrThrow(this.database.db, orgId, id);
     const submission = {
-      messagingServiceSid: serviceSid, brandSid: brand.brandRegistrationSid, useCase: current.useCase, description: current.description!,
+      messagingServiceSid: current.campaignContainer === "messaging_service" ? serviceSid : null,
+      brandSid: brand.brandRegistrationSid, useCase: current.useCase, description: current.description!,
       messageFlow: current.messageFlow!, messageSamples: current.messageSamples, hasEmbeddedLinks: current.hasEmbeddedLinks!,
       hasEmbeddedPhone: current.hasEmbeddedPhone!, optInMessage: current.optInMessage, optOutMessage: current.optOutMessage,
       helpMessage: current.helpMessage, optInKeywords: current.optInKeywords, optOutKeywords: current.optOutKeywords,
       helpKeywords: current.helpKeywords, subscriberOptIn: current.subscriberOptIn, ageGated: current.ageGated,
       directLending: current.directLending, privacyPolicyUrl: current.privacyPolicyUrl, termsAndConditionsUrl: current.termsAndConditionsUrl,
+      referenceId: current.id, providerTermsAccepted: input.acknowledgeProviderTerms === true,
     };
     const outcome = await runRegistrationOperation(this.database.db, {
       orgId, registrationId: registration.id, endpointId: null, provider: context.providerKey, providerAccountId: context.accountId,
@@ -583,8 +652,9 @@ export class UsMessagingOnboardingService {
 
   async recordSubmittedCampaignTx(tx: Transaction, orgId: string, campaign: CampaignRow, provided: ProviderCampaign, context: AccountContext) {
     await tx.update(usA2pCampaigns).set({
-      campaignSid: provided.sid, messagingServiceSid: provided.messagingServiceSid, tcrCampaignId: provided.tcrCampaignId,
-      providerAccountRef: context.accountRef, submittedAt: new Date(), updatedAt: new Date(),
+      campaignSid: provided.sid,
+      ...(campaign.campaignContainer === "messaging_service" ? { messagingServiceSid: provided.messagingServiceSid } : {}),
+      tcrCampaignId: provided.tcrCampaignId, providerAccountRef: context.accountRef, submittedAt: new Date(), updatedAt: new Date(),
     }).where(eq(usA2pCampaigns.id, campaign.id));
     // The customer's submission is now the provider's record: its status is the provider's word.
     await this.registrations.applyProviderStatusTx(tx, campaign.registrationId, orgId, {
@@ -594,14 +664,15 @@ export class UsMessagingOnboardingService {
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Senders: attach a 10DLC sender to its campaign's messaging service, and confirm it
+  // Senders: assign a 10DLC sender to its campaign, and confirm it by read-back
   // ---------------------------------------------------------------------------------------------
 
   /**
-   * Put a sender in its campaign's messaging service -- a change on the provider, so explicit and
-   * idempotent. The sender must be this organization's US long code on the campaign's own provider
-   * account, in no other campaign (a sender belongs to one messaging service). Ready only once read
-   * back from the provider -- and only if the sender's inbound route still reaches Acalys.
+   * Assign a sender to its campaign -- a change on the provider, so explicit and idempotent: into the
+   * campaign's messaging service (a provider that keeps one), or to the campaign directly. The sender
+   * must be this organization's US long code on the campaign's own provider account, in no other
+   * campaign (one sender, one campaign), and its inbound texts must already reach Acalys. Confirmed
+   * only once read back from the provider -- and only while that inbound route is still Acalys'.
    */
   async attachSender(orgId: string, campaignId: string, input: { endpointId: string; idempotencyKey: string }, actor: UsActor) {
     const campaign = await this.campaignOrThrow(this.database.db, orgId, campaignId);
@@ -614,7 +685,8 @@ export class UsMessagingOnboardingService {
     if (endpoint.provider !== campaign.provider || endpoint.providerAccountId !== campaign.telephonyProviderAccountId) {
       throw new ApiError(422, "US_REGISTRATION_ACCOUNT_MISMATCH", "This sender is on another provider account than the campaign.");
     }
-    if (!campaign.campaignSid || !campaign.messagingServiceSid || !["submitted", "pending", "approved"].includes(registration.status)) {
+    const ref = campaignRefOfRow(campaign);
+    if (!ref || !["submitted", "pending", "approved"].includes(registration.status)) {
       throw new ApiError(409, "US_A2P_CAMPAIGN_NOT_SUBMITTED", "Submit the campaign before attaching senders to it.");
     }
     const [other] = await this.database.db.select().from(messagingEndpointRegistrations).where(and(
@@ -627,77 +699,97 @@ export class UsMessagingOnboardingService {
     if (await this.isReplay(orgId, registration.id, input.idempotencyKey)) return this.getCampaign(orgId, campaignId);
     await this.assertNothingInFlight(orgId, registration.id, ["attach_sender", "detach_sender"], [input.idempotencyKey], endpoint.id);
     const context = await this.accountContext(orgId, campaign.telephonyProviderAccountId);
-    const [number] = endpoint.phoneNumberId
-      ? await this.database.db.select({ ownedSmsUrl: phoneNumbers.carrierOwnedSmsUrl }).from(phoneNumbers)
-        .where(and(eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, endpoint.phoneNumberId))).limit(1)
-      : [];
-    let sender;
-    let service;
+    const expected = await this.expectedInboundRoute(endpoint);
+    if (expected.kind === "unconfirmed") {
+      throw new ApiError(409, "US_SENDER_INBOUND_ROUTE_NOT_READY",
+        "This sender is not confirmed on Acalys' messaging route yet, so replies such as STOP might not reach Acalys. Wait for it, then attach it.");
+    }
+    let sender: ProviderSender | null;
+    let service: ProviderMessagingService | null = null;
     try {
       sender = await context.provider.findSender(context.credentials, endpoint.address);
-      service = await context.provider.getMessagingService(context.credentials, campaign.messagingServiceSid);
+      if (ref.messagingServiceSid) service = await this.containers(context.provider).getMessagingService!(context.credentials, ref.messagingServiceSid);
     } catch (error) {
       throw providerUnavailable(error);
     }
     if (!sender) throw new ApiError(409, "US_SENDER_NOT_IN_ACCOUNT", "The provider account does not hold this number.");
-    if (!service) throw new ApiError(409, "US_A2P_SERVICE_NOT_FOUND", "The campaign's messaging service is not on this provider account.");
-    if (!service.useInboundWebhookOnNumber) {
+    if (ref.messagingServiceSid && !service) throw new ApiError(409, "US_A2P_SERVICE_NOT_FOUND", "The campaign's messaging service is not on this provider account.");
+    if (service && !service.useInboundWebhookOnNumber) {
       throw new ApiError(409, "US_A2P_SERVICE_OVERRIDES_INBOUND",
         "The campaign's messaging service sends inbound texts to its own webhook, which would stop texts reaching Acalys. Set it to use each sender's webhook.");
     }
+    const found = sender;
 
     await this.database.db.insert(messagingEndpointRegistrations).values({
       orgId, endpointId: endpoint.id, registrationId: registration.id, registrationType: "us_a2p_campaign", createdBy: actor.actorId,
-      assignmentStatus: "pending", assignmentResourceId: sender.resourceId,
+      assignmentStatus: "pending", assignmentResourceId: found.resourceId,
     }).onConflictDoUpdate({
       target: [messagingEndpointRegistrations.endpointId, messagingEndpointRegistrations.registrationId],
-      set: { assignmentStatus: "pending", assignmentResourceId: sender.resourceId, assignmentFailureCode: null },
+      set: { assignmentStatus: "pending", assignmentResourceId: found.resourceId, assignmentFailureCode: null },
     });
     const outcome = await runRegistrationOperation(this.database.db, {
       orgId, registrationId: registration.id, endpointId: endpoint.id, provider: context.providerKey, providerAccountId: context.accountId,
       operation: "attach_sender", actorId: actor.actorId, idempotencyKey: input.idempotencyKey, request: { endpointId: endpoint.id },
-    }, () => context.provider.attachSender(context.credentials, campaign.messagingServiceSid!, sender.resourceId), async (tx, operation, result) => {
+    }, () => context.provider.assignSender(context.credentials, ref, found), async (tx, operation, result) => {
       if (result.type === "refused") {
-        // Already in the service is the outcome asked for; anything else failed.
         await this.setAssignmentTx(tx, endpoint.id, registration.id, "failed", result.code);
       }
       await this.auditTx(tx, orgId, actor, "messaging_us.sender_attached", registration.id, "messaging_registration", {
         endpointId: endpoint.id, outcome: operation.state, failureCode: operation.failureCode,
       });
-    }, () => sender.resourceId);
+    }, () => found.resourceId);
     if (outcome.kind === "performed" && outcome.result.type !== "refused") {
-      const present = await this.verifyAssignment(orgId, context, endpoint, registration.id, campaign.messagingServiceSid, sender.resourceId, number?.ownedSmsUrl ?? null);
-      // A lost answer whose effect the read-back proves is no longer unknown.
-      if (outcome.result.type === "outcome_unknown" && present) {
-        await this.database.db.transaction((tx) => resolveUnknownOperationTx(tx, outcome.operation.id, { resourceId: sender.resourceId }));
+      const observed = await this.verifyAssignment(orgId, context, endpoint, registration.id, ref, found);
+      // A lost answer whose effect the read-back proves (assigned, or accepted and pending) is no longer unknown.
+      if (outcome.result.type === "outcome_unknown" && (observed === "assigned" || observed === "pending")) {
+        await this.database.db.transaction((tx) => resolveUnknownOperationTx(tx, outcome.operation.id, { resourceId: found.resourceId }));
       }
     }
     return this.getCampaign(orgId, campaignId);
   }
 
   /**
-   * Read back where the sender is: in the campaign's service, and still answering inbound texts at
-   * Acalys' route (its own webhook, no messaging application in front of it). Only then confirmed.
+   * The inbound route a sender must still show for Acalys to receive its texts: the binding Acalys
+   * confirmed it on (a provider that routes by binding), or the URL Acalys wrote on the number, or
+   * nothing to compare (a number whose route Acalys never wrote).
+   */
+  async expectedInboundRoute(endpoint: MessagingEndpointRef): Promise<{ kind: "route"; ref: string | null } | { kind: "unconfirmed" }> {
+    if (endpoint.providerBindingId || endpointCapabilities(this.smsProviders, endpoint).inboundRouting === "provider_binding") {
+      if (endpoint.inboundRouteStatus !== "confirmed" || !endpoint.providerBindingId) return { kind: "unconfirmed" };
+      const [binding] = await this.database.db.select({ remoteId: messagingProviderBindings.remoteId }).from(messagingProviderBindings)
+        .where(and(eq(messagingProviderBindings.orgId, endpoint.orgId), eq(messagingProviderBindings.id, endpoint.providerBindingId))).limit(1);
+      return binding?.remoteId ? { kind: "route", ref: bindingRouteRef(binding.remoteId) } : { kind: "unconfirmed" };
+    }
+    if (!endpoint.phoneNumberId) return { kind: "route", ref: null };
+    const [number] = await this.database.db.select({ ownedSmsUrl: phoneNumbers.carrierOwnedSmsUrl }).from(phoneNumbers)
+      .where(and(eq(phoneNumbers.orgId, endpoint.orgId), eq(phoneNumbers.id, endpoint.phoneNumberId))).limit(1);
+    return { kind: "route", ref: number?.ownedSmsUrl ?? null };
+  }
+
+  /**
+   * Read back where the sender is: assigned to the campaign (in its service, or directly), and still
+   * answering inbound texts at Acalys' route. Only then confirmed; accepted but not yet in place
+   * stays pending; refused by the provider, or on another campaign, fails.
    */
   async verifyAssignment(
-    orgId: string, context: AccountContext, endpoint: MessagingEndpointRef, registrationId: string, serviceSid: string, resourceId: string,
-    ownedSmsUrl: string | null,
-  ): Promise<boolean> {
-    let pooled: string[];
-    let sender;
-    let service;
+    orgId: string, context: AccountContext, endpoint: MessagingEndpointRef, registrationId: string, ref: CampaignRef, sender: ProviderSender,
+  ): Promise<SenderAssignmentState["state"] | null> {
+    let state: SenderAssignmentState;
+    let current: ProviderSender | null;
+    let service: ProviderMessagingService | null = null;
     try {
-      pooled = await context.provider.listServiceSenders(context.credentials, serviceSid);
-      sender = await context.provider.findSender(context.credentials, endpoint.address);
-      service = await context.provider.getMessagingService(context.credentials, serviceSid);
+      state = await context.provider.senderAssignment(context.credentials, ref, sender);
+      current = await context.provider.findSender(context.credentials, endpoint.address);
+      if (ref.messagingServiceSid) service = await this.containers(context.provider).getMessagingService!(context.credentials, ref.messagingServiceSid);
     } catch {
-      return false; // Left pending; reconciliation confirms it.
+      return null; // Left pending; reconciliation confirms it.
     }
-    const inboundIntact = ownedSmsUrl === null
-      || (sender !== null && sender.smsApplicationId === null && sender.smsUrl === ownedSmsUrl && service?.useInboundWebhookOnNumber === true);
-    const status = !pooled.includes(resourceId) ? "pending" : inboundIntact ? "confirmed" : "failed";
-    await this.database.db.transaction((tx) => this.setAssignmentTx(tx, endpoint.id, registrationId, status, status === "failed" ? "inbound_route_changed" : null));
-    return pooled.includes(resourceId);
+    const expected = await this.expectedInboundRoute(endpoint);
+    const inboundIntact = expected.kind === "route"
+      && (expected.ref === null || (current !== null && current.inboundRouteRef === expected.ref && (ref.messagingServiceSid === null || service?.useInboundWebhookOnNumber === true)));
+    const [status, failure] = assignmentOutcome(state, inboundIntact);
+    await this.database.db.transaction((tx) => this.setAssignmentTx(tx, endpoint.id, registrationId, status, failure));
+    return state.state;
   }
 
   async setAssignmentTx(tx: Transaction, endpointId: string, registrationId: string, status: "pending" | "confirmed" | "failed" | "removed", failureCode: string | null) {
@@ -705,7 +797,7 @@ export class UsMessagingOnboardingService {
       .where(and(eq(messagingEndpointRegistrations.endpointId, endpointId), eq(messagingEndpointRegistrations.registrationId, registrationId)));
   }
 
-  /** Take a sender out of its campaign's messaging service, then unlink it. */
+  /** Take a sender off its campaign (out of its service, or unassigned), then unlink it. */
   async detachSender(orgId: string, campaignId: string, input: { endpointId: string; idempotencyKey: string }, actor: UsActor) {
     const campaign = await this.campaignOrThrow(this.database.db, orgId, campaignId);
     const [link] = await this.database.db.select().from(messagingEndpointRegistrations).where(and(
@@ -713,18 +805,21 @@ export class UsMessagingOnboardingService {
       eq(messagingEndpointRegistrations.registrationId, campaign.registrationId),
     )).limit(1);
     if (!link) throw new ApiError(404, "US_A2P_SENDER_NOT_ATTACHED", "This sender is not linked to the campaign.");
-    if (link.assignmentResourceId && campaign.messagingServiceSid) {
+    const ref = campaignRefOfRow(campaign);
+    const endpoint = await endpointById(this.database.db, orgId, input.endpointId);
+    if (link.assignmentResourceId && ref && endpoint) {
       const context = await this.accountContext(orgId, campaign.telephonyProviderAccountId);
+      const sender: ProviderSender = { resourceId: link.assignmentResourceId, address: endpoint.address, inboundRouteRef: null };
       const outcome = await runRegistrationOperation(this.database.db, {
         orgId, registrationId: campaign.registrationId, endpointId: input.endpointId, provider: context.providerKey,
         providerAccountId: context.accountId, operation: "detach_sender", actorId: actor.actorId, idempotencyKey: input.idempotencyKey,
         request: { endpointId: input.endpointId },
-      }, () => context.provider.detachSender(context.credentials, campaign.messagingServiceSid!, link.assignmentResourceId!), async () => {}, () => null);
-      // Not in the service already is the outcome asked for.
+      }, () => context.provider.unassignSender(context.credentials, ref, sender), async () => {}, () => null);
+      // Not assigned already is the outcome asked for.
       if (outcome.kind === "performed" && outcome.result.type === "refused" && outcome.result.code !== "provider_resource_not_found") {
         throw this.operationFailure(outcome.operation, "detaching the sender");
       }
-      // Unknown: the link stays until reconciliation sees whether the sender left the service.
+      // Unknown: the link stays until reconciliation sees whether the sender left the campaign.
       if (outcome.kind === "performed" && outcome.result.type === "outcome_unknown") return this.getCampaign(orgId, campaignId);
       if (outcome.kind === "replayed" && outcome.operation.state !== "succeeded") return this.getCampaign(orgId, campaignId);
     }
@@ -751,7 +846,14 @@ export class UsMessagingOnboardingService {
       throw new ApiError(409, "US_PROVIDER_ACCOUNT_REQUIRED", "Move this number onto a provider account before registering it.");
     }
     // A provider with no compliance integration cannot verify anything: refused with its typed error.
-    this.providers.get(endpoint.provider);
+    const integration = this.providers.get(endpoint.provider);
+    if (integration.capabilities.tollFreeBusinessIdentity !== "business_profile" && input.businessProfileId) {
+      throw new ApiError(422, "US_BUSINESS_PROFILE_NOT_APPLICABLE", "This provider takes the business's contact and address on the verification, not a business profile.");
+    }
+    if (integration.capabilities.tollFreeBusinessIdentity === "business_profile" && input.contact) {
+      throw new ApiError(422, "US_TFV_CONTACT_NOT_APPLICABLE", "This provider takes the business's details from its business profile.");
+    }
+    this.assertOffered(integration, { ...this.tollFreeFields(input), businessRegistrationNumber: null, notificationEmail: null, customerProfileSid: null });
     const profile = input.businessProfileId ? await this.profileOrThrow(this.database.db, orgId, input.businessProfileId) : null;
     if (profile && profile.telephonyProviderAccountId !== endpoint.providerAccountId) {
       throw new ApiError(422, "US_REGISTRATION_ACCOUNT_MISMATCH", "That business profile is on another provider account than this number.");
@@ -768,7 +870,9 @@ export class UsMessagingOnboardingService {
         endpointId: endpoint.id, tollfreeNumber: endpoint.address, origin: "acalys",
         customerProfileSid: profile?.customerProfileSid ?? null,
         ...this.tollFreeFields(input),
-        ...this.sealSensitive(orgId, id, { businessRegistrationNumber: input.businessRegistrationNumber ?? null, notificationEmail: input.notificationEmail ?? null }),
+        ...this.sealSensitive(orgId, id, {
+          businessRegistrationNumber: input.businessRegistrationNumber ?? null, notificationEmail: input.notificationEmail ?? null, contact: input.contact ?? null,
+        }),
       }).returning();
       await tx.insert(messagingEndpointRegistrations).values({
         orgId, endpointId: endpoint.id, registrationId: registration!.id, registrationType: "us_toll_free", createdBy: actor.actorId,
@@ -786,16 +890,26 @@ export class UsMessagingOnboardingService {
         throw new ApiError(409, "US_REGISTRATION_NOT_EDITABLE", "Only a draft, or a rejected verification the provider allows to be corrected, can be changed.");
       }
       const sensitive = this.openSensitive(row);
+      const integration = this.providers.get(row.provider);
+      if (integration.capabilities.tollFreeBusinessIdentity !== "business_profile" && input.businessProfileId) {
+        throw new ApiError(422, "US_BUSINESS_PROFILE_NOT_APPLICABLE", "This provider takes the business's contact and address on the verification, not a business profile.");
+      }
+      if (integration.capabilities.tollFreeBusinessIdentity === "business_profile" && input.contact) {
+        throw new ApiError(422, "US_TFV_CONTACT_NOT_APPLICABLE", "This provider takes the business's details from its business profile.");
+      }
+      const fields = this.tollFreeFields({ ...this.tollFreeDraftOf(row), ...input });
+      this.assertOffered(integration, { ...fields, businessRegistrationNumber: null, notificationEmail: null, customerProfileSid: null });
       const profile = input.businessProfileId ? await this.profileOrThrow(tx, orgId, input.businessProfileId) : null;
       if (profile && profile.telephonyProviderAccountId !== row.telephonyProviderAccountId) {
         throw new ApiError(422, "US_REGISTRATION_ACCOUNT_MISMATCH", "That business profile is on another provider account than this number.");
       }
       const [updated] = await tx.update(usTollFreeVerifications).set({
-        ...this.tollFreeFields({ ...this.tollFreeDraftOf(row), ...input }),
+        ...fields,
         ...(profile ? { customerProfileSid: profile.customerProfileSid } : {}),
         ...this.sealSensitive(orgId, row.id, {
           businessRegistrationNumber: input.businessRegistrationNumber !== undefined ? input.businessRegistrationNumber : sensitive.businessRegistrationNumber,
           notificationEmail: input.notificationEmail !== undefined ? input.notificationEmail : sensitive.notificationEmail,
+          contact: input.contact !== undefined ? (input.contact ? { ...sensitive.contact, ...input.contact } : null) : sensitive.contact,
         }),
         updatedAt: new Date(),
       }).where(eq(usTollFreeVerifications.id, row.id)).returning();
@@ -818,14 +932,17 @@ export class UsMessagingOnboardingService {
     await this.assertNothingInFlight(orgId, registration.id, ["create_toll_free_verification", "update_toll_free_verification"], [input.idempotencyKey]);
     const now = await databaseAuthorityNow(this.database.db);
     const sensitive = this.openSensitive(row);
-    const problems = validateTollFree({ ...this.tollFreeDraftOf(row), ...sensitive, customerProfileSid: row.customerProfileSid }, now);
+    const integration = this.providers.get(row.provider);
+    const problems = validateTollFree({ ...this.tollFreeDraftOf(row), ...sensitive, customerProfileSid: row.customerProfileSid }, now, integration);
     if (problems.length > 0) throw invalid("US_TFV_INCOMPLETE", "This toll-free verification is not complete enough to submit.", problems);
-    const [profile] = await this.database.db.select({ registration: messagingRegistrations }).from(usMessagingBusinessProfiles)
-      .innerJoin(messagingRegistrations, eq(messagingRegistrations.id, usMessagingBusinessProfiles.registrationId))
-      .where(and(eq(usMessagingBusinessProfiles.orgId, orgId), eq(usMessagingBusinessProfiles.telephonyProviderAccountId, row.telephonyProviderAccountId),
-        eq(usMessagingBusinessProfiles.customerProfileSid, row.customerProfileSid!))).limit(1);
-    if (!profile || !registrationUsable(snapshotOf(profile.registration), now)) {
-      throw new ApiError(409, "US_BUSINESS_PROFILE_APPROVAL_REQUIRED", "The business profile must be approved by the provider before a toll-free verification can be submitted.");
+    if (integration.capabilities.tollFreeBusinessIdentity === "business_profile") {
+      const [profile] = await this.database.db.select({ registration: messagingRegistrations }).from(usMessagingBusinessProfiles)
+        .innerJoin(messagingRegistrations, eq(messagingRegistrations.id, usMessagingBusinessProfiles.registrationId))
+        .where(and(eq(usMessagingBusinessProfiles.orgId, orgId), eq(usMessagingBusinessProfiles.telephonyProviderAccountId, row.telephonyProviderAccountId),
+          eq(usMessagingBusinessProfiles.customerProfileSid, row.customerProfileSid!))).limit(1);
+      if (!profile || !registrationUsable(snapshotOf(profile.registration), now)) {
+        throw new ApiError(409, "US_BUSINESS_PROFILE_APPROVAL_REQUIRED", "The business profile must be approved by the provider before a toll-free verification can be submitted.");
+      }
     }
     const context = await this.accountContext(orgId, row.telephonyProviderAccountId);
     let senderResourceId = row.senderResourceId;
@@ -838,24 +955,29 @@ export class UsMessagingOnboardingService {
       if (!senderResourceId) throw new ApiError(409, "US_SENDER_NOT_IN_ACCOUNT", "The provider account does not hold this number.");
     }
     const resubmission = status === "rejected" && row.verificationSid !== null;
+    const optIn = integration.requirements.tollFree.optIn.kind;
     const submission: TollFreeVerificationSubmission = {
-      senderResourceId, customerProfileSid: row.customerProfileSid!, businessName: row.businessName!, businessWebsite: row.businessWebsite!,
-      notificationEmail: sensitive.notificationEmail!, businessType: row.businessType!,
+      senderResourceId, tollfreeNumber: row.tollfreeNumber,
+      customerProfileSid: integration.capabilities.tollFreeBusinessIdentity === "business_profile" ? row.customerProfileSid : null,
+      businessName: row.businessName!, businessWebsite: row.businessWebsite!,
+      notificationEmail: sensitive.notificationEmail, businessType: row.businessType!,
       businessRegistrationNumber: sensitive.businessRegistrationNumber, businessRegistrationAuthority: row.businessRegistrationAuthority,
       businessRegistrationCountry: row.businessRegistrationCountry, doingBusinessAs: row.doingBusinessAs,
       useCaseCategories: row.useCaseCategories, useCaseSummary: row.useCaseSummary!, productionMessageSample: row.productionMessageSample!,
-      optInType: row.optInType!, optInImageUrls: row.optInImageUrls, messageVolume: row.messageVolume!,
+      optInType: optIn === "type" ? row.optInType : null, optInWorkflow: optIn === "workflow" ? row.optInWorkflow : null,
+      optInImageUrls: row.optInImageUrls, messageVolume: row.messageVolume!,
       optInConfirmationMessage: row.optInConfirmationMessage, helpMessageSample: row.helpMessageSample, optInKeywords: row.optInKeywords,
       ageGatedContent: row.ageGatedContent, additionalInformation: row.additionalInformation,
       privacyPolicyUrl: row.privacyPolicyUrl, termsAndConditionsUrl: row.termsAndConditionsUrl,
-      // Echoed back by the provider: how a submission whose answer was lost is found again.
+      contact: integration.capabilities.tollFreeBusinessIdentity === "contact_and_address" ? completeContact(sensitive.contact) : null,
+      // Echoed back by a provider that takes it: how a submission whose answer was lost is found again.
       externalReferenceId: row.id,
     };
     const outcome = await runRegistrationOperation(this.database.db, {
       orgId, registrationId: registration.id, endpointId: row.endpointId, provider: context.providerKey, providerAccountId: context.accountId,
       operation: resubmission ? "update_toll_free_verification" : "create_toll_free_verification", actorId: actor.actorId,
       // The request hash covers what is submitted, never the sensitive values themselves in clear.
-      idempotencyKey: input.idempotencyKey, request: { ...submission, notificationEmail: null, businessRegistrationNumber: null, version: row.updatedAt.toISOString() },
+      idempotencyKey: input.idempotencyKey, request: { ...submission, notificationEmail: null, businessRegistrationNumber: null, contact: null, version: row.updatedAt.toISOString() },
     }, () => (resubmission
       ? context.provider.updateTollFreeVerification(context.credentials, row.verificationSid!, submission)
       : context.provider.createTollFreeVerification(context.credentials, submission)),
@@ -877,6 +999,244 @@ export class UsMessagingOnboardingService {
       status: provided.status === "draft" || provided.status === "rejected" ? "submitted" : provided.status,
       providerStatus: provided.providerStatus, errorCodes: provided.rejectionCodes, externalId: provided.sid,
     });
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Brands drafted here, for a provider that takes brands by API; sole-proprietor PIN verification
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * Draft a brand on one of the organization's provider accounts -- no side effect anywhere. Only for
+   * a provider whose brands are registered by API; elsewhere brands are made in the provider's
+   * console and discovered. Contact, address and tax identifiers are sealed to the organization and
+   * row.
+   */
+  async createBrandDraft(orgId: string, input: BrandDraftInput, actor: UsActor) {
+    const context = await this.accountContext(orgId, input.providerAccountId);
+    const requirements = this.brandRequirements(context.provider);
+    if (!requirements.entityTypes.includes(input.entityType)) {
+      throw invalid("US_A2P_BRAND_VALUE_NOT_OFFERED", "This provider does not offer that entity type.", [{ field: "entityType", code: "not_offered_by_provider" }]);
+    }
+    return this.database.db.transaction(async (tx) => {
+      const [registration] = await tx.insert(messagingRegistrations).values({
+        id: newId("messagingRegistration"), orgId, registrationType: "us_a2p_brand", jurisdiction: "US",
+        label: `Brand ${input.displayName}`.slice(0, 120), provider: context.providerKey, telephonyProviderAccountId: context.accountId,
+        status: "draft", source: "external_portal", createdBy: actor.actorId,
+      }).returning();
+      const id = newId("usA2pBrand");
+      const [row] = await tx.insert(usA2pBrands).values({
+        id, orgId, registrationId: registration!.id, provider: context.providerKey, telephonyProviderAccountId: context.accountId,
+        providerAccountRef: context.accountRef, origin: "acalys", brandType: input.entityType,
+        ...this.brandFields(input), ...this.sealBrand(orgId, id, this.brandSensitiveOf(input)),
+      }).returning();
+      await this.auditTx(tx, orgId, actor, "messaging_us.brand_drafted", registration!.id, "messaging_registration", { entityType: input.entityType });
+      return this.presentBrandRow(tx, row!);
+    });
+  }
+
+  async updateBrandDraft(orgId: string, id: string, input: Partial<Omit<BrandDraftInput, "providerAccountId" | "entityType">>, actor: UsActor) {
+    return this.database.db.transaction(async (tx) => {
+      const brand = await this.brandOrThrow(tx, orgId, id);
+      const registration = await this.registrationOf(tx, orgId, brand.registrationId, true);
+      if (brand.origin !== "acalys" || registration.status !== "draft") {
+        throw new ApiError(409, "US_REGISTRATION_NOT_EDITABLE", "Only a brand drafted here, and not yet submitted, can be changed.");
+      }
+      const current = { ...this.brandDraftOf(brand), ...this.openBrand(brand) };
+      const merged = { ...current, ...input };
+      const [updated] = await tx.update(usA2pBrands).set({
+        ...this.brandFields(merged), ...this.sealBrand(orgId, brand.id, this.brandSensitiveOf(merged)), updatedAt: new Date(),
+      }).where(eq(usA2pBrands.id, brand.id)).returning();
+      await this.auditTx(tx, orgId, actor, "messaging_us.brand_draft_updated", registration.id, "messaging_registration", {});
+      return this.presentBrandRow(tx, updated!);
+    });
+  }
+
+  async getBrand(orgId: string, id: string) {
+    return this.presentBrandRow(this.database.db, await this.brandOrThrow(this.database.db, orgId, id));
+  }
+
+  /**
+   * Register a drafted brand with the provider -- a paid registration (the provider's brand fee), so
+   * only on an explicit request that acknowledges the fees, with an Idempotency-Key, journaled before
+   * the provider is asked and never repeated on a lost answer. A sole proprietor's brand then waits
+   * for its owner's one-time PIN.
+   */
+  async submitBrand(orgId: string, id: string, input: { idempotencyKey: string; acknowledgeFees: boolean }, actor: UsActor) {
+    const brand = await this.brandOrThrow(this.database.db, orgId, id);
+    const registration = await this.registrationOf(this.database.db, orgId, brand.registrationId);
+    if (brand.origin !== "acalys" || registration.status !== "draft" || brand.brandRegistrationSid) return this.getBrand(orgId, id);
+    if (await this.isReplay(orgId, registration.id, input.idempotencyKey)) return this.getBrand(orgId, id);
+    await this.assertNothingInFlight(orgId, registration.id, ["create_brand"], [input.idempotencyKey]);
+    const context = await this.accountContext(orgId, brand.telephonyProviderAccountId);
+    const requirements = this.brandRequirements(context.provider);
+    const facts = { ...this.brandDraftOf(brand), ...this.openBrand(brand) };
+    const problems = validateBrand(facts, requirements);
+    if (problems.length > 0) throw invalid("US_A2P_BRAND_INCOMPLETE", "This brand is not complete enough to submit.", problems);
+    if (!input.acknowledgeFees) {
+      throw new ApiError(422, "US_REGISTRATION_FEES_NOT_ACKNOWLEDGED", "Registering a brand incurs the provider's brand fee; acknowledge it to submit.");
+    }
+    const submission: BrandSubmission = {
+      entityType: facts.entityType!, displayName: facts.displayName!, companyName: facts.companyName, firstName: facts.firstName,
+      lastName: facts.lastName, ein: facts.ein, phone: facts.phone, mobilePhone: facts.mobilePhone, street: facts.street, city: facts.city,
+      state: facts.state, postalCode: facts.postalCode, country: facts.country!, email: facts.email!, businessContactEmail: facts.businessContactEmail,
+      website: facts.website, vertical: facts.vertical, stockSymbol: facts.stockSymbol, stockExchange: facts.stockExchange,
+      altBusinessId: facts.altBusinessId, altBusinessIdType: facts.altBusinessIdType,
+    };
+    const outcome = await runRegistrationOperation(this.database.db, {
+      orgId, registrationId: registration.id, endpointId: null, provider: context.providerKey, providerAccountId: context.accountId,
+      operation: "create_brand", actorId: actor.actorId, idempotencyKey: input.idempotencyKey,
+      // The journal's request hash never sees the sensitive values in clear.
+      request: { id, entityType: submission.entityType, displayName: submission.displayName, version: brand.updatedAt.toISOString() },
+    }, () => context.provider.createBrand!(context.credentials, submission), async (tx, operation, result) => {
+      if (result.type === "succeeded") await this.recordSubmittedBrandTx(tx, orgId, brand, result.value, context);
+      await this.auditTx(tx, orgId, actor, "messaging_us.brand_submitted", registration.id, "messaging_registration", {
+        outcome: operation.state, failureCode: operation.failureCode,
+      });
+    }, (value) => value.sid);
+    if (outcome.kind === "performed" && outcome.result.type === "refused") throw this.operationFailure(outcome.operation, "registering the brand");
+    return this.getBrand(orgId, id);
+  }
+
+  async recordSubmittedBrandTx(tx: Transaction, orgId: string, brand: BrandRow, provided: ProviderBrand, context: AccountContext) {
+    await tx.update(usA2pBrands).set({
+      brandRegistrationSid: provided.sid, identityStatus: provided.identityStatus, tcrBrandId: provided.tcrBrandId, brandScore: provided.brandScore,
+      providerAccountRef: context.accountRef, submittedAt: new Date(), updatedAt: new Date(),
+    }).where(eq(usA2pBrands.id, brand.id));
+    await this.registrations.applyProviderStatusTx(tx, brand.registrationId, orgId, {
+      status: provided.status === "draft" ? "submitted" : provided.status, providerStatus: provided.providerStatus,
+      errorCodes: provided.errorCodes, externalId: provided.sid,
+    });
+  }
+
+  /**
+   * Ask the provider to text the sole proprietor's one-time PIN to the owner's mobile. Each request
+   * sends a text, so it is explicit and idempotent like any other provider action.
+   */
+  async requestBrandOtp(orgId: string, id: string, input: { idempotencyKey: string }, actor: UsActor) {
+    const brand = await this.soleProprietorBrand(orgId, id);
+    const registration = await this.registrationOf(this.database.db, orgId, brand.registrationId);
+    if (await this.isReplay(orgId, registration.id, input.idempotencyKey)) return this.getBrand(orgId, id);
+    await this.assertNothingInFlight(orgId, registration.id, ["request_brand_otp", "verify_brand_otp"], [input.idempotencyKey]);
+    const context = await this.accountContext(orgId, brand.telephonyProviderAccountId);
+    if (context.provider.capabilities.soleProprietorVerification !== "otp" || !context.provider.requestBrandOtp) {
+      throw new ApiError(409, "US_BRAND_OTP_NOT_SUPPORTED", "This provider does not verify sole proprietors by a texted PIN.");
+    }
+    const outcome = await runRegistrationOperation(this.database.db, {
+      orgId, registrationId: registration.id, endpointId: null, provider: context.providerKey, providerAccountId: context.accountId,
+      operation: "request_brand_otp", actorId: actor.actorId, idempotencyKey: input.idempotencyKey, request: { id },
+    }, () => context.provider.requestBrandOtp!(context.credentials, brand.brandRegistrationSid!), async (tx, operation, result) => {
+      if (result.type === "succeeded") {
+        await tx.update(usA2pBrands).set({ otpReferenceId: result.value.referenceId.slice(0, 64), otpRequestedAt: new Date(), otpStatus: "PENDING", updatedAt: new Date() })
+          .where(eq(usA2pBrands.id, brand.id));
+      }
+      await this.auditTx(tx, orgId, actor, "messaging_us.brand_otp_requested", registration.id, "messaging_registration", {
+        outcome: operation.state, failureCode: operation.failureCode,
+      });
+    }, (value) => value.referenceId);
+    if (outcome.kind === "performed" && outcome.result.type === "refused") throw this.operationFailure(outcome.operation, "sending the verification PIN");
+    return this.getBrand(orgId, id);
+  }
+
+  /**
+   * Hand the PIN the owner received to the provider. The PIN is never stored, logged, audited or
+   * echoed -- not even hashed (a few digits are trivially reversed). The brand's own status is read
+   * back afterwards: verification is the provider's word, never this call's answer.
+   */
+  async verifyBrandOtp(orgId: string, id: string, input: { pin: string; idempotencyKey: string }, actor: UsActor) {
+    const brand = await this.soleProprietorBrand(orgId, id);
+    const registration = await this.registrationOf(this.database.db, orgId, brand.registrationId);
+    if (await this.isReplay(orgId, registration.id, input.idempotencyKey)) return this.getBrand(orgId, id);
+    await this.assertNothingInFlight(orgId, registration.id, ["request_brand_otp", "verify_brand_otp"], [input.idempotencyKey]);
+    if (!brand.otpRequestedAt) throw new ApiError(409, "US_BRAND_OTP_NOT_REQUESTED", "Send the PIN to the owner's mobile first.");
+    const context = await this.accountContext(orgId, brand.telephonyProviderAccountId);
+    if (context.provider.capabilities.soleProprietorVerification !== "otp" || !context.provider.verifyBrandOtp) {
+      throw new ApiError(409, "US_BRAND_OTP_NOT_SUPPORTED", "This provider does not verify sole proprietors by a texted PIN.");
+    }
+    const outcome = await runRegistrationOperation(this.database.db, {
+      orgId, registrationId: registration.id, endpointId: null, provider: context.providerKey, providerAccountId: context.accountId,
+      operation: "verify_brand_otp", actorId: actor.actorId, idempotencyKey: input.idempotencyKey,
+      request: { id, requestedAt: brand.otpRequestedAt.toISOString() },
+    }, () => context.provider.verifyBrandOtp!(context.credentials, brand.brandRegistrationSid!, input.pin), async (tx, operation, result) => {
+      if (result.type === "succeeded") await tx.update(usA2pBrands).set({ otpStatus: "VERIFIED", updatedAt: new Date() }).where(eq(usA2pBrands.id, brand.id));
+      await this.auditTx(tx, orgId, actor, "messaging_us.brand_otp_submitted", registration.id, "messaging_registration", {
+        outcome: operation.state, failureCode: operation.failureCode,
+      });
+    }, () => null);
+    if (outcome.kind === "performed" && outcome.result.type === "refused") {
+      throw new ApiError(422, "US_BRAND_OTP_REJECTED", "The provider did not accept that PIN. Check it, or send a new one.", { operationId: outcome.operation.id });
+    }
+    return this.getBrand(orgId, id);
+  }
+
+  private async soleProprietorBrand(orgId: string, id: string): Promise<BrandRow> {
+    const brand = await this.brandOrThrow(this.database.db, orgId, id);
+    if (brand.brandType !== "SOLE_PROPRIETOR") {
+      throw new ApiError(409, "US_BRAND_OTP_NOT_APPLICABLE", "Only a sole proprietor's brand is verified by a texted PIN.");
+    }
+    if (!brand.brandRegistrationSid) throw new ApiError(409, "US_A2P_BRAND_NOT_SUBMITTED", "Submit the brand first.");
+    const registration = await this.registrationOf(this.database.db, orgId, brand.registrationId);
+    if (registration.status === "approved") throw new ApiError(409, "US_BRAND_ALREADY_VERIFIED", "This brand is already verified.");
+    return brand;
+  }
+
+  private brandRequirements(provider: MessagingComplianceProvider) {
+    if (provider.capabilities.brandRegistration !== "api" || !provider.requirements.brand || !provider.createBrand) {
+      throw new ApiError(409, "US_BRAND_REGISTRATION_NOT_SUPPORTED",
+        "This provider registers brands in its own console; Acalys discovers them when you sync the account.");
+    }
+    return provider.requirements.brand;
+  }
+
+  private brandFields(input: Partial<BrandDraftFacts>) {
+    return {
+      entityType: input.entityType ?? null,
+      displayName: input.displayName ?? null,
+      companyName: input.companyName ?? null,
+      vertical: input.vertical ?? null,
+      website: input.website ?? null,
+      country: input.country ?? null,
+      stockSymbol: input.stockSymbol ?? null,
+      stockExchange: input.stockExchange ?? null,
+      altBusinessIdType: input.altBusinessIdType ?? null,
+    };
+  }
+
+  private brandDraftOf(brand: BrandRow) {
+    return {
+      entityType: brand.entityType, displayName: brand.displayName, companyName: brand.companyName, vertical: brand.vertical,
+      website: brand.website, country: brand.country, stockSymbol: brand.stockSymbol, stockExchange: brand.stockExchange,
+      altBusinessIdType: brand.altBusinessIdType,
+    };
+  }
+
+  private brandSensitiveOf(input: Partial<BrandDraftFacts>): BrandSensitive {
+    return Object.fromEntries(BRAND_SENSITIVE_KEYS.map((key) => [key, input[key] ?? null])) as BrandSensitive;
+  }
+
+  private sealBrand(orgId: string, id: string, values: BrandSensitive) {
+    if (Object.values(values).every((value) => value === null || value === "")) {
+      return { sensitiveCiphertext: null, sensitiveIv: null, sensitiveTag: null, sensitiveKeyVersion: null };
+    }
+    const sealed = this.encryption.encrypt(JSON.stringify(values), usBrandSensitiveAad(orgId, id));
+    return { sensitiveCiphertext: sealed.ciphertext, sensitiveIv: sealed.iv, sensitiveTag: sealed.tag, sensitiveKeyVersion: sealed.keyVersion };
+  }
+
+  private openBrand(brand: BrandRow): BrandSensitive {
+    if (!brand.sensitiveCiphertext || !brand.sensitiveIv || !brand.sensitiveTag || brand.sensitiveKeyVersion === null) {
+      return this.brandSensitiveOf({});
+    }
+    const parsed = JSON.parse(this.encryption.decrypt({
+      ciphertext: brand.sensitiveCiphertext, iv: brand.sensitiveIv, tag: brand.sensitiveTag, keyVersion: brand.sensitiveKeyVersion,
+    }, usBrandSensitiveAad(brand.orgId, brand.id))) as Record<string, unknown>;
+    return Object.fromEntries(BRAND_SENSITIVE_KEYS.map((key) => [key, typeof parsed[key] === "string" ? parsed[key] : null])) as BrandSensitive;
+  }
+
+  private async presentBrandRow(db: Reader, brand: BrandRow) {
+    const registration = await this.registrationOf(db, brand.orgId, brand.registrationId);
+    const [operation] = await db.select().from(messagingRegistrationOperations).where(and(
+      eq(messagingRegistrationOperations.orgId, brand.orgId), eq(messagingRegistrationOperations.registrationId, brand.registrationId),
+    )).orderBy(desc(messagingRegistrationOperations.startedAt)).limit(1);
+    return presentBrand(brand, registration, brand.origin === "acalys" ? this.openBrand(brand) : null, operation ?? null);
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -920,6 +1280,14 @@ export class UsMessagingOnboardingService {
       throw new ApiError(409, "US_REGISTRATION_OPERATION_IN_PROGRESS",
         "The same action is already in progress for this registration, or its outcome is still being confirmed with the provider.", { operationId: inFlight.id });
     }
+  }
+
+  /** A provider that keeps campaigns in a messaging service, and the operations on it -- or a programming error. */
+  private containers(provider: MessagingComplianceProvider): Required<Pick<MessagingComplianceProvider, "listMessagingServices" | "getMessagingService" | "createMessagingService">> {
+    if (provider.capabilities.campaignContainer !== "messaging_service" || !provider.listMessagingServices || !provider.getMessagingService || !provider.createMessagingService) {
+      throw new Error(`Compliance provider "${provider.provider}" declares no messaging-service container.`);
+    }
+    return provider as Required<MessagingComplianceProvider>;
   }
 
   private tollFreeEditable(status: RegistrationStatus, row: TollFreeRow): boolean {
@@ -981,6 +1349,7 @@ export class UsMessagingOnboardingService {
       useCaseSummary: input.useCaseSummary ?? null,
       productionMessageSample: input.productionMessageSample ?? null,
       optInType: input.optInType ?? null,
+      optInWorkflow: input.optInWorkflow ?? null,
       optInImageUrls: [...(input.optInImageUrls ?? [])],
       messageVolume: input.messageVolume ?? null,
       optInConfirmationMessage: input.optInConfirmationMessage ?? null,
@@ -998,34 +1367,45 @@ export class UsMessagingOnboardingService {
       businessName: row.businessName, businessWebsite: row.businessWebsite, businessType: row.businessType,
       businessRegistrationAuthority: row.businessRegistrationAuthority, businessRegistrationCountry: row.businessRegistrationCountry,
       doingBusinessAs: row.doingBusinessAs, useCaseCategories: row.useCaseCategories, useCaseSummary: row.useCaseSummary,
-      productionMessageSample: row.productionMessageSample, optInType: row.optInType, optInImageUrls: row.optInImageUrls,
+      productionMessageSample: row.productionMessageSample, optInType: row.optInType, optInWorkflow: row.optInWorkflow, optInImageUrls: row.optInImageUrls,
       messageVolume: row.messageVolume, optInConfirmationMessage: row.optInConfirmationMessage, helpMessageSample: row.helpMessageSample,
       optInKeywords: row.optInKeywords, ageGatedContent: row.ageGatedContent, additionalInformation: row.additionalInformation,
       privacyPolicyUrl: row.privacyPolicyUrl, termsAndConditionsUrl: row.termsAndConditionsUrl,
     };
   }
 
-  /** The registration number and notification e-mail, sealed to this organization and row. Nothing when both are empty. */
-  private sealSensitive(orgId: string, id: string, values: { businessRegistrationNumber: string | null; notificationEmail: string | null }) {
-    if (!values.businessRegistrationNumber && !values.notificationEmail) {
+  /**
+   * The registration number, notification e-mail and (for a provider that takes them) the business's
+   * contact and address, sealed to this organization and row. Nothing when all are empty.
+   */
+  private sealSensitive(orgId: string, id: string, values: TollFreeSensitive) {
+    const contact = values.contact && Object.values(values.contact).some((value) => typeof value === "string" && value !== "") ? values.contact : null;
+    if (!values.businessRegistrationNumber && !values.notificationEmail && !contact) {
       return { sensitiveCiphertext: null, sensitiveIv: null, sensitiveTag: null, sensitiveKeyVersion: null };
     }
-    const sealed = this.encryption.encrypt(JSON.stringify(values), usTollFreeSensitiveAad(orgId, id));
+    const sealed = this.encryption.encrypt(JSON.stringify({ ...values, contact }), usTollFreeSensitiveAad(orgId, id));
     return { sensitiveCiphertext: sealed.ciphertext, sensitiveIv: sealed.iv, sensitiveTag: sealed.tag, sensitiveKeyVersion: sealed.keyVersion };
   }
 
-  private openSensitive(row: TollFreeRow): { businessRegistrationNumber: string | null; notificationEmail: string | null } {
+  private openSensitive(row: TollFreeRow): TollFreeSensitive {
     if (!row.sensitiveCiphertext || !row.sensitiveIv || !row.sensitiveTag || row.sensitiveKeyVersion === null) {
-      return { businessRegistrationNumber: null, notificationEmail: null };
+      return { businessRegistrationNumber: null, notificationEmail: null, contact: null };
     }
     const plain = this.encryption.decrypt({
       ciphertext: row.sensitiveCiphertext, iv: row.sensitiveIv, tag: row.sensitiveTag, keyVersion: row.sensitiveKeyVersion,
     }, usTollFreeSensitiveAad(row.orgId, row.id));
-    const parsed = JSON.parse(plain) as { businessRegistrationNumber?: unknown; notificationEmail?: unknown };
+    const parsed = JSON.parse(plain) as { businessRegistrationNumber?: unknown; notificationEmail?: unknown; contact?: unknown };
     return {
       businessRegistrationNumber: typeof parsed.businessRegistrationNumber === "string" ? parsed.businessRegistrationNumber : null,
       notificationEmail: typeof parsed.notificationEmail === "string" ? parsed.notificationEmail : null,
+      contact: contactOf(parsed.contact),
     };
+  }
+
+  /** A value a provider does not offer is refused when saved, not only when submitted. */
+  private assertOffered(integration: MessagingComplianceProvider, facts: Parameters<typeof validateTollFree>[0]) {
+    const problems = validateTollFree(facts, new Date(0), integration).filter((problem) => problem.code === "not_offered_by_provider");
+    if (problems.length > 0) throw invalid("US_TFV_VALUE_NOT_OFFERED", "This provider does not offer one of these values; see its requirements.", problems);
   }
 
   private async presentCampaignRow(db: Reader, campaign: CampaignRow) {
@@ -1099,3 +1479,51 @@ function rank(status: RegistrationStatus): number {
   return { approved: 5, pending: 4, submitted: 3, rejected: 2, suspended: 2, action_required: 1, draft: 0, expired: 0, cancelled: 0 }[status];
 }
 
+/** Where a campaign the provider showed is. */
+export function campaignRefOf(campaign: Pick<ProviderCampaign, "sid" | "messagingServiceSid">): CampaignRef {
+  return { sid: campaign.sid, messagingServiceSid: campaign.messagingServiceSid };
+}
+
+/** Where a recorded campaign is on the provider, or null when it is not submitted yet. */
+export function campaignRefOfRow(campaign: CampaignRow): CampaignRef | null {
+  if (!campaign.campaignSid) return null;
+  if (campaign.campaignContainer === "messaging_service") {
+    return campaign.messagingServiceSid ? { sid: campaign.campaignSid, messagingServiceSid: campaign.messagingServiceSid } : null;
+  }
+  return { sid: campaign.campaignSid, messagingServiceSid: null };
+}
+
+/**
+ * A read-back as the link's assignment state: assigned and still receiving at Acalys' route is
+ * confirmed; assigned but receiving elsewhere fails (its STOPs would not reach Acalys); accepted and
+ * not in place yet is pending; on another campaign, or refused, fails; not there is pending until
+ * reconciliation says otherwise.
+ */
+export function assignmentOutcome(state: SenderAssignmentState, inboundIntact: boolean): ["pending" | "confirmed" | "failed", string | null] {
+  switch (state.state) {
+    case "assigned": return inboundIntact ? ["confirmed", null] : ["failed", "inbound_route_changed"];
+    case "pending": return ["pending", null];
+    case "failed": return ["failed", state.code];
+    case "elsewhere": return ["failed", "sender_in_other_campaign"];
+    case "absent": return ["pending", null];
+  }
+}
+
+const CONTACT_KEYS = ["contactFirstName", "contactLastName", "contactEmail", "contactPhone", "addressLine1", "addressLine2", "city", "state", "postalCode"] as const;
+
+function contactOf(value: unknown): TollFreeContactDraft | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const contact = Object.fromEntries(CONTACT_KEYS.map((key) => [key, typeof record[key] === "string" ? record[key] : null])) as TollFreeContactDraft;
+  return Object.values(contact).some((field) => field !== null) ? contact : null;
+}
+
+/** A contact validation has passed, as the provider needs it. */
+function completeContact(contact: TollFreeContactDraft | null): TollFreeBusinessContact | null {
+  if (!contact) return null;
+  return {
+    contactFirstName: contact.contactFirstName!, contactLastName: contact.contactLastName!, contactEmail: contact.contactEmail!,
+    contactPhone: contact.contactPhone!, addressLine1: contact.addressLine1!, addressLine2: contact.addressLine2 ?? null,
+    city: contact.city!, state: contact.state!, postalCode: contact.postalCode!,
+  };
+}

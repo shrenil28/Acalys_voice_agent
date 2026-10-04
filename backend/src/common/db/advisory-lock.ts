@@ -80,6 +80,16 @@ export function carrierApplicationOperationKey(applicationId: string): string {
   return `acalys:telephony-carrier-application:${applicationId}`;
 }
 
+/** Serializes convergence of one messaging provider binding (a Telnyx messaging profile). */
+export function messagingProviderBindingOperationKey(bindingId: string): string {
+  return `acalys:messaging-provider-binding:${bindingId}`;
+}
+
+/** Serializes assigning one messaging endpoint to (or releasing it from) its provider binding. */
+export function messagingEndpointRouteOperationKey(endpointId: string): string {
+  return `acalys:messaging-endpoint-route:${endpointId}`;
+}
+
 /** Serializes lifecycle changes for one shared LiveKit SIP binding across number jobs. */
 export function livekitSipBindingOperationKey(bindingId: string): string {
   return `acalys:livekit-sip-binding:${bindingId}`;

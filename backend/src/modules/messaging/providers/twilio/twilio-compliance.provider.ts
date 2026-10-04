@@ -2,13 +2,14 @@ import { Injectable } from "@nestjs/common";
 import { ProviderApi, ProviderApiError, type ProviderApiOptions } from "../../../telephony/providers/http/provider-api.js";
 import { twilioCredentials } from "../../../telephony/providers/telephony-provider-specs.js";
 import type {
-  CampaignSubmission, ComplianceCredentials, ComplianceMutationResult, ComplianceProviderCapabilities, MessagingComplianceProvider,
-  ProviderAccountIdentity, ProviderBrand, ProviderBusinessProfile, ProviderCampaign, ProviderMessagingService, ProviderSender,
-  ProviderTollFreeVerification, TollFreeVerificationSubmission,
+  CampaignRef, CampaignScope, CampaignSubmission, ComplianceCredentials, ComplianceMutationResult, ComplianceProviderCapabilities,
+  ComplianceProviderRequirements, MessagingComplianceProvider, ProviderAccountIdentity, ProviderBrand, ProviderBusinessProfile,
+  ProviderCampaign, ProviderMessagingService, ProviderSender, ProviderTollFreeVerification, SenderAssignmentState,
+  TollFreeVerificationSubmission,
 } from "../../compliance/compliance-provider.js";
 import type { RegistrationStatus, RegistrationType } from "../../compliance/registration-domain.js";
 import {
-  twilioBrandStatus, twilioCampaignStatus, twilioComplianceRefusal, twilioProfileStatus, twilioTollFreeStatus,
+  TWILIO_TOLL_FREE_ENUMS, twilioBrandStatus, twilioCampaignStatus, twilioComplianceRefusal, twilioProfileStatus, twilioTollFreeStatus,
 } from "./twilio-compliance-vocabulary.js";
 
 /**
@@ -85,16 +86,43 @@ function normalized(map: (word: string) => RegistrationStatus | null, word: unkn
 export const TWILIO_COMPLIANCE_CAPABILITIES: ComplianceProviderCapabilities = {
   businessProfile: "discover",
   brandRegistration: "console_only",
+  soleProprietorVerification: "not_supported",
   campaignRegistration: "api",
+  // A campaign is registered on a Messaging Service, and a sender is registered by joining it.
+  campaignContainer: "messaging_service",
+  // One campaign per service: the service is how a lost campaign answer is found again.
+  campaignReference: "none",
+  campaignTermsAcknowledgement: false,
   senderAssignment: "api",
   tollFreeVerification: "api",
+  // A verification names the business's approved Primary Customer Profile.
+  tollFreeBusinessIdentity: "business_profile",
+  // ExternalReferenceId is echoed back on the verification.
+  tollFreeReference: "external_reference_id",
   shortCode: "not_supported",
+};
+
+export const TWILIO_COMPLIANCE_REQUIREMENTS: ComplianceProviderRequirements = {
+  tollFree: {
+    useCaseCategories: { values: TWILIO_TOLL_FREE_ENUMS.useCaseCategories, min: 1, max: 14 },
+    optIn: { kind: "type", values: TWILIO_TOLL_FREE_ENUMS.optInType },
+    messageVolume: null,
+    businessRegistrationAuthority: TWILIO_TOLL_FREE_ENUMS.businessRegistrationAuthority,
+    businessRegistrationRequired: "except_sole_proprietor",
+    notificationEmailRequired: true,
+    additionalInformationRequired: false,
+    fieldMaxLength: { useCaseSummary: 2048, productionMessageSample: 1024, additionalInformation: 2048 },
+  },
+  // Brands are registered in Twilio's Console and discovered.
+  brand: null,
+  campaign: { sampleCount: { min: 2, max: 5 } },
 };
 
 @Injectable()
 export class TwilioMessagingComplianceProvider implements MessagingComplianceProvider {
   readonly provider = "twilio";
   readonly capabilities = TWILIO_COMPLIANCE_CAPABILITIES;
+  readonly requirements = TWILIO_COMPLIANCE_REQUIREMENTS;
 
   /** Replaceable in tests with a fake of Twilio's APIs; production calls Twilio over HTTPS. */
   apiOptions: ProviderApiOptions = {};
@@ -153,13 +181,17 @@ export class TwilioMessagingComplianceProvider implements MessagingCompliancePro
     return this.fetchOrNull(() => this.clients(credentials).messaging.request("GET", `/v1/Services/${serviceSid}`), (item) => this.service(item));
   }
 
-  async listCampaigns(credentials: ComplianceCredentials, serviceSid: string): Promise<ProviderCampaign[]> {
+  async listCampaigns(credentials: ComplianceCredentials, scope: CampaignScope): Promise<ProviderCampaign[]> {
+    // Twilio lists campaigns by the service they are registered on.
+    const serviceSid = "messagingServiceSid" in scope ? scope.messagingServiceSid : "";
     if (!SID.service.test(serviceSid)) return [];
     const answer = await this.clients(credentials).messaging.request("GET", `/v1/Services/${serviceSid}/Compliance/Usa2p`, { query: { PageSize: PAGE_SIZE } });
     return items(answer, "compliance").flatMap((item) => this.campaign(item, serviceSid) ?? []);
   }
 
-  async getCampaign(credentials: ComplianceCredentials, serviceSid: string, campaignSid: string): Promise<ProviderCampaign | null> {
+  async getCampaign(credentials: ComplianceCredentials, ref: CampaignRef): Promise<ProviderCampaign | null> {
+    const serviceSid = ref.messagingServiceSid ?? "";
+    const campaignSid = ref.sid;
     if (!SID.service.test(serviceSid) || !SID.campaign.test(campaignSid)) return null;
     return this.fetchOrNull(
       () => this.clients(credentials).messaging.request("GET", `/v1/Services/${serviceSid}/Compliance/Usa2p/${campaignSid}`),
@@ -167,7 +199,9 @@ export class TwilioMessagingComplianceProvider implements MessagingCompliancePro
     );
   }
 
-  async listCampaignUseCases(credentials: ComplianceCredentials, serviceSid: string, brandSid: string): Promise<string[]> {
+  async listCampaignUseCases(credentials: ComplianceCredentials, input: { brandSid: string; messagingServiceSid: string | null }): Promise<string[]> {
+    const serviceSid = input.messagingServiceSid ?? "";
+    const brandSid = input.brandSid;
     if (!SID.service.test(serviceSid) || !SID.brand.test(brandSid)) return [];
     const answer = await this.clients(credentials).messaging.request(
       "GET", `/v1/Services/${serviceSid}/Compliance/Usa2p/Usecases`, { query: { BrandRegistrationSid: brandSid } },
@@ -187,23 +221,39 @@ export class TwilioMessagingComplianceProvider implements MessagingCompliancePro
     if (matches.length !== 1) return null;
     const resourceId = sid(matches[0]!.sid, SID.phoneNumber);
     if (!resourceId || matches[0]!.phone_number !== address) return null;
-    return { resourceId, address, smsUrl: str(matches[0]!.sms_url), smsApplicationId: str(matches[0]!.sms_application_sid) };
+    // A messaging application in front of the number takes its texts whatever its SmsUrl says.
+    const application = str(matches[0]!.sms_application_sid);
+    return { resourceId, address, inboundRouteRef: application ? `application:${application}` : str(matches[0]!.sms_url) };
   }
 
-  async listServiceSenders(credentials: ComplianceCredentials, serviceSid: string): Promise<string[]> {
+  /** The senders in the campaign's messaging service. */
+  async listCampaignSenders(credentials: ComplianceCredentials, ref: CampaignRef): Promise<string[]> {
+    const serviceSid = ref.messagingServiceSid ?? "";
     if (!SID.service.test(serviceSid)) return [];
     const answer = await this.clients(credentials).messaging.request("GET", `/v1/Services/${serviceSid}/PhoneNumbers`, { query: { PageSize: PAGE_SIZE } });
     return items(answer, "phone_numbers").flatMap((item) => sid(item.sid, SID.phoneNumber) ?? []);
   }
 
-  async listTollFreeVerifications(credentials: ComplianceCredentials, filter: { senderResourceId?: string }): Promise<ProviderTollFreeVerification[]> {
+  /** In the campaign's service, or not: Twilio has no assignment in between. */
+  async senderAssignment(credentials: ComplianceCredentials, ref: CampaignRef, sender: ProviderSender): Promise<SenderAssignmentState> {
+    const pooled = await this.listCampaignSenders(credentials, ref);
+    return pooled.includes(sender.resourceId) ? { state: "assigned" } : { state: "absent" };
+  }
+
+  async listTollFreeVerifications(
+    credentials: ComplianceCredentials, filter: { senderResourceId?: string; tollfreeNumber?: string },
+  ): Promise<ProviderTollFreeVerification[]> {
     const query: Record<string, string> = { PageSize: PAGE_SIZE };
     if (filter.senderResourceId) {
       if (!SID.phoneNumber.test(filter.senderResourceId)) return [];
       query.TollfreePhoneNumberSid = filter.senderResourceId;
     }
     const answer = await this.clients(credentials).messaging.request("GET", "/v1/Tollfree/Verifications", { query });
-    return itemsOf(answer, "verifications").flatMap((item) => this.tollFree(item) ?? []);
+    const found = itemsOf(answer, "verifications").flatMap((item) => this.tollFree(item) ?? []);
+    // Twilio filters by the number's sid itself; only without one is the number matched here.
+    return filter.tollfreeNumber && !filter.senderResourceId
+      ? found.filter((verification) => verification.tollfreeNumber === filter.tollfreeNumber)
+      : found;
   }
 
   async getTollFreeVerification(credentials: ComplianceCredentials, verificationSid: string): Promise<ProviderTollFreeVerification | null> {
@@ -219,7 +269,8 @@ export class TwilioMessagingComplianceProvider implements MessagingCompliancePro
   }
 
   async createCampaign(credentials: ComplianceCredentials, input: CampaignSubmission): Promise<ComplianceMutationResult<ProviderCampaign>> {
-    if (!SID.service.test(input.messagingServiceSid) || !SID.brand.test(input.brandSid)) {
+    const serviceSid = input.messagingServiceSid ?? "";
+    if (!SID.service.test(serviceSid) || !SID.brand.test(input.brandSid)) {
       return { type: "refused", code: "invalid_reference", retryable: false };
     }
     const form: Array<[string, string]> = [
@@ -243,11 +294,14 @@ export class TwilioMessagingComplianceProvider implements MessagingCompliancePro
     if (input.privacyPolicyUrl) form.push(["PrivacyPolicyUrl", input.privacyPolicyUrl]);
     if (input.termsAndConditionsUrl) form.push(["TermsAndConditionsUrl", input.termsAndConditionsUrl]);
     return this.mutate(async () => this.campaign(await this.clients(credentials).messaging.request(
-      "POST", `/v1/Services/${input.messagingServiceSid}/Compliance/Usa2p`, { form },
-    ) as Json, input.messagingServiceSid));
+      "POST", `/v1/Services/${serviceSid}/Compliance/Usa2p`, { form },
+    ) as Json, serviceSid));
   }
 
-  async attachSender(credentials: ComplianceCredentials, serviceSid: string, senderResourceId: string): Promise<ComplianceMutationResult<null>> {
+  /** Put the sender in the campaign's messaging service. */
+  async assignSender(credentials: ComplianceCredentials, ref: CampaignRef, sender: ProviderSender): Promise<ComplianceMutationResult<null>> {
+    const serviceSid = ref.messagingServiceSid ?? "";
+    const senderResourceId = sender.resourceId;
     if (!SID.service.test(serviceSid) || !SID.phoneNumber.test(senderResourceId)) return { type: "refused", code: "invalid_reference", retryable: false };
     return this.mutate(async () => {
       await this.clients(credentials).messaging.request("POST", `/v1/Services/${serviceSid}/PhoneNumbers`, { form: { PhoneNumberSid: senderResourceId } });
@@ -255,7 +309,10 @@ export class TwilioMessagingComplianceProvider implements MessagingCompliancePro
     }, true);
   }
 
-  async detachSender(credentials: ComplianceCredentials, serviceSid: string, senderResourceId: string): Promise<ComplianceMutationResult<null>> {
+  /** Take the sender out of the campaign's messaging service. */
+  async unassignSender(credentials: ComplianceCredentials, ref: CampaignRef, sender: ProviderSender): Promise<ComplianceMutationResult<null>> {
+    const serviceSid = ref.messagingServiceSid ?? "";
+    const senderResourceId = sender.resourceId;
     if (!SID.service.test(serviceSid) || !SID.phoneNumber.test(senderResourceId)) return { type: "refused", code: "invalid_reference", retryable: false };
     return this.mutate(async () => {
       await this.clients(credentials).messaging.request("DELETE", `/v1/Services/${serviceSid}/PhoneNumbers/${senderResourceId}`);
@@ -267,7 +324,7 @@ export class TwilioMessagingComplianceProvider implements MessagingCompliancePro
     credentials: ComplianceCredentials,
     input: TollFreeVerificationSubmission,
   ): Promise<ComplianceMutationResult<ProviderTollFreeVerification>> {
-    if (!SID.phoneNumber.test(input.senderResourceId) || !SID.bundle.test(input.customerProfileSid)) {
+    if (!SID.phoneNumber.test(input.senderResourceId) || !SID.bundle.test(input.customerProfileSid ?? "")) {
       return { type: "refused", code: "invalid_reference", retryable: false };
     }
     return this.mutate(async () => this.tollFree(await this.clients(credentials).messaging.request(
@@ -288,14 +345,14 @@ export class TwilioMessagingComplianceProvider implements MessagingCompliancePro
 
   private tollFreeForm(input: TollFreeVerificationSubmission): Array<[string, string]> {
     const form: Array<[string, string]> = [
-      ["CustomerProfileSid", input.customerProfileSid],
+      ["CustomerProfileSid", input.customerProfileSid ?? ""],
       ["BusinessName", input.businessName],
       ["BusinessWebsite", input.businessWebsite],
-      ["NotificationEmail", input.notificationEmail],
+      ["NotificationEmail", input.notificationEmail ?? ""],
       ["BusinessType", input.businessType],
       ["UseCaseSummary", input.useCaseSummary],
       ["ProductionMessageSample", input.productionMessageSample],
-      ["OptInType", input.optInType],
+      ["OptInType", input.optInType ?? ""],
       ["MessageVolume", input.messageVolume],
       ["AgeGatedContent", String(input.ageGatedContent)],
       ["ExternalReferenceId", input.externalReferenceId],

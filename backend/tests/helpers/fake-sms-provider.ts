@@ -27,6 +27,8 @@ const BASE: Omit<SmsProviderCapabilities, "inbound" | "outbound" | "twoWay" | "s
   mmsInbound: false,
   mmsOutbound: false,
   webhookConfiguration: "manual",
+  // The number's own webhook, like Twilio: the binding rule never applies to the fake.
+  inboundRouting: "number_webhook",
   registrationType: "none",
 };
 

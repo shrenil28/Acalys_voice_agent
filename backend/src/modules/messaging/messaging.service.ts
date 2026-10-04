@@ -415,6 +415,12 @@ export class MessagingService {
           ...observed, kind: "revoked", source: "inbound_free_text",
           metadata: { rule: command.detection.rule, detector: `${command.detection.detector.id}@${command.detection.detector.version}` },
         });
+      } else if (sms.providerSignal === "opt_out") {
+        // The provider's own keyword handling (a custom keyword, its AI detection) read an opt-out
+        // that Acalys' classifier did not: the provider has blocked the recipient, and so does the
+        // ledger. Only ever toward not texting: a provider's opt-in or help changes nothing.
+        consent = "revoked";
+        await this.consent.recordObservedTx(tx, { ...observed, kind: "revoked", source: "provider", metadata: { signal: "provider_opt_out" } });
       } else if (command.kind === "uncertain_revocation") {
         // For review only: which rule noticed it, never the text or the number.
         await emitPlatformEvent(tx, {
@@ -514,10 +520,11 @@ export class MessagingService {
   private async recordRevocationToInactive(endpoint: MessagingEndpointRef, sms: NormalizedInboundSms): Promise<void> {
     const command = classifyInboundText(sms.text, this.detector, { channel: "sms" });
     const keyword = command.kind === "system_keyword" && command.intent === "opt_out" ? command.keyword : null;
-    if (keyword === null && command.kind !== "revocation") return;
+    const providerOptOut = keyword === null && command.kind !== "revocation" && sms.providerSignal === "opt_out";
+    if (keyword === null && command.kind !== "revocation" && !providerOptOut) return;
     await this.database.db.transaction((tx) => this.consent.recordObservedTx(tx, {
       orgId: endpoint.orgId, recipient: sms.from, kind: "revoked",
-      source: keyword ? "inbound_keyword" : "inbound_free_text", keyword,
+      source: keyword ? "inbound_keyword" : providerOptOut ? "provider" : "inbound_free_text", keyword,
       endpointId: endpoint.id, sourceMessageId: null,
       dedupeKey: `inbound-unrecorded:${sms.provider}:${sms.providerMessageId}`,
       metadata: { endpointInactive: true, ...(command.kind === "revocation" ? { rule: command.detection.rule } : {}) },

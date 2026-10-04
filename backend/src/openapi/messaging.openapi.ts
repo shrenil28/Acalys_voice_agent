@@ -19,7 +19,7 @@ const carrierUnavailable = {
 export const MESSAGING_PATHS: Record<string, any> = {
   "/dashboard/v1/messages": {
     post: { ...common, summary: "Send an SMS from one of the organization's numbers",
-      description: "Sends one SMS (no media) from one of the organization's numbers with SMS turned on. Requires phone_number:write and an Idempotency-Key: a retry with the same key and body returns the same message, never a second text; the same key with a different body is 409 IDEMPOTENCY_CONFLICT.\n\nIn order, before anything is sent: the number exists; its provider, country and sender class have an implemented SMS capability (SMS_PROVIDER_UNAVAILABLE; see the number's smsCapability); SMS is on for it (SMS_NOT_ENABLED_ON_NUMBER) and it can send (SMS_OUTBOUND_UNSUPPORTED); the compliance gate allows it: the recipient has not opted out of this organization's texts by STOP, a plain request such as \"stop texting me\", or an earlier provider refusal (SMS_RECIPIENT_OPTED_OUT), nor of this purpose (SMS_RECIPIENT_SUPPRESSED; an unstated purpose counts any purpose's revocation), and the messaging policy of the recipient's and the sender's country allows it (SMS_CONSENT_REQUIRED, SMS_PURPOSE_UNSUPPORTED, SMS_REGISTRATION_REQUIRED, SMS_REGISTRATION_PENDING, SMS_REGISTRATION_REJECTED, SMS_REGISTRATION_SUSPENDED, SMS_COMPLIANCE_ACTION_REQUIRED, SMS_COMPLIANCE_POLICY_UNAVAILABLE; details carry decisionId, the decision code, policyId, policyVersion, reason codes and remediation). Today's policies keep pre-existing behaviour except for registrations the customer linked to the sender (GET /dashboard/v1/messaging/endpoints). The organization's SMS policy is on (SMS_NOT_ENABLED), the destination is allowed (EMERGENCY_NUMBER_REFUSED, OUTBOUND_DESTINATION_NOT_ALLOWED) and today's cap is not reached (SMS_DAILY_CAP_REACHED). The message is recorded, with the decision that allowed it, before the provider is asked; the gate decides again just before the provider is asked, and a message stopped there is failed with failureCode recipient_opted_out or compliance_blocked and never sent.\n\nThe response says what became of the request: queued (the provider took it), failed with a closed failureCode (the provider refused it; nothing was sent), or outcome_unknown (no answer: it may have been sent, and is never sent again; the delivery report settles it). Delivery is reported later through state and the sms_message.status_changed event.\n\nSender registration (US A2P 10DLC, toll-free verification, India DLT) is the customer's responsibility; an unregistered sender fails with sender_not_registered. Twilio is the only SMS provider implemented today.",
+      description: "Sends one SMS (no media) from one of the organization's numbers with SMS turned on. Requires phone_number:write and an Idempotency-Key: a retry with the same key and body returns the same message, never a second text; the same key with a different body is 409 IDEMPOTENCY_CONFLICT.\n\nIn order, before anything is sent: the number exists; its provider, country and sender class have an implemented SMS capability (SMS_PROVIDER_UNAVAILABLE; see the number's smsCapability); SMS is on for it (SMS_NOT_ENABLED_ON_NUMBER) and it can send (SMS_OUTBOUND_UNSUPPORTED); for a provider that routes a sender's inbound texts through a messaging profile Acalys owns (Telnyx), the sender is confirmed on it, so a reply such as STOP reaches Acalys (SMS_ENDPOINT_INBOUND_ROUTE_NOT_READY, retryable); the compliance gate allows it: the recipient has not opted out of this organization's texts by STOP, a plain request such as \"stop texting me\", or an earlier provider refusal (SMS_RECIPIENT_OPTED_OUT), nor of this purpose (SMS_RECIPIENT_SUPPRESSED; an unstated purpose counts any purpose's revocation), and the messaging policy of the recipient's and the sender's country allows it (SMS_CONSENT_REQUIRED, SMS_PURPOSE_UNSUPPORTED, SMS_REGISTRATION_REQUIRED, SMS_REGISTRATION_PENDING, SMS_REGISTRATION_REJECTED, SMS_REGISTRATION_SUSPENDED, SMS_COMPLIANCE_ACTION_REQUIRED, SMS_COMPLIANCE_POLICY_UNAVAILABLE; details carry decisionId, the decision code, policyId, policyVersion, reason codes and remediation). Today's policies keep pre-existing behaviour except for registrations the customer linked to the sender (GET /dashboard/v1/messaging/endpoints). The organization's SMS policy is on (SMS_NOT_ENABLED), the destination is allowed (EMERGENCY_NUMBER_REFUSED, OUTBOUND_DESTINATION_NOT_ALLOWED) and today's cap is not reached (SMS_DAILY_CAP_REACHED). The message is recorded, with the decision that allowed it, before the provider is asked; the gate decides again just before the provider is asked, and a message stopped there is failed with failureCode recipient_opted_out or compliance_blocked and never sent.\n\nThe response says what became of the request: queued (the provider took it), failed with a closed failureCode (the provider refused it; nothing was sent), or outcome_unknown (no answer: it may have been sent, and is never sent again; the delivery report settles it). Delivery is reported later through state and the sms_message.status_changed event.\n\nSender registration (US A2P 10DLC, toll-free verification, India DLT) is the customer's responsibility; an unregistered sender fails with sender_not_registered. SMS is implemented over Twilio and, for US senders, Telnyx; both are proven against fakes of their APIs, not yet certified on the live network.",
       parameters: [{ name: "Idempotency-Key", in: "header", required: true, schema: { type: "string", minLength: 1, maxLength: 255 } }],
       requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/SendSmsInput" } } } },
       responses: { "201": message("Recorded, and sent or refused as `state` says"), "400": error("Missing or invalid Idempotency-Key"),
@@ -51,6 +51,25 @@ export const MESSAGING_PATHS: Record<string, any> = {
         required: ["MessageSid", "AccountSid", "From", "To"] } } } },
       responses: { "200": { description: "Empty TwiML", content: { "text/xml": { schema: { type: "string" } } } },
         "403": carrierForbidden, "503": carrierUnavailable },
+    },
+  },
+  "/carrier/telnyx/messaging/{bindingId}": {
+    post: { tags: ["Telephony"], summary: "Telnyx messaging profile webhook (inbound SMS)",
+      description: "The webhook of the messaging profile Acalys owns in a Telnyx account; every sender of that account is assigned to it, so its inbound texts arrive here. Authenticated before anything is parsed: telnyx-signature-ed25519 over `telnyx-timestamp|body` (the exact bytes) by the public key of the account the path's profile belongs to, the timestamp within five minutes. The text is attributed only to that account's own sender at the `to` address. Recorded once per Telnyx message id; a redelivered event (same signed id) is answered without being read again. STOP-family keywords, plain requests to stop, and Telnyx's own opt-out signal (autoresponse_type STOP) revoke this organization's texts to the sender; only the recipient's own START resubscribes. Other events (Acalys' delivery reports go to their own route) are acknowledged and ignored.",
+      parameters: [{ name: "bindingId", in: "path", required: true, schema: { type: "string" } }],
+      requestBody: { required: true, content: { "application/json": { schema: { type: "object", description: "A Telnyx v2 event: data.event_type message.received, data.id, data.payload." } } } },
+      responses: { "200": { description: "Recorded, already recorded, or not a text for this account's senders" }, "403": carrierForbidden, "503": carrierUnavailable },
+    },
+  },
+  "/carrier/telnyx/sms-status/{endpointId}/{messageId}": {
+    post: { tags: ["Telephony"], summary: "Telnyx SMS delivery report",
+      description: "The per-message webhook_url Acalys names when it sends over Telnyx (use_profile_webhooks false), so a report reaches the row it belongs to even when the send's own answer was lost. Authenticated by the Ed25519 signature of the account the path's sender belongs to, within five minutes. message.sent and message.finalized move the message forward only (a late `sent` cannot rewind `delivered`); Telnyx's numeric error code is kept beside a closed failureCode, and 40300 (blocked by the recipient's STOP) is an opt-out. Processed once per signed event id.",
+      parameters: [
+        { name: "endpointId", in: "path", required: true, schema: { type: "string" } },
+        { name: "messageId", in: "path", required: true, schema: { type: "string" } },
+      ],
+      requestBody: { required: true, content: { "application/json": { schema: { type: "object", description: "A Telnyx v2 event: data.event_type message.sent or message.finalized." } } } },
+      responses: { "200": { description: "Applied, or ignored as a duplicate or out-of-order report" }, "403": carrierForbidden, "503": carrierUnavailable },
     },
   },
   "/carrier/twilio/sms-status/{phoneNumberId}/{messageId}": {
@@ -176,6 +195,24 @@ export const MESSAGING_COMPLIANCE_PATHS: Record<string, any> = {
     get: { ...compliance, summary: "Get a messaging endpoint with its compliance readiness", parameters: [idParam("id")],
       responses: { "200": json("The endpoint", ref("MessagingEndpoint")), "401": error("Authentication required"), "403": error("Insufficient permissions"), "404": error("Not found") } },
   },
+  "/dashboard/v1/messaging/provider-bindings": {
+    get: { ...compliance, summary: "List messaging provider bindings",
+      description: "The messaging profiles Acalys owns in the organization's provider accounts (for providers that route a sender's inbound texts through one, today Telnyx): which account, its state (ready only on a read-back that matches what Acalys requires) and the failure code when it is not. Never the provider's ids or settings. Requires phone_number:read.",
+      responses: { "200": json("Bindings", { type: "object", additionalProperties: false, required: ["items"], properties: { items: { type: "array", items: { type: "object", additionalProperties: false,
+        required: ["id", "provider", "providerAccountId", "type", "status", "failureCode", "lastReconciledAt"], properties: {
+          id: { type: "string" }, provider: { type: "string" }, providerAccountId: { type: "string" }, type: { type: "string", enum: ["messaging_profile"] },
+          status: { type: "string", enum: ["pending", "provisioning", "ready", "degraded", "failed", "deprovisioning", "deleted"] },
+          failureCode: { type: ["string", "null"] }, lastReconciledAt: { type: ["string", "null"], format: "date-time" },
+        } } } } }), ...readErrors } },
+  },
+  "/dashboard/v1/messaging/endpoints/{id}/inbound-route/reconcile": {
+    post: { ...compliance, summary: "Read a sender's inbound route back now",
+      description: "For a provider that routes inbound texts through a binding: assigns the sender to its account's messaging profile if it is not, and reads the assignment back (confirmed only on evidence); for a sender turned off, takes it off Acalys' profile. Otherwise not_applicable. Requires phone_number:write.",
+      parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+      responses: { "200": json("What the read-back found", { type: "object", additionalProperties: false, required: ["outcome"], properties: {
+        outcome: { type: "string", enum: ["confirmed", "pending", "failed", "removed", "unchanged", "not_applicable"] } } }),
+        "401": error("Authentication required"), "403": error("Insufficient permissions"), "404": error("Not found in this organization") } },
+  },
   "/dashboard/v1/messaging/endpoints/{id}/registrations": {
     post: { ...compliance, summary: "Link a registration to a sender",
       description: "Opts the sender into registration gating: from now on it sends only while every linked registration of its country's kinds is approved by a verified source and not lapsed. Both must be this organization's; the registration's country must be the sender's, and its provider (when named) the sender's. One of each kind per sender, except India content and consent templates. Requires phone_number:write; audited.",
@@ -278,6 +315,11 @@ export const MESSAGING_COMPLIANCE_SCHEMAS: Record<string, any> = {
       country: { type: ["string", "null"] }, provider: { type: "string" }, providerAccountId: { type: ["string", "null"] },
       senderClass: { type: "string", enum: ["long_code", "10dlc", "toll_free", "short_code", "alphanumeric", "dlt_header", "unknown"] },
       phoneNumberId: { type: ["string", "null"] }, active: { type: "boolean" },
+      inboundRoute: {
+        type: ["object", "null"], additionalProperties: false, required: ["status", "failureCode"],
+        description: "For a provider that routes inbound texts through a messaging profile Acalys owns: whether this sender is confirmed on it (only then may it send). Null for a provider that routes by the number's own webhook.",
+        properties: { status: { type: "string", enum: ["unverified", "pending", "confirmed", "failed", "removed"] }, failureCode: { type: ["string", "null"] } },
+      },
       messagingCompliance: {
         type: "object", additionalProperties: false,
         required: ["status", "reasons", "jurisdiction", "policy", "suppressionPolicy", "registrations", "senderClass", "route", "requirements", "grace"],

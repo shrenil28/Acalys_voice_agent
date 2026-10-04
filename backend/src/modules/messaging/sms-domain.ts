@@ -46,6 +46,14 @@ export type MessagingEndpointRef = {
   readonly active: boolean;
   /** Set on endpoints that existed before US registration enforcement (0148); null or absent for later ones. */
   readonly complianceGrandfatheredAt?: Date | null;
+  /**
+   * Whether the sender's inbound texts provably reach Acalys (0149), for providers that route them
+   * through a binding (`inboundRouting: "provider_binding"`); `unverified` until examined. Absent on
+   * refs built before 0149, which reads as `unverified`.
+   */
+  readonly inboundRouteStatus?: "unverified" | "pending" | "confirmed" | "failed" | "removed";
+  readonly inboundRouteFailureCode?: string | null;
+  readonly providerBindingId?: string | null;
 };
 
 export type NormalizedSmsMedia = {
@@ -71,6 +79,15 @@ export type NormalizedInboundSms = {
   /** Described only. The core never fetches media; MMS is not implemented. */
   readonly media: readonly NormalizedSmsMedia[];
   readonly receivedAt: Date;
+  /**
+   * What the provider's own keyword handling made of the text, when it says so on the inbound
+   * event. An opt-out it reports is a revocation even when Acalys' classifier would
+   * not have read one (a custom keyword, the provider's AI detection); an opt-in or help it reports
+   * changes nothing on its own -- a resubscription is only ever the recipient's own START.
+   */
+  readonly providerSignal?: "opt_out" | "opt_in" | "help";
+  /** The id of the signed webhook event that carried it, when the provider signs one (receipts). */
+  readonly providerEventId?: string;
 };
 
 /** The states a provider's delivery report can move an outbound text to. */
@@ -108,6 +125,8 @@ export type NormalizedDeliveryEvent = {
   readonly state: NormalizedDeliveryState;
   readonly occurredAt: Date;
   readonly failure?: NormalizedSmsFailure;
+  /** The id of the signed webhook event that carried it, when the provider signs one (receipts). */
+  readonly providerEventId?: string;
 };
 
 /** What the core asks to send, after every gate passed and the attempt is committed. */
@@ -158,6 +177,7 @@ export const SMS_ERROR = {
   endpointInactive: "SMS_ENDPOINT_INACTIVE",
   notEnabledOnNumber: "SMS_NOT_ENABLED_ON_NUMBER",
   outboundUnsupported: "SMS_OUTBOUND_UNSUPPORTED",
+  inboundRouteNotReady: "SMS_ENDPOINT_INBOUND_ROUTE_NOT_READY",
   inboundUnsupported: "SMS_INBOUND_UNSUPPORTED",
   recipientOptedOut: "SMS_RECIPIENT_OPTED_OUT",
 } as const;

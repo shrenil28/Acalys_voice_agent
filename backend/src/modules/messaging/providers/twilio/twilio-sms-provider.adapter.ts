@@ -31,6 +31,8 @@ const IMPLEMENTED = {
   mmsInbound: false,
   mmsOutbound: false,
   webhookConfiguration: "automatic",
+  // The number's own SmsUrl, configured with its voice routing.
+  inboundRouting: "number_webhook",
 } as const;
 
 /**
@@ -66,7 +68,7 @@ const TWILIO_SMS_CAPABILITIES: readonly SmsCapabilityEntry[] = [
     capabilities: {
       implemented: false, certification: "untested", inbound: false, outbound: false, twoWay: false,
       deliveryReceipts: false, mmsInbound: false, mmsOutbound: false, supportedSenderClasses: [],
-      webhookConfiguration: "unsupported", registrationType: "short_code",
+      webhookConfiguration: "unsupported", inboundRouting: "number_webhook", registrationType: "short_code",
       evidence: "Twilio offers short codes; Acalys cannot register a short-code endpoint yet.",
     },
   },
@@ -76,7 +78,7 @@ const TWILIO_SMS_CAPABILITIES: readonly SmsCapabilityEntry[] = [
     capabilities: {
       implemented: false, certification: "untested", inbound: false, outbound: false, twoWay: false,
       deliveryReceipts: false, mmsInbound: false, mmsOutbound: false, supportedSenderClasses: [],
-      webhookConfiguration: "unsupported", registrationType: "india_dlt",
+      webhookConfiguration: "unsupported", inboundRouting: "number_webhook", registrationType: "india_dlt",
       evidence: "Twilio India guidelines: domestic alphanumeric senders need DLT pre-registration and are one-way; long codes not supported. Not implemented in Acalys.",
     },
   },

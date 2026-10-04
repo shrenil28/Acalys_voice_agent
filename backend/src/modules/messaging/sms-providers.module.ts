@@ -1,4 +1,5 @@
 import { Module } from "@nestjs/common";
+import { TelnyxSmsProviderAdapter } from "./providers/telnyx/telnyx-sms-provider.adapter.js";
 import { TwilioSmsProviderAdapter } from "./providers/twilio/twilio-sms-provider.adapter.js";
 import { SMS_PROVIDER_ADAPTERS, SmsProviderRegistry } from "./sms-provider-registry.js";
 
@@ -12,13 +13,14 @@ import { SMS_PROVIDER_ADAPTERS, SmsProviderRegistry } from "./sms-provider-regis
 @Module({
   providers: [
     TwilioSmsProviderAdapter,
+    TelnyxSmsProviderAdapter,
     {
       provide: SMS_PROVIDER_ADAPTERS,
-      inject: [TwilioSmsProviderAdapter],
-      useFactory: (twilio: TwilioSmsProviderAdapter) => [twilio],
+      inject: [TwilioSmsProviderAdapter, TelnyxSmsProviderAdapter],
+      useFactory: (twilio: TwilioSmsProviderAdapter, telnyx: TelnyxSmsProviderAdapter) => [twilio, telnyx],
     },
     SmsProviderRegistry,
   ],
-  exports: [SmsProviderRegistry, TwilioSmsProviderAdapter],
+  exports: [SmsProviderRegistry, TwilioSmsProviderAdapter, TelnyxSmsProviderAdapter],
 })
 export class SmsProvidersModule {}
