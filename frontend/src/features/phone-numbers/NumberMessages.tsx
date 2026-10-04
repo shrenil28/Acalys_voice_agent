@@ -35,6 +35,7 @@ const FAILURES: Record<string, string> = {
   sender_not_registered: "The sender is not registered (US A2P 10DLC or toll-free verification).",
   carrier_filtered: "The carrier filtered it as unwanted.",
   carrier_credentials_unavailable: "The number's provider credentials could not be used.",
+  compliance_blocked: "Stopped before sending by your organization's messaging controls (a registration or a recipient's consent changed).",
 };
 
 export function failureSentence(message: Pick<SmsMessage, "state" | "failureCode">): string | null {

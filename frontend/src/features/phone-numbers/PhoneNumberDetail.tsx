@@ -43,6 +43,7 @@ import { telephonyBanner, type TelephonyBanner } from "./phone-number-telephony"
 import { routingDetails } from "./phone-number-routing";
 import { useInboundTargets } from "./use-inbound-targets";
 import { NumberMessages } from "./NumberMessages";
+import { NumberMessagingCompliance } from "./NumberMessagingCompliance";
 import {
   fetchProviderCatalog,
   type PhoneNumberProviderCapabilities,
@@ -549,6 +550,11 @@ export function PhoneNumberDetail({
         </Section>
 
         {/* Shown for the number as SAVED: a toggle not yet saved has sent nothing. */}
+        {number.smsEnabled ? (
+          <Section title="Messaging compliance" description="Whether this number can send texts under Acalys' messaging controls. Recipients who opt out are suppressed for every number in your organization.">
+            <NumberMessagingCompliance phoneNumberId={number.id} />
+          </Section>
+        ) : null}
         {number.smsEnabled ? (
           <Section title="Recent texts" description="The newest texts sent from and received on this number.">
             <NumberMessages phoneNumberId={number.id} />
