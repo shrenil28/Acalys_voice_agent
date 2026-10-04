@@ -27,7 +27,9 @@ also explains how to add another provider. The work history and evidence are in
 
 - the send state machine (`requested → queued/sent/delivered`, or `failed`, or `outcome_unknown`)
 - idempotency by caller key
-- the opt-out record (`sms_recipient_consents`, per organization and whatever the provider)
+- the consent and suppression ledger (`messaging_consent_events`, per organization and recipient,
+  whatever the provider) and the compliance gate every send passes. Since phase 2 these live in
+  `compliance/`; see `SMS_CONSENT_AND_COMPLIANCE.md`.
 - the organization's SMS policy (on/off switch, destination rules, daily cap)
 - persistence, events, tenancy and retention
 - pricing as a sweep.
@@ -51,6 +53,16 @@ signature scheme, status words and error numbers. It translates all of these int
 registered for a provider, `get()` throws `SMS_PROVIDER_NOT_IMPLEMENTED` and `capabilities()`
 returns "not implemented". Production adapters are listed in `sms-providers.module.ts` and nowhere
 else.
+
+## Compliance providers (phase 3A)
+
+Registrations (business profiles, A2P brands and campaigns, toll-free verifications, a sender's
+place in a messaging service) are a second provider responsibility, behind their own contract:
+`MessagingComplianceProvider` in `compliance/compliance-provider.ts`, selected by
+`MessagingComplianceProviderRegistry` and wired in `compliance-providers.module.ts`. Twilio's is
+`providers/twilio/twilio-compliance.provider.ts`, a separate class from the transport adapter. A
+transport adapter never imports compliance code; a compliance provider imports only its contract.
+See `US_MESSAGING_COMPLIANCE.md`.
 
 ## Messaging endpoints
 
@@ -134,7 +146,7 @@ MMS is not implemented anywhere: inbound media is recorded as metadata only.
 | `SMS_NOT_ENABLED_ON_NUMBER` (409)    | The number has SMS off.                                                                                                                                |
 | `SMS_OUTBOUND_UNSUPPORTED` (409)     | The endpoint can only receive.                                                                                                                         |
 | `SMS_INBOUND_UNSUPPORTED`            | Reserved. Inbound to an endpoint that cannot receive is ignored, never surfaced.                                                                       |
-| `SMS_RECIPIENT_OPTED_OUT` (422)      | The recipient said STOP, or a provider refused a send as unsubscribed. Applies to every sender and every provider in the organization.                 |
+| `SMS_RECIPIENT_OPTED_OUT` (422)      | The recipient said STOP (or plainly asked to stop), or a provider refused a send as unsubscribed. Applies to every sender and every provider in the organization. Phase 2 adds compliance codes: see `SMS_CONSENT_AND_COMPLIANCE.md`. |
 | `EMERGENCY_NUMBER_REFUSED`, `OUTBOUND_DESTINATION_NOT_ALLOWED` | Blocked destinations (these existing codes are kept).                                                                        |
 
 A provider refusal is not an HTTP error. The message is returned as `failed` with a closed
@@ -172,6 +184,8 @@ pass signature verification.
      `NormalizedSmsFailure`. Map unsubscribe to `recipient_opted_out` (`SMS_FAILURE_RECIPIENT_OPTED_OUT`),
      so that opt-out works across providers. Never store or return the provider's text.
    - an adapter that implements `SmsProviderAdapter`:
+     - nothing about consent, purpose or registration: those are decided above the adapter. An
+       adapter only maps the provider's own opt-out and registration refusal codes.
      - `verifyInboundWebhook` / `verifyDeliveryWebhook`: verify the signature over the canonical
        URL and body in constant time, and check that the signing account is the endpoint's own.
      - `parseInboundWebhook` / `parseDeliveryWebhook`: return `[]` for anything you cannot attribute.
@@ -212,4 +226,4 @@ Phase 1 does not include:
 - MMS
 - SMS conversations with an Assistant
 - provider failover
-- a compliance engine.
+- a compliance engine (added in phase 2: `SMS_CONSENT_AND_COMPLIANCE.md`).

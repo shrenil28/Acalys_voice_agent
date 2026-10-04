@@ -1349,6 +1349,47 @@ applies some form of this rule.
       short-code/alphanumeric endpoint management API, MMS, SMS Assistant conversations, failover.
       The registration modal still offers SMS from the catalogue flag (no number's country yet); the
       API refuses an unsupported country with `PHONE_NUMBER_CAPABILITY_UNAVAILABLE`.
+  - [x] SMS phase 2, consent ledger (2A) and compliance + registration foundation (2B) (2026-10-03).
+    Design: `docs/SMS_CONSENT_AND_COMPLIANCE.md`. Twilio behaviour unchanged; no provider API called.
+    - **Ledger (0147).** `messaging_consent_events`, append-only per organization + recipient (no
+      provider/account/sender in the key), purpose-scoped, evidence by reference, DB-enforced
+      actor/source, no update/delete, recipient events never supersedable. `sms_recipient_consents`
+      kept as a trigger-maintained projection (guarded: only ledger events can write it), backfilled.
+    - **Inbound.** Normalized system keywords (NFKC, Unicode spaces, edge punctuation); conservative
+      deterministic free-text revocation (definite → `revoked`/`inbound_free_text`; uncertain →
+      internal `sms_message.revocation_uncertain`, nothing changed); HELP recognized, no reply; all in
+      the inbound transaction before any consumer.
+    - **Compliance.** `MessagingComplianceEngine` (pure, fail-closed) + `JurisdictionPolicyRegistry`
+      (versioned, effective-dated) with Default, US and India skeleton policies (legacy-compatible;
+      registration gated only when the customer links one). One gate in `MessagingService.send` for
+      API and SMS Tool, at admission and again at dispatch; STOP-vs-send serialized by a per-recipient
+      advisory lock; every decision recorded (`messaging_compliance_decisions`). Optional API `purpose`.
+    - **Registrations.** Generic lifecycle for US A2P brand/campaign, toll-free, short code and India
+      PE/header/templates/chain; DB-enforced transitions; approval only from a verified source
+      (operator CLI `messaging:registration`, `manual_verified`; later `provider_api`); tenant-safe
+      endpoint links by composite FK.
+    - **API/dashboard.** Consent state/history/record, registrations, endpoint readiness; phone number
+      shows "Messaging compliance" (never "compliant").
+    - **Not done (by scope).** US 10DLC/TFV submission, Telnyx SMS, India DLT and India SMS provider,
+      Tool purpose setting, SMS Assistant, campaigns, metrics (no stack). Next free migration 0148.
+  - [x] SMS phase 3A, US policy enforced and US registration (2026-10-03). Design:
+    `docs/US_MESSAGING_COMPLIANCE.md`. Sources re-verified 2026-10-03 (ledger in
+    `us-policy-sources.ts`); nothing submitted to Twilio for real.
+    - **Account model.** Customers' own independent Twilio accounts: Twilio's ISV brand-creation path
+      is structurally unavailable (primary profile must be in the same or parent account); brands and
+      profiles are discovered (Console-registered); campaigns, sender assignment and toll-free
+      verification are written through Twilio's APIs.
+    - **Compliance provider.** `MessagingComplianceProvider` + registry; `TwilioMessagingComplianceProvider`
+      separate from transport. Typed tables (0148) for profiles, brands, campaigns, TFVs; assignment
+      state on endpoint links; an operation journal (lost answers reconciled, never repeated).
+    - **Policy.** `us-sms@2026-10-03.1` enforced: 10DLC (brand+campaign+confirmed sender, same account)
+      and toll-free (TFV for that number) as separate routes; use case versus purpose; marketing needs
+      a recorded grant; revoke-all not in effect. Senders existing at 0148 are graced until
+      `SMS_US_REGISTRATION_GRACE_UNTIL` (owner decision pending).
+    - **Reconciliation.** Telephony worker tick: status, suspension, removed senders, inbound route intact.
+    - **API/dashboard.** `/dashboard/v1/messaging/us/*`; number checklist; US messaging setup page.
+    - **Owed.** Live certification (read-only sync first; paid submissions need approval); grace date.
+      Next free migration 0149.
 - [x] Fallback destination semantics (2026-10-02). Before answer: every webhook carrier (2a).
   After answer: wherever cold transfer exists, which is Twilio today (2b). Trunk-first Exotel and
   Asterisk reject before answer and record `fallback_transfer_unsupported` after it. When is the
