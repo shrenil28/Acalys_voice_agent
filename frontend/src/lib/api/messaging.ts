@@ -40,6 +40,12 @@ export type MessagingEndpoint = {
   senderClass: string;
   phoneNumberId: string | null;
   active: boolean;
+  /**
+   * For a provider that routes inbound texts through a messaging profile Acalys owns: whether this
+   * sender is confirmed on it (only then may it send). Null for a provider that routes by the
+   * number's own webhook.
+   */
+  inboundRoute?: { status: "unverified" | "pending" | "confirmed" | "failed" | "removed"; failureCode: string | null } | null;
   messagingCompliance: {
     status: MessagingReadinessStatus;
     /** Closed reason codes, e.g. registration_pending. */
@@ -63,4 +69,7 @@ export const messagingApi = {
   /** The sender a phone number is (or was), with its readiness. */
   endpointsForNumber: (phoneNumberId: string, signal?: AbortSignal) =>
     api.get<{ items: MessagingEndpoint[] }>(`/messaging/endpoints?phoneNumberId=${encodeURIComponent(phoneNumberId)}`, { signal }),
+  /** Assign the sender to its account's messaging profile if it is not, and read it back. */
+  reconcileInboundRoute: (endpointId: string) =>
+    api.post<{ outcome: string }>(`/messaging/endpoints/${encodeURIComponent(endpointId)}/inbound-route/reconcile`),
 };

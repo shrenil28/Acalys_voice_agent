@@ -112,6 +112,13 @@ export function NumberMessagingCompliance({ phoneNumberId }: { phoneNumberId: st
         <span className={cn("ml-auto text-[13px]", TONE[readiness.tone])}>{readiness.label}</span>
       </div>
       <p className="text-xs text-white/50">{readiness.description}</p>
+      {endpoint.inboundRoute && endpoint.inboundRoute.status !== "confirmed" ? (
+        <p className="text-xs text-amber-300">
+          {endpoint.inboundRoute.status === "failed" || endpoint.inboundRoute.status === "removed"
+            ? "Acalys could not confirm that replies to this number (including STOP) reach it, so it cannot send texts. Check the number in your provider account."
+            : "Acalys is setting this number up so that replies (including STOP) reach it. It can send texts once that is confirmed."}
+        </p>
+      ) : null}
       {endpoint.messagingCompliance.grace ? (
         <p className="text-xs text-amber-300">This number texted before US registration was required, so it can keep sending for now. Register it to keep texting US numbers.</p>
       ) : null}

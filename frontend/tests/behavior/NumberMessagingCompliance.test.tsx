@@ -53,6 +53,21 @@ describe("a number's messaging compliance", () => {
     expect(await screen.findByText("Messaging ready")).not.toBeNull();
   });
 
+  it("says when replies to the number cannot reach Acalys yet, and when they could not be confirmed", async () => {
+    messaging.endpointsForNumber.mockResolvedValue({ items: [{ ...endpoint("pending"), inboundRoute: { status: "pending", failureCode: null } }] });
+    render(<NumberMessagingCompliance phoneNumberId="pn" />);
+    expect(await screen.findByText(/replies \(including STOP\) reach it\. It can send texts once that is confirmed/)).not.toBeNull();
+    cleanup();
+    messaging.endpointsForNumber.mockResolvedValue({ items: [{ ...endpoint("blocked"), inboundRoute: { status: "failed", failureCode: "assignment_not_applied" } }] });
+    render(<NumberMessagingCompliance phoneNumberId="pn" />);
+    expect(await screen.findByText(/could not confirm that replies to this number/)).not.toBeNull();
+    cleanup();
+    messaging.endpointsForNumber.mockResolvedValue({ items: [{ ...endpoint("ready"), inboundRoute: { status: "confirmed", failureCode: null } }] });
+    render(<NumberMessagingCompliance phoneNumberId="pn" />);
+    expect(await screen.findByText("Messaging ready")).not.toBeNull();
+    expect(screen.queryByText(/replies/)).toBeNull();
+  });
+
   it("reports a failed read instead of guessing", async () => {
     messaging.endpointsForNumber.mockRejectedValue(new Error("Network down"));
     render(<NumberMessagingCompliance phoneNumberId="pn" />);
