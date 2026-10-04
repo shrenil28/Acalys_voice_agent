@@ -3142,6 +3142,7 @@ const SMS_FAILURE_OUTPUT: Readonly<Record<string, string>> = {
   sms_destination_not_allowed: "That number cannot be texted under this organization's policy; no text was sent.",
   sms_call_limit_reached: "The limit of texts for this call was reached; no text was sent.",
   sms_daily_cap_reached: "The organization's daily text limit was reached; no text was sent.",
+  sms_compliance_blocked: "The organization's messaging settings do not allow texting this person now; no text was sent.",
   sms_not_available: "Text messages are not available on this call; no text was sent.",
   // Not "failed": it may have gone out, and sending again could text the person twice.
   sms_outcome_unknown: "The text may already have been sent; its delivery is not confirmed. Do not send it again.",

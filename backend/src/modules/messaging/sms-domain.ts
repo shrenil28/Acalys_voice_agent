@@ -44,6 +44,8 @@ export type MessagingEndpointRef = {
   readonly phoneNumberId: string | null;
   readonly senderClass: SmsSenderClass;
   readonly active: boolean;
+  /** Set on endpoints that existed before US registration enforcement (0148); null or absent for later ones. */
+  readonly complianceGrandfatheredAt?: Date | null;
 };
 
 export type NormalizedSmsMedia = {

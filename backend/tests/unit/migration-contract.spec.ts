@@ -1701,3 +1701,84 @@ describe("Messaging endpoints migration (0146, SMS foundation phase 1)", () => {
     expect(messagingEndpointsSql).toContain("an sms message endpoint is immutable");
   });
 });
+
+const consentComplianceSql = await readMigration("0147_messaging_consent_compliance.sql");
+
+describe("Consent ledger and compliance migration (0147, SMS phase 2)", () => {
+  const statements = consentComplianceSql.split("\n").filter((line) => !line.trim().startsWith("--")).join("\n");
+
+  it("is additive: keeps sms_recipient_consents, drops no table or column, rewrites no message", () => {
+    expect(statements).not.toMatch(/DROP\s+(TABLE|COLUMN)/i);
+    expect(statements).not.toMatch(/RENAME/i);
+    expect(statements).not.toMatch(/UPDATE\s+sms_messages|ALTER TABLE sms_messages|ALTER TABLE messaging_endpoints/i);
+    expect(statements).toContain("ALTER TABLE sms_recipient_consents");
+  });
+
+  it("keys suppression by organization and recipient, never by provider, account or sender", () => {
+    const ledger = statements.slice(statements.indexOf("CREATE TABLE messaging_consent_events"), statements.indexOf("CREATE UNIQUE INDEX messaging_consent_events_org_id_idx"));
+    expect(ledger).not.toMatch(/\bprovider\s+text|telephony_provider_account_id/);
+    expect(statements).toContain("hashtextextended('acalys:messaging-consent:' || p_org_id || ':' || p_recipient, 0)");
+    expect(statements).toContain("sms_recipient_consents_last_event_fk");
+  });
+
+  it("makes the ledger append-only and lets only it write the projection", () => {
+    expect(consentComplianceSql).toContain("consent events are append-only");
+    expect(consentComplianceSql).toContain("BEFORE UPDATE OR DELETE ON messaging_consent_events");
+    expect(consentComplianceSql).toContain("a recipient''s own consent event can never be superseded");
+    expect(consentComplianceSql).toContain("sms_recipient_consents is projected from messaging_consent_events");
+    expect(consentComplianceSql).toContain("ALTER TABLE sms_recipient_consents ALTER COLUMN last_event_id SET NOT NULL");
+    expect(consentComplianceSql).toContain("CHECK (kind <> 'resubscribed' OR purpose IS NULL)");
+  });
+
+  it("holds the registration lifecycle and tenancy in the database", () => {
+    expect(consentComplianceSql).toContain("a messaging registration cannot move from % to %");
+    expect(consentComplianceSql).toContain("\"expired\": []");
+    expect(consentComplianceSql).toContain("status <> 'approved' OR (source IN ('provider_api', 'manual_verified', 'system') AND approved_at IS NOT NULL)");
+    expect(consentComplianceSql).toContain("FOREIGN KEY (org_id, endpoint_id)\n    REFERENCES messaging_endpoints (org_id, id)");
+    expect(consentComplianceSql).toContain("FOREIGN KEY (org_id, registration_id, registration_type)\n    REFERENCES messaging_registrations (org_id, id, registration_type)");
+  });
+
+  it("records decisions by reference, without message text, immutably", () => {
+    const decisions = statements.slice(statements.indexOf("CREATE TABLE messaging_compliance_decisions"));
+    expect(decisions).not.toMatch(/\bbody\b/);
+    expect(consentComplianceSql).toContain("compliance decisions are immutable");
+    expect(consentComplianceSql).toContain("CHECK (allowed = (decision_code = 'ALLOW'))");
+  });
+});
+
+const usRegistrationSql = await readMigration("0148_us_messaging_registration.sql");
+
+describe("US messaging registration migration (0148, SMS phase 3A)", () => {
+  const statements = usRegistrationSql.split("\n").filter((line) => !line.trim().startsWith("--")).join("\n");
+
+  it("is additive: drops no table or column and rewrites no message", () => {
+    expect(statements).not.toMatch(/DROP\s+(TABLE|COLUMN)/i);
+    expect(statements).not.toMatch(/RENAME|UPDATE\s+sms_messages|DELETE\s+FROM/i);
+  });
+
+  it("ties every typed record to its generic registration and its own provider account, by key", () => {
+    for (const table of ["us_messaging_business_profiles", "us_a2p_brands", "us_a2p_campaigns", "us_toll_free_verifications"]) {
+      expect(usRegistrationSql).toContain(`CONSTRAINT ${table}_registration_fk FOREIGN KEY (org_id, registration_id, registration_type)`);
+      expect(usRegistrationSql).toContain(`CONSTRAINT ${table}_account_fk FOREIGN KEY (org_id, telephony_provider_account_id, provider)`);
+    }
+    expect(usRegistrationSql).toContain("CONSTRAINT us_a2p_campaigns_brand_fk FOREIGN KEY (org_id, telephony_provider_account_id, brand_id)");
+    expect(usRegistrationSql).toContain("us_a2p_campaigns_service_idx ON us_a2p_campaigns (org_id, telephony_provider_account_id, messaging_service_sid)");
+  });
+
+  it("journals provider mutations: one in flight per kind, replays by key, completion consistent", () => {
+    expect(usRegistrationSql).toContain("messaging_registration_operations_in_flight_idx");
+    expect(usRegistrationSql).toContain("WHERE state IN ('started', 'outcome_unknown')");
+    expect(usRegistrationSql).toContain("CHECK ((state IN ('started', 'outcome_unknown')) = (completed_at IS NULL))");
+  });
+
+  it("keeps sensitive toll-free fields encrypted, and assignment state only for campaigns", () => {
+    expect(usRegistrationSql).toContain("sensitive_ciphertext text");
+    expect(statements).not.toMatch(/business_registration_number|notification_email/);
+    expect(usRegistrationSql).toContain("(registration_type = 'us_a2p_campaign') = (assignment_status <> 'not_required')");
+  });
+
+  it("marks only the endpoints that existed at migration as predating enforcement", () => {
+    expect(usRegistrationSql).toContain("ALTER TABLE messaging_endpoints ADD COLUMN compliance_grandfathered_at timestamptz;");
+    expect(usRegistrationSql).toContain("UPDATE messaging_endpoints SET compliance_grandfathered_at = clock_timestamp();");
+  });
+});

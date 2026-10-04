@@ -23,6 +23,7 @@ import { CarrierApplicationService } from "./carrier-application/carrier-applica
 import { TelnyxCallControlService } from "./telnyx-call-control.service.js";
 import { LiveKitSipIpTrunkService } from "./livekit-sip-ip-trunk.service.js";
 import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
+import { UsMessagingModule } from "../messaging/compliance/us/us-messaging.module.js";
 
 /**
  * The telephony control plane.
@@ -46,7 +47,8 @@ import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accoun
  * two containers is two objects over one database.
  */
 @Module({
-  imports: [SecurityModule, DurableJobModule, CallLifecycleModule, SmsProvidersModule],
+  // UsMessagingModule: the US registration reconciliation sweep runs on this worker's tick (SMS phase 3A).
+  imports: [SecurityModule, DurableJobModule, CallLifecycleModule, SmsProvidersModule, UsMessagingModule],
   providers: [
     /**
      * Provided here rather than imported from `RuntimeModule`.

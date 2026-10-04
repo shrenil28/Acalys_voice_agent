@@ -1,3 +1,7 @@
+import { MESSAGING_PURPOSES, CONSENT_PURPOSES } from "../modules/messaging/compliance/messaging-purpose.js";
+import { CONSENT_EVENT_KINDS, CONSENT_EVENT_SOURCES, SYSTEM_OBSERVED_SOURCES } from "../modules/messaging/compliance/consent-ledger.js";
+import { REGISTRATION_SOURCES, REGISTRATION_STATUSES, REGISTRATION_TYPES } from "../modules/messaging/compliance/registration-domain.js";
+
 const error = (description: string) => ({ description,
   content: { "application/json": { schema: { $ref: "#/components/schemas/ApiError" } } } });
 const common = { tags: ["Messages"], security: [{ DashboardSession: [] }] };
@@ -15,14 +19,14 @@ const carrierUnavailable = {
 export const MESSAGING_PATHS: Record<string, any> = {
   "/dashboard/v1/messages": {
     post: { ...common, summary: "Send an SMS from one of the organization's numbers",
-      description: "Sends one SMS (no media) from one of the organization's numbers with SMS turned on. Requires phone_number:write and an Idempotency-Key: a retry with the same key and body returns the same message, never a second text; the same key with a different body is 409 IDEMPOTENCY_CONFLICT.\n\nIn order, before anything is sent: the number exists; its provider, country and sender class have an implemented SMS capability (SMS_PROVIDER_UNAVAILABLE; see the number's smsCapability); SMS is on for it (SMS_NOT_ENABLED_ON_NUMBER) and it can send (SMS_OUTBOUND_UNSUPPORTED); the recipient has not opted out of this organization's texts by STOP or an earlier provider refusal (SMS_RECIPIENT_OPTED_OUT); the organization's SMS policy is on (SMS_NOT_ENABLED), the destination is allowed (EMERGENCY_NUMBER_REFUSED, OUTBOUND_DESTINATION_NOT_ALLOWED) and today's cap is not reached (SMS_DAILY_CAP_REACHED). The message is recorded before the provider is asked.\n\nThe response says what became of the request: queued (the provider took it), failed with a closed failureCode (the provider refused it; nothing was sent), or outcome_unknown (no answer: it may have been sent, and is never sent again; the delivery report settles it). Delivery is reported later through state and the sms_message.status_changed event.\n\nSender registration (US A2P 10DLC, toll-free verification, India DLT) is the customer's responsibility; an unregistered sender fails with sender_not_registered. Twilio is the only SMS provider implemented today.",
+      description: "Sends one SMS (no media) from one of the organization's numbers with SMS turned on. Requires phone_number:write and an Idempotency-Key: a retry with the same key and body returns the same message, never a second text; the same key with a different body is 409 IDEMPOTENCY_CONFLICT.\n\nIn order, before anything is sent: the number exists; its provider, country and sender class have an implemented SMS capability (SMS_PROVIDER_UNAVAILABLE; see the number's smsCapability); SMS is on for it (SMS_NOT_ENABLED_ON_NUMBER) and it can send (SMS_OUTBOUND_UNSUPPORTED); the compliance gate allows it: the recipient has not opted out of this organization's texts by STOP, a plain request such as \"stop texting me\", or an earlier provider refusal (SMS_RECIPIENT_OPTED_OUT), nor of this purpose (SMS_RECIPIENT_SUPPRESSED; an unstated purpose counts any purpose's revocation), and the messaging policy of the recipient's and the sender's country allows it (SMS_CONSENT_REQUIRED, SMS_PURPOSE_UNSUPPORTED, SMS_REGISTRATION_REQUIRED, SMS_REGISTRATION_PENDING, SMS_REGISTRATION_REJECTED, SMS_REGISTRATION_SUSPENDED, SMS_COMPLIANCE_ACTION_REQUIRED, SMS_COMPLIANCE_POLICY_UNAVAILABLE; details carry decisionId, the decision code, policyId, policyVersion, reason codes and remediation). Today's policies keep pre-existing behaviour except for registrations the customer linked to the sender (GET /dashboard/v1/messaging/endpoints). The organization's SMS policy is on (SMS_NOT_ENABLED), the destination is allowed (EMERGENCY_NUMBER_REFUSED, OUTBOUND_DESTINATION_NOT_ALLOWED) and today's cap is not reached (SMS_DAILY_CAP_REACHED). The message is recorded, with the decision that allowed it, before the provider is asked; the gate decides again just before the provider is asked, and a message stopped there is failed with failureCode recipient_opted_out or compliance_blocked and never sent.\n\nThe response says what became of the request: queued (the provider took it), failed with a closed failureCode (the provider refused it; nothing was sent), or outcome_unknown (no answer: it may have been sent, and is never sent again; the delivery report settles it). Delivery is reported later through state and the sms_message.status_changed event.\n\nSender registration (US A2P 10DLC, toll-free verification, India DLT) is the customer's responsibility; an unregistered sender fails with sender_not_registered. Twilio is the only SMS provider implemented today.",
       parameters: [{ name: "Idempotency-Key", in: "header", required: true, schema: { type: "string", minLength: 1, maxLength: 255 } }],
       requestBody: { required: true, content: { "application/json": { schema: { $ref: "#/components/schemas/SendSmsInput" } } } },
       responses: { "201": message("Recorded, and sent or refused as `state` says"), "400": error("Missing or invalid Idempotency-Key"),
         "401": error("Authentication required"), "403": error("Insufficient permissions, or SMS not enabled for the organization"),
-        "404": error("Number not found"), "409": error("SMS unavailable on this number, or idempotency conflict"),
-        "422": error("Validation failed, recipient opted out, or destination not allowed"), "429": error("Daily SMS cap reached"),
-        "503": error("This deployment cannot send SMS yet") },
+        "404": error("Number not found"), "409": error("SMS unavailable on this number, a sender registration that is not usable, or idempotency conflict"),
+        "422": error("Validation failed, recipient opted out, consent required, or destination not allowed"), "429": error("Daily SMS cap reached"),
+        "503": error("This deployment cannot send SMS yet, or messaging policy could not be evaluated") },
     },
     get: { ...common, summary: "List SMS messages", parameters: [
       { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100, default: 50 } },
@@ -71,6 +75,7 @@ export const MESSAGING_SCHEMAS: Record<string, any> = {
       phoneNumberId: { type: "string", maxLength: 100, description: "A number of this organization with SMS turned on, on a provider, country and sender class Acalys can send from (the number's smsCapability)." },
       to: { type: "string", pattern: "^\\+[1-9][0-9]{6,14}$", description: "E.164. Never an emergency number." },
       body: { type: "string", minLength: 1, maxLength: 1600 },
+      purpose: { type: "string", enum: [...MESSAGING_PURPOSES], description: "Why the text is sent, as the sender states it: context for messaging policy, never a legal classification. Absent is unknown; a recipient's revocation of any purpose then applies." },
     },
   },
   SmsMessage: {
@@ -103,6 +108,197 @@ export const MESSAGING_SCHEMAS: Record<string, any> = {
           currency: { type: ["string", "null"], pattern: "^[A-Z]{3}$" },
         },
       },
+    },
+  },
+};
+
+const compliance = { tags: ["Messaging compliance"], security: [{ DashboardSession: [] }] };
+const json = (description: string, schema: Record<string, any>) => ({ description, content: { "application/json": { schema } } });
+const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
+const recipientParam = { name: "recipient", in: "path", required: true, description: "E.164, URL-encoded (+ as %2B).", schema: { type: "string", pattern: "^\\+[1-9][0-9]{6,14}$" } };
+const idParam = (name: string) => ({ name, in: "path", required: true, schema: { type: "string", maxLength: 100 } });
+const page = (item: string) => ({ type: "object", additionalProperties: false, required: ["items", "nextCursor"],
+  properties: { items: { type: "array", items: ref(item) }, nextCursor: { type: ["string", "null"] } } });
+const readErrors = { "401": error("Authentication required"), "403": error("Insufficient permissions"), "422": error("Validation failed") };
+
+export const MESSAGING_COMPLIANCE_PATHS: Record<string, any> = {
+  "/dashboard/v1/messaging/recipients/{recipient}/consent": {
+    get: { ...compliance, summary: "A recipient's current SMS consent and suppression state",
+      description: "What this organization's consent ledger adds up to now for one recipient: whether they revoked everything (globallySuppressed, enforced for every sender and provider), revoked the given purpose, and whether a grant is recorded. Facts, not a legal conclusion: granted means a grant is recorded, never that it is sufficient anywhere. certainty is known when the deciding fact is the recipient's own word, their carrier's, or a grant recorded with evidence. Requires phone_number:read.",
+      parameters: [recipientParam, { name: "purpose", in: "query", schema: { type: "string", enum: [...MESSAGING_PURPOSES], default: "unknown" } }],
+      responses: { "200": json("The current state", ref("MessagingConsentState")), ...readErrors } },
+  },
+  "/dashboard/v1/messaging/recipients/{recipient}/consent/events": {
+    get: { ...compliance, summary: "A recipient's consent history", description: "The append-only ledger, newest first. Never contains message text. Requires phone_number:read.",
+      parameters: [recipientParam, { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100, default: 50 } },
+        { name: "after", in: "query", schema: { type: "string", maxLength: 100 } }],
+      responses: { "200": json("Newest first", page("MessagingConsentEvent")), ...readErrors } },
+    post: { ...compliance, summary: "Record a consent fact the organization attests to",
+      description: "Appends one event, recorded as the organization's (actorType organization_user or organization_api_key), never as the recipient's. granted and imported need evidenceType and evidenceReference (a reference to evidence the organization holds). revoked suppresses the purpose given, or (purpose null) everything. superseded corrects an earlier event the organization recorded. Refused: a source only Acalys observes (inbound_keyword, inbound_free_text, provider, system); lifting a revocation the recipient made themselves (409 SMS_RECIPIENT_REVOCATION_RECIPIENT_OWNED: only the recipient can, by texting START); correcting the recipient's own events (409 SMS_CONSENT_EVENT_NOT_CORRECTABLE). Optional Idempotency-Key: a retry returns the same event. Audited. Requires phone_number:write.",
+      parameters: [recipientParam, { name: "Idempotency-Key", in: "header", required: false, schema: { type: "string", minLength: 1, maxLength: 255 } }],
+      requestBody: { required: true, content: { "application/json": { schema: ref("RecordConsentEventInput") } } },
+      responses: { "201": json("Recorded", ref("MessagingConsentEvent")), "400": error("Invalid Idempotency-Key"), "401": error("Authentication required"),
+        "403": error("Insufficient permissions"), "404": error("The event to supersede does not exist for this recipient"),
+        "409": error("Recipient-owned revocation, uncorrectable event, or idempotency conflict"), "422": error("Validation failed, or evidence required") } },
+  },
+  "/dashboard/v1/messaging/registrations": {
+    get: { ...compliance, summary: "List sender registrations", description: "Records of US A2P, toll-free, short code and India DLT registrations, newest first. A record is not a legal certification. Requires phone_number:read.",
+      parameters: [{ name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100, default: 50 } },
+        { name: "after", in: "query", schema: { type: "string", maxLength: 100 } },
+        { name: "type", in: "query", schema: { type: "string", enum: REGISTRATION_TYPES } },
+        { name: "status", in: "query", schema: { type: "string", enum: REGISTRATION_STATUSES } }],
+      responses: { "200": json("Newest first", page("MessagingRegistration")), ...readErrors } },
+    post: { ...compliance, summary: "Record a sender registration made elsewhere",
+      description: "Creates a draft record of a registration the organization made with a regulator or provider (source external_portal). Acalys submits nothing. Requires phone_number:write; audited.",
+      requestBody: { required: true, content: { "application/json": { schema: ref("CreateMessagingRegistrationInput") } } },
+      responses: { "201": json("Recorded as draft", ref("MessagingRegistration")), "401": error("Authentication required"), "403": error("Insufficient permissions"),
+        "404": error("Provider account not found"), "409": error("Same type and external id already recorded"), "422": error("Validation failed") } },
+  },
+  "/dashboard/v1/messaging/registrations/{id}": {
+    get: { ...compliance, summary: "Get a sender registration", parameters: [idParam("id")],
+      responses: { "200": json("The registration", ref("MessagingRegistration")), "401": error("Authentication required"), "403": error("Insufficient permissions"), "404": error("Not found") } },
+  },
+  "/dashboard/v1/messaging/registrations/{id}/transitions": {
+    post: { ...compliance, summary: "Move a registration along its lifecycle",
+      description: "A customer may set submitted, draft (reopen) or cancelled, where the lifecycle allows (409 SMS_REGISTRATION_INVALID_TRANSITION otherwise). What a regulator decides -- pending, approved, rejected, suspended, expired, action_required -- only Acalys (an operator who checked the regulator's record) or a provider integration can record: 403 SMS_REGISTRATION_TRANSITION_FORBIDDEN. Expired and cancelled are final. Requires phone_number:write; audited.",
+      parameters: [idParam("id")],
+      requestBody: { required: true, content: { "application/json": { schema: ref("MessagingRegistrationTransitionInput") } } },
+      responses: { "200": json("Moved", ref("MessagingRegistration")), "401": error("Authentication required"), "403": error("Insufficient permissions, or a regulator's decision"),
+        "404": error("Not found"), "409": error("Not a transition the lifecycle allows, or an external id that would change"), "422": error("Validation failed") } },
+  },
+  "/dashboard/v1/messaging/endpoints": {
+    get: { ...compliance, summary: "List messaging endpoints with their compliance readiness",
+      description: "The organization's senders. messagingCompliance.status: legacy (the legacy-compatible policy is in effect: Acalys' pre-existing behaviour, not a statement of legal compliance), ready (every registration the sender relies on is usable), pending, action_required, or blocked. Judged from the sender alone under its own country's policy; a recipient's consent and country are decided per send. Requires phone_number:read.",
+      parameters: [{ name: "phoneNumberId", in: "query", schema: { type: "string", maxLength: 100 } }],
+      responses: { "200": json("Active first", { type: "object", additionalProperties: false, required: ["items"], properties: { items: { type: "array", items: ref("MessagingEndpoint") } } }), ...readErrors } },
+  },
+  "/dashboard/v1/messaging/endpoints/{id}": {
+    get: { ...compliance, summary: "Get a messaging endpoint with its compliance readiness", parameters: [idParam("id")],
+      responses: { "200": json("The endpoint", ref("MessagingEndpoint")), "401": error("Authentication required"), "403": error("Insufficient permissions"), "404": error("Not found") } },
+  },
+  "/dashboard/v1/messaging/endpoints/{id}/registrations": {
+    post: { ...compliance, summary: "Link a registration to a sender",
+      description: "Opts the sender into registration gating: from now on it sends only while every linked registration of its country's kinds is approved by a verified source and not lapsed. Both must be this organization's; the registration's country must be the sender's, and its provider (when named) the sender's. One of each kind per sender, except India content and consent templates. Requires phone_number:write; audited.",
+      parameters: [idParam("id")],
+      requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["registrationId"], properties: { registrationId: { type: "string", maxLength: 100 } } } } } },
+      responses: { "201": json("Linked", { type: "object", additionalProperties: false, required: ["endpointId", "registration"], properties: { endpointId: { type: "string" }, registration: ref("MessagingRegistration") } }),
+        "401": error("Authentication required"), "403": error("Insufficient permissions"), "404": error("Endpoint or registration not found"),
+        "409": error("Already linked, another of its kind linked, or the registration is cancelled or expired"), "422": error("Country or provider mismatch, or validation failed") } },
+  },
+  "/dashboard/v1/messaging/endpoints/{id}/registrations/{registrationId}": {
+    delete: { ...compliance, summary: "Unlink a registration from a sender", parameters: [idParam("id"), idParam("registrationId")],
+      responses: { "204": { description: "Unlinked" }, "401": error("Authentication required"), "403": error("Insufficient permissions"), "404": error("Not linked") } },
+  },
+};
+
+const ORGANIZATION_SOURCES = CONSENT_EVENT_SOURCES.filter((source) => !SYSTEM_OBSERVED_SOURCES.includes(source));
+const date = { type: "string", format: "date-time" };
+const nullableDate = { type: ["string", "null"], format: "date-time" };
+
+export const MESSAGING_COMPLIANCE_SCHEMAS: Record<string, any> = {
+  MessagingConsentState: {
+    type: "object", additionalProperties: false,
+    required: ["recipient", "purpose", "status", "globallySuppressed", "purposeSuppressed", "granted", "grantScope", "source", "lastEventId", "effectiveAt", "expiresAt", "certainty", "purposes"],
+    properties: {
+      recipient: { type: "string" }, purpose: { type: "string", enum: [...MESSAGING_PURPOSES] },
+      status: { type: "string", enum: ["active", "suppressed"] },
+      globallySuppressed: { type: "boolean" }, purposeSuppressed: { type: "boolean" }, granted: { type: "boolean" },
+      grantScope: { type: ["string", "null"], enum: ["purpose", "all", null] },
+      source: { type: ["string", "null"], enum: [...CONSENT_EVENT_SOURCES, null] },
+      lastEventId: { type: ["string", "null"], description: "The ledger event that decided the all-purpose state." },
+      effectiveAt: nullableDate, expiresAt: nullableDate,
+      certainty: { type: "string", enum: ["known", "unknown"] },
+      purposes: { type: "object", additionalProperties: { type: "object", additionalProperties: false, required: ["state", "eventId", "source", "effectiveAt", "expiresAt"],
+        properties: { state: { type: "string", enum: ["granted", "revoked", "expired"] }, eventId: { type: "string" }, source: { type: "string" }, effectiveAt: date, expiresAt: nullableDate } } },
+    },
+  },
+  MessagingConsentEvent: {
+    type: "object", additionalProperties: false,
+    required: ["id", "recipient", "channel", "purpose", "event", "source", "actorType", "actorId", "endpointId", "sourceMessageId", "keyword", "evidenceType", "evidenceReference", "disclosureVersion", "supersedesEventId", "occurredAt", "effectiveAt", "expiresAt", "recordedAt"],
+    properties: {
+      id: { type: "string" }, recipient: { type: "string" }, channel: { type: "string", enum: ["sms"] },
+      purpose: { type: ["string", "null"], enum: [...CONSENT_PURPOSES, null], description: "Null: every purpose." },
+      event: { type: "string", enum: [...CONSENT_EVENT_KINDS] }, source: { type: "string", enum: [...CONSENT_EVENT_SOURCES] },
+      actorType: { type: "string", enum: ["recipient", "organization_user", "organization_api_key", "system", "provider"] },
+      actorId: { type: ["string", "null"] }, endpointId: { type: ["string", "null"] }, sourceMessageId: { type: ["string", "null"] },
+      keyword: { type: ["string", "null"] }, evidenceType: { type: ["string", "null"] }, evidenceReference: { type: ["string", "null"] },
+      disclosureVersion: { type: ["string", "null"] }, supersedesEventId: { type: ["string", "null"] },
+      occurredAt: date, effectiveAt: date, expiresAt: nullableDate, recordedAt: date,
+    },
+  },
+  RecordConsentEventInput: {
+    type: "object", additionalProperties: false, required: ["event", "source"],
+    properties: {
+      event: { type: "string", enum: ["granted", "imported", "revoked", "superseded"] },
+      purpose: { type: ["string", "null"], enum: [...CONSENT_PURPOSES, null], default: null },
+      source: { type: "string", enum: ORGANIZATION_SOURCES },
+      evidenceType: { type: "string", pattern: "^[a-z][a-z0-9_]{0,63}$" },
+      evidenceReference: { type: "string", minLength: 1, maxLength: 512 },
+      disclosureVersion: { type: "string", minLength: 1, maxLength: 128 },
+      occurredAt: date, expiresAt: date,
+      supersedesEventId: { type: "string", maxLength: 100 },
+      endpointId: { type: "string", maxLength: 100 },
+    },
+  },
+  MessagingRegistration: {
+    type: "object", additionalProperties: false,
+    required: ["id", "type", "jurisdiction", "label", "provider", "providerAccountId", "externalRegistrationId", "status", "statusReasonCode", "source", "verified", "usable", "evidenceReference", "submittedAt", "approvedAt", "rejectedAt", "suspendedAt", "cancelledAt", "expiresAt", "createdAt", "updatedAt"],
+    properties: {
+      id: { type: "string" }, type: { type: "string", enum: REGISTRATION_TYPES }, jurisdiction: { type: "string" }, label: { type: "string" },
+      provider: { type: ["string", "null"] }, providerAccountId: { type: ["string", "null"] }, externalRegistrationId: { type: ["string", "null"] },
+      status: { type: "string", enum: REGISTRATION_STATUSES }, statusReasonCode: { type: ["string", "null"] },
+      source: { type: "string", enum: REGISTRATION_SOURCES, description: "Where the status comes from. external_portal (the customer's account) and imported are never verified." },
+      verified: { type: "boolean" }, usable: { type: "boolean", description: "Approved by a verified source and not lapsed. Never a legal certification." },
+      evidenceReference: { type: ["string", "null"] },
+      submittedAt: nullableDate, approvedAt: nullableDate, rejectedAt: nullableDate, suspendedAt: nullableDate, cancelledAt: nullableDate, expiresAt: nullableDate,
+      createdAt: date, updatedAt: date,
+    },
+  },
+  CreateMessagingRegistrationInput: {
+    type: "object", additionalProperties: false, required: ["type", "label"],
+    properties: {
+      type: { type: "string", enum: REGISTRATION_TYPES }, label: { type: "string", minLength: 1, maxLength: 120 },
+      provider: { type: "string", pattern: "^[a-z][a-z0-9-]{1,31}$" }, providerAccountId: { type: "string", maxLength: 100 },
+      externalRegistrationId: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$" },
+      evidenceReference: { type: "string", minLength: 1, maxLength: 512 },
+    },
+  },
+  MessagingRegistrationTransitionInput: {
+    type: "object", additionalProperties: false, required: ["to"],
+    properties: {
+      to: { type: "string", enum: REGISTRATION_STATUSES }, reasonCode: { type: "string", pattern: "^[a-z][a-z0-9_]{0,63}$" },
+      externalRegistrationId: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$" },
+    },
+  },
+  MessagingEndpoint: {
+    type: "object", additionalProperties: false,
+    required: ["id", "kind", "address", "country", "provider", "providerAccountId", "senderClass", "phoneNumberId", "active", "messagingCompliance", "registrations"],
+    properties: {
+      id: { type: "string" }, kind: { type: "string", enum: ["e164", "alphanumeric", "short_code"] }, address: { type: "string" },
+      country: { type: ["string", "null"] }, provider: { type: "string" }, providerAccountId: { type: ["string", "null"] },
+      senderClass: { type: "string", enum: ["long_code", "10dlc", "toll_free", "short_code", "alphanumeric", "dlt_header", "unknown"] },
+      phoneNumberId: { type: ["string", "null"] }, active: { type: "boolean" },
+      messagingCompliance: {
+        type: "object", additionalProperties: false,
+        required: ["status", "reasons", "jurisdiction", "policy", "suppressionPolicy", "registrations", "senderClass", "route", "requirements", "grace"],
+        properties: {
+          status: { type: "string", enum: ["ready", "action_required", "pending", "blocked", "legacy"] },
+          reasons: { type: "array", items: { type: "string" } },
+          jurisdiction: { type: ["string", "null"] },
+          policy: { type: ["object", "null"], additionalProperties: false, required: ["id", "version", "enforcement"],
+            properties: { id: { type: "string" }, version: { type: "string" }, enforcement: { type: "string", enum: ["legacy_compatible", "enforced"] } } },
+          suppressionPolicy: { type: "string", enum: ["organization_recipient"], description: "Opt-outs apply per organization and recipient, whatever the sender or provider." },
+          registrations: { type: "array", items: { type: "string" } },
+          senderClass: { type: "string" },
+          route: { type: ["string", "null"], description: "The route this sender's registrations are judged on: 10dlc, toll_free, unknown_sender_class or not_applicable (US)." },
+          requirements: { type: "array", items: { type: "object", additionalProperties: false, required: ["type", "status", "registrationId", "reasons"], properties: {
+            type: { type: "string" }, status: { type: "string", enum: ["met", "pending", "action_required", "blocked", "missing"] },
+            registrationId: { type: ["string", "null"] }, reasons: { type: "array", items: { type: "string" } },
+          } } },
+          grace: { type: "boolean", description: "A sender that predates US enforcement, sending inside its grace period while it lacks registration." },
+        },
+      },
+      registrations: { type: "array", items: ref("MessagingRegistration") },
     },
   },
 };

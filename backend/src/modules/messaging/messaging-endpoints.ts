@@ -24,6 +24,7 @@ export function endpointRef(row: EndpointRow): MessagingEndpointRef {
     phoneNumberId: row.phoneNumberId,
     senderClass: row.senderClass,
     active: row.active,
+    complianceGrandfatheredAt: row.complianceGrandfatheredAt,
   };
 }
 

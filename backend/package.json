@@ -41,6 +41,8 @@
     "carrier:certify": "tsx scripts/carrier-certify.ts",
     "telephony:outbound:policy": "tsx --env-file=.env src/bin/outbound-calling-policy.ts",
     "telephony:outbound:policy:prod": "node dist/bin/outbound-calling-policy.js",
+    "messaging:registration": "tsx --env-file=.env src/bin/messaging-registration.ts",
+    "messaging:registration:prod": "node dist/bin/messaging-registration.js",
     "telephony:carrier:reconcile": "tsx --env-file=.env src/bin/carrier-reconciliation.ts",
     "telephony:carrier:reconcile:prod": "node dist/bin/carrier-reconciliation.js",
     "test:infra:up": "docker compose --profile test up -d --wait",

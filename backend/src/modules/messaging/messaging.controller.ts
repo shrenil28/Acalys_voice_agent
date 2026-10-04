@@ -7,6 +7,7 @@ import { PermissionGuard } from "../../common/security/permission.guard.js";
 import { parseWith } from "../../common/validation/zod.js";
 import { SessionAuthGuard } from "../auth/session-auth.guard.js";
 import { validateIdempotencyKey } from "../idempotency/idempotency.js";
+import type { MessagingPurpose } from "./compliance/messaging-purpose.js";
 import { SendSmsSchema, SmsListSchema } from "./messaging.schemas.js";
 import { MessagingService } from "./messaging.service.js";
 
@@ -32,7 +33,8 @@ export class MessagingController {
     } catch {
       throw new ApiError(400, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key must contain between 1 and 255 characters.");
     }
-    return this.messaging.send(principal.orgId, parseWith(SendSmsSchema, body), { source: "api" }, validated);
+    const input = parseWith(SendSmsSchema, body);
+    return this.messaging.send(principal.orgId, { ...input, purpose: input.purpose as MessagingPurpose | undefined }, { source: "api" }, validated);
   }
 
   @Get()

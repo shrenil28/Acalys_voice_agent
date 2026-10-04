@@ -1864,6 +1864,8 @@ export const messagingEndpoints = pgTable("messaging_endpoints", {
   senderClass: text("sender_class")
     .$type<"long_code" | "10dlc" | "toll_free" | "short_code" | "alphanumeric" | "dlt_header" | "unknown">().notNull(),
   active: boolean("active").notNull().default(true),
+  /** Set (0148) on every endpoint that existed before US registration enforcement; null for later ones. */
+  complianceGrandfatheredAt: timestamp("compliance_grandfathered_at", { withTimezone: true, mode: "date" }),
   createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
 });
@@ -1904,16 +1906,261 @@ export const smsMessages = pgTable("sms_messages", {
   priceNextAt: timestamp("price_next_at", { withTimezone: true, mode: "date" }),
 });
 
-/** Per-organization SMS opt-out state per recipient (0143), checked before every send. */
+/**
+ * Per-organization SMS opt-out state per recipient (0143). Since 0147 a projection of the
+ * all-purpose events in `messagingConsentEvents`, written only by the ledger's trigger; read-only
+ * to the application. Checked before every send.
+ */
 export const smsRecipientConsents = pgTable("sms_recipient_consents", {
   orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
   recipient: text("recipient").notNull(),
   status: text("status").$type<"opted_out" | "opted_in">().notNull(),
-  keyword: text("keyword").notNull(),
-  source: text("source").$type<"inbound_keyword" | "carrier_refusal">().notNull(),
+  keyword: text("keyword"),
+  source: text("source").notNull(),
   sourceMessageId: text("source_message_id"),
   changedAt: timestamp("changed_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  /** The ledger event this row shows (0147). */
+  lastEventId: text("last_event_id").notNull(),
 }, (table) => [primaryKey({ columns: [table.orgId, table.recipient] })]);
+
+/** Append-only SMS consent and revocation facts per organization and recipient (0147, phase 2A). */
+export const messagingConsentEvents = pgTable("messaging_consent_events", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  recipient: text("recipient").notNull(),
+  channel: text("channel").$type<"sms">().notNull().default("sms"),
+  purpose: text("purpose"),
+  kind: text("kind").notNull(),
+  source: text("source").notNull(),
+  actorType: text("actor_type").notNull(),
+  actorId: text("actor_id"),
+  endpointId: text("endpoint_id"),
+  campaignId: text("campaign_id"),
+  sourceMessageId: text("source_message_id"),
+  keyword: text("keyword"),
+  evidenceType: text("evidence_type"),
+  evidenceReference: text("evidence_reference"),
+  disclosureVersion: text("disclosure_version"),
+  supersedesEventId: text("supersedes_event_id"),
+  dedupeKey: text("dedupe_key"),
+  /** Filled from the database clock by trigger when not given. */
+  occurredAt: timestamp("occurred_at", { withTimezone: true, mode: "date" }),
+  effectiveAt: timestamp("effective_at", { withTimezone: true, mode: "date" }),
+  expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }),
+  recordedAt: timestamp("recorded_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+});
+
+/** Sender registrations as a generic lifecycle with provenance (0147, phase 2B). */
+export const messagingRegistrations = pgTable("messaging_registrations", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationType: text("registration_type").notNull(),
+  jurisdiction: text("jurisdiction").notNull(),
+  label: text("label").notNull(),
+  provider: text("provider"),
+  telephonyProviderAccountId: text("telephony_provider_account_id"),
+  externalRegistrationId: text("external_registration_id"),
+  status: text("status").notNull().default("draft"),
+  statusReasonCode: text("status_reason_code"),
+  source: text("source").notNull(),
+  submittedAt: timestamp("submitted_at", { withTimezone: true, mode: "date" }),
+  approvedAt: timestamp("approved_at", { withTimezone: true, mode: "date" }),
+  rejectedAt: timestamp("rejected_at", { withTimezone: true, mode: "date" }),
+  suspendedAt: timestamp("suspended_at", { withTimezone: true, mode: "date" }),
+  cancelledAt: timestamp("cancelled_at", { withTimezone: true, mode: "date" }),
+  expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }),
+  evidenceReference: text("evidence_reference"),
+  metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+  /** The provider's own status word (0148), opaque diagnostics beside the generic `status`. */
+  providerStatus: text("provider_status"),
+  providerErrorCodes: text("provider_error_codes").array().notNull().default(sql`'{}'::text[]`),
+  lastReconciledAt: timestamp("last_reconciled_at", { withTimezone: true, mode: "date" }),
+  nextReconcileAt: timestamp("next_reconcile_at", { withTimezone: true, mode: "date" }),
+  createdBy: text("created_by").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+});
+
+/** Which registrations a messaging endpoint relies on (0147); one organization on both sides. */
+export const messagingEndpointRegistrations = pgTable("messaging_endpoint_registrations", {
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  endpointId: text("endpoint_id").notNull(),
+  registrationId: text("registration_id").notNull(),
+  registrationType: text("registration_type").notNull(),
+  /** Whether the sender is where its registration says (0148): observed on the provider, never assumed. */
+  assignmentStatus: text("assignment_status")
+    .$type<"not_required" | "unverified" | "pending" | "confirmed" | "failed" | "removed">().notNull().default("not_required"),
+  assignmentResourceId: text("assignment_resource_id"),
+  assignmentFailureCode: text("assignment_failure_code"),
+  assignmentCheckedAt: timestamp("assignment_checked_at", { withTimezone: true, mode: "date" }),
+  createdBy: text("created_by").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+}, (table) => [primaryKey({ columns: [table.endpointId, table.registrationId] })]);
+
+const usTimestamps = {
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+};
+
+/** US messaging business profiles discovered from the provider (0148): identity and status only. */
+export const usMessagingBusinessProfiles = pgTable("us_messaging_business_profiles", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  provider: text("provider").notNull(),
+  telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
+  providerAccountRef: text("provider_account_ref").notNull(),
+  customerProfileSid: text("customer_profile_sid").notNull(),
+  friendlyName: text("friendly_name"),
+  ...usTimestamps,
+});
+
+/** US A2P 10DLC brands (0148). */
+export const usA2pBrands = pgTable("us_a2p_brands", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  provider: text("provider").notNull(),
+  telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
+  providerAccountRef: text("provider_account_ref").notNull(),
+  businessProfileId: text("business_profile_id"),
+  brandRegistrationSid: text("brand_registration_sid").notNull(),
+  customerProfileSid: text("customer_profile_sid"),
+  trustProductSid: text("trust_product_sid"),
+  brandType: text("brand_type"),
+  identityStatus: text("identity_status"),
+  tcrBrandId: text("tcr_brand_id"),
+  brandScore: integer("brand_score"),
+  origin: text("origin").$type<"discovered" | "acalys">().notNull(),
+  ...usTimestamps,
+});
+
+/** US A2P 10DLC campaigns (0148): one use case, one brand, one messaging service, one account. */
+export const usA2pCampaigns = pgTable("us_a2p_campaigns", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  provider: text("provider").notNull(),
+  telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
+  providerAccountRef: text("provider_account_ref"),
+  brandId: text("brand_id").notNull(),
+  messagingServiceSid: text("messaging_service_sid"),
+  serviceUsesSenderWebhook: boolean("service_uses_sender_webhook"),
+  campaignSid: text("campaign_sid"),
+  tcrCampaignId: text("tcr_campaign_id"),
+  useCase: text("use_case").notNull(),
+  description: text("description"),
+  messageFlow: text("message_flow"),
+  messageSamples: text("message_samples").array().notNull().default(sql`'{}'::text[]`),
+  optInMessage: text("opt_in_message"),
+  optOutMessage: text("opt_out_message"),
+  helpMessage: text("help_message"),
+  optInKeywords: text("opt_in_keywords").array().notNull().default(sql`'{}'::text[]`),
+  optOutKeywords: text("opt_out_keywords").array().notNull().default(sql`'{}'::text[]`),
+  helpKeywords: text("help_keywords").array().notNull().default(sql`'{}'::text[]`),
+  hasEmbeddedLinks: boolean("has_embedded_links"),
+  hasEmbeddedPhone: boolean("has_embedded_phone"),
+  subscriberOptIn: boolean("subscriber_opt_in"),
+  ageGated: boolean("age_gated").notNull().default(false),
+  directLending: boolean("direct_lending").notNull().default(false),
+  privacyPolicyUrl: text("privacy_policy_url"),
+  termsAndConditionsUrl: text("terms_and_conditions_url"),
+  origin: text("origin").$type<"discovered" | "acalys">().notNull(),
+  submittedAt: timestamp("submitted_at", { withTimezone: true, mode: "date" }),
+  ...usTimestamps,
+});
+
+/** US toll-free verifications (0148), one per toll-free sender. */
+export const usTollFreeVerifications = pgTable("us_toll_free_verifications", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  provider: text("provider").notNull(),
+  telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
+  providerAccountRef: text("provider_account_ref"),
+  endpointId: text("endpoint_id").notNull(),
+  tollfreeNumber: text("tollfree_number").notNull(),
+  senderResourceId: text("sender_resource_id"),
+  verificationSid: text("verification_sid"),
+  customerProfileSid: text("customer_profile_sid"),
+  businessName: text("business_name"),
+  businessWebsite: text("business_website"),
+  businessType: text("business_type"),
+  businessRegistrationAuthority: text("business_registration_authority"),
+  businessRegistrationCountry: text("business_registration_country"),
+  doingBusinessAs: text("doing_business_as"),
+  useCaseCategories: text("use_case_categories").array().notNull().default(sql`'{}'::text[]`),
+  useCaseSummary: text("use_case_summary"),
+  productionMessageSample: text("production_message_sample"),
+  optInType: text("opt_in_type"),
+  optInImageUrls: text("opt_in_image_urls").array().notNull().default(sql`'{}'::text[]`),
+  messageVolume: text("message_volume"),
+  optInConfirmationMessage: text("opt_in_confirmation_message"),
+  helpMessageSample: text("help_message_sample"),
+  optInKeywords: text("opt_in_keywords").array().notNull().default(sql`'{}'::text[]`),
+  ageGatedContent: boolean("age_gated_content").notNull().default(false),
+  additionalInformation: text("additional_information"),
+  privacyPolicyUrl: text("privacy_policy_url"),
+  termsAndConditionsUrl: text("terms_and_conditions_url"),
+  sensitiveCiphertext: text("sensitive_ciphertext"),
+  sensitiveIv: text("sensitive_iv"),
+  sensitiveTag: text("sensitive_tag"),
+  sensitiveKeyVersion: integer("sensitive_key_version"),
+  editAllowed: boolean("edit_allowed"),
+  editExpiration: timestamp("edit_expiration", { withTimezone: true, mode: "date" }),
+  origin: text("origin").$type<"discovered" | "acalys">().notNull(),
+  submittedAt: timestamp("submitted_at", { withTimezone: true, mode: "date" }),
+  ...usTimestamps,
+});
+
+export type RegistrationOperationKind =
+  | "create_messaging_service" | "create_campaign" | "attach_sender" | "detach_sender"
+  | "create_toll_free_verification" | "update_toll_free_verification";
+
+/** The journal of provider registration mutations (0148): committed before attempted. */
+export const messagingRegistrationOperations = pgTable("messaging_registration_operations", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  endpointId: text("endpoint_id"),
+  provider: text("provider").notNull(),
+  telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
+  operation: text("operation").$type<RegistrationOperationKind>().notNull(),
+  idempotencyKeyHash: text("idempotency_key_hash"),
+  requestHash: text("request_hash").notNull(),
+  state: text("state").$type<"started" | "succeeded" | "refused" | "outcome_unknown" | "verified_absent">().notNull(),
+  providerResourceId: text("provider_resource_id"),
+  failureCode: text("failure_code"),
+  attemptCount: integer("attempt_count").notNull().default(1),
+  actorId: text("actor_id"),
+  startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  completedAt: timestamp("completed_at", { withTimezone: true, mode: "date" }),
+});
+
+/** Every outbound SMS compliance decision with its policy version (0147, phase 2B). Immutable. */
+export const messagingComplianceDecisions = pgTable("messaging_compliance_decisions", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  stage: text("stage").$type<"admission" | "dispatch">().notNull(),
+  origin: text("origin").$type<"api" | "tool">().notNull(),
+  messageId: text("message_id"),
+  requestKeyHash: text("request_key_hash"),
+  endpointId: text("endpoint_id").notNull(),
+  recipient: text("recipient").notNull(),
+  purpose: text("purpose").notNull(),
+  jurisdiction: text("jurisdiction"),
+  policyId: text("policy_id").notNull(),
+  policyVersion: text("policy_version").notNull(),
+  policiesEvaluated: text("policies_evaluated").array().notNull(),
+  allowed: boolean("allowed").notNull(),
+  decisionCode: text("decision_code").notNull(),
+  reasonCodes: text("reason_codes").array().notNull().default(sql`'{}'::text[]`),
+  consentEventId: text("consent_event_id"),
+  consentCertainty: text("consent_certainty").$type<"known" | "unknown">().notNull(),
+  registrationIds: text("registration_ids").array().notNull().default(sql`'{}'::text[]`),
+  evaluatedAt: timestamp("evaluated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+});
 
 /**
  * At most one PSTN dial per outbound Call (0109): frozen trunk, caller ID, destination and

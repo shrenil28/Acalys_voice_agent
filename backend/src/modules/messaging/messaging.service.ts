@@ -3,7 +3,7 @@ import { and, desc, eq, isNull, lt, sql, type SQL } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
 import { isPostgresConstraint } from "../../common/db/postgres-error.js";
 import {
-  calls, phoneNumbers, runtimeSessions, smsMessages, smsRecipientConsents, type SmsMessageState,
+  calls, phoneNumbers, runtimeSessions, smsMessages, type SmsMessageState,
 } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
@@ -15,7 +15,11 @@ import { reserveSmsSendTx } from "../telephony/outbound/outbound-calling-policy.
 import {
   activeEndpointByAddress, endpointById, endpointCapabilities, endpointCredentials, endpointForNumber, numberSmsCapabilities,
 } from "./messaging-endpoints.js";
-import { smsKeyword } from "./sms-keywords.js";
+import { classifyInboundText } from "./compliance/inbound-commands.js";
+import { ComplianceRefusal, MessagingComplianceService, type OutboundIntent } from "./compliance/messaging-compliance.service.js";
+import { MessagingConsentService } from "./compliance/messaging-consent.service.js";
+import type { MessagingPurpose } from "./compliance/messaging-purpose.js";
+import { ConservativeRevocationDetector, type RevocationDetector } from "./compliance/revocation-detector.js";
 import {
   SMS_ERROR, SMS_FAILURE_RECIPIENT_OPTED_OUT,
   type MessagingEndpointRef, type NormalizedDeliveryEvent, type NormalizedDeliveryState, type NormalizedInboundSms,
@@ -31,6 +35,15 @@ export const MAX_SMS_PER_CALL = 3;
 
 const TOOL_REFUSALS: Readonly<Record<string, string>> = {
   SMS_RECIPIENT_OPTED_OUT: "sms_recipient_opted_out",
+  SMS_RECIPIENT_SUPPRESSED: "sms_recipient_opted_out",
+  SMS_CONSENT_REQUIRED: "sms_compliance_blocked",
+  SMS_REGISTRATION_REQUIRED: "sms_compliance_blocked",
+  SMS_REGISTRATION_PENDING: "sms_compliance_blocked",
+  SMS_REGISTRATION_REJECTED: "sms_compliance_blocked",
+  SMS_REGISTRATION_SUSPENDED: "sms_compliance_blocked",
+  SMS_PURPOSE_UNSUPPORTED: "sms_compliance_blocked",
+  SMS_COMPLIANCE_ACTION_REQUIRED: "sms_compliance_blocked",
+  SMS_COMPLIANCE_POLICY_UNAVAILABLE: "sms_compliance_blocked",
   SMS_DAILY_CAP_REACHED: "sms_daily_cap_reached",
   OUTBOUND_DESTINATION_NOT_ALLOWED: "sms_destination_not_allowed",
   EMERGENCY_NUMBER_REFUSED: "sms_destination_not_allowed",
@@ -85,6 +98,9 @@ export function presentSmsMessage(row: Row) {
 /** Which sending identity a request names: a phone number of the organization, or an endpoint. */
 export type SmsSendFrom = { readonly phoneNumberId: string } | { readonly endpointId: string };
 
+/** The failure code of a text the compliance gate stopped at dispatch, for any reason but opt-out. */
+export const SMS_FAILURE_COMPLIANCE_BLOCKED = "compliance_blocked";
+
 /**
  * SMS on organization endpoints: send, delivery reports, inbound, opt-out (T7 4a/4b, phase 1).
  *
@@ -93,29 +109,43 @@ export type SmsSendFrom = { readonly phoneNumberId: string } | { readonly endpoi
  *
  * ## Sending
  *
- * Every send is idempotent by the caller's key, refused for an opted-out recipient BEFORE anything
- * else, held to the organization's SMS policy (switch, destination rules, daily cap) under the
- * policy row lock, and committed as `requested` before the provider is asked. Providers cannot be
- * asked to deduplicate a send, so an answer that is lost is `outcome_unknown` and is never sent
- * again; the delivery report, whose URL names the row, settles it.
+ * Every send -- API, SMS Tool, anything later -- goes through `send`, and `send` through the one
+ * compliance gate (`MessagingComplianceService`, phase 2): idempotent by the caller's key; the
+ * sender resolved and checked; then the compliance decision (suppression, jurisdiction policy,
+ * consent, registration) under the recipient's consent lock; then the organization's SMS policy
+ * (switch, destination rules, daily cap) under the policy row lock; then committed as `requested`
+ * with the decision that allowed it, before the provider is asked. Just before the provider is
+ * asked, the gate decides again (dispatch): a STOP or a suspension in between still stops it.
+ * Providers cannot be asked to deduplicate a send, so an answer that is lost is `outcome_unknown`
+ * and is never sent again; the delivery report, whose URL names the row, settles it.
  *
  * ## Opt-out
  *
- * Per organization and recipient, whatever the provider: from inbound STOP/START keywords and from
- * a provider refusing a send as unsubscribed (normalized to `recipient_opted_out`). Checked before
- * every send, so moving a sender to another provider cannot reach someone who said STOP.
+ * Per organization and recipient, whatever the provider, in the consent ledger: from inbound
+ * STOP/START keywords, plain-words revocations, and a provider refusing a send as unsubscribed
+ * (normalized to `recipient_opted_out`). An inbound text's opt-out is applied in the transaction
+ * that records it, before anything else can read the text. Moving a sender to another provider,
+ * account or endpoint cannot reach someone who said STOP.
  */
 @Injectable()
 export class MessagingService {
+  private readonly detector: RevocationDetector = new ConservativeRevocationDetector();
+
   constructor(
     private readonly database: Database,
     private readonly credentials: TelephonyCarrierCredentialResolver,
     private readonly providers: SmsProviderRegistry,
+    private readonly compliance: MessagingComplianceService,
+    private readonly consent: MessagingConsentService,
   ) {}
 
+  /**
+   * The one way a text reaches a provider. `purpose` comes from the caller's configuration (the
+   * API request, a Tool's settings), never from model output; absent, it is `unknown`.
+   */
   async send(
     orgId: string,
-    input: SmsSendFrom & { to: string; body: string },
+    input: SmsSendFrom & { to: string; body: string; purpose?: MessagingPurpose | undefined },
     origin: { source: "api" } | { source: "tool"; callId: string },
     idempotencyKey: string,
   ) {
@@ -127,9 +157,14 @@ export class MessagingService {
     const keyHash = sha256Hex(`sms-send:${idempotencyKey}`);
     // The sender's identity as before phase 1 for a phone number, so keys issued then still replay.
     const sender = "phoneNumberId" in input ? input.phoneNumberId : `endpoint:${input.endpointId}`;
+    const purpose: MessagingPurpose = input.purpose ?? "unknown";
+    // A stated purpose is part of the request; an unstated one is not, so keys issued before
+    // purposes existed still replay.
     const requestHash = sha256Hex(JSON.stringify([
       sender, input.to, input.body, origin.source, origin.source === "tool" ? origin.callId : null,
+      ...(purpose === "unknown" ? [] : [purpose]),
     ]));
+    const reference = { origin: origin.source, requestKeyHash: keyHash };
 
     let committed: { row: Row; replay: boolean; endpoint: MessagingEndpointRef | null };
     try {
@@ -140,12 +175,14 @@ export class MessagingService {
         if (input.to === endpoint.address) {
           throw Errors.validation({ to: "A number cannot text itself." });
         }
-        const [consent] = await tx.select({ status: smsRecipientConsents.status }).from(smsRecipientConsents)
-          .where(and(eq(smsRecipientConsents.orgId, orgId), eq(smsRecipientConsents.recipient, input.to))).limit(1);
-        if (consent?.status === "opted_out") {
-          throw new ApiError(422, SMS_ERROR.recipientOptedOut, "This recipient has opted out of texts from this organization.");
-        }
+        // The compliance gate. In the order a sender meets them: the recipient's opt-out first (as
+        // before phase 2), then the organization's own SMS policy (switch, destinations, cap), then
+        // what the jurisdiction requires (registration, consent). A refusal at any step records nothing.
+        const intent: OutboundIntent = { orgId, endpoint, recipient: input.to, purpose, body: input.body };
+        const verdict = await this.compliance.evaluateTx(tx, intent, "admission");
+        if (!verdict.decision.allowed && verdict.decision.code === "RECIPIENT_SUPPRESSED") throw new ComplianceRefusal(verdict, intent);
         await reserveSmsSendTx(tx, { orgId, to: input.to });
+        if (!verdict.decision.allowed) throw new ComplianceRefusal(verdict, intent);
         const [row] = await tx.insert(smsMessages).values({
           id: newId("smsMessage"),
           orgId,
@@ -162,10 +199,12 @@ export class MessagingService {
           idempotencyKeyHash: keyHash,
           requestHash,
         }).returning();
+        await this.compliance.recordTx(tx, verdict, intent, { ...reference, messageId: row!.id });
         await this.emitStatusTx(tx, row!);
         return { row: row!, replay: false, endpoint };
       });
     } catch (error) {
+      if (error instanceof ComplianceRefusal) throw await this.compliance.refuse(error, { ...reference, messageId: null });
       // Two requests with one key raced: the loser reads what the winner committed.
       if (isPostgresConstraint(error, "23505", "sms_messages_idempotency_idx")) {
         const replay = await this.database.db.transaction((tx) => this.replayTx(tx, orgId, keyHash, requestHash));
@@ -176,6 +215,10 @@ export class MessagingService {
     if (committed.replay || !committed.endpoint) return presentSmsMessage(committed.row);
 
     const { row, endpoint } = committed;
+    // Dispatch: decided again, from the endpoint as it is now. Whatever changed since admission --
+    // a STOP, the sender turned off, a registration suspended -- stops the text here, unsent.
+    const stopped = await this.dispatchGate(row, endpoint, purpose, input.body, reference.origin);
+    if (stopped) return presentSmsMessage(stopped);
     const adapter = this.providers.get(endpoint.provider);
     const credentials = await endpointCredentials(this.database.db, this.credentials, adapter, endpoint);
     if (credentials === null) return presentSmsMessage(await this.settleSend(row, { type: "credentials" }));
@@ -253,7 +296,8 @@ export class MessagingService {
     }
     if (message.state === "outcome_unknown") return { kind: "failed", code: "sms_outcome_unknown" };
     if (message.state === "failed" || message.state === "undelivered") {
-      return { kind: "failed", code: message.failureCode === SMS_FAILURE_RECIPIENT_OPTED_OUT ? "sms_recipient_opted_out" : "sms_failed" };
+      if (message.failureCode === SMS_FAILURE_RECIPIENT_OPTED_OUT) return { kind: "failed", code: "sms_recipient_opted_out" };
+      return { kind: "failed", code: message.failureCode === SMS_FAILURE_COMPLIANCE_BLOCKED ? "sms_compliance_blocked" : "sms_failed" };
     }
     return { kind: "sent" };
   }
@@ -315,21 +359,32 @@ export class MessagingService {
         } : {}),
         updatedAt: sql`clock_timestamp()`,
       }).where(eq(smsMessages.id, row.id)).returning();
-      if (event.failure?.code === SMS_FAILURE_RECIPIENT_OPTED_OUT) {
-        await this.recordConsentTx(tx, row.orgId, row.counterpartNumber, "opted_out", "STOP", "carrier_refusal", row.id);
-      }
+      if (event.failure?.code === SMS_FAILURE_RECIPIENT_OPTED_OUT) await this.recordProviderRevocationTx(tx, row);
       if (further) await this.emitStatusTx(tx, updated!);
       return "applied";
     });
   }
 
   /**
-   * A verified, normalized inbound text to one of this organization's endpoints. Opt-out keywords
-   * update consent. Recorded once per provider message id; nothing here replies or runs an Assistant.
+   * A verified, normalized inbound text to one of this organization's endpoints. Recorded once per
+   * provider message id; nothing here replies or runs an Assistant.
+   *
+   * The fixed order, all in one transaction: record (deduplicated), classify (exact system keywords,
+   * then the conservative plain-words detector), apply the opt-out or opt-in to the consent ledger,
+   * emit the event. A later consumer of inbound texts -- a future SMS Assistant -- reads them only
+   * after this commits, so it can never see a STOP whose suppression has not taken effect. HELP is
+   * recognized and reported; no reply is sent. A text that might be a revocation but is not plainly
+   * one is recorded for review and changes nothing.
    */
   async receiveInbound(endpoint: MessagingEndpointRef, sms: NormalizedInboundSms): Promise<"recorded" | "duplicate" | "ignored"> {
-    // Texts to an endpoint that is off, that cannot receive, or to another address are not ours to record.
-    if (!endpoint.active || sms.provider !== endpoint.provider || sms.to !== endpoint.address) return "ignored";
+    // Texts to another address, or through another provider, are not ours.
+    if (sms.provider !== endpoint.provider || sms.to !== endpoint.address) return "ignored";
+    if (!endpoint.active) {
+      // An endpoint that is off records no texts -- but a revocation still counts (a STOP in flight
+      // as SMS was turned off). Fail closed: revocations only, never a START, and nothing else.
+      await this.recordRevocationToInactive(endpoint, sms);
+      return "ignored";
+    }
     if (!endpointCapabilities(this.providers, endpoint).inbound) return "ignored";
     return this.database.db.transaction(async (tx) => {
       const inserted = await tx.insert(smsMessages).values({
@@ -348,17 +403,35 @@ export class MessagingService {
       }).onConflictDoNothing().returning();
       const row = inserted[0];
       if (!row) return "duplicate";
-      const keyword = smsKeyword(sms.text);
-      if (keyword?.intent === "opt_out" || keyword?.intent === "opt_in") {
-        await this.recordConsentTx(
-          tx, endpoint.orgId, sms.from, keyword.intent === "opt_out" ? "opted_out" : "opted_in", keyword.keyword, "inbound_keyword", row.id,
-        );
+      const command = classifyInboundText(sms.text, this.detector, { channel: "sms" });
+      const observed = { orgId: endpoint.orgId, recipient: sms.from, endpointId: endpoint.id, sourceMessageId: row.id };
+      let consent: "revoked" | "resubscribed" | null = null;
+      if (command.kind === "system_keyword" && command.intent !== "help") {
+        consent = command.intent === "opt_out" ? "revoked" : "resubscribed";
+        await this.consent.recordObservedTx(tx, { ...observed, kind: consent, source: "inbound_keyword", keyword: command.keyword });
+      } else if (command.kind === "revocation") {
+        consent = "revoked";
+        await this.consent.recordObservedTx(tx, {
+          ...observed, kind: "revoked", source: "inbound_free_text",
+          metadata: { rule: command.detection.rule, detector: `${command.detection.detector.id}@${command.detection.detector.version}` },
+        });
+      } else if (command.kind === "uncertain_revocation") {
+        // For review only: which rule noticed it, never the text or the number.
+        await emitPlatformEvent(tx, {
+          orgId: endpoint.orgId,
+          type: "sms_message.revocation_uncertain",
+          aggregateId: row.id,
+          payload: { id: row.id, endpointId: row.endpointId, rule: command.detection.rule, detector: `${command.detection.detector.id}@${command.detection.detector.version}` },
+        });
       }
       await emitPlatformEvent(tx, {
         orgId: endpoint.orgId,
         type: "sms_message.received",
         aggregateId: row.id,
-        payload: { id: row.id, phoneNumberId: row.phoneNumberId, endpointId: row.endpointId, keyword: keyword?.intent ?? null },
+        payload: {
+          id: row.id, phoneNumberId: row.phoneNumberId, endpointId: row.endpointId,
+          keyword: command.kind === "system_keyword" ? command.intent : null, consent,
+        },
       });
       return "recorded";
     });
@@ -431,28 +504,53 @@ export class MessagingService {
       // Scoped to `requested`: a delivery report that raced ahead of this answer already said more.
       const [updated] = await tx.update(smsMessages).set({ ...change, updatedAt: sql`clock_timestamp()` })
         .where(and(eq(smsMessages.id, row.id), eq(smsMessages.state, "requested"))).returning();
-      if (result.type === "refused" && result.failure.code === SMS_FAILURE_RECIPIENT_OPTED_OUT) {
-        await this.recordConsentTx(tx, row.orgId, row.counterpartNumber, "opted_out", "STOP", "carrier_refusal", row.id);
-      }
+      if (result.type === "refused" && result.failure.code === SMS_FAILURE_RECIPIENT_OPTED_OUT) await this.recordProviderRevocationTx(tx, row);
       if (updated) await this.emitStatusTx(tx, updated);
       return updated ?? (await tx.select().from(smsMessages).where(eq(smsMessages.id, row.id)).limit(1))[0]!;
     });
   }
 
-  private async recordConsentTx(
-    tx: Transaction,
-    orgId: string,
-    recipient: string,
-    status: "opted_out" | "opted_in",
-    keyword: string,
-    source: "inbound_keyword" | "carrier_refusal",
-    sourceMessageId: string,
-  ): Promise<void> {
-    await tx.insert(smsRecipientConsents).values({ orgId, recipient, status, keyword, source, sourceMessageId })
-      .onConflictDoUpdate({
-        target: [smsRecipientConsents.orgId, smsRecipientConsents.recipient],
-        set: { status, keyword, source, sourceMessageId, changedAt: sql`clock_timestamp()` },
-      });
+  /** A STOP (or a plain request to stop) to an endpoint that is off: the fact, without the message. */
+  private async recordRevocationToInactive(endpoint: MessagingEndpointRef, sms: NormalizedInboundSms): Promise<void> {
+    const command = classifyInboundText(sms.text, this.detector, { channel: "sms" });
+    const keyword = command.kind === "system_keyword" && command.intent === "opt_out" ? command.keyword : null;
+    if (keyword === null && command.kind !== "revocation") return;
+    await this.database.db.transaction((tx) => this.consent.recordObservedTx(tx, {
+      orgId: endpoint.orgId, recipient: sms.from, kind: "revoked",
+      source: keyword ? "inbound_keyword" : "inbound_free_text", keyword,
+      endpointId: endpoint.id, sourceMessageId: null,
+      dedupeKey: `inbound-unrecorded:${sms.provider}:${sms.providerMessageId}`,
+      metadata: { endpointInactive: true, ...(command.kind === "revocation" ? { rule: command.detection.rule } : {}) },
+    }));
+  }
+
+  /** A provider refused a send as unsubscribed: the recipient's carrier said so, for every provider. */
+  private async recordProviderRevocationTx(tx: Transaction, row: Row): Promise<void> {
+    await this.consent.recordObservedTx(tx, {
+      orgId: row.orgId, recipient: row.counterpartNumber, kind: "revoked", source: "provider",
+      endpointId: row.endpointId, sourceMessageId: row.id,
+    });
+  }
+
+  /**
+   * The dispatch-time decision, in its own short transaction just before the provider is asked.
+   * Refused: the message fails unsent (`recipient_opted_out`, or `compliance_blocked`) with the
+   * decision recorded against it. Allowed: nothing is written; the admission decision stands.
+   */
+  private async dispatchGate(row: Row, admitted: MessagingEndpointRef, purpose: MessagingPurpose, body: string, origin: "api" | "tool"): Promise<Row | null> {
+    return this.database.db.transaction(async (tx) => {
+      const endpoint = (await endpointById(tx, row.orgId, admitted.id)) ?? { ...admitted, active: false };
+      const intent: OutboundIntent = { orgId: row.orgId, endpoint, recipient: row.counterpartNumber, purpose, body };
+      const verdict = await this.compliance.evaluateTx(tx, intent, "dispatch");
+      if (verdict.decision.allowed) return null;
+      await this.compliance.recordTx(tx, verdict, intent, { origin, messageId: row.id, requestKeyHash: row.idempotencyKeyHash });
+      const failureCode = verdict.decision.code === "RECIPIENT_SUPPRESSED" ? SMS_FAILURE_RECIPIENT_OPTED_OUT : SMS_FAILURE_COMPLIANCE_BLOCKED;
+      const [updated] = await tx.update(smsMessages).set({ state: "failed", failureCode, updatedAt: sql`clock_timestamp()` })
+        .where(and(eq(smsMessages.id, row.id), eq(smsMessages.state, "requested"))).returning();
+      if (updated) await this.emitStatusTx(tx, updated);
+      // Gone entirely (its sender was deleted with its messages): nothing to send, nothing to show but what was admitted.
+      return updated ?? (await tx.select().from(smsMessages).where(eq(smsMessages.id, row.id)).limit(1))[0] ?? { ...row, state: "failed", failureCode };
+    });
   }
 
   private async emitStatusTx(tx: Transaction, row: Row): Promise<void> {

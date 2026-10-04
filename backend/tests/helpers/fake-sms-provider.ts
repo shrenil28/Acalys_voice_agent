@@ -15,7 +15,8 @@ import type {
  * provider list (a boundary test enforces both); a test registers it on the app's registry.
  *
  * Capabilities, by design unlike Twilio's: E.164 long codes in XA are two-way; an alphanumeric
- * sender in XA can only send (as India's DLT headers can); XB long codes can only receive.
+ * sender in XA can only send (as India's DLT headers can); XB long codes can only receive; US long
+ * codes are two-way, so US policy and registrations can be exercised without Twilio.
  */
 export const FAKE_SMS_PROVIDER = "fakesms";
 
@@ -33,6 +34,8 @@ const FAKE_CAPABILITIES: readonly SmsCapabilityEntry[] = [
   { country: "XA", senderClasses: ["long_code"], capabilities: { ...BASE, inbound: true, outbound: true, twoWay: true, supportedSenderClasses: ["long_code"], evidence: "test fake" } },
   { country: "XA", senderClasses: ["alphanumeric"], capabilities: { ...BASE, inbound: false, outbound: true, twoWay: false, supportedSenderClasses: ["alphanumeric"], evidence: "test fake" } },
   { country: "XB", senderClasses: ["long_code"], capabilities: { ...BASE, inbound: true, outbound: false, twoWay: false, supportedSenderClasses: ["long_code"], evidence: "test fake" } },
+  // A real country, so compliance (US policy, US registrations) can be driven without Twilio (phase 2).
+  { country: "US", senderClasses: ["long_code"], capabilities: { ...BASE, inbound: true, outbound: true, twoWay: true, supportedSenderClasses: ["long_code"], evidence: "test fake" } },
 ];
 
 export class FakeSmsProviderAdapter implements SmsProviderAdapter {

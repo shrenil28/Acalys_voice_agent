@@ -1464,6 +1464,9 @@ describe.sequential("livekit sip inbound transport", () => {
         price: async () => ({ kind: "pending" as const }),
       });
       await sql`UPDATE phone_numbers SET sms_enabled = true, revision = revision + 1 WHERE id = ${primary.phoneNumberId}`;
+      // A sender from before US registration enforcement (SMS phase 3A), inside its grace period:
+      // these tests are about the Tool's send path. Enforcement on the same path is tested below.
+      await sql`UPDATE messaging_endpoints SET compliance_grandfathered_at = clock_timestamp() WHERE phone_number_id = ${primary.phoneNumberId}`;
       await sql`
         INSERT INTO organization_outbound_calling_policies (org_id, enabled, allowed_country_codes, updated_by, sms_enabled, sms_daily_cap)
         VALUES (${primary.orgId}, false, ARRAY['1'], 'test', true, 1000)
@@ -1497,6 +1500,11 @@ describe.sequential("livekit sip inbound transport", () => {
       const [row] = await sql<Array<{ source: string; call_id: string }>>`
         SELECT source, call_id FROM sms_messages WHERE call_id = ${session.call_id}`;
       expect(row).toEqual({ source: "tool", call_id: session.call_id });
+      // The Tool's text went through the same compliance gate as the API, and says which decision let it out.
+      const decisions = await sql<Array<{ origin: string; stage: string; allowed: boolean; decision_code: string; message_id: string }>>`
+        SELECT d.origin, d.stage, d.allowed, d.decision_code, d.message_id FROM messaging_compliance_decisions d
+          JOIN sms_messages m ON m.id = d.message_id WHERE m.call_id = ${session.call_id}`;
+      expect(decisions).toEqual([{ origin: "tool", stage: "admission", allowed: true, decision_code: "ALLOW", message_id: expect.any(String) }]);
 
       expect(await sendFor("tc_2")).toEqual({ kind: "sent" });
       expect(await sendFor("tc_3")).toEqual({ kind: "sent" });
@@ -1527,11 +1535,36 @@ describe.sequential("livekit sip inbound transport", () => {
 
     it("refuses a caller who opted out, without asking the carrier", async () => {
       await sql`DELETE FROM sms_messages WHERE call_id = ${session.call_id}`;
-      await sql`INSERT INTO sms_recipient_consents (org_id, recipient, status, keyword, source)
-                VALUES (${primary.orgId}, '+14155559321', 'opted_out', 'STOP', 'inbound_keyword')`;
+      // A STOP is a ledger fact (SMS phase 2); the opt-out projection follows it by trigger.
+      await sql`INSERT INTO messaging_consent_events (id, org_id, recipient, kind, source, actor_type, keyword)
+                VALUES ('mcev_tc_after_stop', ${primary.orgId}, '+14155559321', 'revoked', 'inbound_keyword', 'recipient', 'STOP')`;
       const before = texts.length;
       expect(await sendFor("tc_after_stop")).toEqual({ kind: "failed", code: "sms_recipient_opted_out" });
       expect(texts).toHaveLength(before);
+      const [refused] = await sql<Array<{ origin: string; decision_code: string; message_id: string | null; reason_codes: string[] }>>`
+        SELECT origin, decision_code, message_id, reason_codes FROM messaging_compliance_decisions
+         WHERE org_id = ${primary.orgId} AND recipient = '+14155559321' AND NOT allowed ORDER BY evaluated_at DESC LIMIT 1`;
+      expect(refused).toEqual({ origin: "tool", decision_code: "RECIPIENT_SUPPRESSED", message_id: null, reason_codes: ["recipient_revoked_all"] });
+    });
+
+    it("holds the Tool to US registration like the API: an unregistered new sender texts nobody", async () => {
+      // As a sender created after enforcement: no grace, and no registration.
+      await sql`UPDATE messaging_endpoints SET compliance_grandfathered_at = NULL WHERE phone_number_id = ${primary.phoneNumberId}`;
+      try {
+        await sql`DELETE FROM sms_messages WHERE call_id = ${session.call_id}`;
+        const before = texts.length;
+        expect(await app.get(MessagingService).sendForCall(
+          primary.orgId, session.call_id, { body: "Order ready.", to: "+14155550198", fromNumber: null, toolCallId: "tc_unregistered" },
+          { sessionId: session.id, leaseToken },
+        )).toEqual({ kind: "failed", code: "sms_compliance_blocked" });
+        expect(texts).toHaveLength(before);
+        const [decision] = await sql<Array<{ origin: string; decision_code: string; policy_id: string; reason_codes: string[] }>>`
+          SELECT origin, decision_code, policy_id, reason_codes FROM messaging_compliance_decisions
+           WHERE org_id = ${primary.orgId} AND recipient = '+14155550198' ORDER BY evaluated_at DESC LIMIT 1`;
+        expect(decision).toEqual({ origin: "tool", decision_code: "REGISTRATION_REQUIRED", policy_id: "us-sms", reason_codes: ["us_a2p_campaign_missing"] });
+      } finally {
+        await sql`UPDATE messaging_endpoints SET compliance_grandfathered_at = clock_timestamp() WHERE phone_number_id = ${primary.phoneNumberId}`;
+      }
     });
   });
 

@@ -31,6 +31,7 @@ import { CallTransferService } from "./transfer/call-transfer.service.js";
 import { purgeSmsBodies } from "../messaging/sms-retention.js";
 import { collectSmsPrices } from "../messaging/sms-pricing.js";
 import { SmsProviderRegistry } from "../messaging/sms-provider-registry.js";
+import { UsMessagingReconciliationService } from "../messaging/compliance/us/us-reconciliation.service.js";
 import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { callTransfers, inboundCallAdmissions, phoneNumbers, runtimeSessions } from "../../common/db/schema.js";
@@ -90,6 +91,8 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     private readonly carrierCredentials: TelephonyCarrierCredentialResolver,
     /** SMS providers, for each message's price lookup through its own adapter. */
     private readonly smsProviders: SmsProviderRegistry,
+    /** US messaging registrations, kept in step with the provider (SMS phase 3A). */
+    private readonly usRegistrations: UsMessagingReconciliationService,
   ) {
     this.fallbackTransfers = new CallTransferService(database, projects);
   }
@@ -162,6 +165,15 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     await this.relayLifecycle();
     await this.purgeSmsBodies(config.SMS_BODY_RETENTION_DAYS);
     await this.priceSms();
+    await this.reconcileUsRegistrations();
+  }
+
+  /** Due US registrations and lost registration operations, a bounded batch per tick. */
+  private async reconcileUsRegistrations(): Promise<void> {
+    const swept = await this.usRegistrations.sweep();
+    if (swept.registrations + swept.operations + swept.failed > 0) {
+      this.logger.log({ event: "us_registrations_reconciled", component: "telephony_maintenance_consumer", ...swept });
+    }
   }
 
   /** What settled texts cost, from Twilio's own record. */

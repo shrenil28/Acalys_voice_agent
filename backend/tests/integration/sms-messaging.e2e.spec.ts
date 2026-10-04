@@ -86,6 +86,9 @@ describe.sequential("SMS messaging", () => {
              ('pn_sms_voice', ${orgId}, 'twilio', '+14155550178', 'Voice only', 'requires_setup', false,
               ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${sealed.keyVersion})
     `;
+    // A sender from before US registration enforcement (SMS phase 3A), inside its grace period: this
+    // suite is about Twilio transport. Registration enforcement is tested in us-messaging-registration.
+    await sql`UPDATE messaging_endpoints SET compliance_grandfathered_at = clock_timestamp() WHERE org_id = ${orgId}`;
   });
 
   afterAll(async () => {

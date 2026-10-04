@@ -1,0 +1,289 @@
+import { Inject, Injectable } from "@nestjs/common";
+import { and, desc, eq, type SQL } from "drizzle-orm";
+import { databaseAuthorityNow } from "../../../common/db/authority-time.js";
+import { Database } from "../../../common/db/database.js";
+import { messagingComplianceDecisions, messagingEndpoints } from "../../../common/db/schema.js";
+import { ApiError } from "../../../common/errors/api-error.js";
+import { newId } from "../../../common/security/ids.js";
+import { e164Country } from "../sms-capabilities.js";
+import { endpointById, endpointCapabilities, endpointCountry, endpointRef } from "../messaging-endpoints.js";
+import { SMS_ERROR, type MessagingEndpointRef } from "../sms-domain.js";
+import { SmsProviderRegistry } from "../sms-provider-registry.js";
+import type { MessagingComplianceDecision } from "./compliance-domain.js";
+import { usRequirementCode } from "./policies/us-requirement-codes.js";
+import type { CurrentConsentState } from "./consent-ledger.js";
+import { JurisdictionPolicyRegistry } from "./jurisdiction-policy.js";
+import { MessagingComplianceEngine, MESSAGING_POLICY_REGISTRY } from "./messaging-compliance.engine.js";
+import { MessagingConsentService } from "./messaging-consent.service.js";
+import type { MessagingPurpose } from "./messaging-purpose.js";
+import { registrationUsable, type RegistrationSnapshot } from "./registration-domain.js";
+import { MessagingRegistrationService, presentRegistration } from "./messaging-registration.service.js";
+
+type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
+
+export type ComplianceVerdict = {
+  readonly decision: MessagingComplianceDecision;
+  readonly consent: CurrentConsentState;
+  readonly registrations: readonly RegistrationSnapshot[];
+};
+
+export type OutboundIntent = {
+  readonly orgId: string;
+  readonly endpoint: MessagingEndpointRef;
+  readonly recipient: string;
+  readonly purpose: MessagingPurpose;
+  readonly body: string;
+};
+
+export type DecisionReference = {
+  readonly origin: "api" | "tool";
+  readonly messageId: string | null;
+  readonly requestKeyHash: string | null;
+};
+
+/** Public error codes of compliance refusals. `SMS_RECIPIENT_OPTED_OUT` keeps its published name. */
+export const SMS_COMPLIANCE_ERROR = {
+  recipientSuppressed: "SMS_RECIPIENT_SUPPRESSED",
+  consentRequired: "SMS_CONSENT_REQUIRED",
+  registrationRequired: "SMS_REGISTRATION_REQUIRED",
+  registrationPending: "SMS_REGISTRATION_PENDING",
+  registrationRejected: "SMS_REGISTRATION_REJECTED",
+  registrationSuspended: "SMS_REGISTRATION_SUSPENDED",
+  purposeUnsupported: "SMS_PURPOSE_UNSUPPORTED",
+  actionRequired: "SMS_COMPLIANCE_ACTION_REQUIRED",
+  policyUnavailable: "SMS_COMPLIANCE_POLICY_UNAVAILABLE",
+} as const;
+
+/**
+ * A refused decision as the API's typed error. The internal decision code and the public code
+ * differ where a code was already published: a recipient who revoked everything is still
+ * `SMS_RECIPIENT_OPTED_OUT`, and endpoint refusals keep the phase 1 codes.
+ */
+export function complianceError(decision: MessagingComplianceDecision, decisionId: string | null): ApiError {
+  const reasons = decision.reasons.map((reason) => reason.code);
+  const details = {
+    requirement: usRequirementCode(decision),
+    decisionId,
+    decision: decision.code,
+    policyId: decision.policy.id,
+    policyVersion: decision.policy.version,
+    jurisdiction: decision.jurisdiction,
+    reasons,
+    remediation: decision.remediation.map((item) => item.action),
+  };
+  switch (decision.code) {
+    case "RECIPIENT_SUPPRESSED":
+      return reasons.includes("recipient_revoked_all")
+        ? new ApiError(422, SMS_ERROR.recipientOptedOut, "This recipient has opted out of texts from this organization.", details)
+        : new ApiError(422, SMS_COMPLIANCE_ERROR.recipientSuppressed, "This recipient has opted out of texts for this purpose.", details);
+    case "CONSENT_REQUIRED":
+    case "CONSENT_UNKNOWN":
+      return new ApiError(422, SMS_COMPLIANCE_ERROR.consentRequired, "No consent for this purpose is recorded for this recipient.", details);
+    case "REGISTRATION_REQUIRED":
+      return new ApiError(409, SMS_COMPLIANCE_ERROR.registrationRequired, "This sender needs a usable registration before it can send.", details);
+    case "REGISTRATION_PENDING":
+      return new ApiError(409, SMS_COMPLIANCE_ERROR.registrationPending, "This sender's registration is not approved yet.", details);
+    case "REGISTRATION_REJECTED":
+      return new ApiError(409, SMS_COMPLIANCE_ERROR.registrationRejected, "This sender's registration was rejected.", details);
+    case "REGISTRATION_SUSPENDED":
+      return new ApiError(409, SMS_COMPLIANCE_ERROR.registrationSuspended, "This sender's registration is suspended.", details);
+    case "ENDPOINT_NOT_ELIGIBLE":
+      if (reasons.includes("endpoint_not_owned")) return new ApiError(404, SMS_ERROR.endpointNotFound, "No such messaging endpoint in this organization.");
+      if (reasons.includes("endpoint_inactive")) return new ApiError(409, SMS_ERROR.endpointInactive, "This messaging endpoint is not active.", details);
+      return new ApiError(409, SMS_ERROR.outboundUnsupported, "This endpoint cannot send texts.", details);
+    case "DESTINATION_UNSUPPORTED":
+      return new ApiError(422, "OUTBOUND_DESTINATION_NOT_ALLOWED", "This destination cannot be texted.", details);
+    case "PURPOSE_UNSUPPORTED":
+      return new ApiError(422, SMS_COMPLIANCE_ERROR.purposeUnsupported, "This purpose cannot be sent from this sender.", details);
+    case "POLICY_ACTION_REQUIRED":
+      return new ApiError(409, SMS_COMPLIANCE_ERROR.actionRequired, "This sender needs action before it can send.", details);
+    case "POLICY_UNAVAILABLE":
+    case "ALLOW":
+      return new ApiError(503, SMS_COMPLIANCE_ERROR.policyUnavailable, "Messaging policy could not be evaluated, so nothing was sent.", details);
+  }
+}
+
+/** Thrown inside a send's transaction so it rolls back; the decision is recorded after. */
+export class ComplianceRefusal extends Error {
+  constructor(readonly verdict: ComplianceVerdict, readonly intent: OutboundIntent) {
+    super(`Compliance refused: ${verdict.decision.code}`);
+    this.name = "ComplianceRefusal";
+  }
+}
+
+export type MessagingReadinessStatus = "ready" | "action_required" | "pending" | "blocked" | "legacy";
+
+/**
+ * The compliance gate as the messaging core uses it (SMS phase 2B): gathers what a decision needs
+ * from local, durable state -- consent from the ledger, the sender's registrations, capability from
+ * the provider registry -- asks the engine, and records the decision. It never calls a provider.
+ */
+@Injectable()
+export class MessagingComplianceService {
+  constructor(
+    private readonly database: Database,
+    private readonly engine: MessagingComplianceEngine,
+    private readonly consent: MessagingConsentService,
+    private readonly registrations: MessagingRegistrationService,
+    private readonly providers: SmsProviderRegistry,
+    @Inject(MESSAGING_POLICY_REGISTRY) private readonly policies: JurisdictionPolicyRegistry,
+  ) {}
+
+  /**
+   * Decide one outbound text inside the caller's transaction. Takes the recipient's consent lock
+   * shared first and holds it to the end of the transaction: a STOP committed before this read is
+   * seen, and one arriving after waits until the caller has committed (or refused) the send.
+   */
+  async evaluateTx(tx: Transaction, intent: OutboundIntent, stage: "admission" | "dispatch"): Promise<ComplianceVerdict> {
+    await this.consent.lockRecipientSharedTx(tx, intent.orgId, intent.recipient);
+    const now = await databaseAuthorityNow(tx);
+    const consent = await this.consent.currentStateTx(tx, intent.orgId, intent.recipient, intent.purpose);
+    const registrations = await this.registrations.snapshotsForEndpointTx(tx, intent.orgId, intent.endpoint.id);
+    const decision = await this.engine.evaluateOutbound({
+      organizationId: intent.orgId,
+      recipient: intent.recipient,
+      endpoint: intent.endpoint,
+      provider: intent.endpoint.provider,
+      senderClass: intent.endpoint.senderClass,
+      destinationCountry: e164Country(intent.recipient),
+      senderCountry: endpointCountry(intent.endpoint),
+      purpose: intent.purpose,
+      content: { body: intent.body },
+      capabilities: endpointCapabilities(this.providers, intent.endpoint),
+      consent,
+      registrations,
+      stage,
+      now,
+    });
+    return { decision, consent, registrations };
+  }
+
+  /** Record a decision in the caller's transaction (an allowed admission, or a dispatch). */
+  async recordTx(tx: Transaction, verdict: ComplianceVerdict, intent: OutboundIntent, reference: DecisionReference): Promise<string> {
+    const { decision } = verdict;
+    const id = newId("messagingComplianceDecision");
+    await tx.insert(messagingComplianceDecisions).values({
+      id,
+      orgId: intent.orgId,
+      stage: decision.stage,
+      origin: reference.origin,
+      messageId: reference.messageId,
+      requestKeyHash: reference.requestKeyHash,
+      endpointId: intent.endpoint.id,
+      recipient: intent.recipient,
+      purpose: intent.purpose,
+      jurisdiction: decision.jurisdiction,
+      policyId: decision.policy.id,
+      policyVersion: decision.policy.version,
+      policiesEvaluated: [...decision.policiesEvaluated],
+      allowed: decision.allowed,
+      decisionCode: decision.code,
+      reasonCodes: decision.reasons.map((reason) => reason.code),
+      consentEventId: verdict.consent.lastEventId,
+      consentCertainty: verdict.consent.certainty,
+      registrationIds: verdict.registrations.map((registration) => registration.id),
+      evaluatedAt: decision.evaluatedAt,
+    });
+    return id;
+  }
+
+  /** Record a refused admission after its transaction rolled back, and return the API error for it. */
+  async refuse(refusal: ComplianceRefusal, reference: DecisionReference): Promise<ApiError> {
+    let id: string | null = null;
+    try {
+      id = await this.database.db.transaction((tx) => this.recordTx(tx, refusal.verdict, refusal.intent, reference));
+    } catch {
+      // The refusal stands whether or not its record could be written; the send was not made.
+    }
+    return complianceError(refusal.verdict.decision, id);
+  }
+
+  /**
+   * Whether a sender can send at all, judged from the sender alone (its state, capability, and the
+   * registrations it relies on) under its own country's policy. Recipient-dependent rules (a
+   * recipient's country, their consent) are not part of it. `legacy` means the legacy-compatible
+   * policy is in effect: Acalys' pre-phase-2 behaviour, never a statement of legal compliance.
+   */
+  async readiness(endpoint: MessagingEndpointRef) {
+    const db = this.database.db;
+    const now = await databaseAuthorityNow(db);
+    const rows = await this.registrations.rowsForEndpoint(db, endpoint.orgId, endpoint.id);
+    const snapshots = await this.registrations.snapshotsForEndpointTx(db, endpoint.orgId, endpoint.id);
+    const capabilities = endpointCapabilities(this.providers, endpoint);
+    const jurisdiction = endpointCountry(endpoint) ?? "*";
+    const policy = this.policies.resolve(jurisdiction, now);
+    const senderContext = { jurisdiction, registrations: snapshots, now, endpoint, senderCountry: endpointCountry(endpoint) };
+    const checklist = policy?.requirements?.(senderContext) ?? null;
+    const result = (status: MessagingReadinessStatus, reasons: readonly string[]) => ({
+      status,
+      reasons,
+      jurisdiction: jurisdiction === "*" ? null : jurisdiction,
+      policy: policy ? { id: policy.metadata.id, version: policy.metadata.version, enforcement: policy.metadata.enforcement } : null,
+      // Suppression is per organization and recipient, whatever the sender or provider.
+      suppressionPolicy: "organization_recipient",
+      registrations: rows.map((row) => row.id),
+      senderClass: endpoint.senderClass,
+      // The route this sender's registrations are judged on (US: 10dlc, toll_free), and each requirement's state.
+      route: checklist?.route ?? null,
+      requirements: checklist?.requirements ?? [],
+      // A sender that existed before enforcement, inside its grace period, reads `action_required` with this set.
+      grace: reasons.includes("us_registration_grace"),
+    });
+    if (!endpoint.active) return result("blocked", ["endpoint_inactive"]);
+    if (!capabilities.implemented || !capabilities.outbound) return result("blocked", ["endpoint_outbound_unsupported"]);
+    if (!policy) return result("blocked", ["policy_not_found"]);
+    const verdict = policy.evaluateSender(senderContext);
+    const reasons = verdict.reasons.map((reason) => reason.code);
+    switch (verdict.code) {
+      case "REGISTRATION_REJECTED":
+      case "REGISTRATION_SUSPENDED":
+        return result("blocked", reasons);
+      case "REGISTRATION_PENDING":
+        return result("pending", reasons);
+      case "REGISTRATION_REQUIRED":
+      case "POLICY_ACTION_REQUIRED":
+        return result("action_required", reasons);
+      case "ALLOW": {
+        // In its grace period, a sender that lacks registration still needs action, though it may send.
+        if (reasons.includes("us_registration_grace")) return result("action_required", reasons);
+        const relevant = snapshots.filter((snapshot) => policy.registrationTypes.includes(snapshot.type));
+        if (relevant.length > 0 && relevant.every((snapshot) => registrationUsable(snapshot, now))) return result("ready", []);
+        return result(policy.metadata.enforcement === "legacy_compatible" ? "legacy" : "ready", reasons);
+      }
+      default:
+        return result("blocked", reasons);
+    }
+  }
+
+  /** The organization's senders, each with its readiness and the registrations it relies on. */
+  async listEndpoints(orgId: string, query: { phoneNumberId?: string | undefined }) {
+    const filters: SQL[] = [eq(messagingEndpoints.orgId, orgId)];
+    if (query.phoneNumberId) filters.push(eq(messagingEndpoints.phoneNumberId, query.phoneNumberId));
+    const rows = await this.database.db.select().from(messagingEndpoints).where(and(...filters))
+      .orderBy(desc(messagingEndpoints.active), desc(messagingEndpoints.id)).limit(100);
+    return { items: await Promise.all(rows.map((row) => this.presentEndpoint(endpointRef(row)))) };
+  }
+
+  async getEndpoint(orgId: string, id: string) {
+    const endpoint = await endpointById(this.database.db, orgId, id);
+    if (!endpoint) throw new ApiError(404, SMS_ERROR.endpointNotFound, "No such messaging endpoint in this organization.");
+    return this.presentEndpoint(endpoint);
+  }
+
+  private async presentEndpoint(endpoint: MessagingEndpointRef) {
+    const rows = await this.registrations.rowsForEndpoint(this.database.db, endpoint.orgId, endpoint.id);
+    return {
+      id: endpoint.id,
+      kind: endpoint.kind,
+      address: endpoint.address,
+      country: endpointCountry(endpoint),
+      provider: endpoint.provider,
+      providerAccountId: endpoint.providerAccountId,
+      senderClass: endpoint.senderClass,
+      phoneNumberId: endpoint.phoneNumberId,
+      active: endpoint.active,
+      messagingCompliance: await this.readiness(endpoint),
+      registrations: rows.map((row) => presentRegistration(row)),
+    };
+  }
+}

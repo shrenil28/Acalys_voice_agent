@@ -241,7 +241,7 @@ describe("the provider-neutral boundary", () => {
   const specifiers = (source: string) =>
     [...source.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["'`]([^"'`]+)["'`]/g)].map((match) => match[1]!);
   // The composition roots wire adapters in; everything else in messaging is the core.
-  const WIRING = new Set(["messaging.module.ts", "sms-providers.module.ts"]);
+  const WIRING = new Set(["messaging.module.ts", "sms-providers.module.ts", "compliance-providers.module.ts"]);
   const core = files(messaging).filter((path) => !relative(messaging, path).startsWith("providers/") && !WIRING.has(relative(messaging, path)));
 
   it("the messaging core imports no provider and speaks no provider's protocol", () => {

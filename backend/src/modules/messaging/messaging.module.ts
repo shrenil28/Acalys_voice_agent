@@ -1,6 +1,11 @@
 import { Module } from "@nestjs/common";
 import { AuthModule } from "../auth/auth.module.js";
 import { TelephonyModule } from "../telephony/telephony.module.js";
+import { MessagingComplianceController } from "./compliance/messaging-compliance.controller.js";
+import { MessagingComplianceModule } from "./compliance/messaging-compliance.module.js";
+import { UsMessagingController } from "./compliance/us/us-messaging.controller.js";
+import { UsMessagingModule } from "./compliance/us/us-messaging.module.js";
+import { ComplianceProvidersModule } from "./compliance-providers.module.js";
 import { MessagingIngressService } from "./messaging-ingress.service.js";
 import { MessagingController } from "./messaging.controller.js";
 import { MessagingService } from "./messaging.service.js";
@@ -12,8 +17,8 @@ import { SmsProvidersModule } from "./sms-providers.module.js";
  * and each provider's webhook routes. Providers themselves live in `SmsProvidersModule`.
  */
 @Module({
-  imports: [AuthModule, TelephonyModule, SmsProvidersModule],
-  controllers: [MessagingController, TwilioMessagingWebhookController],
+  imports: [AuthModule, TelephonyModule, SmsProvidersModule, MessagingComplianceModule, ComplianceProvidersModule, UsMessagingModule],
+  controllers: [MessagingController, MessagingComplianceController, UsMessagingController, TwilioMessagingWebhookController],
   providers: [MessagingService, MessagingIngressService],
   exports: [MessagingService],
 })

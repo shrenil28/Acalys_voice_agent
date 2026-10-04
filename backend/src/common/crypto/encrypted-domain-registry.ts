@@ -10,6 +10,7 @@ import { toolExecutionRequestAad } from "../../modules/runtime/tool-execution-aa
 import { mfaSecretAad } from "../../modules/auth/mfa/mfa-secret-aad.js";
 import { outboundTrunkSecretAad } from "../../modules/telephony/outbound/outbound-trunk-aad.js";
 import { telephonyProviderAccountSecretAad } from "../../modules/telephony-provider-accounts/telephony-provider-account-aad.js";
+import { usTollFreeSensitiveAad } from "../../modules/messaging/compliance/us/us-toll-free-aad.js";
 
 /**
  * Every place this system stores an encrypted value.
@@ -299,6 +300,20 @@ export const ENCRYPTED_DOMAINS: readonly EncryptedDomain[] = [
     aadColumns: ["org_id", "call_id"],
     aad: (row) => toolExecutionRequestAad(text(row, "org_id"), text(row, "call_id"), text(row, "id")),
     // Purged at every terminal state, so most rows hold no request at all.
+    nullable: true,
+  },
+  {
+    // SMS phase 3A: a toll-free verification's business registration number and notification e-mail.
+    name: "us_toll_free_verification_sensitive",
+    table: "us_toll_free_verifications",
+    ciphertextColumn: "sensitive_ciphertext",
+    ivColumn: "sensitive_iv",
+    tagColumn: "sensitive_tag",
+    keyVersionColumn: "sensitive_key_version",
+    identityColumns: ["id"],
+    aadColumns: ["org_id"],
+    aad: (row) => usTollFreeSensitiveAad(text(row, "org_id"), text(row, "id")),
+    // A verification discovered from the provider holds none.
     nullable: true,
   },
 ];

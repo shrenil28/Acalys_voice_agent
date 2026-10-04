@@ -235,6 +235,14 @@ const EnvSchema = z.object({
    * content, so the transcript retention decision (production readiness R9: 90 days).
    */
   SMS_BODY_RETENTION_DAYS: z.coerce.number().int().min(1).max(3_650).default(90),
+  /**
+   * US SMS registration (phase 3A): until when senders that existed before enforcement (migration
+   * 0148) may keep sending without a usable registration, every decision recording what they lack.
+   * Unset: until an operator sets a date. An ISO date-time; senders created since are always enforced.
+   */
+  SMS_US_REGISTRATION_GRACE_UNTIL: z.string().trim().optional()
+    .refine((value) => value === undefined || value === "" || Number.isFinite(Date.parse(value)), "must be an ISO date-time")
+    .transform((value) => (value ? new Date(value) : null)),
   RUNTIME_AGENT_NAME: z.string().trim().min(1).max(63).default("acalys-web-runtime"),
   RUNTIME_AGENT_DEPLOYMENT: z.string().trim().max(63).default(""),
   RUNTIME_EXECUTION_LEASE_SECONDS: z.coerce.number().int().min(15).max(300).default(45),
