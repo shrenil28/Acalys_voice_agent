@@ -193,7 +193,7 @@ const NO_CONSENT = deriveConsentState([], { purpose: "unknown", now: NOW });
 function context(values: Partial<MessagingComplianceContext> = {}): MessagingComplianceContext {
   return {
     organizationId: "org_1", recipient: "+14155550100", endpoint: ENDPOINT, provider: ENDPOINT.provider, senderClass: "long_code",
-    destinationCountry: "US", senderCountry: "US", purpose: "unknown", content: { body: "hi" }, capabilities: CAN_SEND,
+    destinationCountry: "US", senderCountry: "US", purpose: "unknown", content: { body: "hi", template: null }, consentEvents: [], jurisdictionFacts: {}, transportPreflight: false, capabilities: CAN_SEND,
     consent: NO_CONSENT, registrations: [], stage: "admission", now: NOW, ...values,
   };
 }
@@ -208,8 +208,9 @@ const metadata = (values: Partial<JurisdictionPolicyMetadata>): JurisdictionPoli
 
 /**
  * The phase 2 registration framework ("when linked" gating, legacy-compatible), exercised through a
- * registry that holds the phase 2 US skeleton as the active US policy. Since phase 3A the shipped US
- * policy is the enforced one (tests/unit/us-messaging-policy.spec.ts); the framework is unchanged.
+ * registry that holds the phase 2 US and India skeletons as the active policies. Since phase 3A the
+ * shipped US policy is the enforced one (tests/unit/us-messaging-policy.spec.ts), and since phase 4A
+ * the India one (tests/unit/india-messaging-policy.spec.ts); the framework is unchanged.
  */
 function skeletonRegistry() {
   return new JurisdictionPolicyRegistry([
@@ -219,7 +220,11 @@ function skeletonRegistry() {
       ["us_a2p_brand", "us_a2p_campaign", "us_toll_free", "us_short_code"],
       { registrationRequirement: "when_linked", refusedPurposes: [], purposesRequiringConsent: [] },
     ),
-    defaultPolicyRegistry().resolve("IN", NOW)!,
+    new RuleBasedMessagingPolicy(
+      metadata({ id: "in-sms-base", version: "2026-10-03.skeleton", jurisdiction: "IN", enforcement: "legacy_compatible" }),
+      ["india_principal_entity", "india_header", "india_content_template", "india_consent_template", "india_telemarketer_chain"],
+      { registrationRequirement: "when_linked", refusedPurposes: [], purposesRequiringConsent: [] },
+    ),
   ]);
 }
 
@@ -332,16 +337,19 @@ describe("policy versions and effective dates", () => {
     expect(() => new JurisdictionPolicyRegistry([policy({}), policy({})])).toThrow(/registered twice/);
   });
 
-  it("ships the default and India skeletons unverified, and the enforced US policy with its sources", () => {
+  it("ships the default skeleton unverified, and the enforced US and India policies with their sources", () => {
     const shipped = defaultPolicyRegistry().list();
-    for (const policy of shipped.filter((candidate) => candidate.metadata.jurisdiction !== "US")) {
+    for (const policy of shipped.filter((candidate) => candidate.metadata.lifecycle === "superseded" || candidate.metadata.jurisdiction === "*")) {
       expect(policy.metadata).toMatchObject({ enforcement: "legacy_compatible", verifiedAt: null, sourceReferences: [] });
     }
+    expect(defaultPolicyRegistry().resolve("IN", NOW)!.metadata).toMatchObject({ id: "in-sms", version: "2026-10-05.1", enforcement: "enforced" });
+    expect(defaultPolicyRegistry().resolve("IN", NOW)!.metadata.sourceReferences.length).toBeGreaterThan(2);
+    expect(shipped.find((policy) => policy.metadata.id === "in-sms-base")!.metadata.lifecycle).toBe("superseded");
     expect(defaultPolicyRegistry().resolve("US", NOW)!.metadata).toMatchObject({ id: "us-sms", enforcement: "enforced" });
     expect(defaultPolicyRegistry().resolve("US", NOW)!.metadata.sourceReferences.length).toBeGreaterThan(3);
     // The phase 2 skeleton is kept (decisions it made stay explainable), never selected.
     expect(shipped.find((policy) => policy.metadata.id === "us-sms-base")!.metadata.lifecycle).toBe("superseded");
-    expect(shipped.map((policy) => policy.metadata.jurisdiction).sort()).toEqual(["*", "IN", "US", "US"]);
+    expect(shipped.map((policy) => policy.metadata.jurisdiction).sort()).toEqual(["*", "IN", "IN", "US", "US"]);
   });
 });
 
@@ -375,9 +383,11 @@ describe("the compliance boundary", () => {
   // Citations, not logic: the US source ledger names the authorities its rules come from.
   const CITATIONS = new Set(["policies/us-policy-sources.ts"]);
 
-  it("the source ledger is data only: it imports nothing", () => {
-    const ledger = readFileSync(join(messaging, "compliance/policies/us-policy-sources.ts"), "utf8");
-    expect(specifiers(ledger)).toEqual([]);
+  it("the source ledgers are data only: they import nothing", () => {
+    for (const name of ["us-policy-sources.ts", "india-policy-sources.ts"]) {
+      const ledger = readFileSync(join(messaging, "compliance/policies", name), "utf8");
+      expect(specifiers(ledger), name).toEqual([]);
+    }
   });
 
   it("the compliance domain names no provider and imports none", () => {
@@ -401,6 +411,9 @@ describe("the compliance boundary", () => {
       join(messaging, "compliance/messaging-consent.service.ts"),
       join(messaging, "compliance/consent-ledger.ts"),
       join(messaging, "compliance/jurisdiction-policy.ts"),
+      join(messaging, "compliance/jurisdiction-facts.ts"),
+      join(messaging, "message-templates.ts"),
+      join(messaging, "sms-encoding.ts"),
     ];
     for (const path of generic) {
       const source = readFileSync(path, "utf8");

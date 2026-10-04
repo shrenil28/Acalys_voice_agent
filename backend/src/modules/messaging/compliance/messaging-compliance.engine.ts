@@ -5,7 +5,7 @@ import {
 } from "./compliance-domain.js";
 import { JurisdictionPolicyRegistry, type JurisdictionMessagingPolicy } from "./jurisdiction-policy.js";
 import { DEFAULT_MESSAGING_POLICY } from "./policies/default-messaging-policy.js";
-import { INDIA_MESSAGING_POLICY } from "./policies/india-messaging-policy.js";
+import { IndiaMessagingPolicy, supersededIndiaSkeleton } from "./policies/india-messaging-policy.js";
 import { supersededUsSkeleton, UsMessagingPolicy, type UsPolicyRollout } from "./policies/us-messaging-policy.js";
 
 /** The DI token for the policy registry, so a test can run the engine under other policies. */
@@ -17,7 +17,8 @@ export const MESSAGING_POLICY_REGISTRY = Symbol("MESSAGING_POLICY_REGISTRY");
  */
 export function defaultPolicyRegistry(rollout: UsPolicyRollout = { grandfatheredUntil: null }): JurisdictionPolicyRegistry {
   return new JurisdictionPolicyRegistry([
-    DEFAULT_MESSAGING_POLICY, supersededUsSkeleton(), new UsMessagingPolicy(rollout), INDIA_MESSAGING_POLICY,
+    DEFAULT_MESSAGING_POLICY, supersededUsSkeleton(), new UsMessagingPolicy(rollout),
+    supersededIndiaSkeleton(), new IndiaMessagingPolicy(),
   ]);
 }
 
@@ -79,12 +80,14 @@ export class MessagingComplianceEngine {
     if (!endpoint.active) {
       return decide("ENDPOINT_NOT_ELIGIBLE", PLATFORM_POLICY, null, [{ code: "endpoint_inactive" }], [{ action: "enable_endpoint" }]);
     }
-    if (!capabilities.implemented || !capabilities.outbound) {
+    // A transport preflight judges compliance as if transport existed; the caller refuses for the
+    // missing transport afterwards, so no preflight verdict can ever reach a provider.
+    if (!context.transportPreflight && (!capabilities.implemented || !capabilities.outbound)) {
       return decide("ENDPOINT_NOT_ELIGIBLE", PLATFORM_POLICY, null, [{ code: "endpoint_outbound_unsupported" }]);
     }
     // A provider that delivers inbound texts through a binding: until the sender is provably on
     // Acalys' binding, a STOP sent to it could go elsewhere and never reach the ledger.
-    if (capabilities.inboundRouting === "provider_binding" && endpoint.inboundRouteStatus !== "confirmed") {
+    if (!context.transportPreflight && capabilities.inboundRouting === "provider_binding" && endpoint.inboundRouteStatus !== "confirmed") {
       return decide("ENDPOINT_NOT_ELIGIBLE", PLATFORM_POLICY, null, [{ code: "endpoint_inbound_route_unconfirmed" }], [{ action: "confirm_inbound_route" }], true);
     }
     if (consent.globallySuppressed) {

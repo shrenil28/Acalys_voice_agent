@@ -1,6 +1,6 @@
 import type { SmsProviderCapabilities } from "../sms-capabilities.js";
 import type { MessagingEndpointRef, SmsSenderClass } from "../sms-domain.js";
-import type { CurrentConsentState } from "./consent-ledger.js";
+import type { ConsentEvent, CurrentConsentState } from "./consent-ledger.js";
 import type { MessagingPurpose } from "./messaging-purpose.js";
 import type { RegistrationSnapshot, RegistrationType } from "./registration-domain.js";
 
@@ -71,7 +71,40 @@ export type ComplianceReasonCode =
   | "us_use_case_incompatible"
   | "us_use_case_unmapped"
   | "us_purpose_unverified"
-  | "us_marketing_consent_required";
+  | "us_marketing_consent_required"
+  // India (SMS phase 4A): which DLT requirement of the domestic route is not met.
+  | "india_route_ready"
+  | "india_not_applicable"
+  | "india_sender_not_dlt_header"
+  | "india_destination_not_domestic"
+  | "india_principal_entity_required"
+  | "india_principal_entity_pending"
+  | "india_header_required"
+  | "india_header_pending"
+  | "india_header_inactive"
+  | "india_header_category_mismatch"
+  | "india_freeform_sms_not_allowed"
+  | "india_template_required"
+  | "india_template_pending"
+  | "india_template_inactive"
+  | "india_template_header_mismatch"
+  | "india_template_category_mismatch"
+  | "india_template_category_needs_configuration"
+  | "india_template_variable_missing"
+  | "india_template_variable_invalid"
+  | "india_template_variable_type_mismatch"
+  | "india_template_resource_not_whitelisted"
+  | "india_consent_required"
+  | "india_consent_template_required"
+  | "india_consent_reacquisition_wait"
+  | "india_recipient_preference_blocked"
+  | "india_preference_scrubbed_by_access_provider"
+  | "india_telemarketer_chain_required"
+  | "india_telemarketer_chain_pending"
+  | "india_telemarketer_chain_too_long"
+  | "india_route_required"
+  | "india_route_not_ready"
+  | "india_route_not_domestic";
 
 export type ComplianceReason = {
   readonly code: ComplianceReasonCode;
@@ -95,6 +128,16 @@ export type ComplianceRemediationAction =
   | "replace_registration"
   | "enable_endpoint"
   | "confirm_inbound_route"
+  | "register_principal_entity"
+  | "register_header"
+  | "register_content_template"
+  | "use_registered_template"
+  | "correct_template_variables"
+  | "whitelist_resource"
+  | "register_consent_template"
+  | "acquire_consent"
+  | "register_telemarketer_chain"
+  | "configure_route"
   | "contact_support";
 
 export type ComplianceRemediation = {
@@ -122,8 +165,26 @@ export type MessagingComplianceContext = {
   /** ISO 3166-1 alpha-2 the endpoint sends from, when known. */
   readonly senderCountry: string | null;
   readonly purpose: MessagingPurpose;
-  /** For content policies (templates, a later phase). Never persisted with a decision. */
-  readonly content: { readonly body: string };
+  /**
+   * What is sent. `template`: the send named a registered template and supplied values, which its
+   * owner rendered (or failed to: `problems`); null for a free-form body. Never persisted with a
+   * decision beyond the template id and version.
+   */
+  readonly content: { readonly body: string; readonly template: TemplateUse | null };
+  /** The recipient's consent facts, as recorded (the ledger), for policies that read history. */
+  readonly consentEvents: readonly ConsentEvent[];
+  /**
+   * What a jurisdiction's own records say about this send (India: the PE, Header, Template, chain
+   * and route), gathered by that jurisdiction's facts gatherer, by jurisdiction code. Opaque here.
+   */
+  readonly jurisdictionFacts: Readonly<Record<string, unknown>>;
+  /**
+   * The endpoint's provider has no implemented transport yet, and the sender's jurisdiction asks to
+   * be evaluated first: the engine judges compliance as if transport existed, and the caller then
+   * refuses for the missing transport -- so a business sees what its registrations lack before it
+   * learns no provider carries the route.
+   */
+  readonly transportPreflight: boolean;
   readonly capabilities: SmsProviderCapabilities;
   readonly consent: CurrentConsentState;
   /** The registrations linked to the endpoint. */
@@ -133,6 +194,13 @@ export type MessagingComplianceContext = {
 };
 
 export type PolicyRef = { readonly id: string; readonly version: string; readonly jurisdiction: string };
+
+/** A registered template a send used. */
+export type TemplateUse = {
+  readonly id: string;
+  readonly version: number;
+  readonly problems: readonly { readonly variable: string; readonly code: string }[];
+};
 
 export type MessagingComplianceDecision = {
   readonly allowed: boolean;

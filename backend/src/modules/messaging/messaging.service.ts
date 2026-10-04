@@ -16,7 +16,8 @@ import {
   activeEndpointByAddress, endpointById, endpointCapabilities, endpointCredentials, endpointForNumber, numberSmsCapabilities,
 } from "./messaging-endpoints.js";
 import { classifyInboundText } from "./compliance/inbound-commands.js";
-import { ComplianceRefusal, MessagingComplianceService, type OutboundIntent } from "./compliance/messaging-compliance.service.js";
+import type { TemplateUse } from "./compliance/compliance-domain.js";
+import { ComplianceRefusal, complianceError, MessagingComplianceService, type OutboundIntent } from "./compliance/messaging-compliance.service.js";
 import { MessagingConsentService } from "./compliance/messaging-consent.service.js";
 import type { MessagingPurpose } from "./compliance/messaging-purpose.js";
 import { ConservativeRevocationDetector, type RevocationDetector } from "./compliance/revocation-detector.js";
@@ -25,6 +26,8 @@ import {
   type MessagingEndpointRef, type NormalizedDeliveryEvent, type NormalizedDeliveryState, type NormalizedInboundSms,
   type ProviderSendResult,
 } from "./sms-domain.js";
+import { MessageTemplateRegistry, type RenderedTemplate } from "./message-templates.js";
+import { smsSegments } from "./sms-encoding.js";
 import { SmsProviderNotImplementedError, SmsProviderRegistry } from "./sms-provider-registry.js";
 
 type Transaction = Parameters<Parameters<Database["db"]["transaction"]>[0]>[0];
@@ -98,6 +101,27 @@ export function presentSmsMessage(row: Row) {
 /** Which sending identity a request names: a phone number of the organization, or an endpoint. */
 export type SmsSendFrom = { readonly phoneNumberId: string } | { readonly endpointId: string };
 
+/** What a send carries: a free-form body, or a registered template and the values for its slots. */
+export type SmsSendContent =
+  | { readonly body: string; readonly template?: undefined }
+  | { readonly body?: undefined; readonly template: { readonly id: string; readonly variables: Readonly<Record<string, unknown>> } };
+
+/** Thrown to roll back a preview's transaction. */
+class PreviewRollback extends Error {}
+
+/** Thrown inside an admission transaction to roll back a judged send that will not be made. */
+class TransportPreflightRefusal extends Error {
+  constructor(readonly error: ApiError) {
+    super(error.message);
+    this.name = "TransportPreflightRefusal";
+  }
+}
+
+/** What the compliance gate is told of a rendered template: identity and failed slots, never values. */
+function templateUse(rendered: RenderedTemplate | null): TemplateUse | null {
+  return rendered ? { id: rendered.templateId, version: rendered.templateVersion, problems: rendered.problems } : null;
+}
+
 /** The failure code of a text the compliance gate stopped at dispatch, for any reason but opt-out. */
 export const SMS_FAILURE_COMPLIANCE_BLOCKED = "compliance_blocked";
 
@@ -137,6 +161,7 @@ export class MessagingService {
     private readonly providers: SmsProviderRegistry,
     private readonly compliance: MessagingComplianceService,
     private readonly consent: MessagingConsentService,
+    private readonly templates: MessageTemplateRegistry,
   ) {}
 
   /**
@@ -145,7 +170,7 @@ export class MessagingService {
    */
   async send(
     orgId: string,
-    input: SmsSendFrom & { to: string; body: string; purpose?: MessagingPurpose | undefined },
+    input: SmsSendFrom & SmsSendContent & { to: string; purpose?: MessagingPurpose | undefined },
     origin: { source: "api" } | { source: "tool"; callId: string },
     idempotencyKey: string,
   ) {
@@ -160,29 +185,44 @@ export class MessagingService {
     const purpose: MessagingPurpose = input.purpose ?? "unknown";
     // A stated purpose is part of the request; an unstated one is not, so keys issued before
     // purposes existed still replay.
+    // A templated send is the template and its values (keys in a fixed order), never a body.
+    const content = input.template
+      ? { template: input.template.id, variables: Object.fromEntries(Object.entries(input.template.variables).sort(([a], [b]) => (a < b ? -1 : 1))) }
+      : input.body;
     const requestHash = sha256Hex(JSON.stringify([
-      sender, input.to, input.body, origin.source, origin.source === "tool" ? origin.callId : null,
+      sender, input.to, content, origin.source, origin.source === "tool" ? origin.callId : null,
       ...(purpose === "unknown" ? [] : [purpose]),
     ]));
     const reference = { origin: origin.source, requestKeyHash: keyHash };
 
-    let committed: { row: Row; replay: boolean; endpoint: MessagingEndpointRef | null };
+    let committed: { row: Row; replay: boolean; endpoint: MessagingEndpointRef | null; template: TemplateUse | null };
     try {
       committed = await this.database.db.transaction(async (tx) => {
         const replay = await this.replayTx(tx, orgId, keyHash, requestHash);
-        if (replay) return { row: replay, replay: true, endpoint: null };
-        const endpoint = await this.sendingEndpointTx(tx, orgId, input);
+        if (replay) return { row: replay, replay: true, endpoint: null, template: null };
+        const { endpoint, missingTransport } = await this.sendingEndpointTx(tx, orgId, input);
         if (input.to === endpoint.address) {
           throw Errors.validation({ to: "A number cannot text itself." });
         }
+        const rendered = input.template
+          ? await this.templates.renderTx(tx, { orgId, endpoint, templateId: input.template.id, variables: input.template.variables })
+          : null;
+        const template = templateUse(rendered);
         // The compliance gate. In the order a sender meets them: the recipient's opt-out first (as
         // before phase 2), then the organization's own SMS policy (switch, destinations, cap), then
-        // what the jurisdiction requires (registration, consent). A refusal at any step records nothing.
-        const intent: OutboundIntent = { orgId, endpoint, recipient: input.to, purpose, body: input.body };
+        // what the jurisdiction requires (registration, consent, template). A refusal at any step records nothing.
+        const intent: OutboundIntent = {
+          orgId, endpoint, recipient: input.to, purpose, body: rendered ? rendered.body ?? "" : input.body!, template,
+          transportPreflight: missingTransport !== null,
+        };
         const verdict = await this.compliance.evaluateTx(tx, intent, "admission");
         if (!verdict.decision.allowed && verdict.decision.code === "RECIPIENT_SUPPRESSED") throw new ComplianceRefusal(verdict, intent);
         await reserveSmsSendTx(tx, { orgId, to: input.to });
         if (!verdict.decision.allowed) throw new ComplianceRefusal(verdict, intent);
+        // Judged in full and allowed, but no provider can carry it yet: refused, nothing written.
+        if (missingTransport) throw new TransportPreflightRefusal(new ApiError(409, missingTransport.code, missingTransport.message, { provider: endpoint.provider }));
+        // A template that rendered with no body cannot have been allowed; never send an empty text.
+        if (rendered && rendered.body === null) throw new ApiError(503, "SMS_COMPLIANCE_POLICY_UNAVAILABLE", "Messaging policy could not be evaluated, so nothing was sent.", {});
         const [row] = await tx.insert(smsMessages).values({
           id: newId("smsMessage"),
           orgId,
@@ -192,7 +232,10 @@ export class MessagingService {
           provider: endpoint.provider,
           acalysNumber: endpoint.address,
           counterpartNumber: input.to,
-          body: input.body,
+          body: intent.body,
+          templateId: template?.id ?? null,
+          templateVersion: template?.version ?? null,
+          renderedBodySha256: rendered?.bodySha256 ?? null,
           state: "requested",
           source: origin.source,
           callId: origin.source === "tool" ? origin.callId : null,
@@ -201,10 +244,11 @@ export class MessagingService {
         }).returning();
         await this.compliance.recordTx(tx, verdict, intent, { ...reference, messageId: row!.id });
         await this.emitStatusTx(tx, row!);
-        return { row: row!, replay: false, endpoint };
+        return { row: row!, replay: false, endpoint, template };
       });
     } catch (error) {
       if (error instanceof ComplianceRefusal) throw await this.compliance.refuse(error, { ...reference, messageId: null });
+      if (error instanceof TransportPreflightRefusal) throw error.error;
       // Two requests with one key raced: the loser reads what the winner committed.
       if (isPostgresConstraint(error, "23505", "sms_messages_idempotency_idx")) {
         const replay = await this.database.db.transaction((tx) => this.replayTx(tx, orgId, keyHash, requestHash));
@@ -214,10 +258,10 @@ export class MessagingService {
     }
     if (committed.replay || !committed.endpoint) return presentSmsMessage(committed.row);
 
-    const { row, endpoint } = committed;
+    const { row, endpoint, template } = committed;
     // Dispatch: decided again, from the endpoint as it is now. Whatever changed since admission --
     // a STOP, the sender turned off, a registration suspended -- stops the text here, unsent.
-    const stopped = await this.dispatchGate(row, endpoint, purpose, input.body, reference.origin);
+    const stopped = await this.dispatchGate(row, endpoint, purpose, row.body!, template, reference.origin);
     if (stopped) return presentSmsMessage(stopped);
     const adapter = this.providers.get(endpoint.provider);
     const credentials = await endpointCredentials(this.database.db, this.credentials, adapter, endpoint);
@@ -229,13 +273,72 @@ export class MessagingService {
         credentials: credentials ?? null,
         from: { kind: endpoint.kind, address: endpoint.address, providerResourceId: endpoint.providerResourceId },
         to: row.counterpartNumber,
-        body: input.body,
+        body: row.body!,
         statusCallbackUrl: callbackPath ? `${base}${callbackPath}` : null,
       });
     } catch {
       outcome = { type: "outcome_unknown" };
     }
     return presentSmsMessage(await this.settleSend(row, outcome));
+  }
+
+  /**
+   * A send, judged in full and rolled back (SMS phase 4A): the rendered body, its encoding and
+   * segments, the compliance decision, the organization's SMS policy, and whether a provider can
+   * carry it -- with nothing sent, reserved or recorded. Template values are the caller's own and
+   * come back only in the rendered body; failed slots are named by key and code, never by value.
+   */
+  async preview(orgId: string, input: SmsSendFrom & SmsSendContent & { to: string; purpose?: MessagingPurpose | undefined }) {
+    const purpose: MessagingPurpose = input.purpose ?? "unknown";
+    let result: unknown = null;
+    try {
+      await this.database.db.transaction(async (tx) => {
+        const { endpoint, missingTransport } = await this.sendingEndpointTx(tx, orgId, input);
+        if (input.to === endpoint.address) throw Errors.validation({ to: "A number cannot text itself." });
+        const rendered = input.template
+          ? await this.templates.renderTx(tx, { orgId, endpoint, templateId: input.template.id, variables: input.template.variables })
+          : null;
+        const template = templateUse(rendered);
+        const body = rendered ? rendered.body : input.body!;
+        const intent: OutboundIntent = {
+          orgId, endpoint, recipient: input.to, purpose, body: body ?? "", template, transportPreflight: missingTransport !== null,
+        };
+        const verdict = await this.compliance.evaluateTx(tx, intent, "admission");
+        let organizationPolicy: { allowed: boolean; code: string | null } = { allowed: true, code: null };
+        try {
+          await reserveSmsSendTx(tx, { orgId, to: input.to });
+        } catch (error) {
+          if (!(error instanceof ApiError)) throw error;
+          organizationPolicy = { allowed: false, code: error.code };
+        }
+        const refusal = verdict.decision.allowed ? null : complianceError(verdict.decision, null);
+        result = {
+          sent: false,
+          endpointId: endpoint.id,
+          to: input.to,
+          template: rendered ? { id: rendered.templateId, version: rendered.templateVersion } : null,
+          body,
+          bodySha256: rendered ? rendered.bodySha256 : sha256Hex(input.body!),
+          encoding: body === null ? null : smsSegments(body),
+          variableProblems: rendered ? rendered.problems : [],
+          compliance: {
+            allowed: verdict.decision.allowed,
+            decision: verdict.decision.code,
+            error: refusal ? { code: refusal.code, details: refusal.details } : null,
+            policy: verdict.decision.policy,
+            reasons: verdict.decision.reasons.map((reason) => reason.code),
+            remediation: verdict.decision.remediation.map((item) => item.action),
+          },
+          organizationPolicy,
+          transport: missingTransport ? { available: false, code: missingTransport.code } : { available: true, code: null },
+        };
+        // Nothing a preview did may persist: the reservation and anything else roll back.
+        throw new PreviewRollback();
+      });
+    } catch (error) {
+      if (!(error instanceof PreviewRollback)) throw error;
+    }
+    return result;
   }
 
   /**
@@ -291,6 +394,10 @@ export class MessagingService {
       if (!replay && sent >= MAX_SMS_PER_CALL) return { kind: "failed", code: "sms_call_limit_reached" };
       message = await this.send(orgId, { ...from, to, body: request.body }, { source: "tool", callId }, key);
     } catch (error) {
+      if (error instanceof ApiError && Array.isArray(error.details.remediation) && error.details.remediation.includes("use_registered_template")) {
+        // A free-form text where only a registered template may go: the model never writes such a body.
+        return { kind: "failed", code: "sms_template_required" };
+      }
       const code = error instanceof ApiError ? TOOL_REFUSALS[error.code] : undefined;
       return { kind: "failed", code: code ?? "sms_not_available" };
     }
@@ -447,7 +554,9 @@ export class MessagingService {
    * The endpoint a send goes out from, checked in order: it exists and is this organization's, its
    * provider has an adapter and an implemented capability, it is on, and it can send.
    */
-  private async sendingEndpointTx(tx: Transaction, orgId: string, from: SmsSendFrom): Promise<MessagingEndpointRef> {
+  private async sendingEndpointTx(
+    tx: Transaction, orgId: string, from: SmsSendFrom,
+  ): Promise<{ endpoint: MessagingEndpointRef; missingTransport: { code: string; message: string } | null }> {
     if ("phoneNumberId" in from) {
       const [number] = await tx.select().from(phoneNumbers).where(and(
         eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, from.phoneNumberId), isNull(phoneNumbers.deletedAt),
@@ -465,18 +574,22 @@ export class MessagingService {
       if (!endpointCapabilities(this.providers, endpoint).outbound) {
         throw new ApiError(409, SMS_ERROR.outboundUnsupported, "This number cannot send texts.");
       }
-      return endpoint;
+      return { endpoint, missingTransport: null };
     }
     const endpoint = await endpointById(tx, orgId, from.endpointId);
     if (!endpoint) throw new ApiError(404, SMS_ERROR.endpointNotFound, "No such messaging endpoint in this organization.");
     if (!endpoint.active) throw new ApiError(409, SMS_ERROR.endpointInactive, "This messaging endpoint is not active.");
-    if (!this.providers.has(endpoint.provider)) throw new SmsProviderNotImplementedError(endpoint.provider);
     const capabilities = endpointCapabilities(this.providers, endpoint);
-    if (!capabilities.implemented) {
+    if (!this.providers.has(endpoint.provider) || !capabilities.implemented) {
+      // A sender whose jurisdiction asks to be judged before any provider can carry it: judged in
+      // full, then refused for the missing transport (never sent). Any other: refused here, as always.
+      const missingTransport = await this.compliance.missingTransportFor(tx, endpoint);
+      if (missingTransport) return { endpoint, missingTransport };
+      if (!this.providers.has(endpoint.provider)) throw new SmsProviderNotImplementedError(endpoint.provider);
       throw new ApiError(409, SMS_ERROR.providerUnavailable, "SMS is not available for this endpoint's provider.");
     }
     if (!capabilities.outbound) throw new ApiError(409, SMS_ERROR.outboundUnsupported, "This endpoint cannot send texts.");
-    return endpoint;
+    return { endpoint, missingTransport: null };
   }
 
   private async replayTx(tx: Transaction, orgId: string, keyHash: string, requestHash: string): Promise<Row | null> {
@@ -544,10 +657,12 @@ export class MessagingService {
    * Refused: the message fails unsent (`recipient_opted_out`, or `compliance_blocked`) with the
    * decision recorded against it. Allowed: nothing is written; the admission decision stands.
    */
-  private async dispatchGate(row: Row, admitted: MessagingEndpointRef, purpose: MessagingPurpose, body: string, origin: "api" | "tool"): Promise<Row | null> {
+  private async dispatchGate(
+    row: Row, admitted: MessagingEndpointRef, purpose: MessagingPurpose, body: string, template: TemplateUse | null, origin: "api" | "tool",
+  ): Promise<Row | null> {
     return this.database.db.transaction(async (tx) => {
       const endpoint = (await endpointById(tx, row.orgId, admitted.id)) ?? { ...admitted, active: false };
-      const intent: OutboundIntent = { orgId: row.orgId, endpoint, recipient: row.counterpartNumber, purpose, body };
+      const intent: OutboundIntent = { orgId: row.orgId, endpoint, recipient: row.counterpartNumber, purpose, body, template };
       const verdict = await this.compliance.evaluateTx(tx, intent, "dispatch");
       if (verdict.decision.allowed) return null;
       await this.compliance.recordTx(tx, verdict, intent, { origin, messageId: row.id, requestKeyHash: row.idempotencyKeyHash });

@@ -1945,6 +1945,10 @@ export const smsMessages = pgTable("sms_messages", {
   priceCurrency: text("price_currency"),
   priceAttempts: integer("price_attempts").notNull().default(0),
   priceNextAt: timestamp("price_next_at", { withTimezone: true, mode: "date" }),
+  /** A message rendered from a registered template (0150): which version, and the rendered body's hash. */
+  templateId: text("template_id"),
+  templateVersion: integer("template_version"),
+  renderedBodySha256: text("rendered_body_sha256"),
 });
 
 /**
@@ -2225,6 +2229,134 @@ export const messagingComplianceDecisions = pgTable("messaging_compliance_decisi
   consentCertainty: text("consent_certainty").$type<"known" | "unknown">().notNull(),
   registrationIds: text("registration_ids").array().notNull().default(sql`'{}'::text[]`),
   evaluatedAt: timestamp("evaluated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  /** The registered template version a decision was about (0150), when the send named one. */
+  templateId: text("template_id"),
+  templateVersion: integer("template_version"),
+});
+
+/** India DLT (0150): typed records beside their generic `messagingRegistrations` rows. */
+const indiaTimestamps = {
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+};
+
+export type IndiaHeaderCategory = "promotional" | "service" | "transactional" | "government";
+export type IndiaTemplateCategory = "promotional" | "service_implicit" | "service_explicit" | "transactional" | "government";
+export type IndiaVariableTag = "numeric" | "alphanumeric" | "url" | "urlott" | "cbn" | "email";
+export type IndiaResourceKind = "url_domain" | "url" | "ott_link" | "apk_link" | "callback_number";
+
+export const indiaPrincipalEntities = pgTable("india_principal_entities", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  principalEntityId: text("principal_entity_id"),
+  legalName: text("legal_name").notNull(),
+  entityType: text("entity_type"),
+  registrarAccessProvider: text("registrar_access_provider"),
+  ...indiaTimestamps,
+});
+
+export const indiaHeaders = pgTable("india_headers", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  principalEntityId: text("principal_entity_id").notNull(),
+  header: text("header").notNull(),
+  category: text("category").$type<IndiaHeaderCategory>().notNull(),
+  dltHeaderId: text("dlt_header_id"),
+  endpointId: text("endpoint_id"),
+  activityState: text("activity_state").$type<"active" | "temporarily_deactivated" | "suspended" | "blacklisted">().notNull().default("active"),
+  activityCheckedAt: timestamp("activity_checked_at", { withTimezone: true, mode: "date" }),
+  ...indiaTimestamps,
+});
+
+export const indiaConsentTemplates = pgTable("india_consent_templates", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  principalEntityId: text("principal_entity_id").notNull(),
+  dltConsentTemplateId: text("dlt_consent_template_id"),
+  brandName: text("brand_name").notNull(),
+  scope: text("scope").notNull(),
+  canonicalBody: text("canonical_body"),
+  ...indiaTimestamps,
+});
+
+export const indiaContentTemplates = pgTable("india_content_templates", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  principalEntityId: text("principal_entity_id").notNull(),
+  headerId: text("header_id").notNull(),
+  consentTemplateId: text("consent_template_id"),
+  dltTemplateId: text("dlt_template_id"),
+  category: text("category").$type<IndiaTemplateCategory>().notNull(),
+  version: integer("version").notNull().default(1),
+  supersedesTemplateId: text("supersedes_template_id"),
+  canonicalBody: text("canonical_body").notNull(),
+  ast: jsonb("ast").$type<{ segments: Array<{ type: "fixed"; value: string } | { type: "variable"; key: string }> }>().notNull(),
+  fixedCharacters: integer("fixed_characters").notNull(),
+  variableCount: integer("variable_count").notNull(),
+  variableCapacity: integer("variable_capacity").notNull(),
+  variableExceptionReference: text("variable_exception_reference"),
+  activityState: text("activity_state")
+    .$type<"active" | "temporarily_deactivated" | "reactivation_pending" | "suspended" | "blacklisted">().notNull().default("active"),
+  activityCheckedAt: timestamp("activity_checked_at", { withTimezone: true, mode: "date" }),
+  contentFrozenAt: timestamp("content_frozen_at", { withTimezone: true, mode: "date" }),
+  ...indiaTimestamps,
+});
+
+export const indiaContentTemplateVariables = pgTable("india_content_template_variables", {
+  orgId: text("org_id").notNull(),
+  templateId: text("template_id").notNull(),
+  position: integer("position").notNull(),
+  variableKey: text("variable_key").notNull(),
+  tag: text("tag").$type<IndiaVariableTag>().notNull(),
+  maxLength: integer("max_length").notNull(),
+  label: text("label"),
+}, (table) => [primaryKey({ columns: [table.templateId, table.position] })]);
+
+export const indiaTemplateAllowedResources = pgTable("india_template_allowed_resources", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  principalEntityId: text("principal_entity_id").notNull(),
+  templateId: text("template_id"),
+  kind: text("kind").$type<IndiaResourceKind>().notNull(),
+  value: text("value").notNull(),
+  normalizedValue: text("normalized_value").notNull(),
+  verification: text("verification").$type<"declared" | "manual_verified" | "provider_api" | "revoked">().notNull().default("declared"),
+  ...indiaTimestamps,
+});
+
+export const indiaTelemarketerChains = pgTable("india_telemarketer_chains", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  principalEntityId: text("principal_entity_id").notNull(),
+  chainReference: text("chain_reference"),
+  ...indiaTimestamps,
+});
+
+export const indiaTelemarketerChainHops = pgTable("india_telemarketer_chain_hops", {
+  orgId: text("org_id").notNull(),
+  chainId: text("chain_id").notNull(),
+  position: integer("position").notNull(),
+  function: text("function").$type<"aggregator" | "delivery">().notNull(),
+  telemarketerName: text("telemarketer_name").notNull(),
+  telemarketerRegistrationId: text("telemarketer_registration_id"),
+}, (table) => [primaryKey({ columns: [table.chainId, table.position] })]);
+
+export const indiaMessagingRoutes = pgTable("india_messaging_routes", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  principalEntityId: text("principal_entity_id").notNull(),
+  endpointId: text("endpoint_id").notNull(),
+  telemarketerChainId: text("telemarketer_chain_id"),
+  routeClass: text("route_class").$type<"domestic" | "international">().notNull(),
+  status: text("status").$type<"draft" | "action_required" | "pending" | "ready" | "blocked">().notNull().default("action_required"),
+  statusSource: text("status_source").$type<"customer" | "manual_verified" | "provider_api">().notNull().default("customer"),
+  verifiedAt: timestamp("verified_at", { withTimezone: true, mode: "date" }),
+  ...indiaTimestamps,
 });
 
 /**

@@ -54,6 +54,8 @@ export type SenderReadinessContext = {
   /** The sender itself, when the caller has it (a jurisdiction's routes depend on its class). */
   readonly endpoint?: MessagingEndpointRef;
   readonly senderCountry?: string | null;
+  /** The sender's own jurisdiction facts (see `JurisdictionFactsGatherer`), when it has a gatherer. */
+  readonly jurisdictionFacts?: unknown;
 };
 
 /** One requirement of a sender's route, for a readiness checklist. Facts only; the decision is the policy's. */
@@ -73,6 +75,14 @@ export interface JurisdictionMessagingPolicy {
   evaluateSender(context: SenderReadinessContext): JurisdictionPolicyDecision;
   /** The checklist of the sender's route, for policies that have routes. */
   requirements?(context: SenderReadinessContext): { route: string; requirements: ReadinessRequirement[] };
+  /**
+   * For a jurisdiction whose senders exist before any provider can carry them: a send from such a
+   * sender of this country, whose provider has no implemented transport, is still judged by this
+   * policy (a transport preflight), and then refused with the error returned here -- never sent,
+   * never recorded as a message. Null (or absent): the send is refused as not implemented before
+   * any policy runs, as for every other sender.
+   */
+  missingTransport?(endpoint: MessagingEndpointRef): { readonly code: string; readonly message: string } | null;
 }
 
 /** Whether a policy is in effect at `now`. */

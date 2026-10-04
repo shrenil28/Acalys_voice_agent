@@ -9,9 +9,10 @@ import { e164Country } from "../sms-capabilities.js";
 import { endpointById, endpointCapabilities, endpointCountry, endpointRef } from "../messaging-endpoints.js";
 import { SMS_ERROR, type MessagingEndpointRef } from "../sms-domain.js";
 import { SmsProviderRegistry } from "../sms-provider-registry.js";
-import type { MessagingComplianceDecision } from "./compliance-domain.js";
-import { usRequirementCode } from "./policies/us-requirement-codes.js";
-import type { CurrentConsentState } from "./consent-ledger.js";
+import type { MessagingComplianceDecision, TemplateUse } from "./compliance-domain.js";
+import { requirementCode } from "./policies/requirement-codes.js";
+import { deriveConsentState, type CurrentConsentState } from "./consent-ledger.js";
+import { JURISDICTION_FACTS_GATHERERS, type JurisdictionFactsGatherer } from "./jurisdiction-facts.js";
 import { JurisdictionPolicyRegistry } from "./jurisdiction-policy.js";
 import { MessagingComplianceEngine, MESSAGING_POLICY_REGISTRY } from "./messaging-compliance.engine.js";
 import { MessagingConsentService } from "./messaging-consent.service.js";
@@ -32,7 +33,12 @@ export type OutboundIntent = {
   readonly endpoint: MessagingEndpointRef;
   readonly recipient: string;
   readonly purpose: MessagingPurpose;
+  /** What is sent: the free-form body, or the body rendered from a registered template. */
   readonly body: string;
+  /** The registered template the body was rendered from (or failed to be); null for free-form. */
+  readonly template?: TemplateUse | null;
+  /** Judged with no transport yet (see `JurisdictionMessagingPolicy.missingTransport`); never sent. */
+  readonly transportPreflight?: boolean;
 };
 
 export type DecisionReference = {
@@ -62,7 +68,7 @@ export const SMS_COMPLIANCE_ERROR = {
 export function complianceError(decision: MessagingComplianceDecision, decisionId: string | null): ApiError {
   const reasons = decision.reasons.map((reason) => reason.code);
   const details = {
-    requirement: usRequirementCode(decision),
+    requirement: requirementCode(decision),
     decisionId,
     decision: decision.code,
     policyId: decision.policy.id,
@@ -131,7 +137,19 @@ export class MessagingComplianceService {
     private readonly registrations: MessagingRegistrationService,
     private readonly providers: SmsProviderRegistry,
     @Inject(MESSAGING_POLICY_REGISTRY) private readonly policies: JurisdictionPolicyRegistry,
+    @Inject(JURISDICTION_FACTS_GATHERERS) private readonly gatherers: readonly JurisdictionFactsGatherer[],
   ) {}
+
+  /**
+   * What a send from this sender should do when its provider has no implemented transport: the
+   * error its own country's policy declares for that (after judging it), or null when the policy
+   * declares none and the send is refused as not implemented, as always.
+   */
+  async missingTransportFor(db: Pick<Database["db"], "select">, endpoint: MessagingEndpointRef): Promise<{ code: string; message: string } | null> {
+    const country = endpointCountry(endpoint);
+    if (country === null) return null;
+    return this.policies.resolve(country, await databaseAuthorityNow(db))?.missingTransport?.(endpoint) ?? null;
+  }
 
   /**
    * Decide one outbound text inside the caller's transaction. Takes the recipient's consent lock
@@ -141,20 +159,33 @@ export class MessagingComplianceService {
   async evaluateTx(tx: Transaction, intent: OutboundIntent, stage: "admission" | "dispatch"): Promise<ComplianceVerdict> {
     await this.consent.lockRecipientSharedTx(tx, intent.orgId, intent.recipient);
     const now = await databaseAuthorityNow(tx);
-    const consent = await this.consent.currentStateTx(tx, intent.orgId, intent.recipient, intent.purpose);
+    const consentEvents = await this.consent.eventsTx(tx, intent.orgId, intent.recipient);
+    const consent = deriveConsentState(consentEvents, { purpose: intent.purpose, now });
     const registrations = await this.registrations.snapshotsForEndpointTx(tx, intent.orgId, intent.endpoint.id);
+    const destinationCountry = e164Country(intent.recipient);
+    const senderCountry = endpointCountry(intent.endpoint);
+    const jurisdictionFacts: Record<string, unknown> = {};
+    for (const gatherer of this.gatherers) {
+      if (gatherer.jurisdiction !== destinationCountry && gatherer.jurisdiction !== senderCountry) continue;
+      jurisdictionFacts[gatherer.jurisdiction] = await gatherer.gatherTx(tx, {
+        orgId: intent.orgId, endpoint: intent.endpoint, templateId: intent.template?.id ?? null,
+      });
+    }
     const decision = await this.engine.evaluateOutbound({
       organizationId: intent.orgId,
       recipient: intent.recipient,
       endpoint: intent.endpoint,
       provider: intent.endpoint.provider,
       senderClass: intent.endpoint.senderClass,
-      destinationCountry: e164Country(intent.recipient),
-      senderCountry: endpointCountry(intent.endpoint),
+      destinationCountry,
+      senderCountry,
       purpose: intent.purpose,
-      content: { body: intent.body },
+      content: { body: intent.body, template: intent.template ?? null },
       capabilities: endpointCapabilities(this.providers, intent.endpoint),
       consent,
+      consentEvents,
+      jurisdictionFacts,
+      transportPreflight: intent.transportPreflight ?? false,
       registrations,
       stage,
       now,
@@ -186,6 +217,8 @@ export class MessagingComplianceService {
       consentEventId: verdict.consent.lastEventId,
       consentCertainty: verdict.consent.certainty,
       registrationIds: verdict.registrations.map((registration) => registration.id),
+      templateId: intent.template?.id ?? null,
+      templateVersion: intent.template?.version ?? null,
       evaluatedAt: decision.evaluatedAt,
     });
     return id;
@@ -216,7 +249,9 @@ export class MessagingComplianceService {
     const capabilities = endpointCapabilities(this.providers, endpoint);
     const jurisdiction = endpointCountry(endpoint) ?? "*";
     const policy = this.policies.resolve(jurisdiction, now);
-    const senderContext = { jurisdiction, registrations: snapshots, now, endpoint, senderCountry: endpointCountry(endpoint) };
+    const gatherer = this.gatherers.find((candidate) => candidate.jurisdiction === jurisdiction);
+    const jurisdictionFacts = gatherer ? await gatherer.gatherTx(db, { orgId: endpoint.orgId, endpoint, templateId: null }) : undefined;
+    const senderContext = { jurisdiction, registrations: snapshots, now, endpoint, senderCountry: endpointCountry(endpoint), jurisdictionFacts };
     const checklist = policy?.requirements?.(senderContext) ?? null;
     const result = (status: MessagingReadinessStatus, reasons: readonly string[]) => ({
       status,
@@ -232,8 +267,20 @@ export class MessagingComplianceService {
       requirements: checklist?.requirements ?? [],
       // A sender that existed before enforcement, inside its grace period, reads `action_required` with this set.
       grace: reasons.includes("us_registration_grace"),
+      // Whether a provider can carry this sender's texts at all. Compliance alone never makes a sender ready.
+      transport: { available: !missingTransport, code: missingTransport?.code ?? null },
     });
+    // A sender judged before any provider can carry it: its checklist still counts, and it is never
+    // ready -- `blocked` on the transport once everything else is met.
+    const missingTransport = (!capabilities.implemented || !this.providers.has(endpoint.provider)) && policy
+      ? policy.missingTransport?.(endpoint) ?? null : null;
     if (!endpoint.active) return result("blocked", ["endpoint_inactive"]);
+    if (missingTransport && policy) {
+      const verdict = policy.evaluateSender(senderContext);
+      const reasons = verdict.code === "ALLOW" ? ["delivery_provider_not_implemented"] : verdict.reasons.map((reason) => reason.code);
+      if (verdict.code === "ALLOW") return result("blocked", reasons);
+      return result(verdict.code === "REGISTRATION_PENDING" ? "pending" : verdict.code === "REGISTRATION_REJECTED" || verdict.code === "REGISTRATION_SUSPENDED" ? "blocked" : "action_required", reasons);
+    }
     if (!capabilities.implemented || !capabilities.outbound) return result("blocked", ["endpoint_outbound_unsupported"]);
     if (capabilities.inboundRouting === "provider_binding" && endpoint.inboundRouteStatus !== "confirmed") {
       const failed = endpoint.inboundRouteStatus === "failed" || endpoint.inboundRouteStatus === "removed";

@@ -43,7 +43,7 @@ function context(values: Partial<MessagingComplianceContext> = {}): MessagingCom
   const endpoint = values.endpoint ?? TEN_DLC;
   return {
     organizationId: "org_1", recipient: "+14155550100", endpoint, provider: endpoint.provider, senderClass: endpoint.senderClass,
-    destinationCountry: "US", senderCountry: "US", purpose: "unknown", content: { body: "Your order shipped." }, capabilities: CAN_SEND,
+    destinationCountry: "US", senderCountry: "US", purpose: "unknown", content: { body: "Your order shipped.", template: null }, consentEvents: [], jurisdictionFacts: {}, transportPreflight: false, capabilities: CAN_SEND,
     consent: NO_CONSENT, registrations: [], stage: "admission", now: NOW, ...values,
   };
 }

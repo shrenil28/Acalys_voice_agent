@@ -8,8 +8,17 @@ import { parseWith } from "../../common/validation/zod.js";
 import { SessionAuthGuard } from "../auth/session-auth.guard.js";
 import { validateIdempotencyKey } from "../idempotency/idempotency.js";
 import type { MessagingPurpose } from "./compliance/messaging-purpose.js";
-import { SendSmsSchema, SmsListSchema } from "./messaging.schemas.js";
-import { MessagingService } from "./messaging.service.js";
+import { PreviewSmsSchema, SendSmsSchema, SmsListSchema, type SendSms } from "./messaging.schemas.js";
+import { MessagingService, type SmsSendContent, type SmsSendFrom } from "./messaging.service.js";
+
+/** A validated request as the service takes it: one sender, one kind of content. */
+function sendInput(input: SendSms): SmsSendFrom & SmsSendContent & { to: string; purpose: MessagingPurpose | undefined } {
+  const from: SmsSendFrom = input.endpointId !== undefined ? { endpointId: input.endpointId } : { phoneNumberId: input.phoneNumberId! };
+  const content: SmsSendContent = input.template !== undefined
+    ? { template: { id: input.template.id, variables: input.template.variables } }
+    : { body: input.body! };
+  return { ...from, ...content, to: input.to, purpose: input.purpose as MessagingPurpose | undefined };
+}
 
 /**
  * SMS from the dashboard API. Sending is held to `phone_number:write` (owners and admins): a
@@ -33,8 +42,19 @@ export class MessagingController {
     } catch {
       throw new ApiError(400, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key must contain between 1 and 255 characters.");
     }
-    const input = parseWith(SendSmsSchema, body);
-    return this.messaging.send(principal.orgId, { ...input, purpose: input.purpose as MessagingPurpose | undefined }, { source: "api" }, validated);
+    return this.messaging.send(principal.orgId, sendInput(parseWith(SendSmsSchema, body)), { source: "api" }, validated);
+  }
+
+  /**
+   * The message as it would be sent -- rendered from its template, its encoding and segments, and
+   * every check a send makes -- without sending it or recording anything. `sent` is always false.
+   */
+  @Post("preview")
+  @HttpCode(200)
+  @RequirePermissions("phone_number:write")
+  @Header("Cache-Control", "private, no-store")
+  preview(@Body() body: unknown, @CurrentPrincipal() principal: Principal) {
+    return this.messaging.preview(principal.orgId, sendInput(parseWith(PreviewSmsSchema, body)));
   }
 
   @Get()
