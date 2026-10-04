@@ -802,12 +802,12 @@ describe("the provider catalogue reports what a deployment can actually do", () 
       // T7 4a: SMS send, delivery reports and inbound texts on Twilio numbers.
       sms: true,
     });
-    // Telnyx takes numbers and answers their calls; it does not place calls yet.
+    // Telnyx takes numbers and answers their calls; it does not place calls yet. SMS phase 3B: US texts.
     expect(byKey.get("telnyx")?.phoneNumberCapabilities).toEqual({
       registration: { available: true, reasonCode: null },
       inboundVoice: true,
       outboundVoice: false,
-      sms: false,
+      sms: true,
     });
     for (const provider of ["acalys", "acalys-sip", "byo-sip"]) {
       expect(byKey.get(provider)?.phoneNumberCapabilities.registration, provider)
