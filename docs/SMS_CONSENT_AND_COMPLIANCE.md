@@ -140,7 +140,17 @@ changes nothing.
 
 A provider refusing a send as unsubscribed is normalized by its adapter to `recipient_opted_out`.
 The core records that as a `revoked` event with source `provider`, once per message, whether the
-refusal arrives in the send answer, a delivery report, or both.
+refusal arrives in the send answer, a delivery report, or both (Twilio 21610, Telnyx 40300).
+
+A provider that reports its own keyword handling on an inbound text (Telnyx's `autoresponse_type`,
+including its optional AI opt-out detection) sets `providerSignal` on the normalized text. An
+`opt_out` signal is a `revoked` fact with source `provider` even when Acalys' classifier read no
+revocation. An `opt_in` or `help` signal changes nothing: a resubscription is only ever the
+recipient's own START.
+
+A sender whose provider routes inbound texts through a binding (a messaging profile) may send only
+once it is confirmed on Acalys' binding (`endpoint_inbound_route_unconfirmed`, checked at admission
+and dispatch), so a STOP sent to it cannot go elsewhere. See `TELNYX_SMS_INTEGRATION.md`.
 
 Because no provider, account or sender is part of the key, a STOP received through one provider
 blocks every sender of the organization on every provider.

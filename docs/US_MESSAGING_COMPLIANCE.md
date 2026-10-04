@@ -54,7 +54,14 @@ The following are not automated:
 - carrier content categories beyond registration consistency
 - short codes.
 
-## The account model: why brands are discovered, not created
+## The account model: why Twilio brands are discovered, not created
+
+Since SMS phase 3B a second provider, Telnyx, goes through the same lifecycle, journal, policy and
+reconciliation. Its shape differs (brands drafted and registered here, sole-proprietor PIN,
+stand-alone campaigns found again by Acalys' own reference, senders assigned directly, toll-free
+verification carrying the business's contact) and is declared in its compliance provider's
+capabilities; see `TELNYX_SMS_INTEGRATION.md`, including the cross-provider parity table. What
+follows describes Twilio.
 
 Acalys organizations bring their own, independent Twilio accounts, stored as encrypted
 `telephony_provider_accounts`. Twilio's ISV API (Secondary Customer Profile → TrustProduct →
@@ -89,6 +96,8 @@ generic resource. It is tested against the fake only; certifying it live is owed
 certification").
 
 ## Two provider responsibilities, two contracts
+
+(Telnyx's are `TelnyxSmsProviderAdapter` and `TelnyxMessagingComplianceProvider`, in the same places.)
 
 ```
 MessagingService ── SmsProviderRegistry ── TwilioSmsProviderAdapter          (transport)

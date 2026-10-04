@@ -1,7 +1,8 @@
 # SMS provider architecture
 
-Status: SMS foundation phase 1 (2026-10-03). Twilio is the only SMS provider implemented. Its
-adapter is tested against a fake of Twilio's API and has not been certified on the live network.
+Status: SMS foundation phase 1 (2026-10-03); second provider in phase 3B (2026-10-04). Twilio and
+Telnyx (US only) are implemented. Both adapters are tested against fakes of their providers' APIs and
+neither has been certified on the live network. Telnyx: `TELNYX_SMS_INTEGRATION.md`.
 
 This document explains how SMS is split between a provider-neutral core and provider adapters. It
 also explains how to add another provider. The work history and evidence are in
@@ -63,6 +64,21 @@ place in a messaging service) are a second provider responsibility, behind their
 `providers/twilio/twilio-compliance.provider.ts`, a separate class from the transport adapter. A
 transport adapter never imports compliance code; a compliance provider imports only its contract.
 See `US_MESSAGING_COMPLIANCE.md`.
+
+Since phase 3B the contract declares each provider's *shape* in `capabilities` (campaign container
+or none, brands by API or console, sole-proprietor PIN, campaign reference, toll-free identity by
+business profile or contact) and what it asks for in `requirements`. The onboarding service branches
+on those only; Telnyx's is `providers/telnyx/telnyx-compliance.provider.ts`.
+
+## Inbound routing by binding (phase 3B)
+
+Some providers deliver a number's inbound texts to a URL on the number (Twilio's `SmsUrl`); others
+to a container the number is assigned to (a Telnyx messaging profile). A transport capability says
+which (`inboundRouting: "number_webhook" | "provider_binding"`). For the second, the adapter offers
+`bindings(credentials)` (a `MessagingBindingPort`), and the generic `MessagingProviderBindingService`
+owns one binding per provider account (`messaging_provider_bindings`, 0149), assigns each sender to
+it and confirms it by read-back (`messaging_endpoints.inbound_route_status`). The engine refuses a
+send from such a sender until it is confirmed, so a STOP sent to it always reaches the ledger.
 
 ## Messaging endpoints
 
@@ -202,7 +218,11 @@ pass signature verification.
    telephony spec `capabilities.sms` to implemented; the registry-agreement test fails otherwise.
 4. **Routing.** If the provider routes inbound SMS per number, configure it during number
    provisioning (as Twilio's `SmsUrl` is), keep read-back evidence, and never overwrite a route
-   Acalys does not own.
+   Acalys does not own. If it routes through a container, declare `inboundRouting:
+   "provider_binding"` and implement `bindings`, `bindingWebhookPath` and `bindingSettingsVersion`;
+   the generic binding service does the rest.
+   If the provider signs an event id, set `providerEventId` on parsed events so redeliveries are
+   answered from `messaging_webhook_receipts`.
 5. **Provider message ids** are stored as opaque text, unique per provider. If the provider's ids
    are unique only within an account, namespace them in the adapter.
 6. **Tests:**

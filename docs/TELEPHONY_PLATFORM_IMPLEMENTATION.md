@@ -1390,6 +1390,27 @@ applies some form of this rule.
     - **API/dashboard.** `/dashboard/v1/messaging/us/*`; number checklist; US messaging setup page.
     - **Owed.** Live certification (read-only sync first; paid submissions need approval); grace date.
       Next free migration 0149.
+  - [x] SMS phase 3B, Telnyx US SMS through the same architecture (2026-10-04). Design:
+    `docs/TELNYX_SMS_INTEGRATION.md`. Telnyx docs re-verified 2026-10-04 (source table and conflicts
+    in the design doc); nothing submitted to Telnyx for real, no real text sent.
+    - **Transport.** `TelnyxSmsProviderAdapter`: Messages API with a per-message webhook URL; Ed25519
+      webhooks with the account's existing key (no second credential), five-minute window, receipts by
+      signed event id (`messaging_webhook_receipts`); 40300 and `autoresponse_type` STOP feed the one
+      ledger. US long code and toll-free only; no MMS, no short codes.
+    - **Inbound routing.** Generic `messaging_provider_bindings` (0149): the messaging profile Acalys
+      owns per account, converged by name with read-back; a sender sends only once confirmed on it
+      (`SMS_ENDPOINT_INBOUND_ROUTE_NOT_READY`). The endpoint projection resets route and grandfathering
+      when a sender's provider, account or address changes.
+    - **Compliance.** Contract generalized by declared capability (container, brands by API, PIN,
+      reference, toll-free identity); Twilio behaviour unchanged. `TelnyxMessagingComplianceProvider`:
+      brands drafted here (identity encrypted), sole-proprietor OTP (PIN never stored), campaigns with
+      Acalys' `referenceId`, assignment confirmed by read-back, strict approval (MNO_PROVISIONED),
+      toll-free verification with the business's contact; per-provider requirements published.
+    - **Tests.** Unit (signatures, payloads, sends, profile drift, compliance mapping, boundary,
+      migration), integration `telnyx-messaging.e2e.spec.ts` (38) incl. cross-provider STOP both ways,
+      dispatch recheck, tenancy; mutations A–Q all caught.
+    - **Owed.** Live certification (run-book in the design doc; profile creation and every paid step
+      need approval); grace date (unchanged). Next free migration 0150.
 - [x] Fallback destination semantics (2026-10-02). Before answer: every webhook carrier (2a).
   After answer: wherever cold transfer exists, which is Twilio today (2b). Trunk-first Exotel and
   Asterisk reject before answer and record `fallback_transfer_unsupported` after it. When is the
