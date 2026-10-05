@@ -2,6 +2,8 @@ import { Module } from "@nestjs/common";
 import { AuthModule } from "../auth/auth.module.js";
 import { TelephonyModule } from "../telephony/telephony.module.js";
 import { MessagingComplianceController } from "./compliance/messaging-compliance.controller.js";
+import { IndiaMessagingController } from "./compliance/india/india-messaging.controller.js";
+import { IndiaMessagingModule } from "./compliance/india/india-messaging.module.js";
 import { MessagingComplianceModule } from "./compliance/messaging-compliance.module.js";
 import { UsMessagingController } from "./compliance/us/us-messaging.controller.js";
 import { UsMessagingModule } from "./compliance/us/us-messaging.module.js";
@@ -22,10 +24,10 @@ import { SmsProvidersModule } from "./sms-providers.module.js";
 @Module({
   imports: [
     AuthModule, TelephonyModule, SmsProvidersModule, MessagingComplianceModule, ComplianceProvidersModule, UsMessagingModule,
-    MessagingRoutingModule,
+    IndiaMessagingModule, MessagingRoutingModule,
   ],
   controllers: [
-    MessagingController, MessagingComplianceController, UsMessagingController, TwilioMessagingWebhookController,
+    MessagingController, MessagingComplianceController, UsMessagingController, IndiaMessagingController, TwilioMessagingWebhookController,
     TelnyxMessagingWebhookController, MessagingRoutingController,
   ],
   providers: [MessagingService, MessagingIngressService],

@@ -5,6 +5,10 @@ import { Database } from "../common/db/database.js";
 import { env } from "../config/env.js";
 import { REGISTRATION_STATUSES, type RegistrationStatus } from "../modules/messaging/compliance/registration-domain.js";
 import { MessagingRegistrationService } from "../modules/messaging/compliance/messaging-registration.service.js";
+import {
+  HEADER_ACTIVITY, RESOURCE_VERIFICATIONS, ROUTE_STATUSES, TEMPLATE_ACTIVITY,
+  setHeaderActivity, setResourceVerification, setRouteStatus, setTemplateActivity,
+} from "../modules/messaging/compliance/india/india-operator.js";
 
 /**
  * The operator entry point for sender registrations (SMS phase 2B).
@@ -19,6 +23,12 @@ import { MessagingRegistrationService } from "../modules/messaging/compliance/me
  *   show       --org <orgId> --id <registrationId>
  *   transition --org <orgId> --id <registrationId> --to <status> --by <operator>
  *              [--external-id <id>] [--reason <code>] [--expires <ISO date>]
+ *
+ * India (SMS phase 4A), each after checking the DLT platform's or provider's own record:
+ *   india-route             --org <orgId> --id <routeId>    --status <draft|action_required|pending|ready|blocked> --by <operator>
+ *   india-resource          --org <orgId> --id <resourceId> --verification <declared|manual_verified|revoked> --by <operator>
+ *   india-header-activity   --org <orgId> --id <headerId>   --state <active|temporarily_deactivated|suspended|blacklisted> --by <operator>
+ *   india-template-activity --org <orgId> --id <templateId> --state <active|temporarily_deactivated|reactivation_pending|suspended|blacklisted> --by <operator>
  */
 
 function connect(): { database: Database; close: () => Promise<void> } {
@@ -67,6 +77,28 @@ async function main(): Promise<void> {
   }
   const orgId = option(rest, "--org");
   const id = option(rest, "--id");
+  if (command?.startsWith("india-") && orgId && id) {
+    const operator = option(rest, "--by");
+    if (!operator) throw new Error("--by <operator> is required for every change.");
+    const pick = <T extends string>(name: string, allowed: readonly T[]): T => {
+      const value = option(rest, name);
+      if (!value || !(allowed as readonly string[]).includes(value)) throw new Error(`${name} must be one of: ${allowed.join(", ")}.`);
+      return value as T;
+    };
+    const { database, close } = connect();
+    try {
+      const result = command === "india-route" ? await setRouteStatus(database, orgId, id, pick("--status", ROUTE_STATUSES), operator)
+        : command === "india-resource" ? await setResourceVerification(database, orgId, id, pick("--verification", RESOURCE_VERIFICATIONS), operator)
+          : command === "india-header-activity" ? await setHeaderActivity(database, orgId, id, pick("--state", HEADER_ACTIVITY), operator)
+            : command === "india-template-activity" ? await setTemplateActivity(database, orgId, id, pick("--state", TEMPLATE_ACTIVITY), operator)
+              : null;
+      if (!result) throw new Error(`Unknown command ${command}.`);
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } finally {
+      await close();
+    }
+    return;
+  }
   if (!command || !["show", "transition"].includes(command) || !orgId || !id) {
     throw new Error("Usage: messaging-registration <show | transition> --org <orgId> --id <registrationId> [--to <status> --by <operator>] ...");
   }

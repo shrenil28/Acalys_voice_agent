@@ -1,4 +1,5 @@
 import { PHONE_NUMBER_PATHS, PHONE_NUMBER_SCHEMAS } from "./phone-number.openapi.js";
+import { INDIA_MESSAGING_PATHS, INDIA_MESSAGING_SCHEMAS } from "./india-messaging.openapi.js";
 import { US_MESSAGING_PATHS, US_MESSAGING_SCHEMAS } from "./us-messaging.openapi.js";
 import { MESSAGING_COMPLIANCE_PATHS, MESSAGING_COMPLIANCE_SCHEMAS, MESSAGING_PATHS, MESSAGING_SCHEMAS } from "./messaging.openapi.js";
 import { FILES_KB_PATHS, FILES_KB_SCHEMAS } from "./files-kb.openapi.js";
@@ -590,6 +591,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     ...MESSAGING_PATHS,
     ...MESSAGING_COMPLIANCE_PATHS,
     ...US_MESSAGING_PATHS,
+    ...INDIA_MESSAGING_PATHS,
     ...TELEPHONY_PROVIDER_ACCOUNT_PATHS,
     ...FILES_KB_PATHS,
 
@@ -1256,6 +1258,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       ...MESSAGING_SCHEMAS,
       ...MESSAGING_COMPLIANCE_SCHEMAS,
       ...US_MESSAGING_SCHEMAS,
+      ...INDIA_MESSAGING_SCHEMAS,
       ...TELEPHONY_PROVIDER_ACCOUNT_SCHEMAS,
       ...FILES_KB_SCHEMAS,
       RuntimeVariableCatalogEntry: { type: "object", additionalProperties: false, required: ["path", "label", "description", "source", "builtIn", "callerValueRequired", "scope", "valueType", "trust", "sensitivity"], description: "One platform-supplied variable the runtime resolves itself. Because callerValueRequired is always false here, a dashboard test-call dialog must not ask an operator to supply any of these.", properties: { path: { type: "string", example: "customer.number", description: "Canonical Liquid path, case-sensitive, as written inside {{ }}." }, label: { type: "string" }, description: { type: "string" }, source: { type: "string", enum: ["built-in"] }, builtIn: ({ type: "boolean", const: true } as any), callerValueRequired: ({ type: "boolean", const: false } as any), scope: { type: "string", enum: ["call"] }, valueType: { type: "string", enum: ["string"] }, trust: { type: "string", enum: ["server"], description: "Server-derived. Model-produced and externally supplied variables never carry this classification." }, sensitivity: { type: "string", enum: ["public", "personal", "identifier"] } } },

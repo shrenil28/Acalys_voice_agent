@@ -198,6 +198,22 @@ $$;
 CREATE TRIGGER india_content_template_variables_frozen_guard BEFORE INSERT OR UPDATE OR DELETE ON india_content_template_variables
   FOR EACH ROW EXECUTE FUNCTION guard_india_template_variables_frozen();
 
+-- A template's content freezes the moment it is filed (or anything further), by whatever path its
+-- registration moved: the API's submit, the generic transition, an operator. From then on the
+-- guards above refuse any change of content; a change is a new version.
+CREATE FUNCTION freeze_india_content_template_on_filing() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.registration_type = 'india_content_template' AND NEW.status IN ('submitted', 'pending', 'approved', 'suspended')
+     AND NEW.status IS DISTINCT FROM OLD.status THEN
+    UPDATE india_content_templates SET content_frozen_at = clock_timestamp()
+     WHERE registration_id = NEW.id AND content_frozen_at IS NULL;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER messaging_registrations_india_template_freeze AFTER UPDATE OF status ON messaging_registrations
+  FOR EACH ROW EXECUTE FUNCTION freeze_india_content_template_on_filing();
+
 -- --------------------------------------------------------------------------------------------
 -- Whitelisted resources (URLs, OTT/APK links, callback numbers) a variable may carry
 -- --------------------------------------------------------------------------------------------

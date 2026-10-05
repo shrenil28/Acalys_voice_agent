@@ -45,7 +45,8 @@ import { activeIndiaSources, INDIA_REQUIREMENT, indiaRequirementInEffect } from 
 
 export const INDIA_POLICY_ID = "in-sms";
 export const INDIA_POLICY_VERSION = "2026-10-05.1";
-const EFFECTIVE_FROM = new Date("2026-10-05T00:00:00Z");
+// 00:00 IST on 5 October 2026: India's day, not UTC's.
+const EFFECTIVE_FROM = new Date("2026-10-04T18:30:00Z");
 
 const DAY_MS = 86_400_000;
 const EXPLICIT_CONSENT_VALIDITY_MS = 7 * DAY_MS;
