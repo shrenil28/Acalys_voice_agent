@@ -1411,6 +1411,26 @@ applies some form of this rule.
       dispatch recheck, tenancy; mutations A–Q all caught.
     - **Owed.** Live certification (run-book in the design doc; profile creation and every paid step
       need approval); grace date (unchanged). Next free migration 0150.
+  - [x] SMS phase 4A, India DLT domain and policy, no provider (2026-10-05). Design:
+    `docs/INDIA_MESSAGING_COMPLIANCE.md`. TRAI sources re-verified 2026-10-05. The Third Amendment 2026
+    is recorded as future with no date (Gazette date unverified). Voice-only 140/1600 series are excluded.
+    - **Domain.** Migration 0150: PE, Header, versioned structured Content Template (frozen once filed,
+      by a trigger), pre-tagged variables, literal whitelisted resources, Consent Template, Telemarketer
+      chain and hops, domestic/international routes. All are org- and PE-scoped by foreign key, beside
+      the generic registration lifecycle.
+    - **Policy.** `in-sms@2026-10-05.1` enforced from 00:00 IST, citing its source ledger; the skeleton
+      is superseded. Rules: Header-only, template-only, category, variables and whitelist, explicit
+      service consent 7 days, 90-day re-acquisition wait, chain of at most 2, verified route. No
+      fallback to any other sender; preferences are left to the Access Provider.
+    - **Core.** Generic template renderers, jurisdiction facts gatherers and policy-declared transport
+      preflight. The send API takes `{endpointId, template}`; there is a preview endpoint. An allowed
+      India send is refused `INDIA_DELIVERY_PROVIDER_REQUIRED` with nothing written or sent.
+    - **API/dashboard.** `/dashboard/v1/messaging/india/*`; operator CLI for routes, resources and
+      activity; `/phone-numbers/india-messaging` with a structured template editor.
+    - **Tests.** `india-messaging-policy.spec.ts` (86 unit) and `india-messaging.e2e.spec.ts` (23
+      integration). US, Telnyx and STOP suites are unchanged and passing.
+    - **Owed.** India delivery provider (phase 4B), inbound, 127xxx consent seeking, Third Amendment
+      activation once its Gazette date is verified. Next free migration 0151.
 - [x] Fallback destination semantics (2026-10-02). Before answer: every webhook carrier (2a).
   After answer: wherever cold transfer exists, which is Twilio today (2b). Trunk-first Exotel and
   Asterisk reject before answer and record `fallback_transfer_unsupported` after it. When is the

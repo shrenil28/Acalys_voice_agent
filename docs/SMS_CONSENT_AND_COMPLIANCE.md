@@ -2,7 +2,8 @@
 
 Status: SMS phase 2 (2026-10-03). Phase 2A adds the consent and suppression ledger. Phase 2B adds
 the compliance engine and the registration foundation. Since phase 3A the US policy is enforced:
-see `US_MESSAGING_COMPLIANCE.md`. The India policy is still a skeleton (see "What is not enforced").
+see `US_MESSAGING_COMPLIANCE.md`. Since phase 4A the India policy is enforced, with templates, a
+transport preflight and no India provider yet: see `INDIA_MESSAGING_COMPLIANCE.md`.
 
 Read `SMS_PROVIDER_ARCHITECTURE.md` first. It explains the provider-neutral core, the adapters and
 messaging endpoints that this document builds on.
@@ -361,24 +362,25 @@ three are `legacy_compatible`, with `verifiedAt` null and no source references.
 | ------------- | -------------------- | ------------ | --------------------------------------------------------------- |
 | `default-sms` | `2026-10-03.1`       | `*`          | none                                                            |
 | `us-sms-base` | `2026-10-03.skeleton`| US           | superseded by `us-sms@2026-10-03.1` (enforced, phase 3A); kept so its decisions stay explainable |
-| `in-sms-base` | `2026-10-03.skeleton`| IN           | when linked: PE, header, content template, consent template, chain |
+| `in-sms-base` | `2026-10-03.skeleton`| IN           | superseded by `in-sms@2026-10-05.1` (enforced, phase 4A); kept so its decisions stay explainable |
 
 The engine's own checks (ownership, eligibility, global suppression) are versioned as
 `acalys-platform@2026-10-03`.
 
 ### What is not enforced
 
-The US and India policies do not encode any of the following:
+The US policy (phase 3A) and the India policy (phase 4A) each enforce what their own documents
+describe. Neither encodes quiet hours or calling-time rules for SMS. A rule whose source is not yet
+in effect, such as India's Third Amendment 2026, is not applied.
 
-- registration being required for every sender (10DLC, toll-free verification, DLT)
-- consent by purpose
-- quiet hours or calling-time rules
-- content or template matching
-- consent templates
-- the telemarketer chain.
+Two generic hooks let a jurisdiction carry more without the core naming it (phase 4A):
 
-Each of these needs its own phase, verified against current authoritative sources, which then
-fill `verifiedAt` and `sourceReferences`.
+- `JURISDICTION_FACTS_GATHERERS` gathers a jurisdiction's own records into `jurisdictionFacts`.
+- `MESSAGE_TEMPLATE_RENDERERS` renders a registered template and passes the result, with any failed
+  slots, as `content.template`.
+
+A policy may also declare `missingTransport(endpoint)`. Its senders are then judged in full before
+any provider can carry them (`transportPreflight`), and refused afterwards with the declared code.
 
 ### Adding or activating a jurisdiction
 
