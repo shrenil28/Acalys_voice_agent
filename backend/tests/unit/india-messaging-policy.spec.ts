@@ -159,6 +159,8 @@ describe("India template variables", () => {
     ["a whitelisted exact URL", "url", "https://track.example.com/p", null],
     ["an unlisted link", "url", "https://evil.example/x", "resource_not_whitelisted"],
     ["a lookalike subdomain", "url", "https://shop.example.in.evil.com/x", "resource_not_whitelisted"],
+    ["a lookalike suffix", "url", "https://evilshop.example.in/x", "resource_not_whitelisted"],
+    ["a real subdomain", "url", "https://m.shop.example.in/x", null],
     ["credentials in a link", "url", "https://user:pw@shop.example.in/", "variable_type_mismatch"],
     ["a non-canonical link", "url", "HTTPS://SHOP.example.in/", "variable_type_mismatch"],
     ["a javascript link", "url", "javascript:alert(1)", "variable_type_mismatch"],
