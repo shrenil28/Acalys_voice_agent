@@ -59,6 +59,8 @@ export type MessagingEndpoint = {
     requirements: MessagingRequirement[];
     /** A sender from before US enforcement, sending inside its grace period while it lacks registration. */
     grace: boolean;
+    /** Whether any provider can carry this sender's texts. Compliance alone never makes a sender ready. */
+    transport?: { available: boolean; code: string | null };
   };
   registrations: MessagingRegistration[];
 };

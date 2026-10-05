@@ -53,6 +53,10 @@ const REQUIREMENT_LABEL: Record<string, string> = {
   endpoint_assignment: "Number attached to its campaign",
   us_toll_free: "Toll-free verification",
   sender_class: "Number type",
+  india_principal_entity: "Principal Entity",
+  india_header: "Header",
+  india_telemarketer_chain: "Telemarketer chain",
+  india_route: "Delivery route",
 };
 
 const REQUIREMENT_STATUS: Record<MessagingRequirement["status"], { label: string; tone: keyof typeof TONE }> = {

@@ -7,6 +7,7 @@
  */
 
 import { useState } from "react";
+import Link from "next/link";
 import { Plus } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { PhoneNumbersIcon, SidebarCollapseIcon } from "@/components/dashboard/icons";
@@ -65,7 +66,12 @@ function OrganizationPhoneNumbers({ canWrite }: { canWrite: boolean }) {
           onQueryChange={setQuery}
           onSelect={(id) => { setSelectedId(id); setShowAccounts(false); }}
           onCreate={() => { if (canWrite && hydrated && !working) setModalOpen(true); }}
-          footer={hydrated ? <ReleasingNumbers refreshKey={numbers} canWrite={canWrite} /> : null}
+          footer={hydrated ? (
+            <>
+              <ReleasingNumbers refreshKey={numbers} canWrite={canWrite} />
+              <Link href="/phone-numbers/india-messaging" className="block px-4 py-2 text-xs text-teal-300 hover:text-teal-200">India messaging (DLT) setup</Link>
+            </>
+          ) : null}
         />
       ) : null}
 
