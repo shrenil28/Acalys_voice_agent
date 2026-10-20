@@ -1,12 +1,17 @@
-import { Body, Controller, Headers, HttpCode, Inject, Param, Post, Res } from "@nestjs/common";
-import type { FastifyReply } from "fastify";
+import { Controller, Headers, HttpCode, Inject, Param, Post, Req, Res } from "@nestjs/common";
+import type { FastifyReply, FastifyRequest } from "fastify";
 import { InboundIngressService } from "./inbound-ingress.service.js";
 import { CarrierWebhookService } from "./carrier-webhook.service.js";
-import { twilioAnswerDocument, twilioRefusalDocument } from "./twilio-inbound.adapter.js";
+import { twilioAnswerDocument, twilioRefusalDocument, twilioTransferDocument } from "./twilio-inbound.adapter.js";
+import { twilioForwardDocument } from "./inbound-forward.js";
 import {
   INBOUND_TELEPHONY_TRANSPORT, type InboundTelephonyTransport,
 } from "./inbound-telephony-transport.js";
-import { InboundCallbackService, settlementFromTwilioStatus } from "./inbound-callback.service.js";
+import { InboundCallbackService } from "./inbound-callback.service.js";
+import { CarrierEventLedgerService } from "./carrier-event-ledger.service.js";
+import { CarrierCallFactsService } from "../../telephony/carrier-call-facts.service.js";
+import { CallTransferService } from "../../telephony/transfer/call-transfer.service.js";
+import { carrierRawBody, parseCarrierForm } from "./carrier-webhook-body.js";
 
 /**
  * Where a carrier reaches Acalys.
@@ -30,6 +35,9 @@ export class CarrierWebhookController {
     private readonly carriers: CarrierWebhookService,
     private readonly ingress: InboundIngressService,
     private readonly callbacks: InboundCallbackService,
+    private readonly ledger: CarrierEventLedgerService,
+    private readonly facts: CarrierCallFactsService,
+    private readonly transfers: CallTransferService,
     @Inject(INBOUND_TELEPHONY_TRANSPORT) private readonly transport: InboundTelephonyTransport,
   ) {}
 
@@ -45,15 +53,18 @@ export class CarrierWebhookController {
   async voice(
     @Param("phoneNumberId") phoneNumberId: string,
     @Headers("x-twilio-signature") signature: string | undefined,
-    @Body() body: unknown,
+    @Headers("i-twilio-idempotency-token") deliveryId: string | undefined,
+    @Req() request: FastifyRequest,
     @Res() reply: FastifyReply,
   ): Promise<void> {
-    const params = readFormParameters(body);
+    const params = parseCarrierForm(carrierRawBody(request));
     if (!params) return this.reject(reply);
 
     let authenticated;
     try {
-      authenticated = await this.carriers.authenticateTwilio({
+      authenticated = await this.carriers.authenticate({
+        provider: "twilio",
+        eventKind: "inbound_call",
         phoneNumberId,
         routePath: `/carrier/twilio/voice/${phoneNumberId}`,
         signature: signature ?? "",
@@ -67,99 +78,67 @@ export class CarrierWebhookController {
     }
     // One response for every authentication failure. A different status or body for "unknown
     // number" would tell an unauthenticated caller which numbers this deployment serves.
-    if (authenticated.kind === "rejected") return this.reject(reply);
-
-    /**
-     * Can this deployment carry a call at all?
-     *
-     * Asked BEFORE admission and without touching the database. There is no valid admission
-     * decision to take when Acalys cannot serve the call: writing a `refused` row would blame
-     * the customer's configuration, and `busy` would blame their capacity, when in fact the
-     * media transport is not installed. Nothing is created -- no admission, no Call, no
-     * `answer_requested` -- and the carrier applies its retry policy.
-     *
-     * Deliberately AFTER the signature check. Asked earlier, this endpoint would let an
-     * unauthenticated caller probe what a deployment can do.
-     */
-    if (!this.transport.isInstalled()) return this.unavailable(reply);
-
-    /**
-     * A NEW call and a RETRY are answered from different truths, and this is where they part.
-     *
-     * A new call may consult the organization's CURRENT project: nothing has been decided yet,
-     * so current configuration is the right configuration. A retry may not. Its call was
-     * admitted against a binding that is already frozen, and re-asking whether the
-     * organization's project is ready would strand a call that was admitted perfectly well
-     * against the previous one -- or, worse, carry it through a project it never chose.
-     *
-     * One indexed read on the carrier's own identity, which is the same key the claim uses.
-     */
-    let sipBindingId: string;
-    try {
-      const existing = await this.ingress.existingAdmission("twilio", authenticated.providerCallId);
-      if (existing && existing.state !== "admitting" && existing.sipBindingId) {
-        sipBindingId = existing.sipBindingId;
-      } else {
-        const eligible = await this.transport.bindingForNewCall({ phoneNumberId });
-        // Nothing has been written, so this is a deferral rather than a decision: the carrier
-        // retries, and a later delivery admits the call once a media path exists.
-        if (!eligible) return this.unavailable(reply);
-        sipBindingId = eligible.bindingId;
-      }
-    } catch {
-      return this.unavailable(reply);
+    if (authenticated.kind === "rejected" || authenticated.event.kind !== "inbound_call") {
+      return this.reject(reply);
     }
+    const event = authenticated.event;
 
-    let outcome;
+    /**
+     * Into the ledger first, now that the request is proven. A redelivery of a call already
+     * answered is still answered again below -- the carrier is waiting for an instruction, and
+     * admission replays the one it committed -- so the ledger only counts it.
+     */
+    let recorded;
     try {
-      outcome = await this.ingress.handle({
-        provider: "twilio",
-        providerCallId: authenticated.providerCallId,
-        dialled: authenticated.dialled,
-        caller: authenticated.caller,
-        // Frozen with the admission on a new call, and ignored entirely on a replay -- which
-        // answers from what the first delivery committed.
-        sipBindingId,
+      recorded = await this.ledger.record({
+        orgId: authenticated.orgId,
+        provider: event.provider,
+        eventKind: "inbound_call",
+        phoneNumberId: authenticated.phoneNumberId,
+        providerAccountIdentifier: event.accountIdentifier,
+        providerCallId: event.providerCallId,
+        evidence: authenticated.evidence,
+        deliveryId: deliveryId ?? null,
       });
     } catch {
-      // Acalys could not decide. That is NOT a refusal -- refusing would tell the customer
-      // their configuration is wrong when our database was unreachable -- so no call-control
-      // instruction is returned at all and the carrier applies its retry policy.
       return this.unavailable(reply);
     }
-
-    if (outcome.kind === "refuse") {
-      if (outcome.disposition === "temporary_failure") return this.unavailable(reply);
-      return this.twiml(reply, twilioRefusalDocument(outcome.disposition));
-    }
+    const settle = (outcome: "answer_requested" | "refused" | "deferred") =>
+      this.ledger.markProcessed(recorded.id, outcome).catch(() => undefined);
 
     /**
-     * Committed BEFORE the answering instruction is produced.
+     * The decision itself -- transport, binding (frozen for a retry, current for a new call),
+     * admission, and the room committed with `answer_requested` -- is carrier-neutral and lives
+     * in the ingress service; what Twilio needs is how each outcome is said back.
      *
-     * The commit and the delivery of this response are not atomic. Writing `answered` here
-     * would assert that the carrier connected the call, which this process cannot know: it may
-     * crash before the bytes leave. `answer_requested` says only what is true -- that we are
-     * about to ask -- and the carrier's own callback settles whether it happened.
-     *
-     * The room this call will be carried in is committed in the SAME transaction, so the
-     * answer we are about to send names a room that durably exists on our side.
+     * A deferral answers 503 with no TwiML, so Twilio applies the retry policy configured on
+     * the number: nothing was decided, and a later delivery replays whatever was committed.
      */
-    let media;
-    try {
-      media = await this.ingress.prepareAnswer(outcome.admissionId);
-    } catch {
+    const decision = await this.ingress.decide({
+      provider: event.provider,
+      providerCallId: event.providerCallId,
+      phoneNumberId,
+      dialled: event.to,
+      caller: event.from,
+      credential: authenticated.credential,
+      canForward: true,
+    });
+    if (decision.kind === "defer") {
+      if (decision.recordable) await settle("deferred");
       return this.unavailable(reply);
     }
-    /**
-     * Ready a moment ago, and not by the time the room had to be committed.
-     *
-     * Nothing has been told to the carrier and the admission is still `admitted`, so this is a
-     * deferral rather than a decision: the carrier retries, and the next delivery replays the
-     * same admitted Call. Answering anyway would connect a caller we have nowhere to put.
-     */
-    if (!media) return this.unavailable(reply);
-
-    return this.twiml(reply, twilioAnswerDocument(this.transport.buildAnswer(media)));
+    if (decision.kind === "refuse") {
+      await settle("refused");
+      return this.twiml(reply, twilioRefusalDocument(decision.disposition));
+    }
+    if (decision.kind === "forward") {
+      await settle("refused");
+      return this.twiml(reply, twilioForwardDocument(decision.forward));
+    }
+    await settle("answer_requested");
+    return this.twiml(reply, twilioAnswerDocument(this.transport.buildAnswer(decision.media), {
+      referUrl: this.carriers.canonicalUrl(`/carrier/twilio/refer/${phoneNumberId}`),
+    }));
   }
 
   /**
@@ -179,15 +158,18 @@ export class CarrierWebhookController {
   async status(
     @Param("phoneNumberId") phoneNumberId: string,
     @Headers("x-twilio-signature") signature: string | undefined,
-    @Body() body: unknown,
+    @Headers("i-twilio-idempotency-token") deliveryId: string | undefined,
+    @Req() request: FastifyRequest,
     @Res() reply: FastifyReply,
   ): Promise<void> {
-    const params = readFormParameters(body);
+    const params = parseCarrierForm(carrierRawBody(request));
     if (!params) return this.reject(reply);
 
     let authenticated;
     try {
-      authenticated = await this.carriers.authenticateTwilio({
+      authenticated = await this.carriers.authenticate({
+        provider: "twilio",
+        eventKind: "voice_status",
         phoneNumberId,
         routePath: `/carrier/twilio/status/${phoneNumberId}`,
         signature: signature ?? "",
@@ -196,19 +178,103 @@ export class CarrierWebhookController {
     } catch {
       return this.unavailable(reply);
     }
-    if (authenticated.kind === "rejected") return this.reject(reply);
-
-    const duration = Number.parseInt(params.CallDuration ?? "", 10);
-    await this.callbacks.reconcile({
-      provider: "twilio",
-      providerCallId: authenticated.providerCallId,
-      settlement: settlementFromTwilioStatus(
-        params.CallStatus ?? "",
-        Number.isFinite(duration) ? duration : null,
-      ),
-    });
+    if (authenticated.kind === "rejected" || authenticated.event.kind !== "voice_status") {
+      return this.reject(reply);
+    }
+    const event = authenticated.event;
+    try {
+      const recorded = await this.ledger.record({
+        orgId: authenticated.orgId,
+        provider: event.provider,
+        eventKind: "voice_status",
+        phoneNumberId: authenticated.phoneNumberId,
+        providerAccountIdentifier: event.accountIdentifier,
+        providerCallId: event.providerCallId,
+        evidence: authenticated.evidence,
+        deliveryId: deliveryId ?? null,
+      });
+      // A redelivery of an event already applied is counted, never applied twice.
+      if (!recorded.processed) {
+        const superseded = await this.ledger.supersededBy(
+          event.provider, event.providerCallId, authenticated.evidence.sequence,
+        );
+        const outcome = superseded
+          ? "stale" as const
+          : await this.callbacks.reconcile({
+            provider: event.provider,
+            providerCallId: event.providerCallId,
+            ...event.observation,
+          });
+        // What the callback says about the call (duration, SIP code, answered-by) -- unless a
+        // later event already superseded it.
+        if (!superseded) await this.facts.recordCallback(event.provider, event.providerCallId, authenticated.evidence.facts);
+        await this.ledger.markProcessed(recorded.id, outcome);
+      }
+    } catch {
+      return this.unavailable(reply);
+    }
 
     void reply.status(204).send();
+  }
+
+  /**
+   * Twilio asking what to do with a SIP REFER sent on an inbound call's media leg.
+   *
+   * Held to the same signature standard as the other routes. A destination is returned only for
+   * a transfer Acalys committed for that very call and is placing now, whose destination is
+   * exactly the REFER's target; for anything else there is no TwiML at all, so Twilio declines
+   * the REFER and the caller stays where they are. Returning a document for an unrecognised
+   * REFER would let whoever can make the media leg send one route the caller anywhere.
+   */
+  @Post("refer/:phoneNumberId")
+  @HttpCode(200)
+  async refer(
+    @Param("phoneNumberId") phoneNumberId: string,
+    @Headers("x-twilio-signature") signature: string | undefined,
+    @Headers("i-twilio-idempotency-token") deliveryId: string | undefined,
+    @Req() request: FastifyRequest,
+    @Res() reply: FastifyReply,
+  ): Promise<void> {
+    const params = parseCarrierForm(carrierRawBody(request));
+    if (!params) return this.reject(reply);
+    let authenticated;
+    try {
+      authenticated = await this.carriers.authenticate({
+        provider: "twilio",
+        eventKind: "call_refer",
+        phoneNumberId,
+        routePath: `/carrier/twilio/refer/${phoneNumberId}`,
+        signature: signature ?? "",
+        params,
+      });
+    } catch {
+      return this.unavailable(reply);
+    }
+    if (authenticated.kind === "rejected" || authenticated.event.kind !== "call_refer") return this.reject(reply);
+    const event = authenticated.event;
+    let destination;
+    try {
+      const recorded = await this.ledger.record({
+        orgId: authenticated.orgId,
+        provider: event.provider,
+        eventKind: "call_refer",
+        phoneNumberId: authenticated.phoneNumberId,
+        providerAccountIdentifier: event.accountIdentifier,
+        providerCallId: event.providerCallId,
+        evidence: authenticated.evidence,
+        deliveryId: deliveryId ?? null,
+      });
+      destination = await this.transfers.referInstruction({
+        provider: event.provider,
+        providerCallIds: [event.providerCallId, ...(event.parentProviderCallId ? [event.parentProviderCallId] : [])],
+        target: event.target,
+      });
+      await this.ledger.markProcessed(recorded.id, destination ? "transfer_accepted" : "transfer_declined");
+    } catch {
+      return this.unavailable(reply);
+    }
+    if (!destination) return this.reject(reply);
+    return this.twiml(reply, twilioTransferDocument(destination));
   }
 
   private twiml(reply: FastifyReply, document: string): void {
@@ -231,25 +297,4 @@ export class CarrierWebhookController {
   private unavailable(reply: FastifyReply): void {
     void reply.status(503).header("content-type", "text/plain; charset=utf-8").send("unavailable");
   }
-}
-
-/**
- * The form body, or nothing.
- *
- * Every value must be a string: Twilio signs `key + value` concatenations, so a nested object
- * or an array cannot be part of a signature Twilio produced. Rejecting the shape outright is
- * safer than coercing it into one that verifies against something Twilio never sent.
- */
-function readFormParameters(body: unknown): Record<string, string> | null {
-  if (typeof body !== "object" || body === null || Array.isArray(body)) return null;
-  const entries = Object.entries(body as Record<string, unknown>);
-  // A ceiling, so a hostile body cannot make signature validation expensive. Twilio's voice
-  // webhook sends far fewer than this.
-  if (entries.length > 200) return null;
-  const params: Record<string, string> = {};
-  for (const [key, value] of entries) {
-    if (typeof value !== "string") return null;
-    params[key] = value;
-  }
-  return params;
 }

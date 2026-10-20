@@ -45,6 +45,7 @@ export class TwilioNumberAdminAdapter implements CarrierNumberAdminPort {
       statusCallbackMethod: found.statusCallbackMethod ?? "",
       voiceApplicationSid: found.voiceApplicationSid ?? "",
       trunkSid: found.trunkSid ?? "",
+      smsUrl: found.smsUrl ?? "",
     };
   }
 
@@ -61,6 +62,8 @@ export class TwilioNumberAdminAdapter implements CarrierNumberAdminPort {
       // its calls to somebody else's application or trunk.
       voiceApplicationSid: desired.voiceApplicationSid,
       trunkSid: desired.trunkSid,
+      // Only when Acalys owns the texts' routing (see CarrierNumberDesiredState.smsUrl).
+      ...(desired.smsUrl !== undefined ? { smsUrl: desired.smsUrl, smsMethod: "POST" as const } : {}),
     }));
   }
 

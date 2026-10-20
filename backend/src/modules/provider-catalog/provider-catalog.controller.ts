@@ -1,4 +1,4 @@
-import { Controller, Get, Query, UseGuards } from "@nestjs/common";
+import { Controller, Get, Header, Query, UseGuards } from "@nestjs/common";
 import { ApiTags } from "@nestjs/swagger";
 import { CurrentPrincipal, RequirePermissions, type Principal } from "../../common/http/request-context.js";
 import { DashboardOriginGuard } from "../../common/security/dashboard-origin.guard.js";
@@ -16,6 +16,7 @@ export class ProviderCatalogController {
 
   @Get()
   @RequirePermissions("catalog:read")
+  @Header("Cache-Control", "private, no-store")
   list(@Query() query: unknown, @CurrentPrincipal() _principal: Principal) {
     const input = parseWith(ProviderCatalogQuerySchema, query);
     return this.catalog.list(input.kind);

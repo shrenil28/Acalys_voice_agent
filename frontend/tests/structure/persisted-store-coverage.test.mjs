@@ -91,10 +91,9 @@ function typePaths(typeFile, typeName) {
       }
       const next = here + (isArray ? "[]" : "");
       if (inner.isUnion()) {
-        const members = inner.types.filter((m) => !(m.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)));
-        if (members.length > 0 && members.every(isPlainObject)) {
-          for (const member of members) walk(member, next, depth + 1);
-        }
+        // Every object member's fields, including in a union with a scalar (`"off" | { ... }`):
+        // those fields are held too, and a store must declare them like any other.
+        for (const member of inner.types.filter(isPlainObject)) walk(member, next, depth + 1);
       } else if (isPlainObject(inner)) {
         walk(inner, next, depth + 1);
       }
@@ -120,7 +119,16 @@ function declaredPaths(store, shapeName) {
     assert.ok(ts.isCallExpression(node), `${shapeName} contains a shape that is not a persisted* call: ${node.getText(source)}`);
     const fn = node.expression.getText(source);
     const [argument] = node.arguments;
-    if (fn === "persistedArray") return read(argument, isTop ? "" : `${prefix}[]`, false);
+    if (fn === "persistedArray") {
+      // An array of scalars (`persistedArray(persisted)`) declares nothing below the field itself.
+      if (!ts.isCallExpression(argument)) return;
+      return read(argument, isTop ? "" : `${prefix}[]`, false);
+    }
+    if (fn === "persistedUnion") {
+      // Each alternative declares at the same path; a scalar alternative (`persisted`) adds nothing below it.
+      for (const alternative of node.arguments) if (ts.isCallExpression(alternative)) read(alternative, prefix, false);
+      return;
+    }
     if (fn === "persistedObject") {
       assert.ok(ts.isObjectLiteralExpression(argument), `${shapeName}: persistedObject needs an object literal`);
       for (const property of argument.properties) {

@@ -40,6 +40,18 @@ export const CALL_ARTIFACT_LOG_EVENT_TYPES = [
   "voice.synthesis.completed",
   "voice.synthesis.failed",
   "runtime.adapter.failed",
+  // Automatic voicemail detection on an outbound Call: the verdict, and what became of the message.
+  "voicemail.detection.concluded",
+  "voicemail.audio.failed",
+  "voicemail.delivery.completed",
+  "voicemail.delivery.failed",
+  // A DTMF Tool pressing keys on the caller's leg.
+  "dtmf.sent",
+  "dtmf.failed",
+  // A transferCall Tool handing the caller to a destination.
+  "transfer.started",
+  "transfer.completed",
+  "transfer.failed",
 ] as const;
 
 export type CallArtifactLogEventType = (typeof CALL_ARTIFACT_LOG_EVENT_TYPES)[number];
@@ -125,6 +137,19 @@ const PAYLOAD_ALLOWLIST: Readonly<Record<CallArtifactLogEventType, readonly stri
   ],
   "voice.synthesis.failed": ["characterCount"],
   "runtime.adapter.failed": ["adapter"],
+  // The verdict's kind and closed-vocabulary reason; never the words or audio that led to it.
+  "voicemail.detection.concluded": ["answerKind", "reason", "beepObserved", "classifications"],
+  // What the fallback was. The URL is the customer's and stays out of the log.
+  "voicemail.audio.failed": ["fallback"],
+  "voicemail.delivery.completed": ["source", "cue"],
+  "voicemail.delivery.failed": ["source"],
+  // How many keys, never which: keypad input is where PINs and card numbers go.
+  "dtmf.sent": ["digitCount"],
+  "dtmf.failed": ["digitCount"],
+  // How the transfer ran, never where it went.
+  "transfer.started": ["mode", "verb", "destinationKind"],
+  "transfer.completed": ["mode", "verb", "destinationKind", "outcome"],
+  "transfer.failed": ["mode", "verb", "destinationKind", "sipStatusCode"],
 };
 
 const MAX_STRING_LENGTH = 256;

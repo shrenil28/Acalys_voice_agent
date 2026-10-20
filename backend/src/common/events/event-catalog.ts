@@ -34,7 +34,8 @@ export type EventDomain =
   | "phone_numbers"
   | "files"
   | "campaigns"
-  | "structured_outputs";
+  | "structured_outputs"
+  | "messages";
 
 export type EventVisibility = "customer" | "internal";
 
@@ -95,6 +96,18 @@ export type PlatformEventDefinition = {
  * to an external system, so draft events stay internal too.
  */
 export const PLATFORM_EVENTS = [
+  { type: "telephony_provider_account.created", domain: "credentials", aggregateType: "telephony_provider_account",
+    label: "Telephony provider account created", description: "Encrypted carrier account created.",
+    visibility: "internal", routingScope: "organization", webhookDeliverable: false },
+  { type: "telephony_provider_account.rotated", domain: "credentials", aggregateType: "telephony_provider_account",
+    label: "Telephony provider account rotated", description: "Carrier account credentials rotated.",
+    visibility: "internal", routingScope: "organization", webhookDeliverable: false },
+  { type: "telephony_provider_account.verification_checked", domain: "credentials", aggregateType: "telephony_provider_account",
+    label: "Telephony provider account verification checked", description: "Current carrier credentials were checked.",
+    visibility: "internal", routingScope: "organization", webhookDeliverable: false },
+  { type: "telephony_provider_account.deleted", domain: "credentials", aggregateType: "telephony_provider_account",
+    label: "Telephony provider account deleted", description: "Carrier account credentials erased.",
+    visibility: "internal", routingScope: "organization", webhookDeliverable: false },
   { type: "phone_number.registered", domain: "phone_numbers", aggregateType: "phone_number",
     label: "Phone number registered", description: "Phone number registration registered.",
     visibility: "customer", routingScope: "organization", webhookDeliverable: true },
@@ -104,6 +117,28 @@ export const PLATFORM_EVENTS = [
   { type: "phone_number.deleted", domain: "phone_numbers", aggregateType: "phone_number",
     label: "Phone number deleted", description: "Phone number registration deleted.",
     visibility: "customer", routingScope: "organization", webhookDeliverable: true },
+  { type: "phone_number.provider_account_adopted", domain: "phone_numbers", aggregateType: "phone_number",
+    label: "Phone number carrier account adopted", description: "Legacy per-number carrier credentials moved onto a telephony provider account.",
+    visibility: "internal", routingScope: "organization", webhookDeliverable: false },
+  { type: "sms_message.status_changed", domain: "messages", aggregateType: "sms_message",
+    label: "SMS status changed",
+    description: "An outbound SMS was recorded, accepted, sent, delivered or failed. Ids, state and a closed failure code only; never a number or the text.",
+    visibility: "customer", routingScope: "organization", webhookDeliverable: true },
+  { type: "sms_message.received", domain: "messages", aggregateType: "sms_message",
+    label: "SMS received",
+    description: "A text arrived on one of the organization's numbers; keyword is opt_out, opt_in or help when it was one, and consent is revoked or resubscribed when the text changed the recipient's opt-out (a keyword, or a plain request such as \"stop texting me\"). Never the number or the text.",
+    visibility: "customer", routingScope: "organization", webhookDeliverable: true },
+  { type: "sms_message.revocation_uncertain", domain: "messages", aggregateType: "sms_message",
+    label: "SMS possibly a revocation",
+    description: "An inbound text may ask to stop texts but is not plainly a request; nothing was changed. The detector rule only; never the number or the text. For review.",
+    visibility: "internal", routingScope: "organization", webhookDeliverable: false },
+  { type: "phone_number.lifecycle_changed", domain: "phone_numbers", aggregateType: "phone_number",
+    label: "Phone number lifecycle changed",
+    description: "A phone number moved between lifecycle states (connecting, active, action required, failing, releasing, release blocked, released).",
+    visibility: "customer", routingScope: "organization", webhookDeliverable: true },
+  { type: "phone_number.deprovisioned", domain: "phone_numbers", aggregateType: "phone_number",
+    label: "Phone number deprovisioned", description: "Remote telephony teardown completed.",
+    visibility: "internal", routingScope: "organization", webhookDeliverable: false },
 
   // --- Assistant folders -------------------------------------------------------------
   {

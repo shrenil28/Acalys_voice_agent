@@ -3,7 +3,7 @@ import {
   AudioFrame, AudioSource, AudioStream, LocalAudioTrack, RemoteAudioTrack, RoomEvent, TrackPublishOptions, TrackSource,
   type RemoteParticipant, type RemoteTrack, type RemoteTrackPublication,
 } from "@livekit/rtc-node";
-import type { RealtimeAdapter, RealtimeSession, RuntimeAudioFrame } from "../runtime-adapters.js";
+import { DTMF_EVENT_CODES, type RealtimeAdapter, type RealtimeSession, type RuntimeAudioFrame } from "../runtime-adapters.js";
 import { PlayoutTracker } from "./playout-tracker.js";
 
 const OUTPUT_SAMPLE_RATE = 24_000;
@@ -49,6 +49,7 @@ class LiveKitRealtimeSession implements RealtimeSession {
   private audioHandler: (frame: RuntimeAudioFrame) => void | Promise<void> = NOOP_AUDIO_HANDLER;
   private speechHandler: () => void | Promise<void> = () => undefined;
   private leftHandler: () => void | Promise<void> = () => undefined;
+  private otherLeftHandler: (identity: string) => void | Promise<void> = () => undefined;
   private errorHandler: (error: Error) => void | Promise<void> = NOOP_ERROR_HANDLER;
   private closed = false;
   private callerSpeaking = false;
@@ -74,6 +75,14 @@ class LiveKitRealtimeSession implements RealtimeSession {
     this.startPump();
   }
   onParticipantSpeechStart(handler: () => void | Promise<void>): void { this.speechHandler = handler; }
+  callerIdentity(): string {
+    return this.caller.identity;
+  }
+
+  onOtherParticipantLeft(handler: (identity: string) => void | Promise<void>): void {
+    this.otherLeftHandler = handler;
+  }
+
   onParticipantLeft(handler: () => void | Promise<void>): void {
     this.leftHandler = handler;
     if (this.callerAlreadyLeft) void Promise.resolve(handler()).catch((error) => this.emitError(error));
@@ -98,6 +107,15 @@ class LiveKitRealtimeSession implements RealtimeSession {
   }
 
   async clearPublishedAudio(): Promise<void> { this.playout.clear(); }
+
+  async publishDtmf(digit: string): Promise<void> {
+    const code = DTMF_EVENT_CODES[digit];
+    if (this.closed || code === undefined || !this.context.room.localParticipant) {
+      throw new Error("Keypad tone could not be sent.");
+    }
+    // LiveKit SIP turns this into an RTP telephone-event on the caller's leg.
+    await this.context.room.localParticipant.publishDtmf(code, digit);
+  }
 
   async awaitPlayout(signal: AbortSignal): Promise<"played" | "cleared"> {
     if (this.closed) return "cleared";
@@ -127,7 +145,9 @@ class LiveKitRealtimeSession implements RealtimeSession {
     if (participant.identity === this.caller.identity) {
       this.callerAlreadyLeft = true;
       void Promise.resolve(this.leftHandler()).catch((error) => this.emitError(error));
+      return;
     }
+    void Promise.resolve(this.otherLeftHandler(participant.identity)).catch((error) => this.emitError(error));
   };
 
   private readonly onActiveSpeakersChanged = (speakers: Array<{ identity: string }>): void => {

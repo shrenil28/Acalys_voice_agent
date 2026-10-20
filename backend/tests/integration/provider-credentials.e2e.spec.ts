@@ -794,6 +794,25 @@ describe("the provider catalogue reports what a deployment can actually do", () 
     }));
     expect(rows.length).toBeGreaterThan(0);
     expect(rows.every((row) => row.acceptsCredential === false)).toBe(true);
+    const byKey = new Map(rows.map((row) => [row.key, row]));
+    expect(byKey.get("twilio")?.phoneNumberCapabilities).toEqual({
+      registration: { available: true, reasonCode: null },
+      inboundVoice: true,
+      outboundVoice: false,
+      // T7 4a: SMS send, delivery reports and inbound texts on Twilio numbers.
+      sms: true,
+    });
+    // Telnyx takes numbers and answers their calls; it does not place calls yet. SMS phase 3B: US texts.
+    expect(byKey.get("telnyx")?.phoneNumberCapabilities).toEqual({
+      registration: { available: true, reasonCode: null },
+      inboundVoice: true,
+      outboundVoice: false,
+      sms: true,
+    });
+    for (const provider of ["acalys", "acalys-sip", "byo-sip"]) {
+      expect(byKey.get(provider)?.phoneNumberCapabilities.registration, provider)
+        .toMatchObject({ available: false });
+    }
   });
 });
 

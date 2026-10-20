@@ -565,6 +565,50 @@ describe("pre-dial", () => {
 });
 
 describe("scheduling", () => {
+  it("dials only inside its calling window, leaving contacts pending outside it (T7 slice 3b)", async () => {
+    const now = new Date();
+    const minute = (now.getUTCHours() * 60) + now.getUTCMinutes();
+    // A window far from now, and one around now, both in UTC so the test needs no zone arithmetic.
+    const closed = minute < 720 ? { start: 900, end: 1100 } : { start: 100, end: 300 };
+    const open = { start: Math.max(0, minute - 30), end: Math.min(1440, minute + 30) };
+
+    const waiting = await createCampaign(simple({
+      name: "Window closed", customers: customers(2, 4100),
+      callTimeWindow: { windows: [closed], timezone: "UTC" },
+    }));
+    expect(waiting.callTimeWindow).toEqual({ windows: [closed], timezone: "UTC" });
+    await tick();
+    await tick();
+    const pending = await contactsOf(waiting.id);
+    expect(pending.every((contact) => contact.status === "contact.pending" && contact.callId === null)).toBe(true);
+    expect((await campaignRow(waiting.id)).status).toBe("in-progress");
+
+    const dialling = await createCampaign(simple({
+      name: "Window open", customers: customers(2, 4200),
+      callTimeWindow: { windows: [open], timezone: "UTC", days: [now.toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" })] },
+    }));
+    await tick();
+    expect((await contactsOf(dialling.id)).every((contact) => contact.callId !== null)).toBe(true);
+
+    // Recurring, so a duplicate keeps it; fixed after creation, at the database.
+    const copy = await createCampaign({ name: "Window copy", duplicateFromCampaignId: waiting.id });
+    expect(copy.callTimeWindow).toEqual({ windows: [closed], timezone: "UTC" });
+    await expect(database.db.update(campaigns).set({ callTimeWindow: null }).where(eq(campaigns.id, waiting.id)))
+      .rejects.toThrow();
+
+    for (const callTimeWindow of [
+      { windows: [closed], timezone: "Mars/Olympus" },
+      { windows: [{ start: 1200, end: 60 }], timezone: "UTC" },
+      { windows: [closed] },
+    ]) {
+      const refused = await inject({
+        method: "POST", url: "/dashboard/v1/campaigns", headers: { cookie },
+        payload: simple({ name: "Bad window", customers: customers(1, 4300), callTimeWindow }),
+      });
+      expect(refused.statusCode, refused.body).toBe(422);
+    }
+  });
+
   it("does not dispatch before earliestAt, and does at it", async () => {
     // A real near-future instant. `schedule_earliest_at` is immutable by trigger -- that is the
     // product requirement -- so the clock cannot be wound forward, and this waits for it.

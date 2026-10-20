@@ -23,6 +23,9 @@ import { hasCapability, type CredentialKind } from "../credentials/credential-po
 import { MAX_TOOL_REQUEST_BYTES } from "./runtime-http-tool-client.js";
 import { validateTemplate } from "./runtime-template.js";
 import { freezeToolMessages, type ResolvedToolMessage } from "./runtime-tool-messages.js";
+import {
+  resolveTransferDestination, type ResolvedTransferDestination,
+} from "../telephony/transfer/transfer-destination.js";
 import { NO_SHARED_CONTEXT, type SharedToolContext, type ToolCallProtocol } from "./tool-call-codecs.js";
 import {
   MAX_SYNCHRONOUS_TOOL_CALL_SECONDS,
@@ -147,13 +150,52 @@ export type ResolvedVoicemailTool = {
   /** Liquid, rendered against the call's variable bag at the moment it is spoken. Empty for
    * `assistant`, whose text comes from the snapshot, and for `skip`. */
   script: string;
+  /**
+   * Wait for the mailbox to start recording (a beep, the silence after the greeting, or a bounded
+   * wait) before leaving the message. Absent on resolutions frozen before it existed: off.
+   */
+  beepDetection?: boolean;
   /** The version's rejection plan when it can refuse a call; absent or null never refuses. */
   rejectionPlan?: RejectionPlan | null;
 };
 
+/**
+ * A published in-call control Tool: an action the runtime performs on the call itself -- ending
+ * it, sending keypad tones, transferring it -- rather than a request to somebody's server.
+ * Carries the version's frozen lifecycle messages, so what the caller hears around it is what
+ * was published.
+ */
+export type ResolvedControlTool = {
+  toolId: string;
+  versionId: string;
+  name: string;
+  description: string;
+  messages: ResolvedToolMessage[];
+  rejectionPlan?: RejectionPlan | null;
+  control: ResolvedControl;
+};
+
+export type ResolvedControl =
+  | { kind: "endCall" }
+  /** Keypad tones on the caller's leg, sent as RTP telephone-events (RFC 4733). */
+  | { kind: "dtmf" }
+  /** Hand the caller to one of the published destinations. */
+  | { kind: "transferCall"; destinations: ResolvedTransferDestination[] }
+  /**
+   * Send a text (T7 4b), as Vapi and Retell do. Recipient: `recipientTemplate` when set (a fixed
+   * E.164 or a template such as {{customer.number}}; it overrides the model), otherwise the
+   * number the model gives, otherwise the Call's customer. `fromNumber` is one of the
+   * organization's numbers (null: the Call's own). A `messageTemplate` is the whole text,
+   * otherwise the model writes it. Every send still passes opt-out, the outbound destination
+   * rules (emergency, blocked ranges, allowlist), the daily cap and the per-call limit.
+   */
+  | { kind: "sms"; fromNumber: string | null; recipientTemplate: string | null; messageTemplate: string | null };
+
 export type RuntimeToolResolution = {
   executable: ResolvedRuntimeTool[];
   voicemail: ResolvedVoicemailTool[];
+  /** In-call control Tools. Absent on resolutions built before they existed: none. */
+  control?: ResolvedControlTool[];
   unresolvable: UnresolvableRuntimeTool[];
 };
 
@@ -213,7 +255,7 @@ export class RuntimeToolResolutionService {
     /** The Call's Assistant and phone number, for Tools whose calls inherit a destination. */
     destinations: ToolCallDestinationContext | null = null,
   ): Promise<RuntimeToolResolution> {
-    if (admitted.length === 0) return { executable: [], voicemail: [], unresolvable: [] };
+    if (admitted.length === 0) return { executable: [], voicemail: [], control: [], unresolvable: [] };
 
     const versionIds = admitted.map((entry) => entry.toolVersionId);
     const rows = await this.database.db.select().from(toolVersions).where(and(
@@ -247,6 +289,7 @@ export class RuntimeToolResolutionService {
 
     const executable: ResolvedRuntimeTool[] = [];
     const voicemail: ResolvedVoicemailTool[] = [];
+    const control: ResolvedControlTool[] = [];
     const unresolvable: UnresolvableRuntimeTool[] = [];
     const modelNames = new Set<string>();
     const destinationCache = new Map<string, Promise<InheritedDestination | string>>();
@@ -298,8 +341,97 @@ export class RuntimeToolResolutionService {
           description: snapshot.description,
           mode: snapshot.document.voicemail.mode as ResolvedVoicemailTool["mode"],
           script: snapshot.document.voicemail.script,
+          ...(snapshot.document.voicemail.beepDetection ? { beepDetection: true } : {}),
           // Present only when the version can refuse a call, so a Tool without a plan resolves exactly as before.
           ...(rejectionPlan ? { rejectionPlan } : {}),
+        });
+        continue;
+      }
+
+      if (snapshot.apiType === "transferCall") {
+        const lifecycle = freezeToolMessages(snapshot.document.messages);
+        if ("refusal" in lifecycle) {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: lifecycle.refusal });
+          continue;
+        }
+        const destinations: ResolvedTransferDestination[] = [];
+        let refusal: string | null = snapshot.document.destinations.length === 0 ? "transfer_no_destinations" : null;
+        for (const [index, stored] of snapshot.document.destinations.entries()) {
+          if (refusal) break;
+          const resolved = resolveTransferDestination(stored, index);
+          if (typeof resolved === "string") refusal = resolved;
+          else if (destinations.some((existing) => existing.target === resolved.target)) refusal = "transfer_duplicate_destination";
+          else destinations.push(resolved);
+        }
+        if (refusal) {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: refusal });
+          continue;
+        }
+        control.push({
+          toolId: entry.toolId,
+          versionId: row.id,
+          name: snapshot.name,
+          description: snapshot.description,
+          messages: lifecycle.messages,
+          ...(rejectionPlan ? { rejectionPlan } : {}),
+          control: { kind: "transferCall", destinations },
+        });
+        continue;
+      }
+
+      if (snapshot.apiType === "sms") {
+        const lifecycle = freezeToolMessages(snapshot.document.messages);
+        if ("refusal" in lifecycle) {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: lifecycle.refusal });
+          continue;
+        }
+        const sms = snapshot.document.sms;
+        // A preset recipient is a fixed E.164 or a template rendered per call; anything else is a
+        // typo that would only ever fail, so it is refused before the Call starts.
+        const to = sms.toNumber.trim();
+        if (to !== "" && !/^\+[1-9][0-9]{6,14}$/.test(to) && !to.includes("{{")) {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "sms_to_number_invalid" });
+          continue;
+        }
+        const from = sms.fromNumber.trim();
+        if (from !== "" && !/^\+[1-9][0-9]{6,14}$/.test(from)) {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "sms_from_number_invalid" });
+          continue;
+        }
+        control.push({
+          toolId: entry.toolId,
+          versionId: row.id,
+          name: snapshot.name,
+          description: snapshot.description,
+          messages: lifecycle.messages,
+          ...(rejectionPlan ? { rejectionPlan } : {}),
+          control: {
+            kind: "sms", fromNumber: from || null, recipientTemplate: to || null, messageTemplate: sms.messageBody.trim() || null,
+          },
+        });
+        continue;
+      }
+
+      if (snapshot.apiType === "endCall" || snapshot.apiType === "dtmf") {
+        // LiveKit carries keypad tones as RTP telephone-events. SIP INFO is not something this
+        // media plane can send, and a menu waiting for INFO would silently never hear the digits.
+        if (snapshot.apiType === "dtmf" && snapshot.document.dtmf.sendViaSipInfo) {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: "dtmf_sip_info_unsupported" });
+          continue;
+        }
+        const lifecycle = freezeToolMessages(snapshot.document.messages);
+        if ("refusal" in lifecycle) {
+          unresolvable.push({ toolId: entry.toolId, versionId: row.id, reason: lifecycle.refusal });
+          continue;
+        }
+        control.push({
+          toolId: entry.toolId,
+          versionId: row.id,
+          name: snapshot.name,
+          description: snapshot.description,
+          messages: lifecycle.messages,
+          ...(rejectionPlan ? { rejectionPlan } : {}),
+          control: { kind: snapshot.apiType },
         });
         continue;
       }
@@ -638,7 +770,7 @@ export class RuntimeToolResolutionService {
       });
     }
 
-    return { executable, voicemail, unresolvable };
+    return { executable, voicemail, control, unresolvable };
   }
 
   /**
@@ -921,10 +1053,8 @@ function hasSupportedTemplates(value: string): boolean {
 export function voicemailRefusal(config: { mode: string; script: string; beepDetection: boolean }): string | null {
   // `assistant` mode is judged where its text lives -- on the admitted Assistant snapshot, which
   // this resolution cannot see. `runtimeToolSetIssues` refuses it when no message is authored.
-  // Waiting for the beep needs a carrier signal this deployment does not receive. Speaking
-  // without it clips the start of the message into the greeting -- the exact failure the
-  // customer enabled beep detection to avoid -- so it is refused rather than quietly ignored.
-  if (config.beepDetection) return "voicemail_beep_detection_unavailable";
+  // Beep detection is honoured by the runtime's own audio analysis of the callee's leg
+  // (`RecordingCueWaiter`), so it no longer depends on a carrier signal and is never refused.
   if (config.mode === "skip" || config.mode === "assistant") return null;
   if (config.mode !== "custom") return "voicemail_mode_unsupported";
   if (config.script.trim() === "") return "voicemail_script_empty";

@@ -4,8 +4,13 @@ export type PhoneNumberProvider =
   | "acalys"
   | "acalys-sip"
   | "twilio"
+  | "exotel"
+  | "vobiz"
+  | "plivo"
   | "vonage"
   | "telnyx"
+  | "cloudonix"
+  | "asterisk"
   | "byo-sip";
 
 export type PhoneNumberDraft = {
@@ -13,7 +18,7 @@ export type PhoneNumberDraft = {
   /** E.164 number, or the SIP URI for the two SIP-backed providers. */
   number: string;
   label: string;
-  /** Only Twilio imports can carry SMS; everything else is voice-only. */
+  /** SMS on or off; whether it can be turned on is the number's `smsCapability`. */
   smsEnabled: boolean;
 };
 
@@ -52,6 +57,18 @@ export type PhoneNumberServer = {
 /** Subscribing to this makes a number's server the last destination for Function Tool calls. */
 export const TOOL_CALLS_RUNTIME_MESSAGE = "runtime.tool.calls.requested";
 
+/**
+ * A number's one named state, derived by the server from its records. `releasing` and
+ * `release_blocked` numbers are removed ones still being detached from the carrier; they are
+ * listed only when asked for by name.
+ */
+export type PhoneNumberLifecycle =
+  | "connecting" | "active" | "action_required" | "failing"
+  | "releasing" | "release_blocked" | "released" | "unmanaged";
+
+/** Why an unfinished release has not completed; `retryable` false means it waits for the owner. */
+export type PhoneNumberRelease = { failureCode: string; retryable: boolean };
+
 export type AcalysPhoneNumber = PhoneNumberDraft & {
   id: string;
   createdAt: string;
@@ -72,6 +89,26 @@ export type AcalysPhoneNumber = PhoneNumberDraft & {
    * no request arrives, nothing logs, and the only symptom is a phone that does not ring.
    */
   telephony: PhoneNumberTelephonyState;
+  lifecycle: PhoneNumberLifecycle;
+  release: PhoneNumberRelease | null;
+  /**
+   * What SMS can do on this number, from its provider, country and sender class. The dashboard
+   * reads this, never the provider name. Absent from an older API, which the dashboard treats as
+   * "cannot be turned on".
+   */
+  smsCapability?: PhoneNumberSmsCapability | null;
+};
+
+export type PhoneNumberSmsCapability = {
+  available: boolean;
+  inbound: boolean;
+  outbound: boolean;
+  deliveryReceipts: boolean;
+  country: string | null;
+  senderClass: "long_code" | "10dlc" | "toll_free" | "short_code" | "alphanumeric" | "dlt_header" | "unknown";
+  registrationType: "none" | "a2p_10dlc" | "toll_free_verification" | "short_code" | "india_dlt" | "unknown";
+  /** fake_tested: proven against a fake of the provider's API, not yet on the live network. */
+  certification: "untested" | "fake_tested" | "live_verified";
 };
 
 export type PhoneNumberTelephonyStatus =
@@ -85,6 +122,12 @@ export type PhoneNumberTelephonyState = {
   status: PhoneNumberTelephonyStatus;
   /** Acalys' own closed vocabulary. Never carrier text, which can quote a request. */
   failureCode: string | null;
+  /**
+   * What the customer puts in their own system for a carrier that delivers calls as SIP: the
+   * Acalys SIP host, and the SID of the trunk Acalys owns in their carrier account. Identifiers,
+   * never secrets. Absent from an older server.
+   */
+  routing?: { sipHost: string | null; trunkSid: string | null };
 };
 
 /**
@@ -104,5 +147,9 @@ export type PhoneNumberPatch = {
 /** Request-only secrets. Never place these fields in browser storage. */
 export type PhoneNumberImport =
   | { provider: "twilio"; number: string; label: string; smsEnabled: boolean; accountSid: string; authToken: string }
-  | { provider: "vonage"; number: string; label: string; apiKey: string; apiSecret: string }
-  | { provider: "telnyx"; number: string; label: string; apiKey: string };
+  | { provider: "telnyx"; number: string; label: string; smsEnabled: boolean; apiKey: string; publicKey: string }
+  /** A carrier whose credential fields are declared in CARRIER_CREDENTIAL_FIELDS. */
+  | { provider: CredentialFieldCarrier; number: string; label: string; smsEnabled: boolean; [field: string]: string | boolean | number | string[] };
+
+/** Carriers imported through declared credential fields rather than a hand-written form. */
+export type CredentialFieldCarrier = "plivo" | "vobiz" | "exotel" | "cloudonix" | "asterisk" | "vonage";

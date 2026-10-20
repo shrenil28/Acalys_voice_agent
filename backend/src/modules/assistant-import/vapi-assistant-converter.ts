@@ -1,5 +1,6 @@
 import { DEFAULT_ADVANCED } from "../assistants/assistant.defaults.js";
 import { CreateAssistantSchema } from "../assistants/assistant.schemas.js";
+import { isPublicHttpsUrl } from "../../common/security/outbound-http.js";
 import { REFERENCE_PROVIDER_ALIASES } from "../model-catalog/model-registry.js";
 import { EXTRACTION_MODEL_PROVIDERS } from "../structured-outputs/structured-output.schemas.js";
 import {
@@ -457,6 +458,18 @@ export function convertVapiAssistant(source: unknown, context: VapiImportContext
           omit(path, true, "This Assistant requires HIPAA. HIPAA is organization-wide in Acalys; switch the organization to HIPAA mode first.", { home });
         } else written.add(path); // never written: the import does not change the organization's mode
         continue;
+      case "VapiVoicemailDetectionPlan.provider":
+      case "GoogleVoicemailDetectionPlan.provider":
+      case "OpenAIVoicemailDetectionPlan.provider":
+        // Which model the reference ran is its implementation detail; Acalys runs its own detector.
+        write(path, home, "runtime");
+        continue;
+      case "TwilioVoicemailDetectionPlan.provider":
+        write(path, home, "carrier");
+        continue;
+      case "TwilioVoicemailDetectionPlan.enabled":
+        written.add(path); // decided below, with the whole plan in view
+        continue;
       case "BackoffPlan.baseDelaySeconds":
         if (typeof value === "number" && value < 1) invalid(path, true, "Acalys retries after at least 1 second.");
         else write(path, home, value);
@@ -498,6 +511,8 @@ export function convertVapiAssistant(source: unknown, context: VapiImportContext
     if (entry) report({ ...entry, blocking: true, reason: "The server authenticated with these headers, which are never imported. Attach an Acalys credential to the Runtime Server instead." });
   }
 
+  settleVoicemailDetection(source, assistant, entries, report);
+  settleVoicemailAudio(source, assistant, entries, report);
   applyImportDefaults(source, assistant, report);
   fillRequired(assistant);
 
@@ -523,6 +538,71 @@ export function convertVapiAssistant(source: unknown, context: VapiImportContext
   }
 
   return finish(assistant, entries);
+}
+
+/**
+ * A disabled carrier plan is simply "off". An enabled one names carrier answering-machine
+ * detection, which no Acalys transport offers, so it converts faithfully but blocks: the
+ * Assistant could not be published with it.
+ */
+function settleVoicemailDetection(
+  source: Json,
+  assistant: Json,
+  entries: Map<string, ImportReportEntry>,
+  report: (entry: ImportReportEntry) => void,
+): void {
+  const plan = source.voicemailDetection;
+  if (!isObject(plan) || plan.provider !== "twilio") return;
+  const entry = entries.get("voicemailDetection.provider");
+  if (plan.enabled === false) {
+    const advanced = (assistant.advanced ??= {}) as Json;
+    advanced.voicemailDetection = "off";
+    return;
+  }
+  if (entry) {
+    report({
+      ...entry,
+      blocking: true,
+      reason: "Carrier answering-machine detection is not available on Acalys transports. Use the vapi, google or openai provider, which become the Acalys runtime detector.",
+    });
+  }
+}
+
+/**
+ * A `voicemailMessage` that is nothing but a URL is a recording, not words to speak: reading
+ * "https colon slash slash" onto somebody's voicemail is never what was meant. It becomes the
+ * prerecorded `voicemailAudio`, and the spoken message is left empty. A URL the runtime could
+ * never fetch (plain HTTP, a private or credentialed address) blocks rather than importing as
+ * either a recording that cannot play or a URL read aloud.
+ */
+function settleVoicemailAudio(
+  source: Json,
+  assistant: Json,
+  entries: Map<string, ImportReportEntry>,
+  report: (entry: ImportReportEntry) => void,
+): void {
+  const message = typeof source.voicemailMessage === "string" ? source.voicemailMessage.trim() : "";
+  if (!/^https?:\/\/\S+$/i.test(message)) return;
+  const entry = entries.get("voicemailMessage");
+  if (!entry) return;
+  const advanced = (assistant.advanced ??= {}) as Json;
+  if (!isPublicHttpsUrl(message)) {
+    report({
+      ...entry,
+      disposition: "invalid_value",
+      blocking: true,
+      home: "advanced.voicemailAudio.url",
+      reason: "This voicemail message is an audio URL, and prerecorded voicemail audio must be at a public https:// address.",
+    });
+    return;
+  }
+  advanced.voicemailAudio = { url: message };
+  advanced.voicemailMessage = "";
+  report({
+    ...entry,
+    home: "advanced.voicemailAudio.url",
+    reason: "An audio URL becomes prerecorded voicemail audio, which the runtime fetches, checks and plays when it detects a mailbox.",
+  });
 }
 
 /** Keyed structured data plans become inline structured outputs after the Assistant's own. */

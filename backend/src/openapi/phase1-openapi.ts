@@ -1,4 +1,7 @@
 import { PHONE_NUMBER_PATHS, PHONE_NUMBER_SCHEMAS } from "./phone-number.openapi.js";
+import { INDIA_MESSAGING_PATHS, INDIA_MESSAGING_SCHEMAS } from "./india-messaging.openapi.js";
+import { US_MESSAGING_PATHS, US_MESSAGING_SCHEMAS } from "./us-messaging.openapi.js";
+import { MESSAGING_COMPLIANCE_PATHS, MESSAGING_COMPLIANCE_SCHEMAS, MESSAGING_PATHS, MESSAGING_SCHEMAS } from "./messaging.openapi.js";
 import { FILES_KB_PATHS, FILES_KB_SCHEMAS } from "./files-kb.openapi.js";
 import type { OpenAPIObject } from "@nestjs/swagger";
 import { TOOL_PATHS, TOOL_SCHEMAS } from "./tool.openapi.js";
@@ -6,6 +9,10 @@ import { CALL_PATHS, CALL_SCHEMAS } from "./call.openapi.js";
 import { CAMPAIGN_PATHS, CAMPAIGN_SCHEMAS } from "./campaign.openapi.js";
 import { STRUCTURED_OUTPUT_PATHS, STRUCTURED_OUTPUT_SCHEMAS } from "./structured-output.openapi.js";
 import { SQUAD_PATHS, SQUAD_SCHEMAS } from "./squad.openapi.js";
+import {
+  TELEPHONY_PROVIDER_ACCOUNT_PATHS,
+  TELEPHONY_PROVIDER_ACCOUNT_SCHEMAS,
+} from "./telephony-provider-account.openapi.js";
 
 const errorResponse = (description: string) => ({
   description,
@@ -51,6 +58,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     { name: "API Keys" },
     { name: "Credentials" },
     { name: "Phone Numbers" },
+    { name: "Telephony Provider Accounts" },
     { name: "Provider Catalogue" },
     { name: "Tools" },
     { name: "Tool Versions" },
@@ -580,6 +588,11 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
     ...STRUCTURED_OUTPUT_PATHS,
     ...SQUAD_PATHS,
     ...PHONE_NUMBER_PATHS,
+    ...MESSAGING_PATHS,
+    ...MESSAGING_COMPLIANCE_PATHS,
+    ...US_MESSAGING_PATHS,
+    ...INDIA_MESSAGING_PATHS,
+    ...TELEPHONY_PROVIDER_ACCOUNT_PATHS,
     ...FILES_KB_PATHS,
 
     /**
@@ -592,6 +605,412 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
      * is the only endpoint that can write `answered`. Unauthenticated, anyone could forge a
      * connected call and walk past the state machine the voice path exists to protect.
      */
+    "/carrier/twilio/refer/{phoneNumberId}": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Twilio REFER instruction",
+        description:
+          "Twilio asks, through the `<Sip referUrl>` Acalys answers inbound calls with, what to do "
+          + "with a SIP REFER that the call's media leg sent: a transferCall Tool handing the caller "
+          + "to a destination.\n\n"
+          + "Authenticated like the other carrier routes, over the exact bytes received, and "
+          + "recorded once in the carrier event ledger. A dial instruction is returned only when "
+          + "Acalys committed a transfer for this very call, is sending the REFER now, and the "
+          + "reported target is exactly that transfer's destination. Otherwise there is no TwiML: "
+          + "Twilio declines the REFER and the caller stays on the call.",
+        parameters: [{
+          name: "phoneNumberId", in: "path", required: true,
+          schema: { type: "string" },
+          description: "The registration Acalys wrote into the carrier's configuration.",
+        }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/x-www-form-urlencoded": {
+              schema: {
+                type: "object",
+                properties: {
+                  CallSid: { type: "string" },
+                  ParentCallSid: { type: "string" },
+                  AccountSid: { type: "string" },
+                  ReferTransferTarget: { type: "string", description: "The REFER's target, matched against the committed transfer; never trusted on its own." },
+                },
+                required: ["CallSid", "AccountSid", "ReferTransferTarget"],
+              },
+            },
+          },
+        },
+        responses: {
+          "200": { description: "TwiML that dials the committed transfer's destination.", content: { "text/xml": { schema: { type: "string" } } } },
+          "403": { description: "Not proven to come from the owning carrier account, or not a REFER Acalys asked for." },
+          "503": { description: "Acalys could not verify or decide." },
+        },
+      },
+    },
+
+    "/carrier/telnyx/events/{applicationId}": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Telnyx Call Control events",
+        description:
+          "Every event of the Telnyx Call Control application Acalys owns in a customer's account. "
+          + "Telnyx sends them all to this one URL.\n\n"
+          + "The path names the application, which names exactly one carrier account. The body "
+          + "is verified as the exact bytes received: `telnyx-timestamp|body` must carry that "
+          + "account's Ed25519 signature (`telnyx-signature-ed25519`), with the timestamp within "
+          + "300 seconds of receipt. The event must also name this application. Anything else is "
+          + "refused with 403 before anything is written.\n\n"
+          + "An incoming `call.initiated` for a number registered on this account is admitted, and "
+          + "`answer_requested` is committed with the call's frozen room. Then Telnyx is commanded "
+          + "to connect the call to that room, or to reject it. Every command carries a "
+          + "`command_id`, so a redelivered event, or the recovery sweep re-sending it, reaches the "
+          + "call once. `call.bridged` and `call.hangup` settle the call like Twilio's status "
+          + "callbacks. Events are recorded once in the carrier event ledger, keyed by the signed "
+          + "event id, with redacted facts only.\n\n"
+          + "Answers 200 once authenticated, whatever the command's fate. Telnyx does not retry a "
+          + "failed delivery, so recovery is Acalys' own. Genuine events Acalys does not act on "
+          + "(legs it placed, progress events) are acknowledged and not recorded.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true,
+          schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The application Acalys created in the carrier account and named as its events URL.",
+        }, {
+          name: "telnyx-signature-ed25519", in: "header", required: true, schema: { type: "string" },
+        }, {
+          name: "telnyx-timestamp", in: "header", required: true, schema: { type: "string", pattern: "^[0-9]+$" },
+        }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  data: {
+                    type: "object",
+                    properties: {
+                      record_type: { type: "string", enum: ["event"] },
+                      id: { type: "string", description: "Signed event id; the ledger identity." },
+                      event_type: { type: "string", description: "`call.initiated`, `call.bridged`, `call.answered` and `call.hangup` are acted on." },
+                      occurred_at: { type: "string", format: "date-time" },
+                      payload: { type: "object", additionalProperties: true },
+                    },
+                    required: ["record_type", "id", "event_type", "payload"],
+                  },
+                },
+                required: ["data"],
+              },
+            },
+          },
+        },
+        responses: {
+          "200": { description: "Authenticated and handled, or authenticated and deliberately ignored." },
+          "403": { description: "Not proven to come from the account that owns this application, or not about this application." },
+          "503": { description: "Acalys could not verify or record the event." },
+        },
+      },
+    },
+
+    "/carrier/plivo/events/{applicationId}/answer": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Plivo answer URL",
+        description:
+          "Plivo asks what to do with an inbound call to a number routed to the application Acalys owns. "
+          + "The request is verified with Plivo's V3 signature before anything is written: HMAC-SHA256, with the "
+          + "account's Auth Token as key, over this route's canonical URL, `?`, every POST parameter sorted by name "
+          + "as name+value, then `.` and the nonce. The dialled number must be a registration on the application's "
+          + "account.\n\n"
+          + "An admitted call commits `answer_requested` and its frozen room first. Plivo XML then dials that room "
+          + "as a SIP `<User>` with digest credentials, and the `<Dial>` reports the leg to the dial callback. A "
+          + "refusal is `<Hangup reason=\"rejected|busy\"/>`. When Acalys cannot decide, the response is 503 with "
+          + "no XML.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Plivo application Acalys created in the carrier account and named in its URLs.",
+        }, {
+          name: "X-Plivo-Signature-V3", in: "header", required: true, schema: { type: "string" },
+        }, {
+          name: "X-Plivo-Signature-V3-Nonce", in: "header", required: true, schema: { type: "string" },
+        }],
+        requestBody: { required: true, content: { "application/x-www-form-urlencoded": { schema: { type: "object", additionalProperties: { type: "string" } } } } },
+        responses: {
+          "200": { description: "Plivo XML: a dial to the call's room, or a refusal.", content: { "application/xml": { schema: { type: "string" } } } },
+          "403": { description: "Not proven to come from the account that owns this application." },
+          "503": { description: "Acalys could not verify or decide." },
+        },
+      },
+    },
+
+    "/carrier/plivo/events/{applicationId}/hangup": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Plivo hangup URL",
+        description:
+          "Plivo reports that a call on the application ended. Verified like the answer URL. The call is settled "
+          + "by what it billed: a completed call that billed time connected, one that billed nothing never did. "
+          + "Recorded once in the carrier event ledger, keyed by a digest of the signed content. Always 200 once "
+          + "authenticated.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Plivo application Acalys created in the carrier account and named in its URLs.",
+        }, {
+          name: "X-Plivo-Signature-V3", in: "header", required: true, schema: { type: "string" },
+        }, {
+          name: "X-Plivo-Signature-V3-Nonce", in: "header", required: true, schema: { type: "string" },
+        }],
+        requestBody: { required: true, content: { "application/x-www-form-urlencoded": { schema: { type: "object", additionalProperties: { type: "string" } } } } },
+        responses: {
+          "200": { description: "Authenticated and reconciled, whether or not it changed anything." },
+          "403": { description: "Not proven to come from the account that owns this application." },
+          "503": { description: "Acalys could not verify or reconcile." },
+        },
+      },
+    },
+
+    "/carrier/plivo/events/{applicationId}/dial": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Plivo dial callback",
+        description:
+          "Plivo reports progress of the leg Acalys dialled into LiveKit for an inbound call. `DialAction=answer` "
+          + "settles the caller's call as answered. A leg that ends without ever being answered settles it as "
+          + "never connected. Verified like the answer URL; always 200 once authenticated.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Plivo application Acalys created in the carrier account and named in its URLs.",
+        }, {
+          name: "X-Plivo-Signature-V3", in: "header", required: true, schema: { type: "string" },
+        }, {
+          name: "X-Plivo-Signature-V3-Nonce", in: "header", required: true, schema: { type: "string" },
+        }],
+        requestBody: { required: true, content: { "application/x-www-form-urlencoded": { schema: { type: "object", additionalProperties: { type: "string" } } } } },
+        responses: {
+          "200": { description: "Authenticated and reconciled." },
+          "403": { description: "Not proven to come from the account that owns this application." },
+          "503": { description: "Acalys could not verify or reconcile." },
+        },
+      },
+    },
+
+    "/carrier/vobiz/events/{applicationId}/answer": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Vobiz answer URL",
+        description:
+          "Vobiz asks what to do with an inbound call to a number attached to the application Acalys owns. "
+          + "Vobiz's V3 signature is HMAC-SHA256, keyed by the account's Auth Token, over this route's canonical URL, "
+          + "`.`, and the nonce -- it does not cover the form. So the nonce is single-use (bound to the first request "
+          + "that carried it; the same nonce with a different request is refused), and the call the form names must be "
+          + "live on the account, inbound, to and from the numbers claimed, per Vobiz's own API, before anything is "
+          + "decided. Vobiz sends signatures only once callback credentials are configured in its console; an unsigned "
+          + "request is refused.\n\n"
+          + "An admitted call commits `answer_requested` and its frozen room first. Vobiz XML then dials that room as a "
+          + "SIP `<User>` with no credentials -- LiveKit admits it through a trunk that trusts Vobiz's published "
+          + "signalling addresses, and the call is answered only while that trunk is ready. A refusal is "
+          + "`<Hangup reason=\"rejected|busy\"/>`. When Acalys cannot confirm or decide, the response is 503 with no XML.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Vobiz application Acalys created in the carrier account and named in its URLs.",
+        }, {
+          name: "X-Vobiz-Signature-V3", in: "header", required: true, schema: { type: "string" },
+        }, {
+          name: "X-Vobiz-Signature-V3-Nonce", in: "header", required: true, schema: { type: "string" },
+        }],
+        requestBody: { required: true, content: { "application/x-www-form-urlencoded": { schema: { type: "object", additionalProperties: { type: "string" } } } } },
+        responses: {
+          "200": { description: "Vobiz XML: a dial to the call's room, or a refusal.", content: { "application/xml": { schema: { type: "string" } } } },
+          "403": { description: "Not proven to come from the account that owns this application, or not confirmed by its API." },
+          "503": { description: "Acalys could not verify, confirm or decide." },
+        },
+      },
+    },
+
+    "/carrier/vobiz/events/{applicationId}/hangup": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Vobiz hangup URL",
+        description:
+          "Vobiz reports that a call on the application ended. Verified like the answer URL, and accepted only once "
+          + "Vobiz's API no longer reports the call live; until then the response is 503 and Vobiz retries. Duration "
+          + "and price are read afterwards from the call's record, never from the form.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Vobiz application Acalys created in the carrier account and named in its URLs.",
+        }, {
+          name: "X-Vobiz-Signature-V3", in: "header", required: true, schema: { type: "string" },
+        }, {
+          name: "X-Vobiz-Signature-V3-Nonce", in: "header", required: true, schema: { type: "string" },
+        }],
+        requestBody: { required: true, content: { "application/x-www-form-urlencoded": { schema: { type: "object", additionalProperties: { type: "string" } } } } },
+        responses: {
+          "200": { description: "Authenticated and reconciled, whether or not it changed anything." },
+          "403": { description: "Not proven to come from the account that owns this application." },
+          "503": { description: "Acalys could not verify, confirm or reconcile." },
+        },
+      },
+    },
+
+    "/carrier/vobiz/events/{applicationId}/dial": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Vobiz dial callback",
+        description:
+          "Vobiz reports the leg Acalys dialled into LiveKit for an inbound call. `DialAnswer` or `DialConnected` "
+          + "settles the caller's call as answered; a `DialHangup` whose cause means the leg never connected settles it "
+          + "as never connected. Verified like the answer URL; always 200 once authenticated.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Vobiz application Acalys created in the carrier account and named in its URLs.",
+        }, {
+          name: "X-Vobiz-Signature-V3", in: "header", required: true, schema: { type: "string" },
+        }, {
+          name: "X-Vobiz-Signature-V3-Nonce", in: "header", required: true, schema: { type: "string" },
+        }],
+        requestBody: { required: true, content: { "application/x-www-form-urlencoded": { schema: { type: "object", additionalProperties: { type: "string" } } } } },
+        responses: {
+          "200": { description: "Authenticated and reconciled." },
+          "403": { description: "Not proven to come from the account that owns this application." },
+          "503": { description: "Acalys could not verify or reconcile." },
+        },
+      },
+    },
+
+    "/carrier/cloudonix/events/{applicationId}/answer": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Cloudonix voice application URL",
+        description:
+          "Cloudonix fetches CXML for an inbound call to a DNID bound to the voice application Acalys owns on the "
+          + "customer's domain. Cloudonix signs nothing, so the request is believed only once Cloudonix's own session "
+          + "record, read with the account's API key, confirms the `Session` it names: on this domain, executing this "
+          + "application, live, inbound, and to and from the numbers claimed. Only then is a decision committed or a room "
+          + "address released.\n\n"
+          + "An admitted call commits `answer_requested` and its frozen room first; the CXML then dials that room as a "
+          + "`<Sip>` address with the binding's digest credential, reporting the leg to the dial URL. A refusal is "
+          + "`<Reject reason=\"rejected|busy\"/>`; a deferral, or a request Acalys cannot confirm right now, is "
+          + "`<Reject reason=\"congestion\"/>`.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Cloudonix voice application Acalys created on the domain and named in its URL.",
+        }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": { schema: { type: "object", additionalProperties: true } },
+            "application/x-www-form-urlencoded": { schema: { type: "object", additionalProperties: { type: "string" } } },
+          },
+        },
+        responses: {
+          "200": { description: "CXML: the answer, a refusal or a congestion reject." },
+          "403": { description: "Not confirmed by Cloudonix as a session executing this application." },
+        },
+      },
+    },
+
+    "/carrier/cloudonix/events/{applicationId}/dial": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Cloudonix dial action",
+        description:
+          "Cloudonix reports the leg Acalys dialled into LiveKit once it ends. `DialCallStatus` `completed` settles the "
+          + "caller's call as answered and ended; `busy`, `no-answer`, `canceled` or `failed` settles it as never "
+          + "connected. Confirmed like the application URL; answered with `<Hangup/>`.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Cloudonix voice application Acalys created on the domain and named in its URL.",
+        }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": { schema: { type: "object", additionalProperties: true } },
+            "application/x-www-form-urlencoded": { schema: { type: "object", additionalProperties: { type: "string" } } },
+          },
+        },
+        responses: {
+          "200": { description: "Confirmed and reconciled." },
+          "403": { description: "Not confirmed by Cloudonix as a session executing this application." },
+          "503": { description: "Acalys could not confirm or reconcile." },
+        },
+      },
+    },
+
+    "/carrier/vonage/events/{applicationId}/answer": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Vonage voice application answer URL",
+        description:
+          "Vonage asks for an NCCO for an inbound call to a number linked to the Voice application Acalys owns in the "
+          + "customer's account. Every request carries a JWT in `Authorization: Bearer`, signed HS256 with the account's "
+          + "signature secret; its `payload_hash` must equal the SHA-256 of the exact body, `iss` must be `Vonage`, "
+          + "`api_key` the account's, and `iat` recent. Only then is a decision committed or a room address released.\n\n"
+          + "An admitted call commits `answer_requested` and its frozen room first; the NCCO then `connect`s to that room "
+          + "as a SIP endpoint, reporting the leg to the dial URL. NCCO cannot present a SIP credential, so LiveKit trusts "
+          + "Vonage's signalling ranges for that leg. Vonage drops a call it gets no NCCO for: a refusal is `403`, and a "
+          + "deferral (or a trunk not ready) is `503`, which Vonage retries.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Vonage Voice application Acalys created in the account and named in its URL.",
+        }],
+        requestBody: {
+          required: true,
+          content: { "application/json": { schema: { type: "object", additionalProperties: true } } },
+        },
+        responses: {
+          "200": { description: "An NCCO connecting the call to its frozen room." },
+          "403": { description: "Not signed by Vonage for this account and body, or a refused call." },
+          "503": { description: "Acalys cannot decide right now; Vonage retries." },
+        },
+      },
+    },
+
+    "/carrier/vonage/events/{applicationId}/event": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Vonage voice application event URL",
+        description:
+          "Vonage reports the caller's leg. Authenticated like the answer URL. Only `completed` is acted on: it ends "
+          + "the caller's call, recording whether it ran (a positive duration). Other statuses are acknowledged.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Vonage Voice application Acalys created in the account and named in its URL.",
+        }],
+        requestBody: {
+          required: true,
+          content: { "application/json": { schema: { type: "object", additionalProperties: true } } },
+        },
+        responses: {
+          "200": { description: "Authenticated and reconciled, or acknowledged." },
+          "403": { description: "Not signed by Vonage for this account and body." },
+          "503": { description: "Acalys could not reconcile; Vonage retries." },
+        },
+      },
+    },
+
+    "/carrier/vonage/events/{applicationId}/dial": {
+      post: {
+        tags: ["Telephony"],
+        summary: "Vonage connect-leg event URL",
+        description:
+          "Vonage reports the leg Acalys' NCCO connected into LiveKit. `answered` (or `completed` with a positive "
+          + "duration) settles the caller's call as answered; `unanswered`, `timeout`, `busy`, `cancelled`, `rejected` "
+          + "or `failed` settles it as never connected. Authenticated like the answer URL.",
+        parameters: [{
+          name: "applicationId", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9_]{1,64}$" },
+          description: "The Vonage Voice application Acalys created in the account and named in its URL.",
+        }],
+        requestBody: {
+          required: true,
+          content: { "application/json": { schema: { type: "object", additionalProperties: true } } },
+        },
+        responses: {
+          "200": { description: "Authenticated and reconciled, or acknowledged." },
+          "403": { description: "Not signed by Vonage for this account and body." },
+          "503": { description: "Acalys could not reconcile; Vonage retries." },
+        },
+      },
+    },
+
     "/carrier/twilio/status/{phoneNumberId}": {
       post: {
         tags: ["Telephony"],
@@ -602,6 +1021,17 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
           + "Reconciliation is monotonic: a callback proposes a settlement and is applied only "
           + "if it moves the admission forward from `answer_requested`. Duplicate and "
           + "out-of-order callbacks are therefore no-ops by construction.\n\n"
+          + "After signature and account-ownership verification, provider fields are converted "
+          + "to the versioned carrier lifecycle contract; raw provider parameters do not enter "
+          + "the reconciliation service.\n\n"
+          + "The signature is verified over the exact bytes received: a body with a repeated "
+          + "parameter, invalid form encoding, more than 200 parameters or more than 64 KiB is "
+          + "refused with 403 before anything is written. An authenticated callback is recorded "
+          + "once in the carrier event ledger, keyed by a digest of the signed content, with "
+          + "redacted facts only (status, duration, SIP response code, answered-by) and never a "
+          + "phone number. A redelivery is counted and not applied again, and a callback whose "
+          + "`SequenceNumber` is below one already applied for the same call is recorded as "
+          + "stale and changes nothing.\n\n"
           + "Always answers 204 once authenticated. A carrier is reporting, not asking, and "
           + "reporting whether the callback changed anything would leak the call's state.",
         parameters: [{
@@ -618,7 +1048,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
                 properties: {
                   CallSid: { type: "string", description: "Identifies which admission this settles." },
                   CallStatus: { type: "string", description: "`in-progress` and `completed` with a non-zero duration are evidence the call connected; `busy`, `no-answer`, `failed` and `canceled` are evidence it did not. Anything else is not authoritative and changes nothing." },
-                  CallDuration: { type: "string", description: "Seconds. A `completed` call of zero seconds never connected." },
+                  CallDuration: { type: "string", pattern: "^[0-9]+$", description: "Whole seconds. A `completed` call of zero seconds never connected; malformed or absent duration is inconclusive." },
                   AccountSid: { type: "string" },
                   To: { type: "string" },
                 },
@@ -644,6 +1074,13 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
           + "`X-Twilio-Signature` over the canonical public URL and the complete form body -- "
           + "never by a session. The registration is identified by the path so credential "
           + "resolution never depends on a field the caller controls.\n\n"
+          + "Only a versioned normalized inbound-call event crosses the provider adapter; "
+          + "unknown carrier fields remain signature-covered but are not forwarded internally.\n\n"
+          + "The signature is verified over the exact bytes received, and a body a carrier "
+          + "would never sign (a repeated parameter, invalid encoding, oversized) is refused. "
+          + "An authenticated delivery is recorded once in the carrier event ledger without the "
+          + "caller's or callee's number; a carrier retry is counted there and answered from the "
+          + "admission the first delivery committed.\n\n"
           + "The response is a call-control instruction: a refusal returns TwiML whose only "
           + "element is `<Reject>`, so the call is never answered and never billed. A 503 "
           + "carries no TwiML at all, because an Acalys-side failure is not an instruction.",
@@ -818,6 +1255,11 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       ...STRUCTURED_OUTPUT_SCHEMAS,
       ...SQUAD_SCHEMAS,
       ...PHONE_NUMBER_SCHEMAS,
+      ...MESSAGING_SCHEMAS,
+      ...MESSAGING_COMPLIANCE_SCHEMAS,
+      ...US_MESSAGING_SCHEMAS,
+      ...INDIA_MESSAGING_SCHEMAS,
+      ...TELEPHONY_PROVIDER_ACCOUNT_SCHEMAS,
       ...FILES_KB_SCHEMAS,
       RuntimeVariableCatalogEntry: { type: "object", additionalProperties: false, required: ["path", "label", "description", "source", "builtIn", "callerValueRequired", "scope", "valueType", "trust", "sensitivity"], description: "One platform-supplied variable the runtime resolves itself. Because callerValueRequired is always false here, a dashboard test-call dialog must not ask an operator to supply any of these.", properties: { path: { type: "string", example: "customer.number", description: "Canonical Liquid path, case-sensitive, as written inside {{ }}." }, label: { type: "string" }, description: { type: "string" }, source: { type: "string", enum: ["built-in"] }, builtIn: ({ type: "boolean", const: true } as any), callerValueRequired: ({ type: "boolean", const: false } as any), scope: { type: "string", enum: ["call"] }, valueType: { type: "string", enum: ["string"] }, trust: { type: "string", enum: ["server"], description: "Server-derived. Model-produced and externally supplied variables never carry this classification." }, sensitivity: { type: "string", enum: ["public", "personal", "identifier"] } } },
       CreatePublicAssistantDraftRequest: {
@@ -914,7 +1356,8 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       CreateBearerCredentialRequest: { type: "object", additionalProperties: false, required: ["kind", "name", "token"], properties: { kind: ({ type: "string", const: "bearer" } as any), name: { type: "string", minLength: 1, maxLength: 120 }, token: { type: "string", minLength: 1, maxLength: 8192, writeOnly: true, description: "Labelled Token in the Server Configuration dialog." }, encryptionEnabled: { type: "boolean", default: false } }, description: "Bearer collects a token only. OAuth2-shaped fields are rejected rather than ignored." },
       CreateCredentialRequest: { oneOf: [{ $ref: "#/components/schemas/CreateOAuth2CredentialRequest" }, { $ref: "#/components/schemas/CreateHmacCredentialRequest" }, { $ref: "#/components/schemas/CreateBearerCredentialRequest" }, { $ref: "#/components/schemas/CreateProviderCredentialRequest" }], description: "Discriminated on kind. The authentication types collect genuinely different inputs, so a single shape would accept an OAuth2 token URL alongside an HMAC signing secret and leave the server to decide which half to believe. kind also decides the FAMILY: api_key creates a provider credential, and the other three create server-auth credentials for the reserved custom-http provider. Omitting kind still means oauth2." },
       RotateCredentialRequest: { type: "object", additionalProperties: false, required: ["secret"], properties: { secret: { type: "string", minLength: 1, maxLength: 8192, writeOnly: true, description: "The replacement secret material, whatever the kind labels it (Client Secret, Signing Secret or Token)." } }, description: "Rotation replaces ONLY secret material. Name, kind and OAuth2 endpoint configuration are metadata changes; folding them in would make rotate ambiguous about what it replaced." },
-      ProviderCatalogEntry: { type: "object", additionalProperties: false, required: ["id", "kind", "key", "name", "capabilities", "acceptsCredential", "credentialFields", "executable", "selectable"], properties: { id: { type: "string" }, kind: { type: "string", enum: ["transcriber", "model", "voice", "phone", "cloud", "observability"] }, key: { type: "string" }, name: { type: "string" }, capabilities: { type: "object", additionalProperties: true, description: "Free-form display metadata. Non-authoritative -- never make an authorization decision from it." }, acceptsCredential: { type: "boolean", description: "Whether an organization credential may name this provider. Read from the column the database actually enforces on insert, so a client cannot be offered a connect flow the database will refuse. A provider is enabled only once a documented, authenticated, side-effect-free verification endpoint exists for it." }, credentialFields: { type: "array", items: { $ref: "#/components/schemas/ProviderCredentialField" }, description: "The fields a credential for this provider collects, so a client can render a connect form without a per-provider special case. Empty when the provider accepts no credential." }, executable: { type: "boolean", description: "Whether THIS deployment's adapters can actually run a Call using this provider as this kind. Previously known only to the runtime and never reported, so a customer could configure a catalogued provider and first learn at Call admission that it cannot execute." }, selectable: { type: "boolean", description: "Whether an Assistant may currently select this provider for this kind. Narrower than catalogued: cataloguing says the provider exists, selecting requires the Assistant schema to accept it." } } },
+      ProviderCatalogEntry: { type: "object", additionalProperties: false, required: ["id", "kind", "key", "name", "capabilities", "acceptsCredential", "credentialFields", "executable", "selectable", "phoneNumberCapabilities"], properties: { id: { type: "string" }, kind: { type: "string", enum: ["transcriber", "model", "voice", "phone", "cloud", "observability"] }, key: { type: "string" }, name: { type: "string" }, capabilities: { type: "object", additionalProperties: true, description: "Free-form display metadata. Non-authoritative -- never make an authorization decision from it." }, acceptsCredential: { type: "boolean", description: "Whether an organization credential may name this provider. Read from the column the database actually enforces on insert, so a client cannot be offered a connect flow the database will refuse. A provider is enabled only once a documented, authenticated, side-effect-free verification endpoint exists for it." }, credentialFields: { type: "array", items: { $ref: "#/components/schemas/ProviderCredentialField" }, description: "The fields a credential for this provider collects, so a client can render a connect form without a per-provider special case. Empty when the provider accepts no credential." }, executable: { type: "boolean", description: "Whether THIS deployment's adapters can actually run a Call using this provider as this kind. Previously known only to the runtime and never reported, so a customer could configure a catalogued provider and first learn at Call admission that it cannot execute." }, selectable: { type: "boolean", description: "Whether an Assistant may currently select this provider for this kind. Narrower than catalogued: cataloguing says the provider exists, selecting requires the Assistant schema to accept it." }, phoneNumberCapabilities: ({ oneOf: [{ $ref: "#/components/schemas/PhoneNumberProviderCapabilities" }, { type: "null" }], description: "Authoritative phone-number operation matrix. Non-null only when kind is phone. A missing or unknown provider fails closed." } as any) } },
+      PhoneNumberProviderCapabilities: { type: "object", additionalProperties: false, required: ["registration", "inboundVoice", "outboundVoice", "sms"], properties: { registration: { type: "object", additionalProperties: false, required: ["available", "reasonCode"], properties: { available: { type: "boolean", description: "Whether POST /phone-numbers accepts this provider in this deployment." }, reasonCode: ({ type: ["string", "null"], enum: ["managed_number_adapter_unavailable", "sip_uri_adapter_unavailable", "carrier_adapter_not_certified", "sip_trunk_adapter_unavailable", "provider_not_registered", null], description: "Null exactly when registration is available; otherwise a stable fail-closed reason." } as any) } }, inboundVoice: { type: "boolean" }, outboundVoice: { type: "boolean" }, sms: { type: "boolean" } } },
       ModelCatalogValueSet: { type: "object", additionalProperties: false, required: ["values", "acceptsUnlisted"], properties: { values: { type: "array", items: { type: "string" }, description: "The known values, in the provider's published order." }, acceptsUnlisted: { type: "boolean", description: "Whether a value outside `values` is accepted, such as a fine-tuned model or a cloned voice. When false, only a listed value is valid." } } },
       ModelCatalogEntry: {
         type: "object", additionalProperties: false,
@@ -996,9 +1439,44 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       RuntimeServerConfig: { type: "object", additionalProperties: false, required: ["url", "timeoutSeconds", "messages", "credentialId", "headers", "retryPolicy", "networkPolicy", "encryptionPolicy"], description: "Acalys Runtime Server configuration: where the voice runtime posts live-call runtime messages for this Assistant. VERSIONED Assistant behaviour, so a write lands in the caller draft and takes effect on publish. Distinct from platformWebhookUrl, which routes control-plane platform events using CURRENT configuration. Runtime delivery is not implemented yet; this is the configuration the runtime will consume.", properties: { url: { type: "string", maxLength: 2048, description: "Public HTTPS only. Loopback, private, carrier-grade NAT, link-local/metadata, benchmark, documentation and multicast ranges are rejected in both IPv4 and IPv6, as are embedded credentials and fragments. Empty means no Runtime Server configured." }, timeoutSeconds: { type: "integer", minimum: 1, maximum: 300, default: 20 }, messages: { type: "array", items: { type: "string" }, description: "Runtime message types from the Acalys runtime message catalogue, all namespaced under runtime. An unregistered type is rejected rather than silently dropped, and a subscription requires a url to be set." }, credentialId: { type: "string", nullable: true, maxLength: 100, description: "Organization credential used to authenticate outbound requests. Must belong to the caller organization and not be deleted; otherwise 404, so a response cannot probe another tenant credential ids." }, headers: { type: "array", maxItems: 25, items: { $ref: "#/components/schemas/RuntimeServerHeader" }, description: "Ordered list rather than a map: a map has no defined key order, which makes version snapshot hashing and diffing non-deterministic. Duplicate names are rejected rather than resolved last-one-wins." }, retryPolicy: { $ref: "#/components/schemas/RuntimeServerRetryPolicy" }, networkPolicy: { type: "object", additionalProperties: false, required: ["staticEgressEnabled"], properties: { staticEgressEnabled: { type: "boolean", default: false, description: "Not available yet. Acalys operates no fixed egress range, so enabling this is REJECTED rather than stored inert." } } }, encryptionPolicy: { type: "object", additionalProperties: false, required: ["encryptedPaths"], properties: { encryptedPaths: { type: "array", maxItems: 50, items: { type: "string", maxLength: 256 }, description: "Not available yet. Acalys has no payload encryption plan, so a non-empty list is REJECTED rather than stored without being applied." } } } } },
       RuntimeServerConfigPatch: { type: "object", additionalProperties: false, description: "Partial Runtime Server update. Omitted sections keep their stored values, and nested sections are MERGED rather than replaced, so sending only retryPolicy.maxRetries changes only that field and leaves the rest of the policy intact. Cross-field rules are validated against the complete merged configuration.", properties: { url: { type: "string", maxLength: 2048 }, timeoutSeconds: { type: "integer", minimum: 1, maximum: 300 }, messages: { type: "array", items: { type: "string" } }, credentialId: { type: "string", nullable: true, maxLength: 100 }, headers: { type: "array", maxItems: 25, items: { $ref: "#/components/schemas/RuntimeServerHeader" } }, retryPolicy: { type: "object", additionalProperties: false, properties: { strategy: { type: "string", enum: ["fixed", "exponential"] }, maxRetries: { type: "integer", minimum: 0, maximum: 10 }, baseDelaySeconds: { type: "integer", minimum: 1, maximum: 60 }, maxDelaySeconds: { type: "integer", minimum: 1, maximum: 600 }, nonRetryableStatusCodes: { type: "array", maxItems: 40, items: { type: "integer", minimum: 100, maximum: 599 } } } }, networkPolicy: { type: "object", additionalProperties: false, properties: { staticEgressEnabled: { type: "boolean" } } }, encryptionPolicy: { type: "object", additionalProperties: false, properties: { encryptedPaths: { type: "array", maxItems: 50, items: { type: "string", maxLength: 256 } } } } } },
       RuntimeCapabilityReport: { type: "object", additionalProperties: false, required: ["realtime", "recordingRuntime", "recordingStorage", "recordingEgress", "recordingOperational", "outboundPhone", "blockers"], properties: { realtime: { type: "string", enum: ["available", "unavailable"] }, recordingRuntime: { type: "string", enum: ["implemented"], description: "The durable recording lifecycle is implemented. This does NOT mean a recording can be produced -- see recordingOperational." }, recordingStorage: { type: "string", enum: ["available", "unavailable"] }, recordingEgress: { type: "string", enum: ["available", "unavailable"] }, recordingOperational: { type: "boolean", description: "Whether this deployment can actually produce a recording." }, outboundPhone: { type: "string", enum: ["available", "unavailable"], description: "Whether this deployment can dial an outbound phone Call. While unavailable, outbound phone Calls and phone Campaigns are refused with OUTBOUND_PHONE_CALLS_UNAVAILABLE." }, blockers: { type: "array", items: { type: "string" }, description: "Stable codes naming what is missing." } } },
+      VoicemailDetection: {
+        description: "Automatic answering-machine detection on answered outbound phone Calls. `off` (the default) or a plan. Conflicts with a Voicemail Tool on the same Assistant.",
+        oneOf: [
+          { type: "string", enum: ["off"] },
+          { type: "object", additionalProperties: false, required: ["detector"], properties: {
+            detector: { type: "string", enum: ["runtime"], description: "Acalys' own detector: the callee's words plus audio evidence (recording beep, greeting length, end-of-greeting silence), with an optional model classification at each checkpoint." },
+            type: { type: "string", enum: ["audio", "transcript"], default: "audio" },
+            beepMaxWaitSeconds: { type: "number", minimum: 0, maximum: 60, default: 30, description: "Longest wait from answer for the recording cue before the message is left anyway." },
+            backoff: { type: "object", additionalProperties: false, properties: {
+              startAtSeconds: { type: "number", minimum: 0, maximum: 60, default: 5 },
+              frequencySeconds: { type: "number", minimum: 2.5, maximum: 60, default: 5 },
+              maxRetries: { type: "integer", minimum: 1, maximum: 20, default: 6 },
+            } },
+          } },
+          { type: "object", additionalProperties: false, required: ["detector", "carrier"], description: "Carrier answering-machine detection. Accepted for import fidelity, refused at publish (VOICEMAIL_DETECTOR_UNAVAILABLE): SIP trunks report no answering-machine outcome.", properties: {
+            detector: { type: "string", enum: ["carrier"] },
+            beepMaxWaitSeconds: { type: "number", minimum: 0, maximum: 60, default: 30 },
+            carrier: { type: "object", additionalProperties: false, properties: {
+              detectionTypes: { type: "array", items: { type: "string" } },
+              timeoutSeconds: { type: "integer", minimum: 3, maximum: 59 },
+              speechThresholdMs: { type: "integer" },
+              speechEndThresholdMs: { type: "integer" },
+              silenceTimeoutMs: { type: "integer" },
+            } },
+          } },
+        ],
+      },
+      VoicemailAudio: {
+        type: "object", additionalProperties: false, required: ["url"],
+        description: "A prerecorded WAV or MP3 message that automatic voicemail detection plays instead of speaking voicemailMessage. Fetched by the runtime worker when detection starts (public HTTPS only, DNS-pinned, at most 3 re-checked redirects, 8 MB, 8 s, at most 120 s of audio). When it cannot be used, a non-empty voicemailMessage is spoken instead.",
+        properties: {
+          url: { type: "string", format: "uri", maxLength: 2048, pattern: "^https://" },
+          sha256: { type: "string", pattern: "^[0-9a-f]{64}$", description: "Pins the exact recording: bytes that do not match are refused." },
+        },
+      },
       TranscriptPlan: { type: "object", additionalProperties: false, required: ["enabled", "assistantName", "userName"], properties: { enabled: { type: "boolean", description: "When false, no committed conversation content from this Assistant reaches any durable artifact. The runtime still reasons over it." }, assistantName: { type: "string", maxLength: 256, description: "Display label for this Assistant's turns. Empty falls back to a default." }, userName: { type: "string", maxLength: 256 } } },
-      AdvancedConfig: { type: "object", additionalProperties: false, required: ["silenceTimeoutSeconds", "maxDurationSeconds", "backgroundSound", "recordingEnabled", "transcriptPlan", "loggingEnabled", "privacyMode", "fullMessageHistoryEnabled", "serverUrlSecret"], properties: { silenceTimeoutSeconds: { type: "integer", minimum: 1, maximum: 3600 }, maxDurationSeconds: { type: "integer", minimum: 1, maximum: 86400 }, backgroundSound: { type: "string", enum: ["off", "office", "cafe", "rain"] }, recordingEnabled: { type: "boolean" }, transcriptPlan: { $ref: "#/components/schemas/TranscriptPlan" }, loggingEnabled: { type: "boolean", description: "Detailed customer Call logging. Disabling it stops the customer artifact timeline; it never reduces Acalys operational telemetry." }, privacyMode: { type: "boolean" }, fullMessageHistoryEnabled: { type: "boolean", default: false, description: "Whether a Squad Call's artifact/history read carries the complete cross-Assistant conversation (true) or only the final active member's actual context (false, the default). Resolved from the final active member's frozen admitted value at Call end; never a live read." }, serverUrlSecret: { type: "string", readOnly: true, example: "", description: "Always returned as an empty string. Stored secret is encrypted separately and never round-trips." } } },
-      AdvancedConfigPatch: { type: "object", additionalProperties: false, minProperties: 1, properties: { silenceTimeoutSeconds: { type: "integer" }, maxDurationSeconds: { type: "integer" }, backgroundSound: { type: "string" }, recordingEnabled: { type: "boolean" }, transcriptPlan: { $ref: "#/components/schemas/TranscriptPlan" }, loggingEnabled: { type: "boolean" }, privacyMode: { type: "boolean" }, fullMessageHistoryEnabled: { type: "boolean" }, serverUrlSecret: { type: "string", writeOnly: true, description: "Non-empty replaces encrypted secret; empty preserves existing secret. Use DELETE .../server-url-secret to clear." } } },
+      AdvancedConfig: { type: "object", additionalProperties: false, required: ["silenceTimeoutSeconds", "maxDurationSeconds", "backgroundSound", "recordingEnabled", "transcriptPlan", "loggingEnabled", "privacyMode", "fullMessageHistoryEnabled", "serverUrlSecret"], properties: { silenceTimeoutSeconds: { type: "integer", minimum: 1, maximum: 3600 }, maxDurationSeconds: { type: "integer", minimum: 1, maximum: 86400 }, backgroundSound: { type: "string", enum: ["off", "office", "cafe", "rain"] }, recordingEnabled: { type: "boolean" }, transcriptPlan: { $ref: "#/components/schemas/TranscriptPlan" }, loggingEnabled: { type: "boolean", description: "Detailed customer Call logging. Disabling it stops the customer artifact timeline; it never reduces Acalys operational telemetry." }, privacyMode: { type: "boolean" }, fullMessageHistoryEnabled: { type: "boolean", default: false, description: "Whether a Squad Call's artifact/history read carries the complete cross-Assistant conversation (true) or only the final active member's actual context (false, the default). Resolved from the final active member's frozen admitted value at Call end; never a live read." }, voicemailMessage: { type: "string", maxLength: 1000, default: "", description: "What the Assistant leaves on a mailbox, rendered strictly with the Call's variables." }, voicemailDetection: { $ref: "#/components/schemas/VoicemailDetection" }, voicemailAudio: { oneOf: [{ $ref: "#/components/schemas/VoicemailAudio" }, { type: "null" }], default: null }, endCallMessage: { type: "string", maxLength: 1000, default: "", description: "Spoken as the Assistant hangs up when it ends the Call itself (an End Call Tool). Rendered with the Call's variables." }, endCallPhrases: { type: "array", maxItems: 50, default: [], items: { type: "string", minLength: 2, maxLength: 140 }, description: "The Call ends once the Assistant has said one of these: matched case-insensitively as a substring of what the caller heard." }, serverUrlSecret: { type: "string", readOnly: true, example: "", description: "Always returned as an empty string. Stored secret is encrypted separately and never round-trips." } } },
+      AdvancedConfigPatch: { type: "object", additionalProperties: false, minProperties: 1, properties: { silenceTimeoutSeconds: { type: "integer" }, maxDurationSeconds: { type: "integer" }, backgroundSound: { type: "string" }, recordingEnabled: { type: "boolean" }, transcriptPlan: { $ref: "#/components/schemas/TranscriptPlan" }, loggingEnabled: { type: "boolean" }, privacyMode: { type: "boolean" }, fullMessageHistoryEnabled: { type: "boolean" }, voicemailMessage: { type: "string", maxLength: 1000 }, voicemailDetection: { $ref: "#/components/schemas/VoicemailDetection" }, voicemailAudio: { oneOf: [{ $ref: "#/components/schemas/VoicemailAudio" }, { type: "null" }] }, endCallMessage: { type: "string", maxLength: 1000 }, endCallPhrases: { type: "array", maxItems: 50, items: { type: "string", minLength: 2, maxLength: 140 } }, serverUrlSecret: { type: "string", writeOnly: true, description: "Non-empty replaces encrypted secret; empty preserves existing secret. Use DELETE .../server-url-secret to clear." } } },
       FileBinding: { type: "object", additionalProperties: false, required: ["id", "name", "size"], properties: { id: { type: "string" }, name: { type: "string" }, size: { type: "string" } } },
       Assistant: { type: "object", required: ["id", "name", "version", "orgId", "createdAt", "updatedAt", "transcriber", "model", "voice", "tools", "analysis", "advanced", "runtimeServer", "files"], properties: { id: { type: "string", example: "asst_01..." }, name: { type: "string" }, version: { type: "string" }, orgId: { type: "string" }, folderId: { type: "string", nullable: true }, createdAt: { type: "string", format: "date-time" }, updatedAt: { type: "string", format: "date-time" }, transcriber: { $ref: "#/components/schemas/TranscriberConfig" }, model: { $ref: "#/components/schemas/ModelConfig" }, voice: { $ref: "#/components/schemas/VoiceConfig" }, tools: { type: "array", items: { $ref: "#/components/schemas/ToolConfig" } }, analysis: { $ref: "#/components/schemas/AnalysisConfig" }, advanced: { $ref: "#/components/schemas/AdvancedConfig" }, runtimeServer: { $ref: "#/components/schemas/RuntimeServerConfig" }, files: { type: "array", items: { $ref: "#/components/schemas/FileBinding" } }, artifactPlan: { $ref: "#/components/schemas/AssistantArtifactPlan" }, } },
       CreateAssistantRequest: { type: "object", additionalProperties: false, properties: { name: { type: "string", minLength: 1, maxLength: 120 }, version: { type: "string", minLength: 1, maxLength: 32 }, folderId: { type: "string", nullable: true }, transcriber: { $ref: "#/components/schemas/TranscriberConfigPatch" }, model: { $ref: "#/components/schemas/ModelConfigPatch" }, voice: { $ref: "#/components/schemas/VoiceConfigPatch" }, tools: { type: "array", maxItems: 100, items: { $ref: "#/components/schemas/ToolConfigInput" } }, analysis: { $ref: "#/components/schemas/AnalysisConfigPatch" }, advanced: { $ref: "#/components/schemas/AdvancedConfigPatch" }, runtimeServer: { $ref: "#/components/schemas/RuntimeServerConfigPatch" }, platformWebhookUrl: { type: "string", maxLength: 2048, description: "Optional Assistant-level destination for Acalys PLATFORM webhook events. Empty string inherits the organization default. Public HTTPS only, no embedded credentials or fragment. Current routing configuration: not drafted or versioned, and distinct from runtimeServer, which is the Acalys Runtime Server configuration and IS versioned Assistant behaviour.", example: "https://hooks.example.com/assistant" }, files: { type: "array", maxItems: 500, items: { $ref: "#/components/schemas/FileBinding" } }, artifactPlan: { $ref: "#/components/schemas/AssistantArtifactPlanPatch" }, } },
@@ -1021,7 +1499,7 @@ export const PHASE1_OPENAPI: OpenAPIObject = {
       AssistantToolBindingInput: { type: "object", additionalProperties: false, required: ["toolId"], properties: { toolId: { type: "string", minLength: 1, maxLength: 160 }, versionMode: { type: "string", enum: ["latest", "pinned"], default: "latest" }, toolVersionId: { type: "string", minLength: 1, maxLength: 160, nullable: true } } },
       ReplaceAssistantToolBindingsRequest: { type: "object", additionalProperties: false, required: ["bindings"], properties: { bindings: { type: "array", maxItems: 100, uniqueItems: false, items: { $ref: "#/components/schemas/AssistantToolBindingInput" }, description: "Ordered complete binding set. Duplicate toolId values are rejected." } } },
       AssistantToolBinding: { type: "object", additionalProperties: false, required: ["toolId", "versionMode", "toolVersionId", "resolvedVersionId", "resolvedVersionLabel"], properties: { toolId: { type: "string" }, versionMode: { type: "string", enum: ["latest", "pinned"] }, toolVersionId: { type: "string", nullable: true }, resolvedVersionId: { type: "string", description: "Published Tool version currently selected after resolving Latest/pin semantics." }, resolvedVersionLabel: { type: "string", example: "v3" } } },
-      AssistantVersionSnapshotBase: { type: "object", required: ["name", "transcriber", "model", "voice", "tools", "analysis", "advanced", "runtimeServer", "files"], properties: { name: { type: "string" }, transcriber: { $ref: "#/components/schemas/TranscriberConfig" }, model: { $ref: "#/components/schemas/ModelConfig" }, voice: { $ref: "#/components/schemas/VoiceConfig" }, tools: { type: "array", description: "Legacy inline Assistant Tool definitions; historical editor-owned tool ids are intentionally excluded.", items: { $ref: "#/components/schemas/ToolConfigSnapshot" } }, analysis: { $ref: "#/components/schemas/AnalysisConfig" }, advanced: { type: "object", additionalProperties: false, description: "Secret-free historical advanced configuration; serverUrlSecret is intentionally not versioned.", required: ["silenceTimeoutSeconds", "maxDurationSeconds", "backgroundSound", "recordingEnabled", "privacyMode", "serverUrl"], properties: { silenceTimeoutSeconds: { type: "integer" }, maxDurationSeconds: { type: "integer" }, backgroundSound: { type: "string" }, recordingEnabled: { type: "boolean" }, transcriptPlan: { $ref: "#/components/schemas/TranscriptPlan", description: "Absent on versions published before transcript plans existed. Immutable snapshots are never rewritten, so absence is upcast to enabled on read." }, loggingEnabled: { type: "boolean", description: "Absent on versions published before this control existed; upcast to enabled on read." }, privacyMode: { type: "boolean" }, fullMessageHistoryEnabled: { type: "boolean", description: "Absent on versions published before Round 4D.2; upcast to false (the documented default) on read -- those Calls could not have run any other way." } } }, files: { type: "array", items: { $ref: "#/components/schemas/FileBinding" } } } },
+      AssistantVersionSnapshotBase: { type: "object", required: ["name", "transcriber", "model", "voice", "tools", "analysis", "advanced", "runtimeServer", "files"], properties: { name: { type: "string" }, transcriber: { $ref: "#/components/schemas/TranscriberConfig" }, model: { $ref: "#/components/schemas/ModelConfig" }, voice: { $ref: "#/components/schemas/VoiceConfig" }, tools: { type: "array", description: "Legacy inline Assistant Tool definitions; historical editor-owned tool ids are intentionally excluded.", items: { $ref: "#/components/schemas/ToolConfigSnapshot" } }, analysis: { $ref: "#/components/schemas/AnalysisConfig" }, advanced: { type: "object", additionalProperties: false, description: "Secret-free historical advanced configuration; serverUrlSecret is intentionally not versioned.", required: ["silenceTimeoutSeconds", "maxDurationSeconds", "backgroundSound", "recordingEnabled", "privacyMode", "serverUrl"], properties: { silenceTimeoutSeconds: { type: "integer" }, maxDurationSeconds: { type: "integer" }, backgroundSound: { type: "string" }, recordingEnabled: { type: "boolean" }, transcriptPlan: { $ref: "#/components/schemas/TranscriptPlan", description: "Absent on versions published before transcript plans existed. Immutable snapshots are never rewritten, so absence is upcast to enabled on read." }, loggingEnabled: { type: "boolean", description: "Absent on versions published before this control existed; upcast to enabled on read." }, privacyMode: { type: "boolean" }, fullMessageHistoryEnabled: { type: "boolean", description: "Absent on versions published before Round 4D.2; upcast to false (the documented default) on read -- those Calls could not have run any other way." }, voicemailMessage: { type: "string", description: "Absent on versions published before Assistants held a voicemail message; upcast to an empty string on read." }, voicemailDetection: { $ref: "#/components/schemas/VoicemailDetection", description: "Absent on older versions; upcast to off on read." }, voicemailAudio: { oneOf: [{ $ref: "#/components/schemas/VoicemailAudio" }, { type: "null" }], description: "Absent on older versions; upcast to null on read." }, endCallMessage: { type: "string", description: "Absent on older versions; upcast to an empty string." }, endCallPhrases: { type: "array", items: { type: "string" }, description: "Absent on older versions; upcast to none." } } }, files: { type: "array", items: { $ref: "#/components/schemas/FileBinding" } } } },
       AssistantVersionSnapshotV1: ({ allOf: [{ $ref: "#/components/schemas/AssistantVersionSnapshotBase" }, { type: "object", required: ["schemaVersion"], properties: { schemaVersion: ({ type: "integer", const: 1 } as any) } }], unevaluatedProperties: false, description: "Legacy snapshot written before reusable first-class Tool selections were versioned. Restore preserves current reusable Tool bindings instead of treating their absence as detach-all." } as any),
       AssistantVersionSnapshotV2: ({ allOf: [{ $ref: "#/components/schemas/AssistantVersionSnapshotBase" }, { type: "object", required: ["schemaVersion", "reusableTools"], properties: { schemaVersion: ({ type: "integer", const: 2 } as any), reusableTools: { type: "array", maxItems: 100, items: { $ref: "#/components/schemas/AssistantReusableToolSnapshot" }, description: "Reusable Tool selections saved with this Assistant version. Latest remains dynamic; pinned remains on the selected immutable Tool version." } } }], unevaluatedProperties: false } as any),
       AssistantVersionSnapshot: { oneOf: [{ $ref: "#/components/schemas/AssistantVersionSnapshotV1" }, { $ref: "#/components/schemas/AssistantVersionSnapshotV2" }], discriminator: { propertyName: "schemaVersion", mapping: { "1": "#/components/schemas/AssistantVersionSnapshotV1", "2": "#/components/schemas/AssistantVersionSnapshotV2" } } },

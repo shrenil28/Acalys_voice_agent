@@ -122,14 +122,21 @@ export type LiveKitSipDesiredSpec = {
     readonly name: string;
     readonly metadata: string;
     readonly type: "callee";
-    readonly roomPrefix: "";
-    readonly randomize: false;
+    /** Empty for room-token rules; `TRUNK_FIRST_ROOM_PREFIX` for trunk-first ones. */
+    readonly roomPrefix: string;
+    /** False for room-token rules (room === token); true for trunk-first (one room per call). */
+    readonly randomize: boolean;
     /** Exactly one trunk. A rule with no trunk ids is a project-wide wildcard. */
     readonly trunkIds: readonly string[];
     /** Masks the caller's number in LiveKit participant identity and attributes. */
     readonly hidePhoneNumber: boolean;
     readonly agentName: string;
     readonly agentDeployment: string;
+    /**
+     * The agent job's metadata. Empty for room-token rules, whose room names the session; a
+     * trunk-first rule names its address trunk here so the worker knows where to admit from.
+     */
+    readonly agentMetadata: string;
   };
   /** Advances on credential rotation, so the revision covers the secret without carrying it. */
   readonly secretGeneration: number;
@@ -166,9 +173,75 @@ export function desiredSipSpec(input: LiveKitSipSpecInput): LiveKitSipDesiredSpe
       hidePhoneNumber: input.hidePhoneNumber ?? true,
       agentName: input.agentName,
       agentDeployment: input.agentDeployment,
+      agentMetadata: "",
     },
     secretGeneration: input.secretGeneration,
   };
+}
+
+/**
+ * An address-trusted inbound trunk: the same shape as a binding's trunk and rule (a wildcard
+ * trunk, a callee rule into the per-call rooms), with NO digest credential and the trusted
+ * addresses as its allow-list. Its ownership claim is its own row id, so the binding's own
+ * observation never mistakes it for a duplicate of the binding's trunk.
+ */
+export function desiredIpTrunkSpec(input: {
+  ipTrunkId: string;
+  allowedAddresses: readonly string[];
+  agentName: string;
+  agentDeployment: string;
+  /** How calls on this trunk are admitted; see `SipAdmissionMode`. Defaults to room tokens. */
+  admission?: SipAdmissionMode;
+  /**
+   * A digest the sender must also present, for a trunk trusting a customer's PBX (addresses AND
+   * a credential). Empty for a carrier's published ranges, which authenticate by address alone.
+   */
+  authUsername?: string;
+  /** Advances when that digest's password changes, so the revision covers it without holding it. */
+  secretGeneration?: number;
+}): LiveKitSipDesiredSpec {
+  const base = desiredSipSpec({
+    bindingId: input.ipTrunkId,
+    allowedAddresses: input.allowedAddresses,
+    agentName: input.agentName,
+    agentDeployment: input.agentDeployment,
+    secretGeneration: input.secretGeneration ?? 1,
+  });
+  const spec = { ...base, trunk: { ...base.trunk, authUsername: input.authUsername ?? "" } };
+  if (input.admission !== "trunk_first") return spec;
+  return {
+    ...spec,
+    dispatchRule: {
+      ...spec.dispatchRule,
+      // One room per call, named by LiveKit: the prefix marks it trunk-first, the dialled number
+      // follows, and LiveKit's random suffix keeps two calls to one number apart.
+      roomPrefix: TRUNK_FIRST_ROOM_PREFIX,
+      randomize: true,
+      // The caller's number is admission input here -- no carrier webhook carries it -- so the
+      // rule must not mask it. It then appears in the SIP participant's identity and attributes.
+      hidePhoneNumber: false,
+      agentMetadata: trunkFirstJobMetadata(input.ipTrunkId),
+    },
+  };
+}
+
+/**
+ * How calls reaching an address-trusted trunk are admitted.
+ *
+ * - `room_token`: the carrier was told, per call, to dial the room Acalys froze (Vobiz). The
+ *   room name is the capability.
+ * - `trunk_first`: the carrier sends every call to the same place (Exotel's destination URI, a
+ *   customer's PBX), and the call is admitted from the SIP participant LiveKit placed, while it
+ *   is still ringing.
+ */
+export type SipAdmissionMode = "room_token" | "trunk_first";
+
+/** Every trunk-first room starts with this; `runtime_sessions_room_identity_chk` requires it. */
+export const TRUNK_FIRST_ROOM_PREFIX = "acalys-tf-";
+
+/** The agent job metadata a trunk-first rule dispatches with: which address trunk it is. */
+export function trunkFirstJobMetadata(ipTrunkId: string): string {
+  return JSON.stringify({ trunkFirst: ipTrunkId });
 }
 
 /**
@@ -199,6 +272,8 @@ export function sipSpecRevision(spec: LiveKitSipDesiredSpec): string {
     spec.dispatchRule.agentName,
     spec.dispatchRule.agentDeployment,
     spec.secretGeneration,
+    // Appended only when set, so every room-token revision already recorded is unchanged.
+    ...(spec.dispatchRule.agentMetadata === "" ? [] : [spec.dispatchRule.agentMetadata]),
   ]);
   return createHash("sha256").update(canonical, "utf8").digest("hex");
 }
@@ -224,6 +299,7 @@ export type LiveKitSipObservation = {
     readonly hidePhoneNumber: boolean;
     readonly agentName: string;
     readonly agentDeployment: string;
+    readonly agentMetadata: string;
   } | null;
 };
 
@@ -286,7 +362,8 @@ export function sipObservationMismatches(
   if (rule.randomize !== spec.dispatchRule.randomize) problems.push("rule_randomize");
   if (rule.hidePhoneNumber !== spec.dispatchRule.hidePhoneNumber) problems.push("rule_hide_phone_number");
   if (rule.agentName !== spec.dispatchRule.agentName
-    || rule.agentDeployment !== spec.dispatchRule.agentDeployment) problems.push("rule_agent");
+    || rule.agentDeployment !== spec.dispatchRule.agentDeployment
+    || rule.agentMetadata !== spec.dispatchRule.agentMetadata) problems.push("rule_agent");
   // Scoped to EXACTLY this binding's trunk. A rule listing no trunks matches every trunk in the
   // project; a rule listing another trunk as well would answer calls this binding does not own.
   if (!trunk || rule.trunkIds.length !== 1 || rule.trunkIds[0] !== trunk.id) {

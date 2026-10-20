@@ -61,7 +61,9 @@ export type SlotReleaseReason =
   /** The deployment's Call transport cannot dial outbound phone numbers (production readiness R4). */
   | "outbound_phone_unavailable"
   /** Claimed by a worker that began shutting down before it started on the contact. */
-  | "worker_shutdown";
+  | "worker_shutdown"
+  /** The campaign's calling window closed while the contact was being prepared (0142). */
+  | "outside_call_time_window";
 
 @Injectable()
 export class CampaignCapacityService {

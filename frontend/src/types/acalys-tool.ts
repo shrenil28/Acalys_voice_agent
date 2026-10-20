@@ -7,6 +7,8 @@ export type TransferPlan = {
   sipVerb: SipVerb;
   fallbackMessage: string;
   endCallIfTransferFails: boolean;
+  /** Warm transfer: what the assistant tells the destination before handing the caller over. */
+  message?: string;
 };
 
 export type DestinationKind = "phone" | "sip";
@@ -473,25 +475,27 @@ export const TRANSFER_MODES: { value: TransferMode; label: string; hint: string 
   {
     value: "blind-transfer",
     label: "Blind Transfer",
-    hint: "The assistant forwards the call to the destination without any message or summary.",
+    hint: "The assistant hands the caller to the destination as soon as it answers.",
   },
   {
     value: "warm-transfer",
     label: "Warm Transfer",
-    hint: "The assistant speaks to the destination before handing the caller over.",
+    hint: "The caller holds while the assistant tells the destination your message, then the caller is handed over. Needs DIAL.",
   },
   {
     value: "warm-transfer-with-summary",
     label: "Warm Transfer with Summary",
-    hint: "The assistant summarises the conversation to the destination before handing over.",
+    hint: "The caller holds while the assistant summarises the call to the destination, then hands the caller over. Needs DIAL.",
   },
 ];
 
 export const SIP_VERBS: { value: SipVerb; label: string }[] = [
   { value: "refer", label: "REFER — hand the call to the destination (default)" },
   { value: "dial", label: "DIAL — bridge a new leg to the destination" },
-  { value: "bye", label: "BYE — end the call after transferring" },
 ];
+
+/** Kept only so a Tool saved with it still shows what it holds; it cannot be chosen. */
+export const UNAVAILABLE_SIP_VERB = { value: "bye" as const, label: "BYE — not available" };
 
 export const CONDITION_OPERATORS: { value: ConditionOperator; label: string }[] = [
   { value: "==", label: "Equal (==)" },
@@ -518,6 +522,7 @@ export function createDestination(kind: DestinationKind): ToolDestination {
       sipVerb: "refer",
       fallbackMessage: "",
       endCallIfTransferFails: true,
+      message: "",
     },
   };
 }

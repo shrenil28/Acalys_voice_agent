@@ -85,3 +85,35 @@ export function assertProjectIsServed(
     );
   }
 }
+
+/**
+ * Where a LiveKit project's media servers are, in the coarse terms a rule can use.
+ *
+ * Indian regulation requires the media of Indian PSTN calls to be handled by servers in India
+ * (Plivo refuses a violating call with hangup code 2070), so the one distinction Acalys enforces
+ * is whether a project is in India. The others exist so a customer can state where their project
+ * is without being forced to say it is Indian, and so the dashboard can show it.
+ *
+ * Unknown is `null`, never a default: a project whose region nobody stated is not assumed to be
+ * anywhere.
+ */
+export const MEDIA_REGIONS = ["in", "us", "eu", "ap", "other"] as const;
+export type MediaRegion = (typeof MEDIA_REGIONS)[number];
+
+export function parseMediaRegion(value: unknown): MediaRegion | null {
+  return typeof value === "string" && (MEDIA_REGIONS as readonly string[]).includes(value) ? value as MediaRegion : null;
+}
+
+/** An Indian PSTN number (country code 91). Country calling codes are prefix-free. */
+export function isIndianNumber(e164: string | null | undefined): boolean {
+  return typeof e164 === "string" && /^\+91[0-9]{6,13}$/.test(e164);
+}
+
+/**
+ * Whether carrying a call between these numbers through a project in `region` would put Indian
+ * PSTN media outside India. Any Indian number among them requires an Indian project; an unknown
+ * region does not satisfy it.
+ */
+export function violatesIndiaMediaAnchoring(numbers: ReadonlyArray<string | null | undefined>, region: MediaRegion | null): boolean {
+  return numbers.some(isIndianNumber) && region !== "in";
+}

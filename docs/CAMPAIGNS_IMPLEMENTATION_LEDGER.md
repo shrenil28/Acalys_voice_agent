@@ -744,7 +744,7 @@ about it: `Campaign → normal Call → Assistant runtime → voicemail Tool`.
 | `custom` | Renders the script **strictly** against the Call's own `RuntimeVariableBag` — the same one prompts use, so a contact's CSV columns reach it with no second template system — speaks it, and ends the Call as `runtime_voicemail`. |
 | `skip` | Ends the Call as `runtime_voicemail` without speaking. |
 | `assistant` | Speaks the **admitted Assistant version's** `voicemailMessage`, strictly rendered like any other message. Refused at admission (`voicemail_assistant_message_empty`) when the Assistant has authored none: reaching a mailbox to record silence is worse than not dialling. Judged in the Tool SET rather than in Tool resolution — resolution sees Tools, and only the snapshot knows the message. |
-| `beepDetection: true` | **Refused at admission** (`voicemail_beep_detection_unavailable`). Waiting for the beep needs a carrier signal this deployment does not receive; speaking without it clips the message into the greeting, which is the failure the customer enabled it to avoid. |
+| `beepDetection: true` | **Honoured.** The runtime's own audio analysis of the callee's leg waits for the recording cue: a beep, 1.5 s of end-of-greeting silence (the beep may already have passed while the model decided), or at most 20 s. Barge-in stays off while it waits, so the greeting's tail cannot cut the message; a Call that ends while waiting leaves nothing. (It was refused at admission as `voicemail_beep_detection_unavailable` until the runtime could hear the beep itself.) |
 
 The decisions that matter, because a voicemail cannot be taken back:
 

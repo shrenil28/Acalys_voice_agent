@@ -12,7 +12,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * the platform does not have cannot be switched on from the dashboard.
  */
 
-const api = vi.hoisted(() => ({ listAssistants: vi.fn(), listSquads: vi.fn(), listCredentials: vi.fn() }));
+const api = vi.hoisted(() => ({
+  listAssistants: vi.fn(),
+  listSquads: vi.fn(),
+  listCredentials: vi.fn(),
+  fetchProviderCatalog: vi.fn(),
+}));
 
 vi.mock("@/lib/api/assistants", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api/assistants")>("@/lib/api/assistants");
@@ -26,9 +31,36 @@ vi.mock("@/lib/api/credentials", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api/credentials")>("@/lib/api/credentials");
   return { ...actual, listCredentials: api.listCredentials };
 });
+vi.mock("@/lib/api/catalog", () => ({ fetchProviderCatalog: api.fetchProviderCatalog }));
 
 import { PhoneNumberDetail } from "@/features/phone-numbers/PhoneNumberDetail";
+import { AcalysApiError } from "@/lib/api/client";
+import type { PhoneNumberProviderCapabilities, ProviderCatalogEntry } from "@/lib/api/catalog";
 import type { AcalysPhoneNumber } from "@/types/acalys-phone-number";
+
+const phoneCatalogEntry = (
+  phoneNumberCapabilities: PhoneNumberProviderCapabilities,
+): ProviderCatalogEntry => ({
+  id: "provider_phone_twilio",
+  kind: "phone",
+  key: "twilio",
+  name: "Twilio",
+  capabilities: {},
+  acceptsCredential: false,
+  credentialFields: [],
+  executable: false,
+  selectable: false,
+  phoneNumberCapabilities,
+});
+
+const US_LONG_CODE_SMS = {
+  available: true, inbound: true, outbound: true, deliveryReceipts: true, country: "US",
+  senderClass: "long_code", registrationType: "a2p_10dlc", certification: "fake_tested",
+} as const;
+const NO_SMS = {
+  available: false, inbound: false, outbound: false, deliveryReceipts: false, country: "IN",
+  senderClass: "long_code", registrationType: "india_dlt", certification: "untested",
+} as const;
 
 function numberRow(overrides: Partial<AcalysPhoneNumber> = {}): AcalysPhoneNumber {
   return {
@@ -41,6 +73,9 @@ function numberRow(overrides: Partial<AcalysPhoneNumber> = {}): AcalysPhoneNumbe
     status: "requires_setup",
     hasProviderCredentials: true,
     telephony: { status: "not_provisioned", failureCode: null },
+    lifecycle: "connecting",
+    release: null,
+    smsCapability: US_LONG_CODE_SMS,
     inboundTarget: { kind: "none" },
     fallbackDestination: "",
     server: { url: "", timeoutSeconds: 20, credentialId: null, headers: [], messages: [], networkPolicy: { staticEgressEnabled: false } },
@@ -60,9 +95,16 @@ async function mounted(row = numberRow(), onSave = vi.fn().mockResolvedValue(und
 const save = () => fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
 beforeEach(() => {
+  vi.clearAllMocks();
   api.listAssistants.mockResolvedValue([{ id: "asst_1", name: "Riley" }]);
   api.listSquads.mockResolvedValue([{ id: "squad_1", name: "Front desk" }]);
   api.listCredentials.mockResolvedValue([{ id: "cred_1", name: "Partner API" }]);
+  api.fetchProviderCatalog.mockResolvedValue([phoneCatalogEntry({
+    registration: { available: true, reasonCode: null },
+    inboundVoice: true,
+    outboundVoice: false,
+    sms: false,
+  })]);
 });
 
 describe("Telling a customer whether their number can take a call", () => {
@@ -124,6 +166,42 @@ describe("Telling a customer whether their number can take a call", () => {
 });
 
 describe("Editing a phone number", () => {
+  it("does not advertise SMS while the provider capability is unavailable", async () => {
+    await mounted();
+    await waitFor(() => expect(screen.getByText("SMS unavailable")).toBeTruthy());
+    expect(screen.queryByRole("switch", { name: "SMS enabled" })).toBeNull();
+  });
+
+  it("offers SMS only when the server capability enables it", async () => {
+    api.fetchProviderCatalog.mockResolvedValueOnce([phoneCatalogEntry({
+      registration: { available: true, reasonCode: null },
+      inboundVoice: true,
+      outboundVoice: false,
+      sms: true,
+    })]);
+    const { onSave } = await mounted();
+    fireEvent.click(await screen.findByRole("switch", { name: "SMS enabled" }));
+    save();
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ smsEnabled: true }));
+  });
+
+  it("does not offer SMS on a number whose country or sender type cannot text, whatever the provider", async () => {
+    api.fetchProviderCatalog.mockResolvedValueOnce([phoneCatalogEntry({
+      registration: { available: true, reasonCode: null }, inboundVoice: true, outboundVoice: false, sms: true,
+    })]);
+    await mounted(numberRow({ number: "+919876543210", smsCapability: NO_SMS }));
+    await waitFor(() => expect(screen.getByText("SMS unavailable")).toBeTruthy());
+    expect(screen.getByText(/country or sender type/)).toBeTruthy();
+    expect(screen.queryByRole("switch", { name: "SMS enabled" })).toBeNull();
+  });
+
+  it("always lets a number with SMS on turn it off", async () => {
+    const { onSave } = await mounted(numberRow({ smsEnabled: true, smsCapability: NO_SMS }));
+    fireEvent.click(await screen.findByRole("switch", { name: "SMS enabled" }));
+    save();
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ smsEnabled: false }));
+  });
+
   it("sends only the fields that changed", async () => {
     const { onSave } = await mounted();
 
@@ -287,11 +365,62 @@ describe("Editing a phone number", () => {
     expect((screen.getByLabelText("Phone Number Label") as HTMLInputElement).value).toBe("Main line");
   });
 
+  it("shows why the server refused a fallback destination, not a generic validation failure", async () => {
+    const onSave = vi.fn().mockRejectedValue(new AcalysApiError(422, "VALIDATION_ERROR", "Request validation failed.", {
+      fallbackDestination: "A number cannot fall back to itself.",
+    }));
+    await mounted(numberRow(), onSave);
+
+    fireEvent.change(screen.getByLabelText("Fallback Destination"), { target: { value: "+17722569385" } });
+    save();
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("cannot fall back to itself"));
+    expect(screen.getByRole("alert").textContent).not.toContain("Request validation failed");
+  });
+
   it("locks the whole pane for a registration that cannot be edited yet", async () => {
     render(<PhoneNumberDetail number={numberRow({ status: "legacy" })} disabled onSave={vi.fn()} onDelete={vi.fn()} />);
     await waitFor(() => expect(api.listAssistants).toHaveBeenCalled());
 
     expect((screen.getByLabelText("Phone Number Label") as HTMLInputElement).disabled).toBe(true);
     expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("Showing what a customer configures on their side", () => {
+  it("gives an Exotel number its trunk SID and the SIP address its flow dials", async () => {
+    await mounted(numberRow({
+      provider: "exotel",
+      telephony: { status: "ready", failureCode: null, routing: { sipHost: "acme.sip.livekit.cloud", trunkSid: "trmumbai123456" } },
+    }));
+    expect((screen.getByLabelText("Trunk SID") as HTMLInputElement).value).toBe("trmumbai123456");
+    expect((screen.getByLabelText("SIP address to dial") as HTMLInputElement).value).toBe("sip:trmumbai123456");
+    expect((screen.getByLabelText("Acalys SIP host") as HTMLInputElement).value).toBe("acme.sip.livekit.cloud");
+  });
+
+  it("gives a PBX number the Acalys SIP host, read-only", async () => {
+    await mounted(numberRow({
+      provider: "asterisk",
+      telephony: { status: "ready", failureCode: null, routing: { sipHost: "acme.sip.livekit.cloud", trunkSid: null } },
+    }));
+    const host = screen.getByLabelText("Acalys SIP host") as HTMLInputElement;
+    expect(host.value).toBe("acme.sip.livekit.cloud");
+    expect(host.readOnly).toBe(true);
+  });
+
+  it("shows nothing for a carrier Acalys routes itself, or before the server knows the values", async () => {
+    await mounted(numberRow({ provider: "vonage", telephony: { status: "ready", failureCode: null, routing: { sipHost: null, trunkSid: null } } }));
+    expect(screen.queryByLabelText("Acalys SIP host")).toBeNull();
+    expect(screen.queryByLabelText("Trunk SID")).toBeNull();
+  });
+});
+
+describe("Telling a customer why an Indian number is held", () => {
+  it("names the media-region requirement and what to do about it", async () => {
+    await mounted(numberRow({ telephony: { status: "requires_setup", failureCode: "media_region_not_india" } }));
+    const banner = screen.getByRole("status");
+    expect(banner.textContent).toContain("Action needed");
+    expect(banner.textContent).toContain("hosted in India");
+    expect(banner.textContent).not.toContain("media_region_not_india");
   });
 });

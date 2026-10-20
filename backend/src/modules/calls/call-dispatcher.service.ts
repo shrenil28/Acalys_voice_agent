@@ -567,6 +567,48 @@ export class CallDispatcherService {
     });
   }
 
+  /**
+   * An outbound phone Call's dial has started and nobody has answered yet. Idempotent, and
+   * never a step backwards: a Call already answered stays answered.
+   */
+  async reportRinging(
+    orgId: string,
+    jobId: string,
+    leaseToken: string,
+  ): Promise<{ state: "ringing" | "in-progress" }> {
+    const preliminary = await this.database.db.select({ callId: callDispatchJobs.callId }).from(callDispatchJobs)
+      .where(and(eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, jobId))).limit(1);
+    if (!preliminary[0]) throw Errors.notFound("call_dispatch_job");
+
+    return this.database.db.transaction(async (tx) => {
+      const [call] = await tx.select().from(calls).where(and(
+        eq(calls.orgId, orgId), eq(calls.id, preliminary[0]!.callId),
+      )).limit(1).for("update");
+      if (!call) throw Errors.notFound("call");
+      const [job] = await tx.select().from(callDispatchJobs).where(and(
+        eq(callDispatchJobs.orgId, orgId), eq(callDispatchJobs.id, jobId),
+      )).limit(1).for("update");
+      if (!job) throw Errors.notFound("call_dispatch_job");
+      const ownership = await this.lockOwnershipTx(tx, job, leaseToken);
+      if (job.state !== "dispatched" || ownership.attempt.state !== "dispatched") {
+        throw Errors.conflict("DISPATCH_NOT_ACKNOWLEDGED", "A Call cannot ring before dispatch acknowledgement commits.");
+      }
+      if (call.status === "ringing") return { state: "ringing" as const };
+      if (call.status === "in-progress" || call.status === "forwarding") return { state: "in-progress" as const };
+      if (call.status === "ended") throw new ApiError(409, "DISPATCH_LEASE_STALE", "The Call ended before its dial was reported.");
+      if (call.status !== "queued") {
+        throw Errors.conflict("CALL_RINGING_CONFLICT", "The Call is not in a state that accepts a dial report.");
+      }
+      await this.callService.transitionTx(tx, orgId, call.id, "ringing", {
+        actorType: "worker",
+        actorId: ownership.attempt.workerId,
+        reason: "dispatch.outbound_dialing",
+        now: ownership.authorityNow,
+      });
+      return { state: "ringing" as const };
+    });
+  }
+
   async reportInProgress(
     orgId: string,
     jobId: string,
@@ -849,6 +891,15 @@ export class CallDispatcherService {
           const squadGraph = call.squadId
             ? await this.callService.resolveSquadGraphTx(tx, orgId, call.squadId, "outbound", call.assistantId)
             : null;
+          if (!call.phoneNumberId) {
+            throw new Error("A scheduled outbound Call has no phone number to freeze.");
+          }
+          // The carrier credential generation is selected NOW, not when the Call was scheduled.
+          // A rotation while it waited must make the new generation authoritative; naming the
+          // old generation would leave a durable Call that cannot actually be dialled.
+          const telephonySnapshot = await this.callService.assertPhoneNumberTx(
+            tx, orgId, call.phoneNumberId,
+          );
           // Decided here, inside the admission transaction, so the account a Call bills is
           // fixed at the same instant as the Assistant version and the Squad topology. A
           // failure to resolve one throws into the existing catch below and dead-letters
@@ -886,6 +937,7 @@ export class CallDispatcherService {
             reason: "dispatch.execution_eligible",
             resolvedAssistantVersionId: runtime.assistantVersionId,
             resolvedAssistantVersionLabel: runtime.assistantVersion,
+            telephonySnapshot,
             now: admissionAuthorityNow,
           });
           this.injectClaimFault(faultAt, "after_call_transition");

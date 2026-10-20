@@ -1,18 +1,61 @@
-import { Injectable } from "@nestjs/common";
-import { and, desc, eq, isNull, lt, sql, type SQL } from "drizzle-orm";
+import { Inject, Injectable } from "@nestjs/common";
+import { and, desc, eq, inArray, isNull, lt, sql, type SQL } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { Database } from "../../common/db/database.js";
-import { assistants, auditEvents, idempotencyKeys, organizationCredentials, phoneNumberServerHeaders, phoneNumbers, squads } from "../../common/db/schema.js";
+import {
+  assistants,
+  auditEvents,
+  idempotencyKeys,
+  livekitSipBindings,
+  organizationCredentials,
+  phoneNumberServerHeaders,
+  phoneNumbers,
+  providerCatalogEntries,
+  squads,
+  telephonyCarrierApplications,
+} from "../../common/db/schema.js";
 import { isPostgresConstraint } from "../../common/db/postgres-error.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
 import type { Principal } from "../../common/http/request-context.js";
 import { newId } from "../../common/security/ids.js";
-import { TELEPHONY_NUMBER_PROVISION_JOB_KIND } from "../telephony/telephony-jobs.js";
+import {
+  TELEPHONY_NUMBER_DEPROVISION_JOB_KIND,
+  TELEPHONY_NUMBER_PROVISION_JOB_KIND,
+} from "../telephony/telephony-jobs.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
-import { phoneNumberSecret, type ImportPhoneNumber, type PhoneNumberList, type UpdatePhoneNumber } from "./phone-number.schemas.js";
-import { phoneNumberSecretAad, phoneNumberServerHeaderAad } from "./phone-number-secret.js";
+import {
+  importInlineCredentials,
+  type ImportPhoneNumber,
+  type PhoneNumberList,
+  type UpdatePhoneNumber,
+} from "./phone-number.schemas.js";
+import { telephonyProviderSpec, telephonySupports } from "../telephony/providers/telephony-provider-specs.js";
+import { numberSmsCapabilities } from "../messaging/messaging-endpoints.js";
+import {
+  e164Country, e164SenderClass, smsUsable, type SmsProviderCapabilities, type SmsRegistrationType,
+} from "../messaging/sms-capabilities.js";
+import type { SmsSenderClass } from "../messaging/sms-domain.js";
+import { SmsProviderRegistry } from "../messaging/sms-provider-registry.js";
+import { carrierApplicationBinding } from "../telephony/providers/telephony-provider-adapters.js";
+import { enqueueOutboundTrunkRefreshForAccountTx } from "../telephony/outbound/outbound-trunk-jobs.js";
+import { requeueBlockedReleasesTx } from "../telephony/number-release-jobs.js";
+import { BLOCKED_DESTINATION_PREFIXES } from "../telephony/outbound/outbound-calling-policy.js";
+import { isEmergencyNumber } from "../telephony/emergency-numbers.js";
+import {
+  assertCarrierVerifierIsReal,
+  CARRIER_CREDENTIAL_VERIFIER,
+  type CarrierCredentialVerifier,
+  type CarrierCredentialVerificationOutcome,
+} from "../telephony/providers/carrier-credential-verifier.js";
+import { phoneNumberServerHeaderAad } from "./phone-number-secret.js";
+import {
+  adoptTelephonyProviderAccount,
+  lockTelephonyProviderAccountForUse,
+  recordMatchingTelephonyProviderAccountVerification,
+} from "../telephony-provider-accounts/telephony-provider-account-store.js";
 import { hasCapability } from "../credentials/credential-policy.js";
+import { providerSupportsPhoneNumberRegistration } from "../provider-catalog/provider-registry.js";
 import {
   DEFAULT_PHONE_NUMBER_SERVER,
   mergePhoneNumberServerPatch,
@@ -43,15 +86,68 @@ function presentInboundTarget(row: Row) {
   return { kind: "none" as const };
 }
 
-export function presentPhoneNumber(row: Row) {
+/**
+ * What a customer must put into their own system for a carrier that delivers calls as SIP: the
+ * Acalys SIP host their PBX dials (or their carrier's trunk points at), and the SID of the trunk
+ * Acalys owns in their carrier account (Exotel's App Bazaar flow dials `sip:<trunk SID>`).
+ * Both are identifiers, never secrets, and null for every carrier that asks for nothing.
+ */
+export type PhoneNumberRouting = { sipHost: string | null; trunkSid: string | null };
+const NO_ROUTING: PhoneNumberRouting = { sipHost: null, trunkSid: null };
+
+/**
+ * What SMS can do on a number: its provider, its country and its sender class, from the SMS
+ * provider registry. What the dashboard offers instead of a provider name.
+ */
+export type PresentedSmsCapability = {
+  available: boolean;
+  inbound: boolean;
+  outbound: boolean;
+  deliveryReceipts: boolean;
+  country: string | null;
+  senderClass: SmsSenderClass;
+  registrationType: SmsRegistrationType;
+  certification: SmsProviderCapabilities["certification"];
+};
+
+export function presentSmsCapability(registry: SmsProviderRegistry, provider: string, number: string | null): PresentedSmsCapability {
+  const capabilities = numberSmsCapabilities(registry, provider, number);
+  return {
+    available: smsUsable(capabilities),
+    inbound: capabilities.inbound,
+    outbound: capabilities.outbound,
+    deliveryReceipts: capabilities.deliveryReceipts,
+    country: number ? e164Country(number) : null,
+    senderClass: number ? e164SenderClass(number) : "unknown",
+    registrationType: capabilities.registrationType,
+    certification: capabilities.certification,
+  };
+}
+
+export function presentPhoneNumber(row: Row, routing: PhoneNumberRouting = NO_ROUTING, sms: PresentedSmsCapability | null = null) {
   return {
     id: row.id, provider: row.provider, number: row.number ?? row.sipUri ?? "", label: row.name,
-    smsEnabled: row.smsEnabled, revision: row.revision, status: row.registrationStatus,
+    smsEnabled: row.smsEnabled,
+    /** What SMS can do on this number; null only where no registry was consulted. */
+    smsCapability: sms,
+    revision: row.revision, status: row.registrationStatus,
+    /** The one named state of this number (0139), derived by the database from the row. */
+    lifecycle: row.lifecycle,
+    /**
+     * Why the release has not finished, while it has not. `retryable` false means Acalys has
+     * stopped trying until the owner fixes the cause and asks again. A closed Acalys code.
+     */
+    release: row.releaseFailureCode === null ? null : {
+      failureCode: row.releaseFailureCode,
+      retryable: row.releaseFailureRetryable === true,
+    },
     inboundTarget: presentInboundTarget(row),
     fallbackDestination: row.fallbackDestination,
     // Header values are never echoed; the view carries names and order only.
     server: presentPhoneNumberServer(readStoredPhoneNumberServer(row.server), row.serverCredentialId),
-    hasProviderCredentials: row.providerSecretCiphertext !== null,
+    hasProviderCredentials: row.providerSecretCiphertext !== null || row.telephonyProviderAccountId !== null,
+    /** Null only for registrations still holding a legacy per-number envelope. */
+    providerAccountId: row.telephonyProviderAccountId,
     /**
      * Whether the CARRIER will actually deliver this number's calls here.
      *
@@ -66,6 +162,7 @@ export function presentPhoneNumber(row: Row) {
     telephony: {
       status: row.carrierProvisioningStatus,
       failureCode: row.carrierFailureCode,
+      routing,
     },
     createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString(),
   };
@@ -73,10 +170,27 @@ export function presentPhoneNumber(row: Row) {
 
 @Injectable()
 export class PhoneNumberService {
-  constructor(private readonly database: Database, private readonly encryption: EncryptionService) {}
+  constructor(
+    private readonly database: Database,
+    private readonly encryption: EncryptionService,
+    @Inject(CARRIER_CREDENTIAL_VERIFIER) private readonly carrierVerifier: CarrierCredentialVerifier,
+    private readonly smsProviders: SmsProviderRegistry,
+  ) {}
+
+  /** Whether SMS can be turned on for this number: the one capability source, never a provider name. */
+  private smsAvailable(provider: string, number: string | null): boolean {
+    return smsUsable(numberSmsCapabilities(this.smsProviders, provider, number));
+  }
+
+  private present(row: Row, routing?: PhoneNumberRouting) {
+    return presentPhoneNumber(row, routing, presentSmsCapability(this.smsProviders, row.provider, row.number));
+  }
 
   async list(orgId: string, query: PhoneNumberList) {
-    const filters: SQL[] = [eq(phoneNumbers.orgId, orgId), isNull(phoneNumbers.deletedAt)];
+    const filters: SQL[] = [eq(phoneNumbers.orgId, orgId)];
+    // Named lifecycles replace the not-removed filter: `releasing` and `release_blocked` are
+    // removed numbers, and the schema refuses `released`, so nothing released is ever listed.
+    filters.push(query.lifecycle ? inArray(phoneNumbers.lifecycle, query.lifecycle) : isNull(phoneNumbers.deletedAt));
     if (query.after) filters.push(lt(phoneNumbers.id, query.after));
     if (query.search) {
       const pattern = `%${query.search.replace(/[\\%_]/g, "\\$&")}%`;
@@ -84,7 +198,9 @@ export class PhoneNumberService {
     }
     const rows = await this.database.db.select().from(phoneNumbers).where(and(...filters))
       .orderBy(desc(phoneNumbers.id)).limit(query.limit + 1);
-    return { items: rows.slice(0, query.limit).map(presentPhoneNumber),
+    const page = rows.slice(0, query.limit);
+    const routing = await this.routingFor(page);
+    return { items: page.map((row) => this.present(row, routing.get(row.id))),
       nextCursor: rows.length > query.limit ? rows[query.limit - 1]!.id : null };
   }
 
@@ -93,7 +209,52 @@ export class PhoneNumberService {
       eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, id), isNull(phoneNumbers.deletedAt),
     ));
     if (!row) throw Errors.notFound("phone_number");
-    return presentPhoneNumber(row);
+    return this.present(row, (await this.routingFor([row])).get(row.id));
+  }
+
+  /**
+   * The SIP details a customer configures on their side, for the numbers whose carrier delivers
+   * calls as SIP (a customer's PBX, Exotel's trunk). One query per kind of fact, however many
+   * numbers: the host is the one the number's own SIP binding carries, and the trunk SID is the
+   * remote id of the trunk Acalys owns in the number's carrier account.
+   */
+  private async routingFor(rows: Row[]): Promise<Map<string, PhoneNumberRouting>> {
+    const result = new Map<string, PhoneNumberRouting>();
+    const sipDelivered = rows.filter((row) =>
+      telephonyProviderSpec(row.provider)?.routedByCustomer === true || carrierApplicationBinding(row.provider)?.sipRouted === true);
+    if (sipDelivered.length === 0) return result;
+
+    const bindingIds = [...new Set(sipDelivered.map((row) => row.telephonySipBindingId).filter((id): id is string => id !== null))];
+    const hosts = new Map<string, string>();
+    if (bindingIds.length > 0) {
+      for (const binding of await this.database.db.select({ id: livekitSipBindings.id, host: livekitSipBindings.sipEndpointHost })
+        .from(livekitSipBindings).where(inArray(livekitSipBindings.id, bindingIds))) {
+        hosts.set(binding.id, binding.host);
+      }
+    }
+    const trunkAccounts = [...new Set(sipDelivered
+      .filter((row) => carrierApplicationBinding(row.provider)?.sipRouted === true)
+      .map((row) => row.telephonyProviderAccountId).filter((id): id is string => id !== null))];
+    const trunks = new Map<string, string>();
+    if (trunkAccounts.length > 0) {
+      for (const application of await this.database.db.select({
+        accountId: telephonyCarrierApplications.telephonyProviderAccountId,
+        remoteId: telephonyCarrierApplications.remoteApplicationId,
+      }).from(telephonyCarrierApplications).where(and(
+        inArray(telephonyCarrierApplications.telephonyProviderAccountId, trunkAccounts),
+        isNull(telephonyCarrierApplications.deletedAt),
+      ))) {
+        if (application.remoteId) trunks.set(application.accountId, application.remoteId);
+      }
+    }
+    for (const row of sipDelivered) {
+      result.set(row.id, {
+        sipHost: row.telephonySipBindingId ? hosts.get(row.telephonySipBindingId) ?? null : null,
+        trunkSid: carrierApplicationBinding(row.provider)?.sipRouted === true && row.telephonyProviderAccountId
+          ? trunks.get(row.telephonyProviderAccountId) ?? null : null,
+      });
+    }
+    return result;
   }
 
   async register(orgId: string, input: ImportPhoneNumber, context: Context, rawKey: string) {
@@ -102,6 +263,70 @@ export class PhoneNumberService {
     // The digest detects drift without retaining the credential-bearing request body.
     const hash = requestHash(input);
     const route = `POST /dashboard/v1/phone-numbers:${context.principal.actorId}`;
+
+    // Completed retries replay before mutable catalogue state or any outbound carrier call.
+    const [replay] = await this.database.db.select().from(idempotencyKeys).where(and(
+      eq(idempotencyKeys.orgId, orgId),
+      eq(idempotencyKeys.route, route),
+      eq(idempotencyKeys.key, key),
+      sql`${idempotencyKeys.expiresAt} > clock_timestamp()`,
+    )).limit(1);
+    if (replay) {
+      if (replay.requestHash !== hash) {
+        throw Errors.conflict("IDEMPOTENCY_KEY_REUSED", "This key was used for a different registration.");
+      }
+      return replay.responseBody as ReturnType<typeof presentPhoneNumber>;
+    }
+
+    let inlineVerification: CarrierCredentialVerificationOutcome | undefined;
+    const inlineCredentials = importInlineCredentials(input);
+    if (inlineCredentials) {
+      const [catalogue] = await this.database.db.select({ enabled: providerCatalogEntries.enabled })
+        .from(providerCatalogEntries).where(and(
+          eq(providerCatalogEntries.kind, "phone"),
+          eq(providerCatalogEntries.providerKey, input.provider),
+        )).limit(1);
+      if (
+        catalogue?.enabled !== true
+        || !providerSupportsPhoneNumberRegistration(input.provider)
+        || !telephonySupports(input.provider, "credentialValidation")
+      ) {
+        throw Errors.conflict(
+          "PHONE_NUMBER_PROVIDER_UNAVAILABLE",
+          "This deployment has not certified phone-number registration for that provider.",
+        );
+      }
+      assertCarrierVerifierIsReal(this.carrierVerifier);
+      inlineVerification = await this.carrierVerifier.verify({
+        provider: input.provider,
+        credentials: inlineCredentials,
+      });
+      if (inlineVerification.outcome === "rejected") {
+        // Persist the authoritative verdict when these exact credentials already belong to an
+        // account. This commits before the registration itself is refused.
+        await this.database.db.transaction((tx) => recordMatchingTelephonyProviderAccountVerification(
+          tx,
+          this.encryption,
+          {
+            orgId,
+            provider: input.provider,
+            credentials: inlineCredentials,
+            verification: inlineVerification!,
+            actor: context.principal.authType === "session"
+              ? { type: "user", id: context.principal.actorId }
+              : { type: "api_key", id: context.principal.actorId },
+            requestId: context.requestId,
+            origin: "phone_number_registration",
+          },
+        ));
+        throw new ApiError(
+          422,
+          "TELEPHONY_PROVIDER_CREDENTIALS_REJECTED",
+          "The carrier rejected these credentials, so the phone number was not registered.",
+          { failureCode: inlineVerification.failureCode },
+        );
+      }
+    }
     try {
       return await this.database.db.transaction(async (tx) => {
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify([orgId, route, key])}, 0))`);
@@ -113,14 +338,34 @@ export class PhoneNumberService {
           if (prior.requestHash !== hash) throw Errors.conflict("IDEMPOTENCY_KEY_REUSED", "This key was used for a different registration.");
           return prior.responseBody as ReturnType<typeof presentPhoneNumber>;
         }
+        const [catalogue] = await tx.select({ enabled: providerCatalogEntries.enabled })
+          .from(providerCatalogEntries).where(and(
+            eq(providerCatalogEntries.kind, "phone"),
+            eq(providerCatalogEntries.providerKey, input.provider),
+          )).limit(1);
+        if (!providerSupportsPhoneNumberRegistration(input.provider) || catalogue?.enabled !== true) {
+          throw Errors.conflict(
+            "PHONE_NUMBER_PROVIDER_UNAVAILABLE",
+            "This deployment has not certified phone-number registration for that provider.",
+          );
+        }
+        const smsRequested = "smsEnabled" in input && input.smsEnabled;
+        if (smsRequested && !this.smsAvailable(input.provider, input.number)) {
+          throw Errors.conflict(
+            "PHONE_NUMBER_CAPABILITY_UNAVAILABLE",
+            "SMS is not available for this phone provider in the current deployment.",
+          );
+        }
         const [existing] = await tx.select({ id: phoneNumbers.id }).from(phoneNumbers).where(and(
           eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.number, input.number), isNull(phoneNumbers.deletedAt),
         ));
         if (existing) throw Errors.conflict("PHONE_NUMBER_EXISTS", "This number is already registered in this organization.");
+        const telephonyProviderAccountId = await this.resolveProviderAccount(
+          tx, orgId, input, context, inlineVerification,
+        );
         const id = newId("phoneNumber");
-        const encrypted = this.encryption.encrypt(JSON.stringify(phoneNumberSecret(input)), phoneNumberSecretAad(orgId, id));
         const [row] = await tx.insert(phoneNumbers).values({ id, orgId, provider: input.provider,
-          number: input.number, name: input.label, smsEnabled: input.provider === "twilio" && input.smsEnabled,
+          number: input.number, name: input.label, smsEnabled: smsRequested,
           registrationStatus: "requires_setup",
           /**
            * Written with the row, not after it.
@@ -131,15 +376,16 @@ export class PhoneNumberService {
            * was serialised.
            */
           carrierProvisioningStatus: "pending",
-          providerSecretCiphertext: encrypted.ciphertext,
-          providerSecretIv: encrypted.iv, providerSecretTag: encrypted.tag, providerSecretKeyVersion: encrypted.keyVersion,
+          telephonyProviderAccountId,
         }).returning();
-        const result = presentPhoneNumber(row!);
+        const result = this.present(row!);
         // A registered number is one Acalys is now responsible for answering, so the carrier
         // has to be told to send its calls here and the project's SIP configuration has to
         // exist. Enqueued in THIS transaction: a job without the number could not find it, and
         // a number without the job would sit unreachable with nothing scheduled to fix it.
         await this.enqueueTelephonyProvisioning(tx, orgId, id);
+        // A new caller ID for the account's outbound trunks, if it has any.
+        await enqueueOutboundTrunkRefreshForAccountTx(tx, orgId, telephonyProviderAccountId);
         await this.event(tx, context, orgId, id, "phone_number.registered");
         await tx.insert(idempotencyKeys).values({ id: newId("idempotency"), orgId, route, key, requestHash: hash,
           resourceType: "phone_number", resourceId: id, responseStatus: 201, responseBody: result,
@@ -166,11 +412,88 @@ export class PhoneNumberService {
     }
   }
 
+  /**
+   * The carrier account a new registration will authenticate through.
+   *
+   * Registration no longer writes a private credential envelope onto the number: that copy is
+   * what made every number a separate secret to rotate. A named account must be this
+   * organization's, active and of the same provider; inline credentials resolve to the account
+   * already holding exactly them, or a new one, in this same transaction.
+   */
+  private async resolveProviderAccount(
+    tx: Transaction,
+    orgId: string,
+    input: ImportPhoneNumber,
+    context: Context,
+    verification?: CarrierCredentialVerificationOutcome,
+  ): Promise<string> {
+    if (!telephonySupports(input.provider, "carrierAccount")) {
+      // Only reachable if import is enabled for a provider before its carrier accounts are.
+      throw Errors.conflict(
+        "PHONE_NUMBER_PROVIDER_UNAVAILABLE",
+        "This deployment has not certified phone-number registration for that provider.",
+      );
+    }
+    if ("providerAccountId" in input && input.providerAccountId !== undefined) {
+      const account = await lockTelephonyProviderAccountForUse(tx, {
+        orgId, accountId: input.providerAccountId, provider: input.provider,
+      });
+      // Also the answer for another organization's id, so ids cannot be probed across tenants.
+      if (!account) throw Errors.notFound("telephony_provider_account");
+      if (account.verificationStatus === "failed") {
+        throw Errors.conflict(
+          "TELEPHONY_PROVIDER_ACCOUNT_CREDENTIALS_FAILED",
+          "The selected carrier account has failed credential verification. Rotate or verify it before use.",
+        );
+      }
+      return account.id;
+    }
+    const credentials = importInlineCredentials(input);
+    if (!credentials) {
+      throw Errors.validation({ providerAccountId: "Provide providerAccountId or this provider's credentials." });
+    }
+    const { accountId, verificationStatus } = await adoptTelephonyProviderAccount(tx, this.encryption, {
+      orgId,
+      provider: input.provider,
+      credentials,
+      actor: context.principal.authType === "session"
+        ? { type: "user", id: context.principal.actorId }
+        : { type: "api_key", id: context.principal.actorId },
+      requestId: context.requestId,
+      origin: "phone_number_registration",
+      verification,
+    });
+    if (verificationStatus === "failed") {
+      throw Errors.conflict(
+        "TELEPHONY_PROVIDER_ACCOUNT_CREDENTIALS_FAILED",
+        "The matching carrier account has failed credential verification. Rotate or verify it before use.",
+      );
+    }
+    return accountId;
+  }
+
   async update(orgId: string, id: string, input: UpdatePhoneNumber, revision: number, context: Context) {
     return this.database.db.transaction(async (tx) => {
       const row = await this.lock(tx, orgId, id, revision);
-      if (input.smsEnabled !== undefined && row.provider !== "twilio") {
-        throw Errors.validation({ smsEnabled: "SMS configuration is supported only for Twilio registrations." });
+      // Turning SMS off is always a no-op-safe write; turning it on needs an implemented SMS
+      // capability for the number's provider, country and sender class, and an operator-enabled
+      // catalogue row.
+      if (input.smsEnabled === true) {
+        const [catalogue] = await tx.select({ enabled: providerCatalogEntries.enabled })
+          .from(providerCatalogEntries).where(and(
+            eq(providerCatalogEntries.kind, "phone"),
+            eq(providerCatalogEntries.providerKey, row.provider),
+          )).limit(1);
+        if (!this.smsAvailable(row.provider, row.number) || catalogue?.enabled !== true) {
+          throw Errors.conflict(
+            "PHONE_NUMBER_CAPABILITY_UNAVAILABLE",
+            "SMS is not available for this phone provider in the current deployment.",
+          );
+        }
+      }
+
+      if (input.fallbackDestination && input.fallbackDestination !== row.fallbackDestination) {
+        await this.assertFallbackDestination(tx, orgId, row, input.fallbackDestination);
       }
 
       const routing = input.inboundTarget
@@ -205,9 +528,13 @@ export class PhoneNumberService {
        * enqueueing on it would put two provider round trips behind every rename. Routing is
        * the field that turns a number into one Acalys must be able to answer.
        */
-      if (input.inboundTarget) await this.enqueueTelephonyProvisioning(tx, orgId, id);
+      // Turning SMS on or off changes who handles the number's texts. Re-converged WITHOUT the
+      // number going back to `pending`: its voice configuration (what calls are judged ready by)
+      // is unchanged, so calls keep flowing while the job sets or takes back the SMS route.
+      const smsChanged = input.smsEnabled !== undefined && input.smsEnabled !== row.smsEnabled;
+      if (input.inboundTarget || smsChanged) await this.enqueueTelephonyProvisioning(tx, orgId, id);
       await this.event(tx, context, orgId, id, "phone_number.updated");
-      return presentPhoneNumber(next!);
+      return this.present(next!);
     });
   }
 
@@ -361,24 +688,95 @@ export class PhoneNumberService {
   async remove(orgId: string, id: string, revision: number, context: Context) {
     await this.database.db.transaction(async (tx) => {
       const row = await this.lock(tx, orgId, id, revision);
-      if (row.registrationStatus !== "requires_setup") {
-        throw Errors.conflict("PHONE_NUMBER_RELEASE_REQUIRED", "This existing endpoint must be released through its provider before removal.");
-      }
       // Header values are secret material of the same kind as the carrier credentials, so
       // removal erases them too. A soft delete leaves the row in place, and ON DELETE CASCADE
       // never fires for it -- header ciphertext would otherwise outlive the registration that
       // gave it meaning, with nothing left able to read or rotate it.
       await tx.delete(phoneNumberServerHeaders)
         .where(and(eq(phoneNumberServerHeaders.orgId, orgId), eq(phoneNumberServerHeaders.phoneNumberId, id)));
-      await tx.update(phoneNumbers).set({ deletedAt: sql`clock_timestamp()`, updatedAt: sql`clock_timestamp()`,
-        revision: row.revision + 1, providerSecretCiphertext: null, providerSecretIv: null,
-        providerSecretTag: null, providerSecretKeyVersion: null,
+      await tx.update(phoneNumbers).set({
+        deletedAt: sql`clock_timestamp()`,
+        deletionRequestedAt: sql`clock_timestamp()`,
+        updatedAt: sql`clock_timestamp()`,
+        revision: row.revision + 1,
+        // The carrier credential is intentionally retained. The deprovision worker needs it to
+        // clear and read back the remote route, and migration 0102 refuses erase-first deletion.
+        carrierProvisioningStatus: "pending",
+        carrierFailureCode: null,
         // The configuration is released with the registration: a detached credential can then
         // be deleted, and a removed number stops holding a route to a live Assistant.
         server: DEFAULT_PHONE_NUMBER_SERVER, serverCredentialId: null,
         inboundAssistantId: null, inboundSquadId: null, fallbackDestination: "",
       }).where(and(eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, id)));
+      // Provider outages can outlast an ordinary provisioning retry window. Keep teardown
+      // authority durable for roughly the full bounded-backoff horizon before operator review.
+      await this.enqueueTelephonyJob(tx, orgId, id, TELEPHONY_NUMBER_DEPROVISION_JOB_KIND, 100);
+      // The number stops being a caller ID; the account's last number tears its trunks down.
+      if (row.telephonyProviderAccountId) {
+        await enqueueOutboundTrunkRefreshForAccountTx(tx, orgId, row.telephonyProviderAccountId);
+      }
       await this.event(tx, context, orgId, id, "phone_number.deleted");
+    });
+  }
+
+  /**
+   * Refuse, at save time, a fallback that could never be used (T7 slice 2a).
+   *
+   * Itself or another of the organization's own numbers would loop (the call-time gate skips any
+   * Acalys number anyway, so saving one would only look configured), and a blocked range is the
+   * toll-fraud target the outbound policy refuses everywhere. Whether outbound calling is enabled
+   * and the country allowed is NOT decided here: that policy can change, and is checked when a
+   * call is actually forwarded.
+   */
+  private async assertFallbackDestination(tx: Transaction, orgId: string, row: Row, destination: string): Promise<void> {
+    if (destination === row.number) {
+      throw Errors.validation({ fallbackDestination: "A number cannot fall back to itself." });
+    }
+    if (isEmergencyNumber(destination)) {
+      throw Errors.validation({ fallbackDestination: "Acalys is not an emergency-calling service and does not forward callers to emergency numbers." });
+    }
+    if (BLOCKED_DESTINATION_PREFIXES.some((prefix) => destination.startsWith(prefix))) {
+      throw Errors.validation({ fallbackDestination: "This destination is in a range Acalys does not dial." });
+    }
+    const [own] = await tx.select({ id: phoneNumbers.id }).from(phoneNumbers).where(and(
+      eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.number, destination), isNull(phoneNumbers.deletedAt),
+    )).limit(1);
+    if (own) {
+      throw Errors.validation({
+        fallbackDestination: "This is another of your numbers on Acalys; a fallback must reach a person outside Acalys.",
+      });
+    }
+  }
+
+  /**
+   * Try a stuck release again, after its owner has fixed the cause.
+   *
+   * Only a `release_blocked` number: one still `releasing` is already being retried, and asking
+   * twice would queue a second teardown racing the first. Clearing the failure moves it back to
+   * `releasing` (the trigger records that) in the same transaction that queues the attempt.
+   */
+  async retryRelease(orgId: string, id: string, context: Context) {
+    return this.database.db.transaction(async (tx) => {
+      const [row] = await tx.select().from(phoneNumbers).where(and(
+        eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, id),
+        inArray(phoneNumbers.lifecycle, ["releasing", "release_blocked"]),
+      )).for("update");
+      if (!row) throw Errors.notFound("phone_number");
+      if (row.lifecycle !== "release_blocked") {
+        throw new ApiError(409, "PHONE_NUMBER_RELEASE_NOT_BLOCKED", "This number's release is already in progress.");
+      }
+      const queued = await requeueBlockedReleasesTx(tx, orgId, { numberId: id });
+      if (queued.length === 0) {
+        throw new ApiError(409, "PHONE_NUMBER_RELEASE_NOT_BLOCKED", "This number's release is already in progress.");
+      }
+      const [next] = await tx.select().from(phoneNumbers)
+        .where(and(eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, id)));
+      await tx.insert(auditEvents).values({ id: newId("audit"), orgId,
+        actorType: context.principal.authType === "session" ? "user" : "api_key",
+        actorId: context.principal.actorId, action: "phone_number.release_retried", resourceType: "phone_number",
+        resourceId: id, requestId: context.requestId, metadata: { previousCode: row.releaseFailureCode },
+      });
+      return this.present(next!);
     });
   }
 
@@ -394,10 +792,20 @@ export class PhoneNumberService {
    * row this method's transaction commits is the row the response is rendered from.
    */
   private async enqueueTelephonyProvisioning(tx: Transaction, orgId: string, id: string): Promise<void> {
+    await this.enqueueTelephonyJob(tx, orgId, id, TELEPHONY_NUMBER_PROVISION_JOB_KIND);
+  }
+
+  private async enqueueTelephonyJob(
+    tx: Transaction,
+    orgId: string,
+    id: string,
+    kind: string,
+    maxAttempts = 8,
+  ): Promise<void> {
     await tx.execute(sql`
       INSERT INTO durable_jobs (id, org_id, kind, payload, max_attempts)
-      VALUES (${newId("durableJob")}, ${orgId}, ${TELEPHONY_NUMBER_PROVISION_JOB_KIND},
-              ${JSON.stringify({ phoneNumberId: id })}::jsonb, 8)
+      VALUES (${newId("durableJob")}, ${orgId}, ${kind},
+              ${JSON.stringify({ phoneNumberId: id })}::jsonb, ${maxAttempts})
     `);
   }
 

@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import type { RuntimeServerConfigStored } from "../../modules/assistants/runtime-server.schemas.js";
 import { DEFAULT_PHONE_NUMBER_SERVER, type PhoneNumberServerStored } from "../../modules/phone-numbers/phone-number-server.schemas.js";
 import { DEFAULT_CAMPAIGN_SERVER, type CampaignServerStored } from "../../modules/campaigns/campaign-server.schemas.js";
+import type { CampaignCallTimeWindow } from "../../modules/campaigns/campaign-call-time-window.js";
 import {
   bigint,
   boolean,
@@ -271,6 +272,57 @@ export const providerCatalogEntries = pgTable(
   (table) => [
     uniqueIndex("provider_catalog_kind_key_uidx").on(table.kind, table.providerKey),
     index("provider_catalog_kind_order_idx").on(table.kind, table.enabled, table.sortOrder),
+  ],
+);
+
+/**
+ * Tenant-owned carrier identity and encrypted credentials.
+ *
+ * Phone-number rows intentionally do not reference this table yet. The next checkpoint owns
+ * migration away from their duplicated credential envelopes; landing both concerns in one
+ * migration would make a credential backfill impossible to roll back independently.
+ */
+export const telephonyProviderAccounts = pgTable(
+  "telephony_provider_accounts",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    deletedByUserId: text("deleted_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    providerKey: text("provider_key").notNull(),
+    catalogKind: text("catalog_kind").$type<"phone">().notNull().default("phone"),
+    name: text("name").notNull(),
+    normalizedName: text("normalized_name").notNull(),
+    secretCiphertext: text("secret_ciphertext"),
+    secretIv: text("secret_iv"),
+    secretTag: text("secret_tag"),
+    encryptionKeyVersion: integer("encryption_key_version"),
+    secretVersion: integer("secret_version").notNull().default(1),
+    /** Provider credential schema version the document was written under (0105). */
+    credentialSchemaVersion: integer("credential_schema_version").notNull().default(1),
+    verificationStatus: text("verification_status").$type<"unverified" | "verified" | "failed">().notNull().default("unverified"),
+    verifiedAt: timestamp("verified_at", { withTimezone: true, mode: "date" }),
+    verificationCheckedAt: timestamp("verification_checked_at", { withTimezone: true, mode: "date" }),
+    verificationFailureCode: text("verification_failure_code"),
+    verificationNextAllowedAt: timestamp("verification_next_allowed_at", { withTimezone: true, mode: "date" }),
+    secretRotatedAt: timestamp("secret_rotated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.catalogKind, table.providerKey],
+      foreignColumns: [providerCatalogEntries.kind, providerCatalogEntries.providerKey],
+      name: "telephony_provider_accounts_catalog_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    unique("telephony_provider_accounts_org_id_id_provider_uidx")
+      .on(table.orgId, table.id, table.providerKey),
+    uniqueIndex("telephony_provider_accounts_org_provider_name_uidx")
+      .on(table.orgId, table.providerKey, table.normalizedName)
+      .where(sql`${table.deletedAt} is null`),
+    index("telephony_provider_accounts_org_created_idx")
+      .on(table.orgId, table.createdAt, table.id)
+      .where(sql`${table.deletedAt} is null`),
   ],
 );
 
@@ -1024,6 +1076,12 @@ export const assistantVersions = pgTable(
   ],
 );
 
+export const PHONE_NUMBER_LIFECYCLES = [
+  "connecting", "active", "action_required", "failing",
+  "releasing", "release_blocked", "released", "unmanaged",
+] as const;
+export type PhoneNumberLifecycle = typeof PHONE_NUMBER_LIFECYCLES[number];
+
 export const phoneNumbers = pgTable(
   "phone_numbers",
   {
@@ -1077,14 +1135,62 @@ export const phoneNumbers = pgTable(
     carrierObservedRevision: text("carrier_observed_revision"),
     carrierFailureCode: text("carrier_failure_code"),
     carrierReconciledAt: timestamp("carrier_reconciled_at", { withTimezone: true, mode: "date" }),
+    /** Exact routes last observed after provisioning; teardown ownership survives base URL rotation. */
+    carrierOwnedVoiceUrl: text("carrier_owned_voice_url"),
+    carrierOwnedConnectionId: text("carrier_owned_connection_id"),
+    carrierOwnedStatusCallback: text("carrier_owned_status_callback"),
+    /** The SmsUrl Acalys read back after turning SMS on (0143); null when SMS routing is not ours. */
+    carrierOwnedSmsUrl: text("carrier_owned_sms_url"),
+    /** Frozen provider identity used by durable teardown; the database owns its FK. */
+    telephonySipBindingId: text("telephony_sip_binding_id"),
+    /** Soft-delete intent. Provider credentials remain until deprovisionedAt is committed. */
+    deletionRequestedAt: timestamp("deletion_requested_at", { withTimezone: true, mode: "date" }),
+    deprovisionedAt: timestamp("deprovisioned_at", { withTimezone: true, mode: "date" }),
     providerSecretCiphertext: text("provider_secret_ciphertext"),
     providerSecretIv: text("provider_secret_iv"),
     providerSecretTag: text("provider_secret_tag"),
     providerSecretKeyVersion: integer("provider_secret_key_version"),
+    /**
+     * The carrier account this registration authenticates through (0104). Mutually exclusive
+     * with the legacy `providerSecret*` envelope, written once, and retained after deletion so
+     * teardown still reaches the account that configured the carrier.
+     */
+    telephonyProviderAccountId: text("telephony_provider_account_id"),
     deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    /** Closed code of the last unfinished teardown attempt (0139); cleared when released. */
+    releaseFailureCode: text("release_failure_code"),
+    /** Whether the teardown job retries by itself; false needs a person (`release_blocked`). */
+    releaseFailureRetryable: boolean("release_failure_retryable"),
+    /**
+     * The number's lifecycle, GENERATED by the database from the columns above (0139) and never
+     * written. Deriving it is what keeps it from disagreeing with the state it names.
+     */
+    lifecycle: text("lifecycle").$type<PhoneNumberLifecycle>().notNull()
+      .generatedAlwaysAs(sql`CASE
+      WHEN deprovisioned_at IS NOT NULL THEN 'released'
+      WHEN deleted_at IS NOT NULL AND deletion_requested_at IS NULL THEN 'released'
+      WHEN deletion_requested_at IS NOT NULL AND release_failure_retryable = false THEN 'release_blocked'
+      WHEN deletion_requested_at IS NOT NULL THEN 'releasing'
+      WHEN registration_status = 'legacy' THEN 'unmanaged'
+      WHEN carrier_provisioning_status = 'ready' THEN 'active'
+      WHEN carrier_provisioning_status = 'requires_setup' THEN 'action_required'
+      WHEN carrier_provisioning_status = 'failed' THEN 'failing'
+      ELSE 'connecting'
+    END`),
     ...timestamps,
   },
   (table) => [
+    foreignKey({
+      columns: [table.orgId, table.telephonyProviderAccountId, table.provider],
+      foreignColumns: [
+        telephonyProviderAccounts.orgId,
+        telephonyProviderAccounts.id,
+        telephonyProviderAccounts.providerKey,
+      ],
+      name: "phone_numbers_telephony_provider_account_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    index("phone_numbers_telephony_provider_account_idx").on(table.telephonyProviderAccountId)
+      .where(sql`${table.telephonyProviderAccountId} IS NOT NULL`),
     // Tenancy is structural: a composite key cannot be pointed at another organization's
     // Assistant, Squad or credential, and RESTRICT refuses a hard delete rather than
     // silently unrouting a number that is still ringing.
@@ -1116,8 +1222,24 @@ export const phoneNumbers = pgTable(
       .where(sql`${table.inboundAssistantId} IS NOT NULL`),
     index("phone_numbers_inbound_squad_idx").on(table.orgId, table.inboundSquadId)
       .where(sql`${table.inboundSquadId} IS NOT NULL`),
+    index("phone_numbers_telephony_sip_binding_idx").on(table.telephonySipBindingId)
+      .where(sql`${table.telephonySipBindingId} IS NOT NULL`),
+    index("phone_numbers_deprovision_pending_idx").on(table.deletionRequestedAt, table.id)
+      .where(sql`${table.deletionRequestedAt} IS NOT NULL AND ${table.deprovisionedAt} IS NULL`),
   ],
 );
+
+/** Every lifecycle change of a phone number, written by trigger (0139) and relayed by the worker. */
+export const phoneNumberLifecycleTransitions = pgTable("phone_number_lifecycle_transitions", {
+  id: bigint("id", { mode: "number" }).primaryKey().generatedByDefaultAsIdentity(),
+  orgId: text("org_id").notNull(),
+  phoneNumberId: text("phone_number_id").notNull(),
+  fromState: text("from_state").$type<PhoneNumberLifecycle>(),
+  toState: text("to_state").$type<PhoneNumberLifecycle>().notNull(),
+  code: text("code"),
+  occurredAt: timestamp("occurred_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  relayedAt: timestamp("relayed_at", { withTimezone: true, mode: "date" }),
+});
 
 /**
  * Encrypted Server URL header VALUES for a phone number.
@@ -1185,6 +1307,21 @@ export const calls = pgTable(
      */
     runtimeRehydratedAt: timestamp("runtime_rehydrated_at", { withTimezone: true, mode: "date" }),
     phoneNumberId: text("phone_number_id").references(() => phoneNumbers.id, { onDelete: "restrict" }),
+    /**
+     * Versioned carrier/media identity selected once for a phone Call. NULL on web Calls,
+     * pre-0107 history, and an outbound Call that is still waiting in `scheduled`.
+     */
+    telephonySnapshotVersion: integer("telephony_snapshot_version"),
+    telephonyProvider: text("telephony_provider"),
+    telephonyCredentialSource: text("telephony_credential_source")
+      .$type<"provider_account" | "legacy_phone_number">(),
+    telephonyProviderAccountId: text("telephony_provider_account_id"),
+    /** Carrier credential generation at admission; never encryption material or a key version. */
+    telephonyProviderSecretVersion: integer("telephony_provider_secret_version"),
+    /** Carrier-signed From for inbound; registered source number for outbound. */
+    callerNumber: text("caller_number"),
+    /** LiveKit project/binding selected for the call's SIP media path. */
+    telephonySipBindingId: text("telephony_sip_binding_id"),
     customer: jsonb("customer").$type<Record<string, unknown> | null>(),
     assistantOverrides: jsonb("assistant_overrides").$type<Record<string, unknown>>().notNull().default({}),
     artifactVariableValues: jsonb("artifact_variable_values").$type<Record<string, unknown> | null>(),
@@ -1199,6 +1336,10 @@ export const calls = pgTable(
     answerDetectionSource: text("answer_detection_source"),
     answerDetectionConfidence: real("answer_detection_confidence"),
     answerDetectionAt: timestamp("answer_detection_at", { withTimezone: true, mode: "date" }),
+    /** Automatic voicemail detection's facts, recorded with its verdict (0111). */
+    voicemailDetectionReason: text("voicemail_detection_reason"),
+    voicemailBeepObserved: boolean("voicemail_beep_observed"),
+    voicemailDeliveryOutcome: text("voicemail_delivery_outcome"),
     startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }),
     endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),
     ...timestamps,
@@ -1207,6 +1348,19 @@ export const calls = pgTable(
     index("calls_org_created_idx").on(table.orgId, table.createdAt),
     index("calls_org_assistant_created_idx").on(table.orgId, table.assistantId, table.createdAt),
     index("calls_org_status_created_idx").on(table.orgId, table.status, table.createdAt),
+    foreignKey({
+      columns: [table.orgId, table.telephonyProviderAccountId, table.telephonyProvider],
+      foreignColumns: [
+        telephonyProviderAccounts.orgId,
+        telephonyProviderAccounts.id,
+        telephonyProviderAccounts.providerKey,
+      ],
+      name: "calls_telephony_provider_account_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    index("calls_telephony_provider_account_idx").on(table.telephonyProviderAccountId)
+      .where(sql`${table.telephonyProviderAccountId} IS NOT NULL`),
+    index("calls_telephony_sip_binding_idx").on(table.telephonySipBindingId)
+      .where(sql`${table.telephonySipBindingId} IS NOT NULL`),
     check(
       "calls_target_identity_chk",
       sql`(${table.targetKind} = 'assistant' AND ${table.squadId} IS NULL) OR (${table.targetKind} = 'squad' AND ${table.squadId} IS NOT NULL)`,
@@ -1451,7 +1605,7 @@ export const livekitSipBindings = pgTable(
     observedRevision: text("observed_revision"),
 
     status: text("status").$type<
-      "pending" | "provisioning" | "ready" | "degraded" | "delete_pending" | "failed"
+      "pending" | "provisioning" | "ready" | "degraded" | "delete_pending" | "deleted" | "failed"
     >().notNull().default("pending"),
     failureCode: text("failure_code"),
     failureMessage: text("failure_message"),
@@ -1472,6 +1626,147 @@ export const livekitSipBindings = pgTable(
       .on(table.status, table.lastReconciledAt)
       .where(sql`${table.retiredAt} IS NULL`),
     index("livekit_sip_bindings_org_idx").on(table.orgId).where(sql`${table.orgId} IS NOT NULL`),
+  ],
+);
+
+/** An additional inbound trunk trusting a carrier by source address; see migration 0127. */
+export const livekitSipIpTrunks = pgTable("livekit_sip_ip_trunks", {
+  id: text("id").primaryKey(),
+  sipBindingId: text("sip_binding_id").notNull().references(() => livekitSipBindings.id, { onDelete: "restrict" }),
+  trustKey: text("trust_key").notNull(),
+  desiredRevision: text("desired_revision").notNull(),
+  observedRevision: text("observed_revision"),
+  status: text("status").$type<"pending" | "provisioning" | "ready" | "degraded" | "failed" | "retired">().notNull().default("pending"),
+  failureCode: text("failure_code"),
+  remoteTrunkId: text("remote_trunk_id"),
+  remoteDispatchRuleId: text("remote_dispatch_rule_id"),
+  lastReconciledAt: timestamp("last_reconciled_at", { withTimezone: true, mode: "date" }),
+  retiredAt: timestamp("retired_at", { withTimezone: true, mode: "date" }),
+  ...timestamps,
+});
+
+/**
+ * A caller ringing in a trunk-first LiveKit room, recorded by the runtime worker and decided by
+ * the control plane's admitter (0130). A request, never evidence: the admitter re-reads the SIP
+ * participant from LiveKit before deciding.
+ */
+export const sipTrunkFirstArrivals = pgTable("sip_trunk_first_arrivals", {
+  id: text("id").primaryKey(),
+  ipTrunkId: text("ip_trunk_id").notNull().references(() => livekitSipIpTrunks.id, { onDelete: "restrict" }),
+  roomName: text("room_name").notNull(),
+  jobId: text("job_id").notNull(),
+  state: text("state").$type<"pending" | "admitting" | "admitted" | "refused">().notNull().default("pending"),
+  outcomeCode: text("outcome_code"),
+  admissionId: text("admission_id"),
+  attempts: integer("attempts").notNull().default(0),
+  leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, mode: "date" }),
+  receivedAt: timestamp("received_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  settledAt: timestamp("settled_at", { withTimezone: true, mode: "date" }),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+}, (table) => [uniqueIndex("sip_trunk_first_arrivals_room_uidx").on(table.roomName)]);
+
+/**
+ * Single-use callback nonces for carriers whose signature does not cover the body (0128).
+ * Each nonce is bound to a digest of the first request that carried it; no body is kept.
+ */
+export const carrierWebhookNonces = pgTable(
+  "carrier_webhook_nonces",
+  {
+    provider: text("provider").notNull(),
+    accountIdentifier: text("account_identifier").notNull(),
+    nonce: text("nonce").notNull(),
+    requestDigest: text("request_digest").notNull(),
+    firstSeenAt: timestamp("first_seen_at", { withTimezone: true, mode: "date" }).notNull(),
+    retainUntil: timestamp("retain_until", { withTimezone: true, mode: "date" }).notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.provider, table.accountIdentifier, table.nonce], name: "carrier_webhook_nonces_pkey" }),
+  ],
+);
+
+/**
+ * One outbound SIP path: a tenant carrier account joined to one LiveKit project (0108).
+ *
+ * Desired and observed state for the carrier trunk and credential list in the customer's carrier
+ * account and the LiveKit outbound trunk, plus the Acalys-generated SIP credential they share.
+ */
+export const telephonyOutboundTrunkBindings = pgTable(
+  "telephony_outbound_trunk_bindings",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    providerKey: text("provider_key").notNull(),
+    telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
+    projectSource: text("project_source").$type<"platform" | "organization">().notNull(),
+    projectCredentialId: text("project_credential_id"),
+    projectServerUrl: text("project_server_url").notNull(),
+    carrierDomainName: text("carrier_domain_name").notNull(),
+    sipPasswordCiphertext: text("sip_password_ciphertext"),
+    sipPasswordIv: text("sip_password_iv"),
+    sipPasswordTag: text("sip_password_tag"),
+    sipPasswordKeyVersion: integer("sip_password_key_version"),
+    secretGeneration: integer("secret_generation").notNull().default(1),
+    carrierSecretGeneration: integer("carrier_secret_generation"),
+    livekitSecretGeneration: integer("livekit_secret_generation"),
+    desiredRevision: text("desired_revision").notNull(),
+    observedRevision: text("observed_revision"),
+    status: text("status").$type<
+      "pending" | "provisioning" | "ready" | "degraded" | "failed" | "deprovisioning" | "deleted"
+    >().notNull().default("pending"),
+    failureCode: text("failure_code"),
+    carrierTrunkSid: text("carrier_trunk_sid"),
+    carrierCredentialListSid: text("carrier_credential_list_sid"),
+    livekitTrunkId: text("livekit_trunk_id"),
+    lastReconciledAt: timestamp("last_reconciled_at", { withTimezone: true, mode: "date" }),
+    deprovisionRequestedAt: timestamp("deprovision_requested_at", { withTimezone: true, mode: "date" }),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.orgId, table.telephonyProviderAccountId, table.providerKey],
+      foreignColumns: [
+        telephonyProviderAccounts.orgId,
+        telephonyProviderAccounts.id,
+        telephonyProviderAccounts.providerKey,
+      ],
+      name: "telephony_outbound_trunk_bindings_account_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
+    uniqueIndex("telephony_outbound_trunk_bindings_domain_uidx").on(table.carrierDomainName)
+      .where(sql`provider_key = 'twilio'`),
+    index("telephony_outbound_trunk_bindings_org_idx").on(table.orgId, table.createdAt),
+  ],
+);
+
+export const telephonyCarrierApplications = pgTable(
+  "telephony_carrier_applications",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    providerKey: text("provider_key").$type<"telnyx" | "plivo" | "vobiz">().notNull(),
+    telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
+    desiredRevision: text("desired_revision").notNull(),
+    observedRevision: text("observed_revision"),
+    status: text("status").$type<
+      "pending" | "provisioning" | "ready" | "degraded" | "failed" | "deprovisioning" | "deleted"
+    >().notNull().default("pending"),
+    failureCode: text("failure_code"),
+    remoteApplicationId: text("remote_application_id"),
+    lastReconciledAt: timestamp("last_reconciled_at", { withTimezone: true, mode: "date" }),
+    deprovisionRequestedAt: timestamp("deprovision_requested_at", { withTimezone: true, mode: "date" }),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.orgId, table.telephonyProviderAccountId, table.providerKey],
+      foreignColumns: [
+        telephonyProviderAccounts.orgId,
+        telephonyProviderAccounts.id,
+        telephonyProviderAccounts.providerKey,
+      ],
+      name: "telephony_carrier_applications_account_fk",
+    }).onUpdate("restrict").onDelete("restrict"),
   ],
 );
 
@@ -1497,6 +1792,12 @@ export const runtimeSessions = pgTable(
      */
     sipBindingId: text("sip_binding_id")
       .references(() => livekitSipBindings.id, { onDelete: "restrict", onUpdate: "restrict" }),
+    /**
+     * How a SIP call reached its room (0130): `room_token`, a room Acalys froze before the
+     * carrier answered, or `trunk_first`, the room LiveKit's trunk-first rule made, admitted
+     * while the caller was still ringing. NULL exactly when `sipBindingId` is.
+     */
+    sipCarriage: text("sip_carriage").$type<"room_token" | "trunk_first">(),
     providerAgentDispatchId: text("provider_agent_dispatch_id"),
     state: runtimeSessionStateEnum("state").notNull(),
     provisionAttempt: integer("provision_attempt").notNull().default(1),
@@ -1524,6 +1825,617 @@ export const runtimeSessions = pgTable(
     index("runtime_sessions_org_call_idx").on(table.orgId, table.callId),
     index("runtime_sessions_state_updated_idx").on(table.state, table.updatedAt),
     index("runtime_sessions_execution_lease_idx").on(table.executionLeaseExpiresAt).where(sql`${table.state} = 'active'`),
+  ],
+);
+
+/** Operator-set outbound calling policy per organization (0110). Absent or disabled refuses. */
+export const organizationOutboundCallingPolicies = pgTable("organization_outbound_calling_policies", {
+  orgId: text("org_id").primaryKey().references(() => organizations.id, { onDelete: "cascade" }),
+  enabled: boolean("enabled").notNull().default(false),
+  allowedCountryCodes: text("allowed_country_codes").array().notNull(),
+  callsPerMinute: integer("calls_per_minute").notNull().default(10),
+  dailyMinutesCap: integer("daily_minutes_cap").notNull().default(60),
+  /** SMS is off until an operator turns it on (0143), independently of outbound calling. */
+  smsEnabled: boolean("sms_enabled").notNull().default(false),
+  /** Outbound messages per UTC day, counted from the message log. */
+  smsDailyCap: integer("sms_daily_cap").notNull().default(100),
+  updatedBy: text("updated_by").notNull(),
+  ...timestamps,
+});
+
+export type SmsMessageState =
+  | "requested" | "outcome_unknown" | "queued" | "sent" | "delivered" | "undelivered" | "failed" | "received";
+
+/**
+ * A sending identity for SMS (0146): an E.164 number, a short code or an alphanumeric sender id.
+ * Phone-linked rows are projected from `phone_numbers.sms_enabled` by trigger; `phoneNumberId` is
+ * absent for a sender that is not one of the organization's numbers.
+ */
+export const messagingEndpoints = pgTable("messaging_endpoints", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  kind: text("kind").$type<"e164" | "alphanumeric" | "short_code">().notNull(),
+  address: text("address").notNull(),
+  country: text("country"),
+  provider: text("provider").notNull(),
+  telephonyProviderAccountId: text("telephony_provider_account_id"),
+  providerResourceId: text("provider_resource_id"),
+  phoneNumberId: text("phone_number_id"),
+  senderClass: text("sender_class")
+    .$type<"long_code" | "10dlc" | "toll_free" | "short_code" | "alphanumeric" | "dlt_header" | "unknown">().notNull(),
+  active: boolean("active").notNull().default(true),
+  /** Set (0148) on every endpoint that existed before US registration enforcement; null for later ones. */
+  complianceGrandfatheredAt: timestamp("compliance_grandfathered_at", { withTimezone: true, mode: "date" }),
+  /** The binding (0149) the sender's inbound texts reach Acalys through, for providers that route by one. */
+  providerBindingId: text("provider_binding_id"),
+  /** Whether that route is Acalys', as last read back (0149); `unverified` until examined. */
+  inboundRouteStatus: text("inbound_route_status").$type<InboundRouteStatus>().notNull().default("unverified"),
+  inboundRouteResourceId: text("inbound_route_resource_id"),
+  inboundRouteFailureCode: text("inbound_route_failure_code"),
+  inboundRouteCheckedAt: timestamp("inbound_route_checked_at", { withTimezone: true, mode: "date" }),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+});
+
+export type InboundRouteStatus = "unverified" | "pending" | "confirmed" | "failed" | "removed";
+
+/**
+ * An object Acalys owns in a provider account for messaging (0149): a Telnyx messaging profile.
+ * Converged by owned name, `ready` only on read-back; its id is in the inbound webhook path.
+ */
+export const messagingProviderBindings = pgTable("messaging_provider_bindings", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  provider: text("provider").notNull(),
+  telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
+  bindingType: text("binding_type").$type<"messaging_profile">().notNull(),
+  remoteId: text("remote_id"),
+  desiredRevision: text("desired_revision").notNull(),
+  observedRevision: text("observed_revision"),
+  status: text("status").$type<"pending" | "provisioning" | "ready" | "degraded" | "failed" | "deprovisioning" | "deleted">()
+    .notNull().default("pending"),
+  failureCode: text("failure_code"),
+  lastReconciledAt: timestamp("last_reconciled_at", { withTimezone: true, mode: "date" }),
+  deprovisionRequestedAt: timestamp("deprovision_requested_at", { withTimezone: true, mode: "date" }),
+  deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+});
+
+/** Provider webhook events processed once (0149), by the id the provider signed. */
+export const messagingWebhookReceipts = pgTable("messaging_webhook_receipts", {
+  provider: text("provider").notNull(),
+  scopeId: text("scope_id").notNull(),
+  eventId: text("event_id").notNull(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  receivedAt: timestamp("received_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+}, (table) => [primaryKey({ columns: [table.provider, table.scopeId, table.eventId] })]);
+
+/** One SMS sent or received on an organization endpoint (0143, 0146). `body` is cleared at retention. */
+export const smsMessages = pgTable("sms_messages", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  /** The number the endpoint is, when it is one; null for an alphanumeric or short-code sender. */
+  phoneNumberId: text("phone_number_id"),
+  /** The sending identity (0146); null only on rows no endpoint backfill could attribute. */
+  endpointId: text("endpoint_id"),
+  direction: text("direction").$type<"outbound" | "inbound">().notNull(),
+  provider: text("provider").notNull(),
+  providerMessageId: text("provider_message_id"),
+  acalysNumber: text("acalys_number").notNull(),
+  counterpartNumber: text("counterpart_number").notNull(),
+  body: text("body"),
+  bodyPurgedAt: timestamp("body_purged_at", { withTimezone: true, mode: "date" }),
+  state: text("state").$type<SmsMessageState>().notNull(),
+  failureCode: text("failure_code"),
+  carrierErrorCode: integer("carrier_error_code"),
+  /** The provider's own error code as opaque text (0146); `carrierErrorCode` keeps numeric ones. */
+  providerErrorCode: text("provider_error_code"),
+  source: text("source").$type<"api" | "tool" | "inbound">().notNull(),
+  callId: text("call_id"),
+  idempotencyKeyHash: text("idempotency_key_hash"),
+  requestHash: text("request_hash"),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  sentAt: timestamp("sent_at", { withTimezone: true, mode: "date" }),
+  deliveredAt: timestamp("delivered_at", { withTimezone: true, mode: "date" }),
+  /** What the carrier charged (0145): read from its record after the message settles. */
+  priceState: text("price_state").$type<"pending" | "priced" | "unavailable">().notNull().default("pending"),
+  priceMicros: bigint("price_micros", { mode: "number" }),
+  priceCurrency: text("price_currency"),
+  priceAttempts: integer("price_attempts").notNull().default(0),
+  priceNextAt: timestamp("price_next_at", { withTimezone: true, mode: "date" }),
+  /** A message rendered from a registered template (0150): which version, and the rendered body's hash. */
+  templateId: text("template_id"),
+  templateVersion: integer("template_version"),
+  renderedBodySha256: text("rendered_body_sha256"),
+  /** SHA-256 of the delivery-callback token (0151), for a provider that does not sign its reports. */
+  deliveryTokenSha256: text("delivery_token_sha256"),
+  /** What the provider reported it billed, in its own units (0151); never the local segment estimate. */
+  providerUnits: integer("provider_units"),
+  /** Status lookups for a message whose delivery report is overdue (0151). */
+  statusCheckAttempts: integer("status_check_attempts").notNull().default(0),
+  statusNextAt: timestamp("status_next_at", { withTimezone: true, mode: "date" }),
+});
+
+/**
+ * Whether an endpoint's provider account is configured to carry it (0151): for senders that exist
+ * only as provider-side configuration (an India Header's Sender ID). One row per endpoint.
+ */
+export const messagingSenderTransports = pgTable("messaging_sender_transports", {
+  endpointId: text("endpoint_id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  senderStatus: text("sender_status").$type<"unverified" | "manual_verified" | "provider_api">().notNull().default("unverified"),
+  senderVerifiedAt: timestamp("sender_verified_at", { withTimezone: true, mode: "date" }),
+  senderVerifiedBy: text("sender_verified_by"),
+  accountMessaging: text("account_messaging").$type<"unknown" | "enabled" | "not_enabled">().notNull().default("unknown"),
+  enabled: boolean("enabled").notNull().default(true),
+  actionCode: text("action_code"),
+  actionAt: timestamp("action_at", { withTimezone: true, mode: "date" }),
+  lastAcceptedAt: timestamp("last_accepted_at", { withTimezone: true, mode: "date" }),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+});
+
+/** Provider-reported network preference refusals (0151), dated and expiring; never consent events. */
+export const messagingPreferenceObservations = pgTable("messaging_preference_observations", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  recipient: text("recipient").notNull(),
+  jurisdiction: text("jurisdiction").notNull(),
+  observation: text("observation").$type<"preference_blocked">().notNull(),
+  category: text("category"),
+  provider: text("provider").notNull(),
+  providerCode: text("provider_code"),
+  endpointId: text("endpoint_id"),
+  sourceMessageId: text("source_message_id").notNull(),
+  observedAt: timestamp("observed_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
+});
+
+/**
+ * Per-organization SMS opt-out state per recipient (0143). Since 0147 a projection of the
+ * all-purpose events in `messagingConsentEvents`, written only by the ledger's trigger; read-only
+ * to the application. Checked before every send.
+ */
+export const smsRecipientConsents = pgTable("sms_recipient_consents", {
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  recipient: text("recipient").notNull(),
+  status: text("status").$type<"opted_out" | "opted_in">().notNull(),
+  keyword: text("keyword"),
+  source: text("source").notNull(),
+  sourceMessageId: text("source_message_id"),
+  changedAt: timestamp("changed_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  /** The ledger event this row shows (0147). */
+  lastEventId: text("last_event_id").notNull(),
+}, (table) => [primaryKey({ columns: [table.orgId, table.recipient] })]);
+
+/** Append-only SMS consent and revocation facts per organization and recipient (0147, phase 2A). */
+export const messagingConsentEvents = pgTable("messaging_consent_events", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  recipient: text("recipient").notNull(),
+  channel: text("channel").$type<"sms">().notNull().default("sms"),
+  purpose: text("purpose"),
+  kind: text("kind").notNull(),
+  source: text("source").notNull(),
+  actorType: text("actor_type").notNull(),
+  actorId: text("actor_id"),
+  endpointId: text("endpoint_id"),
+  campaignId: text("campaign_id"),
+  sourceMessageId: text("source_message_id"),
+  keyword: text("keyword"),
+  evidenceType: text("evidence_type"),
+  evidenceReference: text("evidence_reference"),
+  disclosureVersion: text("disclosure_version"),
+  supersedesEventId: text("supersedes_event_id"),
+  dedupeKey: text("dedupe_key"),
+  /** Filled from the database clock by trigger when not given. */
+  occurredAt: timestamp("occurred_at", { withTimezone: true, mode: "date" }),
+  effectiveAt: timestamp("effective_at", { withTimezone: true, mode: "date" }),
+  expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }),
+  recordedAt: timestamp("recorded_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+});
+
+/** Sender registrations as a generic lifecycle with provenance (0147, phase 2B). */
+export const messagingRegistrations = pgTable("messaging_registrations", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationType: text("registration_type").notNull(),
+  jurisdiction: text("jurisdiction").notNull(),
+  label: text("label").notNull(),
+  provider: text("provider"),
+  telephonyProviderAccountId: text("telephony_provider_account_id"),
+  externalRegistrationId: text("external_registration_id"),
+  status: text("status").notNull().default("draft"),
+  statusReasonCode: text("status_reason_code"),
+  source: text("source").notNull(),
+  submittedAt: timestamp("submitted_at", { withTimezone: true, mode: "date" }),
+  approvedAt: timestamp("approved_at", { withTimezone: true, mode: "date" }),
+  rejectedAt: timestamp("rejected_at", { withTimezone: true, mode: "date" }),
+  suspendedAt: timestamp("suspended_at", { withTimezone: true, mode: "date" }),
+  cancelledAt: timestamp("cancelled_at", { withTimezone: true, mode: "date" }),
+  expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }),
+  evidenceReference: text("evidence_reference"),
+  metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+  /** The provider's own status word (0148), opaque diagnostics beside the generic `status`. */
+  providerStatus: text("provider_status"),
+  providerErrorCodes: text("provider_error_codes").array().notNull().default(sql`'{}'::text[]`),
+  lastReconciledAt: timestamp("last_reconciled_at", { withTimezone: true, mode: "date" }),
+  nextReconcileAt: timestamp("next_reconcile_at", { withTimezone: true, mode: "date" }),
+  createdBy: text("created_by").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+});
+
+/** Which registrations a messaging endpoint relies on (0147); one organization on both sides. */
+export const messagingEndpointRegistrations = pgTable("messaging_endpoint_registrations", {
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  endpointId: text("endpoint_id").notNull(),
+  registrationId: text("registration_id").notNull(),
+  registrationType: text("registration_type").notNull(),
+  /** Whether the sender is where its registration says (0148): observed on the provider, never assumed. */
+  assignmentStatus: text("assignment_status")
+    .$type<"not_required" | "unverified" | "pending" | "confirmed" | "failed" | "removed">().notNull().default("not_required"),
+  assignmentResourceId: text("assignment_resource_id"),
+  assignmentFailureCode: text("assignment_failure_code"),
+  assignmentCheckedAt: timestamp("assignment_checked_at", { withTimezone: true, mode: "date" }),
+  createdBy: text("created_by").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+}, (table) => [primaryKey({ columns: [table.endpointId, table.registrationId] })]);
+
+const usTimestamps = {
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+};
+
+/** US messaging business profiles discovered from the provider (0148): identity and status only. */
+export const usMessagingBusinessProfiles = pgTable("us_messaging_business_profiles", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  provider: text("provider").notNull(),
+  telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
+  providerAccountRef: text("provider_account_ref").notNull(),
+  customerProfileSid: text("customer_profile_sid").notNull(),
+  friendlyName: text("friendly_name"),
+  ...usTimestamps,
+});
+
+/** US A2P 10DLC brands (0148). */
+export const usA2pBrands = pgTable("us_a2p_brands", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  provider: text("provider").notNull(),
+  telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
+  providerAccountRef: text("provider_account_ref").notNull(),
+  businessProfileId: text("business_profile_id"),
+  /** The provider's id; null only for a brand drafted in Acalys and not yet submitted (0149). */
+  brandRegistrationSid: text("brand_registration_sid"),
+  customerProfileSid: text("customer_profile_sid"),
+  trustProductSid: text("trust_product_sid"),
+  brandType: text("brand_type"),
+  identityStatus: text("identity_status"),
+  tcrBrandId: text("tcr_brand_id"),
+  brandScore: integer("brand_score"),
+  origin: text("origin").$type<"discovered" | "acalys">().notNull(),
+  // A brand drafted here for a provider that takes brands by API (0149).
+  entityType: text("entity_type"),
+  displayName: text("display_name"),
+  companyName: text("company_name"),
+  vertical: text("vertical"),
+  website: text("website"),
+  country: text("country"),
+  stockSymbol: text("stock_symbol"),
+  stockExchange: text("stock_exchange"),
+  altBusinessIdType: text("alt_business_id_type"),
+  sensitiveCiphertext: text("sensitive_ciphertext"),
+  sensitiveIv: text("sensitive_iv"),
+  sensitiveTag: text("sensitive_tag"),
+  sensitiveKeyVersion: integer("sensitive_key_version"),
+  otpReferenceId: text("otp_reference_id"),
+  otpRequestedAt: timestamp("otp_requested_at", { withTimezone: true, mode: "date" }),
+  otpStatus: text("otp_status"),
+  submittedAt: timestamp("submitted_at", { withTimezone: true, mode: "date" }),
+  ...usTimestamps,
+});
+
+/** US A2P 10DLC campaigns (0148): one use case, one brand, one messaging service, one account. */
+export const usA2pCampaigns = pgTable("us_a2p_campaigns", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  provider: text("provider").notNull(),
+  telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
+  providerAccountRef: text("provider_account_ref"),
+  brandId: text("brand_id").notNull(),
+  /** Where the provider keeps a campaign (0149): a messaging service, or nowhere (it stands alone). */
+  campaignContainer: text("campaign_container").$type<"messaging_service" | "none">().notNull().default("messaging_service"),
+  messagingServiceSid: text("messaging_service_sid"),
+  serviceUsesSenderWebhook: boolean("service_uses_sender_webhook"),
+  campaignSid: text("campaign_sid"),
+  tcrCampaignId: text("tcr_campaign_id"),
+  useCase: text("use_case").notNull(),
+  description: text("description"),
+  messageFlow: text("message_flow"),
+  messageSamples: text("message_samples").array().notNull().default(sql`'{}'::text[]`),
+  optInMessage: text("opt_in_message"),
+  optOutMessage: text("opt_out_message"),
+  helpMessage: text("help_message"),
+  optInKeywords: text("opt_in_keywords").array().notNull().default(sql`'{}'::text[]`),
+  optOutKeywords: text("opt_out_keywords").array().notNull().default(sql`'{}'::text[]`),
+  helpKeywords: text("help_keywords").array().notNull().default(sql`'{}'::text[]`),
+  hasEmbeddedLinks: boolean("has_embedded_links"),
+  hasEmbeddedPhone: boolean("has_embedded_phone"),
+  subscriberOptIn: boolean("subscriber_opt_in"),
+  ageGated: boolean("age_gated").notNull().default(false),
+  directLending: boolean("direct_lending").notNull().default(false),
+  privacyPolicyUrl: text("privacy_policy_url"),
+  termsAndConditionsUrl: text("terms_and_conditions_url"),
+  origin: text("origin").$type<"discovered" | "acalys">().notNull(),
+  submittedAt: timestamp("submitted_at", { withTimezone: true, mode: "date" }),
+  ...usTimestamps,
+});
+
+/** US toll-free verifications (0148), one per toll-free sender. */
+export const usTollFreeVerifications = pgTable("us_toll_free_verifications", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  provider: text("provider").notNull(),
+  telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
+  providerAccountRef: text("provider_account_ref"),
+  endpointId: text("endpoint_id").notNull(),
+  tollfreeNumber: text("tollfree_number").notNull(),
+  senderResourceId: text("sender_resource_id"),
+  verificationSid: text("verification_sid"),
+  customerProfileSid: text("customer_profile_sid"),
+  businessName: text("business_name"),
+  businessWebsite: text("business_website"),
+  businessType: text("business_type"),
+  businessRegistrationAuthority: text("business_registration_authority"),
+  businessRegistrationCountry: text("business_registration_country"),
+  doingBusinessAs: text("doing_business_as"),
+  useCaseCategories: text("use_case_categories").array().notNull().default(sql`'{}'::text[]`),
+  useCaseSummary: text("use_case_summary"),
+  productionMessageSample: text("production_message_sample"),
+  optInType: text("opt_in_type"),
+  /** How people opt in, described (0149), for providers that take a description rather than a type. */
+  optInWorkflow: text("opt_in_workflow"),
+  optInImageUrls: text("opt_in_image_urls").array().notNull().default(sql`'{}'::text[]`),
+  messageVolume: text("message_volume"),
+  optInConfirmationMessage: text("opt_in_confirmation_message"),
+  helpMessageSample: text("help_message_sample"),
+  optInKeywords: text("opt_in_keywords").array().notNull().default(sql`'{}'::text[]`),
+  ageGatedContent: boolean("age_gated_content").notNull().default(false),
+  additionalInformation: text("additional_information"),
+  privacyPolicyUrl: text("privacy_policy_url"),
+  termsAndConditionsUrl: text("terms_and_conditions_url"),
+  sensitiveCiphertext: text("sensitive_ciphertext"),
+  sensitiveIv: text("sensitive_iv"),
+  sensitiveTag: text("sensitive_tag"),
+  sensitiveKeyVersion: integer("sensitive_key_version"),
+  editAllowed: boolean("edit_allowed"),
+  editExpiration: timestamp("edit_expiration", { withTimezone: true, mode: "date" }),
+  origin: text("origin").$type<"discovered" | "acalys">().notNull(),
+  submittedAt: timestamp("submitted_at", { withTimezone: true, mode: "date" }),
+  ...usTimestamps,
+});
+
+export type RegistrationOperationKind =
+  | "create_messaging_service" | "create_campaign" | "attach_sender" | "detach_sender"
+  | "create_toll_free_verification" | "update_toll_free_verification"
+  | "create_brand" | "request_brand_otp" | "verify_brand_otp";
+
+/** The journal of provider registration mutations (0148): committed before attempted. */
+export const messagingRegistrationOperations = pgTable("messaging_registration_operations", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  endpointId: text("endpoint_id"),
+  provider: text("provider").notNull(),
+  telephonyProviderAccountId: text("telephony_provider_account_id").notNull(),
+  operation: text("operation").$type<RegistrationOperationKind>().notNull(),
+  idempotencyKeyHash: text("idempotency_key_hash"),
+  requestHash: text("request_hash").notNull(),
+  state: text("state").$type<"started" | "succeeded" | "refused" | "outcome_unknown" | "verified_absent">().notNull(),
+  providerResourceId: text("provider_resource_id"),
+  failureCode: text("failure_code"),
+  attemptCount: integer("attempt_count").notNull().default(1),
+  actorId: text("actor_id"),
+  startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  completedAt: timestamp("completed_at", { withTimezone: true, mode: "date" }),
+});
+
+/** Every outbound SMS compliance decision with its policy version (0147, phase 2B). Immutable. */
+export const messagingComplianceDecisions = pgTable("messaging_compliance_decisions", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  stage: text("stage").$type<"admission" | "dispatch">().notNull(),
+  origin: text("origin").$type<"api" | "tool">().notNull(),
+  messageId: text("message_id"),
+  requestKeyHash: text("request_key_hash"),
+  endpointId: text("endpoint_id").notNull(),
+  recipient: text("recipient").notNull(),
+  purpose: text("purpose").notNull(),
+  jurisdiction: text("jurisdiction"),
+  policyId: text("policy_id").notNull(),
+  policyVersion: text("policy_version").notNull(),
+  policiesEvaluated: text("policies_evaluated").array().notNull(),
+  allowed: boolean("allowed").notNull(),
+  decisionCode: text("decision_code").notNull(),
+  reasonCodes: text("reason_codes").array().notNull().default(sql`'{}'::text[]`),
+  consentEventId: text("consent_event_id"),
+  consentCertainty: text("consent_certainty").$type<"known" | "unknown">().notNull(),
+  registrationIds: text("registration_ids").array().notNull().default(sql`'{}'::text[]`),
+  evaluatedAt: timestamp("evaluated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  /** The registered template version a decision was about (0150), when the send named one. */
+  templateId: text("template_id"),
+  templateVersion: integer("template_version"),
+});
+
+/** India DLT (0150): typed records beside their generic `messagingRegistrations` rows. */
+const indiaTimestamps = {
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+};
+
+export type IndiaHeaderCategory = "promotional" | "service" | "transactional" | "government";
+export type IndiaTemplateCategory = "promotional" | "service_implicit" | "service_explicit" | "transactional" | "government";
+export type IndiaVariableTag = "numeric" | "alphanumeric" | "url" | "urlott" | "cbn" | "email";
+export type IndiaResourceKind = "url_domain" | "url" | "ott_link" | "apk_link" | "callback_number";
+
+export const indiaPrincipalEntities = pgTable("india_principal_entities", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  principalEntityId: text("principal_entity_id"),
+  legalName: text("legal_name").notNull(),
+  entityType: text("entity_type"),
+  registrarAccessProvider: text("registrar_access_provider"),
+  ...indiaTimestamps,
+});
+
+export const indiaHeaders = pgTable("india_headers", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  principalEntityId: text("principal_entity_id").notNull(),
+  header: text("header").notNull(),
+  category: text("category").$type<IndiaHeaderCategory>().notNull(),
+  dltHeaderId: text("dlt_header_id"),
+  endpointId: text("endpoint_id"),
+  activityState: text("activity_state").$type<"active" | "temporarily_deactivated" | "suspended" | "blacklisted">().notNull().default("active"),
+  activityCheckedAt: timestamp("activity_checked_at", { withTimezone: true, mode: "date" }),
+  ...indiaTimestamps,
+});
+
+export const indiaConsentTemplates = pgTable("india_consent_templates", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  principalEntityId: text("principal_entity_id").notNull(),
+  dltConsentTemplateId: text("dlt_consent_template_id"),
+  brandName: text("brand_name").notNull(),
+  scope: text("scope").notNull(),
+  canonicalBody: text("canonical_body"),
+  ...indiaTimestamps,
+});
+
+export const indiaContentTemplates = pgTable("india_content_templates", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  principalEntityId: text("principal_entity_id").notNull(),
+  headerId: text("header_id").notNull(),
+  consentTemplateId: text("consent_template_id"),
+  dltTemplateId: text("dlt_template_id"),
+  category: text("category").$type<IndiaTemplateCategory>().notNull(),
+  version: integer("version").notNull().default(1),
+  supersedesTemplateId: text("supersedes_template_id"),
+  canonicalBody: text("canonical_body").notNull(),
+  ast: jsonb("ast").$type<{ segments: Array<{ type: "fixed"; value: string } | { type: "variable"; key: string }> }>().notNull(),
+  fixedCharacters: integer("fixed_characters").notNull(),
+  variableCount: integer("variable_count").notNull(),
+  variableCapacity: integer("variable_capacity").notNull(),
+  variableExceptionReference: text("variable_exception_reference"),
+  activityState: text("activity_state")
+    .$type<"active" | "temporarily_deactivated" | "reactivation_pending" | "suspended" | "blacklisted">().notNull().default("active"),
+  activityCheckedAt: timestamp("activity_checked_at", { withTimezone: true, mode: "date" }),
+  contentFrozenAt: timestamp("content_frozen_at", { withTimezone: true, mode: "date" }),
+  ...indiaTimestamps,
+});
+
+export const indiaContentTemplateVariables = pgTable("india_content_template_variables", {
+  orgId: text("org_id").notNull(),
+  templateId: text("template_id").notNull(),
+  position: integer("position").notNull(),
+  variableKey: text("variable_key").notNull(),
+  tag: text("tag").$type<IndiaVariableTag>().notNull(),
+  maxLength: integer("max_length").notNull(),
+  label: text("label"),
+}, (table) => [primaryKey({ columns: [table.templateId, table.position] })]);
+
+export const indiaTemplateAllowedResources = pgTable("india_template_allowed_resources", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  principalEntityId: text("principal_entity_id").notNull(),
+  templateId: text("template_id"),
+  kind: text("kind").$type<IndiaResourceKind>().notNull(),
+  value: text("value").notNull(),
+  normalizedValue: text("normalized_value").notNull(),
+  verification: text("verification").$type<"declared" | "manual_verified" | "provider_api" | "revoked">().notNull().default("declared"),
+  ...indiaTimestamps,
+});
+
+export const indiaTelemarketerChains = pgTable("india_telemarketer_chains", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  principalEntityId: text("principal_entity_id").notNull(),
+  chainReference: text("chain_reference"),
+  ...indiaTimestamps,
+});
+
+export const indiaTelemarketerChainHops = pgTable("india_telemarketer_chain_hops", {
+  orgId: text("org_id").notNull(),
+  chainId: text("chain_id").notNull(),
+  position: integer("position").notNull(),
+  function: text("function").$type<"aggregator" | "delivery">().notNull(),
+  telemarketerName: text("telemarketer_name").notNull(),
+  telemarketerRegistrationId: text("telemarketer_registration_id"),
+}, (table) => [primaryKey({ columns: [table.chainId, table.position] })]);
+
+export const indiaMessagingRoutes = pgTable("india_messaging_routes", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  principalEntityId: text("principal_entity_id").notNull(),
+  endpointId: text("endpoint_id").notNull(),
+  telemarketerChainId: text("telemarketer_chain_id"),
+  routeClass: text("route_class").$type<"domestic" | "international">().notNull(),
+  status: text("status").$type<"draft" | "action_required" | "pending" | "ready" | "blocked">().notNull().default("action_required"),
+  statusSource: text("status_source").$type<"customer" | "manual_verified" | "provider_api">().notNull().default("customer"),
+  verifiedAt: timestamp("verified_at", { withTimezone: true, mode: "date" }),
+  ...indiaTimestamps,
+});
+
+/**
+ * At most one PSTN dial per outbound Call (0109): frozen trunk, caller ID, destination and
+ * deterministic participant identity, with intent committed before the provider is asked.
+ */
+export const callOutboundDialAttempts = pgTable(
+  "call_outbound_dial_attempts",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    runtimeSessionId: text("runtime_session_id").notNull().references(() => runtimeSessions.id, { onDelete: "cascade" }),
+    outboundTrunkBindingId: text("outbound_trunk_binding_id").notNull()
+      .references(() => telephonyOutboundTrunkBindings.id, { onDelete: "restrict" }),
+    livekitTrunkId: text("livekit_trunk_id").notNull(),
+    destinationNumber: text("destination_number").notNull(),
+    callerNumber: text("caller_number").notNull(),
+    participantIdentity: text("participant_identity").notNull(),
+    ringingTimeoutSeconds: integer("ringing_timeout_seconds").notNull(),
+    maxCallDurationSeconds: integer("max_call_duration_seconds").notNull(),
+    state: text("state").$type<
+      | "awaiting_runtime" | "dialing" | "answered"
+      | "no_answer" | "busy" | "declined" | "invalid_destination" | "failed" | "canceled" | "outcome_unknown"
+    >().notNull().default("awaiting_runtime"),
+    sipStatusCode: integer("sip_status_code"),
+    failureCode: text("failure_code"),
+    livekitSipCallId: text("livekit_sip_call_id"),
+    carrierCallId: text("carrier_call_id"),
+    dialRequestedAt: timestamp("dial_requested_at", { withTimezone: true, mode: "date" }),
+    answeredAt: timestamp("answered_at", { withTimezone: true, mode: "date" }),
+    settledAt: timestamp("settled_at", { withTimezone: true, mode: "date" }),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex("call_outbound_dial_attempts_call_uidx").on(table.callId),
+    uniqueIndex("call_outbound_dial_attempts_identity_uidx").on(table.participantIdentity),
   ],
 );
 
@@ -2558,11 +3470,188 @@ export const inboundCallAdmissions = pgTable(
     admittedAt: timestamp("admitted_at", { withTimezone: true, mode: "date" }),
     answerRequestedAt: timestamp("answer_requested_at", { withTimezone: true, mode: "date" }),
     answeredAt: timestamp("answered_at", { withTimezone: true, mode: "date" }),
+    /** The fallback decided for a refusal, once (0140). NULL when none was considered. */
+    fallbackState: text("fallback_state").$type<"forwarded" | "not_forwarded">(),
+    fallbackCode: text("fallback_code"),
+    /** The E.164 the carrier was told to dial; frozen so a retry renders the same forward. */
+    fallbackDestination: text("fallback_destination"),
+    fallbackMaxSeconds: integer("fallback_max_seconds"),
+    fallbackDecidedAt: timestamp("fallback_decided_at", { withTimezone: true, mode: "date" }),
+    /** The forwarded call's real duration, once the carrier reports its end. */
+    fallbackSettledSeconds: integer("fallback_settled_seconds"),
     updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
   },
   (table) => [
     uniqueIndex("inbound_call_admissions_carrier_identity_idx")
       .on(table.provider, table.providerCallId),
+  ],
+);
+
+/** One transfer of a live Call's caller to a published destination (0117). */
+export const callTransfers = pgTable(
+  "call_transfers",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    runtimeSessionId: text("runtime_session_id").notNull().references(() => runtimeSessions.id, { onDelete: "cascade" }),
+    /** `tool`: a published transferCall Tool asked; `number_fallback`: the number's fallback (0141). */
+    source: text("source").$type<"tool" | "number_fallback">().notNull().default("tool"),
+    /** Null exactly for a `number_fallback` transfer, which no Tool asked for. */
+    toolId: text("tool_id"),
+    toolVersionId: text("tool_version_id"),
+    destinationId: text("destination_id").notNull(),
+    destinationKind: text("destination_kind").$type<"phone" | "sip">().notNull(),
+    target: text("target").notNull(),
+    mode: text("mode").$type<"blind-transfer" | "warm-transfer" | "warm-transfer-with-summary">().notNull(),
+    verb: text("verb").$type<"refer" | "dial">().notNull(),
+    callerId: text("caller_id"),
+    participantIdentity: text("participant_identity"),
+    livekitTrunkId: text("livekit_trunk_id"),
+    maxCallDurationSeconds: integer("max_call_duration_seconds"),
+    state: text("state").$type<CallTransferState>().notNull().default("requested"),
+    sipStatusCode: integer("sip_status_code"),
+    failureCode: text("failure_code"),
+    requestedAt: timestamp("requested_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    answeredAt: timestamp("answered_at", { withTimezone: true, mode: "date" }),
+    settledAt: timestamp("settled_at", { withTimezone: true, mode: "date" }),
+    completedAt: timestamp("completed_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+);
+
+export type CallTransferState =
+  | "requested" | "referring" | "dialing" | "consulting" | "referred" | "bridged" | "completed" | "failed" | "canceled";
+
+/** The durable release of an ended Call's media: its LiveKit room and dispatch (0115). */
+export const runtimeMediaReleases = pgTable(
+  "runtime_media_releases",
+  {
+    runtimeSessionId: text("runtime_session_id").primaryKey().references(() => runtimeSessions.id, { onDelete: "cascade" }),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    callId: text("call_id").notNull(),
+    state: text("state").$type<"pending" | "released" | "abandoned">().notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true, mode: "date" }),
+    releasedAt: timestamp("released_at", { withTimezone: true, mode: "date" }),
+    failureCode: text("failure_code").$type<"provider_error" | "session_not_terminal">(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+);
+
+/**
+ * The carrier event ledger (0113): every AUTHENTICATED carrier webhook, once, with redacted
+ * normalized facts, the provider's ordering evidence, and what Acalys did with it.
+ */
+export const carrierWebhookEvents = pgTable(
+  "carrier_webhook_events",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    eventKind: text("event_kind").$type<"inbound_call" | "voice_status" | "call_refer" | "call_cost">().notNull(),
+    phoneNumberId: text("phone_number_id").notNull(),
+    providerAccountIdentifier: text("provider_account_identifier").notNull(),
+    providerCallId: text("provider_call_id").notNull(),
+    identitySource: text("identity_source").$type<"provider_event_id" | "canonical_digest">().notNull(),
+    identityKey: text("identity_key").notNull(),
+    providerDeliveryId: text("provider_delivery_id"),
+    providerSequence: integer("provider_sequence"),
+    providerOccurredAt: timestamp("provider_occurred_at", { withTimezone: true, mode: "date" }),
+    facts: jsonb("facts").$type<Record<string, unknown>>().notNull(),
+    deliveryCount: integer("delivery_count").notNull().default(1),
+    firstReceivedAt: timestamp("first_received_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    lastReceivedAt: timestamp("last_received_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    processingState: text("processing_state").$type<"received" | "processed">().notNull().default("received"),
+    processedAt: timestamp("processed_at", { withTimezone: true, mode: "date" }),
+    outcome: text("outcome").$type<CarrierWebhookEventOutcome>(),
+    retainUntil: timestamp("retain_until", { withTimezone: true, mode: "date" }).notNull(),
+  },
+  (table) => [
+    uniqueIndex("carrier_webhook_events_identity_uidx").on(table.provider, table.identitySource, table.identityKey),
+    index("carrier_webhook_events_org_received_idx").on(table.orgId, table.firstReceivedAt),
+    index("carrier_webhook_events_retention_idx").on(table.retainUntil),
+  ],
+);
+
+/**
+ * What the carrier says about one phone Call (0114): final status, duration, SIP code,
+ * answered-by and the carrier's price, from callbacks and a post-call fetch.
+ */
+export const callCarrierFacts = pgTable(
+  "call_carrier_facts",
+  {
+    callId: text("call_id").primaryKey().references(() => calls.id, { onDelete: "cascade" }),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    direction: text("direction").$type<"inbound" | "outbound">().notNull(),
+    providerCallId: text("provider_call_id"),
+    finalStatus: text("final_status"),
+    durationSeconds: integer("duration_seconds"),
+    sipResponseCode: integer("sip_response_code"),
+    answeredBy: text("answered_by"),
+    factsSource: text("facts_source").$type<"callback" | "fetch">(),
+    costState: text("cost_state").$type<"pending" | "priced" | "unavailable">().notNull().default("pending"),
+    costMicros: bigint("cost_micros", { mode: "number" }),
+    costCurrency: text("cost_currency"),
+    costUnavailableReason: text("cost_unavailable_reason").$type<CarrierCostUnavailableReason>(),
+    pricedAt: timestamp("priced_at", { withTimezone: true, mode: "date" }),
+    fetchAttempts: integer("fetch_attempts").notNull().default(0),
+    nextFetchAt: timestamp("next_fetch_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+);
+
+/** Cost a carrier reported for one leg of a Call (Telnyx `call.cost`), summed when the Call settles. */
+export const callCarrierCostParts = pgTable(
+  "call_carrier_cost_parts",
+  {
+    callId: text("call_id").notNull().references(() => calls.id, { onDelete: "cascade" }),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    providerLegId: text("provider_leg_id").notNull(),
+    costMicros: bigint("cost_micros", { mode: "number" }).notNull(),
+    currency: text("currency").notNull(),
+    billedSeconds: integer("billed_seconds"),
+    reportedAt: timestamp("reported_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.callId, table.providerLegId] })],
+);
+
+export type CarrierCostUnavailableReason =
+  | "no_carrier_call_id" | "not_found" | "credentials_unavailable" | "carrier_unreachable" | "price_never_published"
+  | "provider_unsupported" | "cost_parts_inconsistent";
+
+export type CarrierWebhookEventOutcome =
+  | "settled_answered" | "settled_not_answered" | "settled_terminal" | "ignored" | "stale"
+  | "answer_requested" | "refused" | "deferred"
+  | "transfer_accepted" | "transfer_declined"
+  | "cost_recorded";
+
+/**
+ * The capacity an admitted inbound call owns until it ends or fails before becoming active.
+ * Separate from dispatcher leases because an already-arrived call has no job/attempt owner.
+ */
+export const inboundCallCapacityLeases = pgTable(
+  "inbound_call_capacity_leases",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    admissionId: text("admission_id").notNull().references(() => inboundCallAdmissions.id, { onDelete: "restrict" }),
+    callId: text("call_id").notNull().references(() => calls.id, { onDelete: "restrict" }),
+    acquiredAt: timestamp("acquired_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    releasedAt: timestamp("released_at", { withTimezone: true, mode: "date" }),
+    releaseReason: text("release_reason"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("inbound_call_capacity_leases_admission_uidx").on(table.admissionId),
+    uniqueIndex("inbound_call_capacity_leases_call_uidx").on(table.callId),
+    index("inbound_call_capacity_leases_org_active_idx").on(table.orgId, table.releasedAt),
   ],
 );
 
@@ -2669,6 +3758,8 @@ export const campaigns = pgTable(
 
     predialConfigured: boolean("predial_configured").notNull().default(false),
     predialEnabled: boolean("predial_enabled").notNull().default(false),
+    /** When the campaign may dial, in its own time zone (0142); null means any time. */
+    callTimeWindow: jsonb("call_time_window").$type<CampaignCallTimeWindow>(),
 
     status: campaignStatusEnum("status").notNull(),
     endedReason: campaignEndedReasonEnum("ended_reason"),

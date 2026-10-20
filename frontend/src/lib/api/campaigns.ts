@@ -1,5 +1,17 @@
 import { api } from "@/lib/api/client";
 
+/**
+ * When a campaign may dial, in ONE time zone for the whole campaign (Retell's batch-call shape).
+ * `[start, end)` minutes since local midnight; omitted `days` means every day. Contacts wait
+ * outside it. A schedule, not a calling-hours compliance control.
+ */
+export type CampaignWeekday = "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday";
+export type CampaignCallTimeWindow = {
+  windows: Array<{ start: number; end: number }>;
+  timezone: string;
+  days?: CampaignWeekday[];
+};
+
 // Paths are relative to the same-origin gateway, which prepends /dashboard/v1.
 // Including that prefix produces a doubled path and a runtime 404.
 
@@ -83,6 +95,7 @@ export type CampaignSummary = {
   server?: CampaignServerConfig;
   serverMessages?: CampaignServerMessage[];
   predialPlan?: { enabled?: boolean };
+  callTimeWindow?: CampaignCallTimeWindow;
   contactCounters?: CampaignContactCounters;
   callMetrics?: CampaignCallMetrics;
   createdAt: string;
@@ -140,6 +153,7 @@ export type CreateCampaignInput = {
   server?: CampaignServerConfig;
   serverMessages?: CampaignServerMessage[];
   predialPlan?: { enabled?: boolean };
+  callTimeWindow?: CampaignCallTimeWindow;
   duplicateFromCampaignId?: string;
   /**
    * Dashboard-only lineage: which campaign the wizard copied this one from. Copies nothing --

@@ -217,4 +217,104 @@ describe("converting a Vapi Assistant", () => {
     const result = convertVapiAssistant({ ...base(), maxDurationSeconds: 90.5 }, OFF);
     expect(at(result, "maxDurationSeconds")).toMatchObject({ disposition: "invalid_value", blocking: true });
   });
+
+  describe("hanging up", () => {
+    it("imports the end-call message and phrases the runtime honours", () => {
+      const result = convertVapiAssistant({
+        ...base(), endCallMessage: "Thanks for calling, goodbye!", endCallPhrases: ["have a great day", "goodbye"],
+      }, OFF);
+      expect(result.blockingPaths).toEqual([]);
+      expect(result.assistant.advanced).toMatchObject({
+        endCallMessage: "Thanks for calling, goodbye!", endCallPhrases: ["have a great day", "goodbye"],
+      });
+      expect(at(result, "endCallPhrases")).toMatchObject({ disposition: "converted", home: "advanced.endCallPhrases" });
+      expect(CreateAssistantSchema.safeParse(result.assistant).success).toBe(true);
+    });
+
+    it("blocks a phrase the runtime would refuse instead of dropping it", () => {
+      const result = convertVapiAssistant({ ...base(), endCallPhrases: ["k"] }, OFF);
+      expect(at(result, "endCallPhrases")).toMatchObject({ disposition: "invalid_value", blocking: true });
+    });
+  });
+
+  describe("voicemail detection", () => {
+    const detection = (result: ReturnType<typeof convertVapiAssistant>) =>
+      (result.assistant.advanced as Record<string, unknown> | undefined)?.voicemailDetection;
+
+    it("carries off through unchanged", () => {
+      const result = convertVapiAssistant({ ...base(), voicemailDetection: "off" }, OFF);
+      expect(result.blockingPaths).toEqual([]);
+      expect(detection(result)).toBe("off");
+    });
+
+    it.each(["vapi", "google", "openai"])("turns a %s plan into the Acalys runtime detector, field by field", (provider) => {
+      const result = convertVapiAssistant({
+        ...base(),
+        voicemailDetection: {
+          provider, type: "transcript", beepMaxAwaitSeconds: 12,
+          backoffPlan: { startAtSeconds: 2, frequencySeconds: 3, maxRetries: 4 },
+        },
+      }, OFF);
+      expect(result.blockingPaths).toEqual([]);
+      expect(detection(result)).toEqual({
+        detector: "runtime", type: "transcript", beepMaxWaitSeconds: 12,
+        backoff: { startAtSeconds: 2, frequencySeconds: 3, maxRetries: 4 },
+      });
+      expect(at(result, "voicemailDetection.beepMaxAwaitSeconds")).toMatchObject({
+        disposition: "converted", home: "advanced.voicemailDetection.beepMaxWaitSeconds",
+      });
+      expect(CreateAssistantSchema.safeParse(result.assistant).success).toBe(true);
+    });
+
+    it("converts an enabled Twilio plan faithfully but blocks it, since no Acalys transport offers carrier detection", () => {
+      const result = convertVapiAssistant({
+        ...base(),
+        voicemailDetection: {
+          provider: "twilio", voicemailDetectionTypes: ["machine_end_beep"], machineDetectionTimeout: 20,
+          machineDetectionSpeechThreshold: 2_000, machineDetectionSpeechEndThreshold: 1_000, machineDetectionSilenceTimeout: 4_000,
+        },
+      }, OFF);
+      expect(detection(result)).toEqual({
+        detector: "carrier",
+        carrier: {
+          detectionTypes: ["machine_end_beep"], timeoutSeconds: 20,
+          speechThresholdMs: 2_000, speechEndThresholdMs: 1_000, silenceTimeoutMs: 4_000,
+        },
+      });
+      expect(result.blockingPaths).toEqual(["voicemailDetection.provider"]);
+    });
+
+    it("imports a voicemail message that is only a URL as prerecorded audio, never as words to speak", () => {
+      const url = "https://cdn.example.com/voicemail/acme.mp3?v=2";
+      const result = convertVapiAssistant({ ...base(), voicemailMessage: `  ${url} ` }, OFF);
+      expect(result.blockingPaths).toEqual([]);
+      expect(result.assistant.advanced).toMatchObject({ voicemailAudio: { url }, voicemailMessage: "" });
+      expect(at(result, "voicemailMessage")).toMatchObject({ disposition: "converted", home: "advanced.voicemailAudio.url" });
+      expect(CreateAssistantSchema.safeParse(result.assistant).success).toBe(true);
+    });
+
+    it.each([
+      "http://cdn.example.com/acme.mp3",
+      "https://10.0.0.8/acme.wav",
+      "https://user:secret@cdn.example.com/acme.wav",
+    ])("blocks an audio URL the runtime could never fetch: %s", (url) => {
+      const result = convertVapiAssistant({ ...base(), voicemailMessage: url }, OFF);
+      expect(result.blockingPaths).toEqual(["voicemailMessage"]);
+      expect(at(result, "voicemailMessage")).toMatchObject({ disposition: "invalid_value", blocking: true });
+      expect(JSON.stringify(at(result, "voicemailMessage"))).not.toContain("secret");
+    });
+
+    it("keeps a spoken message that merely mentions a URL", () => {
+      const message = "Please call us back or visit https://acme.example.com.";
+      const result = convertVapiAssistant({ ...base(), voicemailMessage: message }, OFF);
+      expect(result.assistant.advanced).toMatchObject({ voicemailMessage: message });
+      expect((result.assistant.advanced as Record<string, unknown>).voicemailAudio).toBeUndefined();
+    });
+
+    it("imports a disabled Twilio plan as off, without blocking", () => {
+      const result = convertVapiAssistant({ ...base(), voicemailDetection: { provider: "twilio", enabled: false } }, OFF);
+      expect(detection(result)).toBe("off");
+      expect(result.blockingPaths).toEqual([]);
+    });
+  });
 });

@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
-  desiredSipSpec, isSipRoomToken, newSipRoomToken, ownsSipObject, sipBindingUsername,
-  sipObservationMismatches, sipOwnershipMetadata, sipSpecRevision,
+  desiredIpTrunkSpec, desiredSipSpec, isSipRoomToken, newSipRoomToken, ownsSipObject, sipBindingUsername,
+  sipObservationMismatches, sipOwnershipMetadata, sipSpecRevision, TRUNK_FIRST_ROOM_PREFIX,
   type LiveKitSipObservation,
 } from "../../src/modules/telephony/livekit-sip-spec.js";
 import {
@@ -51,12 +52,13 @@ const observationOf = (
       name: base.dispatchRule.name,
       metadata: base.dispatchRule.metadata,
       type: "callee",
-      roomPrefix: "",
-      randomize: false,
+      roomPrefix: base.dispatchRule.roomPrefix,
+      randomize: base.dispatchRule.randomize,
       trunkIds: [trunk.id],
-      hidePhoneNumber: true,
+      hidePhoneNumber: base.dispatchRule.hidePhoneNumber,
       agentName: base.dispatchRule.agentName,
       agentDeployment: base.dispatchRule.agentDeployment,
+      agentMetadata: base.dispatchRule.agentMetadata,
       ...ruleOverrides,
     },
   };
@@ -251,5 +253,69 @@ describe("where a carrier sends the INVITE", () => {
   it("reads the address allow-list as a sorted set", () => {
     expect(parseSipAllowedAddresses(" 10.0.0.2 , 10.0.0.1,10.0.0.1 ,")).toEqual(["10.0.0.1", "10.0.0.2"]);
     expect(parseSipAllowedAddresses("")).toEqual([]);
+  });
+});
+
+describe("trunk-first address trunks", () => {
+  const IP_TRUNK = "lksipip_01hzzzzzzzzzzzzzzzzzzzzzzz";
+  const ipSpec = (admission?: "room_token" | "trunk_first") => desiredIpTrunkSpec({
+    ipTrunkId: IP_TRUNK,
+    allowedAddresses: ["35.154.174.161", "98.130.5.99"],
+    agentName: "acalys-web-runtime",
+    agentDeployment: "",
+    ...(admission ? { admission } : {}),
+  });
+
+  it("makes one prefixed, randomised room per call, keeps the caller's number, and names the trunk to the job", () => {
+    const rule = ipSpec("trunk_first").dispatchRule;
+    expect(rule).toMatchObject({
+      type: "callee",
+      roomPrefix: TRUNK_FIRST_ROOM_PREFIX,
+      randomize: true,
+      hidePhoneNumber: false,
+      agentMetadata: JSON.stringify({ trunkFirst: IP_TRUNK }),
+    });
+    expect(ipSpec("trunk_first").trunk).toMatchObject({ numbers: [], authUsername: "" });
+    // A room-token address trunk is exactly what it was.
+    expect(ipSpec()).toEqual(ipSpec("room_token"));
+    expect(ipSpec().dispatchRule).toMatchObject({ roomPrefix: "", randomize: false, hidePhoneNumber: true, agentMetadata: "" });
+  });
+
+  it("leaves every room-token revision already recorded byte-identical", () => {
+    for (const current of [spec(), ipSpec()]) {
+      const legacy = createHash("sha256").update(JSON.stringify([
+        "livekit-sip-binding.v1",
+        current.trunk.name, current.trunk.metadata, [...current.trunk.numbers], [...current.trunk.allowedAddresses],
+        current.trunk.authUsername, current.dispatchRule.name, current.dispatchRule.metadata, current.dispatchRule.type,
+        current.dispatchRule.roomPrefix, current.dispatchRule.randomize, current.dispatchRule.hidePhoneNumber,
+        current.dispatchRule.agentName, current.dispatchRule.agentDeployment, current.secretGeneration,
+      ]), "utf8").digest("hex");
+      expect(sipSpecRevision(current)).toBe(legacy);
+    }
+    expect(sipSpecRevision(ipSpec("trunk_first"))).not.toBe(sipSpecRevision(ipSpec()));
+  });
+
+  it("reports a rule that lost its prefix, randomisation, caller number or job metadata as drift", () => {
+    const wanted = ipSpec("trunk_first");
+    const observed = (overrides: Partial<NonNullable<LiveKitSipObservation["dispatchRule"]>>) =>
+      sipObservationMismatches(wanted, observationOf(wanted, {}, overrides), IP_TRUNK);
+    expect(observed({})).toEqual([]);
+    expect(observed({ roomPrefix: "" })).toContain("rule_room_prefix");
+    expect(observed({ randomize: false })).toContain("rule_randomize");
+    expect(observed({ hidePhoneNumber: true })).toContain("rule_hide_phone_number");
+    expect(observed({ agentMetadata: "" })).toContain("rule_agent");
+    expect(observed({ agentMetadata: JSON.stringify({ trunkFirst: "lksipip_other" }) })).toContain("rule_agent");
+  });
+});
+
+describe("a trunk trusting a customer's PBX", () => {
+  it("demands its digest as well as its addresses, and moves its revision when the password rotates", () => {
+    const pbx = (secretGeneration: number) => desiredIpTrunkSpec({
+      ipTrunkId: "lkip_pbx", allowedAddresses: ["203.0.114.10"], agentName: "a", agentDeployment: "",
+      admission: "trunk_first", authUsername: "acalys-in", secretGeneration,
+    });
+    expect(pbx(1).trunk).toMatchObject({ authUsername: "acalys-in", allowedAddresses: ["203.0.114.10"] });
+    expect(sipSpecRevision(pbx(2))).not.toBe(sipSpecRevision(pbx(1)));
+    expect(JSON.stringify(pbx(1))).not.toMatch(/password/i);
   });
 });

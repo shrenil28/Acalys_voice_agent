@@ -25,6 +25,13 @@ function invalidToken(): ApiError {
   return new ApiError(422, "EMAIL_VERIFICATION_TOKEN_INVALID", "That verification link is invalid or has expired. Request a new one.");
 }
 
+/** Keep the local convenience route indistinguishable from a route that does not exist outside development. */
+export function assertDevelopmentEmailVerificationEnabled(nodeEnv: string): void {
+  if (nodeEnv !== "development") {
+    throw new ApiError(404, "NOT_FOUND", "Route not found.");
+  }
+}
+
 export type IssuedVerification = { tokenId: string; outboxId: string };
 
 /**
@@ -117,6 +124,31 @@ export class EmailVerificationService {
       emailNormalized: row.emailNormalized,
       orgId: principal.orgId,
     });
+    return { alreadyVerified: false };
+  }
+
+  /**
+   * Local-development shortcut for exercising the full post-verification application flow.
+   *
+   * This is enforced on the server, not merely hidden by the frontend: a production or test process answers
+   * exactly like an unknown route. It accepts only the current session's user and never an arbitrary id.
+   */
+  async verifyForDevelopment(principal: Principal): Promise<{ alreadyVerified: boolean }> {
+    assertDevelopmentEmailVerificationEnabled(env().NODE_ENV);
+    if (principal.authType !== "session" || !principal.userId) {
+      throw new ApiError(403, "FORBIDDEN", "Email verification applies to dashboard accounts.");
+    }
+
+    const [row] = await this.database.db.select({ verifiedAt: users.emailVerifiedAt })
+      .from(users)
+      .where(eq(users.id, principal.userId))
+      .limit(1);
+    if (!row) throw new ApiError(403, "FORBIDDEN", "Email verification applies to dashboard accounts.");
+    if (row.verifiedAt) return { alreadyVerified: true };
+
+    await this.database.db.update(users)
+      .set({ emailVerifiedAt: sql`clock_timestamp()`, updatedAt: sql`clock_timestamp()` })
+      .where(eq(users.id, principal.userId));
     return { alreadyVerified: false };
   }
 

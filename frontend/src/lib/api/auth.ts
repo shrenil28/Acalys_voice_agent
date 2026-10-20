@@ -115,6 +115,8 @@ export const authApi = {
     api.post<{ ok: boolean; alreadyVerified: boolean }>("/auth/verify-email", { token }),
   resendVerification: () =>
     api.post<{ ok: boolean; alreadyVerified: boolean }>("/auth/verify-email/resend"),
+  verifyEmailForDevelopment: () =>
+    api.post<{ ok: boolean; alreadyVerified: boolean }>("/auth/verify-email/development"),
 
   /**
    * Asking for a reset link. The answer is the same for a registered address, an unknown one and a

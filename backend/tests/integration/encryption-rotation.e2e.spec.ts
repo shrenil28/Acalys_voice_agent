@@ -9,6 +9,7 @@ import { ENCRYPTED_DOMAINS } from "../../src/common/crypto/encrypted-domain-regi
 import { credentialAad } from "../../src/modules/credentials/credential.service.js";
 import { toolVersionEnvelopeHash, toolVersionHeaderAad } from "../../src/modules/tools/tool-version-integrity.js";
 import { createIntegrationApp, recreateTestDatabase } from "../helpers/integration-app.js";
+import { telephonyProviderAccountSecretAad } from "../../src/modules/telephony-provider-accounts/telephony-provider-account-aad.js";
 
 /**
  * Master-key rotation against real PostgreSQL.
@@ -210,6 +211,55 @@ describe.sequential("encryption key rotation", () => {
     const second = await rotation.reencryptBatch("organization_credentials", 1, 50);
     expect(second.scanned).toBe(0);
     expect(second.reencrypted).toBe(0);
+  });
+
+  it("re-encrypts a telephony provider account without claiming the carrier secret rotated", async () => {
+    const orgId = "org_rot_telacct";
+    const accountId = "telacct_rot_1";
+    const plaintext = JSON.stringify({
+      accountSid: `AC${"c".repeat(32)}`,
+      authToken: "carrier-secret-preserved",
+    });
+    const sealed = EncryptionService.withKeyring(ringV1).encrypt(
+      plaintext,
+      telephonyProviderAccountSecretAad(orgId, accountId),
+    );
+    await db.db.execute(sql`
+      INSERT INTO organizations (id, name, slug) VALUES (${orgId}, 'Telephony Rotation Org', ${orgId})
+      ON CONFLICT (id) DO NOTHING
+    `);
+    await db.db.execute(sql`
+      INSERT INTO telephony_provider_accounts (
+        id, org_id, provider_key, name, normalized_name,
+        secret_ciphertext, secret_iv, secret_tag, encryption_key_version
+      ) VALUES (
+        ${accountId}, ${orgId}, 'twilio', 'Rotation account', 'rotation account',
+        ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${sealed.keyVersion}
+      )
+    `);
+    const [before] = await db.db.execute(sql`
+      SELECT secret_version AS "secretVersion", secret_rotated_at AS "secretRotatedAt"
+      FROM telephony_provider_accounts WHERE id = ${accountId}
+    `) as unknown as Array<{ secretVersion: number; secretRotatedAt: Date }>;
+
+    const outcome = await rotation.reencryptBatch("telephony_provider_account_secret", 1, 50);
+    expect(outcome.reencrypted).toBeGreaterThanOrEqual(1);
+    const [after] = await db.db.execute(sql`
+      SELECT secret_ciphertext AS ciphertext, secret_iv AS iv, secret_tag AS tag,
+             encryption_key_version AS "keyVersion", secret_version AS "secretVersion",
+             secret_rotated_at AS "secretRotatedAt"
+      FROM telephony_provider_accounts WHERE id = ${accountId}
+    `) as unknown as Array<{
+      ciphertext: string; iv: string; tag: string; keyVersion: number;
+      secretVersion: number; secretRotatedAt: Date;
+    }>;
+    expect(after!.keyVersion).toBe(2);
+    expect(after!.secretVersion).toBe(1);
+    expect(after!.secretRotatedAt).toEqual(before!.secretRotatedAt);
+    expect(EncryptionService.withKeyring(ringV2).decrypt(
+      after!,
+      telephonyProviderAccountSecretAad(orgId, accountId),
+    )).toBe(plaintext);
   });
 
   it("permits retirement only once no row anywhere still needs the key", async () => {

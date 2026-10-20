@@ -1,4 +1,6 @@
 import { Inject, Injectable, Logger } from "@nestjs/common";
+import { telephonySupports } from "../telephony/providers/telephony-provider-specs.js";
+import { assertOutboundAdmissionTx } from "../telephony/outbound/outbound-calling-policy.js";
 import { CALL_TRANSPORT_PROVIDER, type CallTransportProvider } from "./call-transport-provider.js";
 import { ARRIVAL_TRUTH_VERSION } from "../runtime/arrivals/arrival-identity.js";
 import { and, asc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
@@ -17,6 +19,7 @@ import {
   squadHandoffTools,
   squadMembers,
   squads,
+  telephonyProviderAccounts,
 } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import type { Principal } from "../../common/http/request-context.js";
@@ -44,11 +47,16 @@ import { readStoredPhoneNumberServer } from "../phone-numbers/phone-number-serve
 import type { AssistantRuntimeConfiguration } from "../assistants/assistant-runtime.types.js";
 import { requestHash, validateIdempotencyKey } from "../idempotency/idempotency.js";
 import { callExecutionIdempotencyKey } from "./call-dispatch-identity.js";
-import { assertCallTransition } from "./call-state-machine.js";
 import { serializeCall } from "./call.presenter.js";
 import type { CreateCallInput } from "./call.schemas.js";
-import type { CallAnswerKind, CallEntity, CallStatus, SubscriptionLimits } from "./call.types.js";
-import { emitPlatformEvent, emitPlatformEvents } from "../../common/events/outbox-emitter.js";
+import type {
+  CallAnswerKind,
+  CallEntity,
+  CallStatus,
+  PhoneCallTelephonySnapshot,
+  SubscriptionLimits,
+} from "./call.types.js";
+import { emitPlatformEvents } from "../../common/events/outbox-emitter.js";
 import {
   assertProviderCompliance,
   handoffOverrideLayers,
@@ -57,6 +65,7 @@ import {
   type ProviderSelections,
 } from "../model-catalog/provider-compliance.js";
 import { readComplianceModeTx } from "../structured-outputs/compliance-policy.service.js";
+import { CallLifecycleService, type CallTransitionOptions } from "./call-lifecycle.service.js";
 
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60_000;
 const DEFAULT_MAX_DISPATCH_ATTEMPTS = 8;
@@ -90,6 +99,7 @@ export class CallService {
     private readonly toolResolution: RuntimeToolResolutionService,
     private readonly structuredOutputScheduling: StructuredOutputSchedulingService,
     private readonly structuredOutputArtifacts: StructuredOutputArtifactService,
+    private readonly lifecycle: CallLifecycleService,
     @Inject(CALL_TRANSPORT_PROVIDER) private readonly transport: CallTransportProvider,
   ) {}
 
@@ -131,7 +141,7 @@ export class CallService {
         })),
         { assistantId, phoneNumberId },
       );
-      const nameIssues = runtimeToolSetIssues(runtime.snapshot, tools.executable, tools.voicemail);
+      const nameIssues = runtimeToolSetIssues(runtime.snapshot, tools.executable, tools.voicemail, tools.control);
       if (tools.unresolvable.length > 0 || nameIssues.length > 0) {
         throw new ApiError(
           409,
@@ -348,7 +358,13 @@ export class CallService {
     this.assertSupportedTarget(input);
     const isWeb = input.transport?.type === "web";
     const customers = isWeb ? [undefined] : (input.customers ?? [input.customer!]);
-    if (!isWeb) await this.assertPhoneNumberTx(tx, orgId, input.phoneNumberId!);
+    const telephony = isWeb
+      ? null
+      : await this.assertPhoneNumberTx(tx, orgId, input.phoneNumberId!);
+    if (!isWeb && this.transport.capabilities.outboundPhoneCallerSource === "carrier_account") {
+      // Early and legible; the dial re-checks authoritatively under the policy in force then.
+      await assertOutboundAdmissionTx(tx, orgId, customers.map((customer) => customer?.number ?? ""));
+    }
     const target = await this.resolveTargetTx(tx, orgId, input, context.principal);
     const assistantId = target.assistantId;
 
@@ -387,6 +403,15 @@ export class CallService {
       resolvedAssistantVersionId: runtime?.assistantVersionId ?? null,
       resolvedAssistantVersionLabel: runtime?.assistantVersion ?? null,
       phoneNumberId: isWeb ? null : input.phoneNumberId!,
+      ...(runtime && telephony ? {
+        telephonySnapshotVersion: telephony.snapshotVersion,
+        telephonyProvider: telephony.provider,
+        telephonyCredentialSource: telephony.credentialSource,
+        telephonyProviderAccountId: telephony.providerAccountId,
+        telephonyProviderSecretVersion: telephony.providerSecretVersion,
+        callerNumber: telephony.callerNumber,
+        telephonySipBindingId: telephony.sipBindingId,
+      } : {}),
       customer: customer ?? null,
       assistantOverrides: input.assistantOverrides,
       scheduleEarliestAt: input.schedulePlan ? new Date(input.schedulePlan.earliestAt) : null,
@@ -541,15 +566,13 @@ export class CallService {
     return serializeCall(row, undefined, { squadId: row.squadId, structuredOutputs });
   }
 
-  async transition(orgId: string, id: string, toStatus: CallStatus, options: {
-    reason?: string;
-    actorType: string;
-    actorId?: string;
-    endedReason?: string;
-    resolvedAssistantVersionId?: string;
-    resolvedAssistantVersionLabel?: string;
-  }): Promise<CallEntity> {
-    return this.database.db.transaction((tx) => this.transitionTx(tx, orgId, id, toStatus, options));
+  async transition(
+    orgId: string,
+    id: string,
+    toStatus: CallStatus,
+    options: CallTransitionOptions,
+  ): Promise<CallEntity> {
+    return this.lifecycle.transition(orgId, id, toStatus, options);
   }
 
   /**
@@ -611,95 +634,14 @@ export class CallService {
     });
   }
 
-  async transitionTx(tx: any, orgId: string, id: string, toStatus: CallStatus, options: {
-    reason?: string;
-    actorType: string;
-    actorId?: string;
-    endedReason?: string;
-    resolvedAssistantVersionId?: string;
-    resolvedAssistantVersionLabel?: string;
-    now?: Date;
-  }): Promise<CallEntity> {
-    const [row] = await tx.select().from(calls)
-      .where(and(eq(calls.orgId, orgId), eq(calls.id, id))).limit(1).for("update");
-    if (!row) throw Errors.notFound("call");
-    if (row.status === toStatus) return serializeCall(row, undefined, { squadId: row.squadId });
-    assertCallTransition(row.status, toStatus);
-
-    if ((options.resolvedAssistantVersionId === undefined) !== (options.resolvedAssistantVersionLabel === undefined)) {
-      throw new Error("resolved assistant version id and label must be supplied together");
-    }
-    if (row.resolvedAssistantVersionId && options.resolvedAssistantVersionId && (
-      row.resolvedAssistantVersionId !== options.resolvedAssistantVersionId
-      || row.resolvedAssistantVersionLabel !== options.resolvedAssistantVersionLabel
-    )) {
-      throw new Error("resolved assistant version cannot change after selection");
-    }
-
-    const effectiveResolvedVersionId = row.resolvedAssistantVersionId ?? options.resolvedAssistantVersionId;
-    if (["queued", "ringing", "in-progress", "forwarding"].includes(toStatus) && !effectiveResolvedVersionId) {
-      throw new ApiError(
-        409,
-        "CALL_RUNTIME_VERSION_REQUIRED",
-        "A Call must resolve an exact published Assistant version before it can enter an executable state.",
-        { toStatus },
-      );
-    }
-
-    const now = options.now ?? new Date();
-    const [{ nextSequence = 2 } = { nextSequence: 2 }] = await tx.select({
-      nextSequence: sql<number>`coalesce(max(${callStateTransitions.sequence}), 0)::int + 1`,
-    }).from(callStateTransitions).where(eq(callStateTransitions.callId, id));
-    const [updated] = await tx.update(calls).set({
-      status: toStatus,
-      ...(options.resolvedAssistantVersionId ? {
-        resolvedAssistantVersionId: options.resolvedAssistantVersionId,
-        resolvedAssistantVersionLabel: options.resolvedAssistantVersionLabel!,
-      } : {}),
-      ...(toStatus === "in-progress" && !row.startedAt ? { startedAt: now } : {}),
-      ...(toStatus === "ended"
-        ? { endedAt: now, endedReason: options.endedReason ?? row.endedReason ?? "unknown" }
-        : {}),
-      updatedAt: now,
-    }).where(and(eq(calls.orgId, orgId), eq(calls.id, id))).returning();
-    if (!updated) throw Errors.notFound("call");
-
-    await tx.insert(callStateTransitions).values({
-      id: newId("callTransition"),
-      orgId,
-      callId: id,
-      sequence: nextSequence,
-      fromStatus: row.status,
-      toStatus,
-      reason: options.reason ?? null,
-      actorType: options.actorType,
-      actorId: options.actorId ?? null,
-      metadata: {},
-      createdAt: now,
-    });
-    /**
-     * Post-call analysis is scheduled HERE, in the transaction that makes the Call terminal.
-     *
-     * Same transaction, so a Call cannot reach `ended` without its analysis being scheduled and
-     * an analysis cannot exist for a Call that never ended. It writes one row and does no work:
-     * the Call's terminal state must commit promptly, and this must not be able to slow it down
-     * or fail it. `transitionTx` already returns early when the status is unchanged, and the
-     * insert is keyed by Call, so duplicate terminal events schedule nothing twice.
-     */
-    if (toStatus === "ended") {
-      await this.structuredOutputScheduling.scheduleForCallTx(tx, orgId, id);
-    }
-
-    await emitPlatformEvent(tx, {
-      orgId,
-      type: "call.status.updated",
-      aggregateId: id,
-      // The locked Call row is the authority for which Assistant this Call belongs to.
-      routingAssistantId: row.assistantId,
-      payload: { callId: id, fromStatus: row.status, toStatus },
-      createdAt: now,
-    });
-    return serializeCall(updated, undefined, { squadId: updated.squadId });
+  async transitionTx(
+    tx: any,
+    orgId: string,
+    id: string,
+    toStatus: CallStatus,
+    options: CallTransitionOptions,
+  ): Promise<CallEntity> {
+    return this.lifecycle.transitionTx(tx, orgId, id, toStatus, options);
   }
 
   /**
@@ -1075,7 +1017,11 @@ export class CallService {
    * about to use. A second copy of the eligibility rule would be a second thing to update
    * when what makes a number dialable changes.
    */
-  async assertPhoneNumberTx(tx: any, orgId: string, phoneNumberId: string): Promise<void> {
+  async assertPhoneNumberTx(
+    tx: any,
+    orgId: string,
+    phoneNumberId: string,
+  ): Promise<PhoneCallTelephonySnapshot> {
     // Checked first, before any lookup: no number is dialable while the transport cannot dial. Every
     // outbound phone door -- a Call, a batch, a Campaign's numbers, a contact at dispatch -- asks here.
     if (!this.outboundPhoneAvailable()) {
@@ -1086,15 +1032,71 @@ export class CallService {
         {},
       );
     }
-    const [row] = await tx.select({ id: phoneNumbers.id, registrationStatus: phoneNumbers.registrationStatus }).from(phoneNumbers).where(and(
+    const [row] = await tx.select({
+      id: phoneNumbers.id,
+      provider: phoneNumbers.provider,
+      number: phoneNumbers.number,
+      registrationStatus: phoneNumbers.registrationStatus,
+      telephonyProviderAccountId: phoneNumbers.telephonyProviderAccountId,
+      telephonySipBindingId: phoneNumbers.telephonySipBindingId,
+      hasLegacyCredential: sql<boolean>`${phoneNumbers.providerSecretCiphertext} IS NOT NULL`,
+    }).from(phoneNumbers).where(and(
       eq(phoneNumbers.id, phoneNumberId),
       eq(phoneNumbers.orgId, orgId),
       isNull(phoneNumbers.deletedAt),
     )).limit(1).for("share");
     if (!row) throw Errors.notFound("phone_number");
-    if (row.registrationStatus === "requires_setup") {
+    if (this.transport.capabilities.outboundPhoneCallerSource === "carrier_account") {
+      /**
+       * A transport that dials through a SIP trunk authenticates with the number's carrier
+       * account, so only a registered, account-backed number of a provider whose outbound
+       * adapter exists can place a call. A legacy registration holds no credentials at all.
+       */
+      if (row.registrationStatus !== "requires_setup" || row.telephonyProviderAccountId === null) {
+        throw Errors.conflict("PHONE_NUMBER_NOT_DIALABLE", "This number is not backed by a carrier account that can place calls.");
+      }
+      if (!telephonySupports(row.provider, "outboundVoice")) {
+        throw Errors.conflict("PHONE_NUMBER_NOT_DIALABLE", "Outbound calling is not available for this number's provider.");
+      }
+    } else if (row.registrationStatus === "requires_setup") {
       throw Errors.conflict("PHONE_NUMBER_NOT_ACTIVE", "Provider routing must be connected before this number can place calls.");
     }
+    if (row.telephonyProviderAccountId === null) {
+      if (!row.hasLegacyCredential && row.registrationStatus !== "legacy") {
+        throw Errors.conflict("PHONE_NUMBER_NOT_ACTIVE", "The phone number has no carrier credentials.");
+      }
+      return {
+        snapshotVersion: 1,
+        provider: row.provider,
+        credentialSource: "legacy_phone_number",
+        providerAccountId: null,
+        providerSecretVersion: null,
+        callerNumber: row.number,
+        sipBindingId: row.telephonySipBindingId,
+      };
+    }
+
+    const [account] = await tx.select({
+      id: telephonyProviderAccounts.id,
+      secretVersion: telephonyProviderAccounts.secretVersion,
+    }).from(telephonyProviderAccounts).where(and(
+      eq(telephonyProviderAccounts.id, row.telephonyProviderAccountId),
+      eq(telephonyProviderAccounts.orgId, orgId),
+      eq(telephonyProviderAccounts.providerKey, row.provider),
+      isNull(telephonyProviderAccounts.deletedAt),
+    )).limit(1).for("share");
+    if (!account) {
+      throw Errors.conflict("PHONE_NUMBER_NOT_ACTIVE", "The phone number's carrier account is unavailable.");
+    }
+    return {
+      snapshotVersion: 1,
+      provider: row.provider,
+      credentialSource: "provider_account",
+      providerAccountId: account.id,
+      providerSecretVersion: account.secretVersion,
+      callerNumber: row.number,
+      sipBindingId: row.telephonySipBindingId,
+    };
   }
 
   /**

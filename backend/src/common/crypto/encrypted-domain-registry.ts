@@ -8,6 +8,9 @@ import { livekitSipBindingSecretAad } from "../../modules/telephony/livekit-sip-
 import { campaignServerHeaderAad } from "../../modules/campaigns/campaign-secret-aad.js";
 import { toolExecutionRequestAad } from "../../modules/runtime/tool-execution-aad.js";
 import { mfaSecretAad } from "../../modules/auth/mfa/mfa-secret-aad.js";
+import { outboundTrunkSecretAad } from "../../modules/telephony/outbound/outbound-trunk-aad.js";
+import { telephonyProviderAccountSecretAad } from "../../modules/telephony-provider-accounts/telephony-provider-account-aad.js";
+import { usBrandSensitiveAad, usTollFreeSensitiveAad } from "../../modules/messaging/compliance/us/us-toll-free-aad.js";
 
 /**
  * Every place this system stores an encrypted value.
@@ -52,6 +55,32 @@ export type EncryptedDomain = {
 const text = (row: Record<string, unknown>, column: string): string => String(row[column] ?? "");
 
 export const ENCRYPTED_DOMAINS: readonly EncryptedDomain[] = [
+  {
+    name: "telephony_outbound_trunk_sip_password",
+    table: "telephony_outbound_trunk_bindings",
+    ciphertextColumn: "sip_password_ciphertext",
+    ivColumn: "sip_password_iv",
+    tagColumn: "sip_password_tag",
+    keyVersionColumn: "sip_password_key_version",
+    identityColumns: ["id"],
+    aadColumns: ["org_id"],
+    aad: (row) => outboundTrunkSecretAad(text(row, "org_id"), text(row, "id")),
+    // Deleted bindings deliberately retain no credential.
+    nullable: true,
+  },
+  {
+    name: "telephony_provider_account_secret",
+    table: "telephony_provider_accounts",
+    ciphertextColumn: "secret_ciphertext",
+    ivColumn: "secret_iv",
+    tagColumn: "secret_tag",
+    keyVersionColumn: "encryption_key_version",
+    identityColumns: ["id"],
+    aadColumns: ["org_id"],
+    aad: (row) => telephonyProviderAccountSecretAad(text(row, "org_id"), text(row, "id")),
+    // Tombstones deliberately retain no secret envelope.
+    nullable: true,
+  },
   {
     // Production readiness R3 slice 5. Without this entry a rotation would report zero rows left on the old
     // key while every second factor still sat on it, and retiring that key would destroy them all.
@@ -271,6 +300,34 @@ export const ENCRYPTED_DOMAINS: readonly EncryptedDomain[] = [
     aadColumns: ["org_id", "call_id"],
     aad: (row) => toolExecutionRequestAad(text(row, "org_id"), text(row, "call_id"), text(row, "id")),
     // Purged at every terminal state, so most rows hold no request at all.
+    nullable: true,
+  },
+  {
+    // SMS phase 3A: a toll-free verification's business registration number and notification e-mail.
+    name: "us_toll_free_verification_sensitive",
+    table: "us_toll_free_verifications",
+    ciphertextColumn: "sensitive_ciphertext",
+    ivColumn: "sensitive_iv",
+    tagColumn: "sensitive_tag",
+    keyVersionColumn: "sensitive_key_version",
+    identityColumns: ["id"],
+    aadColumns: ["org_id"],
+    aad: (row) => usTollFreeSensitiveAad(text(row, "org_id"), text(row, "id")),
+    // A verification discovered from the provider holds none.
+    nullable: true,
+  },
+  {
+    // SMS phase 3B: a brand drafted in Acalys -- tax id, contact names, e-mail, phones and address.
+    name: "us_a2p_brand_sensitive",
+    table: "us_a2p_brands",
+    ciphertextColumn: "sensitive_ciphertext",
+    ivColumn: "sensitive_iv",
+    tagColumn: "sensitive_tag",
+    keyVersionColumn: "sensitive_key_version",
+    identityColumns: ["id"],
+    aadColumns: ["org_id"],
+    aad: (row) => usBrandSensitiveAad(text(row, "org_id"), text(row, "id")),
+    // A brand discovered from the provider holds none.
     nullable: true,
   },
 ];

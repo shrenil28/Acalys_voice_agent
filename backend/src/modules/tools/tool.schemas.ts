@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { RejectionPlanSchema } from "../conditions/condition.schemas.js";
 import { RetryPolicySchema } from "../assistants/runtime-server.schemas.js";
+import { isEmergencyNumber, isEmergencySipUri } from "../telephony/emergency-numbers.js";
 
 export const ToolApiTypeSchema = z.enum([
   "transferCall",
@@ -33,6 +34,11 @@ export const TransferPlanSchema = z.object({
   sipVerb: z.enum(["refer", "dial", "bye"]),
   fallbackMessage: z.string().max(4000),
   endCallIfTransferFails: z.boolean(),
+  /**
+   * Warm transfer: what the Assistant tells the destination before handing the caller over.
+   * Optional with no default, so every version published before it keeps its snapshot hash.
+   */
+  message: z.string().max(4000).optional(),
 }).strict();
 
 export const ToolDestinationInputSchema = z.object({
@@ -47,6 +53,22 @@ export const ToolDestinationInputSchema = z.object({
   description: Description,
   transferPlan: TransferPlanSchema,
 }).strict();
+
+/**
+ * A destination as a customer WRITES it: the stored shape, refusing emergency numbers (T7 slice 3).
+ *
+ * Only on the write path. Stored documents are re-parsed with the stored shape on every read, and
+ * refusing there would make a Tool saved before this rule unreadable -- and so impossible for its
+ * owner to open and fix. A stored one is refused when it would run (`transfer_destination_emergency`).
+ */
+export const ToolDestinationWriteSchema = ToolDestinationInputSchema.superRefine((destination, ctx) => {
+  if (destination.kind === "phone" && isEmergencyNumber(destination.phoneNumber)) {
+    ctx.addIssue({ code: "custom", path: ["phoneNumber"], message: "Acalys does not transfer callers to emergency numbers." });
+  }
+  if (destination.kind === "sip" && isEmergencySipUri(destination.sipUri)) {
+    ctx.addIssue({ code: "custom", path: ["sipUri"], message: "Acalys does not transfer callers to emergency numbers." });
+  }
+});
 
 export const MessageConditionInputSchema = z.object({
   id: NestedIdSchema,
@@ -299,7 +321,7 @@ export const PatchToolSchema = z.object({
   // Empty is allowed while editing a draft; publish rejects it.
   name: z.string().max(120).optional(),
   description: Description.optional(),
-  destinations: z.array(ToolDestinationInputSchema).max(100).optional(),
+  destinations: z.array(ToolDestinationWriteSchema).max(100).optional(),
   async: z.boolean().optional(),
   strict: z.boolean().optional(),
   parameters: SchemaBlockInputSchema.optional(),

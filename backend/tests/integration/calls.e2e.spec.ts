@@ -109,6 +109,32 @@ describe.sequential("Call creation core", () => {
     expect(json<any>(pinned).resolvedAssistantVersionId).toBeUndefined();
   });
 
+  it("freezes immediate outbound carrier identity and refuses to rewrite it", async () => {
+    const response = await app.getHttpAdapter().getInstance().inject({
+      method: "POST",
+      url: "/dashboard/v1/calls",
+      headers: { cookie: ownerCookie },
+      payload: { assistantId, phoneNumberId, customer: { number: "+14155550124" } },
+    });
+    expect(response.statusCode).toBe(201);
+    const created = json<any>(response);
+    const [stored] = await db.db.select().from(calls).where(eq(calls.id, created.id)).limit(1);
+    expect(stored).toMatchObject({
+      telephonySnapshotVersion: 1,
+      telephonyProvider: "twilio",
+      telephonyCredentialSource: "legacy_phone_number",
+      telephonyProviderAccountId: null,
+      telephonyProviderSecretVersion: null,
+      callerNumber: "+14155550100",
+      telephonySipBindingId: null,
+    });
+    await expect(db.db.update(calls).set({ callerNumber: "+14155550999" }).where(eq(calls.id, created.id)))
+      .rejects.toThrow();
+    const [unchanged] = await db.db.select({ callerNumber: calls.callerNumber })
+      .from(calls).where(eq(calls.id, created.id)).limit(1);
+    expect(unchanged?.callerNumber).toBe("+14155550100");
+  });
+
   it("serializes lifecycle transitions, keeps duplicate delivery idempotent, and rejects direct status mutation without history", async () => {
     const createdResponse = await app.getHttpAdapter().getInstance().inject({
       method: "POST", url: "/dashboard/v1/calls", headers: { cookie: ownerCookie },

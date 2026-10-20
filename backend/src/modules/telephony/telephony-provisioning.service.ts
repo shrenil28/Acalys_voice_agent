@@ -1,11 +1,16 @@
 import { Injectable } from "@nestjs/common";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
-import { phoneNumbers } from "../../common/db/schema.js";
+import { livekitSipBindings, phoneNumbers } from "../../common/db/schema.js";
+import { lockTextKeys, phoneNumberTelephonyOperationKey } from "../../common/db/advisory-lock.js";
 import { ApiError } from "../../common/errors/api-error.js";
+import { LiveKitProjectResolver } from "../runtime/livekit-project-resolver.service.js";
+import { isIndianNumber, violatesIndiaMediaAnchoring } from "../runtime/livekit-project.js";
 import { DurableJobService } from "../durable-jobs/durable-job.service.js";
 import { CarrierNumberProvisioningService } from "./carrier-number-provisioning.service.js";
 import { LiveKitSipBindingService } from "./livekit-sip-binding.service.js";
+import { carrierTrustKey, LiveKitSipIpTrunkService, pbxTrustKey } from "./livekit-sip-ip-trunk.service.js";
+import { telephonyProviderSpec } from "./providers/telephony-provider-specs.js";
 import { TELEPHONY_NUMBER_PROVISION_JOB_KIND } from "./telephony-jobs.js";
 
 export { TELEPHONY_NUMBER_PROVISION_JOB_KIND } from "./telephony-jobs.js";
@@ -13,7 +18,7 @@ export { TELEPHONY_NUMBER_PROVISION_JOB_KIND } from "./telephony-jobs.js";
 export type NumberProvisionOutcome = {
   readonly phoneNumberId: string;
   readonly sip: "ready" | "degraded" | "failed" | "absent";
-  readonly carrier: "ready" | "requires_setup" | "failed" | "unavailable" | "absent";
+  readonly carrier: "ready" | "pending" | "requires_setup" | "failed" | "unavailable" | "absent";
   /** True only when BOTH halves are ready. Nothing else may be reported as telephony-ready. */
   readonly ready: boolean;
   readonly code?: string;
@@ -39,6 +44,8 @@ export class TelephonyProvisioningService {
     private readonly jobs: DurableJobService,
     private readonly bindings: LiveKitSipBindingService,
     private readonly carriers: CarrierNumberProvisioningService,
+    private readonly ipTrunks: LiveKitSipIpTrunkService,
+    private readonly projects: LiveKitProjectResolver,
   ) {}
 
   /**
@@ -63,8 +70,18 @@ export class TelephonyProvisioningService {
    * a failing one.
    */
   async provisionNumber(orgId: string, phoneNumberId: string): Promise<NumberProvisionOutcome> {
+    return this.database.db.transaction(async (tx) => {
+      await lockTextKeys(tx, [phoneNumberTelephonyOperationKey(orgId, phoneNumberId)]);
+      return this.provisionNumberLocked(orgId, phoneNumberId);
+    });
+  }
+
+  private async provisionNumberLocked(orgId: string, phoneNumberId: string): Promise<NumberProvisionOutcome> {
     const [row] = await this.database.db.select({
       id: phoneNumbers.id,
+      provider: phoneNumbers.provider,
+      accountId: phoneNumbers.telephonyProviderAccountId,
+      number: phoneNumbers.number,
     }).from(phoneNumbers).where(and(
       eq(phoneNumbers.orgId, orgId),
       eq(phoneNumbers.id, phoneNumberId),
@@ -74,10 +91,28 @@ export class TelephonyProvisioningService {
       return { phoneNumberId, sip: "absent", carrier: "absent", ready: false, retryable: false };
     }
 
+    // Indian PSTN media must be handled in India. Refused before anything is built or pointed at
+    // Acalys: a number provisioned onto a project outside India would be answered, then refused by
+    // the carrier mid-call. The number says what to do, and is re-checked on the next pass.
+    const refusal = await this.indiaAnchoringRefusal(orgId, phoneNumberId, row.number);
+    if (refusal) return refusal;
+
     let bindingId: string;
     try {
       const ensured = await this.bindings.ensureForOrganization(orgId);
       bindingId = ensured.bindingId;
+      const mapped = await this.database.db.update(phoneNumbers).set({
+        telephonySipBindingId: bindingId,
+        updatedAt: sql`clock_timestamp()`,
+      }).where(and(
+        eq(phoneNumbers.orgId, orgId),
+        eq(phoneNumbers.id, phoneNumberId),
+        isNull(phoneNumbers.deletedAt),
+      )).returning({ id: phoneNumbers.id });
+      if (mapped.length === 0) {
+        if (ensured.created) await this.bindings.releaseIfUnused(bindingId);
+        return { phoneNumberId, sip: "absent", carrier: "absent", ready: false, retryable: false };
+      }
     } catch (error) {
       const code = error instanceof ApiError ? error.code.toLowerCase() : "sip_binding_unavailable";
       // A project that cannot be resolved, is not served, or has no known SIP endpoint. None
@@ -101,17 +136,64 @@ export class TelephonyProvisioningService {
       };
     }
 
+    // A carrier that cannot present the binding's digest credential (Vobiz, Exotel) reaches the
+    // rooms through a trunk that trusts its published addresses; a customer's PBX, through one
+    // that trusts the addresses and digest its account declares. That trunk is part of the SIP
+    // half: built and read back before anything is pointed at Acalys.
+    const spec = telephonyProviderSpec(row.provider);
+    const trustKey = spec?.routedByCustomer
+      ? (row.accountId ? pbxTrustKey(row.accountId) : null)
+      : spec?.inboundSignalling ? carrierTrustKey(row.provider) : null;
+    if (spec?.routedByCustomer && !trustKey) {
+      return { phoneNumberId, sip: "failed", carrier: "absent", ready: false, code: "pbx_account_required", retryable: false };
+    }
+    if (trustKey) {
+      const { ipTrunkId } = await this.ipTrunks.ensure(bindingId, trustKey);
+      const trusted = await this.ipTrunks.apply(ipTrunkId);
+      if (trusted.kind !== "ready") {
+        return {
+          phoneNumberId,
+          sip: trusted.kind === "degraded" ? "degraded" : "failed",
+          carrier: "absent",
+          ready: false,
+          code: `sip_ip_trunk_${trusted.kind}${"code" in trusted ? `:${trusted.code}` : ""}`,
+          retryable: trusted.kind === "degraded" || trusted.kind === "failed",
+        };
+      }
+    }
+
     const carrier = await this.carriers.provision(orgId, phoneNumberId);
     return {
       phoneNumberId,
       sip: "ready",
       carrier: carrier.kind,
       ready: carrier.kind === "ready",
-      ...(carrier.kind === "requires_setup" || carrier.kind === "failed" ? { code: carrier.code } : {}),
+      ...(carrier.kind === "requires_setup" || carrier.kind === "failed" || carrier.kind === "pending"
+        ? { code: carrier.code } : {}),
       // `requires_setup` needs a person, `failed` needs Acalys to change something; neither is
-      // helped by a retry. Only an unreachable carrier is.
-      retryable: carrier.kind === "unavailable",
+      // helped by a retry. An unreachable carrier is, and so is a carrier path still being built.
+      retryable: carrier.kind === "unavailable" || carrier.kind === "pending",
     };
+  }
+
+  private async indiaAnchoringRefusal(orgId: string, phoneNumberId: string, number: string | null): Promise<NumberProvisionOutcome | null> {
+    if (!isIndianNumber(number)) return null;
+    let region;
+    try {
+      region = (await this.projects.forOrganization(orgId)).mediaRegion;
+    } catch {
+      // A project that cannot be resolved is the SIP half's own failure, reported by it.
+      return null;
+    }
+    if (!violatesIndiaMediaAnchoring([number], region)) return null;
+    await this.database.db.update(phoneNumbers).set({
+      carrierProvisioningStatus: "requires_setup",
+      carrierObservedRevision: null,
+      carrierFailureCode: "media_region_not_india",
+      carrierReconciledAt: sql`clock_timestamp()`,
+      updatedAt: sql`clock_timestamp()`,
+    }).where(and(eq(phoneNumbers.orgId, orgId), eq(phoneNumbers.id, phoneNumberId), isNull(phoneNumbers.deletedAt)));
+    return { phoneNumberId, sip: "absent", carrier: "absent", ready: false, code: "media_region_not_india", retryable: false };
   }
 
   /**
@@ -128,7 +210,7 @@ export class TelephonyProvisioningService {
          SET last_reconciled_at = clock_timestamp()
        WHERE id IN (
          SELECT id FROM livekit_sip_bindings
-          WHERE retired_at IS NULL
+          WHERE (retired_at IS NULL OR status = 'delete_pending')
             AND (last_reconciled_at IS NULL
                  OR last_reconciled_at < clock_timestamp() - make_interval(secs => ${staleAfterMs / 1000}))
           ORDER BY last_reconciled_at ASC NULLS FIRST
@@ -140,8 +222,16 @@ export class TelephonyProvisioningService {
     return (rows as unknown as Array<{ id: string }>).map((row) => row.id);
   }
 
-  /** Re-apply one binding. Drift is repaired; an unreachable project leaves it degraded. */
+  /** Re-apply a live binding, or finish a retired binding's durable provider teardown. */
   async reconcileBinding(bindingId: string): Promise<void> {
+    const [row] = await this.database.db.select({
+      status: livekitSipBindings.status,
+    }).from(livekitSipBindings).where(eq(livekitSipBindings.id, bindingId)).limit(1);
+    if (!row) return;
+    if (row.status === "delete_pending") {
+      await this.bindings.releaseIfUnused(bindingId);
+      return;
+    }
     await this.bindings.apply(bindingId);
   }
 

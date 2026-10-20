@@ -8,6 +8,7 @@ import { Checkbox, Field, TextArea, TextInput } from "./tool-form";
 import {
   SIP_VERBS,
   TRANSFER_MODES,
+  UNAVAILABLE_SIP_VERB,
   type ToolDestination,
   type TransferPlan,
 } from "@/types/acalys-tool";
@@ -124,6 +125,9 @@ export function DestinationEditor({
               onChange({ transferPlan: { ...destination.transferPlan, ...updates } })
             }
           />
+          {destinationWarning(destination) ? (
+            <p role="alert" className="text-xs text-amber-400">{destinationWarning(destination)}</p>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -139,6 +143,13 @@ function TransferPlanEditor({
 }) {
   const [open, setOpen] = useState(true);
   const mode = TRANSFER_MODES.find((m) => m.value === plan.mode) ?? TRANSFER_MODES[0];
+  const warm = plan.mode !== "blind-transfer";
+  const verbs = plan.sipVerb === "bye" ? [...SIP_VERBS, UNAVAILABLE_SIP_VERB] : SIP_VERBS;
+
+  // A warm transfer briefs the destination while the caller holds, which only a bridged leg
+  // allows; choosing one moves a REFER plan to DIAL rather than saving something refused later.
+  const setMode = (value: TransferPlan["mode"]) =>
+    onChange(value !== "blind-transfer" && plan.sipVerb !== "dial" ? { mode: value, sipVerb: "dial" } : { mode: value });
 
   return (
     <div className="rounded-lg border border-zinc-800">
@@ -166,38 +177,57 @@ function TransferPlanEditor({
             <Dropdown
               value={plan.mode}
               options={TRANSFER_MODES.map((m) => ({ value: m.value, label: m.label }))}
-              onChange={(v) => onChange({ mode: v as TransferPlan["mode"] })}
+              onChange={(v) => setMode(v as TransferPlan["mode"])}
               ariaLabel="Transfer mode"
             />
           </Field>
 
+          {warm ? (
+            <Field
+              label="Message to Destination"
+              hint={plan.mode === "warm-transfer-with-summary"
+                ? "Said to the destination if a summary of the call cannot be made. Supports variables like {{customer.name}}."
+                : "What the assistant tells the destination before handing the caller over. Supports variables like {{customer.name}}."}
+            >
+              <TextArea
+                value={plan.message ?? ""}
+                onChange={(v) => onChange({ message: v })}
+                placeholder="Hi, I have a caller on the line for you. I'm connecting you now."
+                ariaLabel="Message to destination"
+                rows={2}
+              />
+            </Field>
+          ) : null}
+
           <Field
             label="SIP Verb"
-            hint="How the transfer executes when the call runs on a SIP trunk. Calls on non-SIP telephony ignore this setting."
+            hint="REFER hands the caller to the destination through the carrier. DIAL calls the destination and connects both calls, and is required for warm transfers and extensions."
           >
             <Dropdown
               value={plan.sipVerb}
-              options={SIP_VERBS.map((v) => ({ value: v.value, label: v.label }))}
+              options={verbs.map((v) => ({ value: v.value, label: v.label }))}
               onChange={(v) => onChange({ sipVerb: v as TransferPlan["sipVerb"] })}
               ariaLabel="SIP verb"
             />
           </Field>
+          {plan.sipVerb === "bye" ? (
+            <p role="alert" className="text-xs text-amber-400">
+              BYE is not available, so calls using this tool are refused before they start. Choose REFER or DIAL.
+            </p>
+          ) : warm && plan.sipVerb !== "dial" ? (
+            <p role="alert" className="text-xs text-amber-400">
+              Warm transfers need DIAL, so calls using this tool are refused before they start.
+            </p>
+          ) : null}
 
           <div className="space-y-3 rounded-lg border border-zinc-800 p-4">
             <div>
               <h4 className="text-sm font-semibold text-white">Fallback Plan</h4>
               <p className="mt-1 text-xs leading-5 text-white/40">
                 If the transfer fails (busy, no answer, or an error), the assistant speaks this
-                message, then either ends the call or keeps helping the caller. Leave the message
-                empty for the default behavior: the call ends when the transfer fails.
+                message to the caller, then either ends the call or keeps helping them.
               </p>
             </div>
-
-            <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-200/90">
-              Fallback runs only on transfers placed over SIP — a BYO SIP trunk or an Acalys SIP
-              number (verb refer, dial, or bye). A transfer that runs over other telephony (for
-              example a Twilio number) stores the fallback but never fires it.
-            </p>
 
             <Field label="Fallback Message">
               <TextArea
@@ -219,4 +249,16 @@ function TransferPlanEditor({
       ) : null}
     </div>
   );
+}
+
+/** Combinations the runtime refuses before a call starts, said here rather than discovered then. */
+export function destinationWarning(destination: ToolDestination): string | null {
+  const verb = destination.transferPlan.sipVerb;
+  if (destination.kind === "sip" && verb === "dial") {
+    return "A SIP destination can only be transferred with REFER; calls using this tool are refused before they start.";
+  }
+  if (destination.kind === "phone" && destination.extension.trim() !== "" && verb !== "dial") {
+    return "An extension is pressed after the destination answers, which needs DIAL; calls using this tool are refused before they start.";
+  }
+  return null;
 }

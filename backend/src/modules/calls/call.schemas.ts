@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { AssistantRuntimeVersionLabelSchema } from "../assistants/assistant-runtime.schemas.js";
+import { isEmergencyNumber } from "../telephony/emergency-numbers.js";
 
 const JsonPrimitiveSchema = z.union([z.string(), z.number().finite(), z.boolean(), z.null()]);
 type JsonValue = z.infer<typeof JsonPrimitiveSchema> | JsonValue[] | { [key: string]: JsonValue };
@@ -74,6 +75,9 @@ export function assertDialableNumber(
   }
   if (!numberE164CheckEnabled && !/^\+?[a-zA-Z0-9]+$/.test(number)) {
     ctx.addIssue({ code: "custom", path, message: "number may contain only an optional leading + and alphanumeric characters when E.164 checking is disabled." });
+  }
+  if (isEmergencyNumber(number)) {
+    ctx.addIssue({ code: "custom", path, message: "Acalys is not an emergency-calling service and does not dial emergency numbers." });
   }
   if (/\r|\n|\0/.test(number)) {
     ctx.addIssue({ code: "custom", path, message: "number contains forbidden control characters." });

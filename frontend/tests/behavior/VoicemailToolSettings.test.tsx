@@ -7,10 +7,8 @@ import type { AcalysTool, VoicemailConfig } from "@/types/acalys-tool";
 /**
  * The voicemail Tool editor, measured against what the runtime will actually do.
  *
- * Two of its settings -- the Assistant-message mode and beep detection -- are refused when a Call
- * is admitted, because this deployment has nothing to honour them with. The editor used to offer
- * both as if they worked. These tests pin that it now says so, without silently rewriting a
- * Tool somebody already saved with one of them.
+ * Every setting it offers is one the runtime honours. Beep detection was once refused at admission
+ * and offered only as a way off; the runtime now hears the beep itself, so it is a real switch.
  */
 function tool(voicemail: Partial<VoicemailConfig> = {}): AcalysTool {
   return {
@@ -58,18 +56,21 @@ describe("voicemail Tool settings", () => {
     expect(onChange).toHaveBeenCalledWith({ voicemail: expect.objectContaining({ mode: "custom" }) });
   });
 
-  it("offers no switch that turns beep detection on", async () => {
-    await renderOpen(tool());
+  it("turns beep detection on and off, and says what it waits for", async () => {
+    const onChange = await renderOpen(tool());
 
-    expect(screen.queryByRole("switch", { name: "Enable beep detection" })).toBeNull();
-    expect(screen.getByText("Not available yet")).not.toBeNull();
+    expect(screen.getByText(/listens for\s+the beep/)).not.toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    await userEvent.click(screen.getByRole("switch", { name: "Enable beep detection" }));
+    expect(onChange).toHaveBeenCalledWith({ voicemail: expect.objectContaining({ beepDetection: true }) });
   });
 
-  it("warns about a saved Tool with beep detection on, and lets it be turned off", async () => {
+  it("shows a saved Tool with beep detection on as on, and lets it be turned off", async () => {
     const onChange = await renderOpen(tool({ beepDetection: true }));
 
-    expect(screen.getByRole("alert").textContent).toMatch(/refused before they start/);
-    await userEvent.click(screen.getByRole("switch", { name: "Enable beep detection" }));
+    const toggle = screen.getByRole("switch", { name: "Enable beep detection" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    await userEvent.click(toggle);
     expect(onChange).toHaveBeenCalledWith({ voicemail: expect.objectContaining({ beepDetection: false }) });
   });
 });

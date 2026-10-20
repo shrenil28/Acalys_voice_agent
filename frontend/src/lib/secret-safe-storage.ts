@@ -375,6 +375,7 @@ export type PersistShape =
   | { kind: "value" }
   | { kind: "object"; fields: Record<string, PersistShape> }
   | { kind: "array"; of: PersistShape }
+  | { kind: "union"; of: readonly PersistShape[] }
   | { kind: "excluded"; reason: string };
 
 /** A leaf the store may persist as-is: string, number, boolean, null. */
@@ -384,6 +385,12 @@ export const persistedObject = (fields: Record<string, PersistShape>): PersistSh
   fields,
 });
 export const persistedArray = (of: PersistShape): PersistShape => ({ kind: "array", of });
+/**
+ * A field that is one of several shapes, such as `"off"` or a plan object. The first shape that
+ * takes the value whole wins; a value no shape takes whole is kept only as far as one shape
+ * declares, and what it leaves out is reported like any other undeclared field.
+ */
+export const persistedUnion = (...of: PersistShape[]): PersistShape => ({ kind: "union", of });
 
 /**
  * A field the store HOLDS but must never persist, named with the reason.
@@ -418,6 +425,16 @@ export function pickPersistable(input: unknown, shape: PersistShape, path = ""):
     const isPrimitive =
       input === null || ["string", "number", "boolean"].includes(typeof input);
     return isPrimitive ? { value: input, undeclared: [] } : { value: undefined, undeclared: [path] };
+  }
+
+  if (shape.kind === "union") {
+    let partial: PickResult | undefined;
+    for (const option of shape.of) {
+      const result = pickPersistable(input, option, path);
+      if (result.value !== undefined && result.undeclared.length === 0) return result;
+      if (result.value !== undefined && partial === undefined) partial = result;
+    }
+    return partial ?? { value: undefined, undeclared: [path] };
   }
 
   if (shape.kind === "array") {

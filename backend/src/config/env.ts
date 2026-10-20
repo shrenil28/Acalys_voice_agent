@@ -17,6 +17,7 @@ const EnvSchema = z.object({
   DASHBOARD_ORIGIN: z.string().url(),
   DASHBOARD_GATEWAY_SHARED_SECRET: z.string().default(""),
   EDGE_RATE_LIMIT_MAX: z.coerce.number().int().min(10).max(100_000).default(300),
+  CARRIER_WEBHOOK_RATE_LIMIT_MAX: z.coerce.number().int().min(300).max(1_000_000).default(6_000),
   AUTH_SIGNUP_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(10_000).default(10),
   SESSION_COOKIE_NAME: z.string().min(1).default("__Host-acalys_session"),
   SESSION_TTL_SECONDS: z.coerce.number().int().min(300).max(60 * 60 * 24 * 365).default(60 * 60 * 24 * 30),
@@ -61,6 +62,13 @@ const EnvSchema = z.object({
   /** Which version new ciphertext is written under. Must be present in the keyring. */
   CREDENTIAL_ACTIVE_KEY_VERSION: z.coerce.number().int().min(1).max(99_999).default(1),
   DISPATCH_ORCHESTRATOR_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  /**
+   * Whether this process decides trunk-first SIP arrivals (Exotel, later a customer's PBX). One
+   * or more API processes run it; claims are `SKIP LOCKED`, so several never decide one caller.
+   */
+  TRUNK_FIRST_ADMISSION_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  /** A caller rings while this waits, so it is short. */
+  TRUNK_FIRST_ADMISSION_POLL_INTERVAL_MS: z.coerce.number().int().min(50).max(5_000).default(200),
   DISPATCH_ORCHESTRATOR_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60_000).default(2_000),
   DISPATCH_ORCHESTRATOR_MAX_CLAIMS_PER_TICK: z.coerce.number().int().min(1).max(200).default(10),
   DISPATCH_ORCHESTRATOR_MAX_LOCAL_IN_FLIGHT: z.coerce.number().int().min(1).max(10_000).default(200),
@@ -76,6 +84,11 @@ const EnvSchema = z.object({
   LIVEKIT_PARTICIPANT_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(900).default(300),
   LIVEKIT_ROOM_EMPTY_TIMEOUT_SECONDS: z.coerce.number().int().min(60).max(3_600).default(300),
   LIVEKIT_ROOM_DEPARTURE_TIMEOUT_SECONDS: z.coerce.number().int().min(0).max(600).default(60),
+  /**
+   * Where the platform LiveKit project's media servers are (`in`, `us`, `eu`, `ap`, `other`), or
+   * empty when nobody has said. Indian PSTN numbers are carried only by a project in `in`.
+   */
+  LIVEKIT_MEDIA_REGION: z.enum(["", "in", "us", "eu", "ap", "other"]).default(""),
   LIVEKIT_REQUEST_TIMEOUT_SECONDS: z.coerce.number().int().min(1).max(30).default(10),
   /**
    * Additional LiveKit projects this deployment runs a media worker for, comma-separated.
@@ -104,6 +117,13 @@ const EnvSchema = z.object({
    * is deployment configuration rather than anything derived per request.
    */
   TELEPHONY_PUBLIC_BASE_URL: z.string().trim().default(""),
+  /**
+   * How long an authenticated carrier webhook stays in the event ledger, in days.
+   *
+   * The ledger is forensic evidence (which event arrived, how often, what Acalys did with it),
+   * redacted by construction, so it follows the log retention class: 30 days by default.
+   */
+  CARRIER_EVENT_RETENTION_DAYS: z.coerce.number().int().min(1).max(3650).default(30),
   /**
    * Whether this deployment can carry an inbound call's media.
    *
@@ -171,6 +191,13 @@ const EnvSchema = z.object({
    * `campaign-create-body.ts` for why the global limit is not raised instead.
    */
   CAMPAIGN_MAX_CREATE_BODY_BYTES: z.coerce.number().int().min(1_048_576).max(67_108_864).default(16_777_216),
+  /**
+   * Deployment switch for outbound PSTN calling (T3). Off by default: with it off, outbound phone
+   * Calls are refused at admission exactly as before. Each organization must also be enabled.
+   */
+  TELEPHONY_OUTBOUND_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  /** How long an outbound dial may ring before it is settled as not answered. */
+  TELEPHONY_OUTBOUND_RINGING_TIMEOUT_SECONDS: z.coerce.number().int().min(5).max(120).default(30),
   /** How stale a SIP binding's last observation may get before it is checked again. */
   TELEPHONY_SIP_RECONCILE_INTERVAL_MS: z.coerce.number().int().min(30_000).max(3_600_000).default(300_000),
   /**
@@ -183,6 +210,12 @@ const EnvSchema = z.object({
    */
   TELEPHONY_ANSWER_SETTLE_TIMEOUT_SECONDS: z.coerce.number().int().min(60).max(3_600).default(600),
   /**
+   * The longest a fallback-forwarded inbound call may last (T7 slice 2a). Sent to the carrier as
+   * the forward's time limit and reserved against the organization's daily outbound minutes until
+   * the carrier reports the real duration. Bounded by Vonage's own 7200-second connect limit.
+   */
+  TELEPHONY_FALLBACK_MAX_SECONDS: z.coerce.number().int().min(60).max(7_200).default(1_800),
+  /**
    * How long a call may sit answered-but-not-bridged before it is settled as a failure.
    *
    * Must exceed a healthy bridge: a SIP INVITE, LiveKit creating the room, the dispatch rule
@@ -191,6 +224,25 @@ const EnvSchema = z.object({
    * from a live one for as long as the deadline lasts.
    */
   TELEPHONY_BRIDGE_SETTLE_TIMEOUT_SECONDS: z.coerce.number().int().min(30).max(1_800).default(120),
+  /**
+   * How long an answered caller may wait with no runtime worker in the room before the number's
+   * fallback takes them (T7 slice 2b, owner decision: 15 s). A healthy bridge takes a few seconds.
+   * Numbers without a fallback still wait for the bridge settle timeout above.
+   */
+  TELEPHONY_FALLBACK_NO_WORKER_SECONDS: z.coerce.number().int().min(5).max(60).default(15),
+  /**
+   * Days an SMS body is kept before the telephony worker clears it (T7 4a). Transcript-class
+   * content, so the transcript retention decision (production readiness R9: 90 days).
+   */
+  SMS_BODY_RETENTION_DAYS: z.coerce.number().int().min(1).max(3_650).default(90),
+  /**
+   * US SMS registration (phase 3A): until when senders that existed before enforcement (migration
+   * 0148) may keep sending without a usable registration, every decision recording what they lack.
+   * Unset: until an operator sets a date. An ISO date-time; senders created since are always enforced.
+   */
+  SMS_US_REGISTRATION_GRACE_UNTIL: z.string().trim().optional()
+    .refine((value) => value === undefined || value === "" || Number.isFinite(Date.parse(value)), "must be an ISO date-time")
+    .transform((value) => (value ? new Date(value) : null)),
   RUNTIME_AGENT_NAME: z.string().trim().min(1).max(63).default("acalys-web-runtime"),
   RUNTIME_AGENT_DEPLOYMENT: z.string().trim().max(63).default(""),
   RUNTIME_EXECUTION_LEASE_SECONDS: z.coerce.number().int().min(15).max(300).default(45),

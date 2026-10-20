@@ -3,6 +3,10 @@ import { SecurityModule } from "../../common/security/security.module.js";
 import { DurableJobModule } from "../durable-jobs/durable-job.module.js";
 import { LiveKitProjectResolver } from "../runtime/livekit-project-resolver.service.js";
 import { InboundCallbackService } from "../calls/inbound/inbound-callback.service.js";
+import { CarrierEventLedgerService } from "../calls/inbound/carrier-event-ledger.service.js";
+import { CarrierWebhookNonceService } from "../calls/inbound/carrier-webhook-nonce.service.js";
+import { CarrierCallFactsService } from "./carrier-call-facts.service.js";
+import { CarrierReconciliationService } from "./carrier-reconciliation.service.js";
 import { InboundRuntimeBridgeService } from "../calls/inbound/inbound-runtime-bridge.service.js";
 import { CarrierNumberProvisioningService } from "./carrier-number-provisioning.service.js";
 import { LiveKitSipAdminFactory } from "./livekit-sip-admin.factory.js";
@@ -10,6 +14,18 @@ import { LiveKitSipBindingService } from "./livekit-sip-binding.service.js";
 import { LiveKitSipInboundTransport } from "./livekit-sip-inbound.transport.js";
 import { TelephonyMaintenanceConsumer } from "./telephony-maintenance.consumer.js";
 import { TelephonyProvisioningService } from "./telephony-provisioning.service.js";
+import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
+import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.service.js";
+import { PhoneNumberLifecycleRelayService } from "./phone-number-lifecycle-relay.service.js";
+import { SmsDeliveryModule } from "../messaging/sms-delivery.module.js";
+import { SmsProvidersModule } from "../messaging/sms-providers.module.js";
+import { OutboundTrunkBindingService } from "./outbound/outbound-trunk-binding.service.js";
+import { CarrierApplicationService } from "./carrier-application/carrier-application.service.js";
+import { TelnyxCallControlService } from "./telnyx-call-control.service.js";
+import { LiveKitSipIpTrunkService } from "./livekit-sip-ip-trunk.service.js";
+import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
+import { UsMessagingModule } from "../messaging/compliance/us/us-messaging.module.js";
+import { MessagingRoutingModule } from "../messaging/messaging-routing.module.js";
 
 /**
  * The telephony control plane.
@@ -33,7 +49,9 @@ import { TelephonyProvisioningService } from "./telephony-provisioning.service.j
  * two containers is two objects over one database.
  */
 @Module({
-  imports: [SecurityModule, DurableJobModule],
+  // UsMessagingModule: the US registration reconciliation sweep runs on this worker's tick (SMS phase 3A);
+  // MessagingRoutingModule: so does the messaging binding and sender-route sweep (SMS phase 3B).
+  imports: [SecurityModule, DurableJobModule, CallLifecycleModule, SmsProvidersModule, UsMessagingModule, MessagingRoutingModule, SmsDeliveryModule],
   providers: [
     /**
      * Provided here rather than imported from `RuntimeModule`.
@@ -47,20 +65,39 @@ import { TelephonyProvisioningService } from "./telephony-provisioning.service.j
      * one database are two objects, not two answers.
      */
     LiveKitProjectResolver,
+    // Same reasoning: a stateless reader over the database and keyring, provided here so the
+    // worker does not import the account module's session-guarded controller.
+    TelephonyCarrierCredentialResolver,
     LiveKitSipAdminFactory,
     LiveKitSipBindingService,
     LiveKitSipInboundTransport,
     CarrierNumberProvisioningService,
     TelephonyProvisioningService,
+    TelephonyDeprovisioningService,
+    OutboundTrunkBindingService,
+    CarrierApplicationService,
+    TelnyxCallControlService,
+    LiveKitSipIpTrunkService,
     TelephonyMaintenanceConsumer,
+    PhoneNumberLifecycleRelayService,
     InboundCallbackService,
+    CarrierEventLedgerService,
+    CarrierWebhookNonceService,
+    CarrierCallFactsService,
+    CarrierReconciliationService,
     InboundRuntimeBridgeService,
   ],
   exports: [
+    TelephonyCarrierCredentialResolver,
     LiveKitSipBindingService,
     LiveKitSipInboundTransport,
     CarrierNumberProvisioningService,
     TelephonyProvisioningService,
+    TelephonyDeprovisioningService,
+    OutboundTrunkBindingService,
+    CarrierApplicationService,
+    TelnyxCallControlService,
+    LiveKitSipIpTrunkService,
     TelephonyMaintenanceConsumer,
   ],
 })

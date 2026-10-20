@@ -1,6 +1,6 @@
 import { request as httpsRequest } from "node:https";
 import { Injectable } from "@nestjs/common";
-import { resolvePublicHttpsAddresses } from "../../common/security/outbound-http.js";
+import { resolvePublicHttpsAddresses, pinnedLookup } from "../../common/security/outbound-http.js";
 import type { WebhookDeliveryResult, WebhookSender } from "./webhook-sender.js";
 
 @Injectable()
@@ -34,7 +34,7 @@ export class HttpWebhookSender implements WebhookSender {
         method: "POST",
         // Pin the actual TCP connection to the address validated above. A fresh DNS lookup here
         // (the default behavior) could resolve to a different, unsafe address a moment later.
-        lookup: (_hostname, _options, callback) => { callback(null, pinned.address, pinned.family); },
+        lookup: pinnedLookup(pinned.address, pinned.family),
         headers: { ...input.headers, "content-length": body.length },
         timeout: input.timeoutMs,
       }, (res) => {

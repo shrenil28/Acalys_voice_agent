@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { assertDevelopmentEmailVerificationEnabled } from "../../src/modules/auth/email-verification.service.js";
 import { refusalForUnverifiedEmail } from "../../src/modules/auth/session-auth.guard.js";
 
 /**
@@ -57,6 +58,18 @@ describe("what an unverified account may still do", () => {
     ["DELETE", "/dashboard/v1/auth/sessions/sess_01h0000000000000000000000"],
   ])("allows getting out and proving the address: %s %s", (method, path) => {
     expect(refusalForUnverifiedEmail(unverified, method, path)).toBeNull();
+  });
+});
+
+describe("the local email-verification shortcut", () => {
+  it("exists only in development", () => {
+    expect(() => assertDevelopmentEmailVerificationEnabled("development")).not.toThrow();
+    for (const nodeEnv of ["test", "production"]) {
+      expect(() => assertDevelopmentEmailVerificationEnabled(nodeEnv)).toThrowError(expect.objectContaining({
+        statusCode: 404,
+        code: "NOT_FOUND",
+      }));
+    }
   });
 });
 

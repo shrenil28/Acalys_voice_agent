@@ -1,4 +1,5 @@
-import { Injectable } from "@nestjs/common";
+import type { VoicemailEndOutcome, VoicemailVerdictReason } from "./voicemail/voicemail-detection-machine.js";
+import { Injectable, Optional } from "@nestjs/common";
 import { and, eq, isNull } from "drizzle-orm";
 import { runtimeSessionAdmissionKey, lockTextKeys } from "../../common/db/advisory-lock.js";
 import { databaseAuthorityNow } from "../../common/db/authority-time.js";
@@ -22,6 +23,7 @@ import {
 } from "./runtime-execution-fence.js";
 import type { AdmittedAssistantRuntime, RuntimeSessionEnd } from "./runtime-session.js";
 import { readComplianceModeTx } from "../structured-outputs/compliance-policy.service.js";
+import { CallLifecycleService } from "../calls/call-lifecycle.service.js";
 
 export type { RuntimeExecutionAuthority };
 
@@ -35,12 +37,28 @@ export type RuntimeExecutionClaim = {
 /** PostgreSQL-owned fencing lease for one media worker execution. */
 /** Provenance for a machine answer the Assistant's voicemail Tool established. */
 export const VOICEMAIL_TOOL_DETECTION_SOURCE = "assistant-voicemail-tool";
+/** Acalys' own automatic answering-machine detector. */
+export const RUNTIME_DETECTOR_SOURCE = "runtime-detector";
+
+/** What automatic voicemail detection concluded for one call. Never its raw inputs. */
+export type VoicemailDetectionReport = {
+  readonly answerKind: "human" | "machine" | "unknown";
+  readonly reason: VoicemailVerdictReason;
+  readonly confidence: number;
+  readonly beepObserved: boolean;
+  readonly deliveryOutcome: VoicemailEndOutcome | null;
+  /** How long the detector listened, metered as Acalys detection time. */
+  readonly monitoringSeconds: number;
+  /** Model classifications made, per provider they ran on (a squad member may differ from the first). */
+  readonly classifications: ReadonlyArray<{ readonly providerKey: string; readonly count: number }>;
+};
 
 @Injectable()
 export class RuntimeExecutionService {
   constructor(
     private readonly database: Database,
     private readonly usage: ProviderUsageService,
+    @Optional() private readonly lifecycle?: CallLifecycleService,
   ) {}
 
   async claim(
@@ -263,6 +281,22 @@ export class RuntimeExecutionService {
         artifactVariableProvenance: outcome.variableProvenance ?? null,
         updatedAt: now,
       }).where(and(eq(calls.orgId, session.orgId), eq(calls.id, session.callId)));
+      const [parentCall] = await tx.select({ type: calls.type }).from(calls).where(and(
+        eq(calls.orgId, session.orgId),
+        eq(calls.id, session.callId),
+      )).limit(1);
+      if (parentCall?.type === "inboundPhoneCall") {
+        if (!this.lifecycle) {
+          throw new Error("Inbound runtime completion requires the Call lifecycle service.");
+        }
+        await this.lifecycle.transitionTx(tx, session.orgId, session.callId, "ended", {
+          actorType: "worker",
+          actorId: authority.workerId,
+          reason: "call.inbound.runtime_terminal",
+          endedReason: failed ? (terminal.failureCode ?? "runtime_failed") : reason,
+          now,
+        });
+      }
       return { state: terminal.state as "ended" | "failed", alreadyTerminal: false };
     });
   }
@@ -334,6 +368,74 @@ export class RuntimeExecutionService {
 
   private assertHistoricalOwner(session: typeof runtimeSessions.$inferSelect, authority: RuntimeExecutionAuthority): void {
     assertHistoricalExecutionOwner(session, authority);
+  }
+
+  /**
+   * Record automatic voicemail detection's verdict, its facts and its metering, once.
+   *
+   * Fenced by the live execution lease: a worker that lost ownership cannot write a verdict for
+   * a call another worker now carries. The verdict lands only if nothing observed the answer
+   * first (the answer classification is immutable), and the detector's facts only with its own
+   * verdict. Usage is written in the same transaction so it exists exactly when the result does.
+   */
+  async recordVoicemailDetection(authority: RuntimeExecutionAuthority, report: VoicemailDetectionReport): Promise<{ recorded: boolean }> {
+    this.validateAuthority(authority);
+    return this.database.db.transaction(async (tx) => {
+      const [session] = await tx.select().from(runtimeSessions).where(eq(runtimeSessions.id, authority.sessionId)).limit(1).for("update");
+      if (!session) throw Errors.notFound("runtime_session");
+      this.assertLiveOwner(session, authority);
+      const now = await databaseAuthorityNow(tx);
+      const updated = await tx.update(calls).set({
+        answerKind: report.answerKind,
+        answerDetectionSource: RUNTIME_DETECTOR_SOURCE,
+        answerDetectionConfidence: Math.max(0, Math.min(1, report.confidence)),
+        answerDetectionAt: now,
+        voicemailDetectionReason: report.reason,
+        voicemailBeepObserved: report.beepObserved,
+        voicemailDeliveryOutcome: report.answerKind === "machine" ? report.deliveryOutcome : null,
+        updatedAt: now,
+      }).where(and(
+        eq(calls.orgId, session.orgId),
+        eq(calls.id, session.callId),
+        isNull(calls.answerKind),
+      )).returning({ id: calls.id });
+
+      if (report.monitoringSeconds > 0) {
+        await this.usage.record({
+          orgId: session.orgId,
+          providerKey: "acalys",
+          unit: "seconds",
+          quantity: Number(report.monitoringSeconds.toFixed(6)),
+          account: { kind: "platform" },
+          resourceKind: "voicemail_detection",
+          resourceId: session.callId,
+        }, tx);
+      }
+      const classifications = report.classifications.filter((entry) => entry.count > 0);
+      const [resolution] = classifications.length === 0 ? [] : await tx
+        .select({ providerCredentials: callRuntimeResolutions.providerCredentials })
+        .from(callRuntimeResolutions).where(and(
+          eq(callRuntimeResolutions.orgId, session.orgId),
+          eq(callRuntimeResolutions.callId, session.callId),
+        )).limit(1);
+      for (const classification of classifications) {
+        // Billed to the account the call resolved for that provider: the organization's own key
+        // when it brought one, otherwise the platform's.
+        const account = resolution?.providerCredentials.find((entry) => entry.providerKey === classification.providerKey);
+        await this.usage.record({
+          orgId: session.orgId,
+          providerKey: classification.providerKey,
+          unit: "requests",
+          quantity: classification.count,
+          account: account?.source === "organization"
+            ? { kind: "organization", credentialId: account.credentialId }
+            : { kind: "platform" },
+          resourceKind: "voicemail_detection",
+          resourceId: session.callId,
+        }, tx);
+      }
+      return { recorded: updated.length > 0 };
+    });
   }
 
   private assertLiveOwner(session: typeof runtimeSessions.$inferSelect, authority: RuntimeExecutionAuthority): void {

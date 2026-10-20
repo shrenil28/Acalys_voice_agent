@@ -2,6 +2,7 @@ import { request as httpsRequest } from "node:https";
 import { request as httpRequest } from "node:http";
 import {
   resolvePublicWebAddresses,
+  pinnedLookup,
   type OutboundSchemePolicy,
 } from "../../../../common/security/outbound-http.js";
 
@@ -128,7 +129,7 @@ export class WebsiteFetcher {
         method: "GET",
         // Pin to the address just validated. Node would otherwise resolve again, and a
         // rebinding answer between the two lookups is the entire attack this defeats.
-        lookup: (_hostname, _options, callback) => { callback(null, pinned.address, pinned.family); },
+        lookup: pinnedLookup(pinned.address, pinned.family),
         headers: {
           // No cookies, no authorization, no customer-supplied headers. This request carries
           // no identity, so a crawled page can never reach something only Acalys could see.

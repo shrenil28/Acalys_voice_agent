@@ -41,6 +41,10 @@
  *   cloud         had 0 of 4       s3, gcp, cloudflare, supabase -- the kind did not exist
  *   observability had 0 of 1       langfuse -- the kind did not exist
  */
+import {
+  phoneNumberCapabilitiesFor,
+  type PhoneNumberProviderCapabilities,
+} from "../telephony/providers/telephony-provider-specs.js";
 
 /**
  * The provider categories.
@@ -137,6 +141,13 @@ export type ProviderCredentialSupport =
     }
   | { readonly supported: false; readonly reason: string };
 
+/**
+ * The phone matrix is owned by the typed telephony registry and derived from it below, so the
+ * catalogue and the services that enforce it cannot disagree. Re-exported for existing importers.
+ */
+export type { PhoneNumberRegistrationUnavailableReason } from "../telephony/providers/telephony-capabilities.js";
+export type { PhoneNumberProviderCapabilities } from "../telephony/providers/telephony-provider-specs.js";
+
 export type ProviderRegistryEntry = {
   readonly providerKey: string;
   readonly displayName: string;
@@ -170,6 +181,12 @@ export type ProviderRegistryEntry = {
    */
   readonly catalogEnabled?: boolean;
   /**
+   * The phone-number operation matrix. Required exactly for providers catalogued as phone;
+   * unit tests enforce both directions so a new carrier cannot appear without an explicit
+   * availability decision, and a non-phone provider cannot accidentally gain telephony powers.
+   */
+  readonly phoneNumberCapabilities?: PhoneNumberProviderCapabilities;
+  /**
    * The platform-owned provider account that backs this provider when the organization brings
    * none, or when it may not bring one at all.
    *
@@ -198,7 +215,7 @@ const NO_PROBE_CONFIRMED =
   "Catalogued so the capability is not missed, but no authenticated, side-effect-free verification endpoint was confirmed from the provider's documentation in Round 1. Enabling it is a probe plus a field list, not a redesign.";
 
 const CARRIER_CREDENTIALS_LIVE_ELSEWHERE =
-  "Carrier credentials belong to the Phone Number registration domain (migration 0053), which already stores them encrypted and organization/number-bound. A second store for the same secret is a divergence waiting to happen, not a feature.";
+  "Carrier credentials belong to telephony provider accounts (migrations 0103/0104), which store them encrypted, versioned and organization/account-bound. A second store for the same secret is a divergence waiting to happen, not a feature.";
 
 const PLATFORM_MANAGED = "Platform-managed by Acalys. There is no customer provider account to hold a key for.";
 
@@ -840,6 +857,8 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
         { name: "url", label: "Server URL", secret: false, required: true, maxLength: 512 },
         { name: "apiKey", label: "API Key", secret: false, required: true, maxLength: 512 },
         { name: "apiSecret", label: "API Secret", secret: true, required: true, maxLength: 8_192 },
+        // Optional and not secret. Indian PSTN calls are carried only by a project that says it is in India.
+        { name: "region", label: "Media region (in, us, eu, ap or other)", secret: false, required: false, maxLength: 16 },
       ],
       unverifiableReason:
         "LiveKit authenticates with a JWT signed from the key AND secret together, while a probe "
@@ -938,6 +957,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     assistantSelectableKinds: ["voice"],
     // Synthesized through Deepgram TTS on Acalys' own account, never the customer's.
     platformAccount: "deepgram",
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("acalys"),
     catalogCapabilities: { managed: true },
   },
   {
@@ -947,6 +967,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     credential: { supported: false, reason: PLATFORM_MANAGED },
     executableKinds: [],
     assistantSelectableKinds: [],
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("acalys-sip"),
     catalogCapabilities: { sip: true },
   },
   {
@@ -956,6 +977,37 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
     executableKinds: [],
     assistantSelectableKinds: [],
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("twilio"),
+    catalogCapabilities: {},
+  },
+  {
+    providerKey: "exotel",
+    displayName: "Exotel",
+    kinds: [{ kind: "phone", sortOrder: 33 }],
+    credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
+    executableKinds: [],
+    assistantSelectableKinds: [],
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("exotel"),
+    catalogCapabilities: {},
+  },
+  {
+    providerKey: "vobiz",
+    displayName: "Vobiz",
+    kinds: [{ kind: "phone", sortOrder: 35 }],
+    credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
+    executableKinds: [],
+    assistantSelectableKinds: [],
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("vobiz"),
+    catalogCapabilities: {},
+  },
+  {
+    providerKey: "plivo",
+    displayName: "Plivo",
+    kinds: [{ kind: "phone", sortOrder: 37 }],
+    credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
+    executableKinds: [],
+    assistantSelectableKinds: [],
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("plivo"),
     catalogCapabilities: {},
   },
   {
@@ -965,6 +1017,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
     executableKinds: [],
     assistantSelectableKinds: [],
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("vonage"),
     catalogCapabilities: {},
   },
   {
@@ -974,7 +1027,28 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
     executableKinds: [],
     assistantSelectableKinds: [],
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("telnyx"),
     catalogCapabilities: {},
+  },
+  {
+    providerKey: "cloudonix",
+    displayName: "Cloudonix",
+    kinds: [{ kind: "phone", sortOrder: 55 }],
+    credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
+    executableKinds: [],
+    assistantSelectableKinds: [],
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("cloudonix"),
+    catalogCapabilities: {},
+  },
+  {
+    providerKey: "asterisk",
+    displayName: "Asterisk (ARI)",
+    kinds: [{ kind: "phone", sortOrder: 58 }],
+    credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
+    executableKinds: [],
+    assistantSelectableKinds: [],
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("asterisk"),
+    catalogCapabilities: { sip: true, managed: false },
   },
   {
     providerKey: "byo-sip",
@@ -983,6 +1057,7 @@ export const PROVIDER_REGISTRY: readonly ProviderRegistryEntry[] = [
     credential: { supported: false, reason: CARRIER_CREDENTIALS_LIVE_ELSEWHERE },
     executableKinds: [],
     assistantSelectableKinds: [],
+    phoneNumberCapabilities: phoneNumberCapabilitiesFor("byo-sip"),
     catalogCapabilities: { sip: true, managed: false },
   },
 ];
@@ -993,6 +1068,16 @@ const BY_KEY: ReadonlyMap<string, ProviderRegistryEntry> = new Map(
 
 export function providerEntry(providerKey: string): ProviderRegistryEntry | undefined {
   return BY_KEY.get(providerKey);
+}
+
+export function phoneNumberProviderCapabilities(
+  providerKey: string,
+): PhoneNumberProviderCapabilities | undefined {
+  return providerEntry(providerKey)?.phoneNumberCapabilities;
+}
+
+export function providerSupportsPhoneNumberRegistration(providerKey: string): boolean {
+  return phoneNumberProviderCapabilities(providerKey)?.registration.available === true;
 }
 
 /** Whether an organization may hold a credential for this provider at all. */

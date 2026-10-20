@@ -7,7 +7,7 @@ import { organizationCredentials } from "../../common/db/schema.js";
 import { ApiError } from "../../common/errors/api-error.js";
 import { env } from "../../config/env.js";
 import { credentialAad } from "../credentials/credential.service.js";
-import { normalizeProjectUrl, servedProjectUrls } from "./livekit-project.js";
+import { normalizeProjectUrl, parseMediaRegion, servedProjectUrls, type MediaRegion } from "./livekit-project.js";
 
 /**
  * Which LiveKit project an organization's rooms are created in.
@@ -46,6 +46,8 @@ export type ResolvedLiveKitProject = {
    * because the credential API has no update path -- create, rotate, verify, default, delete.
    */
   readonly secretVersion: number;
+  /** Where the project's media servers are, as stated by whoever configured it; null when nobody said. */
+  readonly mediaRegion: MediaRegion | null;
 };
 
 /** What a session froze about the account its room was created with. */
@@ -115,6 +117,7 @@ export class LiveKitProjectResolver {
       source: "organization",
       credentialId: row.id,
       secretVersion: row.secretVersion,
+      mediaRegion: parseMediaRegion(stored.region),
     };
   }
 
@@ -193,6 +196,7 @@ export class LiveKitProjectResolver {
       source: "organization",
       credentialId: row.id,
       secretVersion: row.secretVersion,
+      mediaRegion: parseMediaRegion(stored.region),
     }, frozen.serverUrl);
   }
 
@@ -206,6 +210,7 @@ export class LiveKitProjectResolver {
       // The platform secret comes from the environment, which is read once per process, so
       // there is no version to advance and no cached client to invalidate.
       secretVersion: 0,
+      mediaRegion: parseMediaRegion(config.LIVEKIT_MEDIA_REGION),
     };
   }
 

@@ -3,8 +3,9 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { EncryptionService } from "../../common/crypto/encryption.service.js";
 import { UnknownKeyVersionError } from "../../common/crypto/encryption-keyring.js";
 import { Database } from "../../common/db/database.js";
+import { livekitSipBindingOperationKey, lockTextKeys } from "../../common/db/advisory-lock.js";
 import { isPostgresConstraint } from "../../common/db/postgres-error.js";
-import { livekitSipBindings } from "../../common/db/schema.js";
+import { livekitSipBindings, phoneNumbers } from "../../common/db/schema.js";
 import { ApiError } from "../../common/errors/api-error.js";
 import { randomToken } from "../../common/security/hashing.js";
 import { newId } from "../../common/security/ids.js";
@@ -49,6 +50,12 @@ export type SipBindingApplyOutcome =
   | { readonly kind: "ready"; readonly bindingId: string }
   | { readonly kind: "degraded"; readonly bindingId: string; readonly mismatches: readonly SipObservationMismatch[] }
   | { readonly kind: "failed"; readonly bindingId: string; readonly code: string }
+  | { readonly kind: "absent" };
+
+export type SipBindingReleaseOutcome =
+  | { readonly kind: "released"; readonly bindingId: string }
+  | { readonly kind: "retained"; readonly bindingId: string; readonly references: number; readonly liveCalls: number }
+  | { readonly kind: "failed"; readonly bindingId: string; readonly code: string; readonly retryable: boolean }
   | { readonly kind: "absent" };
 
 /**
@@ -174,6 +181,13 @@ export class LiveKitSipBindingService {
    * in flight and hand a second pass the same crash window.
    */
   async apply(bindingId: string): Promise<SipBindingApplyOutcome> {
+    return this.database.db.transaction(async (tx) => {
+      await lockTextKeys(tx, [livekitSipBindingOperationKey(bindingId)]);
+      return this.applyLocked(bindingId);
+    });
+  }
+
+  private async applyLocked(bindingId: string): Promise<SipBindingApplyOutcome> {
     const row = await this.readBinding(bindingId);
     if (!row || row.retiredAt) return { kind: "absent" };
 
@@ -498,6 +512,114 @@ export class LiveKitSipBindingService {
       }).where(eq(livekitSipBindings.id, bindingId));
       return { kind: "rotating" as const, generation };
     });
+  }
+
+  /**
+   * Delete a binding's remote rule and trunk only when no number or live call can need them.
+   *
+   * Bindings are project-scoped and may be shared by many numbers and organizations. A phone
+   * deletion therefore does not own the trunk merely because it used it. Unknown pre-migration
+   * ready registrations are counted conservatively, so old data can keep a binding alive but
+   * can never cause a shared production trunk to be deleted underneath another customer.
+   */
+  async releaseIfUnused(bindingId: string): Promise<SipBindingReleaseOutcome> {
+    return this.database.db.transaction(async (tx) => {
+      await lockTextKeys(tx, [livekitSipBindingOperationKey(bindingId)]);
+      const [row] = await tx.select().from(livekitSipBindings)
+        .where(eq(livekitSipBindings.id, bindingId)).limit(1).for("update");
+      if (!row) return { kind: "absent" as const };
+      if (row.status === "deleted") return { kind: "released" as const, bindingId };
+
+      const referenceRows = await tx.execute(sql`
+        SELECT count(*) FILTER (
+                 WHERE deleted_at IS NULL AND telephony_sip_binding_id = ${bindingId}
+               )::int AS mapped,
+               count(*) FILTER (
+                 WHERE deleted_at IS NULL
+                   AND registration_status = 'requires_setup'
+                   AND telephony_sip_binding_id IS NULL
+                   AND carrier_provisioning_status IN ('pending', 'ready')
+               )::int AS unknown
+          FROM phone_numbers
+      `) as unknown as Array<{ mapped: number; unknown: number }>;
+      const references = (referenceRows[0]?.mapped ?? 0) + (referenceRows[0]?.unknown ?? 0);
+      const liveCalls = await this.countLiveCallsTx(tx, bindingId);
+      if (references > 0) {
+        return { kind: "retained" as const, bindingId, references, liveCalls };
+      }
+
+      await tx.update(livekitSipBindings).set({
+        status: "delete_pending",
+        retiredAt: row.retiredAt ?? sql`clock_timestamp()`,
+        observedRevision: null,
+        failureCode: null,
+        failureMessage: null,
+        updatedAt: sql`clock_timestamp()`,
+      }).where(eq(livekitSipBindings.id, bindingId));
+      if (liveCalls > 0) {
+        // Stand down NEW admissions now, while allowing calls that already froze this binding
+        // to drain. The periodic binding sweep includes delete_pending rows and will retry the
+        // provider deletion after the final admission/runtime session becomes terminal.
+        return { kind: "retained" as const, bindingId, references, liveCalls };
+      }
+
+      let admin: LiveKitSipAdminPort;
+      try {
+        admin = await this.admins.forBinding(row);
+        let observation = await admin.observe(bindingId);
+        if (observation.dispatchRule) {
+          try {
+            await admin.deleteDispatchRule(observation.dispatchRule.id);
+          } catch {
+            // A lost success response is resolved by observation, never by assuming failure.
+          }
+          observation = await admin.observe(bindingId);
+          if (observation.dispatchRule) {
+            return await this.recordReleaseFailureTx(tx, bindingId, "sip_dispatch_rule_delete_unconfirmed");
+          }
+        }
+        if (observation.trunk) {
+          try {
+            await admin.deleteInboundTrunk(observation.trunk.id);
+          } catch {
+            // Same ambiguous-result rule as dispatch deletion.
+          }
+          observation = await admin.observe(bindingId);
+          if (observation.trunk) {
+            return await this.recordReleaseFailureTx(tx, bindingId, "sip_trunk_delete_unconfirmed");
+          }
+        }
+      } catch (error) {
+        return await this.recordReleaseFailureTx(tx, bindingId, failureCodeFor(error));
+      }
+
+      await tx.update(livekitSipBindings).set({
+        status: "deleted",
+        remoteInboundTrunkId: null,
+        remoteDispatchRuleId: null,
+        observedRevision: null,
+        failureCode: null,
+        failureMessage: null,
+        lastReconciledAt: sql`clock_timestamp()`,
+        updatedAt: sql`clock_timestamp()`,
+      }).where(eq(livekitSipBindings.id, bindingId));
+      return { kind: "released" as const, bindingId };
+    });
+  }
+
+  private async recordReleaseFailureTx(
+    tx: BindingTransaction,
+    bindingId: string,
+    code: string,
+  ): Promise<SipBindingReleaseOutcome> {
+    await tx.update(livekitSipBindings).set({
+      status: "delete_pending",
+      failureCode: code.slice(0, 128),
+      failureMessage: null,
+      lastReconciledAt: sql`clock_timestamp()`,
+      updatedAt: sql`clock_timestamp()`,
+    }).where(eq(livekitSipBindings.id, bindingId));
+    return { kind: "failed", bindingId, code, retryable: true };
   }
 
   /**

@@ -75,14 +75,18 @@ a structural change and is not double-reported as a value change.
 
 | Tool type | Durable control plane | Immutable version | Runtime |
 |---|---:|---:|---|
-| `endCall` | yes | inline Assistant version | executes |
+| `endCall` (inline) | yes | inline Assistant version | executes: speaks the Assistant's `endCallMessage` when set, ends the Call, and releases its media (room deleted, SIP BYE) |
+| `endCall` (reusable) | yes | exact admitted Tool version | executes the same way, with its published lifecycle messages (e.g. a `request-start` line) and rejection plan |
 | `function` | yes | exact admitted Tool version | executes through pinned HTTP adapter |
 | `apiRequest` | yes | exact admitted Tool version | executes through pinned HTTP adapter |
 | `handoff` | yes | exact admitted Tool version | admission-refused pending Squad runtime |
 | `voicemail` (`custom`, `assistant`, `skip`) | yes | exact admitted Tool version | executes: speaks the strictly-rendered message -- the Tool's script, or the admitted Assistant version's `voicemailMessage` in `assistant` mode -- or nothing for `skip`, then ends the Call as `voicemail` and records a `machine` answer when none was observed first |
 | `voicemail` (`assistant` mode with no message authored) | yes | exact admitted Tool version | admission-refused `voicemail_assistant_message_empty`: the Assistant has no message, and reaching a mailbox to record silence is worse than not dialling |
-| `voicemail` (`beepDetection: true`) | yes | exact admitted Tool version | admission-refused `voicemail_beep_detection_unavailable` (no carrier beep signal) |
-| `transferCall`, `dtmf`, `sms`, `sipRequest` | yes | exact admitted Tool version | admission-refused pending telephony transport |
+| `voicemail` (`beepDetection: true`) | yes | exact admitted Tool version | yes; the runtime analyses the callee's audio and leaves the message at the beep, after 1.5 s of end-of-greeting silence, or after 20 s, with barge-in off while it waits |
+| `dtmf` | yes | exact admitted Tool version | executes on phone Calls: one validated `digits` argument (0-9, *, #, A-D, `w` = 0.5 s pause, at most 32), sent as RTP telephone-events (RFC 4733) at 250 ms per key, after the Tool's start line and before the model hears the result; not stopped by barge-in; at most 10 requests a minute and 256 keys a Call; logged by count, never by value. Refused on web Calls at runtime; `sendViaSipInfo: true` is admission-refused (`dtmf_sip_info_unsupported`) |
+| `transferCall` (warm) | yes | exact admitted Tool version | executes on phone Calls with `dial`: the caller holds, the destination is dialled and isolated from the caller, the Assistant briefs it (the plan's `message`, or an AI summary for `warm-transfer-with-summary`), then hands the caller over and steps back; a destination that hangs up mid-briefing or is not reached returns the caller from hold to the fallback plan. Warm with `refer` is admission-refused (`transfer_warm_requires_dial`) |
+| `transferCall` (blind) | yes | exact admitted Tool version | executes on phone Calls: the model chooses among the published destinations (enum of targets), the destination's message plays, then `refer` hands the caller over with a SIP REFER (outbound: the Elastic SIP trunk has transfers enabled; inbound: Twilio asks the signed `referUrl`, which dials only a transfer Acalys committed) or `dial` bridges a new PSTN leg into the room and the Assistant stays silently until either side hangs up. Refused at admission: no destinations, an invalid or premium/satellite number, an unsafe SIP URI, `bye`, `dial` to a SIP URI, an extension with `refer`. At transfer time: the organization's outbound policy (enabled, allowed countries, rate, daily minutes), a caller ID it owns, one live transfer and three attempts per Call |
+| `sms`, `sipRequest` | yes | exact admitted Tool version | admission-refused pending telephony transport |
 | `query` | yes | exact admitted Tool version | admission-refused pending Files/Knowledge Base runtime |
 | `mcp` and provider integrations | yes | exact admitted Tool version | admission-refused pending typed provider adapters |
 

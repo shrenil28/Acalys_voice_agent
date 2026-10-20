@@ -58,6 +58,22 @@ const toolExecutionRetriesSql = await readFile(
   new URL("../../migrations/0093_tool_execution_retries.sql", import.meta.url),
   "utf8",
 );
+const telephonyProviderAccountsSql = await readFile(
+  new URL("../../migrations/0103_telephony_provider_accounts.sql", import.meta.url),
+  "utf8",
+);
+const telephonyCredentialSchemaVersionSql = await readFile(
+  new URL("../../migrations/0105_telephony_credential_schema_version.sql", import.meta.url),
+  "utf8",
+);
+const phoneNumberProviderAccountsSql = await readFile(
+  new URL("../../migrations/0104_phone_number_provider_accounts.sql", import.meta.url),
+  "utf8",
+);
+const callTelephonySnapshotSql = await readFile(
+  new URL("../../migrations/0107_call_telephony_snapshot.sql", import.meta.url),
+  "utf8",
+);
 
 describe("foundation migration invariants", () => {
   it.each([
@@ -1063,5 +1079,754 @@ describe("async Tool execution retries migration (0093)", () => {
     expect(toolExecutionRetriesSql).toContain("DROP CONSTRAINT tool_executions_attempts_chk");
     expect(toolExecutionRetriesSql).toContain("CHECK (attempts BETWEEN 0 AND 11)");
     expect(toolExecutionRetriesSql).not.toMatch(/CREATE TABLE|DROP TABLE/i);
+  });
+});
+
+describe("telephony provider accounts migration (0103)", () => {
+  it("creates a tenant/provider-bound account identity for future phone-number foreign keys", () => {
+    expect(telephonyProviderAccountsSql).toContain("CREATE TABLE telephony_provider_accounts");
+    expect(telephonyProviderAccountsSql).toContain("FOREIGN KEY (catalog_kind, provider_key)");
+    expect(telephonyProviderAccountsSql).toContain("UNIQUE (org_id, id, provider_key)");
+    expect(telephonyProviderAccountsSql).toContain("telephony_provider_accounts_org_provider_name_uidx");
+  });
+
+  it("requires a complete encrypted envelope while active and no envelope after deletion", () => {
+    expect(telephonyProviderAccountsSql).toContain("telephony_provider_accounts_secret_lifecycle_chk");
+    expect(telephonyProviderAccountsSql).toContain("deleted_at IS NULL");
+    expect(telephonyProviderAccountsSql).toContain("encryption_key_version > 0");
+    expect(telephonyProviderAccountsSql).toContain("deleted_at IS NOT NULL");
+    expect(telephonyProviderAccountsSql).toContain("secret_ciphertext IS NULL");
+  });
+
+  it("binds secret versions to real rotations without confusing master-key re-encryption", () => {
+    for (const invariant of [
+      "secret_version cannot regress",
+      "secret_version cannot skip",
+      "secret_version advanced without replacing the secret",
+      "secret replaced without advancing secret_version",
+      "secret_rotated_at changed without rotation",
+    ]) expect(telephonyProviderAccountsSql, invariant).toContain(invariant);
+    expect(telephonyProviderAccountsSql).toContain("encryption_key_version IS DISTINCT FROM OLD.encryption_key_version");
+    expect(telephonyProviderAccountsSql).toContain("deleting telephony provider account cannot rotate its secret");
+    expect(telephonyProviderAccountsSql).toContain("deleted telephony provider account is immutable");
+  });
+});
+
+describe("telephony credential schema versions migration (0105)", () => {
+  it("versions every encrypted credential document and rejects unversioned readers", () => {
+    expect(telephonyCredentialSchemaVersionSql).toContain("ADD COLUMN credential_schema_version integer NOT NULL DEFAULT 1");
+    expect(telephonyCredentialSchemaVersionSql).toContain("credential_schema_version >= 1");
+  });
+
+  it("changes a document schema only as part of a real carrier-secret rotation", () => {
+    expect(telephonyCredentialSchemaVersionSql)
+      .toContain("telephony credential schema version cannot regress");
+    expect(telephonyCredentialSchemaVersionSql)
+      .toContain("credential schema version changes only with a credential rotation");
+    expect(telephonyCredentialSchemaVersionSql)
+      .toContain("NEW.secret_version IS NOT DISTINCT FROM OLD.secret_version");
+    expect(telephonyCredentialSchemaVersionSql)
+      .toContain("telephony_provider_accounts_schema_version_trigger");
+  });
+});
+
+describe("phone number provider account migration (0104)", () => {
+  it("references accounts through a tenant- and provider-bound composite key", () => {
+    expect(phoneNumberProviderAccountsSql).toContain("FOREIGN KEY (org_id, telephony_provider_account_id, provider)");
+    expect(phoneNumberProviderAccountsSql).toContain("REFERENCES telephony_provider_accounts (org_id, id, provider_key)");
+  });
+
+  it("allows exactly one credential source and keeps it until teardown completes", () => {
+    expect(phoneNumberProviderAccountsSql).toContain("phone_numbers_single_credential_source_chk");
+    expect(phoneNumberProviderAccountsSql).toMatch(
+      /provider_secret_ciphertext IS NOT NULL\s+OR telephony_provider_account_id IS NOT NULL\s+OR deprovisioned_at IS NOT NULL/,
+    );
+  });
+
+  it("does not move ciphertext in SQL and guards the link and account deletion", () => {
+    // Carrier secrets are application-encrypted; adoption happens in application transactions.
+    expect(phoneNumberProviderAccountsSql).not.toMatch(/UPDATE\s+phone_numbers/i);
+    expect(phoneNumberProviderAccountsSql).toContain("phone number carrier account link is immutable");
+    expect(phoneNumberProviderAccountsSql).toContain("telephony provider account is still referenced by a phone number");
+  });
+});
+
+describe("Call telephony snapshot migration (0107)", () => {
+  it("stores only carrier identity and version references, never credential material", () => {
+    for (const column of [
+      "telephony_provider_account_id text",
+      "telephony_provider_secret_version integer",
+      "caller_number text",
+      "telephony_sip_binding_id text",
+    ]) expect(callTelephonySnapshotSql).toContain(column);
+    expect(callTelephonySnapshotSql).not.toMatch(/ADD COLUMN[^\n]*(ciphertext|auth_token|secret_iv|secret_tag)/i);
+  });
+
+  it("binds account tenancy/provider, exact current version, and the SIP binding structurally", () => {
+    expect(callTelephonySnapshotSql).toContain("calls_telephony_provider_account_fk");
+    expect(callTelephonySnapshotSql).toContain("(org_id, telephony_provider_account_id, telephony_provider)");
+    expect(callTelephonySnapshotSql).toContain("calls_telephony_sip_binding_fk");
+    expect(callTelephonySnapshotSql)
+      .toContain("call carrier secret version must equal the active account version at admission");
+    expect(callTelephonySnapshotSql).toContain("FOR SHARE");
+  });
+
+  it("permits one scheduled admission freeze and makes every frozen field immutable afterwards", () => {
+    expect(callTelephonySnapshotSql).toContain("OLD.status = 'scheduled'");
+    expect(callTelephonySnapshotSql).toContain("NEW.status = 'queued'");
+    expect(callTelephonySnapshotSql).toContain("call telephony snapshot is immutable once frozen");
+    expect(callTelephonySnapshotSql).toContain("new executable phone Call requires a telephony snapshot");
+    expect(callTelephonySnapshotSql)
+      .toContain("scheduled phone Call requires a telephony snapshot before execution");
+    expect(callTelephonySnapshotSql).toContain("IF OLD.telephony_snapshot_version IS NOT NULL THEN");
+  });
+});
+
+const outboundTrunkBindingsSql = await readFile(
+  new URL("../../migrations/0108_telephony_outbound_trunk_bindings.sql", import.meta.url),
+  "utf8",
+);
+
+describe("Outbound trunk bindings migration (0108)", () => {
+  it("binds tenant, carrier account and provider structurally, one live binding per account and project", () => {
+    expect(outboundTrunkBindingsSql).toContain("FOREIGN KEY (org_id, telephony_provider_account_id, provider_key)");
+    expect(outboundTrunkBindingsSql).toContain("telephony_outbound_trunk_bindings_live_uidx");
+    expect(outboundTrunkBindingsSql).toContain("telephony_outbound_trunk_bindings_domain_uidx");
+  });
+
+  it("requires provider evidence for ready without NULL comparisons that a CHECK would accept", () => {
+    expect(outboundTrunkBindingsSql).toContain("carrier_secret_generation IS NOT DISTINCT FROM secret_generation");
+    expect(outboundTrunkBindingsSql).toContain("livekit_secret_generation IS NOT DISTINCT FROM secret_generation");
+    expect(outboundTrunkBindingsSql).toContain("sip_password_key_version IS NOT NULL AND sip_password_key_version > 0");
+  });
+
+  it("guards identity, generation monotonicity, deprovision intent and account deletion", () => {
+    for (const invariant of [
+      "outbound trunk binding identity is immutable",
+      "outbound trunk secret generation must advance by exactly one",
+      "outbound trunk rotation must replace the password",
+      "outbound trunk deprovision intent is irreversible",
+      "telephony provider account still owns an outbound trunk binding",
+    ]) expect(outboundTrunkBindingsSql, invariant).toContain(invariant);
+    expect(outboundTrunkBindingsSql).not.toMatch(/auth_token|account_sid/i);
+  });
+});
+
+const outboundDialAttemptsSql = await readFile(
+  new URL("../../migrations/0109_call_outbound_dial_attempts.sql", import.meta.url),
+  "utf8",
+);
+
+describe("Outbound dial attempts migration (0109)", () => {
+  it("allows at most one dial per Call and one participant identity per dial", () => {
+    expect(outboundDialAttemptsSql).toContain("call_outbound_dial_attempts_call_uidx ON call_outbound_dial_attempts (call_id)");
+    expect(outboundDialAttemptsSql).toContain("call_outbound_dial_attempts_identity_uidx");
+  });
+
+  it("moves forward only, freezes identity, and settles a Call-ended dial as canceled", () => {
+    expect(outboundDialAttemptsSql).toContain("illegal outbound dial transition");
+    expect(outboundDialAttemptsSql).toContain("outbound dial attempt identity is frozen");
+    expect(outboundDialAttemptsSql).toContain("settled outbound dial attempt is immutable");
+    expect(outboundDialAttemptsSql).toContain("SET state = 'canceled'");
+    // No path back to a new dial from an ambiguous one.
+    expect(outboundDialAttemptsSql).not.toMatch(/"outcome_unknown":\s*\[/);
+  });
+
+  it("keeps trunks carrying live Calls and admits outbound phone Calls to runtime sessions", () => {
+    expect(outboundDialAttemptsSql).toContain("outbound trunk binding still carries a live Call");
+    expect(outboundDialAttemptsSql).toContain("parent_type NOT IN ('webCall', 'outboundPhoneCall')");
+  });
+});
+
+const outboundCallingPoliciesSql = await readFile(
+  new URL("../../migrations/0110_organization_outbound_calling_policies.sql", import.meta.url),
+  "utf8",
+);
+
+describe("Outbound calling policies migration (0110)", () => {
+  it("defaults to disabled, +1 only, with bounded rate and daily minutes", () => {
+    expect(outboundCallingPoliciesSql).toContain("enabled boolean NOT NULL DEFAULT false");
+    expect(outboundCallingPoliciesSql).toContain("allowed_country_codes text[] NOT NULL DEFAULT ARRAY['1']");
+    expect(outboundCallingPoliciesSql).toContain("calls_per_minute BETWEEN 1 AND 1000");
+    expect(outboundCallingPoliciesSql).toContain("daily_minutes_cap BETWEEN 1 AND 1000000");
+    expect(outboundCallingPoliciesSql).toContain("outbound_country_codes_valid(allowed_country_codes)");
+  });
+});
+
+const voicemailDetectionResultSql = await readFile(
+  new URL("../../migrations/0111_call_voicemail_detection_result.sql", import.meta.url),
+  "utf8",
+);
+
+describe("Call voicemail detection result migration (0111)", () => {
+  it("stores a closed vocabulary beside the answer classification, never detector inputs", () => {
+    expect(voicemailDetectionResultSql).toContain("ADD COLUMN voicemail_detection_reason text");
+    expect(voicemailDetectionResultSql).toContain("ADD COLUMN voicemail_beep_observed boolean");
+    expect(voicemailDetectionResultSql).toContain("ADD COLUMN voicemail_delivery_outcome text");
+    expect(voicemailDetectionResultSql).not.toMatch(/ADD COLUMN \w*(transcript|audio)\w*/);
+    expect(voicemailDetectionResultSql).toContain("'voicemail_left', 'no_message', 'mailbox_full', 'delivery_failed'");
+    // `ended_reason` keeps meaning how the Call ended.
+    expect(voicemailDetectionResultSql).not.toMatch(/ended_reason\s*(=|IN)/);
+  });
+
+  it("binds the result to runtime detection with NULL-safe comparisons and freezes it", () => {
+    expect(voicemailDetectionResultSql).toContain("answer_detection_source IS NOT DISTINCT FROM 'runtime-detector'");
+    expect(voicemailDetectionResultSql).toContain("answer_kind IS NOT DISTINCT FROM 'machine'");
+    const statements = voicemailDetectionResultSql.replace(/--.*$/gm, "");
+    expect(statements).not.toMatch(/answer_detection_source = '/);
+    expect(voicemailDetectionResultSql).toContain("BEFORE UPDATE OF voicemail_detection_reason, voicemail_beep_observed, voicemail_delivery_outcome");
+  });
+
+  it("adds detection as its own usage category without dropping an existing one", () => {
+    expect(voicemailDetectionResultSql).toContain(
+      "resource_kind IN ('call', 'file_ingestion', 'kb_query', 'structured_output_run', 'voicemail_detection')",
+    );
+  });
+});
+
+const carrierWebhookEventsSql = await readFile(
+  new URL("../../migrations/0113_carrier_webhook_events.sql", import.meta.url),
+  "utf8",
+);
+
+describe("Carrier webhook event ledger migration (0113)", () => {
+  it("keys an event by a signed identity, never by an unsigned delivery token", () => {
+    expect(carrierWebhookEventsSql).toContain("UNIQUE (provider, identity_source, identity_key)");
+    expect(carrierWebhookEventsSql).toContain("identity_source IN ('provider_event_id', 'canonical_digest')");
+    expect(carrierWebhookEventsSql).not.toMatch(/UNIQUE \([^)]*provider_delivery_id/);
+  });
+
+  it("stores no raw body, number or credential column, and bounds the facts", () => {
+    const statements = carrierWebhookEventsSql.replace(/--.*$/gm, "");
+    expect(statements).not.toMatch(/\b(raw_body|payload|to_number|from_number|caller|signature|auth_token|secret)\b/);
+    expect(statements).toContain("pg_column_size(facts) <= 4096");
+  });
+
+  it("moves processing forward only, freezes what was received, and always sets retention", () => {
+    expect(carrierWebhookEventsSql).toContain("a processed carrier webhook event is final");
+    expect(carrierWebhookEventsSql).toContain("carrier webhook event identity and facts are immutable");
+    expect(carrierWebhookEventsSql).toContain("retain_until timestamptz NOT NULL");
+    expect(carrierWebhookEventsSql).toContain("carrier_webhook_events_retention_idx");
+  });
+});
+
+const callCarrierFactsSql = await readFile(new URL("../../migrations/0114_call_carrier_facts.sql", import.meta.url), "utf8");
+
+describe("Call carrier facts migration (0114)", () => {
+  it("keeps the carrier's facts beside Acalys' own measurements, never over them", () => {
+    const statements = callCarrierFactsSql.replace(/--.*$/gm, "");
+    expect(statements).not.toMatch(/ALTER TABLE calls|UPDATE calls/);
+    expect(statements).not.toMatch(/\b(to_number|from_number|caller_number|customer_phone|auth_token|secret)\b/);
+  });
+
+  it("makes a settled cost final and its shape exact, in exact integer money", () => {
+    expect(callCarrierFactsSql).toContain("a settled carrier cost is final");
+    expect(callCarrierFactsSql).toContain("cost_micros bigint");
+    expect(callCarrierFactsSql).toContain("cost_currency ~ '^[A-Z]{3}$'");
+    expect(callCarrierFactsSql).toContain("CONSTRAINT call_carrier_facts_cost_shape_chk");
+    expect(callCarrierFactsSql).not.toMatch(/\b(real|double precision|float)\b/);
+  });
+});
+
+const runtimeMediaReleasesSql = await readFile(new URL("../../migrations/0115_runtime_media_releases.sql", import.meta.url), "utf8");
+
+describe("Runtime media releases migration (0115)", () => {
+  it("records a release beside the immutable session rather than on it, and makes a settled one final", () => {
+    const statements = runtimeMediaReleasesSql.replace(/--.*$/gm, "");
+    expect(statements).not.toMatch(/ALTER TABLE runtime_sessions/);
+    expect(statements).toContain("runtime_session_id text PRIMARY KEY REFERENCES runtime_sessions(id) ON DELETE CASCADE");
+    expect(statements).toContain("a settled runtime media release is final");
+    expect(statements).toContain("state IN ('pending', 'released', 'abandoned')");
+  });
+});
+
+const callTransferConsultingSql = await readFile(new URL("../../migrations/0118_call_transfer_consulting.sql", import.meta.url), "utf8");
+
+describe("Call transfer consulting migration (0118)", () => {
+  it("keeps a consulting transfer live and unsettled, and lets only a warm transfer consult", () => {
+    expect(callTransferConsultingSql).toContain("WHERE state IN ('requested', 'referring', 'dialing', 'consulting', 'bridged')");
+    expect(callTransferConsultingSql).toContain("(state IN ('requested', 'referring', 'dialing', 'consulting') AND settled_at IS NULL)");
+    expect(callTransferConsultingSql).toContain("(OLD.state = 'consulting' AND NEW.state IN ('bridged', 'failed', 'canceled'))");
+    expect(callTransferConsultingSql).toContain("only a warm transfer consults the destination");
+  });
+});
+
+const telnyxOutboundSql = await readFile(new URL("../../migrations/0121_outbound_trunk_telnyx.sql", import.meta.url), "utf8");
+
+describe("Telnyx outbound trunk migration (0121)", () => {
+  it("keeps Twilio domains unique and shaped, and lets Telnyx bindings share the registrar", () => {
+    expect(telnyxOutboundSql).toContain("(provider_key = 'twilio' AND carrier_domain_name ~ '^acalys-[0-9a-f]{24}\\.pstn\\.twilio\\.com$')");
+    expect(telnyxOutboundSql).toContain("(provider_key = 'telnyx' AND carrier_domain_name = 'sip.telnyx.com')");
+    expect(telnyxOutboundSql).toMatch(/UNIQUE INDEX telephony_outbound_trunk_bindings_domain_uidx[\s\S]*WHERE provider_key = 'twilio'/);
+  });
+});
+
+const costPartsSql = await readFile(new URL("../../migrations/0122_call_carrier_cost_parts.sql", import.meta.url), "utf8");
+
+describe("Carrier cost parts migration (0122)", () => {
+  it("keeps one immutable part per leg and teaches the ledger the cost event", () => {
+    expect(costPartsSql).toContain("PRIMARY KEY (call_id, provider_leg_id)");
+    expect(costPartsSql).toContain("a reported carrier cost part is immutable");
+    expect(costPartsSql).toContain("CHECK (event_kind IN ('inbound_call', 'voice_status', 'call_refer', 'call_cost'))");
+    expect(costPartsSql).toContain("OR (event_kind = 'call_cost' AND outcome IN ('cost_recorded', 'ignored'))");
+    expect(costPartsSql).toContain("'provider_unsupported', 'cost_parts_inconsistent'");
+  });
+});
+
+const readMigration = (name: string) => readFile(new URL(`../../migrations/${name}`, import.meta.url), "utf8");
+const [plivoApplicationsSql, registrationCarriersSql, plivoTrunkSql] = await Promise.all([
+  readMigration("0124_carrier_applications_plivo.sql"),
+  readMigration("0125_phone_number_registration_carriers.sql"),
+  readMigration("0126_outbound_trunk_plivo.sql"),
+]);
+
+describe("Provider breadth migrations (0124-0126)", () => {
+  it("admits Plivo and Vobiz applications, every catalogued carrier's numbers, and Plivo's trunk marker", () => {
+    expect(plivoApplicationsSql).toContain("CHECK (provider_key IN ('telnyx', 'plivo', 'vobiz'))");
+    expect(registrationCarriersSql).toContain("provider IN ('twilio', 'vonage', 'telnyx', 'plivo', 'vobiz', 'exotel', 'cloudonix', 'asterisk')");
+    // The credential-survival rule of 0104 is kept whole.
+    expect(registrationCarriersSql).toContain("OR telephony_provider_account_id IS NOT NULL");
+    expect(plivoTrunkSql).toContain("(provider_key = 'plivo' AND carrier_domain_name = 'zt.plivo.com')");
+    expect(plivoTrunkSql).toContain("(provider_key = 'twilio' AND carrier_domain_name ~ '^acalys-[0-9a-f]{24}\\.pstn\\.twilio\\.com$')");
+  });
+});
+
+const ipTrunksSql = await readMigration("0127_livekit_sip_ip_trunks.sql");
+
+describe("Address-trusted LiveKit trunks migration (0127)", () => {
+  it("keeps one live trunk per binding and trust key, ready only on evidence, and final once retired", () => {
+    expect(ipTrunksSql).toContain("ON livekit_sip_ip_trunks (sip_binding_id, trust_key) WHERE retired_at IS NULL");
+    expect(ipTrunksSql).toContain("trust_key ~ '^carrier:[a-z][a-z0-9-]{0,31}$'");
+    expect(ipTrunksSql).toContain("AND remote_trunk_id IS NOT NULL AND remote_dispatch_rule_id IS NOT NULL AND failure_code IS NULL");
+    expect(ipTrunksSql).toContain("a retired address trunk is immutable");
+  });
+});
+
+const noncesSql = await readMigration("0128_carrier_webhook_nonces.sql");
+
+describe("Carrier webhook nonces migration (0128)", () => {
+  it("keys a nonce by carrier account, binds it to one request digest, and keeps no body", () => {
+    expect(noncesSql).toContain("PRIMARY KEY (provider, account_identifier, nonce)");
+    expect(noncesSql).toContain("request_digest text NOT NULL CHECK (request_digest ~ '^[0-9a-f]{64}$')");
+    expect(noncesSql).toContain("CHECK (retain_until > first_seen_at)");
+    expect(noncesSql).toContain("ON carrier_webhook_nonces (retain_until)");
+    expect(noncesSql).not.toMatch(/\b(body|params|phone|number|secret)\b\s+(text|jsonb)/);
+  });
+});
+
+const vobizTrunkSql = await readMigration("0129_outbound_trunk_vobiz.sql");
+
+describe("Vobiz outbound trunk migration (0129)", () => {
+  it("admits Vobiz's marker and keeps every earlier carrier's rule exactly", () => {
+    expect(vobizTrunkSql).toContain("(provider_key = 'vobiz' AND carrier_domain_name = 'sip.vobiz.ai')");
+    expect(vobizTrunkSql).toContain("(provider_key = 'plivo' AND carrier_domain_name = 'zt.plivo.com')");
+    expect(vobizTrunkSql).toContain("(provider_key = 'telnyx' AND carrier_domain_name = 'sip.telnyx.com')");
+    expect(vobizTrunkSql).toContain("(provider_key = 'twilio' AND carrier_domain_name ~ '^acalys-[0-9a-f]{24}\\.pstn\\.twilio\\.com$')");
+  });
+});
+
+const trunkFirstSql = await readMigration("0130_trunk_first_sip_carriage.sql");
+
+describe("Trunk-first SIP carriage migration (0130)", () => {
+  it("labels every SIP session with an immutable carriage and keeps the room-token rule for the rest", () => {
+    expect(trunkFirstSql).toContain("UPDATE runtime_sessions SET sip_carriage = 'room_token' WHERE sip_binding_id IS NOT NULL");
+    expect(trunkFirstSql).toContain("(sip_binding_id IS NULL AND sip_carriage IS NULL)");
+    expect(trunkFirstSql).toContain("THEN provider_room_name ~ '^acalys-tf-[A-Za-z0-9+._-]{1,120}$'");
+    expect(trunkFirstSql).toContain(
+      "ELSE provider_room_name ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'",
+    );
+    expect(trunkFirstSql).toContain("runtime session SIP carriage is immutable");
+  });
+
+  it("keeps one arrival per room, a closed transition graph, and no caller data", () => {
+    expect(trunkFirstSql).toContain("ON sip_trunk_first_arrivals (room_name)");
+    expect(trunkFirstSql).toContain(`"pending":   ["admitting", "refused"]`);
+    expect(trunkFirstSql).toContain("trunk-first arrival identity is immutable");
+    expect(trunkFirstSql).toContain("(state = 'admitted' AND lease_expires_at IS NULL AND settled_at IS NOT NULL AND admission_id IS NOT NULL");
+    expect(trunkFirstSql).not.toMatch(/\b(caller|phone|number|attributes)\b\s+(text|jsonb)/);
+  });
+});
+
+const exotelApplicationsSql = await readMigration("0131_carrier_applications_exotel.sql");
+
+describe("Exotel carrier applications migration (0131)", () => {
+  it("admits Exotel's owned trunk as a carrier application and keeps every earlier carrier", () => {
+    expect(exotelApplicationsSql).toContain("CHECK (provider_key IN ('telnyx', 'plivo', 'vobiz', 'exotel'))");
+  });
+});
+
+const exotelTrunkSql = await readMigration("0132_outbound_trunk_exotel.sql");
+
+describe("Exotel outbound trunk migration (0132)", () => {
+  it("admits Exotel's digest edge as its marker and keeps every earlier carrier's rule exactly", () => {
+    expect(exotelTrunkSql).toContain("(provider_key = 'exotel' AND carrier_domain_name = 'in.voip.exotel.com')");
+    expect(exotelTrunkSql).toContain("(provider_key = 'vobiz' AND carrier_domain_name = 'sip.vobiz.ai')");
+    expect(exotelTrunkSql).toContain("(provider_key = 'plivo' AND carrier_domain_name = 'zt.plivo.com')");
+    expect(exotelTrunkSql).toContain("(provider_key = 'telnyx' AND carrier_domain_name = 'sip.telnyx.com')");
+    expect(exotelTrunkSql).toContain("(provider_key = 'twilio' AND carrier_domain_name ~ '^acalys-[0-9a-f]{24}\\.pstn\\.twilio\\.com$')");
+  });
+});
+
+const cloudonixApplicationsSql = await readMigration("0133_carrier_applications_cloudonix.sql");
+
+describe("Cloudonix carrier applications migration (0133)", () => {
+  it("admits Cloudonix's voice application and keeps every earlier carrier", () => {
+    expect(cloudonixApplicationsSql).toContain("CHECK (provider_key IN ('telnyx', 'plivo', 'vobiz', 'exotel', 'cloudonix'))");
+  });
+});
+
+const cloudonixTrunkSql = await readMigration("0134_outbound_trunk_cloudonix.sql");
+
+describe("Cloudonix outbound trunk migration (0134)", () => {
+  it("admits Cloudonix's alias domain as its marker and keeps every earlier carrier's rule exactly", () => {
+    expect(cloudonixTrunkSql).toContain("(provider_key = 'cloudonix' AND carrier_domain_name = 'sip.cloudonix.net')");
+    expect(cloudonixTrunkSql).toContain("(provider_key = 'exotel' AND carrier_domain_name = 'in.voip.exotel.com')");
+    expect(cloudonixTrunkSql).toContain("(provider_key = 'vobiz' AND carrier_domain_name = 'sip.vobiz.ai')");
+    expect(cloudonixTrunkSql).toContain("(provider_key = 'plivo' AND carrier_domain_name = 'zt.plivo.com')");
+    expect(cloudonixTrunkSql).toContain("(provider_key = 'telnyx' AND carrier_domain_name = 'sip.telnyx.com')");
+    // Only Cloudonix is exempt from the carrier-object ids; the rest of the evidence is intact.
+    expect(cloudonixTrunkSql).toContain("AND (provider_key = 'cloudonix' OR (carrier_trunk_sid IS NOT NULL AND carrier_credential_list_sid IS NOT NULL))");
+    expect(cloudonixTrunkSql).toContain("AND carrier_secret_generation IS NOT DISTINCT FROM secret_generation");
+    expect(cloudonixTrunkSql).toContain("AND livekit_trunk_id IS NOT NULL");
+  });
+});
+
+const pbxTrunksSql = await readMigration("0135_livekit_sip_ip_trunks_pbx.sql");
+
+describe("PBX address trunks migration (0135)", () => {
+  it("admits a PBX trust key by account id, and keeps carrier keys exactly", () => {
+    expect(pbxTrunksSql).toContain("CHECK (trust_key ~ '^carrier:[a-z][a-z0-9-]{0,31}$' OR trust_key ~ '^pbx:[a-z0-9_]{1,64}$')");
+  });
+});
+
+const pbxOutboundSql = await readMigration("0136_outbound_trunk_pbx.sql");
+
+describe("PBX outbound trunk migration (0136)", () => {
+  it("admits the customer-pbx marker and exempts only Cloudonix and PBX bindings from carrier ids", () => {
+    expect(pbxOutboundSql).toContain("(provider_key = 'asterisk' AND carrier_domain_name = 'customer-pbx')");
+    expect(pbxOutboundSql).toContain("(provider_key = 'cloudonix' AND carrier_domain_name = 'sip.cloudonix.net')");
+    expect(pbxOutboundSql).toContain("AND (provider_key IN ('cloudonix', 'asterisk') OR (carrier_trunk_sid IS NOT NULL AND carrier_credential_list_sid IS NOT NULL))");
+    expect(pbxOutboundSql).toContain("AND livekit_trunk_id IS NOT NULL");
+  });
+});
+
+const vonageApplicationsSql = await readMigration("0137_carrier_applications_vonage.sql");
+
+describe("Vonage carrier applications migration (0137)", () => {
+  it("admits Vonage's voice application and keeps every earlier carrier", () => {
+    expect(vonageApplicationsSql).toContain("CHECK (provider_key IN ('telnyx', 'plivo', 'vobiz', 'exotel', 'cloudonix', 'vonage'))");
+  });
+});
+
+const vonageTrunkSql = await readMigration("0138_outbound_trunk_vonage.sql");
+
+describe("Vonage outbound trunk migration (0138)", () => {
+  it("admits the customer-vonage marker, keeps every earlier carrier's rule, and exempts only Vonage, Cloudonix and PBX bindings from carrier ids", () => {
+    expect(vonageTrunkSql).toContain("(provider_key = 'vonage' AND carrier_domain_name = 'customer-vonage')");
+    expect(vonageTrunkSql).toContain("(provider_key = 'asterisk' AND carrier_domain_name = 'customer-pbx')");
+    expect(vonageTrunkSql).toContain("(provider_key = 'cloudonix' AND carrier_domain_name = 'sip.cloudonix.net')");
+    expect(vonageTrunkSql).toContain("(provider_key = 'exotel' AND carrier_domain_name = 'in.voip.exotel.com')");
+    expect(vonageTrunkSql).toContain("(provider_key = 'vobiz' AND carrier_domain_name = 'sip.vobiz.ai')");
+    expect(vonageTrunkSql).toContain("(provider_key = 'plivo' AND carrier_domain_name = 'zt.plivo.com')");
+    expect(vonageTrunkSql).toContain("(provider_key = 'telnyx' AND carrier_domain_name = 'sip.telnyx.com')");
+    expect(vonageTrunkSql).toContain("AND (provider_key IN ('cloudonix', 'asterisk', 'vonage') OR (carrier_trunk_sid IS NOT NULL AND carrier_credential_list_sid IS NOT NULL))");
+    expect(vonageTrunkSql).toContain("AND carrier_secret_generation IS NOT DISTINCT FROM secret_generation");
+    expect(vonageTrunkSql).toContain("AND livekit_trunk_id IS NOT NULL");
+  });
+});
+
+const lifecycleSql = await readMigration("0139_phone_number_lifecycle.sql");
+
+describe("Phone number lifecycle migration (0139)", () => {
+  it("derives the lifecycle from the row, deletion first, and never as a written column", () => {
+    expect(lifecycleSql).toContain("ADD COLUMN lifecycle text GENERATED ALWAYS AS (");
+    const order = ["'released'", "'release_blocked'", "'releasing'", "'unmanaged'", "'active'", "'action_required'", "'failing'", "'connecting'"]
+      .map((state) => lifecycleSql.indexOf(`THEN ${state}`) === -1 ? lifecycleSql.indexOf(`ELSE ${state}`) : lifecycleSql.indexOf(`THEN ${state}`));
+    expect(order.every((index) => index > 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it("keeps a release failure only on an unfinished release, in Acalys' closed code shape", () => {
+    expect(lifecycleSql).toContain("release_failure_code ~ '^[a-z0-9_]{1,64}$'");
+    expect(lifecycleSql).toContain("AND deletion_requested_at IS NOT NULL\n      AND deprovisioned_at IS NULL");
+  });
+
+  it("records every change by trigger and makes released terminal", () => {
+    expect(lifecycleSql).toContain("AFTER INSERT OR UPDATE ON phone_numbers");
+    expect(lifecycleSql).toContain("IF previous IS NOT DISTINCT FROM NEW.lifecycle THEN");
+    expect(lifecycleSql).toContain("A released phone number cannot change lifecycle");
+    expect(lifecycleSql).toContain("A phone number being released can only finish releasing");
+    expect(lifecycleSql).toContain("from_state IS DISTINCT FROM to_state");
+  });
+});
+
+const fallbackSql = await readMigration("0140_inbound_fallback_forwarding.sql");
+
+describe("Inbound fallback forwarding migration (0140)", () => {
+  it("allows a fallback only on a refused admission, to E.164, within the carriers' limits", () => {
+    expect(fallbackSql).toContain("(fallback_state = 'forwarded' AND state = 'refused'");
+    expect(fallbackSql).toContain("AND fallback_destination ~ '^\\+[1-9][0-9]{6,14}$'");
+    expect(fallbackSql).toContain("AND fallback_max_seconds BETWEEN 60 AND 7200");
+    expect(fallbackSql).toContain("(fallback_state = 'not_forwarded' AND state = 'refused'");
+  });
+
+  it("makes the decision and its settlement immutable, and indexes forwards for usage", () => {
+    expect(fallbackSql).toContain("An inbound fallback decision is immutable");
+    expect(fallbackSql).toContain("An inbound fallback settlement is immutable");
+    expect(fallbackSql).toContain("WHERE fallback_state = 'forwarded';");
+  });
+});
+
+const fallbackTransferSql = await readMigration("0141_call_transfer_number_fallback.sql");
+
+describe("Number fallback transfer migration (0141)", () => {
+  it("lets a transfer name no Tool only as the number's refer-only fallback, once per Call", () => {
+    expect(fallbackTransferSql).toContain("(source = 'tool' AND tool_id IS NOT NULL AND tool_version_id IS NOT NULL)");
+    expect(fallbackTransferSql).toContain("AND destination_kind = 'phone' AND mode = 'blind-transfer' AND verb = 'refer')");
+    expect(fallbackTransferSql).toContain("CREATE UNIQUE INDEX call_transfers_one_number_fallback_idx ON call_transfers (call_id)");
+  });
+
+  it("keeps the source immutable and the 0118 transition rules intact", () => {
+    expect(fallbackTransferSql).toContain("OR NEW.source IS DISTINCT FROM OLD.source");
+    expect(fallbackTransferSql).toContain("(OLD.state = 'consulting' AND NEW.state IN ('bridged', 'failed', 'canceled'))");
+    expect(fallbackTransferSql).toContain("only a warm transfer consults the destination");
+  });
+});
+
+const callTimeWindowSql = await readMigration("0142_campaign_call_time_window.sql");
+
+describe("Campaign calling window migration (0142)", () => {
+  it("stores a shaped window and fixes it after creation like the rest of the configuration", () => {
+    expect(callTimeWindowSql).toContain("ADD COLUMN call_time_window jsonb");
+    expect(callTimeWindowSql).toContain("jsonb_array_length(call_time_window -> 'windows') BETWEEN 1 AND 24");
+    expect(callTimeWindowSql).toContain("IF NEW.call_time_window IS DISTINCT FROM OLD.call_time_window THEN");
+    expect(callTimeWindowSql).toContain("CONSTRAINT = 'campaigns_configuration_immutable'");
+  });
+});
+
+const smsSql = await readMigration("0143_sms_messaging.sql");
+
+describe("SMS messaging migration (0143)", () => {
+  it("keeps SMS off by default with a bounded daily cap", () => {
+    expect(smsSql).toContain("ADD COLUMN sms_enabled boolean NOT NULL DEFAULT false");
+    expect(smsSql).toContain("CHECK (sms_daily_cap BETWEEN 1 AND 1000000)");
+  });
+
+  it("logs messages with a monotonic, final delivery state and immutable content", () => {
+    expect(smsSql).toContain("CREATE UNIQUE INDEX sms_messages_provider_identity_idx");
+    expect(smsSql).toContain("CREATE UNIQUE INDEX sms_messages_idempotency_idx");
+    expect(smsSql).toContain("sms message identity and content are immutable");
+    expect(smsSql).toContain("sms message state % is final");
+    expect(smsSql).toContain("CONSTRAINT sms_messages_body_retention_chk CHECK ((body IS NULL) = (body_purged_at IS NOT NULL))");
+  });
+
+  it("records opt-out per organization and recipient, and SMS routing apart from the voice revision", () => {
+    expect(smsSql).toContain("PRIMARY KEY (org_id, recipient)");
+    expect(smsSql).toContain("ADD COLUMN carrier_owned_sms_url text");
+  });
+});
+
+describe("regular expressions PostgreSQL can compile (0144)", () => {
+  /**
+   * PostgreSQL caps a bounded repetition (`{m,n}`) at 255 and compiles a CHECK's pattern when a
+   * row is checked, not when the constraint is created -- so a pattern over the cap applies
+   * cleanly and then refuses every write. 0117 shipped one (fixed by 0144). Comment lines are
+   * skipped, and 0117 is allowed only because 0144 drops the constraint it created.
+   */
+  it("uses no repetition count above 255 in any migration's SQL", async () => {
+    const { readdir, readFile } = await import("node:fs/promises");
+    const { join } = await import("node:path");
+    const dir = join(process.cwd(), "migrations");
+    const offenders: string[] = [];
+    for (const file of (await readdir(dir)).filter((name) => name.endsWith(".sql")).sort()) {
+      if (file.startsWith("0117_")) continue;
+      const lines = (await readFile(join(dir, file), "utf8")).split("\n");
+      lines.forEach((line, index) => {
+        if (line.trim().startsWith("--")) return;
+        for (const match of line.matchAll(/\{(\d+)(?:,(\d+))?\}/g)) {
+          if (Number(match[1]) > 255 || Number(match[2] ?? 0) > 255) offenders.push(`${file}:${index + 1} ${match[0]}`);
+        }
+      });
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it("replaces 0117's uncompilable SIP target rule", async () => {
+    const fix = await readMigration("0144_call_transfer_sip_target_fix.sql");
+    expect(fix).toContain("DROP CONSTRAINT call_transfers_check");
+    expect(fix).toContain("char_length(substring(target from '@(.*)$')) BETWEEN 1 AND 260");
+  });
+});
+
+const smsCostSql = await readMigration("0145_sms_message_cost.sql");
+
+describe("SMS message cost migration (0145)", () => {
+  it("prices from the carrier's record, never guesses, and keeps a price final", () => {
+    expect(smsCostSql).toContain("CHECK (price_state IN ('pending', 'priced', 'unavailable'))");
+    expect(smsCostSql).toContain("(price_state = 'priced') = (price_micros IS NOT NULL AND price_currency IS NOT NULL)");
+    expect(smsCostSql).toContain("an sms message price is final");
+  });
+});
+
+const messagingEndpointsSql = await readMigration("0146_messaging_endpoints.sql");
+
+describe("Messaging endpoints migration (0146, SMS foundation phase 1)", () => {
+  it("is additive: keeps the SMS switch and the consent table, drops no column or table", () => {
+    const statements = messagingEndpointsSql.split("\n").filter((line) => !line.trim().startsWith("--")).join("\n");
+    expect(statements).not.toMatch(/DROP\s+(TABLE|COLUMN)/i);
+    expect(statements).not.toMatch(/sms_recipient_consents/);
+    expect(statements).not.toMatch(/RENAME/i);
+  });
+
+  it("models senders that are not phone numbers, tenant-scoped", () => {
+    expect(messagingEndpointsSql).toContain("kind text NOT NULL CHECK (kind IN ('e164', 'alphanumeric', 'short_code'))");
+    expect(messagingEndpointsSql).toContain("CHECK (phone_number_id IS NULL OR kind = 'e164')");
+    expect(messagingEndpointsSql).toContain("REFERENCES phone_numbers (org_id, id)");
+    expect(messagingEndpointsSql).toContain("REFERENCES messaging_endpoints (org_id, id)");
+    expect(messagingEndpointsSql).toContain("CHECK (endpoint_id IS NOT NULL OR phone_number_id IS NOT NULL)");
+  });
+
+  it("names no provider in a constraint, and keeps provider ids opaque", () => {
+    expect(messagingEndpointsSql).toContain("CHECK (provider ~ '^[a-z][a-z0-9-]{1,31}$')");
+    expect(messagingEndpointsSql).toContain("char_length(provider_message_id) BETWEEN 1 AND 256");
+    const checks = messagingEndpointsSql.split("\n").filter((line) => !line.trim().startsWith("--")).join("\n");
+    expect(checks).not.toContain("provider = 'twilio'");
+    expect(checks).not.toContain("/carrier/twilio/sms");
+    expect(checks).not.toMatch(/\(SM\|MM\)/);
+  });
+
+  it("projects the SMS switch by trigger and backfills idempotently", () => {
+    expect(messagingEndpointsSql).toContain("AFTER INSERT OR UPDATE OF sms_enabled, deleted_at, number, provider, telephony_provider_account_id ON phone_numbers");
+    expect(messagingEndpointsSql).toContain("AND NOT EXISTS (SELECT 1 FROM messaging_endpoints e WHERE e.phone_number_id = p.id)");
+    expect(messagingEndpointsSql).toContain("an sms message endpoint is immutable");
+  });
+});
+
+const consentComplianceSql = await readMigration("0147_messaging_consent_compliance.sql");
+
+describe("Consent ledger and compliance migration (0147, SMS phase 2)", () => {
+  const statements = consentComplianceSql.split("\n").filter((line) => !line.trim().startsWith("--")).join("\n");
+
+  it("is additive: keeps sms_recipient_consents, drops no table or column, rewrites no message", () => {
+    expect(statements).not.toMatch(/DROP\s+(TABLE|COLUMN)/i);
+    expect(statements).not.toMatch(/RENAME/i);
+    expect(statements).not.toMatch(/UPDATE\s+sms_messages|ALTER TABLE sms_messages|ALTER TABLE messaging_endpoints/i);
+    expect(statements).toContain("ALTER TABLE sms_recipient_consents");
+  });
+
+  it("keys suppression by organization and recipient, never by provider, account or sender", () => {
+    const ledger = statements.slice(statements.indexOf("CREATE TABLE messaging_consent_events"), statements.indexOf("CREATE UNIQUE INDEX messaging_consent_events_org_id_idx"));
+    expect(ledger).not.toMatch(/\bprovider\s+text|telephony_provider_account_id/);
+    expect(statements).toContain("hashtextextended('acalys:messaging-consent:' || p_org_id || ':' || p_recipient, 0)");
+    expect(statements).toContain("sms_recipient_consents_last_event_fk");
+  });
+
+  it("makes the ledger append-only and lets only it write the projection", () => {
+    expect(consentComplianceSql).toContain("consent events are append-only");
+    expect(consentComplianceSql).toContain("BEFORE UPDATE OR DELETE ON messaging_consent_events");
+    expect(consentComplianceSql).toContain("a recipient''s own consent event can never be superseded");
+    expect(consentComplianceSql).toContain("sms_recipient_consents is projected from messaging_consent_events");
+    expect(consentComplianceSql).toContain("ALTER TABLE sms_recipient_consents ALTER COLUMN last_event_id SET NOT NULL");
+    expect(consentComplianceSql).toContain("CHECK (kind <> 'resubscribed' OR purpose IS NULL)");
+  });
+
+  it("holds the registration lifecycle and tenancy in the database", () => {
+    expect(consentComplianceSql).toContain("a messaging registration cannot move from % to %");
+    expect(consentComplianceSql).toContain("\"expired\": []");
+    expect(consentComplianceSql).toContain("status <> 'approved' OR (source IN ('provider_api', 'manual_verified', 'system') AND approved_at IS NOT NULL)");
+    expect(consentComplianceSql).toContain("FOREIGN KEY (org_id, endpoint_id)\n    REFERENCES messaging_endpoints (org_id, id)");
+    expect(consentComplianceSql).toContain("FOREIGN KEY (org_id, registration_id, registration_type)\n    REFERENCES messaging_registrations (org_id, id, registration_type)");
+  });
+
+  it("records decisions by reference, without message text, immutably", () => {
+    const decisions = statements.slice(statements.indexOf("CREATE TABLE messaging_compliance_decisions"));
+    expect(decisions).not.toMatch(/\bbody\b/);
+    expect(consentComplianceSql).toContain("compliance decisions are immutable");
+    expect(consentComplianceSql).toContain("CHECK (allowed = (decision_code = 'ALLOW'))");
+  });
+});
+
+const usRegistrationSql = await readMigration("0148_us_messaging_registration.sql");
+
+describe("US messaging registration migration (0148, SMS phase 3A)", () => {
+  const statements = usRegistrationSql.split("\n").filter((line) => !line.trim().startsWith("--")).join("\n");
+
+  it("is additive: drops no table or column and rewrites no message", () => {
+    expect(statements).not.toMatch(/DROP\s+(TABLE|COLUMN)/i);
+    expect(statements).not.toMatch(/RENAME|UPDATE\s+sms_messages|DELETE\s+FROM/i);
+  });
+
+  it("ties every typed record to its generic registration and its own provider account, by key", () => {
+    for (const table of ["us_messaging_business_profiles", "us_a2p_brands", "us_a2p_campaigns", "us_toll_free_verifications"]) {
+      expect(usRegistrationSql).toContain(`CONSTRAINT ${table}_registration_fk FOREIGN KEY (org_id, registration_id, registration_type)`);
+      expect(usRegistrationSql).toContain(`CONSTRAINT ${table}_account_fk FOREIGN KEY (org_id, telephony_provider_account_id, provider)`);
+    }
+    expect(usRegistrationSql).toContain("CONSTRAINT us_a2p_campaigns_brand_fk FOREIGN KEY (org_id, telephony_provider_account_id, brand_id)");
+    expect(usRegistrationSql).toContain("us_a2p_campaigns_service_idx ON us_a2p_campaigns (org_id, telephony_provider_account_id, messaging_service_sid)");
+  });
+
+  it("journals provider mutations: one in flight per kind, replays by key, completion consistent", () => {
+    expect(usRegistrationSql).toContain("messaging_registration_operations_in_flight_idx");
+    expect(usRegistrationSql).toContain("WHERE state IN ('started', 'outcome_unknown')");
+    expect(usRegistrationSql).toContain("CHECK ((state IN ('started', 'outcome_unknown')) = (completed_at IS NULL))");
+  });
+
+  it("keeps sensitive toll-free fields encrypted, and assignment state only for campaigns", () => {
+    expect(usRegistrationSql).toContain("sensitive_ciphertext text");
+    expect(statements).not.toMatch(/business_registration_number|notification_email/);
+    expect(usRegistrationSql).toContain("(registration_type = 'us_a2p_campaign') = (assignment_status <> 'not_required')");
+  });
+
+  it("marks only the endpoints that existed at migration as predating enforcement", () => {
+    expect(usRegistrationSql).toContain("ALTER TABLE messaging_endpoints ADD COLUMN compliance_grandfathered_at timestamptz;");
+    expect(usRegistrationSql).toContain("UPDATE messaging_endpoints SET compliance_grandfathered_at = clock_timestamp();");
+  });
+});
+
+const telnyxMessagingSql = await readMigration("0149_telnyx_messaging.sql");
+
+describe("Second messaging provider migration (0149, SMS phase 3B)", () => {
+  const statements = telnyxMessagingSql.split("\n").filter((line) => !line.trim().startsWith("--")).join("\n");
+
+  it("drops nothing but two constraints that named one provider's shape, and rewrites no data", () => {
+    // The projection trigger's own body writes endpoints as numbers change; the migration itself writes nothing.
+    const outsideFunctions = statements.replace(/\$\$[\s\S]*?\$\$/g, "");
+    expect(statements).not.toMatch(/DROP\s+(TABLE|COLUMN)/i);
+    expect(outsideFunctions).not.toMatch(/RENAME|UPDATE\s+\w+\s+SET|DELETE\s+FROM/i);
+    expect([...statements.matchAll(/DROP CONSTRAINT (\w+)/g)].map((match) => match[1])).toEqual([
+      "us_a2p_campaigns_submitted_chk", "messaging_registration_operations_operation_check",
+    ]);
+  });
+
+  it("names no provider in any table, column or constraint", () => {
+    expect(statements).not.toMatch(/telnyx|twilio/i);
+  });
+
+  it("keeps one live binding per account, ready only on read-back, on the account's own key", () => {
+    expect(telnyxMessagingSql).toContain("messaging_provider_bindings_live_idx ON messaging_provider_bindings (telephony_provider_account_id, binding_type)");
+    expect(telnyxMessagingSql).toContain("CHECK (status <> 'ready' OR (remote_id IS NOT NULL AND observed_revision IS NOT NULL))");
+    expect(telnyxMessagingSql).toContain("CONSTRAINT messaging_provider_bindings_account_fk FOREIGN KEY (org_id, telephony_provider_account_id, provider)");
+  });
+
+  it("lets a sender's route be confirmed only on a binding, and starts it over when the sender changes", () => {
+    expect(telnyxMessagingSql).toContain("CHECK (inbound_route_status <> 'confirmed' OR provider_binding_id IS NOT NULL)");
+    expect(telnyxMessagingSql).toContain("THEN messaging_endpoints.inbound_route_status ELSE 'pending' END");
+    // A sender moved onto another provider or account is never grandfathered by the old one's history.
+    expect(telnyxMessagingSql).toMatch(/compliance_grandfathered_at = CASE[\s\S]*?THEN NULL ELSE messaging_endpoints.compliance_grandfathered_at END/);
+  });
+
+  it("processes a signed webhook event once per provider, scope and id", () => {
+    expect(telnyxMessagingSql).toContain("PRIMARY KEY (provider, scope_id, event_id)");
+  });
+
+  it("keeps a drafted brand's identity encrypted, and lets only an Acalys draft lack the provider's id", () => {
+    expect(telnyxMessagingSql).toContain("ADD COLUMN sensitive_ciphertext text");
+    expect(statements).not.toMatch(/ADD COLUMN (ein|first_name|last_name|phone|mobile_phone|email|street|postal_code)\b/);
+    expect(telnyxMessagingSql).toContain("CHECK (origin = 'acalys' OR brand_registration_sid IS NOT NULL)");
+  });
+
+  it("keeps a containerized campaign's container, and lets a stand-alone campaign have none", () => {
+    expect(telnyxMessagingSql).toContain("campaign_sid IS NULL OR campaign_container = 'none' OR messaging_service_sid IS NOT NULL");
+    expect(telnyxMessagingSql).toContain("campaign_container = 'messaging_service' OR messaging_service_sid IS NULL");
   });
 });

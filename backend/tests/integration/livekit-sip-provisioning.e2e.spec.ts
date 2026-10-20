@@ -21,6 +21,7 @@ import type {
   CarrierNumberDesiredState, CarrierNumberObservation,
 } from "../../src/modules/telephony/carrier-number-spec.js";
 import { TelephonyMaintenanceConsumer } from "../../src/modules/telephony/telephony-maintenance.consumer.js";
+import { TelephonyDeprovisioningService } from "../../src/modules/telephony/telephony-deprovisioning.service.js";
 import { json, signup } from "../helpers/files-kb-fixtures.js";
 
 /**
@@ -76,6 +77,7 @@ class FakeLiveKitProject {
             hidePhoneNumber: rule.spec.dispatchRule.hidePhoneNumber,
             agentName: rule.spec.dispatchRule.agentName,
             agentDeployment: rule.spec.dispatchRule.agentDeployment,
+            agentMetadata: rule.spec.dispatchRule.agentMetadata,
           }
         : null,
     };
@@ -149,6 +151,8 @@ class FakeCarrier {
             statusCallbackMethod: desired.statusCallbackMethod,
             voiceApplicationSid: desired.voiceApplicationSid,
             trunkSid: desired.trunkSid,
+            // Twilio keeps a field the update does not name.
+            smsUrl: desired.smsUrl !== undefined ? desired.smsUrl : record.smsUrl ?? "",
           });
         }
       },
@@ -170,6 +174,7 @@ describe.sequential("livekit sip provisioning", () => {
   let encryption: EncryptionService;
   let bindings: LiveKitSipBindingService;
   let provisioning: TelephonyProvisioningService;
+  let deprovisioning: TelephonyDeprovisioningService;
   let carriers: CarrierNumberProvisioningService;
 
   /** One fake project per LiveKit server url, so cross-project isolation is observable. */
@@ -179,6 +184,7 @@ describe.sequential("livekit sip provisioning", () => {
 
   let platformOrgId: string;
   let platformNumberId: string;
+  let platformCookie: string;
 
   const projectFor = (url: string): FakeLiveKitProject => {
     const existing = projects.get(url);
@@ -273,6 +279,7 @@ describe.sequential("livekit sip provisioning", () => {
     encryption = app.get(EncryptionService);
     bindings = app.get(LiveKitSipBindingService);
     provisioning = app.get(TelephonyProvisioningService);
+    deprovisioning = app.get(TelephonyDeprovisioningService);
     carriers = app.get(CarrierNumberProvisioningService);
 
     /**
@@ -303,6 +310,7 @@ describe.sequential("livekit sip provisioning", () => {
     const [org] = await sql<{ id: string }[]>`SELECT id FROM organizations ORDER BY created_at LIMIT 1`;
     platformOrgId = org!.id;
     expect(owner.cookie).toBeTruthy();
+    platformCookie = owner.cookie;
     platformNumberId = await registerNumber(platformOrgId, "+14155551001");
   });
 
@@ -698,6 +706,50 @@ describe.sequential("livekit sip provisioning", () => {
   });
 
   describe("the carrier half of readiness", () => {
+    it("never sends a historical unsupported carrier row through the Twilio adapter", async () => {
+      // Vonage and Telnyx: supported now, but only through a carrier account -- a legacy
+      // per-number envelope has no reader, so it cannot be used for anything.
+      for (const [provider, number, code] of [
+        ["vonage", "+14155551049", "carrier_credentials_undecryptable"],
+        ["telnyx", "+14155551048", "carrier_credentials_undecryptable"],
+      ] as const) {
+        const id = "pn_legacy_carrier_" + Math.random().toString(36).slice(2, 8);
+        const sealed = encryption.encrypt(
+          JSON.stringify({ apiKey: `historical-${provider}-key` }),
+          phoneNumberSecretAad(platformOrgId, id),
+        );
+        await sql`
+          INSERT INTO phone_numbers (
+            id, org_id, provider, number, name, registration_status,
+            provider_secret_ciphertext, provider_secret_iv, provider_secret_tag,
+            provider_secret_key_version
+          ) VALUES (
+            ${id}, ${platformOrgId}, ${provider}, ${number}, 'Historical carrier',
+            'requires_setup', ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag},
+            ${sealed.keyVersion}
+          )
+        `;
+        let adapterBuilt = false;
+        const originalAdmins = carriers.admins;
+        const originalApplicationNumbers = carriers.applicationNumbers;
+        carriers.admins = () => {
+          adapterBuilt = true;
+          return carrier.port();
+        };
+        carriers.applicationNumbers = () => {
+          adapterBuilt = true;
+          throw new Error("no adapter may be built for an unreadable credential");
+        };
+        try {
+          expect(await carriers.provision(platformOrgId, id), provider).toEqual({ kind: "failed", phoneNumberId: id, code });
+          expect(adapterBuilt, provider).toBe(false);
+        } finally {
+          carriers.admins = originalAdmins;
+          carriers.applicationNumbers = originalApplicationNumbers;
+        }
+      }
+    });
+
     it("rewrites a number that still points at a previous vendor", async () => {
       const record = carrier.numbers.get("+14155551001")!;
       expect(record.voiceUrl).toContain("carrier.acalys.test/carrier/twilio/voice/");
@@ -808,6 +860,412 @@ describe.sequential("livekit sip provisioning", () => {
         `;
       }
       expect(await carriers.isCarrierReady(platformOrgId, platformNumberId)).toBe(true);
+    });
+  });
+
+  describe("durable teardown before credential erasure", () => {
+    const requestDelete = (cookie: string, phoneNumberId: string) => app.getHttpAdapter().getInstance().inject({
+      method: "DELETE",
+      url: `/dashboard/v1/phone-numbers/${phoneNumberId}`,
+      headers: { cookie, "if-match": '"1"' },
+    });
+
+    it("does not clear a previous vendor when a number is deleted before provisioning", async () => {
+      const numberId = await registerNumber(platformOrgId, "+14155551079");
+      const before = { ...carrier.numbers.get("+14155551079")! };
+      expect((await requestDelete(platformCookie, numberId)).statusCode).toBe(204);
+
+      await app.get(TelephonyMaintenanceConsumer).runOnce("telephony-delete-unprovisioned");
+
+      expect(carrier.numbers.get("+14155551079")).toEqual(before);
+      const [done] = await sql<Array<Record<string, any>>>`
+        SELECT provider_secret_ciphertext, deprovisioned_at FROM phone_numbers WHERE id = ${numberId}
+      `;
+      expect(done!.provider_secret_ciphertext).toBeNull();
+      expect(done!.deprovisioned_at).not.toBeNull();
+    });
+
+    it("uses frozen route ownership after the deployment public URL changes", async () => {
+      const numberId = await registerNumber(platformOrgId, "+14155551083");
+      expect((await provisioning.provisionNumber(platformOrgId, numberId)).ready).toBe(true);
+      const oldVoice = `https://old-deployment.example/carrier/twilio/voice/${numberId}#rp=5xx,ct,rt&rc=2&ct=5000&rt=15000`;
+      const oldStatus = `https://old-deployment.example/carrier/twilio/status/${numberId}#rp=5xx,ct,rt&rc=2&ct=5000&rt=15000`;
+      const observed = carrier.numbers.get("+14155551083")!;
+      carrier.numbers.set("+14155551083", {
+        ...observed,
+        voiceUrl: oldVoice,
+        statusCallback: oldStatus,
+      });
+      // Simulate a number that the previous deployment read back before the configured public
+      // base URL rotated. The exact frozen URLs, not today's environment, prove ownership.
+      await sql`
+        UPDATE phone_numbers
+           SET carrier_owned_voice_url = ${oldVoice},
+               carrier_owned_status_callback = ${oldStatus}
+         WHERE id = ${numberId}
+      `;
+
+      expect((await requestDelete(platformCookie, numberId)).statusCode).toBe(204);
+      await app.get(TelephonyMaintenanceConsumer).runOnce("telephony-delete-old-base-url");
+
+      expect(carrier.numbers.get("+14155551083")).toMatchObject({
+        voiceUrl: "",
+        statusCallback: "",
+      });
+      const [done] = await sql<Array<Record<string, any>>>`
+        SELECT provider_secret_ciphertext, deprovisioned_at FROM phone_numbers WHERE id = ${numberId}
+      `;
+      expect(done).toMatchObject({ provider_secret_ciphertext: null });
+      expect(done!.deprovisioned_at).not.toBeNull();
+    });
+
+    it("clears carrier routing but retains a LiveKit binding another number still uses", async () => {
+      const numberId = await registerNumber(platformOrgId, "+14155551080");
+      expect((await provisioning.provisionNumber(platformOrgId, numberId)).ready).toBe(true);
+      const bindingId = await platformBindingId();
+      const response = await requestDelete(platformCookie, numberId);
+      expect(response.statusCode, response.body).toBe(204);
+
+      const [pending] = await sql<Array<Record<string, any>>>`
+        SELECT provider_secret_ciphertext, deletion_requested_at, deprovisioned_at
+          FROM phone_numbers WHERE id = ${numberId}
+      `;
+      expect(pending!.provider_secret_ciphertext).toBeTruthy();
+      expect(pending!.deletion_requested_at).not.toBeNull();
+      expect(pending!.deprovisioned_at).toBeNull();
+
+      await app.get(TelephonyMaintenanceConsumer).runOnce("telephony-delete-shared");
+
+      const released = carrier.numbers.get("+14155551080")!;
+      expect(released).toMatchObject({ voiceUrl: "", statusCallback: "", voiceApplicationSid: "", trunkSid: "" });
+      const [done] = await sql<Array<Record<string, any>>>`
+        SELECT provider_secret_ciphertext, deprovisioned_at FROM phone_numbers WHERE id = ${numberId}
+      `;
+      expect(done!.provider_secret_ciphertext).toBeNull();
+      expect(done!.deprovisioned_at).not.toBeNull();
+      const binding = await bindingRow(bindingId);
+      expect(binding!.status).toBe("ready");
+      expect(projectFor("wss://platform.livekit.cloud").trunks.size).toBe(1);
+      expect(projectFor("wss://platform.livekit.cloud").rules.size).toBe(1);
+    });
+
+    it("deletes the rule then trunk when the final number leaves an isolated project", async () => {
+      const owner = await signup(app, "sip-delete-last@example.com", "Delete Last Org");
+      const [org] = await sql<{ id: string }[]>`
+        SELECT id FROM organizations WHERE name = 'Delete Last Org' LIMIT 1
+      `;
+      const orgId = org!.id;
+      const projectUrl = "wss://rotate.livekit.cloud";
+      await storeOrganizationProject(orgId, projectUrl);
+      const numberId = await registerNumber(orgId, "+14155551081");
+      const provisioned = await provisioning.provisionNumber(orgId, numberId);
+      expect(provisioned.ready, JSON.stringify(provisioned)).toBe(true);
+      const binding = await liveBindingForOrg(orgId);
+      expect(binding).toBeTruthy();
+
+      const response = await requestDelete(owner.cookie, numberId);
+      expect(response.statusCode, response.body).toBe(204);
+      await app.get(TelephonyMaintenanceConsumer).runOnce("telephony-delete-last");
+
+      expect(projectFor(projectUrl).rules.size).toBe(0);
+      expect(projectFor(projectUrl).trunks.size).toBe(0);
+      const retired = await bindingRow(binding!.id);
+      expect(retired).toMatchObject({ status: "deleted", remote_inbound_trunk_id: null, remote_dispatch_rule_id: null });
+      expect(retired!.retired_at).not.toBeNull();
+      const [number] = await sql<Array<Record<string, any>>>`
+        SELECT provider_secret_ciphertext, deprovisioned_at FROM phone_numbers WHERE id = ${numberId}
+      `;
+      expect(number!.provider_secret_ciphertext).toBeNull();
+      expect(number!.deprovisioned_at).not.toBeNull();
+    });
+
+    it("retires a final binding during a live call and the sweep deletes it after drain", async () => {
+      const owner = await signup(app, "sip-delete-after-drain@example.com", "Delete After Drain Org");
+      const [org] = await sql<{ id: string }[]>`
+        SELECT id FROM organizations WHERE name = 'Delete After Drain Org' LIMIT 1
+      `;
+      const orgId = org!.id;
+      const projectUrl = "wss://crashed.livekit.cloud";
+      await storeOrganizationProject(orgId, projectUrl);
+      const numberId = await registerNumber(orgId, "+14155551084");
+      expect((await provisioning.provisionNumber(orgId, numberId)).ready).toBe(true);
+      const binding = await liveBindingForOrg(orgId);
+      expect(binding).toBeTruthy();
+      await sql`
+        INSERT INTO inbound_call_admissions (
+          id, provider, provider_call_id, state, org_id, phone_number_id, call_id,
+          sip_binding_id, admitted_at
+        )
+        VALUES (
+          'inadm_delete_drain', 'twilio', 'CA_delete_drain', 'admitted',
+          ${orgId}, ${numberId}, 'call_delete_drain', ${binding!.id}, clock_timestamp()
+        )
+      `;
+
+      expect((await requestDelete(owner.cookie, numberId)).statusCode).toBe(204);
+      await app.get(TelephonyMaintenanceConsumer).runOnce("telephony-delete-during-call");
+
+      const retained = await bindingRow(binding!.id);
+      expect(retained).toMatchObject({ status: "delete_pending" });
+      expect(retained!.retired_at).not.toBeNull();
+      expect(projectFor(projectUrl).trunks.size).toBe(1);
+      expect(projectFor(projectUrl).rules.size).toBe(1);
+
+      await sql`
+        UPDATE inbound_call_admissions
+           SET state = 'answer_requested',
+               answer_requested_at = clock_timestamp(),
+               updated_at = clock_timestamp()
+         WHERE id = 'inadm_delete_drain'
+      `;
+      await sql`
+        UPDATE inbound_call_admissions
+           SET state = 'answer_failed',
+               failure_code = 'test_call_drained',
+               updated_at = clock_timestamp()
+         WHERE id = 'inadm_delete_drain'
+      `;
+      await sql`
+        UPDATE livekit_sip_bindings
+           SET last_reconciled_at = NULL
+         WHERE id = ${binding!.id}
+      `;
+      await app.get(TelephonyMaintenanceConsumer).runOnce("telephony-delete-after-call");
+
+      expect(projectFor(projectUrl).rules.size).toBe(0);
+      expect(projectFor(projectUrl).trunks.size).toBe(0);
+      expect(await bindingRow(binding!.id)).toMatchObject({ status: "deleted" });
+    });
+
+    it("retains the credential when the carrier refuses teardown", async () => {
+      const owner = await signup(app, "sip-delete-denied@example.com", "Delete Denied Org");
+      const [org] = await sql<{ id: string }[]>`
+        SELECT id FROM organizations WHERE name = 'Delete Denied Org' LIMIT 1
+      `;
+      const numberId = await registerNumber(org!.id, "+14155551082");
+      expect((await provisioning.provisionNumber(org!.id, numberId)).ready).toBe(true);
+      expect((await requestDelete(owner.cookie, numberId)).statusCode).toBe(204);
+
+      carrier.refuse = "permission";
+      await app.get(TelephonyMaintenanceConsumer).runOnce("telephony-delete-denied");
+      const [blocked] = await sql<Array<Record<string, any>>>`
+        SELECT provider_secret_ciphertext, deprovisioned_at FROM phone_numbers WHERE id = ${numberId}
+      `;
+      expect(blocked!.provider_secret_ciphertext).toBeTruthy();
+      expect(blocked!.deprovisioned_at).toBeNull();
+      const [job] = await sql<Array<Record<string, any>>>`
+        SELECT state, last_error_code FROM durable_jobs
+         WHERE kind = 'telephony.number.deprovision' AND payload->>'phoneNumberId' = ${numberId}
+      `;
+      expect(job).toMatchObject({ state: "dead_letter", last_error_code: "carrier_release_permission_denied" });
+
+      carrier.refuse = "none";
+      expect((await deprovisioning.deprovisionNumber(org!.id, numberId)).kind).toBe("complete");
+    });
+  });
+
+  describe("the number lifecycle (0139)", () => {
+    const http = () => app.getHttpAdapter().getInstance();
+    const lifecycleOf = async (id: string) => {
+      const [row] = await sql<Array<{ lifecycle: string; release_failure_code: string | null }>>`
+        SELECT lifecycle, release_failure_code FROM phone_numbers WHERE id = ${id}
+      `;
+      return row!;
+    };
+    const transitions = async (id: string) => sql<Array<Record<string, any>>>`
+      SELECT from_state, to_state, code, relayed_at FROM phone_number_lifecycle_transitions
+       WHERE phone_number_id = ${id} ORDER BY id
+    `;
+
+    it("names every state from registration to release, records each change once, and relays it", async () => {
+      const owner = await signup(app, "lifecycle-owner@example.com", "Lifecycle Org");
+      const [org] = await sql<{ id: string }[]>`SELECT id FROM organizations WHERE name = 'Lifecycle Org' LIMIT 1`;
+      const orgId = org!.id;
+      const numberId = await registerNumber(orgId, "+14155551091");
+      expect((await lifecycleOf(numberId)).lifecycle).toBe("connecting");
+
+      expect((await provisioning.provisionNumber(orgId, numberId)).ready).toBe(true);
+      expect((await lifecycleOf(numberId)).lifecycle).toBe("active");
+
+      const deleted = await http().inject({ method: "DELETE", url: `/dashboard/v1/phone-numbers/${numberId}`,
+        headers: { cookie: owner.cookie, "if-match": '"1"' } });
+      expect(deleted.statusCode).toBe(204);
+      expect((await lifecycleOf(numberId)).lifecycle).toBe("releasing");
+
+      // The carrier refuses: the release cannot finish, and the number says why.
+      carrier.refuse = "permission";
+      await app.get(TelephonyMaintenanceConsumer).runOnce("lifecycle-blocked");
+      expect(await lifecycleOf(numberId)).toEqual({
+        lifecycle: "release_blocked", release_failure_code: "carrier_release_permission_denied",
+      });
+
+      // Removed numbers stay out of the ordinary list, and appear only when asked for by name.
+      const plain = json<{ items: Array<{ id: string }> }>(await http().inject({ method: "GET",
+        url: "/dashboard/v1/phone-numbers", headers: { cookie: owner.cookie } }));
+      expect(plain.items.map((item) => item.id)).not.toContain(numberId);
+      const releasing = await http().inject({ method: "GET",
+        url: "/dashboard/v1/phone-numbers?lifecycle=releasing,release_blocked", headers: { cookie: owner.cookie } });
+      expect(releasing.statusCode).toBe(200);
+      const listed = json<{ items: Array<Record<string, any>> }>(releasing).items.find((item) => item.id === numberId);
+      expect(listed).toMatchObject({
+        lifecycle: "release_blocked",
+        release: { failureCode: "carrier_release_permission_denied", retryable: false },
+      });
+      expect(JSON.stringify(listed)).not.toContain("12345678901234567890123456789012");
+      expect((await http().inject({ method: "GET", url: "/dashboard/v1/phone-numbers?lifecycle=released",
+        headers: { cookie: owner.cookie } })).statusCode).toBe(422);
+
+      // The owner fixes the cause and asks again: back to releasing, one new job, then released.
+      carrier.refuse = "none";
+      const retried = await http().inject({ method: "POST", url: `/dashboard/v1/phone-numbers/${numberId}/release-retry`,
+        headers: { cookie: owner.cookie } });
+      expect(retried.statusCode).toBe(202);
+      expect(json<Record<string, any>>(retried)).toMatchObject({ lifecycle: "releasing", release: null });
+      const again = await http().inject({ method: "POST", url: `/dashboard/v1/phone-numbers/${numberId}/release-retry`,
+        headers: { cookie: owner.cookie } });
+      expect(again.statusCode).toBe(409);
+      expect(json<{ error: { code: string } }>(again).error.code).toBe("PHONE_NUMBER_RELEASE_NOT_BLOCKED");
+      const [{ count }] = await sql<[{ count: number }]>`
+        SELECT count(*)::int AS count FROM durable_jobs
+         WHERE kind = 'telephony.number.deprovision' AND payload->>'phoneNumberId' = ${numberId}
+           AND state = 'pending'
+      `;
+      expect(count).toBe(1);
+
+      await app.get(TelephonyMaintenanceConsumer).runOnce("lifecycle-released");
+      expect(await lifecycleOf(numberId)).toEqual({ lifecycle: "released", release_failure_code: null });
+
+      const history = await transitions(numberId);
+      const path = history.map((row) => `${row.from_state ?? "-"}>${row.to_state}`);
+      expect(path[0]).toBe("->connecting");
+      expect(path.slice(-4)).toEqual([
+        "active>releasing", "releasing>release_blocked", "release_blocked>releasing", "releasing>released",
+      ]);
+      expect(path).toEqual(expect.arrayContaining(["connecting>active", "active>releasing",
+        "releasing>release_blocked", "release_blocked>releasing", "releasing>released"]));
+      expect(path.indexOf("releasing>release_blocked")).toBeLessThan(path.indexOf("release_blocked>releasing"));
+      expect(path.at(-1)).toBe("releasing>released");
+      expect(history.find((row) => row.to_state === "release_blocked")!.code).toBe("carrier_release_permission_denied");
+
+      // Relay: one customer event and one audit row per transition, identifiers and codes only.
+      await app.get(TelephonyMaintenanceConsumer).runOnce("lifecycle-relay");
+      expect((await transitions(numberId)).every((row) => row.relayed_at !== null)).toBe(true);
+      const events = await sql<Array<{ payload: Record<string, unknown> }>>`
+        SELECT payload FROM outbox_events
+         WHERE event_type = 'phone_number.lifecycle_changed' AND aggregate_id = ${numberId}
+         ORDER BY (payload->>'sequence')::bigint
+      `;
+      expect(events.map((event) => `${event.payload.from ?? "-"}>${event.payload.to}`)).toEqual(path);
+      for (const event of events) {
+        expect(Object.keys(event.payload).sort()).toEqual(["code", "from", "id", "occurredAt", "sequence", "to"]);
+        expect(JSON.stringify(event.payload)).not.toContain("+14155551091");
+      }
+      const [{ audits }] = await sql<[{ audits: number }]>`
+        SELECT count(*)::int AS audits FROM audit_events
+         WHERE action = 'phone_number.lifecycle_changed' AND resource_id = ${numberId}
+      `;
+      expect(audits).toBe(path.length);
+      // Relaying twice emits nothing new.
+      await app.get(TelephonyMaintenanceConsumer).runOnce("lifecycle-relay-again");
+      const [{ total }] = await sql<[{ total: number }]>`
+        SELECT count(*)::int AS total FROM outbox_events
+         WHERE event_type = 'phone_number.lifecycle_changed' AND aggregate_id = ${numberId}
+      `;
+      expect(total).toBe(path.length);
+    });
+
+    it("refuses to retry a release that is not blocked, or a number of another organization", async () => {
+      const owner = await signup(app, "lifecycle-other@example.com", "Lifecycle Other Org");
+      const [org] = await sql<{ id: string }[]>`SELECT id FROM organizations WHERE name = 'Lifecycle Other Org' LIMIT 1`;
+      const live = await registerNumber(org!.id, "+14155551092");
+      const foreign = await registerNumber(platformOrgId, "+14155551093");
+      for (const id of [live, foreign, "pn_missing"]) {
+        const response = await http().inject({ method: "POST", url: `/dashboard/v1/phone-numbers/${id}/release-retry`,
+          headers: { cookie: owner.cookie } });
+        expect(response.statusCode).toBe(404);
+      }
+    });
+
+    it("holds the lifecycle invariants in the database itself", async () => {
+      const numberId = await registerNumber(platformOrgId, "+14155551094");
+      // Generated: no writer can set it.
+      await expect(sql`UPDATE phone_numbers SET lifecycle = 'active' WHERE id = ${numberId}`).rejects.toThrow();
+      // A release failure belongs only to an unfinished release.
+      await expect(sql`
+        UPDATE phone_numbers SET release_failure_code = 'x', release_failure_retryable = false WHERE id = ${numberId}
+      `).rejects.toThrow(/phone_numbers_release_failure_chk/);
+      await expect(sql`
+        INSERT INTO phone_number_lifecycle_transitions (org_id, phone_number_id, from_state, to_state)
+        VALUES (${platformOrgId}, ${numberId}, 'active', 'active')
+      `).rejects.toThrow(/phone_number_lifecycle_transitions_states_chk/);
+      // A released number stays released whatever else is written to it.
+      await sql`UPDATE phone_numbers SET deleted_at = clock_timestamp(), deletion_requested_at = clock_timestamp(),
+                 revision = revision + 1 WHERE id = ${numberId}`;
+      await sql`UPDATE phone_numbers SET deprovisioned_at = clock_timestamp(), provider_secret_ciphertext = NULL,
+                 provider_secret_iv = NULL, provider_secret_tag = NULL, provider_secret_key_version = NULL WHERE id = ${numberId}`;
+      await sql`UPDATE phone_numbers SET carrier_provisioning_status = 'failed' WHERE id = ${numberId}`;
+      expect((await lifecycleOf(numberId)).lifecycle).toBe("released");
+      expect((await transitions(numberId)).map((row) => row.to_state)).toEqual(["connecting", "releasing", "released"]);
+    });
+  });
+
+  describe("the number's SMS route (T7 slice 4a)", () => {
+    const base = () => process.env.TELEPHONY_PUBLIC_BASE_URL!.replace(/\/+$/, "");
+    const ours = (id: string) => `${base()}/carrier/twilio/sms/${id}`;
+    const vendor = "https://previous-vendor.example/sms";
+    const evidence = async (id: string) => {
+      const [row] = await sql<Array<{ carrier_owned_sms_url: string | null; carrier_provisioning_status: string }>>`
+        SELECT carrier_owned_sms_url, carrier_provisioning_status FROM phone_numbers WHERE id = ${id}`;
+      return row!;
+    };
+
+    it("leaves a voice-only number's texts where they were", async () => {
+      const id = await registerNumber(platformOrgId, "+14155551201");
+      carrier.numbers.set("+14155551201", { ...carrier.numbers.get("+14155551201")!, smsUrl: vendor });
+      expect((await provisioning.provisionNumber(platformOrgId, id)).ready).toBe(true);
+      expect(carrier.numbers.get("+14155551201")!.smsUrl).toBe(vendor);
+      expect((await evidence(id)).carrier_owned_sms_url).toBeNull();
+    });
+
+    it("takes a number's texts when SMS is on, gives back only its own when off, and calls stay ready throughout", async () => {
+      const id = await registerNumber(platformOrgId, "+14155551202");
+      await sql`UPDATE phone_numbers SET sms_enabled = true, revision = revision + 1 WHERE id = ${id}`;
+      expect((await provisioning.provisionNumber(platformOrgId, id)).ready).toBe(true);
+      expect(carrier.numbers.get("+14155551202")!.smsUrl).toBe(ours(id));
+      expect(await evidence(id)).toEqual({ carrier_owned_sms_url: ours(id), carrier_provisioning_status: "ready" });
+      // Voice readiness is judged by the voice revision alone: texts never make calls not-ready.
+      expect(await carriers.isCarrierReady(platformOrgId, id)).toBe(true);
+
+      await sql`UPDATE phone_numbers SET sms_enabled = false, revision = revision + 1 WHERE id = ${id}`;
+      expect((await provisioning.provisionNumber(platformOrgId, id)).ready).toBe(true);
+      expect(carrier.numbers.get("+14155551202")!.smsUrl).toBe("");
+      expect((await evidence(id)).carrier_owned_sms_url).toBeNull();
+
+      // Repointed elsewhere by its owner while SMS is off: never cleared again.
+      carrier.numbers.set("+14155551202", { ...carrier.numbers.get("+14155551202")!, smsUrl: vendor });
+      expect((await provisioning.provisionNumber(platformOrgId, id)).ready).toBe(true);
+      expect(carrier.numbers.get("+14155551202")!.smsUrl).toBe(vendor);
+    });
+
+    it("clears its own SMS route at release, and nobody else's", async () => {
+      const owner = await signup(app, "sms-release@example.com", "SMS Release Org");
+      const [org] = await sql<{ id: string }[]>`SELECT id FROM organizations WHERE name = 'SMS Release Org' LIMIT 1`;
+      const ownId = await registerNumber(org!.id, "+14155551203");
+      await sql`UPDATE phone_numbers SET sms_enabled = true, revision = revision + 1 WHERE id = ${ownId}`;
+      expect((await provisioning.provisionNumber(org!.id, ownId)).ready).toBe(true);
+      const vendorId = await registerNumber(org!.id, "+14155551204");
+      carrier.numbers.set("+14155551204", { ...carrier.numbers.get("+14155551204")!, smsUrl: vendor });
+      expect((await provisioning.provisionNumber(org!.id, vendorId)).ready).toBe(true);
+
+      for (const [id, revision] of [[ownId, 2], [vendorId, 1]] as const) {
+        const removed = await app.getHttpAdapter().getInstance().inject({
+          method: "DELETE", url: `/dashboard/v1/phone-numbers/${id}`, headers: { cookie: owner.cookie, "if-match": `"${revision}"` },
+        });
+        expect(removed.statusCode, removed.body).toBe(204);
+      }
+      await app.get(TelephonyMaintenanceConsumer).runOnce("sms-release");
+      expect(carrier.numbers.get("+14155551203")!.smsUrl).toBe("");
+      expect(carrier.numbers.get("+14155551204")!.smsUrl).toBe(vendor);
     });
   });
 

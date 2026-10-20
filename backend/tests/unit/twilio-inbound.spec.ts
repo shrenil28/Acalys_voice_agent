@@ -2,7 +2,6 @@ import { createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   answersBeforeRejecting,
-  parseTwilioInboundEvent,
   twilioAnswerDocument,
   twilioRefusalDocument,
   twilioSignatureBase,
@@ -79,23 +78,6 @@ describe("proving a webhook came from Twilio", () => {
     const b = twilioSignatureBase(URL, { a: "1", b: "2" });
     expect(a).toBe(b);
     expect(a).toBe(`${URL}a1b2`);
-  });
-});
-
-describe("reading the event", () => {
-  it("refuses to guess when the identifying fields are absent", () => {
-    // A webhook with no CallSid is not a call this deployment can key an admission on.
-    // Inventing a placeholder would create an admission for something that is not a call.
-    expect(parseTwilioInboundEvent({ To: "+14155550100" })).toBeNull();
-    expect(parseTwilioInboundEvent({ CallSid: "CA1" })).toBeNull();
-    expect(parseTwilioInboundEvent({})).toBeNull();
-  });
-
-  it("reads the fields it needs and tolerates a missing caller", () => {
-    // `From` can legitimately be absent or withheld. It is not part of the decision, so its
-    // absence must not refuse a call that is otherwise fine.
-    expect(parseTwilioInboundEvent({ CallSid: "CA1", To: "+14155550100" }))
-      .toEqual({ providerCallId: "CA1", to: "+14155550100", from: "" });
   });
 });
 

@@ -1,4 +1,13 @@
 import { z } from "zod";
+import type { TelephonyProviderCredentials } from "../telephony/providers/telephony-provider-specs.js";
+import { TwilioCredentialsV1Schema } from "../telephony/providers/twilio/twilio-credentials.js";
+import { TelnyxCredentialsV1Schema } from "../telephony/providers/telnyx/telnyx-credentials.js";
+import { PlivoCredentialsV1Schema } from "../telephony/providers/plivo/plivo-credentials.js";
+import { VobizCredentialsV1Schema } from "../telephony/providers/vobiz/vobiz-credentials.js";
+import { ExotelCredentialsV1Schema } from "../telephony/providers/exotel/exotel-credentials.js";
+import { CloudonixCredentialsV1Schema } from "../telephony/providers/cloudonix/cloudonix-credentials.js";
+import { VonageCredentialsV1Schema } from "../telephony/providers/vonage/vonage-credentials.js";
+import { AsteriskCredentialsV1Fields } from "../telephony/providers/asterisk/asterisk-credentials.js";
 import { PhoneNumberServerPatchSchema } from "./phone-number-server.schemas.js";
 
 const NumberSchema = z.string().trim().regex(/^\+[1-9][0-9]{6,14}$/, "Use an E.164 number with its country code.");
@@ -8,11 +17,123 @@ const common = {
   label: z.string().trim().max(120).default(""),
 };
 
+/**
+ * A Twilio number authenticates through a telephony provider account: either one named by
+ * `providerAccountId`, or the account holding exactly the inline `accountSid`/`authToken`
+ * (created when none does). Inline credentials are never stored on the number itself.
+ */
+const TwilioImportSchema = z.object({
+  ...common,
+  provider: z.literal("twilio"),
+  smsEnabled: z.boolean().default(false),
+  providerAccountId: z.string().trim().min(1).max(100).optional(),
+  ...TwilioCredentialsV1Schema.partial().shape,
+}).strict().superRefine((input, context) => {
+  const inline = input.accountSid !== undefined || input.authToken !== undefined;
+  if (input.providerAccountId !== undefined && inline) {
+    context.addIssue({
+      code: "custom",
+      path: ["providerAccountId"],
+      message: "Provide either providerAccountId or accountSid and authToken, not both.",
+    });
+    return;
+  }
+  if (input.providerAccountId !== undefined) return;
+  if (input.accountSid === undefined) {
+    context.addIssue({ code: "custom", path: ["accountSid"], message: "Provide accountSid or providerAccountId." });
+  }
+  if (input.authToken === undefined) {
+    context.addIssue({ code: "custom", path: ["authToken"], message: "Provide authToken or providerAccountId." });
+  }
+});
+
+/**
+ * A Telnyx number, the same way: a named account, or the account holding exactly this API key
+ * and signing public key. Both halves are needed -- the key lets Acalys configure the number,
+ * the public key is the only proof that the number's call events come from this account.
+ */
+const TelnyxImportSchema = z.object({
+  ...common,
+  provider: z.literal("telnyx"),
+  smsEnabled: z.boolean().default(false),
+  providerAccountId: z.string().trim().min(1).max(100).optional(),
+  ...TelnyxCredentialsV1Schema.partial().shape,
+}).strict().superRefine((input, context) => {
+  const inline = input.apiKey !== undefined || input.publicKey !== undefined;
+  if (input.providerAccountId !== undefined && inline) {
+    context.addIssue({
+      code: "custom",
+      path: ["providerAccountId"],
+      message: "Provide either providerAccountId or apiKey and publicKey, not both.",
+    });
+    return;
+  }
+  if (input.providerAccountId !== undefined) return;
+  if (input.apiKey === undefined) context.addIssue({ code: "custom", path: ["apiKey"], message: "Provide apiKey or providerAccountId." });
+  if (input.publicKey === undefined) context.addIssue({ code: "custom", path: ["publicKey"], message: "Provide publicKey or providerAccountId." });
+});
+
+/**
+ * A registration that authenticates through a carrier account: one named by `providerAccountId`,
+ * or the account holding exactly the inline credentials (every field of the carrier's current
+ * credential schema), never both. The shape every carrier added after Twilio and Telnyx uses.
+ */
+function accountBackedImportSchema<Provider extends string, Shape extends z.ZodRawShape>(
+  provider: Provider,
+  credentials: z.ZodObject<Shape>,
+) {
+  const fields = Object.keys(credentials.shape);
+  // A field the credential schema itself leaves optional (Vonage's SIP trunk) is never demanded.
+  const required = fields.filter((field) => !(credentials.shape[field] as z.ZodType).safeParse(undefined).success);
+  return z.object({
+    ...common,
+    provider: z.literal(provider),
+    smsEnabled: z.boolean().default(false),
+    providerAccountId: z.string().trim().min(1).max(100).optional(),
+    ...credentials.partial().shape,
+  }).strict().superRefine((input, context) => {
+    const values = input as Record<string, unknown>;
+    const inline = fields.some((field) => values[field] !== undefined);
+    if (values.providerAccountId !== undefined && inline) {
+      context.addIssue({
+        code: "custom",
+        path: ["providerAccountId"],
+        message: `Provide either providerAccountId or ${fields.join(" and ")}, not both.`,
+      });
+      return;
+    }
+    if (values.providerAccountId !== undefined) return;
+    for (const field of required) {
+      if (values[field] === undefined) {
+        context.addIssue({ code: "custom", path: [field], message: `Provide ${field} or providerAccountId.` });
+      }
+    }
+  });
+}
+
+const PlivoImportSchema = accountBackedImportSchema("plivo", PlivoCredentialsV1Schema);
+const VobizImportSchema = accountBackedImportSchema("vobiz", VobizCredentialsV1Schema);
+const ExotelImportSchema = accountBackedImportSchema("exotel", ExotelCredentialsV1Schema);
+const CloudonixImportSchema = accountBackedImportSchema("cloudonix", CloudonixCredentialsV1Schema);
+const VonageImportSchema = accountBackedImportSchema("vonage", VonageCredentialsV1Schema);
+// The fields, plus the connection's cross-field rule restated: nothing re-parses inline
+// credentials before they are stored as an account.
+const AsteriskImportSchema = accountBackedImportSchema("asterisk", AsteriskCredentialsV1Fields).superRefine((input, context) => {
+  const values = input as Record<string, unknown>;
+  if (values.inboundPassword !== undefined && values.inboundPassword === values.outboundPassword) {
+    context.addIssue({ code: "custom", path: ["outboundPassword"], message: "Use a different password in each direction." });
+  }
+});
+
 export const ImportPhoneNumberSchema = z.discriminatedUnion("provider", [
-  z.object({ ...common, provider: z.literal("twilio"), smsEnabled: z.boolean().default(false),
-    accountSid: z.string().regex(/^AC[0-9a-fA-F]{32}$/), authToken: SecretSchema }).strict(),
-  z.object({ ...common, provider: z.literal("vonage"), apiKey: SecretSchema, apiSecret: SecretSchema }).strict(),
-  z.object({ ...common, provider: z.literal("telnyx"), apiKey: SecretSchema }).strict(),
+  TwilioImportSchema,
+  VonageImportSchema,
+  TelnyxImportSchema,
+  PlivoImportSchema,
+  VobizImportSchema,
+  ExotelImportSchema,
+  CloudonixImportSchema,
+  AsteriskImportSchema,
 ]);
 
 /**
@@ -55,21 +176,65 @@ export const UpdatePhoneNumberSchema = z.object({
   ]).optional(),
 }).strict().refine((input) => Object.keys(input).length > 0, "Provide a field to update.");
 
+/**
+ * The lifecycles a list may ask for. `released` is not one: a released number is gone, and
+ * listing it would keep a deleted number's text in view after its owner removed it.
+ */
+export const LISTABLE_PHONE_NUMBER_LIFECYCLES = [
+  "connecting", "active", "action_required", "failing", "releasing", "release_blocked", "unmanaged",
+] as const;
+
 export const PhoneNumberListSchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(100),
   after: z.string().min(1).max(100).regex(/^[a-zA-Z0-9_-]+$/).optional(),
   search: z.string().trim().max(120).optional(),
+  /**
+   * Comma-separated lifecycles. Absent keeps the list as it always was: every number not
+   * removed. Numbers still being released appear only when asked for by name.
+   */
+  lifecycle: z.string().max(200)
+    .transform((value) => [...new Set(value.split(",").map((part) => part.trim()))])
+    .pipe(z.array(z.enum(LISTABLE_PHONE_NUMBER_LIFECYCLES)).min(1).max(LISTABLE_PHONE_NUMBER_LIFECYCLES.length))
+    .optional(),
 }).strict();
+
+/**
+ * The inline carrier credentials a registration carries, in the provider's account shape.
+ * Null for a variant that names an account instead, or whose provider holds no accounts.
+ */
+export function importInlineCredentials(input: ImportPhoneNumber): TelephonyProviderCredentials | null {
+  if (input.provider === "twilio" && input.providerAccountId === undefined) {
+    return { accountSid: input.accountSid!, authToken: input.authToken! };
+  }
+  if (input.provider === "telnyx" && input.providerAccountId === undefined) {
+    return { apiKey: input.apiKey!, publicKey: input.publicKey! };
+  }
+  if ((input.provider === "plivo" || input.provider === "vobiz") && input.providerAccountId === undefined) {
+    return { authId: input.authId!, authToken: input.authToken! };
+  }
+  if (input.provider === "exotel" && input.providerAccountId === undefined) {
+    return { accountSid: input.accountSid!, apiKey: input.apiKey!, apiToken: input.apiToken!, region: input.region! };
+  }
+  if (input.provider === "cloudonix" && input.providerAccountId === undefined) {
+    return { domain: input.domain!, apiKey: input.apiKey! };
+  }
+  if (input.provider === "vonage" && input.providerAccountId === undefined) {
+    return {
+      apiKey: input.apiKey!, apiSecret: input.apiSecret!, signatureSecret: input.signatureSecret!,
+      ...(input.sipTrunk === undefined ? {} : { sipTrunk: input.sipTrunk }),
+    };
+  }
+  if (input.provider === "asterisk" && input.providerAccountId === undefined) {
+    return {
+      host: input.host!, port: input.port!, transport: input.transport!, signallingAddresses: input.signallingAddresses!,
+      inboundUsername: input.inboundUsername!, inboundPassword: input.inboundPassword!,
+      outboundUsername: input.outboundUsername!, outboundPassword: input.outboundPassword!,
+    };
+  }
+  return null;
+}
 
 export type InboundTarget = z.infer<typeof InboundTargetSchema>;
 export type ImportPhoneNumber = z.infer<typeof ImportPhoneNumberSchema>;
 export type UpdatePhoneNumber = z.infer<typeof UpdatePhoneNumberSchema>;
 export type PhoneNumberList = z.infer<typeof PhoneNumberListSchema>;
-
-export function phoneNumberSecret(input: ImportPhoneNumber): Record<string, string> {
-  switch (input.provider) {
-    case "twilio": return { accountSid: input.accountSid, authToken: input.authToken };
-    case "vonage": return { apiKey: input.apiKey, apiSecret: input.apiSecret };
-    case "telnyx": return { apiKey: input.apiKey };
-  }
-}

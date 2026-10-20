@@ -4,10 +4,12 @@ import {
   PROVIDER_REGISTRY,
   assistantSelectableProviders,
   credentialBearingProviders,
+  phoneNumberProviderCapabilities,
   projectedCatalogRows,
   providerAcceptsCredential,
   providerEntry,
   providerIsExecutable,
+  providerSupportsPhoneNumberRegistration,
   type ProviderKind,
 } from "../../src/modules/provider-catalog/provider-registry.js";
 import { isPublicHttpsUrl } from "../../src/common/security/outbound-http.js";
@@ -51,6 +53,44 @@ describe("provider registry shape", () => {
     const rows = projectedCatalogRows();
     expect(new Set(rows.map((row) => row.id)).size).toBe(rows.length);
     expect(new Set(rows.map((row) => `${row.kind}:${row.providerKey}`)).size).toBe(rows.length);
+  });
+
+  it("makes every phone provider declare availability and no other provider declare it", () => {
+    for (const entry of PROVIDER_REGISTRY) {
+      const servesPhone = entry.kinds.some(({ kind }) => kind === "phone");
+      expect(entry.phoneNumberCapabilities !== undefined, entry.providerKey).toBe(servesPhone);
+      if (!entry.phoneNumberCapabilities) continue;
+      const registration = entry.phoneNumberCapabilities.registration;
+      if (registration.available) expect(registration.reasonCode, entry.providerKey).toBeNull();
+      else expect(registration.reasonCode.trim().length, entry.providerKey).toBeGreaterThan(0);
+    }
+  });
+
+  it("offers registration only on the implemented carrier paths", () => {
+    expect(PROVIDER_REGISTRY
+      .filter((entry) => entry.phoneNumberCapabilities?.registration.available)
+      .map((entry) => entry.providerKey).sort()).toEqual(["asterisk", "cloudonix", "exotel", "plivo", "telnyx", "twilio", "vobiz", "vonage"]);
+    expect(phoneNumberProviderCapabilities("asterisk")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
+    expect(phoneNumberProviderCapabilities("cloudonix")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
+    expect(phoneNumberProviderCapabilities("exotel")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
+    expect(phoneNumberProviderCapabilities("plivo")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
+    expect(phoneNumberProviderCapabilities("vobiz")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
+    expect(phoneNumberProviderCapabilities("vonage")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: false });
+    expect(providerSupportsPhoneNumberRegistration("twilio")).toBe(true);
+    expect(providerSupportsPhoneNumberRegistration("telnyx")).toBe(true);
+    // SMS phase 3B: US texts through the messaging profile Acalys owns in the account.
+    expect(phoneNumberProviderCapabilities("telnyx")).toMatchObject({ inboundVoice: true, outboundVoice: true, sms: true });
+    for (const provider of ["acalys", "acalys-sip", "byo-sip", "missing"]) {
+      expect(providerSupportsPhoneNumberRegistration(provider), provider).toBe(false);
+    }
+    // The registry says the outbound adapter exists; whether this deployment advertises it is
+    // the catalogue's decision (TELEPHONY_OUTBOUND_ENABLED), asserted in the catalogue suite.
+    expect(phoneNumberProviderCapabilities("twilio")).toMatchObject({
+      inboundVoice: true,
+      outboundVoice: true,
+      // T7 4a: SMS send, delivery reports and inbound on Twilio numbers.
+      sms: true,
+    });
   });
 });
 

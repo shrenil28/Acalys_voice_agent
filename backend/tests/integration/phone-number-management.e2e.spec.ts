@@ -45,12 +45,97 @@ describe("Phone number management with PostgreSQL", () => {
     expect(row).toMatchObject({ status: "requires_setup", hasProviderCredentials: true, revision: 1 });
     expect(response.body).not.toContain(secret);
     const [stored] = await db`SELECT * FROM phone_numbers WHERE id = ${row.id}`;
-    expect(stored!.provider_secret_ciphertext).toBeTruthy();
+    // The credential lives once, on the organization's carrier account, not on the number.
+    expect(stored!.provider_secret_ciphertext).toBeNull();
+    expect(stored!.telephony_provider_account_id).toBe(row.providerAccountId);
+    expect(row.providerAccountId).toMatch(/^telacct_/);
+    const [account] = await db`SELECT * FROM telephony_provider_accounts WHERE id = ${row.providerAccountId}`;
+    expect(account!.secret_ciphertext).toBeTruthy();
     expect(JSON.stringify(stored)).not.toContain(secret);
+    expect(JSON.stringify(account)).not.toContain(secret);
     const events = await db`SELECT * FROM outbox_events WHERE aggregate_id = ${row.id}`;
     expect(events).toHaveLength(1);
     expect(JSON.stringify(events)).not.toContain(secret);
     expect((await request("GET", `${endpoint}/${row.id}`)).json()).toEqual(row);
+  });
+
+  it("fails closed when a recognized provider is not offered, storing and echoing no credential", async () => {
+    // Every provider the import schema recognises now has an adapter, so "not offered" is the
+    // catalogue's decision, the same gate a carrier without an adapter meets.
+    await db`UPDATE provider_catalog_entries SET enabled = false WHERE kind = 'phone' AND provider_key = 'vonage'`;
+    try {
+      const response = await request("POST", endpoint, {
+        provider: "vonage",
+        number: "+14155550109",
+        label: "Unavailable carrier",
+        apiKey: "a1b2c3d4",
+        apiSecret: "must-never-be-stored-either",
+        signatureSecret: "must-never-be-stored-signature",
+      }, { "idempotency-key": crypto.randomUUID() });
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error.code).toBe("PHONE_NUMBER_PROVIDER_UNAVAILABLE");
+      expect(await db`SELECT id FROM phone_numbers WHERE number = '+14155550109'`).toHaveLength(0);
+      expect(response.body).not.toContain("must-never-be-stored");
+    } finally {
+      await db`UPDATE provider_catalog_entries SET enabled = true WHERE kind = 'phone' AND provider_key = 'vonage'`;
+    }
+  });
+
+  it("uses the enabled catalogue row as an API registration gate", async () => {
+    await db`UPDATE provider_catalog_entries SET enabled = false WHERE kind = 'phone' AND provider_key = 'twilio'`;
+    try {
+      const hidden = await request("GET", "/dashboard/v1/catalog/providers?kind=phone");
+      expect(hidden.statusCode).toBe(200);
+      expect(hidden.json().some((entry: any) => entry.key === "twilio")).toBe(false);
+
+      const response = await request("POST", endpoint, body("+14155550110"), {
+        "idempotency-key": crypto.randomUUID(),
+      });
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error.code).toBe("PHONE_NUMBER_PROVIDER_UNAVAILABLE");
+      expect(await db`SELECT id FROM phone_numbers WHERE number = '+14155550110'`).toHaveLength(0);
+    } finally {
+      await db`UPDATE provider_catalog_entries SET enabled = true WHERE kind = 'phone' AND provider_key = 'twilio'`;
+    }
+  });
+
+  it("replays a completed idempotent registration before provider checks", async () => {
+    const key = crypto.randomUUID();
+    const first = await request("POST", endpoint, body("+14155550118"), { "idempotency-key": key });
+    expect(first.statusCode, first.body).toBe(201);
+    await db`UPDATE provider_catalog_entries SET enabled = false WHERE kind = 'phone' AND provider_key = 'twilio'`;
+    try {
+      const replay = await request("POST", endpoint, body("+14155550118"), { "idempotency-key": key });
+      expect(replay.statusCode, replay.body).toBe(201);
+      expect(replay.json()).toEqual(first.json());
+    } finally {
+      await db`UPDATE provider_catalog_entries SET enabled = true WHERE kind = 'phone' AND provider_key = 'twilio'`;
+    }
+  });
+
+  it("accepts SMS on a Twilio number now that messaging is a capability, and refuses it when the operator disables the catalogue", async () => {
+    // T7 4a: Twilio's sms capability is implemented, so the flag is stored like any other.
+    const registered = await request("POST", endpoint, { ...body("+14155550191"), smsEnabled: true }, { "idempotency-key": crypto.randomUUID() });
+    expect(registered.statusCode, registered.body).toBe(201);
+    expect(registered.json().smsEnabled).toBe(true);
+
+    const created = await request("POST", endpoint, body("+14155550192"), { "idempotency-key": crypto.randomUUID() });
+    expect(created.statusCode).toBe(201);
+    await db`UPDATE provider_catalog_entries SET enabled = false WHERE kind = 'phone' AND provider_key = 'twilio'`;
+    try {
+      const refused = await request("PATCH", `${endpoint}/${created.json().id}`, { smsEnabled: true }, { "if-match": '"1"' });
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json().error.code).toBe("PHONE_NUMBER_CAPABILITY_UNAVAILABLE");
+    } finally {
+      await db`UPDATE provider_catalog_entries SET enabled = true WHERE kind = 'phone' AND provider_key = 'twilio'`;
+    }
+    const enabled = await request("PATCH", `${endpoint}/${created.json().id}`, { smsEnabled: true }, { "if-match": '"1"' });
+    expect(enabled.statusCode, enabled.body).toBe(200);
+    expect(enabled.json().smsEnabled).toBe(true);
+    // Turning SMS on re-converges the number with its carrier (to set its SMS route).
+    const [job] = await db`SELECT count(*)::int AS n FROM durable_jobs
+      WHERE kind = 'telephony.number.provision' AND payload->>'phoneNumberId' = ${created.json().id}`;
+    expect(job!.n).toBeGreaterThanOrEqual(2);
   });
 
   it("serializes simultaneous idempotent requests and rejects payload drift", async () => {
@@ -91,7 +176,7 @@ describe("Phone number management with PostgreSQL", () => {
     expect((await request("GET", url)).json().revision).toBe(2);
   });
 
-  it("soft-deletes history, erases credentials and never resurrects on replay", async () => {
+  it("soft-deletes immediately but retains credentials behind a durable deprovision job", async () => {
     const key = crypto.randomUUID();
     const created = await register("+14155550106", key);
     const id = created.json().id;
@@ -99,7 +184,23 @@ describe("Phone number management with PostgreSQL", () => {
     expect((await request("GET", `${endpoint}/${id}`)).statusCode).toBe(404);
     const [row] = await db`SELECT * FROM phone_numbers WHERE id = ${id}`;
     expect(row!.deleted_at).not.toBeNull();
-    expect(row!.provider_secret_ciphertext).toBeNull();
+    expect(row!.deletion_requested_at).not.toBeNull();
+    expect(row!.deprovisioned_at).toBeNull();
+    // Teardown authenticates through the account, so the link outlives the soft delete.
+    expect(row!.telephony_provider_account_id).toBe(created.json().providerAccountId);
+    const [job] = await db`
+      SELECT state FROM durable_jobs
+       WHERE kind = 'telephony.number.deprovision' AND payload->>'phoneNumberId' = ${id}
+    `;
+    expect(job!.state).toBe("pending");
+    // The database refuses the erase-first bug even if a future writer bypasses the service.
+    await expect(db`
+      UPDATE phone_numbers SET telephony_provider_account_id = NULL WHERE id = ${id}
+    `).rejects.toMatchObject({ code: "23514" });
+    // Nor can the account the teardown depends on be deleted underneath it.
+    const accountDelete = await request("DELETE", `/dashboard/v1/telephony/provider-accounts/${created.json().providerAccountId}`);
+    expect(accountDelete.statusCode).toBe(409);
+    expect(accountDelete.json().error.code).toBe("TELEPHONY_PROVIDER_ACCOUNT_IN_USE");
     const replay = await register("+14155550106", key);
     expect(replay.json()).toEqual(created.json());
     expect((await request("GET", `${endpoint}/${id}`)).statusCode).toBe(404);
@@ -109,7 +210,7 @@ describe("Phone number management with PostgreSQL", () => {
   it("database rejects incomplete encryption, spoofed activation and identity edits", async () => {
     const created = await register("+14155550107");
     const id = created.json().id;
-    await expect(db`UPDATE phone_numbers SET provider_secret_key_version = NULL WHERE id = ${id}`).rejects.toMatchObject({ code: "23514" });
+    await expect(db`UPDATE phone_numbers SET provider_secret_key_version = 1 WHERE id = ${id}`).rejects.toMatchObject({ code: "23514" });
     await expect(db`UPDATE phone_numbers SET registration_status = 'legacy' WHERE id = ${id}`).rejects.toMatchObject({ code: "23514" });
     await expect(db`UPDATE phone_numbers SET number = '+14155550999' WHERE id = ${id}`).rejects.toMatchObject({ code: "23514" });
     await expect(db`UPDATE phone_numbers SET name = 'Bypass revision' WHERE id = ${id}`).rejects.toMatchObject({ code: "23514" });

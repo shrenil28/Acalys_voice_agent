@@ -362,6 +362,7 @@ export class CampaignService {
       server,
       serverMessages: effective.serverMessages,
       predialPlan: effective.predialPlan,
+      callTimeWindow: effective.callTimeWindow ?? null,
       schedule,
       duplicatedFromCampaignId: source?.row.id ?? null,
     };
@@ -500,6 +501,7 @@ export class CampaignService {
       // which is what lets a duplicated campaign inherit the plan and not the calls.
       predialConfigured: resolved.predialPlan !== undefined,
       predialEnabled: resolved.predialPlan !== undefined && resolved.predialPlan.enabled !== false,
+      callTimeWindow: resolved.callTimeWindow,
       status,
       startedAt,
       dispatchDeadlineAt: startedAt ? this.dispatchDeadline(startedAt, resolved.schedule.latestAt) : null,
@@ -719,6 +721,12 @@ export class CampaignService {
       server: input.server ?? this.storedServerToWire(storedServer, source.serverCredentialId),
       serverMessages: input.serverMessages ?? (source.serverMessagesSelected ? source.serverMessages as CampaignServerMessage[] : undefined),
       predialPlan: input.predialPlan ?? (source.predialConfigured ? { enabled: source.predialEnabled } : undefined),
+      // Inherited, unlike the schedule: a calling window recurs every day rather than naming an
+      // instant, so the source's is still meaningful. Cast rather than re-validated, like the
+      // overrides, so a tightened rule cannot make an existing campaign un-duplicatable.
+      ...(input.callTimeWindow ?? source.callTimeWindow
+        ? { callTimeWindow: (input.callTimeWindow ?? source.callTimeWindow) as CreateCampaignInput["callTimeWindow"] }
+        : {}),
       // The source's window is NOT inherited. It is an absolute instant that has almost
       // certainly passed, and reusing it would either be refused as a past schedule or --
       // worse -- silently produce a campaign whose dispatch deadline expired before it began.

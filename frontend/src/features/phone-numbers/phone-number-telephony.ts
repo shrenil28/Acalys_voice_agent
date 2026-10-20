@@ -42,6 +42,10 @@ const REASONS: Record<string, string> = {
   carrier_number_absent:
     "This number is not on the connected provider account. Check that the credentials belong "
     + "to the account that owns it.",
+  media_region_not_india:
+    "Indian numbers must be carried by a LiveKit project hosted in India, and this organization's project "
+    + "is not stated to be there. Use a project in India and set its media region to India "
+    + "(Integrations → LiveKit), then re-save this number.",
   carrier_number_missing:
     "This registration has no phone number attached, so there is nothing to configure.",
 };

@@ -100,8 +100,22 @@ export interface RealtimeSession {
    * this reports as played.
    */
   awaitPlayout(signal: AbortSignal): Promise<"played" | "cleared">;
+  /**
+   * Press one key on the caller's leg (0-9, *, #, A-D). Absent where the transport has no
+   * keypad, such as a web Call: the DTMF Tool then reports that nothing was pressed.
+   */
+  publishDtmf?(digit: string): Promise<void>;
+  /** The caller's participant identity in the room: the leg a SIP REFER hands over. */
+  callerIdentity?(): string;
+  /** Any participant other than the caller leaving, e.g. a transfer destination hanging up. */
+  onOtherParticipantLeft?(handler: (identity: string) => void | Promise<void>): void;
   close(): Promise<void>;
 }
+
+/** RFC 4733 telephone-event codes for keypad keys. */
+export const DTMF_EVENT_CODES: Readonly<Record<string, number>> = {
+  0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8, 9: 9, "*": 10, "#": 11, A: 12, B: 13, C: 14, D: 15,
+};
 
 export interface RealtimeAdapter {
   open(input: { sessionId: string; callId: string }, signal: AbortSignal): Promise<RealtimeSession>;

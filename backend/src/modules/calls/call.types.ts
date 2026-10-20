@@ -12,6 +12,24 @@ export type CallStatus = "scheduled" | "queued" | "ringing" | "in-progress" | "f
 export type CallAnswerKind = "human" | "machine" | "unknown";
 export type CallType = "webCall" | "outboundPhoneCall" | "inboundPhoneCall";
 
+export type PhoneCallTelephonySnapshot = {
+  readonly snapshotVersion: 1;
+  readonly provider: string;
+  readonly callerNumber: string | null;
+  readonly sipBindingId: string | null;
+} & (
+  | {
+      readonly credentialSource: "provider_account";
+      readonly providerAccountId: string;
+      readonly providerSecretVersion: number;
+    }
+  | {
+      readonly credentialSource: "legacy_phone_number";
+      readonly providerAccountId: null;
+      readonly providerSecretVersion: null;
+    }
+);
+
 export type SubscriptionLimits = {
   concurrencyBlocked: boolean;
   concurrencyLimit: number;

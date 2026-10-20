@@ -27,6 +27,9 @@ import { LogCaptureService } from "../modules/runtime/logging/log-capture.servic
 import { ContextSnapshotService } from "../modules/runtime/context-history/context-snapshot.service.js";
 import { deriveEffectiveLoggingPlan } from "../modules/runtime/logging/log-plan.js";
 import { RuntimeToolResolutionService } from "../modules/runtime/runtime-tool-resolution.service.js";
+import { RuntimeMediaReleaseService } from "../modules/runtime/runtime-media-release.service.js";
+import { MessagingService } from "../modules/messaging/messaging.service.js";
+import { CallTransferService } from "../modules/telephony/transfer/call-transfer.service.js";
 import { ToolExecutionService } from "../modules/runtime/tool-execution.service.js";
 import { PinnedHttpToolClient } from "../modules/runtime/runtime-http-tool-client.js";
 import { parseStaticEgressConfiguration } from "../common/security/static-egress.js";
@@ -41,11 +44,20 @@ import { RuntimeDynamicDestinationService } from "../modules/runtime/runtime-dyn
 import { RuntimeSession, type RuntimeSessionEnd } from "../modules/runtime/runtime-session.js";
 import { RuntimeWorkerModule } from "../runtime-worker.module.js";
 import { InboundRuntimeBridgeService } from "../modules/calls/inbound/inbound-runtime-bridge.service.js";
+import { OutboundDialService, type OutboundDialDecision } from "../modules/telephony/outbound/outbound-dial.service.js";
 import { isFrozenRoom, isSipParticipant } from "../modules/calls/inbound/sip-participant.js";
+import { endUnadmittedSipRoom, SipRoomNotAdmittedError } from "../modules/calls/inbound/sip-room-refusal.js";
+import { RoomEvent } from "@livekit/rtc-node";
 
-const JobMetadataSchema = z.object({
-  sessionId: z.string().regex(/^rts_[0-9a-hjkmnp-tv-z]{26}$/),
-}).strict();
+const JobMetadataSchema = z.union([
+  z.object({ sessionId: z.string().regex(/^rts_[0-9a-hjkmnp-tv-z]{26}$/) }).strict(),
+  // A trunk-first dispatch rule names its address trunk; the room is still the per-call identity.
+  z.object({ trunkFirst: z.string().regex(/^lkip_[0-9a-hjkmnp-tv-z]{26}$/) }).strict(),
+]);
+
+/** How long a trunk-first caller may ring while the control plane decides. */
+const TRUNK_FIRST_DECISION_DEADLINE_MS = 25_000;
+const TRUNK_FIRST_DECISION_POLL_MS = 150;
 
 function parseJobMetadata(raw: string): z.infer<typeof JobMetadataSchema> {
   let decoded: unknown;
@@ -70,28 +82,62 @@ function parseJobMetadata(raw: string): z.infer<typeof JobMetadataSchema> {
  */
 type ResolvedJobSession = {
   readonly sessionId: string;
-  readonly sip: { readonly orgId: string; readonly callId: string; readonly roomName: string } | null;
+  readonly sip: {
+    readonly orgId: string;
+    readonly callId: string;
+    readonly roomName: string;
+    /** Admitted from the SIP participant while it rang; LiveKit answers once audio flows. */
+    readonly trunkFirst: boolean;
+  } | null;
 };
 
 async function resolveJobSession(
   ctx: JobContext,
   bridge: InboundRuntimeBridgeService,
 ): Promise<ResolvedJobSession> {
-  if (ctx.job.metadata) {
-    return { sessionId: parseJobMetadata(ctx.job.metadata).sessionId, sip: null };
-  }
+  const metadata = ctx.job.metadata ? parseJobMetadata(ctx.job.metadata) : null;
+  if (metadata && "sessionId" in metadata) return { sessionId: metadata.sessionId, sip: null };
   const roomName = ctx.job.room?.name ?? "";
   if (roomName === "") throw new Error("Runtime job names neither a session nor a room.");
   // Binds the worker to the Call and moves the admission to `provisioning` in one transaction.
   // Both are the same fact -- the runtime is being brought up for this call -- and committing
   // them apart would leave a session nothing will claim, or an admission claiming a runtime
   // that was never attached.
-  const attached = await bridge.attachSipDispatch(roomName, ctx.job.id);
-  if (!attached) throw new Error("No inbound call froze this room.");
+  let attached = await bridge.attachSipDispatch(roomName, ctx.job.id);
+  if (!attached && metadata && "trunkFirst" in metadata) {
+    attached = await awaitTrunkFirstDecision(bridge, roomName, metadata.trunkFirst, ctx.job.id);
+  }
+  if (!attached) throw new SipRoomNotAdmittedError("No inbound call froze this room.");
   return {
     sessionId: attached.sessionId,
-    sip: { orgId: attached.orgId, callId: attached.callId, roomName },
+    sip: { orgId: attached.orgId, callId: attached.callId, roomName, trunkFirst: attached.trunkFirst },
   };
+}
+
+/**
+ * A caller is ringing in a trunk-first room and no Call has it yet: record the arrival and wait,
+ * bounded, for the control plane to admit or refuse it.
+ *
+ * The worker decides nothing. It holds no audio in the room while it waits, so the caller keeps
+ * ringing (LiveKit answers only once it hears audio), and a refusal ends their leg unanswered.
+ */
+async function awaitTrunkFirstDecision(
+  bridge: InboundRuntimeBridgeService,
+  roomName: string,
+  ipTrunkId: string,
+  jobId: string,
+): Promise<Awaited<ReturnType<InboundRuntimeBridgeService["attachSipDispatch"]>>> {
+  const recorded = await bridge.recordTrunkFirstArrival({ roomName, ipTrunkId, jobId });
+  if (!recorded) throw new SipRoomNotAdmittedError("This room is not a trunk-first arrival this deployment routed.");
+  const deadline = Date.now() + TRUNK_FIRST_DECISION_DEADLINE_MS;
+  for (;;) {
+    const attached = await bridge.attachSipDispatch(roomName, jobId);
+    if (attached) return attached;
+    const arrival = await bridge.trunkFirstArrival(roomName);
+    if (!arrival || arrival.state === "refused") throw new SipRoomNotAdmittedError("The trunk-first caller was not admitted.");
+    if (Date.now() >= deadline) throw new SipRoomNotAdmittedError("No admission decision arrived for the trunk-first caller.");
+    await new Promise<void>((resolve) => { setTimeout(resolve, TRUNK_FIRST_DECISION_POLL_MS); });
+  }
 }
 
 let workerContext: Promise<INestApplicationContext> | null = null;
@@ -120,7 +166,11 @@ async function execute(ctx: JobContext): Promise<void> {
   const application = await applicationContext();
   const executions = application.get(RuntimeExecutionService);
   const bridge = application.get(InboundRuntimeBridgeService);
-  const session = await resolveJobSession(ctx, bridge);
+  const session = await resolveJobSession(ctx, bridge).catch(async (error: unknown) => {
+    // The caller of a room Acalys will not serve is still on the line: end it with the refusal.
+    await endUnadmittedSipRoom(error, ctx.job.room?.name ?? "", (roomName) => ctx.deleteRoom(roomName));
+    throw error;
+  });
   // Not wrapped to close the context on failure: it is shared with every other job on this
   // worker, so one rejected claim must not tear down the calls running beside it.
   const claim = await executions.claim(session.sessionId, ctx.workerId, ctx.job.id);
@@ -255,12 +305,28 @@ async function execute(ctx: JobContext): Promise<void> {
       .resolve(claim.admission.orgId, claim.admission.callId);
     if (
       resolvedTools.unresolvable.length > 0
-      || runtimeToolSetIssues(claim.admission.snapshot, resolvedTools.executable, resolvedTools.voicemail).length > 0
+      || runtimeToolSetIssues(claim.admission.snapshot, resolvedTools.executable, resolvedTools.voicemail, resolvedTools.control).length > 0
     ) {
       throw new Error("The admitted runtime Tool set is no longer executable.");
     }
     await ctx.connect(undefined, AutoSubscribe.AUDIO_ONLY);
-    const caller = await waitForCaller(ctx, config.RUNTIME_PARTICIPANT_WAIT_SECONDS * 1_000);
+    /**
+     * An outbound phone Call dials only NOW: the agent is in the room, so the first thing the
+     * callee hears is the Assistant rather than silence. The dial blocks until the callee
+     * answers or the carrier gives a final answer, and the conversation is bound to exactly the
+     * participant that dial created -- never to the first participant that happens to appear,
+     * which during ringing would be a SIP leg nobody has picked up.
+     */
+    let dialedIdentity: string | undefined;
+    if (claim.admission.call?.type === "outboundPhoneCall") {
+      const decision = await application.get(OutboundDialService).dial({
+        sessionId: authority.sessionId,
+        leaseToken: authority.leaseToken,
+      });
+      if (decision.kind !== "answered") throw new DialNotConnected({ reason: DIAL_END_REASONS[decision.state] });
+      dialedIdentity = decision.participantIdentity;
+    }
+    const caller = await waitForCaller(ctx, config.RUNTIME_PARTICIPANT_WAIT_SECONDS * 1_000, dialedIdentity);
     /**
      * `active` means BOTH halves of the bridge are in the room Acalys froze.
      *
@@ -273,7 +339,9 @@ async function execute(ctx: JobContext): Promise<void> {
      * Assistant; what is wrong is our evidence, and failing the call over a bookkeeping
      * mismatch would be worse than leaving the admission for the sweep to settle.
      */
-    if (session.sip) {
+    // A trunk-first caller is not answered yet -- LiveKit answers once the Assistant's audio
+    // flows -- so its bridge is settled after the runtime starts, below.
+    if (session.sip && !session.sip.trunkFirst) {
       const inFrozenRoom = isFrozenRoom(ctx.room.name ?? "", session.sip.roomName);
       if (inFrozenRoom && isSipParticipant(caller)) {
         await bridge.markActive(session.sip.orgId, session.sip.callId).catch(() => undefined);
@@ -282,6 +350,7 @@ async function execute(ctx: JobContext): Promise<void> {
     const toolSet = buildRuntimeToolSet(claim.admission.snapshot, {
       tools: resolvedTools.executable,
       voicemail: resolvedTools.voicemail,
+      control: resolvedTools.control ?? [],
       client: new PinnedHttpToolClient(parseStaticEgressConfiguration({
         proxyUrl: config.OUTBOUND_STATIC_EGRESS_PROXY_URL,
         advertisedPublicAddresses: config.OUTBOUND_STATIC_EGRESS_PUBLIC_ADDRESSES,
@@ -465,8 +534,57 @@ async function execute(ctx: JobContext): Promise<void> {
           assistantVersionId: claim.admission.assistantVersionId,
         },
       }),
+    },
+    /**
+     * Automatic voicemail detection's verdict, written once under this execution's authority,
+     * with its metering: detector time as Acalys usage, model classifications against the
+     * Call's model provider.
+     */
+    (outcome) => executions.recordVoicemailDetection(authority, {
+      answerKind: outcome.decision.answerKind,
+      reason: outcome.decision.reason,
+      confidence: outcome.decision.confidence,
+      beepObserved: outcome.beepObserved,
+      deliveryOutcome: outcome.deliveryOutcome,
+      monitoringSeconds: outcome.monitoringSeconds,
+      classifications: outcome.classificationsByProvider,
+    }).then(() => undefined),
+    /**
+     * Transfers, fenced by this execution's lease like every other durable write: a worker that
+     * lost the Call cannot hand its caller anywhere.
+     */
+    {
+      transfer: (request) => application.get(CallTransferService).transfer(authority, request),
+      completeTransfer: (transferId) => application.get(CallTransferService).complete(transferId),
+      handOverTransfer: (transferId, caller) => application.get(CallTransferService).handOver(authority, transferId, caller),
+      abandonTransfer: (transferId, caller, code) =>
+        application.get(CallTransferService).abandon(authority, transferId, caller, code),
+      // The SMS Tool (T7 4b): the recipient is decided from the Call's records, and the lease
+      // fences it like a transfer.
+      sendSms: (request) => application.get(MessagingService).sendForCall(
+        claim.admission.orgId, claim.admission.callId, request, authority,
+      ),
     });
     await runtime.start();
+    /**
+     * A trunk-first caller's answer is LiveKit's, and it is observable: the SIP participant's
+     * `sip.callStatus` turns `active` once it hears the Assistant. That -- in the room this Call
+     * froze, on the caller's own SIP leg -- is the evidence for `answered`, and then `active`.
+     * A caller who hangs up first never produces it, and the settlement below says so.
+     */
+    if (session.sip?.trunkFirst) {
+      const answer = isFrozenRoom(ctx.room.name ?? "", session.sip.roomName) && isSipParticipant(caller)
+        ? await waitForSipAnswered(ctx, caller, config.RUNTIME_PARTICIPANT_WAIT_SECONDS * 1_000)
+        : "timeout";
+      // Never carry on for a caller whose leg did not go live: the runtime would be talking to
+      // nobody, and the unsettled sweep would end the Call under it minutes later.
+      if (answer === "left") throw new TrunkFirstNotAnswered({ reason: "participant_left" });
+      if (answer === "timeout") {
+        throw new TrunkFirstNotAnswered({ reason: "failed", error: new Error("The trunk-first caller's leg never went live.") });
+      }
+      await bridge.markTrunkFirstAnswered(session.sip.orgId, session.sip.callId).catch(() => undefined);
+      await bridge.markActive(session.sip.orgId, session.sip.callId).catch(() => undefined);
+    }
     /**
      * Converge recording once the media session is live.
      *
@@ -483,7 +601,9 @@ async function execute(ctx: JobContext): Promise<void> {
     }
     outcome = await runtime.waitForEnd();
   } catch (error) {
-    outcome = { reason: "failed", error: error instanceof Error ? error : new Error("Runtime worker execution failed.") };
+    outcome = error instanceof DialNotConnected || error instanceof TrunkFirstNotAnswered
+      ? error.end
+      : { reason: "failed", error: error instanceof Error ? error : new Error("Runtime worker execution failed.") };
   } finally {
     /**
      * Converge recording BEFORE terminalizing the execution, while the lease this worker holds
@@ -521,28 +641,6 @@ async function execute(ctx: JobContext): Promise<void> {
      * `markProvisioningFailed` is scoped to those two states, so a call that DID reach `active`
      * is untouched by this and ends as the Call's own history records.
      */
-    if (session.sip) {
-      /**
-       * The caller leaving and the bridge breaking are different outcomes.
-       *
-       * `participant_left` is a person who hung up; everything else is something on our side
-       * that did not work. Recording the first as a provisioning failure would attribute a
-       * customer's caller's impatience to a defect in Acalys, in exactly the metric an operator
-       * uses to ask how often the bridge actually breaks.
-       *
-       * Both writes are scoped to `answered`/`provisioning`, so a call that reached `active`
-       * is untouched by either and ends as the Call's own history records.
-       */
-      const settle = outcome.reason === "participant_left"
-        ? bridge.markCallerAbandoned(session.sip.orgId, session.sip.callId, "caller_left_during_bridge")
-        : bridge.markProvisioningFailed(
-            session.sip.orgId,
-            session.sip.callId,
-            "runtime_bridge_failed",
-            "The runtime worker ended before the call was carried.",
-          );
-      await settle.catch(() => undefined);
-    }
     try {
       await executions.finish(authority, outcome);
     } catch {
@@ -551,16 +649,129 @@ async function execute(ctx: JobContext): Promise<void> {
       // logs intentionally contain only this stable, secret-free signal.
       Logger.error("Runtime terminal state could not be committed.", undefined, "RuntimeWorker");
     }
+    if (session.sip) {
+      /**
+       * Settle bridge evidence AFTER runtime terminalization. `finish` owns the runtime's
+       * durable failed/ended state and, for inbound Calls, the parent Call's terminal history.
+       * Ending the Call first would cause the Call-end trigger to close the runtime session and
+       * erase the more specific failure before `finish` could record it.
+       */
+      // A trunk-first call still at `answer_requested` was never answered: settled as such.
+      // Scoped to that state, so an answered one is untouched and falls through to below.
+      if (session.sip.trunkFirst) {
+        await bridge.markTrunkFirstUnanswered(
+          session.sip.orgId,
+          session.sip.callId,
+          outcome.reason === "participant_left" ? "caller_left_before_answer" : "runtime_never_answered",
+        ).catch(() => undefined);
+      }
+      /**
+       * A caller answered and never carried is handed to the number's fallback before the room is
+       * released (T7 slice 2b). The service decides from durable state whether this is that case
+       * -- the admission never reached `active` -- so a call that WAS carried is untouched, and it
+       * records why when it cannot help (no fallback, no cold transfer on this carrier, policy).
+       */
+      const fallback = outcome.reason === "participant_left"
+        ? null
+        : await application.get(CallTransferService).transferToNumberFallback({
+            orgId: session.sip.orgId,
+            callId: session.sip.callId,
+            requireNoWorker: false,
+          }).catch(() => null);
+      const settle = outcome.reason === "participant_left"
+        ? bridge.markCallerAbandoned(session.sip.orgId, session.sip.callId, "caller_left_during_bridge")
+        : bridge.markProvisioningFailed(
+            session.sip.orgId,
+            session.sip.callId,
+            fallback?.kind === "referred" ? "runtime_bridge_failed_fallback_transferred" : "runtime_bridge_failed",
+            fallback?.kind === "referred"
+              ? "The runtime worker ended before the call was carried; the caller was transferred to the number's fallback."
+              : "The runtime worker ended before the call was carried.",
+          );
+      await settle.catch(() => undefined);
+    }
+    /**
+     * Hang up. Ending the runtime stops the Assistant; only releasing the room ends the caller's
+     * leg (a SIP BYE) and the carrier's billing. Right away, so the caller is not left in silence;
+     * the orchestrator's sweep retries if this process cannot.
+     */
+    // A bridged transfer is complete once the session is; one still being placed is canceled.
+    await application.get(CallTransferService).closeForSession(authority.sessionId).catch(() => undefined);
+    await application.get(RuntimeMediaReleaseService).release(authority.sessionId).catch(() => undefined);
     // The application context is deliberately NOT closed here: it belongs to the process and
     // is shared by every concurrent job.
   }
 }
 
-async function waitForCaller(ctx: JobContext, timeoutMs: number): Promise<Awaited<ReturnType<JobContext["waitForParticipant"]>>> {
+/** A dial that ended without an answer: the runtime ends with this reason and never speaks. */
+class DialNotConnected extends Error {
+  constructor(readonly end: RuntimeSessionEnd) {
+    super("The outbound dial ended without an answer.");
+    this.name = "DialNotConnected";
+  }
+}
+
+/** A trunk-first caller whose leg never went live: the call ends as never answered. */
+class TrunkFirstNotAnswered extends Error {
+  constructor(readonly end: RuntimeSessionEnd) {
+    super("The trunk-first caller was never answered.");
+    this.name = "TrunkFirstNotAnswered";
+  }
+}
+
+const DIAL_END_REASONS: Record<Exclude<OutboundDialDecision, { kind: "answered" }>["state"], RuntimeSessionEnd["reason"]> = {
+  no_answer: "customer_did_not_answer",
+  busy: "customer_busy",
+  declined: "customer_declined",
+  invalid_destination: "invalid_destination",
+  failed: "dial_failed",
+  outcome_unknown: "dial_outcome_unknown",
+  // Cancelled while ringing: the Call already ended through its own history.
+  canceled: "stopped",
+};
+
+/**
+ * Whether the caller's SIP leg went live (`sip.callStatus` `active`) within the deadline, or left
+ * first, or neither -- never an exception, because a caller hanging up while it rings is
+ * ordinary traffic.
+ */
+async function waitForSipAnswered(
+  ctx: JobContext,
+  caller: Awaited<ReturnType<JobContext["waitForParticipant"]>>,
+  timeoutMs: number,
+): Promise<"answered" | "left" | "timeout"> {
+  if (caller.attributes["sip.callStatus"] === "active") return "answered";
+  return new Promise((resolve) => {
+    const finish = (answered: "answered" | "left" | "timeout"): void => {
+      clearTimeout(timer);
+      ctx.room.off(RoomEvent.ParticipantAttributesChanged, onAttributes);
+      ctx.room.off(RoomEvent.ParticipantDisconnected, onLeft);
+      resolve(answered);
+    };
+    const onAttributes = (_changed: Record<string, string>, participant: { identity: string; attributes: Record<string, string> }): void => {
+      if (participant.identity === caller.identity && participant.attributes["sip.callStatus"] === "active") finish("answered");
+    };
+    const onLeft = (participant: { identity: string }): void => {
+      if (participant.identity === caller.identity) finish("left");
+    };
+    const timer = setTimeout(() => finish("timeout"), timeoutMs);
+    timer.unref?.();
+    ctx.room.on(RoomEvent.ParticipantAttributesChanged, onAttributes);
+    ctx.room.on(RoomEvent.ParticipantDisconnected, onLeft);
+    // Re-read after subscribing, so a change between the first read and `on` is not missed.
+    if (caller.attributes["sip.callStatus"] === "active") finish("answered");
+  });
+}
+
+async function waitForCaller(
+  ctx: JobContext,
+  timeoutMs: number,
+  identity?: string,
+): Promise<Awaited<ReturnType<JobContext["waitForParticipant"]>>> {
   let timer: NodeJS.Timeout | null = null;
   try {
     return await Promise.race([
-      ctx.waitForParticipant(),
+      ctx.waitForParticipant(identity),
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => reject(new Error("No caller joined the runtime before the admission deadline.")), timeoutMs);
         timer.unref?.();

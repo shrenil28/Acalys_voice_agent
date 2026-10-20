@@ -54,31 +54,6 @@ export function verifyTwilioSignature(input: {
   return timingSafeEqual(provided, computed);
 }
 
-/** The fields of a Twilio inbound voice webhook this deployment reads. */
-export type TwilioInboundEvent = {
-  /** Twilio's stable identifier for the call. With the provider, this is the idempotency key. */
-  readonly providerCallId: string;
-  /** The number that was dialled, in E.164. */
-  readonly to: string;
-  readonly from: string;
-};
-
-/**
- * Read the event, or refuse to guess.
- *
- * Returns `null` rather than a partly-filled event: a webhook without a `CallSid` or a `To` is
- * not a call this deployment can act on, and inventing a placeholder would create an admission
- * keyed on something that is not a call.
- */
-export function parseTwilioInboundEvent(
-  params: Readonly<Record<string, string>>,
-): TwilioInboundEvent | null {
-  const providerCallId = params.CallSid ?? "";
-  const to = params.To ?? "";
-  if (providerCallId === "" || to === "") return null;
-  return { providerCallId, to, from: params.From ?? "" };
-}
-
 /**
  * The TwiML that refuses a call WITHOUT answering it.
  *
@@ -104,7 +79,7 @@ export function twilioRefusalDocument(disposition: Exclude<CarrierDisposition, "
  * decided here. There is deliberately no version of this that produces a document without a
  * destination: an answer with nothing behind it is dead air a customer pays for.
  */
-export function twilioAnswerDocument(plan: InboundAnswerPlan): string {
+export function twilioAnswerDocument(plan: InboundAnswerPlan, options: { referUrl?: string } = {}): string {
   const headers = Object.entries(plan.headers)
     .map(([name, value]) => `${encodeURIComponent(name)}=${encodeURIComponent(value)}`)
     .join("&");
@@ -124,8 +99,24 @@ export function twilioAnswerDocument(plan: InboundAnswerPlan): string {
   const credentials = plan.username === ""
     ? ""
     : ` username="${escapeXml(plan.username)}" password="${escapeXml(plan.password)}"`;
+  // Where Twilio asks what to do when the media leg sends a SIP REFER (a transferCall Tool).
+  // Without it Twilio refuses every REFER on the leg, and a transfer could only be bridged.
+  const refer = options.referUrl ? ` referUrl="${escapeXml(options.referUrl)}" referMethod="POST"` : "";
   return '<?xml version="1.0" encoding="UTF-8"?>'
-    + `<Response><Dial><Sip${credentials}>${escapeXml(target)}</Sip></Dial></Response>`;
+    + `<Response><Dial><Sip${credentials}${refer}>${escapeXml(target)}</Sip></Dial></Response>`;
+}
+
+/**
+ * The answer to a REFER Acalys asked for: connect the caller to the transfer's destination.
+ * The caller keeps the caller ID they arrived with; `answerOnBridge` keeps them hearing ringing,
+ * not silence, until the destination picks up.
+ */
+export function twilioTransferDocument(destination: { kind: "phone" | "sip"; target: string }): string {
+  const noun = destination.kind === "phone"
+    ? `<Number>${escapeXml(destination.target)}</Number>`
+    : `<Sip>${escapeXml(destination.target)}</Sip>`;
+  return '<?xml version="1.0" encoding="UTF-8"?>'
+    + `<Response><Dial answerOnBridge="true" timeout="30">${noun}</Dial></Response>`;
 }
 
 /** Only the five predefined entities; a SIP URI carries `&` and `=` routinely. */

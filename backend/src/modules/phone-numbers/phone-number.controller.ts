@@ -68,6 +68,16 @@ export class PhoneNumberController {
     return result;
   }
 
+  /** Try a stuck release again; accepted only while the number is `release_blocked`. */
+  @Post(":id/release-retry")
+  @HttpCode(202)
+  @RequirePermissions("phone_number:write")
+  @Header("Cache-Control", "private, no-store")
+  retryRelease(@Param("id") id: string, @CurrentPrincipal() principal: Principal,
+    @CurrentRequestId() requestId: string) {
+    return this.numbers.retryRelease(principal.orgId, id, { principal, requestId });
+  }
+
   @Delete(":id")
   @HttpCode(204)
   @RequirePermissions("phone_number:write")

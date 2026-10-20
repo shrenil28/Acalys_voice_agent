@@ -18,6 +18,10 @@ import { LiveKitRoomAdapterFactory } from "./livekit-room-adapter.factory.js";
 import type { FrozenLiveKitProject } from "./livekit-project-resolver.service.js";
 import { runtimeToolSetIssues } from "./runtime-tools.js";
 import { RUNTIME_ROOM_ADAPTER, type RuntimeRoomAdapter } from "./runtime-room-adapter.js";
+import {
+  OutboundDialService,
+  OutboundTrunkNotReadyError,
+} from "../telephony/outbound/outbound-dial.service.js";
 
 const PROVISION_LEASE_MS = 30_000;
 const MAX_PROVISION_ATTEMPTS = 100;
@@ -45,6 +49,11 @@ export class RuntimeProvisioningService {
      * driving a fake adapter wants. With one, an organization may have brought its own.
      */
     private readonly roomAdapters?: LiveKitRoomAdapterFactory,
+    /**
+     * Freezes the PSTN dial of an outbound phone Call with its runtime. Absent where outbound
+     * calling is not wired (tests composing a web-only runtime), which refuses outbound Calls.
+     */
+    private readonly outboundDials?: OutboundDialService,
   ) {}
 
   /**
@@ -89,7 +98,14 @@ export class RuntimeProvisioningService {
   }
 
   async provision(input: TransportDispatchInput): Promise<RuntimeSessionRow> {
-    const plan = await this.claim(input);
+    let plan: ProvisionPlan;
+    try {
+      plan = await this.claim(input);
+    } catch (error) {
+      // The claim rolled back; the request to build the outbound path must not roll back with it.
+      if (error instanceof OutboundTrunkNotReadyError && this.outboundDials) await this.outboundDials.requestTrunk(error);
+      throw error;
+    }
     if (!plan.leaseToken) return plan.row;
 
     const metadata = JSON.stringify({ sessionId: plan.row.id });
@@ -99,7 +115,7 @@ export class RuntimeProvisioningService {
       // discovered mid-conversation, or silently dropped so the model promises a caller
       // something that never happens.
       const tools = await this.toolResolution.resolve(input.orgId, input.callId);
-      const nameIssues = runtimeToolSetIssues(plan.snapshot, tools.executable, tools.voicemail);
+      const nameIssues = runtimeToolSetIssues(plan.snapshot, tools.executable, tools.voicemail, tools.control);
       if (tools.unresolvable.length > 0 || nameIssues.length > 0) {
         throw new ApiError(
           409,
@@ -217,7 +233,10 @@ export class RuntimeProvisioningService {
       await lockTextKeys(tx, [runtimeSessionAdmissionKey(input.orgId, input.callId)]);
       const [call] = await tx.select().from(calls).where(and(eq(calls.orgId, input.orgId), eq(calls.id, input.callId))).limit(1).for("update");
       if (!call) throw Errors.notFound("call");
-      if (call.type !== "webCall") throw Errors.conflict("CALL_NOT_WEB", "Only web Calls use the realtime runtime transport.");
+      const outboundPhone = call.type === "outboundPhoneCall";
+      if (call.type !== "webCall" && !(outboundPhone && env().TELEPHONY_OUTBOUND_ENABLED && this.outboundDials)) {
+        throw Errors.conflict("CALL_NOT_WEB", "Only web Calls and enabled outbound phone Calls use the realtime runtime transport.");
+      }
       if (call.status === "ended") throw Errors.conflict("CALL_ALREADY_ENDED", "An ended Call cannot be provisioned.");
       if (!call.resolvedAssistantVersionId || call.resolvedAssistantVersionId !== input.runtime.assistantVersionId) {
         throw Errors.conflict("CALL_RUNTIME_VERSION_CONFLICT", "Dispatch does not reference the Call's admitted Assistant version.");
@@ -299,6 +318,16 @@ export class RuntimeProvisioningService {
         }).where(eq(runtimeSessions.id, session.id)).returning();
       }
       if (!session) throw new Error("Runtime provisioning claim did not return a row.");
+      if (outboundPhone) {
+        // Frozen with the runtime, in this transaction: a room that exists always has exactly
+        // one dial it may carry, and a dial never names a room that was not provisioned.
+        await this.outboundDials!.prepareTx(tx, {
+          orgId: input.orgId,
+          callId: input.callId,
+          session,
+          maxDurationSeconds: snapshot.advanced.maxDurationSeconds,
+        });
+      }
       return { row: session, leaseToken, snapshot };
     });
   }

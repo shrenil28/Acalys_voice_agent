@@ -1,3 +1,4 @@
+import type { CampaignCallTimeWindow, CampaignWeekday } from "@/lib/api/campaigns";
 /**
  * The New Campaign wizard's working state.
  *
@@ -53,6 +54,18 @@ export type CampaignDraft = {
   startAt: string;
   endAt: string;
   /**
+   * Daily calling hours, in `timezone`. Off means the campaign dials at any time. `start` and
+   * `end` are `HH:MM`. A copied campaign whose window has several ranges keeps them in `raw`
+   * until the operator edits the hours here.
+   */
+  callHours: {
+    enabled: boolean;
+    start: string;
+    end: string;
+    days: CampaignWeekday[];
+    raw?: CampaignCallTimeWindow;
+  };
+  /**
    * The campaign this one is a copy of, when the wizard was opened from Duplicate. Sent as
    * lineage only; the draft itself still describes the whole campaign.
    */
@@ -94,7 +107,23 @@ export function emptyCampaignDraft(maxConcurrency: number): CampaignDraft {
     timezone: browserTimezone(),
     startAt: "",
     endAt: "",
+    callHours: { enabled: false, start: "09:00", end: "17:00", days: [...WEEKDAYS.slice(0, 5)] },
   };
+}
+
+export const WEEKDAYS: readonly CampaignWeekday[] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+/** `HH:MM` for minutes since midnight; 1440 (the end of the day) reads as 24:00. */
+export function minutesToClock(minutes: number): string {
+  return `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+}
+
+/** Minutes since midnight for `HH:MM` (24:00 allowed as an end), or null. */
+export function clockToMinutes(clock: string): number | null {
+  const match = /^([01][0-9]|2[0-4]):([0-5][0-9])$/.exec(clock);
+  if (!match) return null;
+  const minutes = (Number(match[1]) * 60) + Number(match[2]);
+  return minutes <= 1440 ? minutes : null;
 }
 
 /**
@@ -129,6 +158,7 @@ export function draftFromCampaign(
     server?: { url?: string; timeoutSeconds?: number; credentialId?: string; staticIpAddressesEnabled?: boolean; headers?: Record<string, string> };
     serverMessages?: string[];
     predialPlan?: { enabled?: boolean };
+    callTimeWindow?: CampaignCallTimeWindow;
   },
   contacts: Array<{ number: string; name?: string; variableValues?: Record<string, string> }>,
   fallbackConcurrency: number,
@@ -170,6 +200,19 @@ export function draftFromCampaign(
     },
     contacts: rebuilt,
     variableHeaders: headers,
+    // Unlike the schedule, the calling hours recur, so the copy keeps them (as the API does).
+    ...(source.callTimeWindow
+      ? {
+          timezone: source.callTimeWindow.timezone,
+          callHours: {
+            enabled: true,
+            start: minutesToClock(source.callTimeWindow.windows[0]!.start),
+            end: minutesToClock(source.callTimeWindow.windows[0]!.end),
+            days: source.callTimeWindow.days ?? [...WEEKDAYS],
+            ...(source.callTimeWindow.windows.length > 1 ? { raw: source.callTimeWindow } : {}),
+          },
+        }
+      : {}),
     duplicatedFromCampaignId: source.id,
   };
 }

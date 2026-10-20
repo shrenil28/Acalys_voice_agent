@@ -58,6 +58,43 @@ export function runtimeSessionAdmissionKey(orgId: string, callId: string): strin
   return `acalys:runtime-session-admission:${orgId}:${callId}`;
 }
 
+/** Serializes carrier/SIP provisioning and teardown for one phone-number registration. */
+export function phoneNumberTelephonyOperationKey(orgId: string, phoneNumberId: string): string {
+  return `acalys:phone-number-telephony:${orgId}:${phoneNumberId}`;
+}
+
+/**
+ * Serializes find-or-create of a carrier account from a credential set, so two registrations
+ * or migration passes presenting the same carrier credentials converge on one account.
+ */
+export function telephonyProviderAccountAdoptionKey(orgId: string, providerKey: string): string {
+  return `acalys:telephony-provider-account-adoption:${orgId}:${providerKey}`;
+}
+
+/** Serializes reconciliation, rotation and teardown of one outbound trunk binding. */
+export function outboundTrunkBindingOperationKey(bindingId: string): string {
+  return `acalys:telephony-outbound-trunk:${bindingId}`;
+}
+
+export function carrierApplicationOperationKey(applicationId: string): string {
+  return `acalys:telephony-carrier-application:${applicationId}`;
+}
+
+/** Serializes convergence of one messaging provider binding (a Telnyx messaging profile). */
+export function messagingProviderBindingOperationKey(bindingId: string): string {
+  return `acalys:messaging-provider-binding:${bindingId}`;
+}
+
+/** Serializes assigning one messaging endpoint to (or releasing it from) its provider binding. */
+export function messagingEndpointRouteOperationKey(endpointId: string): string {
+  return `acalys:messaging-endpoint-route:${endpointId}`;
+}
+
+/** Serializes lifecycle changes for one shared LiveKit SIP binding across number jobs. */
+export function livekitSipBindingOperationKey(bindingId: string): string {
+  return `acalys:livekit-sip-binding:${bindingId}`;
+}
+
 /**
  * Serialises recording convergence for one Call.
  *
@@ -68,4 +105,8 @@ export function runtimeSessionAdmissionKey(orgId: string, callId: string): strin
  */
 export function callRecordingConvergenceKey(orgId: string, callId: string): string {
   return `acalys:call-recording-convergence:${orgId}:${callId}`;
+}
+
+export function livekitSipIpTrunkOperationKey(ipTrunkId: string): string {
+  return `acalys:livekit-sip-ip-trunk:${ipTrunkId}`;
 }

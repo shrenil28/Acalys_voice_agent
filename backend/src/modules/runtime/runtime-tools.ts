@@ -17,7 +17,8 @@ import { nextRetry, type AttemptFailure } from "./tool-retry.js";
 import { valueMatchesParameterSchema } from "../tools/parameter-schema.js";
 import { renderAliasExpression } from "./response-alias.js";
 import { RUNTIME_SERVER_SIGNATURE_HEADER } from "./tool-call-routing.js";
-import type { ResolvedRuntimeTool, ResolvedVoicemailTool } from "./runtime-tool-resolution.service.js";
+import type { ResolvedControlTool, ResolvedRuntimeTool, ResolvedVoicemailTool } from "./runtime-tool-resolution.service.js";
+import type { ResolvedTransferDestination } from "../telephony/transfer/transfer-destination.js";
 import { renderTemplate, renderTemplateStrict, readTemplatePath } from "./runtime-template.js";
 import { planToolLifecycle, type ToolLifecyclePlan } from "./runtime-tool-messages.js";
 import { RuntimeVariableBag } from "./runtime-variable-bag.js";
@@ -49,7 +50,16 @@ export type RuntimeToolOutcome = {
    * The call reached a machine and a voicemail Tool ran. `message` is spoken by the session
    * before it ends the call; null ends it without leaving one (`skip`). Implies `endsCall`.
    */
-  voicemail?: { message: string | null };
+  voicemail?: { message: string | null; awaitRecordingCue?: boolean };
+  /**
+   * Keypad tones for the session to send on the caller's leg, already validated. The session
+   * sends them and reports to the model what actually went out.
+   */
+  dtmf?: { digits: string };
+  /** A transfer for the session to carry out to this published destination. */
+  transfer?: { destination: ResolvedTransferDestination; toolId: string; toolVersionId: string };
+  /** A text for the session to send to the Call's customer (T7 4b). The session reports what happened. */
+  sms?: { body: string; to: string | null; fromNumber: string | null; toolId: string; toolVersionId: string; toolCallId: string };
   /**
    * A line the Tool's server asked to be spoken for this call, in place of the configured
    * complete/failed line. Server-owned and deterministic per call, so it belongs to the trusted lane.
@@ -192,6 +202,7 @@ export function runtimeToolSetIssues(
   snapshot: AssistantVersionSnapshot,
   reusable: readonly ResolvedRuntimeTool[] = [],
   voicemail: readonly ResolvedVoicemailTool[] = [],
+  control: readonly ResolvedControlTool[] = [],
 ): string[] {
   const issues: string[] = [];
   const names = new Set<string>();
@@ -208,7 +219,13 @@ export function runtimeToolSetIssues(
   if (voicemail.some((tool) => tool.mode === "assistant") && !snapshot.advanced.voicemailMessage?.trim()) {
     issues.push("voicemail_assistant_message_empty");
   }
-  for (const tool of [...reusable, ...voicemail]) {
+  // Automatic detection and a model-driven Voicemail Tool are alternative strategies. Both on one
+  // call would let two detectors act independently, compounding false positives -- and either
+  // could leave a message the other then talks over.
+  if (voicemail.length > 0 && (snapshot.advanced.voicemailDetection ?? "off") !== "off") {
+    issues.push("voicemail_strategy_conflict");
+  }
+  for (const tool of [...reusable, ...voicemail, ...control]) {
     if (!TOOL_NAME_PATTERN.test(tool.name)) {
       issues.push("invalid_reusable_tool_name");
       continue;
@@ -232,6 +249,8 @@ export function buildRuntimeToolSet(
     tools: readonly ResolvedRuntimeTool[];
     /** Published voicemail Tools. Absent where the caller resolved no reusable Tools. */
     voicemail?: readonly ResolvedVoicemailTool[];
+    /** Published in-call control Tools (end call, keypad tones, transfer). */
+    control?: readonly ResolvedControlTool[];
     client: RuntimeHttpToolClient;
     context?: { callId: string; sessionId: string };
     variableBag?: RuntimeVariableBag;
@@ -241,7 +260,7 @@ export function buildRuntimeToolSet(
     sleep?: (ms: number) => Promise<void>;
   },
 ): RuntimeToolSet {
-  if (runtimeToolSetIssues(snapshot, http?.tools, http?.voicemail).length > 0) {
+  if (runtimeToolSetIssues(snapshot, http?.tools, http?.voicemail, http?.control).length > 0) {
     throw new Error("The admitted runtime Tool set has invalid or ambiguous model names.");
   }
   const byName = new Map<string, AssistantVersionSnapshot["tools"][number]>();
@@ -290,10 +309,25 @@ export function buildRuntimeToolSet(
     });
   }
 
+  const controlByName = new Map<string, ResolvedControlTool>();
+  for (const resolved of http?.control ?? []) {
+    controlByName.set(resolved.name, resolved);
+    definitions.push({
+      name: resolved.name,
+      description: resolved.description.trim() || describe(resolved.control.kind),
+      parameters: resolved.control.kind === "dtmf"
+        ? DTMF_ARGUMENTS
+        : resolved.control.kind === "transferCall" ? transferArguments(resolved.control.destinations)
+          : resolved.control.kind === "sms" ? smsArguments(resolved.control) : NO_ARGUMENTS,
+    });
+  }
+
   return {
     definitions,
     variableBag,
     speechPolicy(name: string): SpeechPolicy | undefined {
+      const control = controlByName.get(name);
+      if (control) return CONTROL_SPEECH_POLICIES[control.control.kind];
       // A reusable HTTP Tool returns external data, and the words beside it may claim what that
       // data decides.
       if (httpByName.has(name)) return "after-result";
@@ -303,6 +337,12 @@ export function buildRuntimeToolSet(
       return tool ? INLINE_TOOL_SPEECH_POLICIES[tool.type] : undefined;
     },
     lifecycle(call: RuntimeToolCall, language: string): ToolLifecyclePlan | null {
+      const control = controlByName.get(call.name);
+      if (control) {
+        return planToolLifecycle(control.messages, {
+          arguments: call.arguments, variables: variableBag.snapshot(), language, async: false, defaultFiller: false,
+        });
+      }
       const remote = httpByName.get(call.name);
       if (!remote) return null;
       return planToolLifecycle(remote.messages, {
@@ -314,7 +354,9 @@ export function buildRuntimeToolSet(
     },
     rejection(call: RuntimeToolCall, context: ConditionContext): RuntimeToolOutcome | null {
       const remote = httpByName.get(call.name);
-      const plan = remote ? remote.rejectionPlan : voicemailByName.get(call.name)?.rejectionPlan;
+      const plan = remote
+        ? remote.rejectionPlan
+        : voicemailByName.get(call.name)?.rejectionPlan ?? controlByName.get(call.name)?.rejectionPlan;
       if (!plan || plan.mode !== "on-condition") return null;
       // Decided on a call that could otherwise run: arguments that miss the published schema, or a static
       // field that cannot resolve, are reported by `execute` as the model's or the configuration's error.
@@ -336,6 +378,35 @@ export function buildRuntimeToolSet(
       }
       const mailbox = voicemailByName.get(call.name);
       if (mailbox) return executeVoicemailTool(mailbox, variableBag, snapshot.advanced.voicemailMessage ?? "");
+      const control = controlByName.get(call.name);
+      if (control?.control.kind === "endCall") return { output: "The call is ending.", endsCall: true };
+      if (control?.control.kind === "dtmf") return prepareDtmf(call.arguments);
+      if (control?.control.kind === "sms") {
+        const args = smsArgumentsOf(call.arguments);
+        if (args === null) return { output: "The text request was not valid JSON; nothing was sent.", isError: true };
+        const body = control.control.messageTemplate !== null
+          ? renderTemplate(control.control.messageTemplate, variableBag.snapshot()).trim()
+          : args.message;
+        if (body === null) return { output: "The message must be text of 1-1600 characters; nothing was sent.", isError: true };
+        if (body === "" || body.length > 1600) return { output: "The message is empty or longer than 1600 characters; nothing was sent.", isError: true };
+        // A preset recipient overrides the model, as on Vapi and Retell; otherwise the model's, else the caller.
+        const to = control.control.recipientTemplate !== null
+          ? renderTemplate(control.control.recipientTemplate, variableBag.snapshot()).replace(/[\s().-]/g, "")
+          : args.to;
+        if (to !== null && !/^\+[1-9][0-9]{6,14}$/.test(to)) {
+          return { output: "The recipient must be a phone number in E.164 form, such as +14155551234; nothing was sent.", isError: true };
+        }
+        return {
+          output: "",
+          sms: { body, to, fromNumber: control.control.fromNumber, toolId: control.toolId, toolVersionId: control.versionId, toolCallId: call.callId },
+        };
+      }
+      if (control?.control.kind === "transferCall") {
+        const prepared = prepareTransfer(call.arguments, control.control.destinations);
+        return prepared.transfer
+          ? { ...prepared, transfer: { ...prepared.transfer, toolId: control.toolId, toolVersionId: control.versionId } }
+          : prepared;
+      }
       const tool = byName.get(call.name);
       // A model can emit a name that was never advertised. That is a model error, not a
       // runtime failure: it is reported back so the model can correct itself, and it must
@@ -353,8 +424,130 @@ export function buildRuntimeToolSet(
   };
 }
 
+/** What the model's words beside a control Tool may do. Ending the call is safe to speak over. */
+const CONTROL_SPEECH_POLICIES: Record<ResolvedControlTool["control"]["kind"], SpeechPolicy> = {
+  endCall: "safe-preamble",
+  // The words beside a keypad press may promise what the menu does next; they wait for the result.
+  dtmf: "after-result",
+  // "I'll put you through to sales" is false if the transfer fails: the model answers the result.
+  transferCall: "after-result",
+  // "I've texted you the link" is false if the text was refused: the model answers the result.
+  sms: "after-result",
+};
+
+/**
+ * What the model supplies: the text unless the Tool fixes it, and the recipient unless the Tool
+ * presets one (then the preset wins, and the model is not asked).
+ */
+function smsArguments(control: { recipientTemplate: string | null; messageTemplate: string | null }) {
+  const properties: Record<string, unknown> = {};
+  const required: string[] = [];
+  if (control.messageTemplate === null) {
+    properties.message = {
+      type: "string", minLength: 1, maxLength: 1600,
+      description: "The text message to send. Plain text, at most 1600 characters.",
+    };
+    required.push("message");
+  }
+  if (control.recipientTemplate === null) {
+    properties.to = {
+      type: "string", pattern: "^\\+[1-9][0-9]{6,14}$",
+      description: "The phone number to text, in E.164 form such as +14155551234. Omit it to text the person on this call.",
+    };
+  }
+  return { type: "object", properties, ...(required.length ? { required } : {}), additionalProperties: false };
+}
+
+/** The model's `message` (null when not a string) and `to` (null when omitted); null overall for bad JSON. */
+function smsArgumentsOf(rawArguments: string): { message: string | null; to: string | null } | null {
+  try {
+    const parsed = JSON.parse(rawArguments || "{}") as { message?: unknown; to?: unknown };
+    const to = typeof parsed.to === "string" && parsed.to.trim() !== "" ? parsed.to.replace(/[\s().-]/g, "") : null;
+    return { message: typeof parsed.message === "string" ? parsed.message.trim() : null, to };
+  } catch {
+    return null;
+  }
+}
+
+/** The model chooses a destination by its target; with one destination it need not choose. */
+function transferArguments(destinations: readonly ResolvedTransferDestination[]) {
+  const described = destinations
+    .map((destination) => `${destination.target}${destination.description ? ` -- ${destination.description}` : ""}`)
+    .join("; ");
+  return {
+    type: "object",
+    properties: {
+      destination: {
+        type: "string",
+        enum: destinations.map((destination) => destination.target),
+        description: `Where to transfer the caller. One of: ${described}.`,
+      },
+    },
+    required: destinations.length > 1 ? ["destination"] : [],
+    additionalProperties: false,
+  };
+}
+
+/** The destination the model chose, validated against the published list. Nothing is dialled here. */
+function prepareTransfer(rawArguments: string, destinations: readonly ResolvedTransferDestination[]): RuntimeToolOutcome {
+  let chosen: unknown;
+  try {
+    chosen = (JSON.parse(rawArguments || "{}") as { destination?: unknown }).destination;
+  } catch {
+    return { output: "The transfer request was not valid JSON; the call was not transferred.", isError: true };
+  }
+  if (chosen === undefined && destinations.length === 1) {
+    return { output: "", transfer: { destination: destinations[0]!, toolId: "", toolVersionId: "" } };
+  }
+  const destination = destinations.find((candidate) => candidate.target === chosen);
+  if (!destination) {
+    return {
+      output: `That is not one of this tool's destinations; the call was not transferred. Choose one of: ${destinations.map((d) => d.target).join(", ")}.`,
+      isError: true,
+    };
+  }
+  return { output: "", transfer: { destination, toolId: "", toolVersionId: "" } };
+}
+
+/** Digits a keypad can send, and `w` for a half-second pause. */
+export const DTMF_PATTERN = /^[0-9*#A-Dw]{1,32}$/;
+
+const DTMF_ARGUMENTS = {
+  type: "object",
+  properties: {
+    digits: {
+      type: "string",
+      pattern: "^[0-9*#A-Dw]{1,32}$",
+      description: "The keys to press, in order: 0-9, *, #, A-D. Use w for a half-second pause, e.g. \"1w2\". At most 32.",
+    },
+  },
+  required: ["digits"],
+  additionalProperties: false,
+} as const;
+
+/** Validates the model's keypad request. Nothing is sent here; the session sends it. */
+function prepareDtmf(rawArguments: string): RuntimeToolOutcome {
+  let digits: unknown;
+  try {
+    digits = (JSON.parse(rawArguments || "{}") as { digits?: unknown }).digits;
+  } catch {
+    return { output: "The keypad request was not valid JSON; nothing was pressed.", isError: true };
+  }
+  if (typeof digits !== "string" || !DTMF_PATTERN.test(digits)) {
+    return {
+      output: "Keys must be 1-32 of 0-9, *, #, A-D, with w for a half-second pause; nothing was pressed.",
+      isError: true,
+    };
+  }
+  if (!/[^w]/.test(digits)) return { output: "Only pauses were requested; nothing was pressed.", isError: true };
+  return { output: "", dtmf: { digits } };
+}
+
 function describe(type: string): string {
   if (type === "endCall") return "End the call once the conversation is complete.";
+  if (type === "dtmf") return "Press keys on the phone keypad, for example to navigate an automated phone menu.";
+  if (type === "transferCall") return "Transfer the caller to a person or team when they ask for one or the conversation needs one.";
+  if (type === "sms") return "Send a text message, when the caller asks for one or the conversation needs one.";
   if (type === "voicemail") return "Leave a voicemail message when you determine the call reached voicemail.";
   return `Perform the ${type} action.`;
 }
@@ -392,7 +585,11 @@ function executeVoicemailTool(
   if (message === "") {
     return { output: "The voicemail message rendered empty, so it was not left.", isError: true };
   }
-  return { output: "Voicemail message left. The call is ending.", endsCall: true, voicemail: { message } };
+  return {
+    output: "Voicemail message left. The call is ending.",
+    endsCall: true,
+    voicemail: { message, ...(tool.beepDetection ? { awaitRecordingCue: true } : {}) },
+  };
 }
 
 /**

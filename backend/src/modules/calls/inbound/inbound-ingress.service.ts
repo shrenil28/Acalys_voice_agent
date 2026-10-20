@@ -31,6 +31,9 @@ import {
   InboundAdmissionService, type InboundRefusalCode,
 } from "../inbound-admission.service.js";
 import { dispositionForRefusal, type CarrierDisposition } from "./inbound-disposition.js";
+import { reserveInboundCapacityTx } from "./inbound-capacity.js";
+import type { AuthenticatedCarrierCredential } from "./carrier-webhook.service.js";
+import { InboundFallbackService, type InboundForward } from "./inbound-fallback.service.js";
 
 /**
  * Turning a carrier webhook into exactly one Acalys Call, or exactly one refusal.
@@ -70,6 +73,8 @@ export type InboundIngressOutcome =
       readonly disposition: CarrierDisposition;
       /** Durable, for operators. NEVER rendered to the caller. */
       readonly code: InboundRefusalCode | "admission_unavailable";
+      /** The refused admission, when one was committed: what a fallback is decided on. */
+      readonly admissionId?: string;
       readonly replayed: boolean;
     };
 
@@ -82,6 +87,7 @@ export class InboundIngressService {
     private readonly assistantRuntime: AssistantRuntimeResolver,
     private readonly structuredOutputScheduling: StructuredOutputSchedulingService,
     @Inject(INBOUND_TELEPHONY_TRANSPORT) private readonly transport: InboundTelephonyTransport,
+    private readonly fallback: InboundFallbackService,
   ) {}
 
   async handle(input: {
@@ -96,6 +102,8 @@ export class InboundIngressService {
      * caller is not a record of an inbound call.
      */
     caller: string;
+    /** Credential generation that authenticated the webhook; no secret material crosses here. */
+    credential: AuthenticatedCarrierCredential;
     /**
      * The media binding this call is being ADMITTED against.
      *
@@ -143,7 +151,7 @@ export class InboundIngressService {
       }
 
       const startedAt = process.hrtime.bigint();
-      const decision = await this.admission.decide(input.dialled);
+      const decision = await this.admission.decideTx(tx, input.dialled);
       const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
 
       if (decision.outcome === "refuse") {
@@ -161,6 +169,7 @@ export class InboundIngressService {
           kind: "refuse" as const,
           disposition: dispositionForRefusal(decision.code),
           code: decision.code,
+          admissionId: claimed.id,
           replayed: false,
         };
       }
@@ -185,12 +194,19 @@ export class InboundIngressService {
       await tx.execute(sql`
         INSERT INTO calls (
           id, org_id, type, status, assistant_id, created_by_actor_type, customer,
-          phone_number_id, resolved_assistant_version_id, resolved_assistant_version_label
+          phone_number_id, resolved_assistant_version_id, resolved_assistant_version_label,
+          telephony_snapshot_version, telephony_provider, telephony_credential_source,
+          telephony_provider_account_id, telephony_provider_secret_version, caller_number,
+          telephony_sip_binding_id
         )
         VALUES (
           ${callId}, ${decision.orgId}, 'inboundPhoneCall', 'queued', ${decision.assistantId},
           'system', ${JSON.stringify({ number: input.caller })}::jsonb,
-          ${decision.phoneNumberId}, ${runtime.assistantVersionId}, ${runtime.assistantVersion}
+          ${decision.phoneNumberId}, ${runtime.assistantVersionId}, ${runtime.assistantVersion},
+          1, ${input.provider}, ${input.credential.source},
+          ${input.credential.source === "provider_account" ? input.credential.providerAccountId : null},
+          ${input.credential.source === "provider_account" ? input.credential.secretVersion : null},
+          ${input.caller === "" ? null : input.caller}, ${input.sipBindingId}
         )
       `);
       /**
@@ -244,6 +260,16 @@ export class InboundIngressService {
         updatedAt: sql`clock_timestamp()`,
       }).where(eq(inboundCallAdmissions.id, claimed.id));
 
+      // The capacity row is part of admission, not a later best-effort side effect. Its trigger
+      // rechecks the shared organization limit under the same allocation lock and increments
+      // the authoritative counter. If any invariant fails, the Call, runtime resolution,
+      // admission, and lease all roll back together and the carrier can retry cleanly.
+      await reserveInboundCapacityTx(tx, {
+        orgId: decision.orgId,
+        admissionId: claimed.id,
+        callId,
+      });
+
       return {
         kind: "answer" as const,
         admissionId: claimed.id,
@@ -273,7 +299,7 @@ export class InboundIngressService {
    * been told to the carrier, the admission stays `admitted`, and a retry will try again. The
    * caller answers 503 rather than connecting a call it cannot carry.
    */
-  async prepareAnswer(admissionId: string): Promise<FrozenSipMediaTarget | null> {
+  async prepareAnswer(admissionId: string, trunkFirstRoomName?: string): Promise<FrozenSipMediaTarget | null> {
     return this.database.db.transaction(async (tx) => {
       const [admission] = await tx.select().from(inboundCallAdmissions)
         .where(eq(inboundCallAdmissions.id, admissionId)).limit(1).for("update");
@@ -281,6 +307,7 @@ export class InboundIngressService {
 
       const [call] = await tx.select({
         assistantVersionId: callsTable.resolvedAssistantVersionId,
+        status: callsTable.status,
       }).from(callsTable).where(and(
         eq(callsTable.orgId, admission.orgId),
         eq(callsTable.id, admission.callId),
@@ -298,6 +325,7 @@ export class InboundIngressService {
         callId: admission.callId,
         assistantVersionId: call.assistantVersionId,
         sipBindingId: admission.sipBindingId,
+        ...(trunkFirstRoomName === undefined ? {} : { trunkFirstRoomName }),
       });
       if (!target) return null;
 
@@ -309,6 +337,12 @@ export class InboundIngressService {
         eq(inboundCallAdmissions.id, admissionId),
         eq(inboundCallAdmissions.state, "admitted"),
       ));
+      if (call.status === "queued") {
+        await this.calls.transitionTx(tx, admission.orgId, admission.callId, "ringing", {
+          actorType: "system",
+          reason: "call.inbound.answer_requested",
+        });
+      }
       return target;
     });
   }
@@ -384,6 +418,7 @@ export class InboundIngressService {
           kind: "refuse",
           disposition: dispositionForRefusal(row.refusalCode as InboundRefusalCode),
           code: row.refusalCode as InboundRefusalCode,
+          admissionId: row.id,
           replayed: true,
         };
 
@@ -422,5 +457,90 @@ export class InboundIngressService {
           replayed: true,
         };
     }
+  }
+
+  /**
+   * The whole inbound decision for one authenticated carrier call, in the order that is the
+   * safety property: can this deployment carry a call at all, which binding (the frozen one for
+   * a retry, the current one for a new call), admit, then freeze the room and commit
+   * `answer_requested`. How the answer is expressed -- a TwiML response, a Telnyx command -- is
+   * the carrier route's business; WHAT is decided is the same for every carrier.
+   *
+   * - `answer`: `answer_requested` is committed; the carrier must now be told to connect.
+   * - `refuse`: a durable decision the carrier should hear (never `temporary_failure`).
+   * - `forward`: refused, and the carrier must dial the number's fallback instead (a retry gets
+   *   the same forward). Only offered when the route says it can render one (`canForward`).
+   * - `defer`: nothing was decided; the carrier should try again or be told to (`recordable`
+   *   tells the route whether the ledger may record it as deferred).
+   */
+  async decide(input: {
+    provider: string;
+    providerCallId: string;
+    phoneNumberId: string;
+    dialled: string;
+    caller: string;
+    credential: AuthenticatedCarrierCredential;
+    /** The room a trunk-first caller is already ringing in; see `InboundMediaFreezeInput`. */
+    trunkFirstRoomName?: string;
+    /**
+     * Whether this route can tell its carrier to dial a fallback before answering. False keeps a
+     * forward from being decided -- and its minutes reserved -- for a call nobody will forward.
+     */
+    canForward: boolean;
+  }): Promise<
+    | { readonly kind: "answer"; readonly admissionId: string; readonly media: FrozenSipMediaTarget }
+    | { readonly kind: "refuse"; readonly disposition: Exclude<CarrierDisposition, "temporary_failure"> }
+    | { readonly kind: "forward"; readonly forward: InboundForward }
+    | { readonly kind: "defer"; readonly recordable: boolean }
+  > {
+    // Asked after the signature verified, never before: an unauthenticated caller must not be
+    // able to learn what this deployment can do.
+    if (!this.transport.isInstalled()) return { kind: "defer", recordable: true };
+
+    let sipBindingId: string;
+    try {
+      const existing = await this.existingAdmission(input.provider, input.providerCallId);
+      if (existing && existing.state !== "admitting" && existing.sipBindingId) {
+        sipBindingId = existing.sipBindingId;
+      } else {
+        const eligible = await this.transport.bindingForNewCall({ phoneNumberId: input.phoneNumberId });
+        if (!eligible) return { kind: "defer", recordable: true };
+        sipBindingId = eligible.bindingId;
+      }
+    } catch {
+      return { kind: "defer", recordable: false };
+    }
+
+    let outcome: InboundIngressOutcome;
+    try {
+      outcome = await this.handle({
+        provider: input.provider,
+        providerCallId: input.providerCallId,
+        dialled: input.dialled,
+        caller: input.caller,
+        credential: input.credential,
+        sipBindingId,
+      });
+    } catch {
+      return { kind: "defer", recordable: false };
+    }
+    if (outcome.kind === "refuse") {
+      if (input.canForward && outcome.admissionId) {
+        // Decided after the refusal committed; a failure here leaves the refusal standing.
+        const forward = await this.fallback.resolve(outcome.admissionId).catch(() => null);
+        if (forward) return { kind: "forward", forward };
+      }
+      return outcome.disposition === "temporary_failure"
+        ? { kind: "defer", recordable: true }
+        : { kind: "refuse", disposition: outcome.disposition };
+    }
+
+    let media: FrozenSipMediaTarget | null;
+    try {
+      media = await this.prepareAnswer(outcome.admissionId, input.trunkFirstRoomName);
+    } catch {
+      return { kind: "defer", recordable: false };
+    }
+    return media ? { kind: "answer", admissionId: outcome.admissionId, media } : { kind: "defer", recordable: true };
   }
 }

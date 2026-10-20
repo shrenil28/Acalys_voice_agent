@@ -4,6 +4,7 @@ import {
   persisted,
   persistedArray,
   persistedObject,
+  persistedUnion,
   excluded,
   pickPersistable,
   sanitizeForStorage,
@@ -498,5 +499,28 @@ describe("the allowlist, which is what ends the fail-open class", () => {
     expect(JSON.stringify(value)).not.toContain("Bearer leak");
     expect(removed).toContain("org.headers[0].value");
     expect(value).toMatchObject({ org: { headers: [{ key: "Authorization", value: "" }] } });
+  });
+});
+
+describe("persistedUnion", () => {
+  const detection = persistedUnion(persisted, persistedObject({
+    detector: persisted,
+    backoff: persistedObject({ maxRetries: persisted }),
+  }));
+
+  it("keeps a value any one alternative takes whole", () => {
+    expect(pickPersistable("off", detection)).toEqual({ value: "off", undeclared: [] });
+    expect(pickPersistable(null, detection)).toEqual({ value: null, undeclared: [] });
+    expect(pickPersistable({ detector: "runtime", backoff: { maxRetries: 3 } }, detection, "plan"))
+      .toEqual({ value: { detector: "runtime", backoff: { maxRetries: 3 } }, undeclared: [] });
+  });
+
+  it("keeps only what an alternative declares, and reports the rest as drift", () => {
+    expect(pickPersistable({ detector: "runtime", apiKey: "sk-live-secret" }, detection, "plan"))
+      .toEqual({ value: { detector: "runtime" }, undeclared: ["plan.apiKey"] });
+  });
+
+  it("stores nothing for a value no alternative takes", () => {
+    expect(pickPersistable(["off"], detection, "plan")).toEqual({ value: undefined, undeclared: ["plan"] });
   });
 });

@@ -1,3 +1,5 @@
+import { CallTransferService } from "../telephony/transfer/call-transfer.service.js";
+import { RuntimeMediaReleaseService } from "./runtime-media-release.service.js";
 import { Module } from "@nestjs/common";
 import { AssistantModule } from "../assistants/assistant.module.js";
 import { DurableJobModule } from "../durable-jobs/durable-job.module.js";
@@ -13,6 +15,7 @@ import { RuntimeExecutionService } from "./runtime-execution.service.js";
 import { UsageModule } from "../usage/usage.module.js";
 import { LiveKitProjectResolver } from "./livekit-project-resolver.service.js";
 import { LiveKitRoomAdapterFactory } from "./livekit-room-adapter.factory.js";
+import { OutboundDialService } from "../telephony/outbound/outbound-dial.service.js";
 import { RuntimeToolResolutionService } from "./runtime-tool-resolution.service.js";
 import { RuntimeSquadResolutionService } from "./runtime-squad-resolution.service.js";
 import { RuntimeDynamicDestinationService } from "./runtime-dynamic-destination.service.js";
@@ -33,9 +36,10 @@ import { DynamicUniverseFreezeService } from "./arrivals/dynamic-universe-freeze
 import { CanonicalActiveMemberService } from "./effective-member/canonical-active-member.service.js";
 import { RecordingRestatementService } from "./recording/recording-restatement.service.js";
 import { CallArtifactHistoryResolutionService } from "./context-history/call-artifact-history-resolution.service.js";
+import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
 
 @Module({
-  imports: [SquadModule, AssistantModule, DurableJobModule, UsageModule],
+  imports: [SquadModule, AssistantModule, DurableJobModule, UsageModule, CallLifecycleModule],
   providers: [
     {
       provide: RUNTIME_ROOM_ADAPTER,
@@ -81,6 +85,7 @@ import { CallArtifactHistoryResolutionService } from "./context-history/call-art
     RuntimeProvisioningService,
     LiveKitProjectResolver,
     LiveKitRoomAdapterFactory,
+    OutboundDialService,
     RuntimeExecutionService,
     RuntimeToolResolutionService,
     RuntimeSquadResolutionService,
@@ -96,6 +101,8 @@ import { CallArtifactHistoryResolutionService } from "./context-history/call-art
       },
     },
     ToolExecutionService,
+    RuntimeMediaReleaseService,
+    CallTransferService,
     {
       // Built by hand: the service takes an interface-typed client, which has no runtime type
       // for the container to resolve.
@@ -106,6 +113,7 @@ import { CallArtifactHistoryResolutionService } from "./context-history/call-art
     },
   ],
   exports: [
+    OutboundDialService,
     RUNTIME_ROOM_ADAPTER,
     RECORDING_STORAGE,
     RUNTIME_RECORDING_PROVIDER,
@@ -123,6 +131,8 @@ import { CallArtifactHistoryResolutionService } from "./context-history/call-art
     WebRuntimeAdmissionService,
     RuntimeProviderSecretsService,
     RuntimeProvisioningService,
+    RuntimeMediaReleaseService,
+    CallTransferService,
     RuntimeExecutionService,
     RuntimeToolResolutionService,
     RuntimeSquadResolutionService,

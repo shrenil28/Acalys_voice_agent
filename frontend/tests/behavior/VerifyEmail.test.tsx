@@ -1,7 +1,7 @@
 import { StrictMode } from "react";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
  * The page the confirmation link lands on.
@@ -12,12 +12,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * than an unlucky one.
  */
 
-const mocks = vi.hoisted(() => ({ verifyEmail: vi.fn(), resendVerification: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  verifyEmail: vi.fn(),
+  resendVerification: vi.fn(),
+  verifyEmailForDevelopment: vi.fn(),
+}));
 const search = vi.hoisted(() => ({ current: new URLSearchParams() }));
+const navigation = vi.hoisted(() => ({ replace: vi.fn() }));
 const authState = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
 
 vi.mock("next/navigation", () => ({
-  useRouter: () => ({ replace: vi.fn(), push: vi.fn(), refresh: vi.fn() }),
+  useRouter: () => ({ replace: navigation.replace, push: vi.fn(), refresh: vi.fn() }),
   usePathname: () => "/verify-email",
   useSearchParams: () => search.current,
 }));
@@ -35,15 +40,32 @@ import { VerifyEmailScreen } from "@/features/auth/VerifyEmailScreen";
 
 const TOKEN = "evt_0123456789abcdef0123456789abcdef";
 
-function auth(status: string, refresh = vi.fn().mockResolvedValue(undefined)) {
-  authState.current = { status, session: null, error: null, refresh };
+function auth(
+  status: string,
+  refresh = vi.fn().mockResolvedValue(undefined),
+  emailVerified = false,
+  logout = vi.fn().mockResolvedValue(undefined),
+) {
+  authState.current = {
+    status,
+    session: status === "authenticated" ? { user: { email: "owner@example.com", emailVerified } } : null,
+    error: null,
+    refresh,
+    logout,
+  };
   return refresh;
 }
 
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
 beforeEach(() => {
+  navigation.replace.mockReset();
   search.current = new URLSearchParams(`token=${TOKEN}`);
   mocks.verifyEmail.mockResolvedValue({ ok: true, alreadyVerified: false });
   mocks.resendVerification.mockResolvedValue({ ok: true, alreadyVerified: false });
+  mocks.verifyEmailForDevelopment.mockResolvedValue({ ok: true, alreadyVerified: false });
   auth("unauthenticated");
 });
 
@@ -68,6 +90,51 @@ describe("confirming an email address", () => {
     render(<VerifyEmailScreen />);
 
     await waitFor(() => expect(refresh).toHaveBeenCalled());
+  });
+
+  it("renders a dedicated second step for a signed-in unverified user", () => {
+    search.current = new URLSearchParams({ next: "/assistants" });
+    auth("authenticated");
+    render(<VerifyEmailScreen />);
+
+    expect(screen.getByRole("heading", { name: "Verify your email" })).toBeTruthy();
+    expect(screen.getByText(/owner@example.com/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Send me a new link" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "I’ve verified my email" })).toBeTruthy();
+  });
+
+  it("signs out before returning an unverified user to sign in", async () => {
+    search.current = new URLSearchParams({ next: "/assistants" });
+    const logout = vi.fn().mockResolvedValue(undefined);
+    auth("authenticated", undefined, false, logout);
+    const user = userEvent.setup();
+    render(<VerifyEmailScreen />);
+
+    await user.click(screen.getByRole("button", { name: "Back to sign in" }));
+    await waitFor(() => expect(logout).toHaveBeenCalledTimes(1));
+    expect(navigation.replace).toHaveBeenCalledWith("/login");
+  });
+
+  it("offers a simulated verify action instead of email delivery in development", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    search.current = new URLSearchParams({ next: "/assistants" });
+    const refresh = auth("authenticated");
+    const user = userEvent.setup();
+    render(<VerifyEmailScreen />);
+
+    expect(screen.getByText(/Development mode/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Send me a new link" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Verify email" }));
+    await waitFor(() => expect(mocks.verifyEmailForDevelopment).toHaveBeenCalledTimes(1));
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens the requested dashboard destination when the session becomes verified", async () => {
+    search.current = new URLSearchParams({ next: "/assistants" });
+    auth("authenticated", undefined, true);
+    render(<VerifyEmailScreen />);
+
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith("/assistants"));
   });
 
   it("treats a second click on an already-confirmed link as confirmation, not failure", async () => {

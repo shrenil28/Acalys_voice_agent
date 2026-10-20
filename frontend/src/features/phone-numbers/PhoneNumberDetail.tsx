@@ -33,13 +33,21 @@ import {
   Users,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { AcalysApiError } from "@/lib/api/client";
 import { Dropdown, Field, Slider, Toggle } from "../assistants/panel-primitives";
 import { useCredentials } from "../assistants/use-credentials";
 import { PhoneNumbersIcon } from "@/components/dashboard/icons";
 import { formatLogTime } from "../logs/log-cells";
 import { phoneProviderDef } from "./phone-number-providers";
 import { telephonyBanner, type TelephonyBanner } from "./phone-number-telephony";
+import { routingDetails } from "./phone-number-routing";
 import { useInboundTargets } from "./use-inbound-targets";
+import { NumberMessages } from "./NumberMessages";
+import { NumberMessagingCompliance } from "./NumberMessagingCompliance";
+import {
+  fetchProviderCatalog,
+  type PhoneNumberProviderCapabilities,
+} from "@/lib/api/catalog";
 import type {
   AcalysPhoneNumber,
   PhoneNumberInboundTarget,
@@ -140,12 +148,30 @@ export function PhoneNumberDetail({
   const [draft, setDraft] = useState<Draft>(() => draftOf(number));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [providerCapabilities, setProviderCapabilities] =
+    useState<PhoneNumberProviderCapabilities | null>(null);
   const credentials = useCredentials();
   const targets = useInboundTargets();
 
   // A save returns the new revision, and the pane must follow it: editing on against a stale
   // revision would fail the next If-Match with nothing on screen explaining why.
   useEffect(() => { setDraft(draftOf(number)); }, [number]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setProviderCapabilities(null);
+    fetchProviderCatalog({ kind: "phone" }, controller.signal).then((rows) => {
+      if (controller.signal.aborted) return;
+      const row = rows.find((candidate) =>
+        candidate.kind === "phone" && candidate.key === number.provider);
+      // Missing, malformed or unavailable catalogue data fails closed. This pane must never
+      // resurrect an operation the registration modal correctly refused to advertise.
+      setProviderCapabilities(row?.phoneNumberCapabilities ?? null);
+    }).catch(() => {
+      if (!controller.signal.aborted) setProviderCapabilities(null);
+    });
+    return () => controller.abort();
+  }, [number.provider]);
 
   const patch = useMemo(() => patchOf(number, draft), [number, draft]);
   const dirty = Object.keys(patch).length > 0;
@@ -157,7 +183,7 @@ export function PhoneNumberDetail({
     try {
       await onSave(patch);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not save this phone number.");
+      setError(fieldMessage(cause) ?? (cause instanceof Error ? cause.message : "Could not save this phone number."));
     } finally {
       setSaving(false);
     }
@@ -212,6 +238,7 @@ export function PhoneNumberDetail({
   }, [credentials.items, draft.credentialId]);
 
   const telephony = telephonyBanner(number.telephony);
+  const routing = routingDetails(number.provider, number.telephony);
 
   return (
     <div className="hide-scrollbar grow overflow-y-auto p-6">
@@ -258,6 +285,22 @@ export function PhoneNumberDetail({
           {telephony.detail}
         </p>
 
+        {routing && (
+          <Section title={routing.title} description={routing.description}>
+            {routing.rows.map((row) => (
+              <Field key={row.label} icon={<Network className="h-4 w-4" />} title={row.label} description="">
+                <input
+                  value={row.value}
+                  readOnly
+                  aria-label={row.label}
+                  onFocus={(event) => event.currentTarget.select()}
+                  className={cn(INPUT_CLASS, "font-mono text-white/70")}
+                />
+              </Field>
+            ))}
+          </Section>
+        )}
+
         <Section title="Phone Number Details" description="Give your phone number a descriptive name to help identify it in your list.">
           <Field icon={<Tag className="h-4 w-4" />} title="Phone Number Label" description="A friendly name to help you identify this number in your list.">
             <input
@@ -279,7 +322,10 @@ export function PhoneNumberDetail({
             />
           </Field>
 
-          {number.provider === "twilio" ? (
+          {/* Offered from the number's own SMS capability (provider, country, sender class) and
+              the deployment's catalogue, never from the provider's name. A number with SMS on can
+              always turn it off. */}
+          {(providerCapabilities?.sms && number.smsCapability?.available) || number.smsEnabled ? (
             <Field
               icon={<Phone className="h-4 w-4" />}
               title="SMS Enabled"
@@ -291,6 +337,14 @@ export function PhoneNumberDetail({
                   onChange={(value) => { if (!disabled) edit({ smsEnabled: value }); }}
                 />
               }
+            />
+          ) : providerCapabilities?.sms || number.smsCapability?.available ? (
+            <Field
+              icon={<Phone className="h-4 w-4" />}
+              title="SMS unavailable"
+              description={providerCapabilities?.sms
+                ? "Messaging is not available for this number's country or sender type."
+                : "Messaging is not certified for this provider in the current deployment."}
             />
           ) : null}
         </Section>
@@ -478,7 +532,7 @@ export function PhoneNumberDetail({
           <Field
             icon={<ExternalLink className="h-4 w-4" />}
             title="Fallback Destination"
-            description="Transfer calls here when the assistant or squad is unavailable. Leave empty to refuse the call instead."
+            description="Forward callers here when this number cannot take a call: nothing is routed, the assistant or squad is gone or unpublished, or you are at your call limit. Needs outbound calling enabled, and forwarded minutes count toward your daily outbound limit. Leave empty to refuse the call instead."
           >
             <input
               value={draft.fallbackDestination}
@@ -494,6 +548,18 @@ export function PhoneNumberDetail({
             </p>
           </Field>
         </Section>
+
+        {/* Shown for the number as SAVED: a toggle not yet saved has sent nothing. */}
+        {number.smsEnabled ? (
+          <Section title="Messaging compliance" description="Whether this number can send texts under Acalys' messaging controls. Recipients who opt out are suppressed for every number in your organization.">
+            <NumberMessagingCompliance phoneNumberId={number.id} />
+          </Section>
+        ) : null}
+        {number.smsEnabled ? (
+          <Section title="Recent texts" description="The newest texts sent from and received on this number.">
+            <NumberMessages phoneNumberId={number.id} />
+          </Section>
+        ) : null}
       </div>
 
       <SaveBar
@@ -569,4 +635,13 @@ function SaveBar({
       </div>
     </div>
   );
+}
+
+/** The server's own words for the field it refused, when it named one (a 422 per-field detail). */
+function fieldMessage(cause: unknown): string | null {
+  if (!(cause instanceof AcalysApiError) || cause.status !== 422) return null;
+  const details = cause.details;
+  if (!details || typeof details !== "object") return null;
+  const message = (details as Record<string, unknown>).fallbackDestination;
+  return typeof message === "string" && message.length <= 300 ? message : null;
 }

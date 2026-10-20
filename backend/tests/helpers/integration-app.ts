@@ -8,6 +8,7 @@ import { ApiExceptionFilter } from "../../src/common/errors/api-exception.filter
 import { runMigrations } from "../../src/bin/migrate.js";
 import { configureCampaignCreateBodyLimit } from "../../src/modules/campaigns/campaign-create-body.js";
 import { configureFileUploadBodyParser } from "../../src/modules/files/file-upload-body.js";
+import { configureCarrierWebhookBodyParser } from "../../src/modules/calls/inbound/carrier-webhook-body.js";
 import { env } from "../../src/config/env.js";
 import { StubCallTransportProvider } from "../../src/modules/calls/adapters/stub-call-transport-provider.js";
 import { CALL_TRANSPORT_PROVIDER, type CallTransportProvider } from "../../src/modules/calls/call-transport-provider.js";
@@ -50,7 +51,10 @@ function dialingTransport(runtime: RuntimeProvisioningService): CallTransportPro
     ? new LiveKitWebCallTransportProvider(runtime)
     : new StubCallTransportProvider();
   return {
-    capabilities: { ...real.capabilities, outboundPhone: "supported" },
+    // Deliberately not spread: the real transport now also names where a caller ID must come
+    // from, and these suites stand in for a dialer that accepts any registered number. The
+    // outbound suite builds the real dialing transport itself.
+    capabilities: { idempotentDispatch: real.capabilities.idempotentDispatch, outboundPhone: "supported" },
     dispatch: (input) => real.dispatch(input),
     getStatus: (input) => real.getStatus(input),
     cancel: (input) => real.cancel(input),
@@ -115,6 +119,7 @@ async function buildIntegrationApp(
   // Registered exactly as production does, from the same helper: an upload limit that
   // differed between the tests and the server would make the tests prove nothing.
   configureFileUploadBodyParser(app.getHttpAdapter().getInstance() as never);
+  configureCarrierWebhookBodyParser(app);
   configureCampaignCreateBodyLimit(app.getHttpAdapter().getInstance() as never);
   await app.register(cookie as any);
   app.useGlobalFilters(new ApiExceptionFilter());

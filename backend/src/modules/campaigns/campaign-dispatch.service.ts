@@ -12,6 +12,7 @@ import { CampaignCapacityService, type CampaignSlot } from "./campaign-capacity.
 import { CampaignPredialService, MAX_PREDIAL_ATTEMPTS } from "./campaign-predial.service.js";
 import { buildCallInputOverrides } from "./campaign-variables.js";
 import { CampaignService } from "./campaign.service.js";
+import { insideCallTimeWindow } from "./campaign-call-time-window.js";
 import type { CampaignContactStatus } from "./campaign.schemas.js";
 
 type CampaignRow = typeof campaigns.$inferSelect;
@@ -159,6 +160,9 @@ export class CampaignDispatchService {
       // that had drifted five minutes would otherwise keep dialing past a window the customer
       // set, or stop short of one they were still inside.
       if (campaign.dispatchDeadlineAt && campaign.dispatchDeadlineAt <= now) return [];
+      // Outside its calling window the campaign claims nothing: contacts stay pending, use no
+      // attempt, and are claimed on the first tick after the window opens.
+      if (!insideCallTimeWindow(campaign.callTimeWindow, now)) return [];
 
       const available = campaign.maxConcurrency - campaign.activeSlotCount;
       if (available <= 0) return [];
@@ -311,6 +315,12 @@ export class CampaignDispatchService {
         }
         if (live.dispatchDeadlineAt && live.dispatchDeadlineAt <= now) {
           await this.capacity.releaseTx(tx, slot.leaseId, "window_expired", now);
+          return "deferred";
+        }
+        // The calling window can close while the pre-dial request is in flight. The contact
+        // stays pending and is dialled when it reopens.
+        if (!insideCallTimeWindow(live.callTimeWindow, now)) {
+          await this.capacity.releaseTx(tx, slot.leaseId, "outside_call_time_window", now);
           return "deferred";
         }
         if (current.status !== "contact.pending") {

@@ -202,7 +202,7 @@ describe.sequential("runtime tool resolution", () => {
 
   it("returns nothing for a Call that admitted no Tools", async () => {
     const callId = await callUsing([], "No Tools Assistant");
-    expect(await resolver.resolve(orgId, callId)).toEqual({ executable: [], voicemail: [], unresolvable: [] });
+    expect(await resolver.resolve(orgId, callId)).toEqual({ executable: [], voicemail: [], control: [], unresolvable: [] });
   });
 
   it("resolves the exact version the Call was admitted with", async () => {
@@ -963,7 +963,7 @@ describe.sequential("runtime tool resolution", () => {
 
     // The resolution row is org-scoped, so a foreign reader sees nothing at all rather than
     // another tenant's Tool configuration.
-    expect(await resolver.resolve(foreignOrgId, callId)).toEqual({ executable: [], voicemail: [], unresolvable: [] });
+    expect(await resolver.resolve(foreignOrgId, callId)).toEqual({ executable: [], voicemail: [], control: [], unresolvable: [] });
   });
 
   it("refuses an api type this runtime cannot execute", async () => {
@@ -998,16 +998,78 @@ describe.sequential("runtime tool resolution", () => {
     }]);
   });
 
-  it("refuses a voicemail Tool whose mode this runtime would have to fake", async () => {
+  it("resolves a reusable End Call Tool as an in-call control, with its published lifecycle messages", async () => {
+    const hangUp = await publishedTool("hang_up", "endCall", undefined, undefined, {}, {
+      messages: [{
+        trigger: "request-start", option: "custom", variantMode: false, variants: [], waitForSpoken: true,
+        content: "Thanks for calling, goodbye.", aiGenerated: false, endCallAfterSpoken: false, timingMs: 0, conditions: [],
+      }],
+    });
+    const callId = await callUsing([hangUp.id], "Hang Up Assistant");
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.unresolvable).toEqual([]);
+    expect(resolved.executable).toEqual([]);
+    expect(resolved.control).toEqual([expect.objectContaining({
+      toolId: hangUp.id, name: "hang_up", control: { kind: "endCall" },
+      messages: [expect.objectContaining({ trigger: "request-start", content: "Thanks for calling, goodbye." })],
+    })]);
+  });
+
+  it("resolves an SMS Tool with a preset, templated or model-chosen recipient, and refuses malformed numbers (T7 4b)", async () => {
+    const written = await publishedTool("send_text", "sms", undefined, undefined, {}, { sms: { fromNumber: "", toNumber: "", messageBody: "" } });
+    const fixed = await publishedTool("send_address", "sms", undefined, undefined, {}, {
+      sms: { fromNumber: "+14155550100", toNumber: "", messageBody: "Our address is {{address}}." },
+    });
+    const elsewhere = await publishedTool("text_someone", "sms", undefined, undefined, {}, { sms: { fromNumber: "", toNumber: "+14155550199", messageBody: "" } });
+    const templated = await publishedTool("text_caller", "sms", undefined, undefined, {}, { sms: { fromNumber: "", toNumber: "{{customer.number}}", messageBody: "" } });
+    const badTo = await publishedTool("text_bad_to", "sms", undefined, undefined, {}, { sms: { fromNumber: "", toNumber: "my manager", messageBody: "" } });
+    const badFrom = await publishedTool("text_bad_from", "sms", undefined, undefined, {}, { sms: { fromNumber: "4155550100", toNumber: "", messageBody: "" } });
+    const callId = await callUsing([written.id, fixed.id, elsewhere.id, templated.id, badTo.id, badFrom.id], "Texting Assistant");
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.control).toEqual([
+      expect.objectContaining({ toolId: written.id, control: { kind: "sms", fromNumber: null, recipientTemplate: null, messageTemplate: null } }),
+      expect.objectContaining({ toolId: fixed.id, control: { kind: "sms", fromNumber: "+14155550100", recipientTemplate: null, messageTemplate: "Our address is {{address}}." } }),
+      expect.objectContaining({ toolId: elsewhere.id, control: { kind: "sms", fromNumber: null, recipientTemplate: "+14155550199", messageTemplate: null } }),
+      expect.objectContaining({ toolId: templated.id, control: { kind: "sms", fromNumber: null, recipientTemplate: "{{customer.number}}", messageTemplate: null } }),
+    ]);
+    expect(resolved.unresolvable).toEqual([
+      expect.objectContaining({ toolId: badTo.id, reason: "sms_to_number_invalid" }),
+      expect.objectContaining({ toolId: badFrom.id, reason: "sms_from_number_invalid" }),
+    ]);
+  });
+
+  it("resolves a DTMF Tool, and refuses one that asks for SIP INFO the media plane cannot send", async () => {
+    const keypad = await publishedTool("press_keys", "dtmf", undefined, undefined, {}, { dtmf: { sendViaSipInfo: false } });
+    const info = await publishedTool("press_keys_info", "dtmf", undefined, undefined, {}, { dtmf: { sendViaSipInfo: true } });
+    const callId = await callUsing([keypad.id, info.id], "Keypad Assistant");
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.control).toEqual([expect.objectContaining({ toolId: keypad.id, name: "press_keys", control: { kind: "dtmf" } })]);
+    expect(resolved.unresolvable).toEqual([
+      expect.objectContaining({ toolId: info.id, reason: "dtmf_sip_info_unsupported" }),
+    ]);
+  });
+
+  it("resolves a voicemail Tool with beep detection, which the runtime's own audio analysis honours", async () => {
     const withBeep = await publishedTool("vm_beep", "voicemail", undefined, undefined, {}, {
       voicemail: { mode: "custom", script: "Hi.", beepDetection: true },
     });
-    const callId = await callUsing([withBeep.id], "Unrunnable Voicemail Assistant");
+    const callId = await callUsing([withBeep.id], "Beep Voicemail Assistant");
+
+    const resolved = await resolver.resolve(orgId, callId);
+    expect(resolved.unresolvable).toEqual([]);
+    expect(resolved.voicemail).toEqual([expect.objectContaining({ toolId: withBeep.id, beepDetection: true })]);
+  });
+
+  it("refuses a voicemail Tool that has nothing to leave", async () => {
+    const blank = await publishedTool("vm_blank", "voicemail", undefined, undefined, {}, {
+      voicemail: { mode: "custom", script: "   ", beepDetection: false },
+    });
+    const callId = await callUsing([blank.id], "Unrunnable Voicemail Assistant");
 
     const resolved = await resolver.resolve(orgId, callId);
     expect(resolved.voicemail).toEqual([]);
     expect(resolved.unresolvable).toEqual([
-      expect.objectContaining({ toolId: withBeep.id, reason: "voicemail_beep_detection_unavailable" }),
+      expect.objectContaining({ toolId: blank.id, reason: "voicemail_script_empty" }),
     ]);
   });
 
