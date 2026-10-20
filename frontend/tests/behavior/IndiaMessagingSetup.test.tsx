@@ -11,6 +11,7 @@ const india = vi.hoisted(() => ({
   requirements: vi.fn(), readiness: vi.fn(), principalEntities: vi.fn(), createPrincipalEntity: vi.fn(), headers: vi.fn(), createHeader: vi.fn(),
   setDelivery: vi.fn(), templates: vi.fn(), validateTemplate: vi.fn(), createTemplate: vi.fn(), newTemplateVersion: vi.fn(), previewTemplate: vi.fn(),
   consentTemplates: vi.fn(), chains: vi.fn(), createChain: vi.fn(), routes: vi.fn(), createRoute: vi.fn(), submit: vi.fn(),
+  transport: vi.fn(), setTransportEnabled: vi.fn(),
 }));
 vi.mock("@/lib/api/india-messaging", () => ({ indiaMessagingApi: india }));
 const accounts = vi.hoisted(() => ({ list: vi.fn() }));
@@ -87,10 +88,75 @@ describe("IndiaMessagingSetup", () => {
     expect(india.previewTemplate).toHaveBeenCalledWith("intp_1", { otp: "4829" });
   });
 
+  describe("on Exotel (SMS phase 4B)", () => {
+    const exotel = (status: string, sender: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+      setup();
+      india.requirements.mockResolvedValue({
+        policy: { id: "in-sms", version: "2026-10-21.1", enforcement: "enforced" }, inbound: "not_supported", sources: [],
+        deliveryProviders: [{ provider: "exotel", outbound: true, inbound: false, twoWay: false, deliveryReceipts: true, certification: "fake_tested" }],
+      });
+      const fullSender = { status: "not_configured", reasons: ["sender_transport_unverified"], verification: "unverified", verifiedAt: null, accountMessaging: "unknown", enabled: true, actionCode: null, lastAcceptedAt: null, ...sender };
+      const transport = {
+        available: status === "ready", code: status === "ready" ? null : "SMS_SENDER_TRANSPORT_NOT_READY", provider: "exotel",
+        outbound: true, inbound: false, twoWay: false, deliveryReceipts: true, certification: "fake_tested", sender: fullSender,
+      };
+      india.readiness.mockResolvedValue({ items: [{
+        headerId: "inhd_1", header: "ACMEIN", endpointId: "msep_1", status, reasons: status === "ready" ? [] : ["sender_transport_unverified"], policyReady: true,
+        requirements: [{ type: "india_principal_entity", status: "met", registrationId: null, reasons: [] }], transport,
+        deliveryAccount: { id: "telacct_1", provider: "exotel", name: "Exotel voice", verificationStatus: "verified" }, ...extra,
+      }] });
+      india.transport.mockResolvedValue({
+        endpointId: "msep_1", provider: "exotel", country: "IN", senderClass: "dlt_header",
+        capabilities: { implemented: true, certification: "fake_tested", outbound: true, inbound: false, twoWay: false, deliveryReceipts: true },
+        account: { id: "telacct_1", name: "Exotel voice", verificationStatus: "verified", credentialsReadable: true, region: "mumbai" },
+        sender: fullSender, deliveryCallbacks: { configured: true, authentication: "message_token" },
+        readiness: { status, policyReady: true, reasons: [] },
+      });
+      accounts.list.mockResolvedValue([{ id: "telacct_1", provider: "exotel", name: "Exotel voice" }]);
+    };
+
+    it("shows the existing Exotel connection and what remains, never a second connection or Messaging ready", async () => {
+      exotel("action_required", {});
+      render(<IndiaMessagingSetup />);
+      expect(await screen.findByText("Exotel setup action required")).toBeTruthy();
+      expect(screen.queryByText("Messaging ready")).toBeNull();
+      expect(screen.getByText("Exotel voice (connected)")).toBeTruthy();
+      expect(screen.getByText("Mumbai (India)")).toBeTruthy();
+      expect(screen.getByText(/Exotel SMS setup required: Acalys verifies your Sender ID/)).toBeTruthy();
+      expect(screen.queryByText(/connect exotel/i)).toBeNull();
+      expect(india.transport).toHaveBeenCalledWith("msep_1", expect.anything());
+    });
+
+    it("says Messaging ready only when policy and transport both are -- and still outbound only", async () => {
+      exotel("ready", { status: "ready", reasons: [], verification: "manual_verified", accountMessaging: "enabled" });
+      render(<IndiaMessagingSetup />);
+      expect(await screen.findByText("Messaging ready")).toBeTruthy();
+      const delivery = screen.getByLabelText("Delivery for ACMEIN");
+      expect(delivery.textContent).toMatch(/Outbound SMSSupported/);
+      expect(delivery.textContent).toMatch(/Inbound SMSNot supported/);
+      expect(delivery.textContent).toMatch(/Two-way SMSNot supported/);
+      expect(delivery.textContent).toMatch(/not yet verified on the live network/);
+      expect(screen.getByText(/inbound and two-way SMS are not supported/)).toBeTruthy();
+      // A Header cannot receive a reply: no reply keyword is ever offered.
+      expect(document.body.textContent).not.toMatch(/reply stop/i);
+    });
+
+    it("names a Sender ID Exotel rejected, and lets the owner pause and resume sending", async () => {
+      exotel("action_required", { status: "action_required", actionCode: "dlt_sender_rejected", verification: "manual_verified" });
+      india.setTransportEnabled.mockResolvedValue({ status: "disabled", reasons: [], enabled: false });
+      render(<IndiaMessagingSetup />);
+      expect(await screen.findByText(/Exotel rejected it \(dlt sender rejected\)/)).toBeTruthy();
+      await userEvent.click(screen.getByRole("button", { name: "Pause sending" }));
+      await waitFor(() => expect(india.setTransportEnabled).toHaveBeenCalledWith("msep_1", false));
+    });
+  });
+
   it("words states without overstating them", () => {
     expect(recordLabel({ status: "approved", usable: false })).toBe("Approval not verified");
     expect(recordLabel({ status: "submitted", usable: false })).toBe("Filed, awaiting verification");
     expect(headerReadinessLabel({ status: "ready", reasons: [], transport: { available: false, code: "X" } })).toBe("Action required");
     expect(headerReadinessLabel({ status: "action_required", reasons: ["india_header_not_a_sender"], transport: { available: false, code: null } })).toBe("Choose a delivery account");
+    // Policy ready is not messaging ready.
+    expect(headerReadinessLabel({ status: "action_required", reasons: [], policyReady: true, transport: { available: false, code: "SMS_SENDER_TRANSPORT_NOT_READY", provider: "exotel" } })).toBe("Exotel setup action required");
   });
 });

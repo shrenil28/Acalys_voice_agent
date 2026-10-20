@@ -33,9 +33,29 @@ export type IndiaChain = {
   hops: Array<{ position: number; function: "aggregator" | "delivery"; telemarketerName: string }>; registration: MessagingRegistration;
 };
 export type IndiaRoute = { id: string; endpointId: string; telemarketerChainId: string | null; routeClass: "domestic"; status: string; verifiedAt: string | null };
+/** What a sender's provider-side transport is (SMS phase 4B); `sender` only for providers that need it verified. */
+export type IndiaTransport = {
+  available: boolean; code: string | null; provider?: string; outbound?: boolean; inbound?: boolean; twoWay?: boolean;
+  deliveryReceipts?: boolean; certification?: "untested" | "fake_tested" | "live_verified";
+  sender?: { status: "not_configured" | "action_required" | "disabled" | "ready"; reasons: string[]; verification: string; verifiedAt: string | null;
+    accountMessaging: "unknown" | "enabled" | "not_enabled"; enabled: boolean; actionCode: string | null; lastAcceptedAt: string | null } | null;
+};
 export type IndiaReadiness = {
   headerId: string; header: string; endpointId: string | null; status: string; reasons: string[];
-  requirements: MessagingRequirement[]; transport: { available: boolean; code: string | null };
+  /** The India policy alone; `status` is ready only when the transport is usable too. */
+  policyReady?: boolean;
+  requirements: MessagingRequirement[]; transport: IndiaTransport;
+  /** The organization's existing provider connection the Header sends on. */
+  deliveryAccount?: { id: string; provider: string; name: string; verificationStatus: string } | null;
+};
+/** A sender's transport diagnostics: never a secret. */
+export type SenderTransportDiagnostics = {
+  endpointId: string; provider: string; country: string | null; senderClass: string;
+  capabilities: { implemented: boolean; certification: string; outbound: boolean; inbound: boolean; twoWay: boolean; deliveryReceipts: boolean };
+  account: { id: string; name: string; verificationStatus: string; credentialsReadable: boolean; region: string | null } | null;
+  sender: NonNullable<IndiaTransport["sender"]> | null;
+  deliveryCallbacks: { configured: boolean; authentication: "provider_signature" | "message_token" | null };
+  readiness: { status: string; policyReady: boolean; reasons: string[] };
 };
 export type IndiaStructureCheck = {
   valid: boolean; problems: Array<{ field: string; code: string }>; canonicalBody: string; fixedCharacters: number;
@@ -45,9 +65,12 @@ export type IndiaTemplatePreview = {
   sent: false; body: string | null; problems: Array<{ variable: string; code: string }>;
   encoding: { encoding: "GSM-7" | "UCS-2"; segments: number; characters: number; units: number } | null;
 };
+export type IndiaDeliveryProvider = {
+  provider: string; outbound: boolean; inbound: boolean; twoWay: boolean; deliveryReceipts: boolean; certification: "untested" | "fake_tested" | "live_verified";
+};
 export type IndiaRequirements = {
-  policy: { id: string; version: string; enforcement: string };
-  deliveryProviders: string[];
+  policy: { id: string; version: string | null; enforcement: string };
+  deliveryProviders: IndiaDeliveryProvider[];
   inbound: string;
   sources: Array<{ id: string; title: string; sourceUrl: string; status: string; applicability: string; effectiveFrom: string | null }>;
 };
@@ -58,6 +81,10 @@ const path = (kind: string, id: string, suffix = "") => `${base}/${kind}/${encod
 export const indiaMessagingApi = {
   requirements: (signal?: AbortSignal) => api.get<IndiaRequirements>(`${base}/requirements`, { signal }),
   readiness: (signal?: AbortSignal) => api.get<{ items: IndiaReadiness[] }>(`${base}/readiness`, { signal }),
+  transport: (endpointId: string, signal?: AbortSignal) =>
+    api.get<SenderTransportDiagnostics>(`/messaging/endpoints/${encodeURIComponent(endpointId)}/transport`, { signal }),
+  setTransportEnabled: (endpointId: string, enabled: boolean) =>
+    api.patch<{ status: string; reasons: string[]; enabled: boolean }>(`/messaging/endpoints/${encodeURIComponent(endpointId)}/transport`, { enabled }),
   principalEntities: (signal?: AbortSignal) => api.get<{ items: IndiaPrincipalEntity[] }>(`${base}/principal-entities`, { signal }),
   createPrincipalEntity: (input: { legalName: string; principalEntityId?: string }) => api.post<IndiaPrincipalEntity>(`${base}/principal-entities`, input),
   headers: (signal?: AbortSignal) => api.get<{ items: IndiaHeader[] }>(`${base}/headers`, { signal }),

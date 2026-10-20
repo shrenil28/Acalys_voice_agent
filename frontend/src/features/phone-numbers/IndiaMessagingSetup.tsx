@@ -6,7 +6,7 @@ import { AcalysApiError, messageOf } from "@/lib/api/client";
 import {
   indiaMessagingApi, type IndiaChain, type IndiaContentTemplate, type IndiaHeader, type IndiaHeaderCategory, type IndiaPrincipalEntity,
   type IndiaReadiness, type IndiaRequirements, type IndiaRoute, type IndiaSegment, type IndiaStructureCheck, type IndiaTemplateCategory,
-  type IndiaTemplatePreview, type IndiaVariable, type IndiaVariableTag,
+  type IndiaTemplatePreview, type IndiaVariable, type IndiaVariableTag, type SenderTransportDiagnostics,
 } from "@/lib/api/india-messaging";
 import type { MessagingRegistration } from "@/lib/api/messaging";
 import { providerAccountsApi } from "@/lib/api/telephony-provider-accounts";
@@ -20,8 +20,14 @@ import { RequirementList } from "./NumberMessagingCompliance";
  * Everything shown is the backend's answer. A template is built as structure (fixed text and
  * pre-tagged variable slots), never as free text to be matched; the backend says whether it can be
  * registered. No DLT id is made up here, and nothing here approves anything: the business marks a
- * record as filed on its DLT portal, and Acalys verifies it. No India delivery provider exists yet,
- * so a Header is never shown as ready: the furthest it gets is "Delivery provider not configured".
+ * record as filed on its DLT portal, and Acalys verifies it.
+ *
+ * Delivery (SMS phase 4B): a Header sends on one of the organization's existing provider
+ * connections -- never a second Exotel connection. On a provider with no India DLT transport it
+ * stops at "Delivery provider not configured"; on Exotel, at "Exotel setup action required" until
+ * Acalys verifies its Sender ID on the account; "Messaging ready" only when policy and transport
+ * both are. A Header is outbound only, and the screen says so: no inbound, no two-way, no reply
+ * keywords. DLT ids are registration facts here, never send-time fields.
  */
 
 const INPUT = "w-full rounded-lg border border-zinc-800 bg-black px-3 py-2 text-sm text-white outline-none placeholder:text-white/40 focus-visible:border-teal-500";
@@ -61,10 +67,16 @@ export function recordLabel(registration: Pick<MessagingRegistration, "status" |
   }
 }
 
-/** A Header's readiness in plain words; "ready" is impossible without a delivery provider. */
-export function headerReadinessLabel(item: Pick<IndiaReadiness, "status" | "reasons" | "transport">): string {
+const PROVIDER_NAMES: Record<string, string> = { exotel: "Exotel", twilio: "Twilio", telnyx: "Telnyx", plivo: "Plivo", vonage: "Vonage" };
+export const providerName = (provider: string | undefined) => (provider ? PROVIDER_NAMES[provider] ?? provider : "Provider");
+
+/** A Header's readiness in plain words; "ready" needs the policy and the transport both. */
+export function headerReadinessLabel(item: Pick<IndiaReadiness, "status" | "reasons" | "transport"> & { policyReady?: boolean }): string {
   if (item.reasons.includes("india_header_not_a_sender")) return "Choose a delivery account";
   if (item.status === "blocked" && item.reasons.includes("delivery_provider_not_implemented")) return "Delivery provider not configured";
+  if (item.policyReady && item.transport.code === "SMS_SENDER_TRANSPORT_NOT_READY") {
+    return item.transport.sender?.status === "disabled" ? "Sending paused" : `${providerName(item.transport.provider)} setup action required`;
+  }
   if (item.status === "pending") return "Registration under review";
   if (item.status === "blocked") return "Blocked";
   if (item.status === "ready" && item.transport.available) return "Messaging ready";
@@ -112,6 +124,8 @@ type Data = {
   chains: IndiaChain[];
   routes: IndiaRoute[];
   accounts: TelephonyProviderAccount[];
+  /** Transport diagnostics per sender endpoint, for Headers on a provider that needs its sender verified. */
+  transports: Record<string, SenderTransportDiagnostics>;
 };
 
 export function IndiaMessagingSetup() {
@@ -126,10 +140,13 @@ export function IndiaMessagingSetup() {
       indiaMessagingApi.headers(signal), indiaMessagingApi.templates(signal), indiaMessagingApi.chains(signal), indiaMessagingApi.routes(signal),
       providerAccountsApi.list(signal),
     ]);
+    const transports: Record<string, SenderTransportDiagnostics> = {};
+    await Promise.all(readiness.items.filter((item) => item.endpointId && item.transport.sender !== undefined && item.transport.sender !== null)
+      .map(async (item) => { transports[item.endpointId!] = await indiaMessagingApi.transport(item.endpointId!, signal); }));
     if (signal?.aborted) return;
     setData({
       requirements, readiness: readiness.items, entities: entities.items, headers: headers.items, templates: templates.items,
-      chains: chains.items, routes: routes.items, accounts,
+      chains: chains.items, routes: routes.items, accounts, transports,
     });
   }, []);
 
@@ -161,13 +178,18 @@ export function IndiaMessagingSetup() {
         <h1 className="text-xl font-medium text-white">India messaging setup</h1>
         <p className="mt-1 text-sm text-white/50">
           Commercial texts to Indian numbers go only from a registered Header, with a registered template, through a registered
-          Telemarketer chain (TRAI DLT). Copy each ID from your DLT portal; Acalys verifies every record. Policy {data.requirements.policy.version}.
+          Telemarketer chain (TRAI DLT). Copy each ID from your DLT portal; Acalys verifies every record. Policy {data.requirements.policy.version ?? "unavailable"}.
         </p>
         {data.requirements.deliveryProviders.length === 0 ? (
           <p className="mt-2 rounded-lg border border-amber-900 bg-amber-950/30 p-3 text-sm text-amber-200">
             No India delivery provider is available yet. You can prepare and verify everything here; nothing will be sent to Indian numbers until a provider is added.
           </p>
-        ) : null}
+        ) : (
+          <p className="mt-2 rounded-lg border border-zinc-800 p-3 text-sm text-white/60">
+            Delivery provider: {data.requirements.deliveryProviders.map((provider) => providerName(provider.provider)).join(", ")}, on your existing connection.
+            Headers send outbound only: they cannot receive replies, so inbound and two-way SMS are not supported.
+          </p>
+        )}
       </header>
 
       {error ? (
@@ -190,6 +212,7 @@ export function IndiaMessagingSetup() {
                   </span>
                 </div>
                 <div className="mt-2"><RequirementList requirements={item.requirements} /></div>
+                {item.endpointId ? <TransportDetails item={item} diagnostics={data.transports[item.endpointId] ?? null} busy={busy} act={act} /> : null}
               </li>
             ))}
           </ul>
@@ -205,6 +228,56 @@ export function IndiaMessagingSetup() {
 }
 
 type SectionProps = { data: Data; busy: boolean; act: (action: () => Promise<unknown>) => Promise<void> };
+
+const CERTIFICATION: Record<string, string> = {
+  untested: "Not tested",
+  fake_tested: "Tested against the provider's documented API; not yet verified on the live network",
+  live_verified: "Verified on the live network",
+};
+
+/**
+ * Where a Header's texts go and what that route can do, as the backend states it. Outbound,
+ * inbound and two-way are always spelled out: a DLT Header cannot receive a reply.
+ */
+function TransportDetails({ item, diagnostics, busy, act }: {
+  item: IndiaReadiness; diagnostics: SenderTransportDiagnostics | null; busy: boolean; act: SectionProps["act"];
+}) {
+  const transport = item.transport;
+  const sender = diagnostics?.sender ?? transport.sender ?? null;
+  const rows: Array<[string, string]> = [
+    ["Delivery provider", transport.provider && transport.outbound ? providerName(transport.provider) : "Not configured"],
+    ["Provider account", item.deliveryAccount ? `${item.deliveryAccount.name} (connected)` : "None"],
+    ...(diagnostics?.account?.region ? [["Region", diagnostics.account.region === "mumbai" ? "Mumbai (India)" : diagnostics.account.region] as [string, string]] : []),
+    ["Outbound SMS", transport.outbound ? "Supported" : "Not supported"],
+    ["Inbound SMS", transport.inbound ? "Supported" : "Not supported"],
+    ["Two-way SMS", transport.twoWay ? "Supported" : "Not supported"],
+  ];
+  if (sender) {
+    rows.push(["Sender ID on the account", sender.status === "ready" ? "Verified by Acalys"
+      : sender.actionCode ? `${providerName(transport.provider)} rejected it (${sender.actionCode.replaceAll("_", " ")}); Acalys must verify it again`
+        : sender.enabled ? `${providerName(transport.provider)} SMS setup required: Acalys verifies your Sender ID on your account` : "Sending paused"]);
+  }
+  if (diagnostics) rows.push(["Delivery reports", diagnostics.deliveryCallbacks.configured ? "Configured (a private link per message)" : "Not configured on this deployment"]);
+  if (transport.certification) rows.push(["Certification", CERTIFICATION[transport.certification] ?? transport.certification]);
+  return (
+    <div className="mt-3 rounded-lg border border-zinc-800 p-3">
+      <dl aria-label={`Delivery for ${item.header}`} className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-xs">
+        {rows.map(([label, value]) => (
+          <div key={label} className="contents">
+            <dt className="text-white/45">{label}</dt>
+            <dd className="text-white/80">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      {sender && item.endpointId ? (
+        <button type="button" className={cn(SECONDARY, "mt-2")} disabled={busy}
+          onClick={() => act(() => indiaMessagingApi.setTransportEnabled(item.endpointId!, !sender.enabled))}>
+          {sender.enabled ? "Pause sending" : "Resume sending"}
+        </button>
+      ) : null}
+    </div>
+  );
+}
 
 function PrincipalEntities({ data, busy, act }: SectionProps) {
   const [legalName, setLegalName] = useState("");
@@ -246,7 +319,7 @@ function Headers({ data, busy, act }: SectionProps) {
                 <select aria-label={`Delivery account for ${item.header}`} className={INPUT} value={account[item.id] ?? ""}
                   onChange={(event) => setAccount({ ...account, [item.id]: event.target.value })}>
                   <option value="">Delivery account…</option>
-                  {data.accounts.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.name} ({candidate.provider})</option>)}
+                  {data.accounts.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.name} ({providerName(candidate.provider)}, connected)</option>)}
                 </select>
                 <button type="button" className={SECONDARY} disabled={busy || !account[item.id]}
                   onClick={() => act(() => indiaMessagingApi.setDelivery(item.id, account[item.id]!))}>Use</button>
