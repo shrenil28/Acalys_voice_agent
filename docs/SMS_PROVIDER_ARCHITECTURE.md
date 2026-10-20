@@ -80,6 +80,38 @@ owns one binding per provider account (`messaging_provider_bindings`, 0149), ass
 it and confirms it by read-back (`messaging_endpoints.inbound_route_status`). The engine refuses a
 send from such a sender until it is confirmed, so a STOP sent to it always reaches the ledger.
 
+## Regulated senders, sender transport and unsigned reports (phase 4B)
+
+Three generic mechanisms arrived with the first India DLT provider (Exotel,
+`EXOTEL_SMS_INTEGRATION.md`). None of them names a provider or a country in the core.
+
+- **Regulatory parameters.** A capability may declare `regulatoryParameters: "india_dlt"`. Every
+  send from such a sender then carries `SmsRegulatoryParameters`: the PE's DLT Entity ID, the
+  template's DLT Template ID and its DLT category. The sender's jurisdiction gatherer resolves
+  them (`JurisdictionFactsGatherer.transportParametersTx`) at admission and again in the dispatch
+  transaction, from verified records only, never from the request. The adapter maps them onto its
+  own parameter names. Without a complete, coherent set, nothing is committed (admission) or sent
+  (dispatch). Other providers' send input is unchanged: the field is absent unless needed.
+- **Sender transport.** A capability may declare `senderTransport: "verified_configuration"`. That
+  means a sender existing only as configuration in the provider account, which no API reads back
+  (an India Header as an Exotel Sender ID). It sends only while its row in
+  `messaging_sender_transports` (0151) is operator-verified, the account is enabled for messaging,
+  the owner's switch is on, and no provider answer has proven the configuration wrong
+  (`NormalizedSmsFailure.senderTransportAction`). Readiness reports `policyReady` separately from
+  `ready`. Diagnostics are at `GET /dashboard/v1/messaging/endpoints/{id}/transport`.
+- **Unsigned delivery reports.** An adapter may declare `deliveryAuthentication: "message_token"`
+  for a provider that signs nothing. The core gives each message a random token in its callback
+  URL and keeps only its SHA-256. `MessagingIngressService.authenticateMessageTokenDelivery`
+  checks it in constant time against that message, endpoint and provider, before the adapter
+  checks the account. It is a capability, not a signature. Request logs redact the token.
+
+Applying a report is `SmsDeliveryService` (its own module), so the API's webhook routes and the
+telephony worker's `reconcileSmsStatuses` sweep (`fetchStatus`, for overdue reports) apply them
+identically. A report may name its `recipient`, and one naming another recipient is ignored. A
+failure coded `recipient_preference_blocked` writes an expiring `messaging_preference_observations`
+row, **never a consent event**. An accepted answer whose provider id another message already
+holds becomes `outcome_unknown`, never a server error and never a re-send.
+
 ## Messaging endpoints
 
 A text is sent from a **messaging endpoint**: a sending identity (`messaging_endpoints`, migration
@@ -136,8 +168,9 @@ The backend, the API and the dashboard all read this one source:
 - The dashboard shows the SMS toggle and the SMS Tool's senders based on that capability, never on
   the provider's name.
 
-The provider catalogue's `sms` boolean means "Acalys has an SMS adapter for this provider". A unit
-test keeps it in agreement with the registry.
+The provider catalogue's phone-number `sms` boolean means "a number of this provider can be an SMS
+sender". A unit test keeps it in agreement with the registry. Exotel's stays `false`: its SMS
+adapter carries India DLT Headers only, never ExoPhones.
 
 Twilio today:
 
@@ -148,6 +181,13 @@ Twilio today:
 | US      | short code             | no          | short code                             |
 | IN      | alphanumeric/DLT/long  | no          | India DLT                              |
 | other   | long code / toll-free  | yes         | `unknown` (behaviour kept from before) |
+
+Exotel today (phase 4B):
+
+| Country | Sender class | Implemented | Outbound | Inbound | Two-way | Certification |
+| ------- | ------------ | ----------- | -------- | ------- | ------- | ------------- |
+| IN      | DLT Header   | yes         | yes      | **no**  | **no**  | fake-tested   |
+| IN      | anything else | no         | —        | —       | —       | —             |
 
 MMS is not implemented anywhere: inbound media is recorded as metadata only.
 

@@ -1,10 +1,11 @@
 # India messaging compliance (DLT)
 
-Status: SMS phase 4A (2026-10-05). Covers the India DLT domain, the enforced India policy, the
-template and variable engine, the PE–Telemarketer route model and how consent fits in. **No India
-delivery provider is implemented.** Every India send is judged in full. Then it is refused with
-`INDIA_DELIVERY_PROVIDER_REQUIRED`: no message is recorded and nothing is sent. Phase 4B adds a
-provider.
+Status: SMS phase 4B (2026-10-21), building on phase 4A (2026-10-05). Covers the India DLT
+domain, the enforced India policy and its dated versions, the template and variable engine, the
+PE–Telemarketer route model, how consent and network preferences fit in, and the transport.
+**Exotel is the India domestic delivery provider** (outbound only; `EXOTEL_SMS_INTEGRATION.md`).
+A Header on any other provider's account is still judged in full and then refused with
+`INDIA_DELIVERY_PROVIDER_REQUIRED`: nothing is recorded or sent. No live text has been sent yet.
 
 Read `SMS_PROVIDER_ARCHITECTURE.md` and `SMS_CONSENT_AND_COMPLIANCE.md` first. Acalys implements
 compliance controls. It does not certify anyone's compliance, and nothing here is legal advice.
@@ -22,12 +23,28 @@ publication" as "in force".
 | Second Amendment 2025 (1 of 2025, notified 12 Feb 2025) | active | 2025-04-30 (conservative: 30 or 60 days after a February Gazette) | Categories; at most two Telemarketers; 7-day explicit service consent; 90-day consent re-acquisition wait; Header and Template deactivation after 90 days unused; more than 3 variables only with recorded justification and at least 30% fixed content; contiguous same-type variables only with justification; 30-character variables; one Template per Header; whitelisted URL/APK/OTT/callback-number scrubbing; preference scrubbing by the Access Provider |
 | Directions of 16 Feb 2023 and 12 May 2023 (variables) | transitional | — | History only. The 2025 amendment's variable rules supersede them. |
 | Direction of 18 Nov 2025 (pre-tagging) | active | 2026-02-16 (end of the logger-mode window) | Tags `#numeric#`, `#alphanumeric#` (40), `#url#`, `#urlott#`, `#cbn#`, `#email#`; a value that fails its tag is rejected |
-| Third Amendment 2026 (05 of 2026, notified 18 Sep 2026) | **future, no date** | Gazette date not verified | Nothing. It takes effect 30, 60 or 90 days after Gazette publication; until that date is verified, no provision is applied and no future policy version is registered. |
+| Third Amendment 2026 (05 of 2026, notified 18 Sep 2026): the phase 4A entry | future, no date | never | Kept exactly as phase 4A recorded it. Superseded by the three dated stages below. |
+| Third Amendment, stage 1: everything except regs 4, 6, 8(a), 18 and the Annexure | active | **2026-10-29 00:00 IST** | Schedule II Note-3: BLOCK PROMO blocks promotional content only, so a preference refusal holds back promotional texts only (policy `2026-10-29.1`). The new consent, explicit-consent and service definitions (reg 2) change no Acalys gate: the 7-day explicit-consent validity is already enforced, and the Consent Register is not readable by Acalys. |
+| Third Amendment, stage 2: regs 4, 6, 8(a), 18 | active | **2026-11-28 00:00 IST** | No SMS rule change. 8(a) (misused Header or Template suspended within six hours, plus Sender remediation) is Access Provider procedure; a suspended Header or Template is already refused. 6 (VNO interfaces) binds Access Providers. |
+| Third Amendment, stage 2: regs 4 and 18 | active, **voice** | 2026-11-28 00:00 IST | Nothing for SMS. Reg 4 (declare A2P calls and CLI ranges to the OAP in advance) affects Acalys **outbound voice** and is owed separately. Reg 18 is an A2P call termination charge. |
+| Third Amendment, Annexure | active | **2026-12-28 00:00 IST** | No SMS rule change. Reg 9(a) (appeals) and reg 11 (complaint corroboration; a template in a wrong category is blacklisted, and five in ninety days suspend the Sender) are Access Provider procedure; a blacklisted template is already refused. |
 | Press Release 119/2026 | future, **voice** | — | Nothing. The 140xx and 1600xx/1601xx series are voice numbering, never SMS rules. |
 
-To activate the Third Amendment, verify its Gazette date and record it on the source. Add the
-dated requirements and a new policy version with its own `effectiveFrom`. Never edit a version that
-has already shipped.
+The Third Amendment's commencement is counted from its Gazette publication: Gazette of India,
+Extraordinary, Part III Section 4, 28 September 2026, `CG-DL-E-28092026-276548`. The phase brief
+supplied that date and identifier; the TRAI PDF of 18 September 2026 is the "to be published"
+copy, so neither appears in it. Each stage starts at 00:00 IST, which is 18:30 UTC the day
+before, and is evaluated by the database's clock. Tests pin each boundary to the minute.
+
+**Policy versions** (never edited once shipped; the registry picks the latest version that has started):
+
+| Version | From (IST) | Adds |
+| --- | --- | --- |
+| `2026-10-05.1` | 5 Oct 2026 | Phase 4A |
+| `2026-10-21.1` | 21 Oct 2026 | Preference hold: a refusal a provider reported holds back promotional and explicit-consent service texts in its category for the observation's lifetime (owner decision: 7 days) |
+| `2026-10-29.1` | 29 Oct 2026 | Third Amendment stage 1: the hold applies to promotional texts only |
+
+Stage 2 and the Annexure add no version, because they change no SMS rule Acalys applies.
 
 ## Records
 
@@ -71,8 +88,14 @@ Indian recipients under the enforced policy (`INDIA_HEADER_REQUIRED`).
 A Header becomes a sender when the business names one of its own provider accounts. The resulting
 messaging endpoint has kind `alphanumeric`, country `IN`, sender class `dlt_header`, and no phone
 number. It is outbound only: India two-way messaging is not offered. Its provider is the account's
-provider. While no adapter can deliver India DLT traffic for that provider, the policy's declared
-missing transport applies (below).
+provider.
+
+- On **Exotel** (phase 4B), the Header uses the organization's existing Exotel connection. It sends
+  only once an Acalys operator has verified its Sender ID on that account
+  (`messaging_sender_transports`, `transport-verify`). Until then readiness is `action_required`
+  with `policyReady: true`, and sends are refused with `SMS_SENDER_TRANSPORT_NOT_READY`.
+- On any **other** provider, there is no India DLT adapter, so the policy's declared missing
+  transport applies (below).
 
 ## The send path
 
@@ -94,9 +117,19 @@ exclusive. The generic core knows no country:
 4. The engine decides. During a preflight it skips only the capability and binding checks, never
    suppression or policy.
 5. Then the organization's SMS policy (switch, destinations, cap).
-6. If allowed and in preflight: `409 INDIA_DELIVERY_PROVIDER_REQUIRED`. The transaction rolls back,
-   so no message, no reservation and no decision row is kept. Refusals are recorded as decisions,
-   as for every send.
+6. If allowed and in preflight: `409 INDIA_DELIVERY_PROVIDER_REQUIRED` (no India DLT adapter for the
+   provider) or `409 SMS_SENDER_TRANSPORT_NOT_READY` (Exotel, but the Sender ID is not verified).
+   The transaction rolls back, so no message, no reservation and no decision row is kept. Refusals
+   are recorded as decisions, as for every send.
+7. Otherwise, the sender's regulated identities must exist, or the send is refused with
+   `409 SMS_SENDER_REGISTRATION_INCOMPLETE`. These are the PE's DLT Entity ID and the template's
+   DLT Template ID, gathered by `IndiaFactsGatherer.transportParametersTx` from this Header's own
+   PE and template. The message is then recorded as `requested`.
+8. At dispatch, all of it is judged again: the policy, the transport (verified, enabled, no
+   provider-proven mismatch) and the identities. The provider receives only what the dispatch
+   transaction read. A PE suspended, a Header disabled, a template inactive, consent revoked, a
+   route blocked, a chain invalidated or a transport switched off in between stops the text,
+   unsent.
 
 The India policy (`in-sms@2026-10-05.1`, in effect from 00:00 IST 5 Oct 2026) checks, upstream first:
 
@@ -122,6 +155,17 @@ Preferences (DND categories) are held and scrubbed by the Access Provider. Acaly
 recipient "allows" a category. An allowed decision carries
 `india_preference_scrubbed_by_access_provider`.
 
+**Preference refusals (phase 4B).** When a provider reports that the network refused a text for
+the recipient's preference (Exotel `failed-dnd`, 23005), Acalys fails the message with
+`recipient_preference_blocked`. It records one row in `messaging_preference_observations`:
+recipient, the refused text's category, provider, provider code, observed time, and an expiry
+seven days later. **It writes no consent event.** A DND refusal is not the recipient telling the
+organization to stop. From version `2026-10-21.1`, an unexpired observation holds back further
+texts in the same category to that recipient (`INDIA_RECIPIENT_PREFERENCE_BLOCKED`). That covers
+promotional and explicit-consent service texts until 28 October, and promotional only from 29
+October. It never covers transactional, implicit-service or government texts. Once the
+observation expires, nothing is assumed.
+
 **No compliance fallback.** A missing domestic route is never answered with an international one,
 a US number, or another provider's sender. A US sender texting an Indian number is refused with
 `INDIA_HEADER_REQUIRED`.
@@ -133,9 +177,10 @@ and so on). `details.requirement` carries the India code (`india-requirement-cod
 `INDIA_TEMPLATE_VARIABLE_MISSING/INVALID/TYPE_MISMATCH`, `INDIA_TEMPLATE_RESOURCE_NOT_WHITELISTED`,
 `INDIA_CONSENT_REQUIRED`, `INDIA_CONSENT_REACQUISITION_WAIT`,
 `INDIA_TELEMARKETER_CHAIN_REQUIRED/PENDING`, `INDIA_ROUTE_REQUIRED/NOT_READY`,
-`INDIA_FREEFORM_SMS_NOT_ALLOWED`. `INDIA_DELIVERY_PROVIDER_REQUIRED` is the top-level code for the
-missing transport. `INDIA_RECIPIENT_PREFERENCE_BLOCKED` is reserved for a provider that reports a
-preference refusal (phase 4B). Acalys never fabricates DND state.
+`INDIA_FREEFORM_SMS_NOT_ALLOWED`, `INDIA_RECIPIENT_PREFERENCE_BLOCKED`.
+`INDIA_DELIVERY_PROVIDER_REQUIRED` and `SMS_SENDER_TRANSPORT_NOT_READY` are the top-level codes
+for a missing or unverified transport. Acalys never fabricates DND state: an observation exists
+only when a provider reported one.
 
 **The SMS Tool and the model.** A model may at most choose among registered templates and supply
 values (a later Tool feature). It never writes the final body. Today's SMS Tool sends free-form
@@ -181,12 +226,19 @@ metadata holds identities and counts only, never template text, values, numbers 
 - `india-route --status ready` verifies a route.
 - `india-resource --verification manual_verified` verifies a whitelist entry.
 - `india-header-activity` and `india-template-activity` record DLT activity states.
+- `transport-verify --verified yes --account-messaging enabled` verifies a Header's Sender ID on
+  its provider account (phase 4B).
 
 Every change names `--by` and is audited.
 
-**Readiness** is never "ready" without a transport. When a Header's PE, Header, chain and route
-are all met, it reads `blocked` with `delivery_provider_not_implemented`. The dashboard shows this
-as "Delivery provider not configured".
+**Readiness** is never "ready" without a transport. `policyReady` is the policy alone. On a provider
+with no India DLT adapter, a Header whose records are all met reads `blocked` with
+`delivery_provider_not_implemented` ("Delivery provider not configured"). On Exotel it reads
+`action_required` until the Sender ID is verified ("Exotel setup action required"), and then `ready`
+("Messaging ready"). Readiness also reports the delivery account and the transport: provider,
+outbound, inbound (`false`), two-way (`false`), delivery receipts and certification. Diagnostics
+are at `GET /dashboard/v1/messaging/endpoints/{id}/transport`. The requirements endpoint lists the
+India DLT delivery providers and the policy version in effect.
 
 ## Dashboard
 
@@ -197,17 +249,22 @@ as "Delivery provider not configured".
 - a structured template editor: fixed text and tagged slots, checked by the backend as they change;
 - template preview with values, marked "Not sent";
 - the Telemarketer chain and route;
-- each Header's readiness checklist.
+- each Header's readiness checklist, and its delivery: provider, the existing account and its
+  region, Sender ID verification, delivery reports, certification, and always "Outbound SMS:
+  Supported / Inbound SMS: Not supported / Two-way SMS: Not supported". The owner can pause and
+  resume a Header's sending. No reply keyword is shown, because a Header cannot receive one.
 
 It offers "Mark as filed on DLT", never "approve".
 
-## Not done (phase 4B and later)
+## Not done
 
-- An India delivery provider and its adapter, DLT error mapping, and preference refusals.
 - India inbound and two-way messaging.
-- Consent seeking through 127xxx. A consent-seeking flow needs the provider.
+- Consent seeking through 127xxx.
 - Explicit-consent templates from the dashboard. The API supports them; the dashboard points to
   support.
-- Model-selected templates in the SMS Tool.
-- The Third Amendment 2026, once its Gazette date is verified.
-- Live certification with a real DLT registration.
+- Model-selected templates in the SMS Tool. From a Header, the Tool still fails with
+  `sms_template_required`.
+- Bulk and scheduled campaign sending; India provider failover; a second India domestic provider.
+- The Third Amendment's A2P voice-call declaration (reg 4, from 28 Nov 2026) for Acalys outbound
+  voice.
+- Live certification with a real DLT registration (run-book in `EXOTEL_SMS_INTEGRATION.md`).
