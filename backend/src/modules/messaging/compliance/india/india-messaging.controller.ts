@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Header, HttpCode, Param, Patch, Post, Query, UseGuards } from "@nestjs/common";
+import { Body, Controller, Delete, Get, Header, HttpCode, Inject, Param, Patch, Post, Query, UseGuards } from "@nestjs/common";
 import { ApiTags } from "@nestjs/swagger";
 import { z } from "zod";
 import { CurrentPrincipal, CurrentRequestId, RequirePermissions, type Principal } from "../../../../common/http/request-context.js";
@@ -6,7 +6,12 @@ import { DashboardOriginGuard } from "../../../../common/security/dashboard-orig
 import { PermissionGuard } from "../../../../common/security/permission.guard.js";
 import { parseWith } from "../../../../common/validation/zod.js";
 import { SessionAuthGuard } from "../../../auth/session-auth.guard.js";
-import { INDIA_POLICY_ID, INDIA_POLICY_VERSION } from "../policies/india-messaging-policy.js";
+import { databaseAuthorityNow } from "../../../../common/db/authority-time.js";
+import { Database } from "../../../../common/db/database.js";
+import { SmsProviderRegistry } from "../../sms-provider-registry.js";
+import { JurisdictionPolicyRegistry } from "../jurisdiction-policy.js";
+import { MESSAGING_POLICY_REGISTRY } from "../messaging-compliance.engine.js";
+import { INDIA_POLICY_ID } from "../policies/india-messaging-policy.js";
 import { INDIA_MESSAGING_POLICY_SOURCES } from "../policies/india-policy-sources.js";
 import {
   AllowedResourceSchema, ConsentTemplatePatchSchema, ConsentTemplateSchema, ContentTemplatePatchSchema, ContentTemplateSchema,
@@ -32,23 +37,38 @@ const TemplateListSchema = z.object({ headerId: z.string().trim().regex(/^inhd_[
 @Controller("dashboard/v1/messaging/india")
 @UseGuards(DashboardOriginGuard, SessionAuthGuard, PermissionGuard)
 export class IndiaMessagingController {
-  constructor(private readonly india: IndiaMessagingService) {}
+  constructor(
+    private readonly india: IndiaMessagingService,
+    private readonly database: Database,
+    private readonly providers: SmsProviderRegistry,
+    @Inject(MESSAGING_POLICY_REGISTRY) private readonly policies: JurisdictionPolicyRegistry,
+  ) {}
 
   /** What the India policy requires, the dated sources it rests on, and what is not offered yet. */
   @Get("requirements")
   @RequirePermissions("phone_number:read")
   @Header("Cache-Control", "private, no-store")
-  requirements() {
+  async requirements() {
+    // The version in effect by the database's clock: dated versions start on their own (SMS phase 4B).
+    const policy = this.policies.resolve("IN", await databaseAuthorityNow(this.database.db));
+    // Every provider with an implemented India DLT Header transport, as its capabilities state it.
+    const deliveryProviders = this.providers.list().flatMap((adapter) => {
+      const capabilities = adapter.getCapabilities({ provider: adapter.provider, country: "IN", senderClass: "dlt_header" });
+      return capabilities.implemented ? [{
+        provider: adapter.provider, outbound: capabilities.outbound, inbound: capabilities.inbound, twoWay: capabilities.twoWay,
+        deliveryReceipts: capabilities.deliveryReceipts, certification: capabilities.certification,
+      }] : [];
+    });
     return {
-      policy: { id: INDIA_POLICY_ID, version: INDIA_POLICY_VERSION, enforcement: "enforced" },
+      policy: { id: policy?.metadata.id ?? INDIA_POLICY_ID, version: policy?.metadata.version ?? null, enforcement: policy?.metadata.enforcement ?? "enforced" },
       route: { domestic: ["india_principal_entity", "india_header", "india_content_template", "india_telemarketer_chain", "india_route", "delivery_provider"] },
-      // No India delivery provider is integrated yet: compliant sends stop at INDIA_DELIVERY_PROVIDER_REQUIRED.
-      deliveryProviders: [],
+      // A Header on any other provider's account still stops at INDIA_DELIVERY_PROVIDER_REQUIRED.
+      deliveryProviders,
       inbound: "not_supported",
       sources: INDIA_MESSAGING_POLICY_SOURCES.map((source) => ({
         id: source.id, authority: source.authority, title: source.title, sourceUrl: source.sourceUrl, status: source.status,
         applicability: source.applicability, publishedAt: source.publicationDate?.toISOString() ?? null,
-        effectiveFrom: source.effectiveFrom?.toISOString() ?? null, requirementIds: source.requirementIds,
+        effectiveFrom: source.effectiveFrom?.toISOString() ?? null, gazetteDate: source.gazetteDate?.toISOString() ?? null, requirementIds: source.requirementIds,
       })),
     };
   }

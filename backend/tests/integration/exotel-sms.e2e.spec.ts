@@ -156,6 +156,14 @@ describe.sequential("Exotel India DLT transport (SMS phase 4B)", () => {
   beforeEach(() => { us.sends.length = 0; us.next = null; });
 
   describe("before the Exotel sender is verified", () => {
+    it("lists Exotel as India's delivery provider, outbound only, and the policy version in effect", async () => {
+      const requirements = (await api("GET", "/messaging/india/requirements")).json();
+      expect(requirements.deliveryProviders).toEqual([{ provider: "exotel", outbound: true, inbound: false, twoWay: false, deliveryReceipts: true, certification: "fake_tested" }]);
+      expect(requirements.policy).toMatchObject({ id: "in-sms", enforcement: "enforced" });
+      expect(requirements.policy.version).toMatch(/^2026-10-(21|29)\.1$/);
+      expect(requirements.inbound).toBe("not_supported");
+    });
+
     it("is policy ready, not messaging ready: the sender's Exotel configuration is what remains", async () => {
       const readiness = (await api("GET", "/messaging/india/readiness")).json();
       const item = readiness.items.find((entry: { headerId: string }) => entry.headerId === ids.header);
