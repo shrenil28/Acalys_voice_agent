@@ -3,6 +3,7 @@ import type { MessagingBindingPort } from "./messaging-binding.port.js";
 import type { SmsCapabilityContext, SmsProviderCapabilities } from "./sms-capabilities.js";
 import type {
   MessagingEndpointRef, NormalizedDeliveryEvent, NormalizedInboundSms, NormalizedSmsPriceResult, ProviderSendResult,
+  SmsRegulatoryParameters,
 } from "./sms-domain.js";
 
 /**
@@ -42,9 +43,20 @@ export type ProviderSmsSendInput = {
   readonly credentials: TelephonyProviderCredentials | null;
   readonly from: Pick<MessagingEndpointRef, "kind" | "address" | "providerResourceId">;
   readonly to: string;
+  /** The final text, sent exactly as given: a rendered template is never trimmed or rewritten. */
   readonly body: string;
   /** Where the provider should report delivery; built by the core from `deliveryCallbackPath`. */
   readonly statusCallbackUrl: string | null;
+  /**
+   * The regulated identities the sender's capabilities require (`regulatoryParameters`), resolved
+   * by the core from verified records; null for every other send.
+   */
+  readonly regulatory?: SmsRegulatoryParameters | null;
+};
+
+export type ProviderSmsStatusInput = {
+  readonly credentials: TelephonyProviderCredentials | null;
+  readonly providerMessageId: string;
 };
 
 export type ProviderSmsPriceInput = {
@@ -68,13 +80,26 @@ export interface SmsProviderAdapter {
 
   send(input: ProviderSmsSendInput): Promise<ProviderSendResult>;
   fetchPrice?(input: ProviderSmsPriceInput): Promise<NormalizedSmsPriceResult>;
+  /**
+   * The provider's own current record of one sent message, as a delivery event, for a message
+   * whose report is overdue; null when the provider has no such message or cannot say yet.
+   */
+  fetchStatus?(input: ProviderSmsStatusInput): Promise<NormalizedDeliveryEvent | null>;
+
+  /**
+   * How a delivery report proves it is the provider's: by the provider's own signature (the
+   * default), or -- for a provider that signs nothing -- by a random per-message token Acalys put
+   * in the callback URL (`message_token`), whose hash the core keeps and checks.
+   */
+  readonly deliveryAuthentication?: "provider_signature" | "message_token";
 
   /**
    * The route path a delivery report for this message should come back to, or null when the
    * provider reports delivery some other way. Provider routes differ (signature schemes and path
-   * shapes), which is why the adapter, not the core, names them.
+   * shapes), which is why the adapter, not the core, names them. `token` is the message's callback
+   * token for `message_token` providers, and absent otherwise.
    */
-  deliveryCallbackPath(endpoint: MessagingEndpointRef, messageId: string): string | null;
+  deliveryCallbackPath(endpoint: MessagingEndpointRef, messageId: string, token?: string): string | null;
 
   getCapabilities(context: SmsCapabilityContext): SmsProviderCapabilities;
 

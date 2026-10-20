@@ -1,9 +1,10 @@
+import { randomBytes } from "node:crypto";
 import { Injectable } from "@nestjs/common";
 import { and, desc, eq, isNull, lt, sql, type SQL } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
 import { isPostgresConstraint } from "../../common/db/postgres-error.js";
 import {
-  calls, phoneNumbers, runtimeSessions, smsMessages, type SmsMessageState,
+  calls, messagingPreferenceObservations, phoneNumbers, runtimeSessions, smsMessages, type SmsMessageState,
 } from "../../common/db/schema.js";
 import { ApiError, Errors } from "../../common/errors/api-error.js";
 import { emitPlatformEvent } from "../../common/events/outbox-emitter.js";
@@ -13,8 +14,13 @@ import { env } from "../../config/env.js";
 import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
 import { reserveSmsSendTx } from "../telephony/outbound/outbound-calling-policy.js";
 import {
-  activeEndpointByAddress, endpointById, endpointCapabilities, endpointCredentials, endpointForNumber, numberSmsCapabilities,
+  activeEndpointByAddress, endpointById, endpointCapabilities, endpointCountry, endpointCredentials, endpointForNumber, numberSmsCapabilities,
 } from "./messaging-endpoints.js";
+import {
+  markSenderTransportActionTx, recordSenderTransportAcceptedTx, SENDER_TRANSPORT_NOT_READY, senderTransportTx,
+} from "./messaging-sender-transport.js";
+import { e164Country } from "./sms-capabilities.js";
+import type { SmsProviderAdapter } from "./sms-provider-adapter.js";
 import { classifyInboundText } from "./compliance/inbound-commands.js";
 import type { TemplateUse } from "./compliance/compliance-domain.js";
 import { ComplianceRefusal, complianceError, MessagingComplianceService, type OutboundIntent } from "./compliance/messaging-compliance.service.js";
@@ -22,11 +28,12 @@ import { MessagingConsentService } from "./compliance/messaging-consent.service.
 import type { MessagingPurpose } from "./compliance/messaging-purpose.js";
 import { ConservativeRevocationDetector, type RevocationDetector } from "./compliance/revocation-detector.js";
 import {
-  SMS_ERROR, SMS_FAILURE_RECIPIENT_OPTED_OUT,
+  SMS_ERROR, SMS_FAILURE_RECIPIENT_OPTED_OUT, SMS_FAILURE_RECIPIENT_PREFERENCE_BLOCKED,
   type MessagingEndpointRef, type NormalizedDeliveryEvent, type NormalizedDeliveryState, type NormalizedInboundSms,
-  type ProviderSendResult,
+  type NormalizedSmsFailure, type ProviderSendResult, type SmsRegulatoryParameters,
 } from "./sms-domain.js";
 import { MessageTemplateRegistry, type RenderedTemplate } from "./message-templates.js";
+import { numericCode, rowState, SmsDeliveryService } from "./sms-delivery.service.js";
 import { smsSegments } from "./sms-encoding.js";
 import { SmsProviderNotImplementedError, SmsProviderRegistry } from "./sms-provider-registry.js";
 
@@ -52,21 +59,6 @@ const TOOL_REFUSALS: Readonly<Record<string, string>> = {
   EMERGENCY_NUMBER_REFUSED: "sms_destination_not_allowed",
   VALIDATION_ERROR: "sms_destination_not_allowed",
 };
-
-/** How far along a message is; a report that is not further along is a duplicate or out of order. */
-const RANK: Readonly<Record<SmsMessageState, number>> = {
-  requested: 0, outcome_unknown: 0, queued: 1, sent: 2, delivered: 3, undelivered: 3, failed: 3, received: 3,
-};
-
-/** A normalized state as a row state; `unknown` is not one, and is ignored by the caller. */
-function rowState(state: NormalizedDeliveryState | undefined): SmsMessageState {
-  return state === undefined || state === "unknown" ? "queued" : state;
-}
-
-/** A provider code as the integer `carrier_error_code` column holds it, when it is numeric. */
-function numericCode(code: string | undefined): number | null {
-  return code !== undefined && /^[1-9][0-9]{0,5}$/.test(code) ? Number(code) : null;
-}
 
 /** The message as the API returns it. Numbers are the organization's own data; the body until purged. */
 export function presentSmsMessage(row: Row) {
@@ -125,6 +117,13 @@ function templateUse(rendered: RenderedTemplate | null): TemplateUse | null {
 /** The failure code of a text the compliance gate stopped at dispatch, for any reason but opt-out. */
 export const SMS_FAILURE_COMPLIANCE_BLOCKED = "compliance_blocked";
 
+/** A text stopped at dispatch because its sender's provider configuration is not verified (SMS phase 4B). */
+export const SMS_FAILURE_SENDER_TRANSPORT_NOT_READY = "sender_transport_not_ready";
+/** A text stopped at dispatch because its sender's regulated identities are incomplete (SMS phase 4B). */
+export const SMS_FAILURE_SENDER_REGISTRATION_INCOMPLETE = "sender_registration_incomplete";
+/** The public error for the same, at admission: nothing is committed. */
+export const SMS_SENDER_REGISTRATION_INCOMPLETE = "SMS_SENDER_REGISTRATION_INCOMPLETE";
+
 /**
  * SMS on organization endpoints: send, delivery reports, inbound, opt-out (T7 4a/4b, phase 1).
  *
@@ -162,6 +161,7 @@ export class MessagingService {
     private readonly compliance: MessagingComplianceService,
     private readonly consent: MessagingConsentService,
     private readonly templates: MessageTemplateRegistry,
+    private readonly delivery: SmsDeliveryService,
   ) {}
 
   /**
@@ -221,6 +221,13 @@ export class MessagingService {
         if (!verdict.decision.allowed) throw new ComplianceRefusal(verdict, intent);
         // Judged in full and allowed, but no provider can carry it yet: refused, nothing written.
         if (missingTransport) throw new TransportPreflightRefusal(new ApiError(409, missingTransport.code, missingTransport.message, { provider: endpoint.provider }));
+        // A sender whose provider needs regulated identities on every text: they must exist, from
+        // the sender's verified records, before anything is committed (they are read again at dispatch).
+        if (endpointCapabilities(this.providers, endpoint).regulatoryParameters
+          && !(await this.compliance.transportParametersTx(tx, endpoint, template?.id ?? null))) {
+          throw new TransportPreflightRefusal(new ApiError(409, SMS_SENDER_REGISTRATION_INCOMPLETE,
+            "This sender's registered identities, which its provider must carry on every text, are incomplete. Nothing was sent.", {}));
+        }
         // A template that rendered with no body cannot have been allowed; never send an empty text.
         if (rendered && rendered.body === null) throw new ApiError(503, "SMS_COMPLIANCE_POLICY_UNAVAILABLE", "Messaging policy could not be evaluated, so nothing was sent.", {});
         const [row] = await tx.insert(smsMessages).values({
@@ -243,7 +250,7 @@ export class MessagingService {
           requestHash,
         }).returning();
         await this.compliance.recordTx(tx, verdict, intent, { ...reference, messageId: row!.id });
-        await this.emitStatusTx(tx, row!);
+        await this.delivery.emitStatusTx(tx, row!);
         return { row: row!, replay: false, endpoint, template };
       });
     } catch (error) {
@@ -261,12 +268,12 @@ export class MessagingService {
     const { row, endpoint, template } = committed;
     // Dispatch: decided again, from the endpoint as it is now. Whatever changed since admission --
     // a STOP, the sender turned off, a registration suspended -- stops the text here, unsent.
-    const stopped = await this.dispatchGate(row, endpoint, purpose, row.body!, template, reference.origin);
-    if (stopped) return presentSmsMessage(stopped);
     const adapter = this.providers.get(endpoint.provider);
+    const dispatch = await this.dispatchGate(row, endpoint, purpose, row.body!, template, reference.origin, adapter);
+    if ("stopped" in dispatch) return presentSmsMessage(dispatch.stopped);
     const credentials = await endpointCredentials(this.database.db, this.credentials, adapter, endpoint);
     if (credentials === null) return presentSmsMessage(await this.settleSend(row, { type: "credentials" }));
-    const callbackPath = adapter.deliveryCallbackPath(endpoint, row.id);
+    const callbackPath = adapter.deliveryCallbackPath(endpoint, row.id, dispatch.callbackToken ?? undefined);
     let outcome: ProviderSendResult;
     try {
       outcome = await adapter.send({
@@ -275,6 +282,8 @@ export class MessagingService {
         to: row.counterpartNumber,
         body: row.body!,
         statusCallbackUrl: callbackPath ? `${base}${callbackPath}` : null,
+        // Only for a sender whose capabilities need them: every other send is exactly as before.
+        ...(dispatch.regulatory ? { regulatory: dispatch.regulatory } : {}),
       });
     } catch {
       outcome = { type: "outcome_unknown" };
@@ -426,50 +435,9 @@ export class MessagingService {
     return presentSmsMessage(row);
   }
 
-  /**
-   * A verified, normalized delivery report for one of this organization's outbound messages.
-   * Moves the message forward only; learns the provider's id if the send's own answer was lost.
-   */
-  async applyDeliveryEvent(input: {
-    orgId: string;
-    endpointId: string;
-    messageId: string;
-    event: NormalizedDeliveryEvent;
-  }): Promise<"applied" | "ignored"> {
-    const event = input.event;
-    if (event.state === "unknown") return "ignored";
-    const next: SmsMessageState = event.state;
-    return this.database.db.transaction(async (tx) => {
-      const [row] = await tx.select().from(smsMessages).where(and(
-        eq(smsMessages.orgId, input.orgId), eq(smsMessages.id, input.messageId),
-        eq(smsMessages.endpointId, input.endpointId), eq(smsMessages.direction, "outbound"),
-        eq(smsMessages.provider, event.provider),
-      )).limit(1).for("update");
-      // A report naming another message's provider id is not about this one.
-      if (!row || (row.providerMessageId !== null && row.providerMessageId !== event.providerMessageId)) return "ignored";
-      const further = RANK[next] > RANK[row.state] || (row.state === "outcome_unknown" && RANK[next] >= 1);
-      const learnsId = row.providerMessageId === null;
-      if (!further && !learnsId) return "ignored";
-      const failed = next === "failed" || next === "undelivered";
-      const providerCode = event.failure?.providerCode;
-      const [updated] = await tx.update(smsMessages).set({
-        ...(learnsId ? { providerMessageId: event.providerMessageId } : {}),
-        ...(further ? {
-          state: next,
-          ...(failed ? {
-            failureCode: event.failure?.code ?? "delivery_failed",
-            carrierErrorCode: numericCode(providerCode),
-            providerErrorCode: providerCode ?? null,
-          } : {}),
-          ...(next === "sent" || next === "delivered" ? { sentAt: row.sentAt ?? sql`clock_timestamp()` } : {}),
-          ...(next === "delivered" ? { deliveredAt: sql`clock_timestamp()` } : {}),
-        } : {}),
-        updatedAt: sql`clock_timestamp()`,
-      }).where(eq(smsMessages.id, row.id)).returning();
-      if (event.failure?.code === SMS_FAILURE_RECIPIENT_OPTED_OUT) await this.recordProviderRevocationTx(tx, row);
-      if (further) await this.emitStatusTx(tx, updated!);
-      return "applied";
-    });
+  /** A verified, normalized delivery report (see `SmsDeliveryService.applyDeliveryEvent`). */
+  applyDeliveryEvent(input: Parameters<SmsDeliveryService["applyDeliveryEvent"]>[0]): Promise<"applied" | "ignored"> {
+    return this.delivery.applyDeliveryEvent(input);
   }
 
   /**
@@ -589,6 +557,11 @@ export class MessagingService {
       throw new ApiError(409, SMS_ERROR.providerUnavailable, "SMS is not available for this endpoint's provider.");
     }
     if (!capabilities.outbound) throw new ApiError(409, SMS_ERROR.outboundUnsupported, "This endpoint cannot send texts.");
+    if (capabilities.senderTransport === "verified_configuration" && (await senderTransportTx(tx, orgId, endpoint.id)).status !== "ready") {
+      // The provider can carry this kind of sender, but this one's configuration in the account is
+      // not verified (or was proven wrong): judged in full, then refused, never sent.
+      return { endpoint, missingTransport: { code: SENDER_TRANSPORT_NOT_READY, message: "This sender's delivery setup with its provider is not verified yet. Nothing was sent." } };
+    }
     return { endpoint, missingTransport: null };
   }
 
@@ -603,6 +576,21 @@ export class MessagingService {
   }
 
   private async settleSend(row: Row, result: ProviderSendResult | { type: "credentials" }): Promise<Row> {
+    try {
+      return await this.settleSendOnce(row, result);
+    } catch (error) {
+      // The provider named an id another message already holds (SMS phase 4B: not every provider
+      // documents its ids as unique across accounts). The text was accepted, but this answer cannot be
+      // recorded against it: it is `outcome_unknown` -- never sent again -- rather than left
+      // `requested` behind a server error.
+      if (result.type === "accepted" && isPostgresConstraint(error, "23505", "sms_messages_provider_identity_idx")) {
+        return this.settleSendOnce(row, { type: "outcome_unknown", reason: "provider_id_conflict" });
+      }
+      throw error;
+    }
+  }
+
+  private async settleSendOnce(row: Row, result: ProviderSendResult | { type: "credentials" }): Promise<Row> {
     return this.database.db.transaction(async (tx) => {
       let change: Partial<typeof smsMessages.$inferInsert>;
       if (result.type === "credentials") {
@@ -623,8 +611,11 @@ export class MessagingService {
       // Scoped to `requested`: a delivery report that raced ahead of this answer already said more.
       const [updated] = await tx.update(smsMessages).set({ ...change, updatedAt: sql`clock_timestamp()` })
         .where(and(eq(smsMessages.id, row.id), eq(smsMessages.state, "requested"))).returning();
-      if (result.type === "refused" && result.failure.code === SMS_FAILURE_RECIPIENT_OPTED_OUT) await this.recordProviderRevocationTx(tx, row);
-      if (updated) await this.emitStatusTx(tx, updated);
+      if (result.type === "refused" && result.failure.code === SMS_FAILURE_RECIPIENT_OPTED_OUT) await this.delivery.recordProviderRevocationTx(tx, row);
+      if (result.type === "refused") await this.delivery.recordFailureEffectsTx(tx, row, result.failure, row.provider);
+      // A no-op for a sender without a transport row.
+      if (result.type === "accepted" && row.endpointId) await recordSenderTransportAcceptedTx(tx, row.orgId, row.endpointId);
+      if (updated) await this.delivery.emitStatusTx(tx, updated);
       return updated ?? (await tx.select().from(smsMessages).where(eq(smsMessages.id, row.id)).limit(1))[0]!;
     });
   }
@@ -644,14 +635,6 @@ export class MessagingService {
     }));
   }
 
-  /** A provider refused a send as unsubscribed: the recipient's carrier said so, for every provider. */
-  private async recordProviderRevocationTx(tx: Transaction, row: Row): Promise<void> {
-    await this.consent.recordObservedTx(tx, {
-      orgId: row.orgId, recipient: row.counterpartNumber, kind: "revoked", source: "provider",
-      endpointId: row.endpointId, sourceMessageId: row.id,
-    });
-  }
-
   /**
    * The dispatch-time decision, in its own short transaction just before the provider is asked.
    * Refused: the message fails unsent (`recipient_opted_out`, or `compliance_blocked`) with the
@@ -659,28 +642,39 @@ export class MessagingService {
    */
   private async dispatchGate(
     row: Row, admitted: MessagingEndpointRef, purpose: MessagingPurpose, body: string, template: TemplateUse | null, origin: "api" | "tool",
-  ): Promise<Row | null> {
+    adapter: SmsProviderAdapter,
+  ): Promise<{ stopped: Row } | { regulatory: SmsRegulatoryParameters | null; callbackToken: string | null }> {
     return this.database.db.transaction(async (tx) => {
       const endpoint = (await endpointById(tx, row.orgId, admitted.id)) ?? { ...admitted, active: false };
       const intent: OutboundIntent = { orgId: row.orgId, endpoint, recipient: row.counterpartNumber, purpose, body, template };
       const verdict = await this.compliance.evaluateTx(tx, intent, "dispatch");
-      if (verdict.decision.allowed) return null;
-      await this.compliance.recordTx(tx, verdict, intent, { origin, messageId: row.id, requestKeyHash: row.idempotencyKeyHash });
-      const failureCode = verdict.decision.code === "RECIPIENT_SUPPRESSED" ? SMS_FAILURE_RECIPIENT_OPTED_OUT : SMS_FAILURE_COMPLIANCE_BLOCKED;
-      const [updated] = await tx.update(smsMessages).set({ state: "failed", failureCode, updatedAt: sql`clock_timestamp()` })
-        .where(and(eq(smsMessages.id, row.id), eq(smsMessages.state, "requested"))).returning();
-      if (updated) await this.emitStatusTx(tx, updated);
-      // Gone entirely (its sender was deleted with its messages): nothing to send, nothing to show but what was admitted.
-      return updated ?? (await tx.select().from(smsMessages).where(eq(smsMessages.id, row.id)).limit(1))[0] ?? { ...row, state: "failed", failureCode };
-    });
-  }
-
-  private async emitStatusTx(tx: Transaction, row: Row): Promise<void> {
-    await emitPlatformEvent(tx, {
-      orgId: row.orgId,
-      type: "sms_message.status_changed",
-      aggregateId: row.id,
-      payload: { id: row.id, phoneNumberId: row.phoneNumberId, endpointId: row.endpointId, state: row.state, failureCode: row.failureCode },
+      const fail = async (failureCode: string) => {
+        const [updated] = await tx.update(smsMessages).set({ state: "failed", failureCode, updatedAt: sql`clock_timestamp()` })
+          .where(and(eq(smsMessages.id, row.id), eq(smsMessages.state, "requested"))).returning();
+        if (updated) await this.delivery.emitStatusTx(tx, updated);
+        // Gone entirely (its sender was deleted with its messages): nothing to send, nothing to show but what was admitted.
+        return { stopped: updated ?? (await tx.select().from(smsMessages).where(eq(smsMessages.id, row.id)).limit(1))[0] ?? { ...row, state: "failed" as const, failureCode } };
+      };
+      if (!verdict.decision.allowed) {
+        await this.compliance.recordTx(tx, verdict, intent, { origin, messageId: row.id, requestKeyHash: row.idempotencyKeyHash });
+        return fail(verdict.decision.code === "RECIPIENT_SUPPRESSED" ? SMS_FAILURE_RECIPIENT_OPTED_OUT : SMS_FAILURE_COMPLIANCE_BLOCKED);
+      }
+      // Transport, judged again from the sender as it is now: a sender whose configuration was
+      // proven wrong or switched off since admission, or whose verified identities are gone, stops
+      // here, unsent -- and never goes out through any other provider.
+      const capabilities = endpointCapabilities(this.providers, endpoint);
+      if (capabilities.senderTransport === "verified_configuration" && (await senderTransportTx(tx, row.orgId, endpoint.id)).status !== "ready") {
+        return fail(SMS_FAILURE_SENDER_TRANSPORT_NOT_READY);
+      }
+      const regulatory = capabilities.regulatoryParameters ? await this.compliance.transportParametersTx(tx, endpoint, template?.id ?? null) : null;
+      if (capabilities.regulatoryParameters && regulatory?.scheme !== capabilities.regulatoryParameters) return fail(SMS_FAILURE_SENDER_REGISTRATION_INCOMPLETE);
+      // A provider that signs nothing is given a per-message token; only its hash is kept.
+      let callbackToken: string | null = null;
+      if (adapter.deliveryAuthentication === "message_token") {
+        callbackToken = randomBytes(32).toString("base64url");
+        await tx.update(smsMessages).set({ deliveryTokenSha256: sha256Hex(callbackToken) }).where(eq(smsMessages.id, row.id));
+      }
+      return { regulatory, callbackToken };
     });
   }
 }

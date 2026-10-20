@@ -1,4 +1,5 @@
 import { Module } from "@nestjs/common";
+import { ExotelSmsProviderAdapter } from "./providers/exotel/exotel-sms-provider.adapter.js";
 import { TelnyxSmsProviderAdapter } from "./providers/telnyx/telnyx-sms-provider.adapter.js";
 import { TwilioSmsProviderAdapter } from "./providers/twilio/twilio-sms-provider.adapter.js";
 import { SMS_PROVIDER_ADAPTERS, SmsProviderRegistry } from "./sms-provider-registry.js";
@@ -14,13 +15,14 @@ import { SMS_PROVIDER_ADAPTERS, SmsProviderRegistry } from "./sms-provider-regis
   providers: [
     TwilioSmsProviderAdapter,
     TelnyxSmsProviderAdapter,
+    ExotelSmsProviderAdapter,
     {
       provide: SMS_PROVIDER_ADAPTERS,
-      inject: [TwilioSmsProviderAdapter, TelnyxSmsProviderAdapter],
-      useFactory: (twilio: TwilioSmsProviderAdapter, telnyx: TelnyxSmsProviderAdapter) => [twilio, telnyx],
+      inject: [TwilioSmsProviderAdapter, TelnyxSmsProviderAdapter, ExotelSmsProviderAdapter],
+      useFactory: (twilio: TwilioSmsProviderAdapter, telnyx: TelnyxSmsProviderAdapter, exotel: ExotelSmsProviderAdapter) => [twilio, telnyx, exotel],
     },
     SmsProviderRegistry,
   ],
-  exports: [SmsProviderRegistry, TwilioSmsProviderAdapter, TelnyxSmsProviderAdapter],
+  exports: [SmsProviderRegistry, TwilioSmsProviderAdapter, TelnyxSmsProviderAdapter, ExotelSmsProviderAdapter],
 })
 export class SmsProvidersModule {}

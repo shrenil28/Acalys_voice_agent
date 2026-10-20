@@ -70,15 +70,16 @@ describe.sequential("India messaging (DLT domain, no provider)", () => {
       await sql`
         INSERT INTO organization_outbound_calling_policies (org_id, enabled, allowed_country_codes, updated_by, sms_enabled, sms_daily_cap)
         VALUES (${org}, false, ARRAY['1', '91'], 'test', true, 1000)`;
-      // A delivery account on a provider Acalys has no SMS adapter for: India transport does not exist yet.
+      // A delivery account on a provider Acalys has no India SMS adapter for (Plivo: no domestic DLT, SMS
+      // phase 4B): the "no delivery provider" road. Exotel's India transport has its own suite.
       const accountId = `telacct_in_${org.slice(-6)}`;
       const sealed = app.get(EncryptionService).encrypt(
-        JSON.stringify({ accountSid: "acmeindia1", apiKey: "exotel-key-fixture", apiToken: "exotel-token-fixture", region: "mumbai" }),
+        JSON.stringify({ authId: "MAFIXTUREAUTHID00000", authToken: "plivo-token-fixture-000000000000000000" }),
         telephonyProviderAccountSecretAad(org, accountId),
       );
       await sql`
         INSERT INTO telephony_provider_accounts (id, org_id, provider_key, name, normalized_name, secret_ciphertext, secret_iv, secret_tag, encryption_key_version)
-        VALUES (${accountId}, ${org}, 'exotel', 'India delivery', 'india delivery', ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${sealed.keyVersion})`;
+        VALUES (${accountId}, ${org}, 'plivo', 'India delivery', 'india delivery', ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${sealed.keyVersion})`;
     }
     // A US sender on the fake (implemented) provider, to prove no fallback from India to it.
     await sql`
@@ -157,7 +158,7 @@ describe.sequential("India messaging (DLT domain, no provider)", () => {
       expect(delivery.statusCode).toBe(200);
       ids.endpoint = delivery.json().endpointId;
       const [endpoint] = await sql`SELECT kind, address, country, provider, sender_class, phone_number_id FROM messaging_endpoints WHERE id = ${ids.endpoint}`;
-      expect(endpoint).toEqual({ kind: "alphanumeric", address: "ACMEIN", country: "IN", provider: "exotel", sender_class: "dlt_header", phone_number_id: null });
+      expect(endpoint).toEqual({ kind: "alphanumeric", address: "ACMEIN", country: "IN", provider: "plivo", sender_class: "dlt_header", phone_number_id: null });
       const route = await api("POST", "/messaging/india/routes", { headerId: ids.header, telemarketerChainId: ids.chain });
       expect(route.json()).toMatchObject({ routeClass: "domestic", status: "action_required", statusSource: "customer" });
       ids.route = route.json().id;
@@ -233,7 +234,7 @@ describe.sequential("India messaging (DLT domain, no provider)", () => {
       const before = await counts();
       const refused = await send(templated());
       expect(refused.statusCode).toBe(409);
-      expect(refused.json().error).toMatchObject({ code: "INDIA_DELIVERY_PROVIDER_REQUIRED", details: { provider: "exotel" } });
+      expect(refused.json().error).toMatchObject({ code: "INDIA_DELIVERY_PROVIDER_REQUIRED", details: { provider: "plivo" } });
       expect(await counts()).toEqual(before);
       expect(fake.sends).toEqual([]);
     });
@@ -294,7 +295,8 @@ describe.sequential("India messaging (DLT domain, no provider)", () => {
       expect(preview.json()).toMatchObject({
         sent: false, body: "Dear Priya, your OTP is 482913. Do not share it. Track: https://shop.example.in/o/1",
         encoding: { encoding: "GSM-7", segments: 1 }, variableProblems: [],
-        compliance: { allowed: true, decision: "ALLOW", policy: { id: "in-sms", version: "2026-10-05.1" } },
+        // Whichever India version is in effect by the database's clock (SMS phase 4B added dated versions).
+        compliance: { allowed: true, decision: "ALLOW", policy: { id: "in-sms" } },
         organizationPolicy: { allowed: true }, transport: { available: false, code: "INDIA_DELIVERY_PROVIDER_REQUIRED" },
       });
       const unicode = await api("POST", `/messaging/india/templates/${ids.template}/preview`, { variables: { name: "प्रिया", otp: "482913", link: "https://shop.example.in/o/1" } });
@@ -305,7 +307,8 @@ describe.sequential("India messaging (DLT domain, no provider)", () => {
     it("is never shown as ready: compliance met, transport missing", async () => {
       const readiness = (await api("GET", "/messaging/india/readiness")).json();
       expect(readiness.items).toEqual([expect.objectContaining({
-        headerId: ids.header, status: "blocked", reasons: ["delivery_provider_not_implemented"], transport: { available: false, code: "INDIA_DELIVERY_PROVIDER_REQUIRED" },
+        headerId: ids.header, status: "blocked", reasons: ["delivery_provider_not_implemented"], policyReady: true,
+        transport: expect.objectContaining({ available: false, code: "INDIA_DELIVERY_PROVIDER_REQUIRED", provider: "plivo", inbound: false, twoWay: false }),
       })]);
       expect(readiness.items[0].requirements.map((item: { status: string }) => item.status)).toEqual(["met", "met", "met", "met"]);
     });

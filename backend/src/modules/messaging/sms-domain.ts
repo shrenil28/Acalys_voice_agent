@@ -113,10 +113,36 @@ export type NormalizedSmsFailure = {
   readonly category: SmsFailureCategory;
   readonly providerCode?: string;
   readonly retryability: "retryable" | "permanent" | "ambiguous";
+  /**
+   * Set when the failure proves the provider-side configuration of the SENDER wrong (a Sender ID
+   * or registered entity the provider does not hold): the sender's transport needs action, named
+   * by this code, until it is verified again. Never a statement that a registration was rejected.
+   */
+  readonly senderTransportAction?: string;
 };
 
 /** The Acalys failure code that means "this recipient has unsubscribed"; it suppresses them. */
 export const SMS_FAILURE_RECIPIENT_OPTED_OUT = "recipient_opted_out";
+
+/**
+ * The Acalys failure code for a text the network refused because of the recipient's registered
+ * preference (India's DND scrubbing). Not an opt-out: it never writes consent. It is observed,
+ * dated and expiring (`messaging_preference_observations`).
+ */
+export const SMS_FAILURE_RECIPIENT_PREFERENCE_BLOCKED = "recipient_preference_blocked";
+
+/**
+ * The regulated identities a send must carry to its provider, resolved server-side at dispatch
+ * from the sender's verified records -- never from the request. `india_dlt`: the Principal
+ * Entity's DLT id, the Content Template's DLT id and its DLT category. A provider adapter maps
+ * these onto its own parameter names; nothing upstream knows those names.
+ */
+export type SmsRegulatoryParameters = {
+  readonly scheme: "india_dlt";
+  readonly principalEntityId: string;
+  readonly contentTemplateId: string;
+  readonly category: "promotional" | "service_implicit" | "service_explicit" | "transactional" | "government";
+};
 
 export type NormalizedDeliveryEvent = {
   readonly provider: MessagingProvider;
@@ -127,6 +153,13 @@ export type NormalizedDeliveryEvent = {
   readonly failure?: NormalizedSmsFailure;
   /** The id of the signed webhook event that carried it, when the provider signs one (receipts). */
   readonly providerEventId?: string;
+  /**
+   * The recipient the report is about, when the provider says. A report naming another recipient
+   * than the message's is not about this message, and is ignored.
+   */
+  readonly recipient?: string;
+  /** Units the provider reports it billed (segments, in its own counting). */
+  readonly providerUnits?: number;
 };
 
 /** What the core asks to send, after every gate passed and the attempt is committed. */

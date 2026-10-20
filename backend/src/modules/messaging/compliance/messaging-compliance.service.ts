@@ -7,7 +7,8 @@ import { ApiError } from "../../../common/errors/api-error.js";
 import { newId } from "../../../common/security/ids.js";
 import { e164Country } from "../sms-capabilities.js";
 import { endpointById, endpointCapabilities, endpointCountry, endpointRef } from "../messaging-endpoints.js";
-import { SMS_ERROR, type MessagingEndpointRef } from "../sms-domain.js";
+import { SENDER_TRANSPORT_NOT_READY, senderTransportTx } from "../messaging-sender-transport.js";
+import { SMS_ERROR, type MessagingEndpointRef, type SmsRegulatoryParameters } from "../sms-domain.js";
 import { SmsProviderRegistry } from "../sms-provider-registry.js";
 import type { MessagingComplianceDecision, TemplateUse } from "./compliance-domain.js";
 import { requirementCode } from "./policies/requirement-codes.js";
@@ -152,6 +153,20 @@ export class MessagingComplianceService {
   }
 
   /**
+   * The regulated identities a send from this sender carries to its provider (SMS phase 4B), from
+   * the sender's own jurisdiction's records -- read in the dispatch transaction, never from the
+   * request. Null when the jurisdiction gathers none or its records are incomplete.
+   */
+  async transportParametersTx(
+    db: Pick<Database["db"], "select">, endpoint: MessagingEndpointRef, templateId: string | null,
+  ): Promise<SmsRegulatoryParameters | null> {
+    const country = endpointCountry(endpoint);
+    const gatherer = this.gatherers.find((candidate) => candidate.jurisdiction === country);
+    if (!gatherer?.transportParametersTx) return null;
+    return gatherer.transportParametersTx(db, { orgId: endpoint.orgId, endpoint, templateId });
+  }
+
+  /**
    * Decide one outbound text inside the caller's transaction. Takes the recipient's consent lock
    * shared first and holds it to the end of the transaction: a STOP committed before this read is
    * seen, and one arriving after waits until the caller has committed (or refused) the send.
@@ -168,7 +183,7 @@ export class MessagingComplianceService {
     for (const gatherer of this.gatherers) {
       if (gatherer.jurisdiction !== destinationCountry && gatherer.jurisdiction !== senderCountry) continue;
       jurisdictionFacts[gatherer.jurisdiction] = await gatherer.gatherTx(tx, {
-        orgId: intent.orgId, endpoint: intent.endpoint, templateId: intent.template?.id ?? null,
+        orgId: intent.orgId, endpoint: intent.endpoint, templateId: intent.template?.id ?? null, recipient: intent.recipient,
       });
     }
     const decision = await this.engine.evaluateOutbound({
@@ -253,9 +268,17 @@ export class MessagingComplianceService {
     const jurisdictionFacts = gatherer ? await gatherer.gatherTx(db, { orgId: endpoint.orgId, endpoint, templateId: null }) : undefined;
     const senderContext = { jurisdiction, registrations: snapshots, now, endpoint, senderCountry: endpointCountry(endpoint), jurisdictionFacts };
     const checklist = policy?.requirements?.(senderContext) ?? null;
+    // A sender that exists only as configuration in its provider account (SMS phase 4B): ready to
+    // send only once that configuration is verified, whatever the policy says.
+    const senderTransport = capabilities.implemented && capabilities.senderTransport === "verified_configuration"
+      ? await senderTransportTx(db, endpoint.orgId, endpoint.id) : null;
+    let policyReady = false;
     const result = (status: MessagingReadinessStatus, reasons: readonly string[]) => ({
       status,
       reasons,
+      // Whether everything the jurisdiction's policy asks of the sender is met; `status` is
+      // `ready` only when its transport is usable too.
+      policyReady,
       jurisdiction: jurisdiction === "*" ? null : jurisdiction,
       policy: policy ? { id: policy.metadata.id, version: policy.metadata.version, enforcement: policy.metadata.enforcement } : null,
       // Suppression is per organization and recipient, whatever the sender or provider.
@@ -268,7 +291,26 @@ export class MessagingComplianceService {
       // A sender that existed before enforcement, inside its grace period, reads `action_required` with this set.
       grace: reasons.includes("us_registration_grace"),
       // Whether a provider can carry this sender's texts at all. Compliance alone never makes a sender ready.
-      transport: { available: !missingTransport, code: missingTransport?.code ?? null },
+      transport: {
+        available: !missingTransport && (senderTransport === null || senderTransport.status === "ready"),
+        code: missingTransport?.code ?? (senderTransport && senderTransport.status !== "ready" ? SENDER_TRANSPORT_NOT_READY : null),
+        provider: endpoint.provider,
+        outbound: capabilities.outbound,
+        inbound: capabilities.inbound,
+        twoWay: capabilities.twoWay,
+        deliveryReceipts: capabilities.deliveryReceipts,
+        certification: capabilities.certification,
+        sender: senderTransport ? {
+          status: senderTransport.status,
+          reasons: senderTransport.reasons,
+          verification: senderTransport.senderStatus ?? "unverified",
+          verifiedAt: senderTransport.senderVerifiedAt?.toISOString() ?? null,
+          accountMessaging: senderTransport.accountMessaging ?? "unknown",
+          enabled: senderTransport.enabled,
+          actionCode: senderTransport.actionCode,
+          lastAcceptedAt: senderTransport.lastAcceptedAt?.toISOString() ?? null,
+        } : null,
+      },
     });
     // A sender judged before any provider can carry it: its checklist still counts, and it is never
     // ready -- `blocked` on the transport once everything else is met.
@@ -278,6 +320,7 @@ export class MessagingComplianceService {
     if (missingTransport && policy) {
       const verdict = policy.evaluateSender(senderContext);
       const reasons = verdict.code === "ALLOW" ? ["delivery_provider_not_implemented"] : verdict.reasons.map((reason) => reason.code);
+      policyReady = verdict.code === "ALLOW";
       if (verdict.code === "ALLOW") return result("blocked", reasons);
       return result(verdict.code === "REGISTRATION_PENDING" ? "pending" : verdict.code === "REGISTRATION_REJECTED" || verdict.code === "REGISTRATION_SUSPENDED" ? "blocked" : "action_required", reasons);
     }
@@ -301,6 +344,11 @@ export class MessagingComplianceService {
       case "ALLOW": {
         // In its grace period, a sender that lacks registration still needs action, though it may send.
         if (reasons.includes("us_registration_grace")) return result("action_required", reasons);
+        policyReady = true;
+        // Policy ready, transport not: the provider-side configuration is what remains.
+        if (senderTransport && senderTransport.status !== "ready") {
+          return result(senderTransport.status === "disabled" ? "blocked" : "action_required", senderTransport.reasons);
+        }
         const relevant = snapshots.filter((snapshot) => policy.registrationTypes.includes(snapshot.type));
         if (relevant.length > 0 && relevant.every((snapshot) => registrationUsable(snapshot, now))) return result("ready", []);
         return result(policy.metadata.enforcement === "legacy_compatible" ? "legacy" : "ready", reasons);

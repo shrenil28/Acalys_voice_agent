@@ -13,8 +13,12 @@ import { MessagingRoutingController } from "./messaging-routing.controller.js";
 import { MessagingRoutingModule } from "./messaging-routing.module.js";
 import { MessagingController } from "./messaging.controller.js";
 import { MessagingService } from "./messaging.service.js";
+import { MessagingTransportController } from "./messaging-transport.controller.js";
+import { MessagingTransportService } from "./messaging-transport.service.js";
+import { ExotelMessagingWebhookController } from "./providers/exotel/exotel-messaging-webhook.controller.js";
 import { TelnyxMessagingWebhookController } from "./providers/telnyx/telnyx-messaging-webhook.controller.js";
 import { TwilioMessagingWebhookController } from "./providers/twilio/twilio-messaging-webhook.controller.js";
+import { SmsDeliveryModule } from "./sms-delivery.module.js";
 import { SmsProvidersModule } from "./sms-providers.module.js";
 
 /**
@@ -24,13 +28,14 @@ import { SmsProvidersModule } from "./sms-providers.module.js";
 @Module({
   imports: [
     AuthModule, TelephonyModule, SmsProvidersModule, MessagingComplianceModule, ComplianceProvidersModule, UsMessagingModule,
-    IndiaMessagingModule, MessagingRoutingModule,
+    IndiaMessagingModule, MessagingRoutingModule, SmsDeliveryModule,
   ],
   controllers: [
     MessagingController, MessagingComplianceController, UsMessagingController, IndiaMessagingController, TwilioMessagingWebhookController,
-    TelnyxMessagingWebhookController, MessagingRoutingController,
+    TelnyxMessagingWebhookController, ExotelMessagingWebhookController, MessagingRoutingController,
+    MessagingTransportController,
   ],
-  providers: [MessagingService, MessagingIngressService],
+  providers: [MessagingService, MessagingIngressService, MessagingTransportService],
   exports: [MessagingService],
 })
 export class MessagingModule {}

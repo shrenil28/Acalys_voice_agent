@@ -474,15 +474,28 @@ export class IndiaMessagingService {
     const items = [];
     for (const header of headers) {
       if (!header.endpointId) {
-        items.push({ headerId: header.id, header: header.header, endpointId: null, status: "action_required", reasons: ["india_header_not_a_sender"], requirements: [], transport: { available: false, code: null } });
+        items.push({
+          headerId: header.id, header: header.header, endpointId: null, status: "action_required", reasons: ["india_header_not_a_sender"],
+          policyReady: false, requirements: [], transport: { available: false, code: null }, deliveryAccount: null,
+        });
         continue;
       }
       const endpoint = await endpointById(this.database.db, orgId, header.endpointId);
       const readiness = endpoint ? await this.compliance.readiness(endpoint) : null;
+      // The provider account the Header sends on: the organization's existing connection, never a second one.
+      const [account] = endpoint?.providerAccountId
+        ? await this.database.db.select({
+          id: telephonyProviderAccounts.id, provider: telephonyProviderAccounts.providerKey, name: telephonyProviderAccounts.name,
+          verificationStatus: telephonyProviderAccounts.verificationStatus,
+        }).from(telephonyProviderAccounts).where(and(
+          eq(telephonyProviderAccounts.orgId, orgId), eq(telephonyProviderAccounts.id, endpoint.providerAccountId), isNull(telephonyProviderAccounts.deletedAt),
+        )).limit(1)
+        : [];
       items.push({
         headerId: header.id, header: header.header, endpointId: header.endpointId,
-        status: readiness?.status ?? "blocked", reasons: readiness?.reasons ?? ["endpoint_missing"],
+        status: readiness?.status ?? "blocked", reasons: readiness?.reasons ?? ["endpoint_missing"], policyReady: readiness?.policyReady ?? false,
         requirements: readiness?.requirements ?? [], transport: readiness?.transport ?? { available: false, code: null },
+        deliveryAccount: account ?? null,
       });
     }
     return { items };

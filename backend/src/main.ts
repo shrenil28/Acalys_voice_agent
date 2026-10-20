@@ -7,6 +7,7 @@ import rateLimit from "@fastify/rate-limit";
 import { Logger } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
 import { FastifyAdapter, type NestFastifyApplication } from "@nestjs/platform-fastify";
+import { serializeRequestForLog } from "./common/http/log-redaction.js";
 import { AppModule } from "./app.module.js";
 import { ApiExceptionFilter } from "./common/errors/api-exception.filter.js";
 import { configureApiDocs } from "./common/http/api-docs.js";
@@ -54,6 +55,8 @@ async function bootstrap(): Promise<void> {
         ],
         censor: "[REDACTED]",
       },
+      // Callback URLs that carry a capability token are logged without it.
+      serializers: { req: serializeRequestForLog },
     },
   });
   const app = await NestFactory.create<NestFastifyApplication>(AppModule, adapter, { bufferLogs: true });

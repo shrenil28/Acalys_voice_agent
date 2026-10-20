@@ -33,7 +33,7 @@ export const INDIA_MESSAGING_PATHS: Record<string, any> = {
   },
   "/dashboard/v1/messaging/india/readiness": {
     get: op("India Header readiness",
-      "Each Header with its checklist (Principal Entity, Header, Telemarketer chain, route) and transport. Never ready while no provider can deliver: a Header whose registrations are all met reads blocked with delivery_provider_not_implemented.",
+      "Each Header with its checklist (Principal Entity, Header, Telemarketer chain, route), its delivery account (the organization's existing provider connection) and transport. policyReady is the India policy alone; status is ready only when the transport is usable too. A Header on a provider with no India DLT transport reads blocked with delivery_provider_not_implemented; on Exotel (SMS phase 4B), action_required until an Acalys operator verifies its Sender ID on the account. Transport always states outbound, inbound (false) and two-way (false).",
       { responses: { "200": { description: "Headers", content: { "application/json": { schema: object } } }, ...read } }),
   },
   "/dashboard/v1/messaging/india/principal-entities": {

@@ -49,6 +49,17 @@ export type IndiaSendFacts = {
   readonly template: IndiaTemplateFacts | null;
   /** The endpoint's domestic route. An international route is never consulted for a domestic send. */
   readonly route: IndiaRouteFacts | null;
+  /**
+   * Network preference refusals a provider reported for this recipient (SMS phase 4B), unexpired
+   * at gathering: the refused text's category and when. Facts the provider gave, never consent.
+   */
+  readonly preferenceObservations?: readonly IndiaPreferenceObservation[];
+};
+
+export type IndiaPreferenceObservation = {
+  readonly category: string | null;
+  readonly observedAt: Date;
+  readonly expiresAt: Date;
 };
 
 export const NO_INDIA_FACTS: IndiaSendFacts = { header: null, principalEntity: null, template: null, route: null };
@@ -62,5 +73,6 @@ export function indiaFactsOf(value: unknown): IndiaSendFacts {
     principalEntity: facts.principalEntity ?? null,
     template: facts.template ?? null,
     route: facts.route ?? null,
+    preferenceObservations: facts.preferenceObservations ?? [],
   };
 }

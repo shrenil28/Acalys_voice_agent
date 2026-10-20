@@ -9,6 +9,7 @@ import {
   HEADER_ACTIVITY, RESOURCE_VERIFICATIONS, ROUTE_STATUSES, TEMPLATE_ACTIVITY,
   setHeaderActivity, setResourceVerification, setRouteStatus, setTemplateActivity,
 } from "../modules/messaging/compliance/india/india-operator.js";
+import { setSenderTransportVerification } from "../modules/messaging/messaging-sender-transport.js";
 
 /**
  * The operator entry point for sender registrations (SMS phase 2B).
@@ -29,6 +30,10 @@ import {
  *   india-resource          --org <orgId> --id <resourceId> --verification <declared|manual_verified|revoked> --by <operator>
  *   india-header-activity   --org <orgId> --id <headerId>   --state <active|temporarily_deactivated|suspended|blacklisted> --by <operator>
  *   india-template-activity --org <orgId> --id <templateId> --state <active|temporarily_deactivated|reactivation_pending|suspended|blacklisted> --by <operator>
+ *
+ * Sender transport (SMS phase 4B), after checking the provider account's own record (for Exotel:
+ * the account's approved Sender IDs and its SMS enablement, which no Exotel API reads back):
+ *   transport-verify --org <orgId> --id <endpointId> --verified <yes|no> --account-messaging <unknown|enabled|not_enabled> --by <operator>
  */
 
 function connect(): { database: Database; close: () => Promise<void> } {
@@ -94,6 +99,24 @@ async function main(): Promise<void> {
               : null;
       if (!result) throw new Error(`Unknown command ${command}.`);
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } finally {
+      await close();
+    }
+    return;
+  }
+  if (command === "transport-verify" && orgId && id) {
+    const operator = option(rest, "--by");
+    if (!operator) throw new Error("--by <operator> is required for every change.");
+    const verified = option(rest, "--verified");
+    const accountMessaging = option(rest, "--account-messaging");
+    if (verified !== "yes" && verified !== "no") throw new Error("--verified must be yes or no.");
+    if (accountMessaging !== "unknown" && accountMessaging !== "enabled" && accountMessaging !== "not_enabled") {
+      throw new Error("--account-messaging must be one of: unknown, enabled, not_enabled.");
+    }
+    const { database, close } = connect();
+    try {
+      const state = await setSenderTransportVerification(database, orgId, id, { verified: verified === "yes", accountMessaging }, operator);
+      process.stdout.write(`${JSON.stringify(state, null, 2)}\n`);
     } finally {
       await close();
     }

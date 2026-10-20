@@ -5,7 +5,7 @@ import {
 } from "./compliance-domain.js";
 import { JurisdictionPolicyRegistry, type JurisdictionMessagingPolicy } from "./jurisdiction-policy.js";
 import { DEFAULT_MESSAGING_POLICY } from "./policies/default-messaging-policy.js";
-import { IndiaMessagingPolicy, supersededIndiaSkeleton } from "./policies/india-messaging-policy.js";
+import { INDIA_POLICY_VERSIONS, IndiaMessagingPolicy, supersededIndiaSkeleton } from "./policies/india-messaging-policy.js";
 import { supersededUsSkeleton, UsMessagingPolicy, type UsPolicyRollout } from "./policies/us-messaging-policy.js";
 
 /** The DI token for the policy registry, so a test can run the engine under other policies. */
@@ -18,7 +18,8 @@ export const MESSAGING_POLICY_REGISTRY = Symbol("MESSAGING_POLICY_REGISTRY");
 export function defaultPolicyRegistry(rollout: UsPolicyRollout = { grandfatheredUntil: null }): JurisdictionPolicyRegistry {
   return new JurisdictionPolicyRegistry([
     DEFAULT_MESSAGING_POLICY, supersededUsSkeleton(), new UsMessagingPolicy(rollout),
-    supersededIndiaSkeleton(), new IndiaMessagingPolicy(),
+    supersededIndiaSkeleton(), new IndiaMessagingPolicy(INDIA_POLICY_VERSIONS.dlt),
+    new IndiaMessagingPolicy(INDIA_POLICY_VERSIONS.transport), new IndiaMessagingPolicy(INDIA_POLICY_VERSIONS.thirdAmendment),
   ]);
 }
 

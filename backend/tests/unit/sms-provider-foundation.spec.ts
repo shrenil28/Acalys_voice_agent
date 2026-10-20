@@ -4,6 +4,7 @@ import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
 import { Test } from "@nestjs/testing";
 import { twilioSignatureBase } from "../../src/modules/calls/inbound/twilio-inbound.adapter.js";
+import { ExotelSmsProviderAdapter } from "../../src/modules/messaging/providers/exotel/exotel-sms-provider.adapter.js";
 import { TelnyxSmsProviderAdapter } from "../../src/modules/messaging/providers/telnyx/telnyx-sms-provider.adapter.js";
 import { TwilioSmsProviderAdapter } from "../../src/modules/messaging/providers/twilio/twilio-sms-provider.adapter.js";
 import type { TwilioMessagingClient } from "../../src/modules/messaging/providers/twilio/twilio-messaging.client.js";
@@ -90,12 +91,13 @@ describe("Twilio's SMS capabilities", () => {
 });
 
 describe("the SMS provider registry", () => {
-  it("in production holds Twilio and Telnyx, and nothing else", async () => {
+  it("in production holds Twilio, Telnyx and Exotel (SMS phase 4B), and nothing else", async () => {
     const module = await Test.createTestingModule({ imports: [SmsProvidersModule] }).compile();
     const registry = module.get(SmsProviderRegistry);
-    expect(registry.list().map((adapter) => adapter.provider)).toEqual(["twilio", "telnyx"]);
+    expect(registry.list().map((adapter) => adapter.provider)).toEqual(["twilio", "telnyx", "exotel"]);
     expect(registry.get("twilio")).toBe(module.get(TwilioSmsProviderAdapter));
     expect(registry.get("telnyx")).toBe(module.get(TelnyxSmsProviderAdapter));
+    expect(registry.get("exotel")).toBe(module.get(ExotelSmsProviderAdapter));
     await module.close();
   });
 

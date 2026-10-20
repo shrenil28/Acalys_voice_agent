@@ -44,6 +44,7 @@ const PREFIX = {
   indiaTelemarketerChain: "intm",
   indiaMessagingRoute: "inrt",
   indiaAllowedResource: "inres",
+  messagingPreferenceObservation: "mspo",
   callBatch: "callb",
   callTransition: "calltr",
   callRuntimeResolution: "callrr",

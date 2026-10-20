@@ -80,6 +80,20 @@ export const MESSAGING_PATHS: Record<string, any> = {
       responses: { "200": { description: "Applied, or ignored as a duplicate or out-of-order report" }, "403": carrierForbidden, "503": carrierUnavailable },
     },
   },
+  "/carrier/exotel/sms-status/{endpointId}/{messageId}/{token}": {
+    post: { tags: ["Telephony"], summary: "Exotel SMS delivery report",
+      description: "The per-message StatusCallback Acalys names when it sends an India DLT text over Exotel (SMS phase 4B). Exotel documents no signature or secret for it, so the path carries a random per-message token whose SHA-256 only that message holds: checked in constant time, against that message's endpoint, provider and seven-day lifetime, then the form must name the endpoint's own Exotel account (AccountSid, when present), the message's SmsSid and its recipient. A capability, not a signature. Moves the message forward only; a DND refusal (failed-dnd, 23005) is a recipient_preference_blocked failure and an expiring observation, never an opt-out; DLT failures (231xx, 2308x) are permanent. The token is never logged.",
+      parameters: [
+        { name: "endpointId", in: "path", required: true, schema: { type: "string" } },
+        { name: "messageId", in: "path", required: true, schema: { type: "string" } },
+        { name: "token", in: "path", required: true, schema: { type: "string", pattern: "^[A-Za-z0-9_-]{43}$" } },
+      ],
+      requestBody: { required: true, content: { "application/x-www-form-urlencoded": { schema: { type: "object",
+        properties: { SmsSid: { type: "string" }, AccountSid: { type: "string" }, To: { type: "string" }, Status: { type: "string" }, DetailedStatus: { type: "string" }, DetailedStatusCode: { type: "string" }, SmsUnits: { type: "string" } },
+        required: ["SmsSid", "Status"] } } } },
+      responses: { "200": { description: "Applied, or ignored as a duplicate, out-of-order or foreign report" }, "403": carrierForbidden, "503": carrierUnavailable },
+    },
+  },
   "/carrier/twilio/sms-status/{phoneNumberId}/{messageId}": {
     post: { tags: ["Telephony"], summary: "Twilio SMS delivery report",
       description: "The StatusCallback Acalys names when it sends a message, so a report reaches the row it belongs to even when the send's own answer was lost. Same authentication as the inbound route. Moves the message forward only (a late `sent` cannot rewind `delivered`), records Twilio's numeric ErrorCode beside a closed failureCode, and treats 21610 (unsubscribed) as an opt-out.",
@@ -227,6 +241,19 @@ export const MESSAGING_COMPLIANCE_PATHS: Record<string, any> = {
       responses: { "200": json("What the read-back found", { type: "object", additionalProperties: false, required: ["outcome"], properties: {
         outcome: { type: "string", enum: ["confirmed", "pending", "failed", "removed", "unchanged", "not_applicable"] } } }),
         "401": error("Authentication required"), "403": error("Insufficient permissions"), "404": error("Not found in this organization") } },
+  },
+  "/dashboard/v1/messaging/endpoints/{id}/transport": {
+    get: { ...compliance, summary: "Diagnose a sender's delivery transport",
+      description: "SMS phase 4B. Which provider and existing provider account carry the sender, the account's region and whether its credential is readable, what the provider can do for this sender (outbound, inbound, two-way, delivery reports, certification), whether a sender that exists only as provider-side configuration (an India DLT Header's Sender ID) is verified by an Acalys operator, how delivery reports are authenticated, and the sender's readiness (policyReady is the policy alone; ready needs the transport too). Never a secret, token or credential. Requires phone_number:read.",
+      parameters: [idParam("id")],
+      responses: { "200": json("The transport", { type: "object" }), ...readErrors, "404": error("Not found in this organization") } },
+    patch: { ...compliance, summary: "Switch a sender's delivery transport on or off",
+      description: "The owner's switch for a sender whose provider-side configuration Acalys tracks. Off stops every send at dispatch, unsent; on verifies nothing (verification is an Acalys operator's). Requires phone_number:write; audited.",
+      parameters: [idParam("id")],
+      requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["enabled"], properties: { enabled: { type: "boolean" } } } } } },
+      responses: { "200": json("The transport state", { type: "object", additionalProperties: false, required: ["status", "reasons", "enabled"], properties: {
+        status: { type: "string", enum: ["not_configured", "action_required", "disabled", "ready"] }, reasons: { type: "array", items: { type: "string" } }, enabled: { type: "boolean" } } }),
+        "401": error("Authentication required"), "403": error("Insufficient permissions"), "404": error("Not found in this organization"), "409": error("This sender has no provider-side transport configuration"), "422": error("Validation failed") } },
   },
   "/dashboard/v1/messaging/endpoints/{id}/registrations": {
     post: { ...compliance, summary: "Link a registration to a sender",

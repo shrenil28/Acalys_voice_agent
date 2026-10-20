@@ -122,9 +122,11 @@ async function carrierCodeOf(response: Response): Promise<number | null> {
   try {
     const text = await readBounded(response);
     if (!text) return null;
-    const body = JSON.parse(text) as { code?: unknown; errors?: unknown } | null;
-    const code = body?.code;
+    const body = JSON.parse(text) as { code?: unknown; errors?: unknown; RestException?: { Code?: unknown } } | null;
+    // Exotel nests its numeric code: `{"RestException": {"Status": 400, "Code": 40205, ...}}`.
+    const code = body?.code ?? body?.RestException?.Code;
     if (typeof code === "number") return Number.isInteger(code) && code > 0 && code < 1_000_000 ? code : null;
+    if (body?.RestException && typeof code === "string" && /^[1-9][0-9]{0,5}$/.test(code)) return Number(code);
     const first = Array.isArray(body?.errors) ? (body!.errors as unknown[])[0] as { code?: unknown } | undefined : undefined;
     return typeof first?.code === "string" && /^[1-9][0-9]{0,5}$/.test(first.code) ? Number(first.code) : null;
   } catch {

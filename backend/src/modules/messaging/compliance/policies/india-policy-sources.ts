@@ -65,9 +65,21 @@ export const INDIA_REQUIREMENT = {
   serviceExplicitRenewal: "in.tcccpr.service_explicit_consent_renewal_2026",
   headerTemplateMisuseSuspension: "in.tcccpr.misuse_suspension_six_hours_2026",
   wrongCategorySuspension: "in.tcccpr.wrong_category_suspension_2026",
+  // Third Amendment 2026, Schedule II item 1 Note-3: BLOCK PROMO blocks promotional content only,
+  // never transactional, service or government communications.
+  promotionalOnlyPreferenceBlock: "in.tcccpr.block_promo_spares_service_2026",
   // Voice only: recorded so it is never mistaken for an SMS rule.
   commercialVoiceNumberingSeries: "in.trai.voice_140_1600_series",
+  a2pCallDeclaration: "in.tcccpr.a2p_call_declaration_2026",
 } as const;
+
+/** Verified for SMS phase 4B: the Third Amendment's commencement, from its Gazette publication. */
+const VERIFIED_4B = new Date("2026-10-21T00:00:00Z");
+/** Gazette of India, Extraordinary, Part III Section 4, 28 September 2026 (CG-DL-E-28092026-276548). */
+const THIRD_AMENDMENT_GAZETTE = new Date("2026-09-28T00:00:00Z");
+const THIRD_AMENDMENT_GAZETTE_ID = "CG-DL-E-28092026-276548";
+const THIRD_AMENDMENT_URL = "https://www.trai.gov.in/sites/default/files/2026-09/Regulation_18092026.pdf";
+const THIRD_AMENDMENT_TITLE = "TCCCPR (Third Amendment) Regulations, 2026 (05 of 2026)";
 
 export const INDIA_MESSAGING_POLICY_SOURCES: readonly IndiaMessagingRequirementSource[] = [
   {
@@ -177,6 +189,72 @@ export const INDIA_MESSAGING_POLICY_SOURCES: readonly IndiaMessagingRequirementS
     verifiedAt: VERIFIED,
     requirementIds: [INDIA_REQUIREMENT.commercialVoiceNumberingSeries],
     summary: "140xx (promotional) and 1600xx/1601xx (service and transactional) are VOICE numbering series for commercial calls; A2P call declaration. Not SMS rules: never applied to SMS.",
+  },
+  // The Third Amendment, dated (SMS phase 4B). The undated `future` entry above stays as phase 4A
+  // recorded it; these supersede it with the commencement counted from the Gazette publication of
+  // 28 September 2026, in three stages (regulation 1(3)), each from 00:00 IST of its day.
+  {
+    id: "trai.tcccpr.third_amendment_2026.stage_30_days",
+    authority: "TRAI",
+    title: `${THIRD_AMENDMENT_TITLE}: every provision except regulations 4, 6, 8(a), 18 and the Annexure (${THIRD_AMENDMENT_GAZETTE_ID})`,
+    sourceUrl: THIRD_AMENDMENT_URL,
+    publicationDate: new Date("2026-09-18T00:00:00Z"),
+    gazetteDate: THIRD_AMENDMENT_GAZETTE,
+    effectiveFrom: new Date("2026-10-28T18:30:00Z"),
+    effectiveUntil: null,
+    status: "active",
+    applicability: "sms",
+    verifiedAt: VERIFIED_4B,
+    requirementIds: [
+      INDIA_REQUIREMENT.legacyConsentRegistration, INDIA_REQUIREMENT.inquiryRelationship, INDIA_REQUIREMENT.serviceOtpClassification,
+      INDIA_REQUIREMENT.serviceExplicitRenewal, INDIA_REQUIREMENT.promotionalOnlyPreferenceBlock,
+    ],
+    summary: "Regulation 2: consent is explicit or inferred; explicit consent includes consent obtained outside the Consent Registration Function and registered in the Consent Register; service messages are (i) implicit (including OTPs for authentication) without explicit consent or (ii) under explicit consent valid seven days or until revoked, renewable by the customer; a transactional message carrying service information is a service message. Schedule II: BLOCK PROMO blocks promotional content only, never transactional, service or government communications; FULLY BLOCK preferences migrate to BLOCK PROMO within fifteen days. Acalys changes one rule: a recorded network preference refusal holds back promotional texts only. The rest binds Senders' record-keeping or Access Providers, or is already enforced (seven-day explicit consent).",
+  },
+  {
+    id: "trai.tcccpr.third_amendment_2026.stage_60_days",
+    authority: "TRAI",
+    title: `${THIRD_AMENDMENT_TITLE}: regulations 4, 6, 8(a) and 18 (${THIRD_AMENDMENT_GAZETTE_ID})`,
+    sourceUrl: THIRD_AMENDMENT_URL,
+    publicationDate: new Date("2026-09-18T00:00:00Z"),
+    gazetteDate: THIRD_AMENDMENT_GAZETTE,
+    effectiveFrom: new Date("2026-11-27T18:30:00Z"),
+    effectiveUntil: null,
+    status: "active",
+    applicability: "sms",
+    verifiedAt: VERIFIED_4B,
+    requirementIds: [INDIA_REQUIREMENT.headerTemplateMisuseSuspension],
+    summary: "Regulation 8(a): a misused Header or Content Template is suspended across Access Providers within six hours, and the Sender must reset credentials, file a complaint and review its records before restoration. Access Provider procedure: Acalys already refuses a suspended Header or Template (activity state); no SMS rule changes. Regulations 4 and 18 (A2P calls) are voice; regulation 6 (VNO interfaces) binds Access Providers.",
+  },
+  {
+    id: "trai.tcccpr.third_amendment_2026.stage_60_days.voice",
+    authority: "TRAI",
+    title: `${THIRD_AMENDMENT_TITLE}: regulation 4 (A2P call declaration) and regulation 18 (A2P call charge)`,
+    sourceUrl: THIRD_AMENDMENT_URL,
+    publicationDate: new Date("2026-09-18T00:00:00Z"),
+    gazetteDate: THIRD_AMENDMENT_GAZETTE,
+    effectiveFrom: new Date("2026-11-27T18:30:00Z"),
+    effectiveUntil: null,
+    status: "active",
+    applicability: "voice",
+    verifiedAt: VERIFIED_4B,
+    requirementIds: [INDIA_REQUIREMENT.a2pCallDeclaration],
+    summary: "Every Sender declares its use of A2P (automated or artificial-voice) calls and the CLI ranges used to its Originating Access Provider in advance; undeclared A2P calls are UCC. VOICE only: never applied to SMS. Relevant to Acalys outbound voice, owed separately.",
+  },
+  {
+    id: "trai.tcccpr.third_amendment_2026.annexure_90_days",
+    authority: "TRAI",
+    title: `${THIRD_AMENDMENT_TITLE}: Annexure amendments (${THIRD_AMENDMENT_GAZETTE_ID})`,
+    sourceUrl: THIRD_AMENDMENT_URL,
+    publicationDate: new Date("2026-09-18T00:00:00Z"),
+    gazetteDate: THIRD_AMENDMENT_GAZETTE,
+    effectiveFrom: new Date("2026-12-27T18:30:00Z"),
+    effectiveUntil: null,
+    status: "active",
+    applicability: "sms",
+    verifiedAt: VERIFIED_4B,
+    requirementIds: [INDIA_REQUIREMENT.wrongCategorySuspension],
+    summary: "Regulation 9(a): complainants may appeal. Regulation 11: Access Providers corroborate complaints with AI/ML suspected-UCC data; a Content Template registered in a wrong category is blacklisted, and five blacklisted in ninety days suspend the Sender for a month. Access Provider procedure: Acalys already refuses a blacklisted Template (activity state); no SMS rule changes.",
   },
 ];
 

@@ -9,6 +9,7 @@ import {
   type ReadinessRequirement, type SenderReadinessContext,
 } from "../jurisdiction-policy.js";
 import type { RegistrationSnapshot, RegistrationType } from "../registration-domain.js";
+import type { IndiaTemplateCategory } from "../../../../common/db/schema.js";
 import type { MessagingEndpointRef } from "../../sms-domain.js";
 import { activeIndiaSources, INDIA_REQUIREMENT, indiaRequirementInEffect } from "./india-policy-sources.js";
 
@@ -44,9 +45,47 @@ import { activeIndiaSources, INDIA_REQUIREMENT, indiaRequirementInEffect } from 
  */
 
 export const INDIA_POLICY_ID = "in-sms";
+/** The phase 4A version; later versions are in `INDIA_POLICY_VERSIONS`. */
 export const INDIA_POLICY_VERSION = "2026-10-05.1";
 // 00:00 IST on 5 October 2026: India's day, not UTC's.
 const EFFECTIVE_FROM = new Date("2026-10-04T18:30:00Z");
+
+/**
+ * One released version of the India policy: when it starts (00:00 IST) and which of the rules
+ * added after phase 4A it applies. A released version is never edited; a change of rule is a new
+ * version, and the registry selects by evaluation time (the database's clock).
+ */
+export type IndiaPolicyVersion = {
+  readonly version: string;
+  readonly effectiveFrom: Date;
+  readonly verifiedAt: Date;
+  /**
+   * The categories a recorded network preference refusal holds back, for its lifetime (owner
+   * decision 2026-10-21: the refused text's own category, seven days; never transactional,
+   * implicit service or government). Empty: observations are recorded and change nothing.
+   */
+  readonly preferenceHoldCategories: readonly IndiaTemplateCategory[];
+};
+
+export const INDIA_POLICY_VERSIONS = {
+  /** Phase 4A: DLT domain, no transport. */
+  dlt: { version: INDIA_POLICY_VERSION, effectiveFrom: EFFECTIVE_FROM, verifiedAt: new Date("2026-10-05T00:00:00Z"), preferenceHoldCategories: [] },
+  /** Phase 4B: a delivery provider reports preference refusals; promotional and explicit-consent service texts are held back. */
+  transport: {
+    version: "2026-10-21.1", effectiveFrom: new Date("2026-10-20T18:30:00Z"), verifiedAt: new Date("2026-10-21T00:00:00Z"),
+    preferenceHoldCategories: ["promotional", "service_explicit"],
+  },
+  /**
+   * The Third Amendment 2026, first stage (00:00 IST 29 October 2026): BLOCK PROMO blocks
+   * promotional content only (Schedule II Note-3), so a preference refusal holds back promotional
+   * texts only. Its second stage (28 November) and Annexure (28 December) change no SMS rule
+   * Acalys applies, so they add no version.
+   */
+  thirdAmendment: {
+    version: "2026-10-29.1", effectiveFrom: new Date("2026-10-28T18:30:00Z"), verifiedAt: new Date("2026-10-21T00:00:00Z"),
+    preferenceHoldCategories: ["promotional"],
+  },
+} as const satisfies Record<string, IndiaPolicyVersion>;
 
 const DAY_MS = 86_400_000;
 const EXPLICIT_CONSENT_VALIDITY_MS = 7 * DAY_MS;
@@ -191,21 +230,23 @@ const VARIABLE_REASON: Readonly<Record<string, ComplianceReasonCode>> = {
 export class IndiaMessagingPolicy implements JurisdictionMessagingPolicy {
   readonly metadata: JurisdictionPolicyMetadata;
   readonly registrationTypes = INDIA_TYPES;
+  private readonly preferenceHold: ReadonlySet<string>;
 
-  constructor() {
+  constructor(private readonly release: IndiaPolicyVersion = INDIA_POLICY_VERSIONS.dlt) {
     const cited = new Map<string, { title: string; reference: string }>();
     for (const requirement of Object.values(INDIA_REQUIREMENT)) {
-      for (const source of activeIndiaSources(requirement, EFFECTIVE_FROM)) cited.set(source.id, { title: source.title, reference: source.sourceUrl });
+      for (const source of activeIndiaSources(requirement, release.effectiveFrom)) cited.set(source.id, { title: source.title, reference: source.sourceUrl });
     }
+    this.preferenceHold = new Set(release.preferenceHoldCategories);
     this.metadata = {
       id: INDIA_POLICY_ID,
-      version: INDIA_POLICY_VERSION,
+      version: release.version,
       jurisdiction: "IN",
       lifecycle: "active",
-      effectiveFrom: EFFECTIVE_FROM,
+      effectiveFrom: release.effectiveFrom,
       effectiveUntil: null,
       enforcement: "enforced",
-      verifiedAt: new Date("2026-10-05T00:00:00Z"),
+      verifiedAt: release.verifiedAt,
       sourceReferences: [...cited.values()],
     };
   }
@@ -272,6 +313,14 @@ export class IndiaMessagingPolicy implements JurisdictionMessagingPolicy {
       if (consentTemplateRefusal) return consentTemplateRefusal;
       const consentRefusal = explicitConsentRefusal(context, template.consentTemplate.id);
       if (consentRefusal) return consentRefusal;
+    }
+
+    // A network preference refusal a provider reported for this recipient and this very category,
+    // unexpired: the same text would be refused again, so it is held back until the observation
+    // lapses. Only the categories this version names; never a consent revocation.
+    if (this.preferenceHold.has(template.category)
+      && facts.preferenceObservations?.some((observation) => observation.category === template.category && observation.expiresAt.getTime() > now.getTime())) {
+      return { code: "POLICY_ACTION_REQUIRED", reasons: [{ code: "india_recipient_preference_blocked", jurisdiction: "IN" }], remediation: [], retryable: true };
     }
 
     if (route.decision) return route.decision;

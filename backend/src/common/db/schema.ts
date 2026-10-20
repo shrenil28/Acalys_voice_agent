@@ -1949,6 +1949,48 @@ export const smsMessages = pgTable("sms_messages", {
   templateId: text("template_id"),
   templateVersion: integer("template_version"),
   renderedBodySha256: text("rendered_body_sha256"),
+  /** SHA-256 of the delivery-callback token (0151), for a provider that does not sign its reports. */
+  deliveryTokenSha256: text("delivery_token_sha256"),
+  /** What the provider reported it billed, in its own units (0151); never the local segment estimate. */
+  providerUnits: integer("provider_units"),
+  /** Status lookups for a message whose delivery report is overdue (0151). */
+  statusCheckAttempts: integer("status_check_attempts").notNull().default(0),
+  statusNextAt: timestamp("status_next_at", { withTimezone: true, mode: "date" }),
+});
+
+/**
+ * Whether an endpoint's provider account is configured to carry it (0151): for senders that exist
+ * only as provider-side configuration (an India Header's Sender ID). One row per endpoint.
+ */
+export const messagingSenderTransports = pgTable("messaging_sender_transports", {
+  endpointId: text("endpoint_id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  senderStatus: text("sender_status").$type<"unverified" | "manual_verified" | "provider_api">().notNull().default("unverified"),
+  senderVerifiedAt: timestamp("sender_verified_at", { withTimezone: true, mode: "date" }),
+  senderVerifiedBy: text("sender_verified_by"),
+  accountMessaging: text("account_messaging").$type<"unknown" | "enabled" | "not_enabled">().notNull().default("unknown"),
+  enabled: boolean("enabled").notNull().default(true),
+  actionCode: text("action_code"),
+  actionAt: timestamp("action_at", { withTimezone: true, mode: "date" }),
+  lastAcceptedAt: timestamp("last_accepted_at", { withTimezone: true, mode: "date" }),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+});
+
+/** Provider-reported network preference refusals (0151), dated and expiring; never consent events. */
+export const messagingPreferenceObservations = pgTable("messaging_preference_observations", {
+  id: text("id").primaryKey(),
+  orgId: text("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  recipient: text("recipient").notNull(),
+  jurisdiction: text("jurisdiction").notNull(),
+  observation: text("observation").$type<"preference_blocked">().notNull(),
+  category: text("category"),
+  provider: text("provider").notNull(),
+  providerCode: text("provider_code"),
+  endpointId: text("endpoint_id"),
+  sourceMessageId: text("source_message_id").notNull(),
+  observedAt: timestamp("observed_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
 });
 
 /**

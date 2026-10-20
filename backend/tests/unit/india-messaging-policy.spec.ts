@@ -35,16 +35,34 @@ const ago = (days: number) => new Date(NOW.getTime() - days * DAY);
 // ---------------------------------------------------------------------------------------------
 
 describe("India source ledger", () => {
-  it("activates nothing from the Third Amendment 2026 while its Gazette date is unverified, whatever the date", () => {
+  it("keeps the undated phase 4A entry for the Third Amendment, never active, beside the dated stages that supersede it", () => {
     const third = INDIA_MESSAGING_POLICY_SOURCES.find((source) => source.id === "trai.tcccpr.third_amendment_2026")!;
     expect(third).toMatchObject({ status: "future", effectiveFrom: null, gazetteDate: null });
-    for (const requirement of [
-      INDIA_REQUIREMENT.legacyConsentRegistration, INDIA_REQUIREMENT.inquiryRelationship, INDIA_REQUIREMENT.serviceOtpClassification,
-      INDIA_REQUIREMENT.serviceExplicitRenewal, INDIA_REQUIREMENT.headerTemplateMisuseSuspension, INDIA_REQUIREMENT.wrongCategorySuspension,
-    ]) {
-      // Publication is not commencement: years after publication it is still not in effect.
-      expect(indiaRequirementInEffect(requirement, new Date("2030-01-01T00:00:00Z")), requirement).toBe(false);
-    }
+    const stages = INDIA_MESSAGING_POLICY_SOURCES.filter((source) => source.id.startsWith("trai.tcccpr.third_amendment_2026."));
+    expect(stages.map((source) => [source.id, source.effectiveFrom?.toISOString(), source.applicability])).toEqual([
+      ["trai.tcccpr.third_amendment_2026.stage_30_days", "2026-10-28T18:30:00.000Z", "sms"],
+      ["trai.tcccpr.third_amendment_2026.stage_60_days", "2026-11-27T18:30:00.000Z", "sms"],
+      ["trai.tcccpr.third_amendment_2026.stage_60_days.voice", "2026-11-27T18:30:00.000Z", "voice"],
+      ["trai.tcccpr.third_amendment_2026.annexure_90_days", "2026-12-27T18:30:00.000Z", "sms"],
+    ]);
+    for (const stage of stages) expect(stage.gazetteDate?.toISOString(), stage.id).toBe("2026-09-28T00:00:00.000Z");
+  });
+
+  // 00:00 IST is 18:30 UTC the day before; each boundary is checked a minute either side.
+  const IST = (local: string) => new Date(`${local}:00+05:30`);
+  it.each([
+    [INDIA_REQUIREMENT.promotionalOnlyPreferenceBlock, "2026-10-28T23:59", "2026-10-29T00:00"],
+    [INDIA_REQUIREMENT.serviceExplicitRenewal, "2026-10-28T23:59", "2026-10-29T00:00"],
+    [INDIA_REQUIREMENT.legacyConsentRegistration, "2026-10-28T23:59", "2026-10-29T00:00"],
+    [INDIA_REQUIREMENT.headerTemplateMisuseSuspension, "2026-11-27T23:59", "2026-11-28T00:00"],
+    [INDIA_REQUIREMENT.wrongCategorySuspension, "2026-12-27T23:59", "2026-12-28T00:00"],
+  ])("%s commences at 00:00 IST on its stage's day, not a minute before", (requirement, before, from) => {
+    expect(indiaRequirementInEffect(requirement, IST(before))).toBe(false);
+    expect(indiaRequirementInEffect(requirement, IST(from))).toBe(true);
+  });
+
+  it("never applies the A2P voice-call declaration (regulation 4) to SMS, before or after it commences", () => {
+    expect(indiaRequirementInEffect(INDIA_REQUIREMENT.a2pCallDeclaration, IST("2027-01-01T00:00"))).toBe(false);
   });
 
   it("never applies a voice-only rule to SMS", () => {
@@ -63,19 +81,41 @@ describe("India source ledger", () => {
   it("every source is dated, verified and cited; every requirement has a source", () => {
     for (const source of INDIA_MESSAGING_POLICY_SOURCES) {
       expect(source.sourceUrl, source.id).toMatch(/^https:\/\/(www\.)?trai\.gov\.in\//);
-      expect(source.verifiedAt.toISOString()).toBe("2026-10-05T00:00:00.000Z");
+      // Phase 4A's entries as verified then; the Third Amendment's stages as verified for phase 4B.
+      expect(source.verifiedAt.toISOString()).toBe(source.id.startsWith("trai.tcccpr.third_amendment_2026.") ? "2026-10-21T00:00:00.000Z" : "2026-10-05T00:00:00.000Z");
       if (source.status === "future") expect(source.effectiveFrom, source.id).toBeNull();
     }
     const cited = new Set(INDIA_MESSAGING_POLICY_SOURCES.flatMap((source) => source.requirementIds));
     for (const requirement of Object.values(INDIA_REQUIREMENT)) expect(cited.has(requirement), requirement).toBe(true);
   });
 
-  it("ships the enforced policy as a new version, superseding (not editing) the skeleton; no future version is registered", () => {
+  it("ships each India version beside the last, never editing one; the registry selects by evaluation time", () => {
     const shipped = defaultPolicyRegistry().list().filter((policy) => policy.metadata.jurisdiction === "IN");
-    expect(shipped.map((policy) => `${policy.metadata.id}@${policy.metadata.version}:${policy.metadata.lifecycle}`).sort())
-      .toEqual(["in-sms-base@2026-10-03.skeleton:superseded", "in-sms@2026-10-05.1:active"]);
+    expect(shipped.map((policy) => `${policy.metadata.id}@${policy.metadata.version}:${policy.metadata.lifecycle}`).sort()).toEqual([
+      "in-sms-base@2026-10-03.skeleton:superseded", "in-sms@2026-10-05.1:active", "in-sms@2026-10-21.1:active", "in-sms@2026-10-29.1:active",
+    ]);
     expect(defaultPolicyRegistry().resolve("IN", new Date("2026-10-04T12:00:00Z"))?.metadata.id).toBe("default-sms");
-    expect(defaultPolicyRegistry().resolve("IN", new Date("2030-01-01T00:00:00Z"))?.metadata.version).toBe("2026-10-05.1");
+  });
+
+  it.each([
+    ["2026-10-20T23:59", "2026-10-05.1"],
+    ["2026-10-21T00:00", "2026-10-21.1"],
+    ["2026-10-28T23:59", "2026-10-21.1"],
+    ["2026-10-29T00:00", "2026-10-29.1"],
+    // The second stage and the Annexure change no SMS rule Acalys applies: no new version.
+    ["2026-11-27T23:59", "2026-10-29.1"],
+    ["2026-11-28T00:00", "2026-10-29.1"],
+    ["2026-12-27T23:59", "2026-10-29.1"],
+    ["2026-12-28T00:00", "2026-10-29.1"],
+  ])("at %s IST the India policy in effect is %s", (local, version) => {
+    expect(defaultPolicyRegistry().resolve("IN", IST(local))?.metadata.version).toBe(version);
+  });
+
+  it("cites the Third Amendment's first stage only from the version that starts with it", () => {
+    const cites = (version: string) => defaultPolicyRegistry().list().find((policy) => policy.metadata.version === version)!
+      .metadata.sourceReferences.map((source) => source.title);
+    expect(cites("2026-10-21.1").some((title) => title.includes("Third Amendment"))).toBe(false);
+    expect(cites("2026-10-29.1").some((title) => title.includes("Third Amendment") && title.includes("every provision except"))).toBe(true);
   });
 });
 
@@ -412,5 +452,75 @@ describe("the India policy", () => {
     const missing = policy.requirements({ jurisdiction: "IN", registrations: [], now: NOW, endpoint: HEADER_ENDPOINT, jurisdictionFacts: facts({ route: null }) });
     expect(missing.requirements.map((item) => item.status)).toEqual(["met", "met", "missing", "missing"]);
     expect(policy.evaluateSender({ jurisdiction: "IN", registrations: [], now: NOW, endpoint: HEADER_ENDPOINT, jurisdictionFacts: facts({ route: null }) }).code).toBe("REGISTRATION_REQUIRED");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Network preference refusals (SMS phase 4B)
+// ---------------------------------------------------------------------------------------------
+
+describe("network preference refusals the provider reported (SMS phase 4B)", () => {
+  const at = (local: string) => new Date(`${local}:00+05:30`);
+  const hold = (category: string | null, now: Date, expiresInDays = 7) => ({
+    category, observedAt: new Date(now.getTime() - DAY), expiresAt: new Date(now.getTime() - DAY + expiresInDays * DAY),
+  });
+  const promotional = (observations: IndiaSendFacts["preferenceObservations"]) => ({
+    ...facts({ header: { category: "promotional" }, template: { category: "promotional" } }), preferenceObservations: observations,
+  });
+  const explicitService = (observations: IndiaSendFacts["preferenceObservations"]) => ({
+    ...facts({ header: { category: "service" }, template: { category: "service_explicit", consentTemplate: { id: "inct_1", registration: reg("mreg_ct", "india_consent_template") } } }),
+    preferenceObservations: observations,
+  });
+  const grantAt = (now: Date) => event("granted", {
+    purpose: "service", evidenceType: INDIA_CONSENT_EVIDENCE_TYPE, evidenceReference: "inct_1",
+    occurredAt: new Date(now.getTime() - DAY), effectiveAt: new Date(now.getTime() - DAY), recordedAt: new Date(now.getTime() - DAY),
+  });
+  const promo = (now: Date, observations: IndiaSendFacts["preferenceObservations"]) =>
+    decide({ now, purpose: "unknown", india: promotional(observations), consent: deriveConsentState([], { purpose: "unknown", now }) });
+  const service = (now: Date, observations: IndiaSendFacts["preferenceObservations"]) => {
+    const consentEvents = [grantAt(now)];
+    return decide({ now, purpose: "service", india: explicitService(observations), consentEvents, consent: deriveConsentState(consentEvents, { purpose: "service", now }) });
+  };
+
+  it("phase 4A's version never holds a text back for an observation: it is never edited", async () => {
+    const now = at("2026-10-20T12:00");
+    const result = await promo(now, [hold("promotional", now)]);
+    expect(result.decision.policy.version).toBe("2026-10-05.1");
+    expect(result.code).toBe("ALLOW");
+  });
+
+  it("from 21 October holds back the refused category for the observation's lifetime, as a preference refusal -- not consent", async () => {
+    const now = at("2026-10-22T12:00");
+    const held = await promo(now, [hold("promotional", now)]);
+    expect(held).toMatchObject({ code: "POLICY_ACTION_REQUIRED", reason: "india_recipient_preference_blocked", requirement: "INDIA_RECIPIENT_PREFERENCE_BLOCKED" });
+    expect(held.decision.policy.version).toBe("2026-10-21.1");
+    expect(held.decision.code).not.toBe("RECIPIENT_SUPPRESSED");
+    // Lapsed, or about another category: nothing is held.
+    expect((await promo(now, [hold("promotional", now, 0.5)])).code).toBe("ALLOW");
+    expect((await promo(now, [hold("service_explicit", now)])).code).toBe("ALLOW");
+    expect((await promo(now, [hold(null, now)])).code).toBe("ALLOW");
+    // Explicit-consent service texts too, under this version.
+    expect((await service(now, [hold("service_explicit", now)])).requirement).toBe("INDIA_RECIPIENT_PREFERENCE_BLOCKED");
+  });
+
+  it("never holds back a transactional, implicit-service or government text", async () => {
+    const now = at("2026-10-22T12:00");
+    for (const category of ["transactional", "service_implicit", "government"] as const) {
+      const header = category === "government" ? "government" : category === "transactional" ? "transactional" : "service";
+      const india = { ...facts({ header: { category: header }, template: { category } }), preferenceObservations: [hold(category, now)] };
+      const purpose = category === "transactional" ? "transactional" : category === "government" ? "unknown" : "service";
+      const result = await decide({ now, purpose, india, consent: deriveConsentState([], { purpose, now }) });
+      expect(result.reason, category).not.toBe("india_recipient_preference_blocked");
+    }
+  });
+
+  it("from 29 October (Third Amendment: BLOCK PROMO spares service) holds back promotional texts only", async () => {
+    const before = at("2026-10-28T23:59");
+    const from = at("2026-10-29T00:00");
+    expect((await service(before, [hold("service_explicit", before)])).requirement).toBe("INDIA_RECIPIENT_PREFERENCE_BLOCKED");
+    const spared = await service(from, [hold("service_explicit", from)]);
+    expect(spared.decision.policy.version).toBe("2026-10-29.1");
+    expect(spared.code).toBe("ALLOW");
+    expect((await promo(from, [hold("promotional", from)])).requirement).toBe("INDIA_RECIPIENT_PREFERENCE_BLOCKED");
   });
 });

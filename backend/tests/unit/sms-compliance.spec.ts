@@ -349,7 +349,8 @@ describe("policy versions and effective dates", () => {
     expect(defaultPolicyRegistry().resolve("US", NOW)!.metadata.sourceReferences.length).toBeGreaterThan(3);
     // The phase 2 skeleton is kept (decisions it made stay explainable), never selected.
     expect(shipped.find((policy) => policy.metadata.id === "us-sms-base")!.metadata.lifecycle).toBe("superseded");
-    expect(shipped.map((policy) => policy.metadata.jurisdiction).sort()).toEqual(["*", "IN", "IN", "US", "US"]);
+    // India: the skeleton, phase 4A, phase 4B and the Third Amendment's first stage (SMS phase 4B).
+    expect(shipped.map((policy) => policy.metadata.jurisdiction).sort()).toEqual(["*", "IN", "IN", "IN", "IN", "US", "US"]);
   });
 });
 

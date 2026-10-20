@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /**
  * One Exotel account's REST API, as Acalys uses it, served from memory through `fetch`.
  *
@@ -5,7 +7,16 @@
  * `{request_id, method, http_code, response: {code, status, error_data, data}}`; a list adds
  * `metadata.next_page_uri` and makes `response` an array of `{code, status, data}`. ExoPhones come
  * from the v2_beta `IncomingPhoneNumbers` list. Requests without the account's basic auth get 401.
+ *
+ * SMS (SMS phase 4B) follows Exotel's classic v1 API: `POST /v1/Accounts/{sid}/Sms/send.json`
+ * form-encoded, answered `{"SMSMessage": {...}}`, refused `{"RestException": {Status, Message, Code}}`;
+ * `GET /v1/Accounts/{sid}/SMS/Messages/{SmsSid}.json` for SMS Details, 200 with no `SMSMessage`
+ * for an unknown SID ("No matching results"). Every send's exact form is kept for assertions.
  */
+export type FakeExotelSms = {
+  Sid: string; AccountSid: string; From: string; To: string; Body: string; Status: string;
+  DetailedStatusCode: number | null; DetailedStatus: string | null; SmsUnits: number | null; Price: number | null;
+};
 export type FakeExotelTrunk = { trunk_sid: string; trunk_name: string; status: string; domain_name: string };
 
 export class FakeExotel {
@@ -22,6 +33,19 @@ export class FakeExotel {
   /** Perform the next request whose "METHOD path" starts with one of these, then lose its answer (503). */
   readonly loseResponseOf = new Set<string>();
   pageSize = 50;
+  /** Sender IDs (DLT Headers) Exotel has approved on the account; any other `From` is refused 400. */
+  readonly smsSenderIds = new Set<string>();
+  /** Whether the account may send SMS to India (else 403, API code 40003). */
+  smsEnabled = true;
+  /** Every accepted send's exact form, in order. */
+  readonly smsSent: Array<Record<string, string>> = [];
+  readonly smsRecords = new Map<string, FakeExotelSms>();
+  /** Refuse the next send with this HTTP status and API code. */
+  nextSmsRefusal: { status: number; code: number | null } | null = null;
+  /** The SID the next accepted send is given, to provoke a collision. */
+  nextSmsSid: string | null = null;
+  /** Perform the next request whose "METHOD path" starts with one of these, then drop the connection. */
+  readonly dropConnectionOf = new Set<string>();
   private next = 1000;
 
   constructor(readonly accountSid: string, private readonly apiKey: string, private readonly apiToken: string) {}
@@ -35,7 +59,9 @@ export class FakeExotel {
     const method = (init.method ?? "GET").toUpperCase();
     const auth = (init.headers as Record<string, string>).authorization;
     if (auth !== `Basic ${Buffer.from(`${this.apiKey}:${this.apiToken}`).toString("base64")}`) return reply(401, {});
-    const body = init.body ? JSON.parse(String(init.body)) as Record<string, any> : {};
+    const contentType = (init.headers as Record<string, string>)["content-type"] ?? "";
+    const form = contentType.startsWith("application/x-www-form-urlencoded") ? new URLSearchParams(String(init.body ?? "")) : null;
+    const body = !form && init.body ? JSON.parse(String(init.body)) as Record<string, any> : {};
     const key = `${method} ${url.pathname}`;
     for (const [prefix, status] of this.failures) {
       if (key.startsWith(prefix)) {
@@ -44,7 +70,13 @@ export class FakeExotel {
       }
     }
     if (method !== "GET") this.log.push(key);
-    const answer = this.route(method, url, body);
+    const answer = form || url.pathname.startsWith(`/v1/Accounts/${this.accountSid}/SMS/`) ? this.sms(method, url, form) : this.route(method, url, body);
+    for (const prefix of this.dropConnectionOf) {
+      if (key.startsWith(prefix)) {
+        this.dropConnectionOf.delete(prefix);
+        throw new TypeError("fetch failed");
+      }
+    }
     for (const prefix of this.loseResponseOf) {
       if (key.startsWith(prefix)) {
         this.loseResponseOf.delete(prefix);
@@ -53,6 +85,53 @@ export class FakeExotel {
     }
     return answer;
   };
+
+  /** Move a sent message on, as Exotel would; returns the record for a StatusCallback. */
+  settleSms(sid: string, status: string, detailedStatusCode: number | null, detailedStatus: string | null = null, units = 1): FakeExotelSms {
+    const record = this.smsRecords.get(sid);
+    if (!record) throw new Error(`No fake Exotel SMS ${sid}`);
+    Object.assign(record, { Status: status, DetailedStatusCode: detailedStatusCode, DetailedStatus: detailedStatus, SmsUnits: units });
+    return record;
+  }
+
+  private sms(method: string, url: URL, form: URLSearchParams | null): Response {
+    const v1 = `/v1/Accounts/${this.accountSid}`;
+    if (method === "POST" && url.pathname === `${v1}/Sms/send.json` && form) {
+      const fields = Object.fromEntries(form.entries());
+      // A repeated key is not a single send; Exotel's single-message API takes each once.
+      if ([...form.keys()].length !== Object.keys(fields).length) return restException(400, 40207);
+      if (this.nextSmsRefusal) {
+        const refusal = this.nextSmsRefusal;
+        this.nextSmsRefusal = null;
+        return restException(refusal.status, refusal.code);
+      }
+      if (!fields.From) return restException(400, 40210);
+      if (!fields.Body) return restException(400, 40200);
+      if (!fields.To) return restException(400, 40203);
+      if (fields.SmsType && !["transactional", "transactional_opt_in", "promotional"].includes(fields.SmsType)) return restException(400, 40204);
+      if (fields.EncodingType && !["plain", "unicode"].includes(fields.EncodingType)) return restException(400, 40209);
+      if (!this.smsEnabled) return restException(403, 40003);
+      if (!this.smsSenderIds.has(fields.From)) return restException(400, null);
+      // Opaque 32-hex SIDs, distinct per account (as a real account's are), unless a test pins one.
+      const sid = this.nextSmsSid ?? createHash("md5").update(`${this.accountSid}:${++this.next}`).digest("hex");
+      this.nextSmsSid = null;
+      const record: FakeExotelSms = {
+        Sid: sid, AccountSid: this.accountSid, From: fields.From, To: fields.To, Body: fields.Body, Status: "queued",
+        DetailedStatusCode: 21010, DetailedStatus: "PENDING_TO_OPERATOR", SmsUnits: null, Price: null,
+      };
+      this.smsRecords.set(sid, record);
+      this.smsSent.push(fields);
+      return reply(200, { SMSMessage: { ...record, DateCreated: "2026-10-21 10:30:00", DateUpdated: "2026-10-21 10:30:00", DateSent: null, Uri: `${v1}/SMS/Messages/${sid}` } });
+    }
+    const lookup = new RegExp(`^${v1}/SMS/Messages/([^/]+)\\.json$`).exec(url.pathname);
+    if (method === "GET" && lookup) {
+      const record = this.smsRecords.get(decodeURIComponent(lookup[1]!));
+      // Exotel answers an unknown SID 200 "No matching results".
+      if (!record) return reply(200, { Message: "No matching results" });
+      return reply(200, { SMSMessage: { ...record, DateCreated: "2026-10-21 10:30:00", DateUpdated: "2026-10-21 10:30:05", DateSent: "2026-10-21 10:30:02", Uri: `${v1}/SMS/Messages/${record.Sid}` } });
+    }
+    return reply(404, {});
+  }
 
   private route(method: string, url: URL, body: Record<string, any>): Response {
     const v2 = `/v2/accounts/${this.accountSid}`;
@@ -172,6 +251,10 @@ export class FakeExotel {
     }
     return reply(404, {});
   }
+}
+
+function restException(status: number, code: number | null): Response {
+  return reply(status, { RestException: { Status: status, Message: "fixture refusal", ...(code === null ? {} : { Code: code }) } });
 }
 
 function reply(status: number, body: unknown): Response {

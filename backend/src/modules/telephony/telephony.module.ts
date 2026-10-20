@@ -17,6 +17,7 @@ import { TelephonyProvisioningService } from "./telephony-provisioning.service.j
 import { CallLifecycleModule } from "../calls/call-lifecycle.module.js";
 import { TelephonyDeprovisioningService } from "./telephony-deprovisioning.service.js";
 import { PhoneNumberLifecycleRelayService } from "./phone-number-lifecycle-relay.service.js";
+import { SmsDeliveryModule } from "../messaging/sms-delivery.module.js";
 import { SmsProvidersModule } from "../messaging/sms-providers.module.js";
 import { OutboundTrunkBindingService } from "./outbound/outbound-trunk-binding.service.js";
 import { CarrierApplicationService } from "./carrier-application/carrier-application.service.js";
@@ -50,7 +51,7 @@ import { MessagingRoutingModule } from "../messaging/messaging-routing.module.js
 @Module({
   // UsMessagingModule: the US registration reconciliation sweep runs on this worker's tick (SMS phase 3A);
   // MessagingRoutingModule: so does the messaging binding and sender-route sweep (SMS phase 3B).
-  imports: [SecurityModule, DurableJobModule, CallLifecycleModule, SmsProvidersModule, UsMessagingModule, MessagingRoutingModule],
+  imports: [SecurityModule, DurableJobModule, CallLifecycleModule, SmsProvidersModule, UsMessagingModule, MessagingRoutingModule, SmsDeliveryModule],
   providers: [
     /**
      * Provided here rather than imported from `RuntimeModule`.

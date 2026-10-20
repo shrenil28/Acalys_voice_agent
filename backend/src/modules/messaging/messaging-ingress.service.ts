@@ -1,7 +1,9 @@
+import { timingSafeEqual } from "node:crypto";
 import { Injectable } from "@nestjs/common";
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
 import { Database } from "../../common/db/database.js";
-import { messagingEndpoints, messagingWebhookReceipts, phoneNumbers } from "../../common/db/schema.js";
+import { messagingEndpoints, messagingWebhookReceipts, phoneNumbers, smsMessages } from "../../common/db/schema.js";
+import { sha256Hex } from "../../common/security/hashing.js";
 import { env } from "../../config/env.js";
 import { TelephonyCarrierCredentialResolver } from "../telephony-provider-accounts/telephony-carrier-credential-resolver.js";
 import { endpointCapabilities, endpointCredentials, endpointForNumber, endpointRef, numberSmsCapabilities } from "./messaging-endpoints.js";
@@ -11,6 +13,11 @@ import type { ProviderWebhookRequest } from "./sms-provider-adapter.js";
 import { SmsProviderRegistry } from "./sms-provider-registry.js";
 
 const ENDPOINT_ID = /^msep_[0-9a-z]{26,32}$/;
+const MESSAGE_ID = /^smsm_[0-9a-z]{26}$/;
+/** 32 random bytes, base64url. */
+const TOKEN = /^[A-Za-z0-9_-]{43}$/;
+/** How long a message's callback token is honoured: far past any provider's report retries. */
+const MESSAGE_TOKEN_LIFETIME = "7 days";
 
 /** A binding's webhook, proven to come from the account the binding lives in. */
 export type AuthenticatedBindingWebhook = {
@@ -155,6 +162,50 @@ export class MessagingIngressService {
     const verify = adapter.verifyDeliveryWebhook ?? adapter.verifyInboundWebhook;
     const verified = await verify.call(adapter, { ...input.request, canonicalUrl: this.canonicalUrl(input.routePath), credentials });
     return verified.verified ? endpoint : null;
+  }
+
+  /**
+   * A delivery report for a provider that signs nothing (`deliveryAuthentication: "message_token"`,
+   * SMS phase 4B): the endpoint and message from the PATH, the token from the PATH checked in
+   * constant time against the hash kept on that very message -- an outbound message of that
+   * endpoint, through that provider, sent within the token's lifetime -- and then the adapter's
+   * own checks against the endpoint's account credentials. One `null` for every failure.
+   *
+   * This is a capability, not a signature: anyone holding the URL can post to it. The URL is
+   * random per message and only ever given to the provider; what a report can do is bounded to
+   * moving that one message forward.
+   */
+  async authenticateMessageTokenDelivery(input: {
+    provider: string;
+    endpointId: string;
+    messageId: string;
+    token: string;
+    request: Omit<ProviderWebhookRequest, "canonicalUrl">;
+    routePath: string;
+  }): Promise<{ readonly endpoint: MessagingEndpointRef; readonly canonicalUrl: string } | null> {
+    if (!ENDPOINT_ID.test(input.endpointId) || !MESSAGE_ID.test(input.messageId) || !TOKEN.test(input.token)) return null;
+    if (!this.providers.has(input.provider)) return null;
+    const adapter = this.providers.get(input.provider);
+    if (adapter.deliveryAuthentication !== "message_token" || adapter.credentialSource === "none") return null;
+    const canonicalUrl = this.canonicalUrl(input.routePath);
+    const [message] = await this.database.db.select({ tokenHash: smsMessages.deliveryTokenSha256, orgId: smsMessages.orgId }).from(smsMessages).where(and(
+      eq(smsMessages.id, input.messageId), eq(smsMessages.endpointId, input.endpointId), eq(smsMessages.provider, input.provider),
+      eq(smsMessages.direction, "outbound"), gt(smsMessages.createdAt, sql`clock_timestamp() - ${MESSAGE_TOKEN_LIFETIME}::interval`),
+    )).limit(1);
+    if (!message?.tokenHash) return null;
+    const presented = Buffer.from(sha256Hex(input.token), "hex");
+    const kept = Buffer.from(message.tokenHash, "hex");
+    if (presented.length !== kept.length || !timingSafeEqual(presented, kept)) return null;
+    const [row] = await this.database.db.select().from(messagingEndpoints).where(and(
+      eq(messagingEndpoints.orgId, message.orgId), eq(messagingEndpoints.id, input.endpointId),
+    )).limit(1);
+    if (!row || row.provider !== input.provider) return null;
+    const endpoint = endpointRef(row);
+    if (!endpointCapabilities(this.providers, endpoint).implemented || !adapter.verifyDeliveryWebhook) return null;
+    const credentials = await endpointCredentials(this.database.db, this.credentials, adapter, endpoint);
+    if (!credentials) return null;
+    const verified = await adapter.verifyDeliveryWebhook({ ...input.request, canonicalUrl, credentials });
+    return verified.verified ? { endpoint, canonicalUrl } : null;
   }
 
   /** Whether a signed event was already processed for this scope. */

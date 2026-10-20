@@ -29,7 +29,9 @@ import { Database } from "../../common/db/database.js";
 import { LiveKitProjectResolver } from "../runtime/livekit-project-resolver.service.js";
 import { CallTransferService } from "./transfer/call-transfer.service.js";
 import { purgeSmsBodies } from "../messaging/sms-retention.js";
+import { SmsDeliveryService } from "../messaging/sms-delivery.service.js";
 import { collectSmsPrices } from "../messaging/sms-pricing.js";
+import { reconcileSmsStatuses } from "../messaging/sms-status-reconciliation.js";
 import { SmsProviderRegistry } from "../messaging/sms-provider-registry.js";
 import { UsMessagingReconciliationService } from "../messaging/compliance/us/us-reconciliation.service.js";
 import { MessagingProviderBindingService } from "../messaging/messaging-provider-binding.service.js";
@@ -96,6 +98,8 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     private readonly usRegistrations: UsMessagingReconciliationService,
     /** Messaging bindings and each sender's inbound route (SMS phase 3B). */
     private readonly messagingRoutes: MessagingProviderBindingService,
+    /** Delivery reports, applied the same way the webhook routes apply them (SMS phase 4B). */
+    private readonly smsDelivery: SmsDeliveryService,
   ) {
     this.fallbackTransfers = new CallTransferService(database, projects);
   }
@@ -168,6 +172,7 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     await this.relayLifecycle();
     await this.purgeSmsBodies(config.SMS_BODY_RETENTION_DAYS);
     await this.priceSms();
+    await this.reconcileSmsStatuses();
     await this.reconcileUsRegistrations();
     await this.convergeMessagingRoutes();
   }
@@ -185,6 +190,14 @@ export class TelephonyMaintenanceConsumer implements OnModuleDestroy {
     const swept = await this.usRegistrations.sweep();
     if (swept.registrations + swept.operations + swept.failed > 0) {
       this.logger.log({ event: "us_registrations_reconciled", component: "telephony_maintenance_consumer", ...swept });
+    }
+  }
+
+  /** Overdue delivery reports, from the provider's own record of each text (SMS phase 4B). */
+  private async reconcileSmsStatuses(): Promise<void> {
+    const swept = await reconcileSmsStatuses(this.database.db, this.carrierCredentials, this.smsProviders, this.smsDelivery);
+    if (swept.checked > 0) {
+      this.logger.log({ event: "sms_statuses_reconciled", component: "telephony_maintenance_consumer", ...swept });
     }
   }
 

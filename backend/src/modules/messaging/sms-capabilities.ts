@@ -33,6 +33,18 @@ export type SmsProviderCapabilities = {
    */
   readonly inboundRouting: "number_webhook" | "provider_binding";
   readonly registrationType: SmsRegistrationType;
+  /**
+   * Regulated identities every send must carry to the provider (India: DLT entity and template
+   * ids), resolved by the core from the sender's verified records. A send without them is never
+   * handed to the provider. Absent for senders that need none.
+   */
+  readonly regulatoryParameters?: "india_dlt";
+  /**
+   * Whether the sender exists only as configuration inside the provider account that no API
+   * reads back (an India Header whitelisted as a Sender ID): it sends only while its transport
+   * (`messaging_sender_transports`) is verified, enabled and free of provider-proven mismatches.
+   */
+  readonly senderTransport?: "verified_configuration";
   /** Where the claim comes from, for a reader and for certification. */
   readonly evidence: string;
 };

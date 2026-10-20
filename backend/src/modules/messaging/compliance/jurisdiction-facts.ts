@@ -1,5 +1,5 @@
 import type { Database } from "../../../common/db/database.js";
-import type { MessagingEndpointRef } from "../sms-domain.js";
+import type { MessagingEndpointRef, SmsRegulatoryParameters } from "../sms-domain.js";
 
 type Reader = Pick<Database["db"], "select">;
 
@@ -18,7 +18,19 @@ export interface JurisdictionFactsGatherer {
     readonly endpoint: MessagingEndpointRef;
     /** The registered template the send names, when it names one. */
     readonly templateId: string | null;
+    /** The recipient, for a send (absent when judging a sender alone). */
+    readonly recipient?: string;
   }): Promise<unknown>;
+  /**
+   * The regulated identities a send from this sender must carry to its provider (SMS phase 4B),
+   * read from the same records at dispatch, after the policy allowed the send: never from the
+   * request. Null when the records do not hold a complete, coherent set -- and then nothing is sent.
+   */
+  transportParametersTx?(db: Reader, input: {
+    readonly orgId: string;
+    readonly endpoint: MessagingEndpointRef;
+    readonly templateId: string | null;
+  }): Promise<SmsRegulatoryParameters | null>;
 }
 
 export const JURISDICTION_FACTS_GATHERERS = Symbol("JURISDICTION_FACTS_GATHERERS");
