@@ -58,7 +58,7 @@
     "argon2": "0.45.1",
     "bullmq": "6.1.2",
     "drizzle-orm": "0.45.2",
-    "fastify": "5.12.2",
+    "fastify": "5.12.7",
     "ioredis": "6.0.0",
     "liquidjs": "10.29.0",
     "livekit-server-sdk": "2.18.0",
